@@ -212,9 +212,10 @@ pub async fn get_ttl<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let result = get_time_to_live(thread, parameters).await?;
     #[expect(clippy::cast_possible_truncation)]
-    let byte_val = result.map_or(Value::Int(0), |v| {
-        Value::Int(i32::from(v.as_i32().unwrap_or(0) as i8))
-    });
+    let byte_val = match result {
+        Some(v) => Value::Int(i32::from(v.as_i32().unwrap_or(0) as i8)),
+        None => Value::Int(0),
+    };
     Ok(Some(byte_val))
 }
 

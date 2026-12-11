@@ -59,9 +59,9 @@ pub(crate) fn verify(class_file: &ClassFile<'_>, method: &Method) -> Result<()> 
         let strict_disallowed = (JAVA_1_2.major()..=JAVA_16.major())
             .contains(&class_file.version.major())
             && access_flags.contains(MethodAccessFlags::STRICT);
-        strict_disallowed
-            .then_some(InvalidMethodAccessFlags(access_flags.bits()))
-            .map_or(Ok(()), Err)?;
+        if strict_disallowed {
+            return Err(InvalidMethodAccessFlags(access_flags.bits()));
+        }
     }
 
     Ok(())

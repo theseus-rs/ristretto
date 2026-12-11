@@ -278,13 +278,16 @@ pub(crate) fn write_output_bytes<T: Thread + 'static>(
         length: 0,
     })?;
     let mut target = arr.as_byte_vec_mut()?;
-    let end = ofs_usize
+    let Some(end) = ofs_usize
         .checked_add(data.len())
         .filter(|&e| e <= target.len())
-        .ok_or(ArrayIndexOutOfBoundsException {
+    else {
+        return Err(ArrayIndexOutOfBoundsException {
             index: ofs,
             length: target.len(),
-        })?;
+        }
+        .into());
+    };
     if let Some(dst_slice) = target.get_mut(ofs_usize..end) {
         for (dst, &src) in dst_slice.iter_mut().zip(data.iter()) {
             *dst = src.cast_signed();

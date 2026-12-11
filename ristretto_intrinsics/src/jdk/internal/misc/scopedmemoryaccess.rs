@@ -8,9 +8,9 @@ use ristretto_types::{Thread, VM};
 use std::sync::Arc;
 
 fn session_id(parameters: &mut Parameters) -> Result<i64> {
-    let session = parameters
-        .pop_reference()?
-        .ok_or(JavaError::NullPointerException(None))?;
+    let Some(session) = parameters.pop_reference()? else {
+        return Err(JavaError::NullPointerException(None).into());
+    };
     Ok(session.as_handle_i64())
 }
 

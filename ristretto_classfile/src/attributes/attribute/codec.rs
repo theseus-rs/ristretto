@@ -837,9 +837,9 @@ impl Attribute {
         }
 
         let length = u32::try_from(bytes.len() - payload_start)?;
-        let slot = bytes
-            .get_mut(length_offset..payload_start)
-            .ok_or(InvalidAttributeLength(length))?;
+        let Some(slot) = bytes.get_mut(length_offset..payload_start) else {
+            return Err(InvalidAttributeLength(length));
+        };
         slot.copy_from_slice(&length.to_be_bytes());
         Ok(())
     }

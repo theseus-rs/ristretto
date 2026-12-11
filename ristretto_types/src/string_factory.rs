@@ -123,10 +123,9 @@ impl StringFactory {
             ),
             Layout::Compact { .. } => {
                 let units = string.encode_utf16();
-                let length = encoding
-                    .units
-                    .checked_mul(2)
-                    .ok_or(ristretto_gc::Error::OutOfMemory)?;
+                let Some(length) = encoding.units.checked_mul(2) else {
+                    return Err(ristretto_gc::Error::OutOfMemory.into());
+                };
                 let bytes = units.flat_map(|unit| unit.to_ne_bytes().map(u8::cast_signed));
                 (
                     Some(1),
@@ -174,10 +173,9 @@ impl StringFactory {
                 )
             }
             Layout::Compact { .. } => {
-                let length = units
-                    .len()
-                    .checked_mul(2)
-                    .ok_or(ristretto_gc::Error::OutOfMemory)?;
+                let Some(length) = units.len().checked_mul(2) else {
+                    return Err(ristretto_gc::Error::OutOfMemory.into());
+                };
                 let bytes = units
                     .into_iter()
                     .flat_map(|unit| unit.to_ne_bytes().map(u8::cast_signed));

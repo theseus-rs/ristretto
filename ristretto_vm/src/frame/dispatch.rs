@@ -1406,8 +1406,9 @@ impl Frame {
     /// Translate dynamic JVM byte targets (switches and return addresses) at the boundary.
     #[inline]
     fn branch_to_byte(&self, byte_offset: usize) -> Result<usize> {
-        self.method
-            .instruction_index(byte_offset)
-            .ok_or(InvalidProgramCounter(byte_offset))
+        let Some(index) = self.method.instruction_index(byte_offset) else {
+            return Err(InvalidProgramCounter(byte_offset));
+        };
+        Ok(index)
     }
 }

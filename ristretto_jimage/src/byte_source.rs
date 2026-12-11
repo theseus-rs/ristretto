@@ -93,7 +93,9 @@ impl ByteSource {
     fn get_bytes_range(&'_ self, start: usize, end: usize) -> Result<Cow<'_, [u8]>> {
         match self {
             Self::Bytes(bytes) => {
-                let bytes = bytes.get(start..end).ok_or(InvalidIndex(start))?;
+                let Some(bytes) = bytes.get(start..end) else {
+                    return Err(InvalidIndex(start));
+                };
                 Ok(Cow::Borrowed(bytes))
             }
             Self::File(file) => {
@@ -115,7 +117,9 @@ impl ByteSource {
             }
             #[cfg(not(target_family = "wasm"))]
             Self::MemoryMap(mmap) => {
-                let bytes = mmap.get(start..end).ok_or(InvalidIndex(start))?;
+                let Some(bytes) = mmap.get(start..end) else {
+                    return Err(InvalidIndex(start));
+                };
                 Ok(Cow::Borrowed(bytes))
             }
         }
@@ -130,12 +134,16 @@ impl ByteSource {
     pub(crate) fn get_bytes_to_null(&'_ self, start_index: usize) -> Result<Cow<'_, [u8]>> {
         match self {
             Self::Bytes(bytes) => {
-                let bytes_slice = bytes.get(start_index..).ok_or(InvalidIndex(start_index))?;
-                let length = memchr::memchr(0, bytes_slice).ok_or(InvalidIndex(start_index))?;
+                let Some(bytes_slice) = bytes.get(start_index..) else {
+                    return Err(InvalidIndex(start_index));
+                };
+                let Some(length) = memchr::memchr(0, bytes_slice) else {
+                    return Err(InvalidIndex(start_index));
+                };
                 let end_index = start_index + length;
-                let bytes = bytes
-                    .get(start_index..end_index)
-                    .ok_or(InvalidIndex(start_index))?;
+                let Some(bytes) = bytes.get(start_index..end_index) else {
+                    return Err(InvalidIndex(start_index));
+                };
                 Ok(Cow::Borrowed(bytes))
             }
             Self::File(file) => read_file_to_null(file, start_index),
@@ -144,21 +152,25 @@ impl ByteSource {
                     && let Some(length) = memchr::memchr(0, bytes_slice)
                 {
                     let end_index = start_index + length;
-                    let bytes = prefix
-                        .get(start_index..end_index)
-                        .ok_or(InvalidIndex(start_index))?;
+                    let Some(bytes) = prefix.get(start_index..end_index) else {
+                        return Err(InvalidIndex(start_index));
+                    };
                     return Ok(Cow::Borrowed(bytes));
                 }
                 read_file_to_null(file, start_index)
             }
             #[cfg(not(target_family = "wasm"))]
             Self::MemoryMap(mmap) => {
-                let bytes_slice = mmap.get(start_index..).ok_or(InvalidIndex(start_index))?;
-                let length = memchr::memchr(0, bytes_slice).ok_or(InvalidIndex(start_index))?;
+                let Some(bytes_slice) = mmap.get(start_index..) else {
+                    return Err(InvalidIndex(start_index));
+                };
+                let Some(length) = memchr::memchr(0, bytes_slice) else {
+                    return Err(InvalidIndex(start_index));
+                };
                 let end_index = start_index + length;
-                let bytes = mmap
-                    .get(start_index..end_index)
-                    .ok_or(InvalidIndex(start_index))?;
+                let Some(bytes) = mmap.get(start_index..end_index) else {
+                    return Err(InvalidIndex(start_index));
+                };
                 Ok(Cow::Borrowed(bytes))
             }
         }
@@ -207,13 +219,13 @@ fn read_file_to_null(file: &Mutex<File>, start_index: usize) -> Result<Cow<'stat
             break;
         }
 
-        let read_bytes = read_buffer
-            .get(..bytes_read)
-            .ok_or(InvalidIndex(start_index))?;
+        let Some(read_bytes) = read_buffer.get(..bytes_read) else {
+            return Err(InvalidIndex(start_index));
+        };
         if let Some(null_position) = memchr::memchr(0, read_bytes) {
-            let prefix = read_bytes
-                .get(..null_position)
-                .ok_or(InvalidIndex(start_index))?;
+            let Some(prefix) = read_bytes.get(..null_position) else {
+                return Err(InvalidIndex(start_index));
+            };
             buffer.extend_from_slice(prefix);
             return Ok(Cow::Owned(buffer));
         }

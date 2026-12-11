@@ -241,7 +241,9 @@ impl SlabState {
             Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).map_err(|_| Error::OutOfMemory)?;
         // SAFETY: non-zero aligned layout.
         let raw = unsafe { alloc_zeroed(layout) };
-        let ptr = NonNull::new(raw.cast::<BlockHeader>()).ok_or(Error::OutOfMemory)?;
+        let Some(ptr) = NonNull::new(raw.cast::<BlockHeader>()) else {
+            return Err(Error::OutOfMemory);
+        };
         // SAFETY: freshly allocated zeroed block, exclusively owned here.
         unsafe {
             (&mut *ptr.as_ptr()).init(u32::MAX, 1, BLOCK_STATE_ALLOCATING);
@@ -361,7 +363,9 @@ impl std::fmt::Debug for Arena {
 /// Reserve a 64 KiB-aligned contiguous virtual memory region on Unix via `mmap`.
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 fn mmap_aligned_arena(bytes: usize) -> Result<NonNull<u8>> {
-    let total = bytes.checked_add(BLOCK_SIZE).ok_or(Error::OutOfMemory)?;
+    let Some(total) = bytes.checked_add(BLOCK_SIZE) else {
+        return Err(Error::OutOfMemory);
+    };
     let flags = {
         #[cfg(target_os = "linux")]
         {
@@ -403,7 +407,10 @@ fn mmap_aligned_arena(bytes: usize) -> Result<NonNull<u8>> {
         }
     }
     let aligned_ptr = raw.cast::<u8>().wrapping_add(prefix);
-    NonNull::new(aligned_ptr).ok_or(Error::OutOfMemory)
+    let Some(ptr) = NonNull::new(aligned_ptr) else {
+        return Err(Error::OutOfMemory);
+    };
+    Ok(ptr)
 }
 
 /// Computes virtual reservation size on Native 64-bit without committing physical RSS.

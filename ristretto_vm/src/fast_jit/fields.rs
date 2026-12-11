@@ -50,9 +50,11 @@ pub(super) extern "C" fn jit_fast_getfield_slow(
                 let field_refs = vm
                     .field_ref_cache()
                     .for_class_file(&caller_class, Some(&caller_cf));
-                let entry = field_refs.get(cp_index).ok_or(
-                    ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
-                )?;
+                let Some(entry) = field_refs.get(cp_index) else {
+                    return Err(
+                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                    );
+                };
                 let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,
@@ -148,9 +150,11 @@ pub(super) extern "C" fn jit_fast_putfield_slow(
                 let field_refs = vm
                     .field_ref_cache()
                     .for_class_file(&caller_class, Some(&caller_cf));
-                let entry = field_refs.get(cp_index).ok_or(
-                    ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
-                )?;
+                let Some(entry) = field_refs.get(cp_index) else {
+                    return Err(
+                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                    );
+                };
                 let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,
@@ -231,9 +235,11 @@ pub(super) extern "C" fn jit_fast_getstatic_slow(
                 let field_refs = vm
                     .field_ref_cache()
                     .for_class_file(&caller_class, Some(&caller_cf));
-                let entry = field_refs.get(cp_index).ok_or(
-                    ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
-                )?;
+                let Some(entry) = field_refs.get(cp_index) else {
+                    return Err(
+                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                    );
+                };
                 let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,
@@ -315,9 +321,11 @@ pub(super) extern "C" fn jit_fast_putstatic_slow(
                 let field_refs = vm
                     .field_ref_cache()
                     .for_class_file(&caller_class, Some(&caller_cf));
-                let entry = field_refs.get(cp_index).ok_or(
-                    ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index),
-                )?;
+                let Some(entry) = field_refs.get(cp_index) else {
+                    return Err(
+                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                    );
+                };
                 let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
                     &thread,
                     &caller_class,

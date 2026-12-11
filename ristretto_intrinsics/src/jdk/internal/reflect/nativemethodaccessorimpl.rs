@@ -171,7 +171,7 @@ async fn box_return_value<T: Thread + 'static>(
     let class = thread.class(wrapper_class).await?;
     let method = class.try_get_method("valueOf", descriptor)?;
     let boxed = thread.execute(&class, &method, &[value]).await?;
-    Ok(boxed.unwrap_or(Value::Object(None)))
+    Ok(boxed.unwrap_or_else(Value::null))
 }
 
 async fn invoke_polymorphic_placeholder<T: Thread + 'static>(

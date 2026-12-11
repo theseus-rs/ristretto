@@ -160,7 +160,10 @@ impl<T> Gc<T> {
     /// # Errors
     /// Returns [`Error::OutOfMemory`] on arithmetic overflow.
     pub fn allocation_size_with_external(bytes: usize) -> Result<usize> {
-        size_of::<T>().checked_add(bytes).ok_or(Error::OutOfMemory)
+        let Some(total) = size_of::<T>().checked_add(bytes) else {
+            return Err(Error::OutOfMemory);
+        };
+        Ok(total)
     }
 
     /// Allocates `data` in `collector` and returns an owning [`GcRootGuard<T>`].

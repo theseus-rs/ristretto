@@ -53,10 +53,9 @@ impl ReferenceLiveness {
     }
 
     pub(crate) fn at(&self, address: usize) -> Result<impl Iterator<Item = usize> + '_> {
-        let row = *self
-            .addresses
-            .get(&address)
-            .ok_or(InvalidBlockAddress(address))?;
+        let Some(&row) = self.addresses.get(&address) else {
+            return Err(InvalidBlockAddress(address));
+        };
         let bits = self
             .live
             .get(row * self.words..(row + 1) * self.words)
@@ -179,7 +178,9 @@ impl Successors {
         {
             for relative in instruction.branch_offsets() {
                 let target = usize::try_from(i64::try_from(address)? + i64::from(relative))?;
-                let target = *by_address.get(&target).ok_or(InvalidBlockAddress(target))?;
+                let Some(&target) = by_address.get(&target) else {
+                    return Err(InvalidBlockAddress(target));
+                };
                 add_edge(successors, target, &mut edge_count)?;
             }
             if falls_through(instruction) && index + 1 < instructions.len() {
@@ -192,9 +193,9 @@ impl Successors {
         // Bound edge storage even for heavily overlapping exception tables.
         for entry in exceptions {
             let handler = usize::from(entry.handler_pc);
-            let handler = *by_address
-                .get(&handler)
-                .ok_or(InvalidBlockAddress(handler))?;
+            let Some(&handler) = by_address.get(&handler) else {
+                return Err(InvalidBlockAddress(handler));
+            };
             let start = addresses.partition_point(|&pc| pc < usize::from(entry.range_pc.start));
             let end = addresses.partition_point(|&pc| pc < usize::from(entry.range_pc.end));
             for successors in graph.exception.iter_mut().take(end).skip(start) {

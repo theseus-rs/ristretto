@@ -12,7 +12,7 @@ fn extract_region_from_iterator(ri: &Value) -> Result<ClipRegion> {
     let region_val = ri
         .as_object_ref()?
         .value("region")
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(|_| Value::null());
     ClipRegion::from_region_value(&region_val)
 }
 

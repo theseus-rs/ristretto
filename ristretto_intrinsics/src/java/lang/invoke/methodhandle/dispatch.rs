@@ -316,7 +316,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                 .execute(&target.declaring_class, &target.method, &call_arguments)
                 .await?;
             // For void methods, return null; otherwise return the result
-            Ok(result.unwrap_or(Value::Object(None)))
+            Ok(result.unwrap_or_else(Value::null))
         }
         ReferenceKind::InvokeStatic => {
             // For static methods (including static lambda methods), try the target class first
@@ -344,7 +344,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             let result = thread
                 .execute(&target.declaring_class, &target.method, &arguments)
                 .await?;
-            Ok(result.unwrap_or(Value::Object(None)))
+            Ok(result.unwrap_or_else(Value::null))
         }
         ReferenceKind::InvokeSpecial | ReferenceKind::NewInvokeSpecial => {
             invoke_special(
@@ -460,7 +460,7 @@ async fn invoke_special<T: Thread + 'static>(
         let result = thread
             .execute(&target.declaring_class, &target.method, &call_arguments)
             .await?;
-        Ok(result.unwrap_or(Value::Object(None)))
+        Ok(result.unwrap_or_else(Value::null))
     }
 }
 

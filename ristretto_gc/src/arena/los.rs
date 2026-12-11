@@ -167,9 +167,9 @@ impl Arena {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         if align <= HEADER_SIZE {
             let aligned_obj = align_granule(total_size);
-            let needed_bytes = BLOCK_HEADER_SIZE
-                .checked_add(aligned_obj)
-                .ok_or(Error::OutOfMemory)?;
+            let Some(needed_bytes) = BLOCK_HEADER_SIZE.checked_add(aligned_obj) else {
+                return Err(Error::OutOfMemory);
+            };
             let span_blocks = needed_bytes.div_ceil(BLOCK_SIZE);
             if let Some((header, already_zeroed)) = self.try_alloc_arena_span(
                 span_blocks,
@@ -192,9 +192,11 @@ impl Arena {
         // Place ObjectHeader immediately preceding the aligned payload.
         let payload_offset = HEADER_SIZE.max(eff_align);
         let payload_size = total_size.saturating_sub(HEADER_SIZE);
-        let alloc_bytes = payload_offset
-            .checked_add(align_granule(payload_size.max(HEADER_SIZE)))
-            .ok_or(Error::OutOfMemory)?;
+        let Some(alloc_bytes) =
+            payload_offset.checked_add(align_granule(payload_size.max(HEADER_SIZE)))
+        else {
+            return Err(Error::OutOfMemory);
+        };
         let layout =
             Layout::from_size_align(alloc_bytes, eff_align).map_err(|_| Error::OutOfMemory)?;
         // SAFETY: non-zero aligned layout.

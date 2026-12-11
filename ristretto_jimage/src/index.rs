@@ -117,13 +117,15 @@ impl Index {
             return Err(InvalidIndex(index));
         }
         let redirect_offset = header.redirect_offset();
-        let byte_offset = index.checked_mul(KEY_SIZE).ok_or(InvalidIndex(index))?;
-        let offset_index = redirect_offset
-            .checked_add(byte_offset)
-            .ok_or(InvalidIndex(index))?;
-        let end = offset_index
-            .checked_add(KEY_SIZE)
-            .ok_or(InvalidIndex(offset_index))?;
+        let Some(byte_offset) = index.checked_mul(KEY_SIZE) else {
+            return Err(InvalidIndex(index));
+        };
+        let Some(offset_index) = redirect_offset.checked_add(byte_offset) else {
+            return Err(InvalidIndex(index));
+        };
+        let Some(end) = offset_index.checked_add(KEY_SIZE) else {
+            return Err(InvalidIndex(offset_index));
+        };
         let byte_source = image.byte_source();
         let offset_bytes = byte_source.get_bytes(offset_index..end)?;
         Ok(T::read_i32(&offset_bytes))
@@ -187,13 +189,15 @@ impl Index {
             return Err(InvalidIndex(index));
         }
         let attribute_offset = header.attribute_offsets();
-        let byte_offset = index.checked_mul(KEY_SIZE).ok_or(InvalidIndex(index))?;
-        let attribute_offset_index = attribute_offset
-            .checked_add(byte_offset)
-            .ok_or(InvalidIndex(index))?;
-        let end = attribute_offset_index
-            .checked_add(KEY_SIZE)
-            .ok_or(InvalidIndex(attribute_offset_index))?;
+        let Some(byte_offset) = index.checked_mul(KEY_SIZE) else {
+            return Err(InvalidIndex(index));
+        };
+        let Some(attribute_offset_index) = attribute_offset.checked_add(byte_offset) else {
+            return Err(InvalidIndex(index));
+        };
+        let Some(end) = attribute_offset_index.checked_add(KEY_SIZE) else {
+            return Err(InvalidIndex(attribute_offset_index));
+        };
         let byte_source = image.byte_source();
         let attribute_offset_bytes = byte_source.get_bytes(attribute_offset_index..end)?;
         let attribute_index = usize::try_from(T::read_u32(&attribute_offset_bytes))?;
@@ -210,9 +214,9 @@ impl Index {
         let byte_source = image.byte_source();
         let header = image.header();
         let attribute_data_offset = header.attribute_data_offset();
-        let offset = attribute_data_offset
-            .checked_add(attribute_offset)
-            .ok_or(InvalidIndex(attribute_offset))?;
+        let Some(offset) = attribute_data_offset.checked_add(attribute_offset) else {
+            return Err(InvalidIndex(attribute_offset));
+        };
         let limit = header.strings_offset().min(byte_source.len()?);
         Attributes::from_bytes(byte_source, offset, limit)
     }
@@ -233,9 +237,9 @@ impl Index {
     pub(crate) fn get_string(image: &'_ Image, index: usize) -> Result<Cow<'_, str>> {
         let header = image.header();
         let strings_offset = header.strings_offset();
-        let string_offset = strings_offset
-            .checked_add(index)
-            .ok_or(InvalidIndex(index))?;
+        let Some(string_offset) = strings_offset.checked_add(index) else {
+            return Err(InvalidIndex(index));
+        };
         let byte_source = image.byte_source();
         let bytes = byte_source.get_bytes_to_null(string_offset)?;
 
@@ -271,13 +275,17 @@ impl Index {
 
         if attributes.compressed_size() == 0 {
             let length = attributes.uncompressed_size();
-            let end = offset.checked_add(length).ok_or(InvalidIndex(offset))?;
+            let Some(end) = offset.checked_add(length) else {
+                return Err(InvalidIndex(offset));
+            };
             let bytes = byte_source.get_bytes(offset..end)?;
             return Ok(bytes);
         }
 
         let length = attributes.compressed_size();
-        let end = offset.checked_add(length).ok_or(InvalidIndex(offset))?;
+        let Some(end) = offset.checked_add(length) else {
+            return Err(InvalidIndex(offset));
+        };
         let compressed_bytes = byte_source.get_bytes(offset..end)?;
         let decompressed = compression::decompress_resource(
             image.endian(),

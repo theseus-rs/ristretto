@@ -66,10 +66,10 @@ impl Memory {
     pub async fn read_class_bytes<S: AsRef<str>>(&self, name: S) -> Result<Vec<u8>> {
         let name = normalize_class_name(name.as_ref());
         let classes = self.classes.read().await;
-        classes
-            .get(&name)
-            .map(|memory_class| memory_class.bytes.clone())
-            .ok_or(ClassNotFound(name))
+        let Some(memory_class) = classes.get(&name) else {
+            return Err(ClassNotFound(name));
+        };
+        Ok(memory_class.bytes.clone())
     }
 
     /// Read a class from memory.
@@ -80,10 +80,10 @@ impl Memory {
     pub async fn read_class<S: AsRef<str>>(&self, name: S) -> Result<ClassFile<'static>> {
         let name = normalize_class_name(name.as_ref());
         let classes = self.classes.read().await;
-        classes
-            .get(&name)
-            .map(|memory_class| memory_class.class_file.clone())
-            .ok_or(ClassNotFound(name))
+        let Some(memory_class) = classes.get(&name) else {
+            return Err(ClassNotFound(name));
+        };
+        Ok(memory_class.class_file.clone())
     }
 
     /// Read a class resource from memory.

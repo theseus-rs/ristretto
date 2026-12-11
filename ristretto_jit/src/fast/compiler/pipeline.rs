@@ -845,7 +845,9 @@ fn compile_to_ir_and_code(
         prev
     };
 
-    let block_zero = *blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
+    let Some(&block_zero) = blocks.get(&0) else {
+        return Err(InvalidBlockAddress(0));
+    };
     let sync_monitor_obj = if is_synchronized {
         // Root all incoming reference parameters before potentially blocking on a contended
         // monitor so concurrent GC never collects live arguments during acquisition.
@@ -1017,9 +1019,9 @@ fn compile_to_ir_and_code(
                 continue;
             }
             let handler_pc = usize::from(entry.handler_pc);
-            let handler_block = *blocks
-                .get(&handler_pc)
-                .ok_or(InvalidBlockAddress(handler_pc))?;
+            let Some(&handler_block) = blocks.get(&handler_pc) else {
+                return Err(InvalidBlockAddress(handler_pc));
+            };
             if entry.catch_type == 0 {
                 shadow.spill(&mut builder, &locals, &[], &[], disp.bci)?;
                 let call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);

@@ -44,12 +44,12 @@ pub async fn create<T: Thread + 'static>(
     let (is_virtual, name, carrier_thread, thread_status, park_blocker) = {
         let obj = target.as_object_ref()?;
         let is_virtual = obj.class().name() == "java/lang/VirtualThread";
-        let name = obj.value("name").unwrap_or(Value::Object(None));
-        let park_blocker = obj.value("parkBlocker").unwrap_or(Value::Object(None));
+        let name = obj.value("name").unwrap_or_else(|_| Value::null());
+        let park_blocker = obj.value("parkBlocker").unwrap_or_else(|_| Value::null());
         if is_virtual {
             let vt_state = obj.value("state").and_then(|v| v.as_i32()).unwrap_or(0);
             let status = virtual_thread_status(vt_state);
-            let carrier = obj.value("carrierThread").unwrap_or(Value::Object(None));
+            let carrier = obj.value("carrierThread").unwrap_or_else(|_| Value::null());
             (true, name, carrier, status, park_blocker)
         } else {
             let eetop = obj.value("eetop").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -97,7 +97,7 @@ pub async fn create<T: Thread + 'static>(
     {
         blocker_obj
             .value("exclusiveOwnerThread")
-            .unwrap_or(Value::Object(None))
+            .unwrap_or_else(|_| Value::null())
     } else {
         Value::Object(None)
     };

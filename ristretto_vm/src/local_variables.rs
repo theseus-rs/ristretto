@@ -325,10 +325,10 @@ impl LocalVariables {
     /// Zero-refcount read of a raw `FrameValue` slot.
     #[inline]
     pub(crate) fn get_frame_value(&self, index: usize) -> Result<FrameValue> {
-        self.locals
-            .get(index)
-            .copied()
-            .ok_or(InvalidLocalVariableIndex(index))
+        let Some(value) = self.locals.get(index).copied() else {
+            return Err(InvalidLocalVariableIndex(index));
+        };
+        Ok(value)
     }
 
     /// Zero-refcount read of a reference slot as a `Copy` [`HeapRef`].

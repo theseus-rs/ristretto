@@ -600,7 +600,9 @@ impl JlinkBuilder {
     /// Returns [`Error::MissingOutput`] if `--output` was not set, or [`Error::InvalidOption`]
     /// if a configured compression level is out of range.
     pub fn build(self) -> Result<JlinkOptions> {
-        let output = self.output.ok_or(Error::MissingOutput)?;
+        let Some(output) = self.output else {
+            return Err(Error::MissingOutput);
+        };
         if let Some(comp) = &self.plugins.compression
             && let Compression::Zip(level) = comp.compression
             && level > 9

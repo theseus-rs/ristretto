@@ -62,7 +62,7 @@ pub async fn append_to_class_loader_search_0<T: Thread + 'static>(
                 &[] as &[Value],
             )
             .await?
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
         if !sys_cl.is_null() {
             let sys_class = sys_cl.as_object_ref()?.class().clone();
             if let Some(method) = sys_class.method(

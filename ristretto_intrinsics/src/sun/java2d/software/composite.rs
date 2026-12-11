@@ -86,7 +86,7 @@ impl ClipRegion {
         if lox >= hix || loy >= hiy {
             return Ok(Self::empty());
         }
-        let bands_val = obj.value("bands").unwrap_or(Value::Object(None));
+        let bands_val = obj.value("bands").unwrap_or_else(|_| Value::null());
         if bands_val.is_null() {
             return Ok(Self {
                 lox,
@@ -386,7 +386,7 @@ impl Sg2dDrawContext {
         let obj = sg2d.as_object_ref()?;
         let comp_val = match explicit_comp {
             Some(c) if !c.is_null() => c.clone(),
-            _ => obj.value("composite").unwrap_or(Value::Object(None)),
+            _ => obj.value("composite").unwrap_or_else(|_| Value::null()),
         };
         let composite = CompositeOp::from_composite_value(&comp_val);
 
@@ -418,7 +418,7 @@ impl Sg2dDrawContext {
             .filter(|v| !v.is_null())
             .or_else(|| obj.value("clipRegion").ok().filter(|v| !v.is_null()))
             .or_else(|| obj.value("devClip").ok().filter(|v| !v.is_null()))
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
         let clip = ClipRegion::from_region_value(&clip_val)?;
         let lcd_contrast = obj
             .value("lcdTextContrast")

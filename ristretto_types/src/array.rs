@@ -95,7 +95,9 @@ pub async fn allocate_null_reference_array_in_async(
     class: Arc<Class>,
     length: usize,
 ) -> Result<Reference> {
-    let collector = gc.self_arc().ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let Some(collector) = gc.self_arc() else {
+        return Err(ristretto_gc::Error::OutOfMemory.into());
+    };
     let array = GcObject::try_new_reference_array_async(&collector, &class, length).await?;
     Ok(Reference::Flat(array))
 }
@@ -145,7 +147,9 @@ pub fn allocate_primitive_array_in(
     base_type: &BaseType,
     length: usize,
 ) -> Result<Reference> {
-    let collector = gc.self_arc().ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let Some(collector) = gc.self_arc() else {
+        return Err(ristretto_gc::Error::OutOfMemory.into());
+    };
     let array = GcObject::try_new_primitive_array(&collector, base_type, length)?;
     Ok(Reference::Flat(array))
 }
@@ -158,7 +162,9 @@ pub async fn allocate_primitive_array_in_async(
     base_type: &BaseType,
     length: usize,
 ) -> Result<Reference> {
-    let collector = gc.self_arc().ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let Some(collector) = gc.self_arc() else {
+        return Err(ristretto_gc::Error::OutOfMemory.into());
+    };
     let array = GcObject::try_new_primitive_array_async(&collector, base_type, length).await?;
     Ok(Reference::Flat(array))
 }

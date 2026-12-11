@@ -78,12 +78,12 @@ pub fn flat_array_alloc_size(len: usize, elem_size: usize) -> Result<(usize, u32
         return Err(crate::Error::ArrayLengthExceedsVmLimit);
     }
     let aux = u32::try_from(len).map_err(|_| ristretto_gc::Error::OutOfMemory)?;
-    let payload = len
-        .checked_mul(elem_size)
-        .ok_or(ristretto_gc::Error::OutOfMemory)?;
-    let raw = HEADER_SIZE
-        .checked_add(payload)
-        .ok_or(ristretto_gc::Error::OutOfMemory)?;
+    let Some(payload) = len.checked_mul(elem_size) else {
+        return Err(ristretto_gc::Error::OutOfMemory.into());
+    };
+    let Some(raw) = HEADER_SIZE.checked_add(payload) else {
+        return Err(ristretto_gc::Error::OutOfMemory.into());
+    };
     let aligned = align_granule(raw);
     if aligned < raw {
         return Err(ristretto_gc::Error::OutOfMemory.into());

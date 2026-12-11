@@ -158,7 +158,7 @@ pub fn create_object_from<T: Thread + 'static>(
     let vm = thread.vm()?;
     let value = AppleScriptRegistry::for_vm(&*vm)?
         .get(context)
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     Ok(Some(value))
 }
 

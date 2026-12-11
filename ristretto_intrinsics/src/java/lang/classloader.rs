@@ -156,13 +156,16 @@ async fn resolve_derivation_class<T: Thread + 'static>(
 }
 
 fn class_byte_range(offset: i32, length: i32, size: i32) -> Result<std::ops::Range<usize>> {
-    let end = offset
+    let Some(end) = offset
         .checked_add(length)
         .filter(|&end| offset >= 0 && length >= 0 && end <= size)
-        .ok_or(IndexOutOfBoundsException {
+    else {
+        return Err(IndexOutOfBoundsException {
             index: offset,
             size,
-        })?;
+        }
+        .into());
+    };
     Ok(usize::try_from(offset)?..usize::try_from(end)?)
 }
 
@@ -207,7 +210,7 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
                 .into_owned()
         };
         let loader_obj = match &upgraded_loader {
-            Some(loader) => loader.object().await.unwrap_or(Value::Object(None)),
+            Some(loader) => loader.object().await.unwrap_or_else(Value::null),
             None => Value::Object(None),
         };
         let module_obj = if *vm.java_class_file_version() >= ristretto_classfile::JAVA_9 {
@@ -216,9 +219,9 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
                 vm.module_system()
                     .get_module_for_package(pkg)
                     .or_else(|| vm.module_system().boot_unnamed_module())
-                    .unwrap_or(Value::Object(None))
+                    .unwrap_or_else(Value::null)
             } else if let Ok(obj) = loader_obj.as_object_ref() {
-                obj.value("unnamedModule").unwrap_or(Value::Object(None))
+                obj.value("unnamedModule").unwrap_or_else(|_| Value::null())
             } else {
                 Value::Object(None)
             }
@@ -742,7 +745,7 @@ pub async fn find_bootstrap_class<T: Thread + 'static>(
             vm.module_system()
                 .get_module_for_package(pkg)
                 .or_else(|| vm.module_system().boot_unnamed_module())
-                .unwrap_or(Value::Object(None))
+                .unwrap_or_else(Value::null)
         } else {
             Value::Object(None)
         };

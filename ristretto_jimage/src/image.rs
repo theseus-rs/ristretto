@@ -102,7 +102,9 @@ impl Image {
         let (endian, header) = {
             let bytes = byte_source.get_bytes(0..HEADER_SIZE)?;
             let header_bytes = bytes.as_ref();
-            let magic = header_bytes.get(..4).ok_or(Error::InvalidIndex(0))?;
+            let Some(magic) = header_bytes.get(..4) else {
+                return Err(Error::InvalidIndex(0));
+            };
             let endian = endian_from_magic(magic)?;
             let header = match endian {
                 Endian::Little => Header::from_bytes::<LittleEndian>(header_bytes)?,
@@ -110,7 +112,9 @@ impl Image {
             };
             (endian, header)
         };
-        let data_offset = header.checked_data_offset().ok_or(Error::InvalidIndex(0))?;
+        let Some(data_offset) = header.checked_data_offset() else {
+            return Err(Error::InvalidIndex(0));
+        };
         if data_offset > byte_source.len()? {
             return Err(Error::InvalidIndex(data_offset));
         }
@@ -225,15 +229,15 @@ impl Image {
             .get_bytes(self.header.strings_offset()..self.header.data_offset())?;
         let mut module_names = BTreeSet::new();
         for index in 0..self.header.table_length() {
-            let offset_index = index
-                .checked_mul(size_of::<u32>())
-                .ok_or(Error::InvalidIndex(index))?;
-            let offset_end = offset_index
-                .checked_add(size_of::<u32>())
-                .ok_or(Error::InvalidIndex(offset_index))?;
-            let offset_bytes = attribute_offsets
-                .get(offset_index..offset_end)
-                .ok_or(Error::InvalidIndex(offset_index))?;
+            let Some(offset_index) = index.checked_mul(size_of::<u32>()) else {
+                return Err(Error::InvalidIndex(index));
+            };
+            let Some(offset_end) = offset_index.checked_add(size_of::<u32>()) else {
+                return Err(Error::InvalidIndex(offset_index));
+            };
+            let Some(offset_bytes) = attribute_offsets.get(offset_index..offset_end) else {
+                return Err(Error::InvalidIndex(offset_index));
+            };
             let attribute_offset = usize::try_from(T::read_u32(offset_bytes))?;
             let attributes = Attributes::from_slice(&attribute_data, attribute_offset)?;
             if attributes.is_empty() {
@@ -395,15 +399,15 @@ impl Image {
             .min(self.header.table_length());
         let mut entries = Vec::with_capacity(capacity);
         for slot_index in 0..self.header.table_length() {
-            let offset_index = slot_index
-                .checked_mul(size_of::<u32>())
-                .ok_or(Error::InvalidIndex(slot_index))?;
-            let offset_end = offset_index
-                .checked_add(size_of::<u32>())
-                .ok_or(Error::InvalidIndex(offset_index))?;
-            let offset_bytes = attribute_offsets
-                .get(offset_index..offset_end)
-                .ok_or(Error::InvalidIndex(offset_index))?;
+            let Some(offset_index) = slot_index.checked_mul(size_of::<u32>()) else {
+                return Err(Error::InvalidIndex(slot_index));
+            };
+            let Some(offset_end) = offset_index.checked_add(size_of::<u32>()) else {
+                return Err(Error::InvalidIndex(offset_index));
+            };
+            let Some(offset_bytes) = attribute_offsets.get(offset_index..offset_end) else {
+                return Err(Error::InvalidIndex(offset_index));
+            };
             let attribute_offset = usize::try_from(T::read_u32(offset_bytes))?;
             let attributes = Attributes::from_slice(&attribute_data, attribute_offset)?;
             if attributes.is_empty() {
@@ -495,9 +499,16 @@ impl Image {
 }
 
 fn string_from_table(strings: &[u8], offset: usize) -> Result<&[u8]> {
-    let bytes = strings.get(offset..).ok_or(Error::InvalidIndex(offset))?;
-    let length = memchr::memchr(0, bytes).ok_or(Error::InvalidIndex(offset))?;
-    bytes.get(..length).ok_or(Error::InvalidIndex(offset))
+    let Some(bytes) = strings.get(offset..) else {
+        return Err(Error::InvalidIndex(offset));
+    };
+    let Some(length) = memchr::memchr(0, bytes) else {
+        return Err(Error::InvalidIndex(offset));
+    };
+    let Some(slice) = bytes.get(..length) else {
+        return Err(Error::InvalidIndex(offset));
+    };
+    Ok(slice)
 }
 
 fn optional_string_from_table(strings: &[u8], offset: usize) -> Result<std::borrow::Cow<'_, str>> {

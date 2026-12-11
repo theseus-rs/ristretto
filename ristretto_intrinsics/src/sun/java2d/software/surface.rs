@@ -189,7 +189,7 @@ impl SurfaceDesc {
                     let d = db.as_object_ref().ok()?;
                     d.value("data").ok()
                 })
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
             let data_offsets: Vec<usize> = obj
                 .value("dataOffsets")
                 .ok()

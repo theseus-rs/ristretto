@@ -228,8 +228,8 @@ pub(crate) async fn build_thread_stack_trace<T: Thread + 'static>(
         let (state, carrier_thread, cont) = {
             let obj = target_thread.as_object_ref()?;
             let state = obj.value("state").and_then(|v| v.as_i32()).unwrap_or(0);
-            let carrier = obj.value("carrierThread").unwrap_or(Value::Object(None));
-            let cont = obj.value("cont").unwrap_or(Value::Object(None));
+            let carrier = obj.value("carrierThread").unwrap_or_else(|_| Value::null());
+            let cont = obj.value("cont").unwrap_or_else(|_| Value::null());
             (state, carrier, cont)
         };
         // NEW (0) or TERMINATED (99) virtual threads have no stack trace.

@@ -777,7 +777,7 @@ impl Frame {
     ) -> Result<()> {
         if has_return_type {
             // An intrinsic returning `None` for a non-void method denotes a null reference (for example, `TimeZone.getSystemGMTOffsetID`, whose native contract already documents null as its "no fixed offset" result); pushing it keeps the caller's operand stack balanced.
-            let value = value.unwrap_or(Value::Object(None));
+            let value = value.unwrap_or_else(Value::null);
             state.stack.push(value)?;
         }
         self.instruction_index.store(

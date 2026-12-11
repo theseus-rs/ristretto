@@ -613,7 +613,7 @@ impl VM {
                     &[] as &[Value],
                 )
                 .await?
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
             if boot_layer.is_null() {
                 warn!("Boot layer is null, skipping registration");
                 return Ok(());
@@ -627,7 +627,7 @@ impl VM {
                     &[] as &[Value],
                 )
                 .await?
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
             let platform_loader = self
                 .invoke(
                     "jdk.internal.loader.ClassLoaders",
@@ -635,7 +635,7 @@ impl VM {
                     &[] as &[Value],
                 )
                 .await?
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
             let app_loader = self
                 .invoke(
                     "jdk.internal.loader.ClassLoaders",
@@ -643,7 +643,7 @@ impl VM {
                     &[] as &[Value],
                 )
                 .await?
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
 
             debug!(
                 "Registering boot layer with loaders: boot={}, platform={}, app={}",
@@ -717,7 +717,7 @@ impl VM {
                 &[] as &[Value],
             )
             .await?
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
 
         if boot_catalog.is_null() {
             return Ok(());
@@ -747,7 +747,7 @@ impl VM {
                     &[boot_layer.clone(), name_str],
                 )
                 .await?
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
 
             if !module_opt.is_null() {
                 let module_val = self
@@ -757,7 +757,7 @@ impl VM {
                         &[module_opt, Value::Object(None)],
                     )
                     .await?
-                    .unwrap_or(Value::Object(None));
+                    .unwrap_or_else(Value::null);
 
                 if !module_val.is_null()
                     && let Err(error) = self

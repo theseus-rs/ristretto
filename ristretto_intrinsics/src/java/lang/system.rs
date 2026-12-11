@@ -407,7 +407,7 @@ pub fn arraycopy<T: Thread + 'static>(
             let elem = source
                 .as_ref_array()?
                 .get(source_position + i)
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
             if let Value::Object(Some(obj_ref)) = elem
                 && !is_element_assignable_to_component(&dst_class, &obj_ref)?
             {

@@ -199,7 +199,7 @@ pub async fn get_configuration<T: Thread + 'static>(
     let class = get_class(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let val = class
         .static_value("eventConfiguration")
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(|_| Value::null());
     Ok(Some(val))
 }
 
@@ -217,7 +217,7 @@ pub async fn get_handler<T: Thread + 'static>(
     let class = get_class(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let val = class
         .static_value("eventHandler")
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(|_| Value::null());
     Ok(Some(val))
 }
 

@@ -35,7 +35,7 @@ fn do_draw_glyph_list_impl<T: Thread + 'static>(
             .ok()
             .and_then(|v| v.as_i32().ok())
             .unwrap_or(0);
-        let images = obj.value("images").unwrap_or(Value::Object(None));
+        let images = obj.value("images").unwrap_or_else(|_| Value::null());
         (len, images)
     };
     if len > 0 && !images_val.is_null() {

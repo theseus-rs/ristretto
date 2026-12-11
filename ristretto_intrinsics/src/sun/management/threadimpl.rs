@@ -104,7 +104,7 @@ fn read_park_blocker_and_owner(java_thread: &Value) -> (Value, Value) {
         .ok()
         .and_then(|b| b.value("exclusiveOwnerThread").ok())
         .filter(|v| !v.is_null())
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     (blocker, owner)
 }
 
@@ -230,7 +230,7 @@ async fn build_thread_info<T: Thread + 'static>(
                     .find(|e| e.logical_id == owner_lid)
                     .map(|e| e.java_thread.clone())
             })
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
         (waiting.lock_object, owner_obj)
     } else if (state & 0x0030) != 0 {
         read_park_blocker_and_owner(&entry.java_thread)

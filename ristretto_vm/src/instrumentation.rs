@@ -91,7 +91,7 @@ pub(crate) async fn append_to_java_app_class_loader(thread: &Thread, jar_path: &
             &[] as &[Value],
         )
         .await?
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     if sys_cl.is_null() {
         return Ok(());
     }
@@ -235,7 +235,7 @@ impl Thread {
                 .module_system()
                 .get_module_for_package(package)
                 .or_else(|| vm.module_system().boot_unnamed_module())
-                .unwrap_or(Value::Object(None));
+                .unwrap_or_else(Value::null);
         }
         if let Ok(obj) = loader_obj.as_object_ref()
             && let Ok(unnamed) = obj.value("unnamedModule")
@@ -505,8 +505,8 @@ impl Thread {
         let mirror = class.to_object(self).await?;
         let (class_loader, module, protection_domain) = {
             let obj = mirror.as_object_ref()?;
-            let cl = obj.value("classLoader").unwrap_or(Value::Object(None));
-            let module = obj.value("module").unwrap_or(Value::Object(None));
+            let cl = obj.value("classLoader").unwrap_or_else(|_| Value::null());
+            let module = obj.value("module").unwrap_or_else(|_| Value::null());
             (cl, module, Value::Object(None))
         };
         Ok((mirror, class_loader, module, protection_domain))

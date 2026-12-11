@@ -283,9 +283,10 @@ impl ImageWriter {
             )?;
             locations.push(record);
             resource_paths.push(entry.path.clone());
-            data_offset = data_offset
-                .checked_add(stored_bytes.len())
-                .ok_or(Error::InvalidIndex(data_offset))?;
+            let Some(next_data_offset) = data_offset.checked_add(stored_bytes.len()) else {
+                return Err(Error::InvalidIndex(data_offset));
+            };
+            data_offset = next_data_offset;
             data_blobs.push(stored_bytes);
         }
 
@@ -310,7 +311,9 @@ impl ImageWriter {
 
         for (slot, maybe_idx) in order.iter().enumerate() {
             if let Some(&loc_idx) = maybe_idx.as_ref() {
-                let loc = locations.get(loc_idx).ok_or(Error::InvalidIndex(loc_idx))?;
+                let Some(loc) = locations.get(loc_idx) else {
+                    return Err(Error::InvalidIndex(loc_idx));
+                };
                 let loc_offset = u32::try_from(locations_bytes.len())?;
                 if let Some(cell) = attribute_offsets.get_mut(slot) {
                     *cell = loc_offset;
@@ -589,9 +592,9 @@ fn place_collided_bucket(
     loop {
         let mut collided = false;
         for &entry_idx in items {
-            let loc = locations
-                .get(entry_idx)
-                .ok_or(Error::InvalidIndex(entry_idx))?;
+            let Some(loc) = locations.get(entry_idx) else {
+                return Err(Error::InvalidIndex(entry_idx));
+            };
             let seed_u32 = u32::try_from(seed)?;
             let slot = usize::try_from(hash_str(&loc.full_name, seed_u32))? % table_len;
             if order.get(slot).and_then(|v| *v).is_some() {
@@ -825,9 +828,10 @@ fn add_node_locations(
             }
             let size = references.len() * 8;
             locations.push(LocationRecord::new(path, strings, *offset, 0, size)?);
-            *offset = offset
-                .checked_add(size)
-                .ok_or(Error::InvalidIndex(*offset))?;
+            let Some(next_offset) = offset.checked_add(size) else {
+                return Err(Error::InvalidIndex(*offset));
+            };
+            *offset = next_offset;
         }
         TreeNode::Directory { path, children } => {
             for child in children.values() {
@@ -835,9 +839,10 @@ fn add_node_locations(
             }
             let size = children.len() * 4;
             locations.push(LocationRecord::new(path, strings, *offset, 0, size)?);
-            *offset = offset
-                .checked_add(size)
-                .ok_or(Error::InvalidIndex(*offset))?;
+            let Some(next_offset) = offset.checked_add(size) else {
+                return Err(Error::InvalidIndex(*offset));
+            };
+            *offset = next_offset;
         }
         TreeNode::Resource { .. } => {}
     }

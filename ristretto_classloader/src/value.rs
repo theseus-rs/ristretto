@@ -37,6 +37,16 @@ pub enum Value {
 }
 
 impl Value {
+    /// Returns a JVM `null` object reference value (`Value::Object(None)`).
+    ///
+    /// Prefer `.unwrap_or_else(Value::null)` over `.unwrap_or(Value::Object(None))` so callers do
+    /// not eagerly construct and drop a [`Value`] on the `Some` path.
+    #[inline]
+    #[must_use]
+    pub const fn null() -> Self {
+        Self::Object(None)
+    }
+
     /// Creates a new flat Immix-backed Java object value (panics only on OOM).
     ///
     /// # Panics
@@ -76,9 +86,10 @@ impl Value {
         collector: &Arc<GarbageCollector>,
         reference: Option<Reference>,
     ) -> Result<Self> {
-        reference.map_or(Ok(Self::Object(None)), |reference| {
-            Self::try_new_object(collector, reference)
-        })
+        match reference {
+            Some(reference) => Self::try_new_object(collector, reference),
+            None => Ok(Self::Object(None)),
+        }
     }
 
     /// Fallibly publishes a Java instance into flat Immix storage (zero-copy if already flat).

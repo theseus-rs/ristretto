@@ -167,7 +167,7 @@ pub(crate) async fn invoke_jni_native_method(
             None => class.to_object(thread.as_ref()).await?,
         }
     } else {
-        parameters.first().cloned().unwrap_or(Value::Object(None))
+        parameters.first().cloned().unwrap_or_else(Value::null)
     };
 
     let env_guard = vm.jni_runtime().enter_native_call(Arc::clone(thread));
@@ -182,7 +182,7 @@ pub(crate) async fn invoke_jni_native_method(
         let value = parameters
             .get(param_offset + idx)
             .cloned()
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
         args.push(marshal_arg(&env_guard, param_type, &value)?);
     }
 

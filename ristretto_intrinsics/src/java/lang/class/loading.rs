@@ -336,9 +336,10 @@ pub async fn for_name_0<T: Thread + 'static>(
             None => false,
         };
 
-        let is_platform_or_ext = loader_class
-            .as_ref()
-            .map_or(Ok(false), is_platform_or_ext_class_loader)?;
+        let is_platform_or_ext = match &loader_class {
+            Some(class) => is_platform_or_ext_class_loader(class)?,
+            None => false,
+        };
 
         match load_result {
             Ok(_) if is_builtin => {

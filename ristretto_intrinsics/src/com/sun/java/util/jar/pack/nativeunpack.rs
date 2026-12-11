@@ -309,7 +309,7 @@ pub fn finish<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let receiver = parameters.pop().unwrap_or(Value::Object(None));
+    let receiver = parameters.pop().unwrap_or_else(|_| Value::null());
     let key = receiver_key(&receiver);
     let consumed = state(thread.as_ref())?
         .contexts
@@ -334,7 +334,7 @@ pub async fn get_next_file<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let parts = parameters.pop()?;
-    let receiver = parameters.pop().unwrap_or(Value::Object(None));
+    let receiver = parameters.pop().unwrap_or_else(|_| Value::null());
     let entry = state(thread.as_ref())?
         .contexts
         .lock()
@@ -358,13 +358,14 @@ pub async fn get_next_file<T: Thread + 'static>(
     let data = wrap_byte_buffer(&thread, entry.data).await?;
     let int_parts = {
         let (_class, values) = parts.as_class_vec_ref()?;
-        values
-            .first()
-            .cloned()
-            .ok_or(JavaError::ArrayIndexOutOfBoundsException {
+        let Some(first) = values.first().cloned() else {
+            return Err(JavaError::ArrayIndexOutOfBoundsException {
                 index: 0,
                 length: 0,
-            })?
+            }
+            .into());
+        };
+        first
     };
     {
         let mut values = int_parts.as_int_vec_mut()?;
@@ -407,7 +408,7 @@ pub async fn get_option<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let property = parameters.pop()?;
-    let receiver = parameters.pop().unwrap_or(Value::Object(None));
+    let receiver = parameters.pop().unwrap_or_else(|_| Value::null());
     if property.is_null() {
         return Ok(Some(Value::Object(None)));
     }
@@ -457,7 +458,7 @@ pub fn set_option<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let value = parameters.pop()?;
     let property = parameters.pop()?;
-    let receiver = parameters.pop().unwrap_or(Value::Object(None));
+    let receiver = parameters.pop().unwrap_or_else(|_| Value::null());
     if property.is_null() || value.is_null() {
         return Ok(Some(Value::from(false)));
     }
@@ -492,7 +493,7 @@ pub async fn start<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let offset = usize::try_from(parameters.pop_long()?)?;
     let buffer = parameters.pop()?;
-    let receiver = parameters.pop().unwrap_or(Value::Object(None));
+    let receiver = parameters.pop().unwrap_or_else(|_| Value::null());
     let mut packed = if buffer.is_null() {
         input_stream_bytes(&thread, &receiver).await?
     } else {

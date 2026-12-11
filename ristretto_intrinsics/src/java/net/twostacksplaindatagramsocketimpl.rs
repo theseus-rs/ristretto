@@ -237,7 +237,11 @@ async fn receive<T: Thread + 'static>(
     let fd = get_impl_fd(&this)?;
     let timeout = datagram_ops::implementation_timeout_millis(&this)?;
     let port = datagram_ops::receive_packet(&thread, fd, &packet, timeout, peek).await?;
-    Ok(peek.then_some(Value::Int(port)))
+    if peek {
+        Ok(Some(Value::Int(port)))
+    } else {
+        Ok(None)
+    }
 }
 
 #[intrinsic_method(

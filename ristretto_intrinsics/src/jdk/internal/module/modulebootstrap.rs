@@ -85,7 +85,7 @@ async fn create_populated_layer<T: Thread + 'static>(
             &[] as &[Value],
         )
         .await?
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
 
     // Create Java ModuleDescriptor objects via direct field construction
     let mut java_descriptors: HashMap<String, Value> = HashMap::new();
@@ -756,7 +756,7 @@ async fn create_file_uri<T: Thread + 'static>(thread: &Arc<T>, path_str: &str) -
     let uri = thread
         .invoke("java.io.File", "toURI()Ljava/net/URI;", &[file_obj])
         .await?
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     Ok(uri)
 }
 
@@ -1199,7 +1199,7 @@ async fn create_module_descriptor_direct<T: Thread + 'static>(
             if let Some(v) = &parsed {
                 version_cache.insert(ver_string, v.clone());
             }
-            parsed.unwrap_or(Value::Object(None))
+            parsed.unwrap_or_else(Value::null)
         };
         if !version_obj.is_null()
             && let Err(e) = md_object.set_value_unchecked("version", version_obj)
@@ -1272,7 +1272,7 @@ async fn create_requires_direct<T: Thread + 'static>(
             if let Some(v) = &parsed {
                 version_cache.insert(ver_string, v.clone());
             }
-            parsed.unwrap_or(Value::Object(None))
+            parsed.unwrap_or_else(Value::null)
         };
         if !version_obj.is_null()
             && let Err(e) = obj.set_value_unchecked("compiledVersion", version_obj)

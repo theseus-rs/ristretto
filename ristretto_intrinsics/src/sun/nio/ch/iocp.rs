@@ -505,9 +505,9 @@ pub async fn get_queued_completion_status<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let status = parameters
-        .pop_reference()?
-        .ok_or(JavaError::NullPointerException(None))?;
+    let Some(status) = parameters.pop_reference()? else {
+        return Err(JavaError::NullPointerException(None).into());
+    };
     let completion_port = parameters.pop_long()?;
     let port = state(thread.vm()?.as_ref())?
         .port(completion_port)

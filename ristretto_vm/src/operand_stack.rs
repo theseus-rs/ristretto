@@ -142,12 +142,12 @@ impl OperandStack {
 
     /// Materialize the last `count` operands as rooted `Value`s (cold slow-path calls/monitors/JIT).
     pub(crate) fn last_values(&self, count: usize) -> Result<Vec<Value>> {
-        let start = self
-            .stack
-            .len()
-            .checked_sub(count)
-            .ok_or(OperandStackUnderflow)?;
-        let slice = self.stack.get(start..).ok_or(OperandStackUnderflow)?;
+        let Some(start) = self.stack.len().checked_sub(count) else {
+            return Err(OperandStackUnderflow);
+        };
+        let Some(slice) = self.stack.get(start..) else {
+            return Err(OperandStackUnderflow);
+        };
         let mut values = Vec::with_capacity(slice.len());
         for (offset, &fv) in slice.iter().enumerate() {
             values.push(fv.into_value(self.gc.as_ref(), self.pinned_ref(start + offset).cloned()));
@@ -162,21 +162,17 @@ impl OperandStack {
         count: usize,
     ) -> Result<std::vec::Drain<'_, FrameValue>> {
         debug_assert!(self.pinned.is_none());
-        let start = self
-            .stack
-            .len()
-            .checked_sub(count)
-            .ok_or(OperandStackUnderflow)?;
+        let Some(start) = self.stack.len().checked_sub(count) else {
+            return Err(OperandStackUnderflow);
+        };
         Ok(self.stack.drain(start..))
     }
 
     /// Move call arguments into rooted `Value`s.
     pub(crate) fn drain_values(&mut self, count: usize) -> Result<std::vec::IntoIter<Value>> {
-        let start = self
-            .stack
-            .len()
-            .checked_sub(count)
-            .ok_or(OperandStackUnderflow)?;
+        let Some(start) = self.stack.len().checked_sub(count) else {
+            return Err(OperandStackUnderflow);
+        };
         let mut values = Vec::with_capacity(count);
         if let Some(pinned) = &mut self.pinned {
             for (fv, pin) in self.stack.drain(start..).zip(pinned.drain(start..)) {
@@ -211,11 +207,15 @@ impl OperandStack {
     /// Zero-refcount peek at an operand by its depth from the top (0 = top).
     #[inline]
     pub(crate) fn peek_frame_at(&self, depth: usize) -> Result<FrameValue> {
-        self.stack
+        let Some(value) = self
+            .stack
             .len()
             .checked_sub(depth + 1)
             .and_then(|index| self.stack.get(index).copied())
-            .ok_or(OperandStackUnderflow)
+        else {
+            return Err(OperandStackUnderflow);
+        };
+        Ok(value)
     }
 
     /// Discard the top `count` entries after validated peek-based sync fast paths.

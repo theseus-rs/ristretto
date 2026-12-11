@@ -136,10 +136,9 @@ pub fn handle_ldc(frame: &mut Frame, class_file: &ClassFile<'_>, index: u16) -> 
 }
 
 pub(crate) fn ldc_type(class_file: &ClassFile<'_>, index: u16) -> Result<VerificationType> {
-    let constant = class_file
-        .constant_pool
-        .get(index)
-        .ok_or(VerifyError::InvalidConstantPoolIndex(index))?;
+    let Some(constant) = class_file.constant_pool.get(index) else {
+        return Err(VerifyError::InvalidConstantPoolIndex(index));
+    };
 
     match constant {
         Constant::Integer(_) => Ok(VerificationType::Integer),
@@ -187,10 +186,9 @@ pub fn handle_ldc2_w(frame: &mut Frame, class_file: &ClassFile<'_>, index: u16) 
 }
 
 pub(crate) fn ldc2_w_type(class_file: &ClassFile<'_>, index: u16) -> Result<VerificationType> {
-    let constant = class_file
-        .constant_pool
-        .get(index)
-        .ok_or(VerifyError::InvalidConstantPoolIndex(index))?;
+    let Some(constant) = class_file.constant_pool.get(index) else {
+        return Err(VerifyError::InvalidConstantPoolIndex(index));
+    };
 
     match constant {
         Constant::Long(_) => Ok(VerificationType::Long),
