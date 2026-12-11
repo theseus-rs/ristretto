@@ -22,6 +22,20 @@ pub(crate) fn verify(
     attribute: &Attribute,
     previous: &[Attribute],
 ) -> Result<()> {
+    verify_with_mode(
+        class_file,
+        attribute,
+        previous,
+        super::attributes::AttributeVerificationMode::Strict,
+    )
+}
+
+pub(crate) fn verify_with_mode(
+    class_file: &ClassFile<'_>,
+    attribute: &Attribute,
+    previous: &[Attribute],
+    mode: super::attributes::AttributeVerificationMode,
+) -> Result<()> {
     let has_nest_host = previous
         .iter()
         .any(|a| matches!(a, Attribute::NestHost { .. }));
@@ -49,7 +63,7 @@ pub(crate) fn verify(
             }
 
             // Verify host_class_index points to a valid CONSTANT_Class_info
-            verify_class_index(class_file, *host_class_index)?;
+            verify_class_index(class_file, *host_class_index, mode)?;
         }
         Attribute::NestMembers { class_indexes, .. } => {
             if has_nest_members {
@@ -69,7 +83,7 @@ pub(crate) fn verify(
 
             // Verify each class index
             for &class_index in class_indexes {
-                verify_class_index(class_file, class_index)?;
+                verify_class_index(class_file, class_index, mode)?;
             }
         }
         _ => {}
@@ -79,8 +93,22 @@ pub(crate) fn verify(
 }
 
 /// Verify that an index points to a valid `CONSTANT_Class_info` entry.
-fn verify_class_index(class_file: &ClassFile<'_>, index: u16) -> Result<()> {
-    super::format::verify_non_array_class(class_file, index)
+///
+/// Strict verification (`ClassFile::verify()`) rejects array class names per JVMS §4.7.28/§4.7.29,
+/// while runtime verification defers non-array validation to lazy nest resolution matching `HotSpot`.
+fn verify_class_index(
+    class_file: &ClassFile<'_>,
+    index: u16,
+    mode: super::attributes::AttributeVerificationMode,
+) -> Result<()> {
+    if mode == super::attributes::AttributeVerificationMode::Strict {
+        return super::format::verify_non_array_class(class_file, index);
+    }
+    match class_file.constant_pool.get(index) {
+        Some(crate::Constant::Class(_)) => Ok(()),
+        Some(_) => Err(crate::verifiers::error::VerifyError::InvalidConstantPoolIndexType(index)),
+        None => Err(crate::verifiers::error::VerifyError::InvalidConstantPoolIndex(index)),
+    }
 }
 
 #[cfg(test)]

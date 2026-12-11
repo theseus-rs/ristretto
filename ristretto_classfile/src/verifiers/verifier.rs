@@ -16,10 +16,13 @@ use crate::verifiers::{
 /// # Errors
 /// Returns `VerificationError` if the class file is invalid.
 pub(crate) fn verify(class_file: &ClassFile<'_>) -> Result<()> {
-    verify_impl(class_file, drop)
+    verify_impl(class_file, drop, false)
 }
 
 /// Verify class-file format constraints (JVMS §4.8) without running bytecode static/dataflow checks.
+///
+/// Defers constant-pool validation of reflective annotation and `MethodParameters` attributes so
+/// `ClassLoader.defineClass` matches `HotSpot`'s lazy reflection error behavior.
 ///
 /// # Errors
 /// Returns `VerificationError` if the class file format is invalid.
@@ -30,29 +33,39 @@ pub(crate) fn verify_format(class_file: &ClassFile<'_>) -> Result<()> {
     verify_super_class(class_file)?;
     interfaces::verify(class_file)?;
     super::format::verify_class_header(class_file)?;
-    fields::verify(class_file)?;
+    fields::verify_runtime(class_file)?;
     methods::verify_format(class_file)?;
-    attributes::verify(class_file, &class_file.attributes, AttributeContext::Class)?;
+    attributes::verify_runtime(class_file, &class_file.attributes, AttributeContext::Class)?;
     Ok(())
 }
 
 /// Structural verification returns method boundaries for the bytecode verifier to consume.
 pub(crate) fn verify_with_code_info(class_file: &ClassFile<'_>) -> Result<Vec<VerifiedMethod>> {
     let mut verified = Vec::with_capacity(class_file.methods.len());
-    verify_impl(class_file, |method| verified.push(method))?;
+    verify_impl(class_file, |method| verified.push(method), true)?;
     Ok(verified)
 }
 
-fn verify_impl(class_file: &ClassFile<'_>, on_method: impl FnMut(VerifiedMethod)) -> Result<()> {
+fn verify_impl(
+    class_file: &ClassFile<'_>,
+    on_method: impl FnMut(VerifiedMethod),
+    runtime_lazy_attributes: bool,
+) -> Result<()> {
     constant_pool::verify(class_file)?;
     class_access_flags::verify(class_file)?;
     verify_this_class(class_file)?;
     verify_super_class(class_file)?;
     interfaces::verify(class_file)?;
     super::format::verify_class_header(class_file)?;
-    fields::verify(class_file)?;
-    methods::verify(class_file, on_method)?;
-    attributes::verify(class_file, &class_file.attributes, AttributeContext::Class)?;
+    if runtime_lazy_attributes {
+        fields::verify_runtime(class_file)?;
+        methods::verify_runtime(class_file, on_method)?;
+        attributes::verify_runtime(class_file, &class_file.attributes, AttributeContext::Class)?;
+    } else {
+        fields::verify(class_file)?;
+        methods::verify(class_file, on_method)?;
+        attributes::verify(class_file, &class_file.attributes, AttributeContext::Class)?;
+    }
     Ok(())
 }
 

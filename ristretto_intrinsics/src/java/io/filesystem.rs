@@ -567,7 +567,9 @@ pub async fn set_permission<T: Thread + 'static>(
 
     #[cfg(target_family = "unix")]
     {
-        let metadata = async_fs::metadata(&path).await?;
+        let Ok(metadata) = async_fs::metadata(&path).await else {
+            return Ok(Some(Value::from(false)));
+        };
         let mut permissions = metadata.permissions();
         let mut mode = permissions.mode();
 
@@ -606,7 +608,9 @@ pub async fn set_permission<T: Thread + 'static>(
     #[cfg(not(target_family = "unix"))]
     {
         let _ = owner_only;
-        let metadata = async_fs::metadata(&path).await?;
+        let Ok(metadata) = async_fs::metadata(&path).await else {
+            return Ok(Some(Value::from(false)));
+        };
         let mut permissions = metadata.permissions();
         modified = match access {
             access if access == FileAccessMode::WRITE.bits() => {
@@ -639,7 +643,9 @@ pub async fn set_read_only<T: Thread + 'static>(
         file.value("path")?.as_string()?
     };
     let path = resolve_path(&thread, path)?;
-    let metadata = async_fs::metadata(&path).await?;
+    let Ok(metadata) = async_fs::metadata(&path).await else {
+        return Ok(Some(Value::from(false)));
+    };
     let mut permissions = metadata.permissions();
     permissions.set_readonly(true);
     let modified = async_fs::set_permissions(&path, permissions).await.is_ok();

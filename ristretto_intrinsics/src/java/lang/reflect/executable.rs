@@ -51,11 +51,19 @@ pub async fn get_parameters_0<T: Thread + 'static>(
             let mut result_params = Vec::new();
 
             for (index, param) in method_parameters.iter().enumerate() {
-                // Get parameter name from constant pool (if name_index is non-zero)
+                // Get parameter name from constant pool (if name_index is non-zero).
+                // Per HotSpot JVM_GetMethodParameters and Executable.parameterData(), an invalid
+                // constant-pool index or wrong tag throws IllegalArgumentException, which
+                // Executable converts to MalformedParametersException.
                 let name_value = if param.name_index == 0 {
                     Value::Object(None)
                 } else {
-                    let name = constant_pool.try_get_utf8(param.name_index)?;
+                    let name = constant_pool.try_get_utf8(param.name_index).map_err(|_| {
+                        ristretto_types::JavaError::IllegalArgumentException(format!(
+                            "Invalid constant pool index {} in MethodParameters",
+                            param.name_index
+                        ))
+                    })?;
                     name.to_object(&thread).await?
                 };
 

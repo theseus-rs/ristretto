@@ -27,6 +27,20 @@ pub(crate) fn verify(
     attribute: &Attribute,
     previous: &[Attribute],
 ) -> Result<()> {
+    verify_with_mode(
+        class_file,
+        attribute,
+        previous,
+        super::attributes::AttributeVerificationMode::Strict,
+    )
+}
+
+pub(crate) fn verify_with_mode(
+    class_file: &ClassFile<'_>,
+    attribute: &Attribute,
+    previous: &[Attribute],
+    mode: super::attributes::AttributeVerificationMode,
+) -> Result<()> {
     let has_record = previous
         .iter()
         .any(|a| matches!(a, Attribute::Record { .. }));
@@ -81,7 +95,7 @@ pub(crate) fn verify(
             }
 
             // Recursively verify component attributes
-            verify_component_attributes(class_file, &record_component.attributes, i)?;
+            verify_component_attributes(class_file, &record_component.attributes, i, mode)?;
         }
     }
 
@@ -93,6 +107,7 @@ fn verify_component_attributes(
     class_file: &ClassFile<'_>,
     attributes: &[Attribute],
     component_index: usize,
+    mode: super::attributes::AttributeVerificationMode,
 ) -> Result<()> {
     for attribute in attributes {
         match attribute {
@@ -117,10 +132,12 @@ fn verify_component_attributes(
             }
         }
     }
-    super::attributes::verify(
+    super::attributes::verify_with_mode(
         class_file,
         attributes,
         super::attributes::AttributeContext::RecordComponent,
+        None,
+        mode,
     )
 }
 
@@ -366,7 +383,12 @@ mod tests {
             signature_index: class_index,
         };
         assert!(matches!(
-            verify_component_attributes(&class_file, &[wrong_type], 0),
+            verify_component_attributes(
+                &class_file,
+                &[wrong_type],
+                0,
+                super::super::attributes::AttributeVerificationMode::Strict,
+            ),
             Err(InvalidConstantPoolIndexType(_))
         ));
 
@@ -376,7 +398,12 @@ mod tests {
         };
         assert_eq!(
             Err(InvalidConstantPoolIndex(u16::MAX)),
-            verify_component_attributes(&class_file, &[missing], 0)
+            verify_component_attributes(
+                &class_file,
+                &[missing],
+                0,
+                super::super::attributes::AttributeVerificationMode::Strict,
+            )
         );
 
         let unknown_name = class_file

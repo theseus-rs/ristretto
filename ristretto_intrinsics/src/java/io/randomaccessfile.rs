@@ -1,8 +1,8 @@
 use crate::bounds;
-use crate::java::io::filedescriptor;
 use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
+use crate::java::io::{filedescriptor, fileinputstream};
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17};
@@ -10,7 +10,7 @@ use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
 #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 use ristretto_types::JavaError::RuntimeException;
-use ristretto_types::JavaError::{FileNotFoundException, IoException};
+use ristretto_types::JavaError::{FileNotFoundException, IoException, NullPointerException};
 use ristretto_types::Thread;
 use ristretto_types::VM;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
@@ -235,6 +235,10 @@ pub async fn open_0<T: Thread + 'static>(
 
         match file_result {
             Ok(file) => {
+                #[cfg(target_os = "wasi")]
+                fileinputstream::ensure_not_directory(&file, &path)?;
+                #[cfg(not(target_family = "wasm"))]
+                fileinputstream::ensure_not_directory(&file, &path).await?;
                 let fd = raw_file_descriptor(&file)?;
                 let vm = thread.vm()?;
                 let file_handles = vm.file_handles();
@@ -316,10 +320,12 @@ pub async fn read_bytes_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let length = usize::try_from(parameters.pop_int()?)?;
-    let offset = usize::try_from(parameters.pop_int()?)?;
+    let raw_length = parameters.pop_int()?;
+    let raw_offset = parameters.pop_int()?;
     let bytes = parameters.pop_reference()?;
     let random_access_file = parameters.pop()?;
+    let (bytes_ref, offset, length) =
+        fileinputstream::read_slice_bounds(bytes, raw_offset, raw_length)?;
     let file_descriptor = {
         let random_access_file = random_access_file.as_object_ref()?;
         random_access_file.value("fd")?
@@ -366,9 +372,6 @@ pub async fn read_bytes_0<T: Thread + 'static>(
             .map_err(|error| IoException(error.to_string()))?;
     }
 
-    let Some(bytes_ref) = bytes else {
-        return Err(IoException("Cannot read bytes from reference".to_string()).into());
-    };
     let mut bytes_guard = bytes_ref.as_reference_mut()?;
     let ristretto_classloader::FlatReferenceMut::ByteArray(ref mut bytes) = bytes_guard else {
         return Err(IoException("Cannot read bytes from reference".to_string()).into());
@@ -537,15 +540,19 @@ pub async fn write_bytes_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let length = usize::try_from(parameters.pop_int()?)?;
-    let offset = usize::try_from(parameters.pop_int()?)?;
+    let raw_length = parameters.pop_int()?;
+    let raw_offset = parameters.pop_int()?;
     let bytes = parameters.pop()?;
+    if bytes.is_null() {
+        return Err(NullPointerException(None).into());
+    }
     let bytes = {
         let bytes = bytes.as_byte_vec_ref()?;
         let bytes: &[u8] = transmute_ref!(&*bytes);
         bytes.to_vec()
     };
     let file_output_stream = parameters.pop()?;
+    let (offset, length) = bounds::check_slice_bounds(raw_offset, raw_length, bytes.len())?;
     let file_descriptor = {
         let file_output_stream = file_output_stream.as_object_ref()?;
         file_output_stream.value("fd")?

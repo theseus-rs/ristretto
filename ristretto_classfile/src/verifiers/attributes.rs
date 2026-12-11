@@ -43,7 +43,18 @@ impl AttributeContext<'_> {
     }
 }
 
-/// Verify the attributes.
+/// Controls whether reflective attributes are verified eagerly or deferred to runtime reflection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AttributeVerificationMode {
+    /// Strict standalone verification (`ClassFile::verify()`).
+    Strict,
+    /// Runtime JVM verification (`ClassFile::verify_format()` and `verify_class()`): defers
+    /// constant-pool index/tag validation of annotation and `MethodParameters` attributes until
+    /// lazy reflective access (`AnnotationFormatError` / `MalformedParametersException`).
+    Runtime,
+}
+
+/// Verify the attributes strictly.
 ///
 /// # Errors
 /// Returns `VerificationError` if the attributes are invalid.
@@ -52,7 +63,32 @@ pub(crate) fn verify(
     attributes: &[Attribute],
     context: AttributeContext<'_>,
 ) -> Result<()> {
-    verify_with_code_info(class_file, attributes, context, None)
+    verify_with_mode(
+        class_file,
+        attributes,
+        context,
+        None,
+        AttributeVerificationMode::Strict,
+    )
+}
+
+/// Verify attributes using runtime JVM laziness for reflective annotation and `MethodParameters`
+/// attributes.
+///
+/// # Errors
+/// Returns `VerificationError` if non-deferred attributes are invalid.
+pub(crate) fn verify_runtime(
+    class_file: &ClassFile<'_>,
+    attributes: &[Attribute],
+    context: AttributeContext<'_>,
+) -> Result<()> {
+    verify_with_mode(
+        class_file,
+        attributes,
+        context,
+        None,
+        AttributeVerificationMode::Runtime,
+    )
 }
 
 pub(crate) fn verify_with_code_info(
@@ -61,11 +97,42 @@ pub(crate) fn verify_with_code_info(
     context: AttributeContext<'_>,
     code_info: Option<&CodeInfo>,
 ) -> Result<()> {
+    verify_with_mode(
+        class_file,
+        attributes,
+        context,
+        code_info,
+        AttributeVerificationMode::Strict,
+    )
+}
+
+pub(crate) fn verify_with_code_info_runtime(
+    class_file: &ClassFile<'_>,
+    attributes: &[Attribute],
+    context: AttributeContext<'_>,
+    code_info: Option<&CodeInfo>,
+) -> Result<()> {
+    verify_with_mode(
+        class_file,
+        attributes,
+        context,
+        code_info,
+        AttributeVerificationMode::Runtime,
+    )
+}
+
+pub(crate) fn verify_with_mode(
+    class_file: &ClassFile<'_>,
+    attributes: &[Attribute],
+    context: AttributeContext<'_>,
+    code_info: Option<&CodeInfo>,
+    mode: AttributeVerificationMode,
+) -> Result<()> {
     let location = context.location();
     for (index, attribute) in attributes.iter().enumerate() {
         let previous = attributes.get(..index).unwrap_or_default();
         if super::format::verify_attribute(class_file, attribute, previous, location)? {
-            verify_attribute(class_file, attribute, previous, context, code_info)?;
+            verify_attribute(class_file, attribute, previous, context, code_info, mode)?;
         }
     }
     Ok(())
@@ -78,6 +145,7 @@ fn verify_attribute(
     previous: &[Attribute],
     context: AttributeContext<'_>,
     code_info: Option<&CodeInfo>,
+    mode: AttributeVerificationMode,
 ) -> Result<()> {
     match (attribute, context) {
         (
@@ -116,10 +184,12 @@ fn verify_attribute(
                 info,
             )?;
             super::format::verify_code_metadata(class_file, attribute, info)?;
-            verify(
+            verify_with_mode(
                 class_file,
                 attributes,
                 AttributeContext::Code(method, code_length),
+                None,
+                mode,
             )?;
         }
         (
@@ -174,7 +244,9 @@ fn verify_attribute(
             | Attribute::RuntimeInvisibleAnnotations { annotations, .. },
             _,
         ) => {
-            annotations::verify_annotations(class_file, annotations)?;
+            if mode == AttributeVerificationMode::Strict {
+                annotations::verify_annotations(class_file, annotations)?;
+            }
         }
         (
             Attribute::RuntimeVisibleParameterAnnotations {
@@ -186,7 +258,11 @@ fn verify_attribute(
                 ..
             },
             _,
-        ) => annotations::verify_parameter_annotations(class_file, parameter_annotations)?,
+        ) => {
+            if mode == AttributeVerificationMode::Strict {
+                annotations::verify_parameter_annotations(class_file, parameter_annotations)?;
+            }
+        }
         (
             Attribute::RuntimeVisibleTypeAnnotations {
                 type_annotations, ..
@@ -195,15 +271,26 @@ fn verify_attribute(
                 type_annotations, ..
             },
             _,
-        ) => annotations::verify_type_annotations(class_file, context, type_annotations)?,
+        ) => {
+            annotations::verify_type_annotations(
+                class_file,
+                context,
+                type_annotations,
+                mode == AttributeVerificationMode::Strict,
+            )?;
+        }
         (Attribute::AnnotationDefault { element, .. }, _) => {
-            annotations::verify_annotation_default(class_file, element)?;
+            if mode == AttributeVerificationMode::Strict {
+                annotations::verify_annotation_default(class_file, element)?;
+            }
         }
         (Attribute::BootstrapMethods { methods, .. }, _) => {
             verify_bootstrap_methods(class_file, methods)?;
         }
         (Attribute::MethodParameters { parameters, .. }, _) => {
-            verify_method_parameters(class_file, parameters)?;
+            if mode == AttributeVerificationMode::Strict {
+                verify_method_parameters(class_file, parameters)?;
+            }
         }
         (Attribute::Module { module, .. }, _) => module::verify_module(
             class_file,
@@ -228,9 +315,11 @@ fn verify_attribute(
             _,
         ) => module::verify_module_main_class(class_file, *main_class_index)?,
         (Attribute::NestHost { .. } | Attribute::NestMembers { .. }, _) => {
-            super::nest::verify(class_file, attribute, previous)?;
+            super::nest::verify_with_mode(class_file, attribute, previous, mode)?;
         }
-        (Attribute::Record { .. }, _) => super::record::verify(class_file, attribute, previous)?,
+        (Attribute::Record { .. }, _) => {
+            super::record::verify_with_mode(class_file, attribute, previous, mode)?;
+        }
         (Attribute::PermittedSubclasses { .. }, _) => {
             super::permitted_subclasses::verify(class_file, attribute, previous)?;
         }
@@ -478,4 +567,17 @@ fn verify_method_parameters(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod code_info_tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_with_code_info_strict_and_runtime() -> Result<()> {
+        let class_file = ClassFile::default();
+        verify_with_code_info(&class_file, &[], AttributeContext::Class, None)?;
+        verify_with_code_info_runtime(&class_file, &[], AttributeContext::Class, None)?;
+        Ok(())
+    }
 }

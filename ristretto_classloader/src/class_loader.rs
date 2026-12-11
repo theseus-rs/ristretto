@@ -699,6 +699,18 @@ impl ClassLoader {
         class_file
             .constant_pool
             .set(1, Constant::Utf8(Cow::Owned(name.to_owned())))?;
+        if let Some(base) = &array_base_class {
+            let mut flags = ClassAccessFlags::ABSTRACT | ClassAccessFlags::FINAL;
+            if base
+                .class_file()
+                .access_flags
+                .contains(ClassAccessFlags::PUBLIC)
+            {
+                flags |= ClassAccessFlags::PUBLIC;
+            }
+            class_file.access_flags = flags;
+            class_file.version = base.class_file().version;
+        }
         let class = Class::from_array(Some(self.this.clone()), class_file, array_base_class)?;
         self.cache_class(name.to_owned(), class).await
     }

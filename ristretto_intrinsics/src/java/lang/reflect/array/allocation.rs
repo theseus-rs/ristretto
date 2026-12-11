@@ -4,7 +4,7 @@ use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::{Class, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Error::{InternalError, InvalidOperand};
+use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{
     IllegalArgumentException, NegativeArraySizeException, NullPointerException,
 };
@@ -23,6 +23,9 @@ pub async fn multi_new_array<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let dimensions = parameters.pop()?;
+    if dimensions.is_null() {
+        return Err(NullPointerException(None).into());
+    }
     let dimensions = {
         let dimensions = dimensions.as_int_vec_ref()?;
         dimensions.to_vec()
@@ -34,10 +37,9 @@ pub async fn multi_new_array<T: Thread + 'static>(
     let class = get_class_no_init(&thread, &class_object).await?;
 
     if dimensions.is_empty() {
-        return Err(InvalidOperand {
-            expected: "non-empty dimensions array".to_string(),
-            actual: "empty dimensions array".to_string(),
-        });
+        return Err(
+            IllegalArgumentException("Dimensions array cannot be empty".to_string()).into(),
+        );
     }
 
     let array = create_multi_dimensional_array(&thread, &class, &dimensions).await?;
@@ -56,10 +58,9 @@ pub(super) async fn create_multi_dimensional_array<T: Thread + 'static>(
     dimensions: &[i32],
 ) -> Result<Value> {
     let Some((&first_length, remaining_dimensions)) = dimensions.split_first() else {
-        return Err(InvalidOperand {
-            expected: "non-empty dimensions".to_string(),
-            actual: "empty dimensions".to_string(),
-        });
+        return Err(
+            IllegalArgumentException("Dimensions array cannot be empty".to_string()).into(),
+        );
     };
 
     // Validate even dimensions beyond an empty outer array before allocating anything.
@@ -265,4 +266,23 @@ pub async fn new_array<T: Thread + 'static>(
     };
 
     Ok(Some(array))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_multi_new_array_null_and_empty_dimensions() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let class = thread.class("java/lang/Object").await?;
+        let parameters = Parameters::new(vec![Value::Object(None), Value::Object(None)]);
+        assert!(multi_new_array(thread.clone(), parameters).await.is_err());
+        assert!(
+            create_multi_dimensional_array(&*thread, &class, &[])
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 }

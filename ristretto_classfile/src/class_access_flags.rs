@@ -118,7 +118,12 @@ impl ClassAccessFlags {
     /// # Ok::<(), ristretto_classfile::Error>(())
     /// ```
     pub fn from_bytes(bytes: &mut ByteReader<'_>) -> Result<Self> {
-        let access_flags = bytes.read_u16()?;
+        let mut access_flags = bytes.read_u16()?;
+        // Per JVMS §4.1, bit 0x8000 (ACC_MODULE) was unassigned before class file version 53.0
+        // (Java 9) and must be ignored rather than treated as ACC_MODULE.
+        if bytes.class_major_version != 0 && bytes.class_major_version < crate::JAVA_9.major() {
+            access_flags &= !Self::MODULE.bits();
+        }
         if access_flags & Self::MODULE.bits() != 0 && access_flags != Self::MODULE.bits() {
             return Err(VerifyError::InvalidClassAccessFlags(access_flags).into());
         }

@@ -1,6 +1,48 @@
 use ristretto_types::Error::InternalError;
+use ristretto_types::JavaError::IndexOutOfBoundsException;
 use ristretto_types::Result;
 use std::ops::{Range, RangeFrom, RangeTo};
+
+/// Validates a Java `(offset, length)` slice against `buffer_len`, returning
+/// `IndexOutOfBoundsException` if either argument is negative or `offset + length > buffer_len`.
+pub(crate) fn check_slice_bounds(
+    offset: i32,
+    length: i32,
+    buffer_len: usize,
+) -> Result<(usize, usize)> {
+    let size = i32::try_from(buffer_len).unwrap_or(i32::MAX);
+    if offset < 0 {
+        return Err(IndexOutOfBoundsException {
+            index: offset,
+            size,
+        }
+        .into());
+    }
+    if length < 0 {
+        return Err(IndexOutOfBoundsException {
+            index: length,
+            size,
+        }
+        .into());
+    }
+    let offset_usize = usize::try_from(offset)?;
+    let length_usize = usize::try_from(length)?;
+    let Some(end) = offset_usize.checked_add(length_usize) else {
+        return Err(IndexOutOfBoundsException {
+            index: offset.saturating_add(length),
+            size,
+        }
+        .into());
+    };
+    if end > buffer_len {
+        return Err(IndexOutOfBoundsException {
+            index: i32::try_from(end).unwrap_or(i32::MAX),
+            size,
+        }
+        .into());
+    }
+    Ok((offset_usize, length_usize))
+}
 
 /// Returns the element at `index`, or an [`InternalError`] with caller context when out of bounds.
 pub(crate) fn index<'a, T>(values: &'a [T], index: usize, context: &str) -> Result<&'a T> {
@@ -181,5 +223,35 @@ mod tests {
             range_from(&values, 5.., "range_from read"),
             "range_from read: range 5.. out of bounds",
         );
+    }
+
+    #[test]
+    fn test_check_slice_bounds() {
+        assert_eq!(check_slice_bounds(0, 0, 0).expect("empty slice"), (0, 0));
+        assert_eq!(check_slice_bounds(1, 3, 4).expect("valid slice"), (1, 3));
+        assert!(matches!(
+            check_slice_bounds(-1, 1, 4),
+            Err(ristretto_types::Error::JavaError(
+                IndexOutOfBoundsException { index: -1, size: 4 }
+            ))
+        ));
+        assert!(matches!(
+            check_slice_bounds(0, -1, 4),
+            Err(ristretto_types::Error::JavaError(
+                IndexOutOfBoundsException { index: -1, size: 4 }
+            ))
+        ));
+        assert!(matches!(
+            check_slice_bounds(3, 2, 4),
+            Err(ristretto_types::Error::JavaError(
+                IndexOutOfBoundsException { index: 5, size: 4 }
+            ))
+        ));
+        assert!(matches!(
+            check_slice_bounds(i32::MAX, 1, 4),
+            Err(ristretto_types::Error::JavaError(
+                IndexOutOfBoundsException { size: 4, .. }
+            ))
+        ));
     }
 }

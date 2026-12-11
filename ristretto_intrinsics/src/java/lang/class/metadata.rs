@@ -1,11 +1,11 @@
-use super::get_class_no_init;
 use super::members::get_exceptions;
+use super::{get_class_no_init, resolve_referenced_class};
 use byteorder::{BigEndian, WriteBytesExt};
 use ristretto_classfile::VersionSpecification::{
     Any, GreaterThan, GreaterThanOrEqual, LessThanOrEqual,
 };
 use ristretto_classfile::attributes::Attribute;
-use ristretto_classfile::{FieldType, JAVA_8, JAVA_17, JavaStr};
+use ristretto_classfile::{ClassAccessFlags, FieldType, JAVA_8, JAVA_11, JAVA_17, JavaStr};
 use ristretto_classloader::{Class, Object, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{JavaObject, Parameters, Result, Thread, VM};
@@ -101,7 +101,10 @@ pub async fn get_nest_host_0<T: Thread + 'static>(
             let Ok(host_class) = thread.load_referenced_class(&class, host_class_name).await else {
                 return Ok(Some(object));
             };
-            if !class.same_runtime_package(&host_class)? {
+            if host_class.is_array()
+                || host_class.is_primitive()
+                || !class.same_runtime_package(&host_class)?
+            {
                 return Ok(Some(object));
             }
             let host_file = host_class.class_file();
@@ -138,6 +141,10 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
+    let vm = thread.vm()?;
+    // JDK 11 fails with NoClassDefFoundError/LinkageError on missing or invalid NestMembers;
+    // JDK 15+ (JDK-8238358) silently omits unresolvable or invalid members.
+    let strict_nest_members = vm.java_major_version() <= JAVA_11.java();
     let class_file = class.class_file();
     let mut members = Vec::new();
     members.push(object.clone());
@@ -147,7 +154,23 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
             let constant_pool = &class_file.constant_pool;
             for class_index in class_indexes {
                 let class_name = constant_pool.try_get_class(*class_index)?;
-                let member_class = thread.load_referenced_class(&class, class_name).await?;
+                let member_class = match resolve_referenced_class(&thread, &class, class_name).await
+                {
+                    Ok(member_class) => member_class,
+                    Err(error) => {
+                        if strict_nest_members {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                };
+                if !strict_nest_members
+                    && (member_class.is_array()
+                        || member_class.is_primitive()
+                        || !class.same_runtime_package(&member_class)?)
+                {
+                    continue;
+                }
                 let member_object = member_class.to_object(&thread).await?;
                 members.push(member_object);
             }
@@ -156,8 +179,7 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
 
     let class_array = thread.class("[Ljava/lang/Class;").await?;
     let reference = Reference::try_from((class_array, members))?;
-    let members_array =
-        Value::try_new_object_async(thread.vm()?.garbage_collector(), reference).await?;
+    let members_array = Value::try_new_object_async(vm.garbage_collector(), reference).await?;
     Ok(Some(members_array))
 }
 
@@ -296,9 +318,12 @@ pub async fn get_record_components_0<T: Thread + 'static>(
 
                 // Resolve type from descriptor
                 let type_class_name = FieldType::parse_java_str(descriptor)?.class_name();
-                let type_class = thread
-                    .load_referenced_class(&class, &JavaStr::cow_from_str(&type_class_name))
-                    .await?;
+                let type_class = resolve_referenced_class(
+                    &thread,
+                    &class,
+                    &JavaStr::cow_from_str(&type_class_name),
+                )
+                .await?;
                 let type_object = type_class.to_object(&thread).await?;
 
                 let mut generic_signature = Value::Object(None);
@@ -423,9 +448,12 @@ async fn create_accessor_method<T: Thread + 'static>(
         };
 
         let return_type_class_name = expected_return_type.class_name();
-        let return_type_class = thread
-            .load_referenced_class(class, &JavaStr::cow_from_str(&return_type_class_name))
-            .await?;
+        let return_type_class = resolve_referenced_class(
+            thread,
+            class,
+            &JavaStr::cow_from_str(&return_type_class_name),
+        )
+        .await?;
         let return_type_value = return_type_class.to_object(thread).await?;
 
         let checked_exceptions = get_exceptions(thread, class, method).await?;
@@ -534,7 +562,14 @@ pub async fn is_record_0<T: Thread + 'static>(
     let Some(parent_class) = class.parent()? else {
         return Ok(Some(Value::from(false)));
     };
-    let parent_class_name = parent_class.name();
-    let is_record = parent_class_name == "java/lang/Record";
+    if parent_class.name() != "java/lang/Record" {
+        return Ok(Some(Value::from(false)));
+    }
+    let class_file = class.class_file();
+    let is_record = class_file.access_flags.contains(ClassAccessFlags::FINAL)
+        && class_file
+            .attributes
+            .iter()
+            .any(|attribute| matches!(attribute, Attribute::Record { .. }));
     Ok(Some(Value::from(is_record)))
 }

@@ -12,7 +12,8 @@ pub use metadata::*;
 
 use ristretto_classfile::JavaStr;
 use ristretto_classloader::{Class, FlatObjectView, Value};
-use ristretto_types::{ClassRegistry, Result, Thread};
+use ristretto_types::JavaError::{ClassNotFoundException, NoClassDefFoundError};
+use ristretto_types::{Assignable, ClassRegistry, JavaObject, Result, Thread};
 use std::sync::Arc;
 
 /// Read the internal name represented by a Class mirror.
@@ -106,4 +107,50 @@ pub async fn get_class_no_init<T: Thread + 'static>(
     };
     let class_name = JavaStr::cow_from_str(class_name.as_str());
     thread.load_and_link_class(&class_name).await
+}
+
+/// Resolves a class referenced symbolically by `caller`, wrapping any `ClassNotFoundException`
+/// into `NoClassDefFoundError` (with the original `ClassNotFoundException` as cause when thrown as
+/// a Java `Throwable`).
+///
+/// # Errors
+/// Returns `NoClassDefFoundError` when the referenced class cannot be found, or propagates any
+/// other loading/linking error.
+pub(crate) async fn resolve_referenced_class<T: Thread + 'static>(
+    thread: &Arc<T>,
+    caller: &Arc<Class>,
+    name: &JavaStr,
+) -> Result<Arc<Class>> {
+    match thread.load_referenced_class(caller, name).await {
+        Ok(class) => Ok(class),
+        Err(
+            ristretto_types::Error::ClassLoaderError(ristretto_classloader::Error::ClassNotFound(
+                message,
+            ))
+            | ristretto_types::Error::JavaError(ClassNotFoundException(message)),
+        ) => Err(NoClassDefFoundError(message).into()),
+        Err(ristretto_types::Error::Throwable(cause)) => {
+            let cause_class = cause.as_object_ref()?.class().clone();
+            let cnfe = thread.class("java/lang/ClassNotFoundException").await?;
+            if cnfe.is_assignable_from(&**thread, &cause_class).await? {
+                let error = thread
+                    .object(
+                        "java/lang/NoClassDefFoundError",
+                        "Ljava/lang/String;",
+                        &[name.to_object(&**thread).await?],
+                    )
+                    .await?;
+                let error = thread
+                    .try_invoke(
+                        "java/lang/Throwable",
+                        "initCause(Ljava/lang/Throwable;)Ljava/lang/Throwable;",
+                        &[error, cause],
+                    )
+                    .await?;
+                return Err(ristretto_types::Error::Throwable(error));
+            }
+            Err(ristretto_types::Error::Throwable(cause))
+        }
+        Err(error) => Err(error),
+    }
 }

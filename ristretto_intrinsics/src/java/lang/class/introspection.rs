@@ -38,13 +38,23 @@ pub async fn get_class_file_version_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
-    let class_file = class.class_file();
-    let version = &class_file.version;
-    #[expect(clippy::cast_lossless)]
-    let major = version.major() as i32;
-    #[expect(clippy::cast_lossless)]
-    let minor = version.minor() as i32;
-    let class_file_version = (minor << 16) | major;
+    let target = if class.is_array() {
+        class.array_base_class()
+    } else {
+        Some(&class)
+    };
+    let class_file_version = match target {
+        Some(target) if !target.is_primitive() => {
+            let version = &target.class_file().version;
+            let major = i32::from(version.major());
+            let minor = i32::from(version.minor());
+            (minor << 16) | major
+        }
+        _ => {
+            let vm = thread.vm()?;
+            i32::from(vm.java_class_file_version().major())
+        }
+    };
     Ok(Some(Value::Int(class_file_version)))
 }
 
@@ -96,41 +106,53 @@ pub async fn get_interfaces_0<T: Thread + 'static>(
     Ok(Some(interfaces))
 }
 
-#[intrinsic_method("java/lang/Class.getModifiers()I", Any)]
-pub async fn get_modifiers<T: Thread + 'static>(
-    thread: Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let object = parameters.pop()?;
-    let class = get_class_no_init(&thread, &object).await?;
+/// Computes `Class.getModifiers()` flags for a class, primitive, or array type.
+///
+/// Per JVMS §5.3.3 and `Class.getModifiers()`, array classes inherit only the accessibility bits
+/// (`PUBLIC | PRIVATE | PROTECTED`) of their component/element type combined with
+/// `ABSTRACT | FINAL`, while primitive types and primitive arrays are `PUBLIC | ABSTRACT | FINAL`.
+fn class_modifiers(class: &Class) -> i32 {
+    const ACCESSIBILITY_MASK: i32 = 0x0001 | 0x0002 | 0x0004;
+    let array_base_modifiers =
+        i32::from((ClassAccessFlags::ABSTRACT | ClassAccessFlags::FINAL).bits());
+
+    if class.is_array() {
+        if let Some(base) = class.array_base_class() {
+            let base_modifiers = class_modifiers(base);
+            return (base_modifiers & ACCESSIBILITY_MASK) | array_base_modifiers;
+        }
+        return i32::from(
+            (ClassAccessFlags::PUBLIC | ClassAccessFlags::ABSTRACT | ClassAccessFlags::FINAL)
+                .bits(),
+        );
+    }
+
+    if class.is_primitive() {
+        return i32::from(
+            (ClassAccessFlags::PUBLIC | ClassAccessFlags::ABSTRACT | ClassAccessFlags::FINAL)
+                .bits(),
+        );
+    }
+
     let class_file = class.class_file();
     let class_name = class.name();
 
-    // Check if this class is an inner class by looking for $ in the name
-    // and try to get modifiers from the InnerClasses attribute
-    if class_name.contains('$') {
-        // Find the enclosing class's InnerClasses attribute
-        // The InnerClasses attribute is in the class file itself for inner classes
-        for attribute in &class_file.attributes {
-            if let Attribute::InnerClasses { classes, .. } = attribute {
-                // Find the entry for this class
-                for inner_class in classes {
-                    // Get the inner class name from the constant pool
-                    if class_file
-                        .constant_pool
-                        .try_get_class(inner_class.class_info_index)
-                        .is_ok_and(|inner_class_name| inner_class_name == class_name)
-                    {
-                        // Found our class; return the access flags from the inner class entry
-                        let modifiers = i32::from(inner_class.access_flags.bits());
-                        return Ok(Some(Value::Int(modifiers)));
-                    }
+    // Inner classes store their Java-source accessibility (including PRIVATE/PROTECTED/STATIC)
+    // in the InnerClasses attribute rather than the top-level class access_flags.
+    for attribute in &class_file.attributes {
+        if let Attribute::InnerClasses { classes, .. } = attribute {
+            for inner_class in classes {
+                if class_file
+                    .constant_pool
+                    .try_get_class(inner_class.class_info_index)
+                    .is_ok_and(|inner_class_name| inner_class_name == class_name)
+                {
+                    return i32::from(inner_class.access_flags.bits());
                 }
             }
         }
     }
 
-    // Fall back to class-level access flags
     let mut access_flags = class_file.access_flags.bits();
     if class_file
         .attributes
@@ -141,9 +163,17 @@ pub async fn get_modifiers<T: Thread + 'static>(
     }
     let excluded_flags = (ClassAccessFlags::MODULE | ClassAccessFlags::SUPER).bits();
     let excluded_flags_mask = !excluded_flags;
-    let modifiers = i32::from(access_flags & excluded_flags_mask);
+    i32::from(access_flags & excluded_flags_mask)
+}
 
-    Ok(Some(Value::Int(modifiers)))
+#[intrinsic_method("java/lang/Class.getModifiers()I", Any)]
+pub async fn get_modifiers<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let object = parameters.pop()?;
+    let class = get_class_no_init(&thread, &object).await?;
+    Ok(Some(Value::Int(class_modifiers(&class))))
 }
 
 #[intrinsic_method(

@@ -388,7 +388,7 @@ impl Thread {
             Ok(DispatchResult::Completed(value)) => Ok(value),
             Err(error) => Err(error),
         };
-        boundary.completed = true;
+        boundary.completed = !matches!(result, Err(crate::Error::Exit(_)));
         result
     }
 
@@ -969,6 +969,13 @@ impl Thread {
     }
 
     async fn service_safepoints(&self, base_depth: usize) -> Result<bool> {
+        if let Ok(vm) = self.vm()
+            && let Ok(exit_state) = ristretto_types::VmExitState::for_vm(&*vm)
+            && let Some(code) = exit_state.exit_code()
+            && exit_state.is_shutting_down_for(self.id)
+        {
+            return Err(crate::Error::Exit(code));
+        }
         // Service any pending zero-STW GC handshake immediately after releasing `self.stack`.
         if let Some(context) = &self.gc_context {
             context.poll_safepoint_if_needed();

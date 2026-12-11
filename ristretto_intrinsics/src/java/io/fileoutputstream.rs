@@ -16,7 +16,7 @@ use ristretto_types::JavaError::RuntimeException;
     not(target_os = "windows")
 ))]
 use ristretto_types::JavaError::{AccessControlException, IllegalArgumentException};
-use ristretto_types::JavaError::{FileNotFoundException, IoException};
+use ristretto_types::JavaError::{FileNotFoundException, IoException, NullPointerException};
 use ristretto_types::Thread;
 use ristretto_types::VM;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
@@ -234,24 +234,26 @@ pub async fn write_bytes<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _append = parameters.pop_bool()?;
-    let length = usize::try_from(parameters.pop_int()?)?;
-    let offset = usize::try_from(parameters.pop_int()?)?;
+    let raw_length = parameters.pop_int()?;
+    let raw_offset = parameters.pop_int()?;
     let bytes = parameters.pop()?;
+    if bytes.is_null() {
+        return Err(NullPointerException(None).into());
+    }
     let bytes = {
         let bytes = bytes.as_byte_vec_ref()?;
         let bytes: &[u8] = transmute_ref!(&*bytes);
         bytes.to_vec()
     };
     let file_output_stream = parameters.pop()?;
+    let (offset, length) = bounds::check_slice_bounds(raw_offset, raw_length, bytes.len())?;
     let file_descriptor = {
         let file_output_stream = file_output_stream.as_object_ref()?;
         file_output_stream.value("fd")?
     };
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
-    let end = offset
-        .checked_add(length)
-        .ok_or_else(|| IoException("Write source range overflow".to_string()))?;
+    let end = offset + length;
 
     match fd {
         1 => {

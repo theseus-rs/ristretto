@@ -192,10 +192,6 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "FileInputStream.read, FileOutputStream.write, and RandomAccessFile.read/write reject negative offsets, negative lengths, and out-of-range slices with IndexOutOfBoundsException."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "FileInputStream.read, FileOutputStream.write, and RandomAccessFile.read/write throw InternalError instead of IndexOutOfBoundsException for negative offsets, negative lengths, or out-of-range slices"
 
 [[case]]
 id = "API.IONIO.FILE_INPUT_STREAM_DIRECTORY"
@@ -210,10 +206,6 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "FileInputStream.skip(long) on a seekable file accepts negative offsets, rewinds the file position, and returns the negative byte count skipped."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "FileInputStream.skip(long) with a negative offset rewinds the stream position but returns 0 instead of the negative offset skipped"
 
 [[case]]
 id = "API.IONIO.FILE_SET_READ_ONLY_MISSING"
@@ -221,10 +213,6 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "File.setReadOnly() on a non-existent path returns false without throwing InternalError."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "File.setReadOnly() on a non-existent path throws InternalError instead of returning false"
 
 [[case]]
 id = "API.IONIO.DATAGRAM_CHANNEL_DISCONNECT"
