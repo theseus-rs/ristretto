@@ -484,6 +484,8 @@ fn emit(entries: &[Entry]) -> Result<TokenStream> {
     let mut registrations = Vec::new();
     let mut checks = Vec::new();
     let mut seen: BTreeMap<&str, Vec<&Entry>> = BTreeMap::new();
+    let mut per_version_static: [Vec<TokenStream>; 5] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for entry in entries {
         let Entry {
             signature,
@@ -513,6 +515,14 @@ fn emit(entries: &[Entry]) -> Result<TokenStream> {
             #[cfg(all(#(#conditions),*))]
             registry.register(&IntrinsicMetadata { signature: #signature, implementation: #function_name, source: #source, versions: #versions }, #method)?;
         });
+        for (idx, bucket) in per_version_static.iter_mut().enumerate() {
+            if versions & (1u8 << idx) != 0 {
+                bucket.push(quote! {
+                    #[cfg(all(#(#conditions),*))]
+                    (#signature, #method),
+                });
+            }
+        }
         let previous = seen.entry(signature).or_default();
         for other in previous.iter() {
             if other.versions & versions == 0 {
@@ -529,11 +539,33 @@ fn emit(entries: &[Entry]) -> Result<TokenStream> {
         }
         previous.push(entry);
     }
+    let [v8, v11, v17, v21, v25] = per_version_static;
     let coverage = coverage_slices(entries)?;
     Ok(quote! {
         use ristretto_types::{IntrinsicMetadata, IntrinsicMethod, IntrinsicRegistry, Result, Thread};
         #(#checks)*
         #coverage
+        struct StaticIntrinsicEntries<T>(core::marker::PhantomData<T>);
+        impl<T: Thread + 'static> StaticIntrinsicEntries<T> {
+            const JAVA_8: &'static [(&'static str, IntrinsicMethod<T>)] = &[#(#v8)*];
+            const JAVA_11: &'static [(&'static str, IntrinsicMethod<T>)] = &[#(#v11)*];
+            const JAVA_17: &'static [(&'static str, IntrinsicMethod<T>)] = &[#(#v17)*];
+            const JAVA_21: &'static [(&'static str, IntrinsicMethod<T>)] = &[#(#v21)*];
+            const JAVA_25: &'static [(&'static str, IntrinsicMethod<T>)] = &[#(#v25)*];
+        }
+        #[doc = "Return the compile-time sorted static intrinsic table for the selected Java release."]
+        #[must_use]
+        pub fn static_entries<T: Thread + 'static>(
+            version: &ristretto_classfile::Version,
+        ) -> &'static [(&'static str, IntrinsicMethod<T>)] {
+            match ristretto_types::intrinsic_version_bit(version) {
+                16 => StaticIntrinsicEntries::<T>::JAVA_25,
+                8 => StaticIntrinsicEntries::<T>::JAVA_21,
+                4 => StaticIntrinsicEntries::<T>::JAVA_17,
+                2 => StaticIntrinsicEntries::<T>::JAVA_11,
+                _ => StaticIntrinsicEntries::<T>::JAVA_8,
+            }
+        }
         #[doc = "Register compiler-enabled implementations for the selected Java release."]
         #[doc = ""]
         #[doc = "# Errors"]

@@ -187,11 +187,19 @@ All optimizations remain 100% generic (zero method-specific VM intrinsic hardcod
 
 ---
 
-### Stage 2 — Cold Startup & Lazy Zero-Copy Class Loading
-**Projected Impact**: **2–4× faster cold JVM startup** on both native and WASI; zero external cache files.
-- **Compile-time static intrinsic registry**: Replace `MethodRegistry::new`'s runtime ~3,900-entry `AHashMap` build with a static sorted/PHF table per Java release family.
-- **Lazy zero-copy method bytecode decoding**: Retain raw `Code` byte slices at class load and defer instruction decoding / Register-IR translation until first invocation.
-- **Fast module-graph & `jimage` startup** + dedicated cold-start and warmup benchmarks in `benchmarks/standard/`.
+### Stage 2 — Cold Startup & Lazy Zero-Copy Class Loading (**COMPLETED**)
+**Status**: **Implemented & Verified** (1,755 `ristretto_classfile` + 443 `ristretto_classloader` + `ristretto_jimage` + `ristretto_types` + `fast_jit` 4/4 passing; `fast_jit` debug test runtime dropped **3.6×** from `109.6s → 30.1s`; peak RSS dropped `~7–22 MiB` across benchmarks)
+- **S2.1 Compile-time static intrinsic registry**: Replaced `MethodRegistry::new`'s runtime `LazyLock` double-`AHashMap` build (5,843 inserts) with compile-time sorted `&'static [(&'static str, IntrinsicMethod<T>)]` tables in `.rodata` per Java release family (`StaticIntrinsicRegistry`, zero startup heap allocation, O(log N) binary search).
+- **S2.2 Single-pass `jimage` package indexing & shared `JImage` handle**: Added `ristretto_jimage::Image::package_modules()` deduplicating `parent_offset` integers directly against the string table (eliminating 35,000 `EntryInfo` allocations and full sorting) and shared the cached `Arc<ristretto_jimage::Image>` with `SystemModuleFinder` and `ModuleDescriptorCache`.
+- **S2.3 Lazy method tables, zero-clone line/exception tables, lazy descriptor parsing, & inline boundary bitset**: Deferred `instruction_offsets` / `instruction_indices` / `branch_targets` and `(parameters, return_type)` construction behind `OnceLock` (validating grammar eagerly via zero-allocation `FieldType::validate_method_descriptor`), eliminated eager `line_numbers`/`exception_table` clones, and replaced `Attribute::Code` boundary `Vec` + binary search with a stack-allocated 64-byte `BoundaryBitset`.
+- **S2.4 Startup-aware tiered JIT thresholds & startup benchmark suite**: Avoided eager compilation of loop-free `main`/`run` and raised cold JDK method compilation thresholds (`32` with loops / `128` without), plus added [`startup/`](startup/), [`run_startup_benchmarks.py`](run_startup_benchmarks.py), [`results/startup_results.json`](results/startup_results.json), and [`results/graphs/startup_comparison.svg`](results/graphs/startup_comparison.svg).
+- **Measured Cold Startup Progression (Median Wall-Clock ms)**:
+
+| Benchmark | Native JIT | Native `-Xint` | WASI (`wasm32-wasip3`) | OpenJDK 25 C2 (Ref) |
+|---|---:|---:|---:|---:|
+| `HelloWorld` | `294.3 →` **`166.2 ms`** (**1.77×**) | `119.0 →` **`91.1 ms`** (**1.31×**) | `204.1 →` **`183.6 ms`** (**1.11×**) | 30.1 ms |
+| `ClassLoadBurst` | `3,432.8 →` **`1,542.5 ms`** (**2.23×**) | `514.5 →` **`462.5 ms`** (**1.11×**) | `1,080.4 →` **`1,048.3 ms`** | 52.9 ms |
+| `StartupToFirstIter` | `420.6 →` **`327.0 ms`** (**1.29×**) | `135.6 →` **`105.9 ms`** (**1.28×**) | `232.0 →` **`207.6 ms`** (**1.12×**) | 31.2 ms |
 
 ---
 

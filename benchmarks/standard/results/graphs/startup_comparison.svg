@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="656" viewBox="0 0 980 656">
+<rect width="100%" height="100%" fill="#FFFFFF"/>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;fill:#0F172A}.title{font-size:18px;font-weight:700}.sub{font-size:12px;fill:#475569}.bname{font-size:13px;font-weight:600}.val{font-size:11px;font-weight:600;fill:#334155}.axis{font-size:11px;fill:#64748B}.leg{font-size:11px;fill:#334155}</style>
+<text x="24" y="34" class="title">Cold JVM Startup &amp; First-Iteration Latency (Lower is Better)</text>
+<text x="24" y="54" class="sub">Median wall-clock ms across 5 cold process launches per runtime (OpenJDK 25 vs Ristretto)</text>
+<rect x="24" y="65" width="11" height="11" rx="2" fill="#2563EB"/>
+<text x="40" y="74" class="leg">OpenJDK 25 (default)</text>
+<rect x="178" y="65" width="11" height="11" rx="2" fill="#0891B2"/>
+<text x="194" y="74" class="leg">OpenJDK 25 (C1)</text>
+<rect x="313" y="65" width="11" height="11" rx="2" fill="#64748B"/>
+<text x="329" y="74" class="leg">OpenJDK 25 (-Xint)</text>
+<rect x="455" y="65" width="11" height="11" rx="2" fill="#EA580C"/>
+<text x="471" y="74" class="leg">Ristretto (Native JIT)</text>
+<rect x="621" y="65" width="11" height="11" rx="2" fill="#D97706"/>
+<text x="637" y="74" class="leg">Ristretto (Native -Xint)</text>
+<rect x="799" y="65" width="11" height="11" rx="2" fill="#7C3AED"/>
+<text x="815" y="74" class="leg">Ristretto (WASI / Wasmtime)</text>
+<line x1="190.0" y1="86" x2="190.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
+<text x="190.0" y="638" text-anchor="middle" class="axis">0 ms</text>
+<line x1="330.0" y1="86" x2="330.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
+<text x="330.0" y="638" text-anchor="middle" class="axis">355 ms</text>
+<line x1="470.0" y1="86" x2="470.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
+<text x="470.0" y="638" text-anchor="middle" class="axis">710 ms</text>
+<line x1="610.0" y1="86" x2="610.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
+<text x="610.0" y="638" text-anchor="middle" class="axis">1064 ms</text>
+<line x1="750.0" y1="86" x2="750.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
+<text x="750.0" y="638" text-anchor="middle" class="axis">1419 ms</text>
+<line x1="890.0" y1="86" x2="890.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
+<text x="890.0" y="638" text-anchor="middle" class="axis">1774 ms</text>
+<text x="176" y="168.0" text-anchor="end" class="bname">HelloWorld</text>
+<rect x="190" y="95" width="11.9" height="18" rx="3" fill="#2563EB"/>
+<text x="207.9" y="109" class="val">30.1 ms</text>
+<rect x="190" y="119" width="11.6" height="18" rx="3" fill="#0891B2"/>
+<text x="207.6" y="133" class="val">29.3 ms</text>
+<rect x="190" y="143" width="11.7" height="18" rx="3" fill="#64748B"/>
+<text x="207.7" y="157" class="val">29.6 ms</text>
+<rect x="190" y="167" width="65.6" height="18" rx="3" fill="#EA580C"/>
+<text x="261.6" y="181" class="val">166.2 ms</text>
+<rect x="190" y="191" width="35.9" height="18" rx="3" fill="#D97706"/>
+<text x="231.9" y="205" class="val">91.1 ms</text>
+<rect x="190" y="215" width="72.5" height="18" rx="3" fill="#7C3AED"/>
+<text x="268.5" y="229" class="val">183.6 ms</text>
+<text x="176" y="336.0" text-anchor="end" class="bname">ClassLoadBurst</text>
+<rect x="190" y="263" width="20.9" height="18" rx="3" fill="#2563EB"/>
+<text x="216.9" y="277" class="val">52.9 ms</text>
+<rect x="190" y="287" width="20.4" height="18" rx="3" fill="#0891B2"/>
+<text x="216.4" y="301" class="val">51.6 ms</text>
+<rect x="190" y="311" width="27.6" height="18" rx="3" fill="#64748B"/>
+<text x="223.6" y="325" class="val">70.0 ms</text>
+<rect x="190" y="335" width="608.7" height="18" rx="3" fill="#EA580C"/>
+<text x="804.7" y="349" class="val">1542.5 ms</text>
+<rect x="190" y="359" width="182.5" height="18" rx="3" fill="#D97706"/>
+<text x="378.5" y="373" class="val">462.5 ms</text>
+<rect x="190" y="383" width="413.7" height="18" rx="3" fill="#7C3AED"/>
+<text x="609.7" y="397" class="val">1048.3 ms</text>
+<text x="176" y="504.0" text-anchor="end" class="bname">StartupToFirstIter</text>
+<rect x="190" y="431" width="12.3" height="18" rx="3" fill="#2563EB"/>
+<text x="208.3" y="445" class="val">31.2 ms</text>
+<rect x="190" y="455" width="12.4" height="18" rx="3" fill="#0891B2"/>
+<text x="208.4" y="469" class="val">31.4 ms</text>
+<rect x="190" y="479" width="12.1" height="18" rx="3" fill="#64748B"/>
+<text x="208.1" y="493" class="val">30.6 ms</text>
+<rect x="190" y="503" width="129.0" height="18" rx="3" fill="#EA580C"/>
+<text x="325.0" y="517" class="val">327.0 ms</text>
+<rect x="190" y="527" width="41.8" height="18" rx="3" fill="#D97706"/>
+<text x="237.8" y="541" class="val">105.9 ms</text>
+<rect x="190" y="551" width="81.9" height="18" rx="3" fill="#7C3AED"/>
+<text x="277.9" y="565" class="val">207.6 ms</text>
+</svg>

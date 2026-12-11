@@ -1,10 +1,7 @@
 use crate::Result;
-use crate::intrinsic_methods::intrinsics::{
-    JAVA_8_REGISTRY, JAVA_11_REGISTRY, JAVA_17_REGISTRY, JAVA_21_REGISTRY, JAVA_25_REGISTRY,
-};
+use crate::intrinsic_methods::intrinsics::static_registry;
 use crate::thread::Thread;
-use ahash::AHashMap;
-use ristretto_classfile::{JAVA_11, JAVA_17, JAVA_21, JAVA_25, Version};
+use ristretto_classfile::Version;
 use tracing::error;
 
 /// Synchronous intrinsic specialized for this VM.
@@ -38,35 +35,25 @@ pub type IntrinsicMethod = ristretto_types::IntrinsicMethod<Thread>;
 /// This forms a fully qualified method signature like `java/lang/Object.hashCode()I`.
 #[derive(Debug)]
 pub struct MethodRegistry {
-    registry: &'static ristretto_types::IntrinsicRegistry<Thread>,
+    registry: ristretto_types::StaticIntrinsicRegistry<Thread>,
 }
 
 impl MethodRegistry {
-    /// Select the compiler-confirmed registry for a supported Java release family.
+    /// Select the compile-time static registry for a supported Java release family.
     ///
     /// # Errors
-    /// Reports conflicting active registrations.
+    /// Kept fallible for API compatibility.
     pub fn new(version: &Version) -> Result<Self> {
-        let registry = match version.major() {
-            major if major >= JAVA_25.major() => &*JAVA_25_REGISTRY,
-            major if major >= JAVA_21.major() => &*JAVA_21_REGISTRY,
-            major if major >= JAVA_17.major() => &*JAVA_17_REGISTRY,
-            major if major >= JAVA_11.major() => &*JAVA_11_REGISTRY,
-            _ => &*JAVA_8_REGISTRY,
-        };
-        let registry = registry
-            .as_ref()
-            .map_err(|error| crate::Error::InternalError(error.to_string()))?;
-        Ok(Self { registry })
+        Ok(Self {
+            registry: static_registry(*version),
+        })
     }
 
-    /// Returns a reference to the map of all registered intrinsic methods.
-    ///
-    /// This function provides access to the internal map that stores all registered intrinsic
-    /// methods. The keys of the map are method signatures, while the values are the
-    /// `IntrinsicMethod` function pointers.
-    pub(crate) fn methods(&self) -> &'static AHashMap<&'static str, IntrinsicMethod> {
-        self.registry.methods()
+    /// Returns the number of registered intrinsic methods for this release.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.registry.len()
     }
 
     /// Registration signatures for cross-OS coverage tests.
@@ -131,7 +118,7 @@ impl MethodRegistry {
                 );
                 return None;
             };
-            self.registry.methods().get(method_signature)
+            self.registry.get(method_signature)
         } else {
             // Slow path: fall back to heap allocation for unusually long signatures
             let mut method_signature = String::with_capacity(
@@ -141,7 +128,7 @@ impl MethodRegistry {
             method_signature.push('.');
             method_signature.push_str(method_name);
             method_signature.push_str(method_descriptor);
-            self.registry.methods().get(method_signature.as_str())
+            self.registry.get(method_signature.as_str())
         }
     }
 }
@@ -150,7 +137,7 @@ impl MethodRegistry {
 mod tests {
     use super::*;
     use crate::vm;
-    use ristretto_classfile::JAVA_8;
+    use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
     use ristretto_classloader::runtime;
     use ristretto_classloader::{
         Class, JAVA_8_VERSION, JAVA_11_VERSION, JAVA_17_VERSION, JAVA_21_VERSION, JAVA_25_VERSION,
@@ -158,6 +145,30 @@ mod tests {
     use std::sync::Mutex;
 
     static RUNTIME_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_static_tables_are_strictly_sorted_and_unique() -> Result<()> {
+        for version in [JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25] {
+            let method_registry = MethodRegistry::new(&version)?;
+            let entries = method_registry.registry.entries();
+            assert!(!entries.is_empty());
+            assert!(method_registry.len() >= entries.len());
+            for pair in entries.windows(2) {
+                let first = pair.first().expect("window first").0;
+                let second = pair.get(1).expect("window second").0;
+                assert!(
+                    first < second,
+                    "static intrinsic table for {version} out of order: {first} >= {second}"
+                );
+            }
+            // Spot-check binary search against first, middle, and last entries.
+            for idx in [0, entries.len() / 2, entries.len() - 1] {
+                let sig = entries.get(idx).expect("entry").0;
+                assert!(method_registry.registry.get(sig).is_some());
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_method() -> Result<()> {

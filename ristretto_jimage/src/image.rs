@@ -35,6 +35,10 @@ use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::path::Path;
 
+/// Result of scanning a `JImage` index for its package-to-module mapping:
+/// `(modules, packages)` where each `(package, module_index)` indexes into `modules`.
+pub type PackageModuleIndex = (Vec<String>, Vec<(String, u16)>);
+
 /// Byte order of a `JImage` file, detected from its magic number (`0xCAFEDADA`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Endian {
@@ -215,6 +219,114 @@ impl Image {
             Endian::Little => self.module_names_with_endian::<LittleEndian>(),
             Endian::Big => self.module_names_with_endian::<BigEndian>(),
         }
+    }
+
+    /// Scans the `JImage` index in a single pass and returns `(modules, packages)` mapping each
+    /// package containing at least one non-`module-info` `.class` resource to its defining module
+    /// index in `modules`.
+    ///
+    /// Unlike [`Self::list_entries`], this deduplicates `parent_offset` integers directly against
+    /// the string table without allocating or sorting all class entry names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource index cannot be read.
+    pub fn package_modules(&self) -> Result<PackageModuleIndex> {
+        match self.endian {
+            Endian::Little => self.package_modules_with_endian::<LittleEndian>(),
+            Endian::Big => self.package_modules_with_endian::<BigEndian>(),
+        }
+    }
+
+    fn package_modules_with_endian<T: ByteOrder>(&self) -> Result<PackageModuleIndex> {
+        let attribute_offsets = self
+            .byte_source
+            .get_bytes(self.header.attribute_offsets()..self.header.attribute_data_offset())?;
+        let attribute_data = self
+            .byte_source
+            .get_bytes(self.header.attribute_data_offset()..self.header.strings_offset())?;
+        let strings = self
+            .byte_source
+            .get_bytes(self.header.strings_offset()..self.header.data_offset())?;
+
+        let mut modules: Vec<String> = Vec::with_capacity(100);
+        let mut module_by_offset: std::collections::HashMap<usize, u16> =
+            std::collections::HashMap::with_capacity(100);
+        let mut seen_parents: std::collections::HashSet<usize> =
+            std::collections::HashSet::with_capacity(1_200);
+        let mut packages: Vec<(String, u16)> = Vec::with_capacity(1_200);
+        let mut class_ext_offset: Option<usize> = None;
+
+        for index in 0..self.header.table_length() {
+            let offset_index = index
+                .checked_mul(size_of::<u32>())
+                .ok_or(Error::InvalidIndex(index))?;
+            let offset_end = offset_index
+                .checked_add(size_of::<u32>())
+                .ok_or(Error::InvalidIndex(offset_index))?;
+            let offset_bytes = attribute_offsets
+                .get(offset_index..offset_end)
+                .ok_or(Error::InvalidIndex(offset_index))?;
+            let attribute_offset = usize::try_from(T::read_u32(offset_bytes))?;
+            let attributes = Attributes::from_slice(&attribute_data, attribute_offset)?;
+            if attributes.is_empty() {
+                continue;
+            }
+
+            let ext_offset = attributes.extension_offset();
+            if let Some(known_class_ext) = class_ext_offset {
+                if ext_offset != known_class_ext
+                    && string_from_table(&strings, ext_offset)? != b"class"
+                {
+                    continue;
+                }
+            } else if string_from_table(&strings, ext_offset)? == b"class" {
+                class_ext_offset = Some(ext_offset);
+            } else {
+                continue;
+            }
+
+            let parent_offset = attributes.parent_offset();
+            if seen_parents.contains(&parent_offset) {
+                continue;
+            }
+
+            let module_offset = attributes.module_offset();
+            let module_bytes = string_from_table(&strings, module_offset)?;
+            if module_bytes.is_empty() || module_bytes == b"modules" || module_bytes == b"packages"
+            {
+                continue;
+            }
+
+            let parent_bytes = string_from_table(&strings, parent_offset)?;
+            if parent_bytes.is_empty()
+                && string_from_table(&strings, attributes.base_offset())? == b"module-info"
+            {
+                continue;
+            }
+
+            let module_index = if let Some(&idx) = module_by_offset.get(&module_offset) {
+                idx
+            } else {
+                let module_str = String::from_utf8_lossy(module_bytes).into_owned();
+                let idx = if let Some(pos) = modules.iter().position(|m| m == &module_str) {
+                    u16::try_from(pos).map_err(|_| Error::InvalidIndex(pos))?
+                } else {
+                    let idx = u16::try_from(modules.len())
+                        .map_err(|_| Error::InvalidIndex(modules.len()))?;
+                    modules.push(module_str);
+                    idx
+                };
+                module_by_offset.insert(module_offset, idx);
+                idx
+            };
+
+            seen_parents.insert(parent_offset);
+            let pkg = String::from_utf8_lossy(parent_bytes).into_owned();
+            packages.push((pkg, module_index));
+        }
+
+        Ok((modules, packages))
     }
 
     fn module_names_with_endian<T: ByteOrder>(&self) -> Result<BTreeSet<String>> {
