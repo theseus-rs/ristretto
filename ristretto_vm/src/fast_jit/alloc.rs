@@ -1,5 +1,5 @@
 use super::exceptions::record_error;
-use super::{arc_owner_from_ptr, ctx_and_vm, guard_ffi, run_async_gc_safe};
+use super::{arc_owner_from_ptr, ctx_and_vm, guard_ffi, root_thin_lock, run_async_gc_safe};
 use crate::Error::InternalError;
 use crate::JavaError::NegativeArraySizeException;
 use crate::instruction::{check_new_target, create_multidimensional_array, resolve_symbolic_class};
@@ -35,6 +35,7 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
 
             // Fast synchronous TLAB refill when IC is already resolved!
             if state == AllocIc::READY {
+                let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
                 let type_id = ic.type_id.load(Ordering::Relaxed);
                 let size = ic.alloc_size.load(Ordering::Relaxed) as usize;
                 let extra = u64::from(ic.extra_flags.load(Ordering::Relaxed));
@@ -204,6 +205,7 @@ pub(super) extern "C" fn jit_fast_newarray_slow(
                     }
                 };
             }
+            let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
             match vm_ctx.gc_ctx.jit_alloc_flat_slow(
                 jit_ctx.tlab_cursor,
                 jit_ctx.tlab_span_start,
@@ -320,6 +322,7 @@ pub(super) extern "C" fn jit_fast_anewarray_slow(
                     }
                 };
             }
+            let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
             match vm_ctx.gc_ctx.jit_alloc_flat_slow(
                 jit_ctx.tlab_cursor,
                 jit_ctx.tlab_span_start,

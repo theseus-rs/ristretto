@@ -627,6 +627,14 @@ impl Thread {
                 let _restored = caller.as_mut().and_then(CallerFrame::restore);
                 match rust_method {
                     IntrinsicMethod::Sync(function) => function(thread, parameters),
+                    IntrinsicMethod::FastSync {
+                        try_sync,
+                        async_fallback,
+                    } => match try_sync(&thread, &parameters) {
+                        Ok(Some(value)) => Ok(value),
+                        Ok(None) => async_fallback(thread, parameters).await,
+                        Err(error) => Err(error),
+                    },
                     IntrinsicMethod::Async(function) => function(thread, parameters).await,
                 }
             };

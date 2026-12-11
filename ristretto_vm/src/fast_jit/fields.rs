@@ -12,7 +12,9 @@ use crate::instruction::{
 use ristretto_classfile::ClassAccessFlags;
 use ristretto_classloader::{Class, FlatReference, GcObject, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
-use ristretto_jit::fast::{FastIcTable, FastJitContext, FieldIc, StaticIc, TypeCheckIc};
+use ristretto_jit::fast::{
+    AastoreIc, FastIcTable, FastJitContext, FieldIc, LdcIc, StaticIc, TypeCheckIc,
+};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -374,6 +376,7 @@ pub(super) extern "C" fn jit_fast_aastore_slow(
     arr: i64,
     index: i32,
     val: i64,
+    ic_ptr: *const AastoreIc,
 ) {
     guard_ffi(
         ctx,
@@ -382,20 +385,31 @@ pub(super) extern "C" fn jit_fast_aastore_slow(
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let gc = vm_ctx.gc.clone();
-            let Some(arr_obj) =
-                GcObject::from_heap_ref_rooted(&gc, HeapRef(arr as usize as *mut ObjectHeader))
-            else {
+            let arr_ptr = arr as usize as *mut ObjectHeader;
+            let val_ptr = val as usize as *mut ObjectHeader;
+            let Some(arr_obj) = GcObject::from_heap_ref_rooted(&gc, HeapRef(arr_ptr)) else {
                 record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
                 return;
             };
-            let val_obj =
-                GcObject::from_heap_ref_rooted(&gc, HeapRef(val as usize as *mut ObjectHeader));
+            let arr_tid = arr_obj.type_id();
+            let val_obj = GcObject::from_heap_ref_rooted(&gc, HeapRef(val_ptr));
+            let val_tid = val_obj.as_ref().map_or(0, GcObject::type_id);
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 store_reference_array(&thread, &arr_obj, index, val_obj).await
             });
-            if let Err(err) = res {
-                record_error(jit_ctx, vm_ctx, bci, err);
+            match res {
+                Ok(()) => {
+                    if val_tid != 0 && !ic_ptr.is_null() {
+                        // SAFETY: `ic_ptr` points to a pinned `AastoreIc` in the caller's `FastIcTable`.
+                        unsafe {
+                            (*ic_ptr).record_valid_pair(arr_tid, val_tid);
+                        }
+                    }
+                }
+                Err(err) => {
+                    record_error(jit_ctx, vm_ctx, bci, err);
+                }
             }
         }),
     );
@@ -430,6 +444,7 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
+            let obj_tid = obj_rooted.type_id();
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
@@ -444,6 +459,9 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
                         target_class_name,
                     }
                     .into());
+                }
+                if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                    ic.record_positive_tid(obj_tid);
                 }
                 Ok::<_, crate::Error>(())
             });
@@ -483,6 +501,7 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
+            let obj_tid = obj_rooted.type_id();
             let thread = vm_ctx.thread.clone();
             let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
@@ -490,6 +509,9 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
                 let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
                 populate_type_check_ic(ic, ic_table, &target, &gc);
                 let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
+                if ok && obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                    ic.record_positive_tid(obj_tid);
+                }
                 Ok::<_, crate::Error>(i32::from(ok))
             });
             match res {
@@ -545,6 +567,10 @@ fn populate_type_check_ic(
             TypeCheckIc::EXACT_MATCH_ONLY
         };
         ic.state.store(state, Ordering::Release);
+    } else {
+        // Interface or abstract class: cache verified positive concrete `type_id`s in `pos_tids`.
+        ic.state
+            .store(TypeCheckIc::SUBTYPE_CACHE, Ordering::Release);
     }
 }
 
@@ -553,6 +579,8 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
     bci: i32,
     class_ptr: *const u8,
     cp_idx: i32,
+    ic_ptr: *const LdcIc,
+    ic_table_ptr: *const FastIcTable,
 ) -> i64 {
     guard_ffi(
         ctx,
@@ -576,7 +604,18 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
                 .await
             });
             match res {
-                Ok(Value::Object(Some(obj))) => obj.header_ptr() as usize as i64,
+                Ok(Value::Object(Some(obj))) => {
+                    let addr = obj.header_ptr() as usize as u64;
+                    if addr != 0 && !ic_ptr.is_null() && !ic_table_ptr.is_null() {
+                        // SAFETY: `ic_ptr` and `ic_table_ptr` point to the caller's pinned `FastIcTable`.
+                        let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
+                        if ic.value.load(Ordering::Acquire) == 0 {
+                            ic_table.retain_owner(Arc::new(obj));
+                            ic.value.store(addr, Ordering::Release);
+                        }
+                    }
+                    addr as i64
+                }
                 Ok(_) => 0,
                 Err(err) => {
                     record_error(jit_ctx, vm_ctx, bci, err);

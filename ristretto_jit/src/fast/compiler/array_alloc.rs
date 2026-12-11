@@ -4,7 +4,7 @@ use super::EmitCtx;
 use super::dispatch::stack_live_refs;
 use crate::Error::InternalError;
 use crate::Result;
-use crate::fast::abi::{AllocIc, FastJitContext};
+use crate::fast::abi::{AastoreIc, AllocIc, FastJitContext};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
 use cranelift::codegen::ir::{BlockArg, MemFlagsData};
@@ -285,9 +285,12 @@ pub(super) fn emit_aastore(
     emit.jump_to_throw(builder, bci);
 
     builder.switch_to_block(bounds_ok);
-    // Fast store check: `val == null` OR `arr.type_id == Object[]`.
+    let ic_ptr = emit.next_aastore_ic(builder)?;
+    // Fast store check: `val == null`, `arr.type_id == Object[]`, or cached `(arr_tid, val_tid)`.
     let store_fast = builder.create_block();
     let type_check = builder.create_block();
+    let ic_check = builder.create_block();
+    let ic_check_1 = builder.create_block();
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
     builder.set_cold_block(slow_block);
@@ -309,7 +312,34 @@ pub(super) fn emit_aastore(
     let is_obj_arr = builder.ins().icmp(IntCC::Equal, arr_tid, obj_arr_tid);
     builder
         .ins()
-        .brif(is_obj_arr, store_fast, &[], slow_block, &[]);
+        .brif(is_obj_arr, store_fast, &[], ic_check, &[]);
+
+    builder.switch_to_block(ic_check);
+    let val_tid = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        val,
+        emit.heap.type_id_offset as i32,
+    );
+    let arr_tid64 = builder.ins().uextend(types::I64, arr_tid);
+    let arr_hi = builder.ins().ishl_imm_s(arr_tid64, 32);
+    let val_tid64 = builder.ins().uextend(types::I64, val_tid);
+    let packed = builder.ins().bor(arr_hi, val_tid64);
+    let pair0 = builder
+        .ins()
+        .atomic_load(types::I64, MemFlagsData::trusted(), ic_ptr);
+    let hit0 = builder.ins().icmp(IntCC::Equal, packed, pair0);
+    builder.ins().brif(hit0, store_fast, &[], ic_check_1, &[]);
+
+    builder.switch_to_block(ic_check_1);
+    let pair1_addr = builder
+        .ins()
+        .iadd_imm_s(ic_ptr, i64::from(AastoreIc::PAIR1_OFFSET));
+    let pair1 = builder
+        .ins()
+        .atomic_load(types::I64, MemFlagsData::trusted(), pair1_addr);
+    let hit1 = builder.ins().icmp(IntCC::Equal, packed, pair1);
+    builder.ins().brif(hit1, store_fast, &[], slow_block, &[]);
 
     builder.switch_to_block(store_fast);
     let idx64 = builder.ins().uextend(types::I64, index);
@@ -339,7 +369,7 @@ pub(super) fn emit_aastore(
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     builder.ins().call(
         emit.helpers.aastore_slow,
-        &[emit.ctx_ptr, bci_v, arr, index, val],
+        &[emit.ctx_ptr, bci_v, arr, index, val, ic_ptr],
     );
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[]);

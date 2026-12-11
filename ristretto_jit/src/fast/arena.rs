@@ -33,7 +33,7 @@
 use crate::Error::InternalError;
 use crate::Result;
 use crate::fast::abi::symbols;
-use crate::fast::compiler::{FastHelpers, jit_drem, jit_frem};
+use crate::fast::compiler::{FastHelpers, jit_cos, jit_drem, jit_frem, jit_sin};
 use cranelift::codegen::MachReloc;
 use cranelift::codegen::ir::{ExtFuncData, ExternalName, Function, UserExternalName};
 use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
@@ -209,9 +209,11 @@ pub(crate) struct HelperDecls {
     athrow: HelperDecl,
     exception_matches: HelperDecl,
     take_exception: HelperDecl,
-    nano_time: HelperDecl,
+    call_sync_intrinsic: HelperDecl,
     frem: HelperDecl,
     drem: HelperDecl,
+    sin: HelperDecl,
+    cos: HelperDecl,
 }
 
 impl HelperDecls {
@@ -304,10 +306,10 @@ impl HelperDecls {
                 &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
                 &[],
             )?,
-            // (ctx, bci: i32, arr: i64, idx: i32, val: i64)
+            // (ctx, bci: i32, arr: i64, idx: i32, val: i64, ic_ptr: ptr)
             aastore_slow: decl(
                 symbols::AASTORE_SLOW,
-                &[ptr, types::I32, types::I64, types::I32, types::I64],
+                &[ptr, types::I32, types::I64, types::I32, types::I64, ptr],
                 &[],
             )?,
             // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, ic_ptr: ptr, ic_table_ptr: ptr)
@@ -322,10 +324,10 @@ impl HelperDecls {
                 &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
                 &[types::I32],
             )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32) -> i64
+            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
             ldc_slow: decl(
                 symbols::LDC_SLOW,
-                &[ptr, types::I32, ptr, types::I32],
+                &[ptr, types::I32, ptr, types::I32, ptr, ptr],
                 &[types::I64],
             )?,
             // (ctx, bci: i32, class_ptr: ptr, kind: i32, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr, args_ptr: ptr, nargs: i32) -> i64
@@ -388,12 +390,20 @@ impl HelperDecls {
             )?,
             // (ctx) -> i64
             take_exception: decl(symbols::TAKE_EXCEPTION, &[ptr], &[types::I64])?,
-            // () -> i64
-            nano_time: decl(symbols::NANO_TIME, &[], &[types::I64])?,
+            // (ctx, desc_ptr: ptr, args_ptr: ptr) -> i64
+            call_sync_intrinsic: decl(
+                symbols::CALL_SYNC_INTRINSIC,
+                &[ptr, ptr, ptr],
+                &[types::I64],
+            )?,
             // (a: f32, b: f32) -> f32
             frem: decl(symbols::FREM, &[types::F32, types::F32], &[types::F32])?,
             // (a: f64, b: f64) -> f64
             drem: decl(symbols::DREM, &[types::F64, types::F64], &[types::F64])?,
+            // (a: f64) -> f64
+            sin: decl(symbols::SIN, &[types::F64], &[types::F64])?,
+            // (a: f64) -> f64
+            cos: decl(symbols::COS, &[types::F64], &[types::F64])?,
         })
     }
 
@@ -406,6 +416,10 @@ impl HelperDecls {
             next_id = next_id.saturating_add(1);
             Ok(id)
         })
+    }
+
+    pub(crate) fn import_call_sync_intrinsic(&self, func: &mut Function) -> codegen::ir::FuncRef {
+        self.call_sync_intrinsic.import_into(func)
     }
 
     pub(crate) fn import_into(&self, func: &mut Function) -> FastHelpers {
@@ -437,9 +451,10 @@ impl HelperDecls {
             athrow: self.athrow.import_into(func),
             exception_matches: self.exception_matches.import_into(func),
             take_exception: self.take_exception.import_into(func),
-            nano_time: self.nano_time.import_into(func),
             frem: self.frem.import_into(func),
             drem: self.drem.import_into(func),
+            sin: self.sin.import_into(func),
+            cos: self.cos.import_into(func),
         }
     }
 }
@@ -470,6 +485,8 @@ impl SharedJitArena {
         let mut jit_builder = JITBuilder::with_isa(Arc::clone(target_isa), default_libcall_names());
         jit_builder.symbol(symbols::FREM, jit_frem as *const u8);
         jit_builder.symbol(symbols::DREM, jit_drem as *const u8);
+        jit_builder.symbol(symbols::SIN, jit_sin as *const u8);
+        jit_builder.symbol(symbols::COS, jit_cos as *const u8);
         let mut snapshot = Vec::with_capacity(helper_symbols.len());
         for &(name, ptr) in helper_symbols {
             jit_builder.symbol(name, ptr);
@@ -621,7 +638,7 @@ mod tests {
             (symbols::ATHROW, stub_void as *const u8),
             (symbols::EXCEPTION_MATCHES, stub_i32 as *const u8),
             (symbols::TAKE_EXCEPTION, stub_i64 as *const u8),
-            (symbols::NANO_TIME, stub_i64 as *const u8),
+            (symbols::CALL_SYNC_INTRINSIC, stub_i64 as *const u8),
         ]
     }
 
@@ -699,6 +716,9 @@ mod tests {
             object_array_type_id: 0,
             call_depth: 0,
             vector_tids: std::ptr::null(),
+            thin_lock_obj: 0,
+            thin_lock_depth: 0,
+            thin_lock_pad: 0,
         };
         for (func, offset) in &functions {
             // SAFETY: `func` still retains `Arc<SharedJitArena>` keeping code pages RX.

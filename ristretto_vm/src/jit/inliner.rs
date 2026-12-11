@@ -321,9 +321,10 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             || (!declaring.is_verified() && Thread::should_verify_class(self.vm, declaring))
             || is_stack_sensitive_method(declaring, method)
             || is_daemon_blocking_method(declaring, method)
-            || method
-                .access_flags()
-                .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+            || (method.is_static()
+                && method
+                    .access_flags()
+                    .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED))
             || method.code().iter().any(|ins| {
                 matches!(
                     ins,
@@ -375,17 +376,9 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
             return false;
         };
-        let caller_class = &caller_owner.class;
-        if !caller_class
-            .class_file()
-            .access_flags
-            .contains(ristretto_classfile::ClassAccessFlags::FINAL)
-        {
-            return false;
-        }
-        caller_class
-            .resolve_method("finalize", "()V")
-            .is_ok_and(|resolved| resolved.declaring_class.name() == "java/lang/Object")
+        self.vm
+            .compiler()
+            .is_some_and(|compiler| compiler.can_elide_object_init(self.vm, &caller_owner.class))
     }
 
     fn resolve_instance_field(

@@ -94,6 +94,34 @@ re-zeroing) and trade `1.30–1.63×` G1 peak RSS for low nursery tail latency; 
 See [benchmarks/gc/PERFORMANCE.md](benchmarks/gc/PERFORMANCE.md) for the complete dataset, all six
 OpenJDK 25 collectors, WASI/Wasmtime benchmarks, peak RSS, and full reproduction instructions.
 
+### Standard Compute & OOP Benchmarks (AWFY + SciMark 2.0)
+
+Measured on **19 unmodified standard JVM benchmarks** (**Are We Fast Yet** 14 + **NIST SciMark 2.0** 5)
+comparing Ristretto's Cranelift Fast-Path JIT against **OpenJDK 25 C2 (default)** and **OpenJDK 25 C1**
+(`-XX:TieredStopAtLevel=1`), plus WASI (`wasm32-wasip3`) and Native Interpreted vs. OpenJDK `-Xint` (`342/342`
+runs passed, `0` failures):
+
+<p align="center">
+  <img src="benchmarks/standard/results/graphs/normalized_vs_c2.svg" alt="Ristretto vs OpenJDK 25 C2 and C1 normalized performance across AWFY and SciMark 2.0">
+</p>
+
+| Metric (AWFY + SciMark 2.0) | Ristretto Immix JIT | OpenJDK 25 C1 (Ref) | OpenJDK 25 C2 | Notes |
+|---|---:|---:|---:|---|
+| `Mandelbrot` (AWFY Micro) | **73.5%** (30.6 ms) | 81.7% (27.5 ms) | 100% (22.5 ms) | **90.0%** of C1 (1.36× slower than C2) |
+| `SciMark_SOR` (SciMark 2.0) | **59.5%** (2,162 MFLOPS) | 65.3% (2,375 MFLOPS) | 100% (3,636 MFLOPS) | **91.0%** of C1 (1.68× slower than C2) |
+| `SciMark_FFT` (SciMark 2.0) | **59.3%** (1,886 MFLOPS) | 81.9% (2,605 MFLOPS) | 100% (3,181 MFLOPS) | **72.4%** of C1 (1.69× slower than C2) |
+| `Sieve` / `Permute` / `Queens` / `SparseMatMult` | **35.4%–45.4%** | 41.3%–109.0% | 100% | **33.8%–89.6%** of C1 (2.20–2.83× slower than C2) |
+| **AWFY Micro Geomean (9)** | **24.8%** | 61.3% | 100% | **40.4%** of C1 (4.04× slower than C2) |
+| **AWFY Macro Geomean (5)** | **11.2%** | 42.8% | 100% | **26.2%** of C1 (8.93× slower than C2) |
+| **SciMark 2.0 Geomean (5)** | **27.4%** | 39.2% | 100% | **69.8%** of C1 (3.65× slower than C2) |
+| **Overall Geomean (all 19)** | **20.6%** | **49.6%** | **100%** | **41.6%** of C1 (4.84× slower than C2; 5.6%–73.5% of C2) |
+| **WASI (`wasm32-wasip3`) vs. Native Interp** | **54.7%** geomean | — | — | `171/171` WASI/Interp runs passed, `105.1 MiB` median RSS |
+
+See [benchmarks/standard/PERFORMANCE.md](benchmarks/standard/PERFORMANCE.md) for all 19 benchmarks,
+warmup curves, Peak RSS, JIT execution telemetry, and WASI comparisons, and
+[benchmarks/standard/OPTIMIZATION_ROADMAP.md](benchmarks/standard/OPTIMIZATION_ROADMAP.md) for the
+pure-Rust Cranelift roadmap and Phase 1 measured results toward **≥ 50% geomean of OpenJDK 25 C2** (`≥ 35%` floor).
+
 ## Specification Conformance (Java 8–25)
 
 Ristretto is verified against an executable, specification-anchored differential conformance suite

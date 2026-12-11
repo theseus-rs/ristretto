@@ -467,6 +467,17 @@ impl Class {
         Ok(entry.and_then(|value| value.to_value()))
     }
 
+    /// Lock-free cached `ObjectHeader` pointer for this class's `java.lang.Class` mirror, or null
+    /// if the mirror has not been materialized yet.
+    ///
+    /// The returned pointer stays live as long as this `Class` keeps its rooted `Value` in
+    /// `self.object`.
+    #[inline]
+    #[must_use]
+    pub fn cached_object_header(&self) -> *mut ristretto_gc::ObjectHeader {
+        self.mirror_header.load(Ordering::Acquire)
+    }
+
     /// Set the object for the class.
     ///
     /// # Errors
