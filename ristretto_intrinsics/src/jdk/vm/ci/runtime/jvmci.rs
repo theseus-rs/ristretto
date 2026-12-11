@@ -44,7 +44,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_jvmci_get_runtime_throws_unsupported_operation_on_java25() -> Result<()> {
-        let (_vm, thread) = crate::test::java25_thread().await?;
+        use ristretto_classfile::VerifyMode;
+        use ristretto_classloader::{ClassPath, JAVA_25_VERSION};
+        use ristretto_gc::GarbageCollector;
+        use ristretto_vm::{ConfigurationBuilder, Thread as VmThread, VM};
+        use std::path::PathBuf;
+
+        // `jdk.internal.vm.ci` only has qualified exports, so per JEP 261 it is not in the
+        // default root module set; include it explicitly so `JVMCI` and `Services` resolve in
+        // `jdk.internal.vm.ci` and can access `java.base/jdk.internal.misc.Unsafe`.
+        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let classes_path = cargo_manifest.join("..").join("classes");
+        let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
+        let configuration = ConfigurationBuilder::new()
+            .class_path(ClassPath::from(&[classes_path]))
+            .java_version(JAVA_25_VERSION)
+            .add_module("jdk.internal.vm.ci")
+            .verify_mode(VerifyMode::None)
+            .garbage_collector(GarbageCollector::with_config(gc_config))
+            .batch_compilation(false)
+            .build()?;
+        let vm = VM::new(configuration).await?;
+        let thread = VmThread::new(&Arc::downgrade(&vm), 3);
         let result = thread
             .invoke(
                 "jdk/vm/ci/runtime/JVMCI",

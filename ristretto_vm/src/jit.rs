@@ -1120,7 +1120,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         }
         let caller_mod = caller_class.module_name().ok().flatten();
         let target_mod = referenced_class.module_name().ok().flatten();
-        if caller_mod.is_some() && target_mod.is_some() && caller_mod != target_mod {
+        if caller_mod != target_mod {
             return false;
         }
 
@@ -1410,7 +1410,7 @@ impl VmInlineProvider<'_> {
         }
         let caller_mod = caller_class.module_name().ok().flatten();
         let target_mod = referenced_class.module_name().ok().flatten();
-        if caller_mod.is_some() && target_mod.is_some() && caller_mod != target_mod {
+        if caller_mod != target_mod {
             return None;
         }
         let (declaring_class, field) = referenced_class

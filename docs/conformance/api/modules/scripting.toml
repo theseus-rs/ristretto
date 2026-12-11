@@ -20,7 +20,3 @@ spec = ["script"]
 java = ["8", "11"]
 evidence = ["Test.java#main"]
 expect = "Nashorn JavaScript engine evaluates scripts, accesses bindings, and invokes JS functions through Invocable on Java 8 and 11."
-[[case.xfail]]
-java = ["11"]
-engine = ["all"]
-reason = "Dynamic Nashorn script module fails with IllegalAccessError accessing jdk.nashorn.internal.runtime.linker.Bootstrap on Java 11"

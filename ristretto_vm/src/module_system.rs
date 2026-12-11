@@ -153,6 +153,11 @@ impl ModuleSystem {
     /// - `Module.addExports()` was called at runtime (dynamic).
     #[must_use]
     pub fn is_exported(&self, source_module: &str, package: &str, target_module: &str) -> bool {
+        // Unnamed modules export all their packages to any module that reads them
+        if source_module == ALL_UNNAMED {
+            return true;
+        }
+
         // Check static configuration
         if self
             .resolved_configuration
@@ -161,13 +166,13 @@ impl ModuleSystem {
             return true;
         }
 
-        // Check dynamic runtime state
+        // Check dynamic runtime state (supporting both internal '/' and dotted '.' package names)
         let exports = self.exports.read();
         if let Some(module_exports) = exports.get(source_module)
-            && let Some(targets) = module_exports.get(package)
+            && let Some(targets) = lookup_package_targets(module_exports, package)
         {
             return targets.contains(target_module)
-                || targets.contains("ALL")
+                || targets.contains(ALL_MODULES)
                 || (target_module == ALL_UNNAMED && targets.contains(ALL_UNNAMED));
         }
         false
@@ -210,6 +215,11 @@ impl ModuleSystem {
     /// - `Module.addOpens()` was called at runtime (dynamic).
     #[must_use]
     pub fn is_opened(&self, source_module: &str, package: &str, target_module: &str) -> bool {
+        // Unnamed modules open all their packages
+        if source_module == ALL_UNNAMED {
+            return true;
+        }
+
         // First check if the module is open (all packages implicitly opened)
         if self.is_module_open(source_module) {
             return true;
@@ -223,13 +233,13 @@ impl ModuleSystem {
             return true;
         }
 
-        // Check dynamic runtime state
+        // Check dynamic runtime state (supporting both internal '/' and dotted '.' package names)
         let opens = self.opens.read();
         if let Some(module_opens) = opens.get(source_module)
-            && let Some(targets) = module_opens.get(package)
+            && let Some(targets) = lookup_package_targets(module_opens, package)
         {
             return targets.contains(target_module)
-                || targets.contains("ALL")
+                || targets.contains(ALL_MODULES)
                 || (target_module == ALL_UNNAMED && targets.contains(ALL_UNNAMED));
         }
         false
@@ -387,6 +397,23 @@ impl ModuleSystem {
     pub fn set_boot_unnamed_module(&self, module: Value) {
         let mut guard = self.boot_unnamed_module.write();
         *guard = Some(module);
+    }
+}
+
+/// Looks up package targets accepting either internal (`/`) or dotted (`.`) package names.
+fn lookup_package_targets<'a>(
+    map: &'a AHashMap<String, AHashSet<String>>,
+    package: &str,
+) -> Option<&'a AHashSet<String>> {
+    if let Some(targets) = map.get(package) {
+        return Some(targets);
+    }
+    if package.contains('/') {
+        map.get(&package.replace('/', "."))
+    } else if package.contains('.') {
+        map.get(&package.replace('.', "/"))
+    } else {
+        None
     }
 }
 

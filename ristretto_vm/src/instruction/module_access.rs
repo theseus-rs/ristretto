@@ -20,9 +20,11 @@
 //! - **Same module**: Access within the same module is always allowed.
 //! - **`java.base`**: All named modules implicitly read `java.base`.
 
+use super::method_resolver::is_magic_accessor;
 use crate::Result;
 use crate::frame::Frame;
 use crate::module_system::AccessCheckResult;
+use ristretto_classfile::JAVA_9;
 use ristretto_classloader::Class;
 use std::sync::Arc;
 
@@ -45,8 +47,22 @@ use std::sync::Arc;
 pub(crate) fn check_class_access(frame: &Frame, target_class: &Arc<Class>) -> Result<()> {
     let source_class = frame.class();
 
-    // Same class always has access
-    if Arc::ptr_eq(source_class, target_class) {
+    if is_magic_accessor(source_class) {
+        return Ok(());
+    }
+
+    // Unwrap array classes to their innermost non-array element class (primitive arrays are always accessible)
+    let target_class = if target_class.is_array() {
+        let Some(base) = target_class.array_base_class() else {
+            return Ok(());
+        };
+        base
+    } else {
+        target_class
+    };
+
+    // Primitive types and same class always have access
+    if target_class.is_primitive() || Arc::ptr_eq(source_class, target_class) {
         return Ok(());
     }
 
@@ -59,32 +75,18 @@ pub(crate) fn check_class_access(frame: &Frame, target_class: &Arc<Class>) -> Re
         return Ok(());
     }
 
-    // Get VM for access checking
+    // Get VM for version and access checking
     let thread = frame.thread()?;
     let vm = thread.vm()?;
-
-    // Check module access
-    let result = vm.module_system().check_access(
-        source_module.as_deref(),
-        target_module.as_deref(),
-        target_class.name(),
-    );
-
-    if result.is_allowed() {
+    if !should_enforce_access(vm.java_major_version()) {
         return Ok(());
     }
 
-    // For now, log but don't fail for system modules to avoid breaking tests
-    // In a complete implementation, this would throw IllegalAccessError
-    if should_enforce_access(source_module.as_deref(), target_module.as_deref()) {
-        vm.module_system().require_access(
-            source_module.as_deref(),
-            target_module.as_deref(),
-            target_class.name(),
-        )?;
-    }
-
-    Ok(())
+    vm.module_system().require_access(
+        source_module.as_deref(),
+        target_module.as_deref(),
+        target_class.name(),
+    )
 }
 
 /// Checks if reflective access from the current frame's class to a target class is allowed.
@@ -106,8 +108,18 @@ pub(crate) fn check_class_access(frame: &Frame, target_class: &Arc<Class>) -> Re
 pub(crate) fn check_reflection_access(frame: &Frame, target_class: &Arc<Class>) -> Result<()> {
     let source_class = frame.class();
 
-    // Same class always has access
-    if Arc::ptr_eq(source_class, target_class) {
+    // Unwrap array classes to their innermost non-array element class
+    let target_class = if target_class.is_array() {
+        let Some(base) = target_class.array_base_class() else {
+            return Ok(());
+        };
+        base
+    } else {
+        target_class
+    };
+
+    // Primitive types and same class always have access
+    if target_class.is_primitive() || Arc::ptr_eq(source_class, target_class) {
         return Ok(());
     }
 
@@ -120,32 +132,18 @@ pub(crate) fn check_reflection_access(frame: &Frame, target_class: &Arc<Class>) 
         return Ok(());
     }
 
-    // Get VM for access checking
+    // Get VM for version and access checking
     let thread = frame.thread()?;
     let vm = thread.vm()?;
-
-    // Check module reflection access
-    let result = vm.module_system().check_reflection_access(
-        source_module.as_deref(),
-        target_module.as_deref(),
-        target_class.name(),
-    );
-
-    if result.is_allowed() {
+    if !should_enforce_access(vm.java_major_version()) {
         return Ok(());
     }
 
-    // For now, log but don't fail for system modules to avoid breaking tests
-    // In a complete implementation, this would throw InaccessibleObjectException
-    if should_enforce_access(source_module.as_deref(), target_module.as_deref()) {
-        vm.module_system().require_reflection_access(
-            source_module.as_deref(),
-            target_module.as_deref(),
-            target_class.name(),
-        )?;
-    }
-
-    Ok(())
+    vm.module_system().require_reflection_access(
+        source_module.as_deref(),
+        target_module.as_deref(),
+        target_class.name(),
+    )
 }
 
 /// Checks module access for a class by name.
@@ -168,6 +166,9 @@ pub(crate) fn check_class_access_by_name(
     target_module: Option<&str>,
 ) -> Result<()> {
     let source_class = frame.class();
+    if is_magic_accessor(source_class) {
+        return Ok(());
+    }
     let source_module = source_class.module_name().ok().flatten();
 
     // Same module always has access
@@ -175,29 +176,15 @@ pub(crate) fn check_class_access_by_name(
         return Ok(());
     }
 
-    // Get VM for access checking
+    // Get VM for version and access checking
     let thread = frame.thread()?;
     let vm = thread.vm()?;
-
-    // Check module access
-    let result =
-        vm.module_system()
-            .check_access(source_module.as_deref(), target_module, target_class_name);
-
-    if result.is_allowed() {
+    if !should_enforce_access(vm.java_major_version()) {
         return Ok(());
     }
 
-    // For now, don't enforce for system modules
-    if should_enforce_access(source_module.as_deref(), target_module) {
-        vm.module_system().require_access(
-            source_module.as_deref(),
-            target_module,
-            target_class_name,
-        )?;
-    }
-
-    Ok(())
+    vm.module_system()
+        .require_access(source_module.as_deref(), target_module, target_class_name)
 }
 
 /// Checks module reflection access for a class by name.
@@ -225,31 +212,18 @@ pub(crate) fn check_reflection_access_by_name(
         return Ok(());
     }
 
-    // Get VM for access checking
+    // Get VM for version and access checking
     let thread = frame.thread()?;
     let vm = thread.vm()?;
-
-    // Check module reflection access
-    let result = vm.module_system().check_reflection_access(
-        source_module.as_deref(),
-        target_module,
-        target_class_name,
-    );
-
-    if result.is_allowed() {
+    if !should_enforce_access(vm.java_major_version()) {
         return Ok(());
     }
 
-    // For now, don't enforce for system modules
-    if should_enforce_access(source_module.as_deref(), target_module) {
-        vm.module_system().require_reflection_access(
-            source_module.as_deref(),
-            target_module,
-            target_class_name,
-        )?;
-    }
-
-    Ok(())
+    vm.module_system().require_reflection_access(
+        source_module.as_deref(),
+        target_module,
+        target_class_name,
+    )
 }
 
 /// Converts an access check result to an appropriate error.
@@ -284,36 +258,12 @@ pub fn access_denied_error(
     }
 }
 
-/// Determines whether to enforce access checking based on the modules involved.
+/// Determines whether JPMS access enforcement applies for the given Java major version.
 ///
-/// Currently, we relax enforcement for access to system modules (java.*, jdk.*, etc.)
-/// because:
-/// 1. The module graph is not fully populated from module-info.class files
-/// 2. Many tests rely on accessing system classes without proper module configuration
-///
-/// This should be removed once the module system is fully integrated with
-/// module-info.class parsing from the system modules.
+/// Java 8 and earlier do not have JPMS; Java 9+ enforces strong encapsulation across all modules.
 #[inline]
-fn should_enforce_access(source_module: Option<&str>, target_module: Option<&str>) -> bool {
-    // Don't enforce if either is in the unnamed module
-    if source_module.is_none() || target_module.is_none() {
-        return false;
-    }
-
-    let target = target_module.unwrap_or("");
-
-    // Don't enforce access to system modules for now
-    // These are typically exported via module-info.class which isn't fully parsed yet
-    if target.starts_with("java.")
-        || target.starts_with("jdk.")
-        || target.starts_with("sun.")
-        || target.starts_with("com.sun.")
-    {
-        return false;
-    }
-
-    // Enforce access for application modules
-    true
+const fn should_enforce_access(java_major_version: u16) -> bool {
+    java_major_version >= JAVA_9.java()
 }
 
 #[cfg(test)]
@@ -349,11 +299,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_check_reflection_access_java_lang_object() -> Result<()> {
+    async fn test_check_reflection_access_java_lang_object_denied_when_unopened() -> Result<()> {
         let (_vm, thread, frame) = crate::test::frame().await?;
         let object_class = thread.class("java/lang/Object").await?;
-        // Reflection on java.lang.Object should work (opened by default)
-        check_reflection_access(&frame, &object_class)?;
+        // java.base exports java.lang but does not open it to unnamed modules
+        let result = check_reflection_access(&frame, &object_class);
+        assert!(result.is_err());
+        let error_str = format!("{result:?}");
+        assert!(error_str.contains("InaccessibleObjectException"));
         Ok(())
     }
 
@@ -397,35 +350,13 @@ mod tests {
     }
 
     #[test]
-    fn test_should_enforce_access_unnamed_modules() {
-        // Both unnamed; don't enforce
-        assert!(!should_enforce_access(None, None));
-        // Source unnamed; don't enforce
-        assert!(!should_enforce_access(None, Some("app.module")));
-        // Target unnamed; don't enforce
-        assert!(!should_enforce_access(Some("app.module"), None));
-    }
-
-    #[test]
-    fn test_should_enforce_access_system_modules() {
-        // System modules should not be enforced
-        let source = Some("my.app");
-        assert!(!should_enforce_access(source, Some("java.base")));
-        assert!(!should_enforce_access(source, Some("java.sql")));
-        assert!(!should_enforce_access(source, Some("jdk.compiler")));
-        assert!(!should_enforce_access(source, Some("sun.misc")));
-        assert!(!should_enforce_access(
-            source,
-            Some("com.sun.crypto.provider")
-        ));
-    }
-
-    #[test]
-    fn test_should_enforce_access_application_modules() {
-        // Application modules should be enforced
-        let source = Some("my.app");
-        let target = Some("other.app");
-        assert!(should_enforce_access(source, target));
+    fn test_should_enforce_access_by_java_version() {
+        assert!(!should_enforce_access(8));
+        assert!(should_enforce_access(9));
+        assert!(should_enforce_access(11));
+        assert!(should_enforce_access(17));
+        assert!(should_enforce_access(21));
+        assert!(should_enforce_access(25));
     }
 
     #[test]
@@ -474,5 +405,121 @@ mod tests {
         );
         let error_str = format!("{error:?}");
         assert!(error_str.contains("unnamed module") || error_str.contains(ALL_UNNAMED));
+    }
+
+    #[tokio::test]
+    async fn test_check_class_access_unnamed_to_unexported_system_internal_denied() -> Result<()> {
+        let (_vm, thread, frame) = crate::test::frame().await?;
+        let unsafe_class = thread.class("jdk/internal/misc/Unsafe").await?;
+        let result = check_class_access(&frame, &unsafe_class);
+        assert!(result.is_err());
+        let error_str = format!("{result:?}");
+        assert!(error_str.contains("IllegalAccessError"));
+        assert!(error_str.contains("jdk.internal.misc"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_class_access_unnamed_to_unexported_with_add_exports_allowed() -> Result<()>
+    {
+        use crate::configuration::{ConfigurationBuilder, ModuleExport};
+        use crate::{Thread, VM};
+
+        let config = ConfigurationBuilder::new()
+            .add_export(ModuleExport::new(
+                "java.base",
+                "jdk.internal.misc",
+                ALL_UNNAMED,
+            ))
+            .build()?;
+        let vm = VM::new(config).await?;
+        let thread = Thread::new(&Arc::downgrade(&vm), 1);
+        let caller = thread.class("java/lang/Object").await?;
+        let mut constants = ristretto_classfile::ConstantPool::default();
+        let this_class = constants.add_class("UnnamedCaller")?;
+        let super_class = constants.add_class("java/lang/Object")?;
+        let unnamed_class = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+                this_class,
+                super_class,
+                constant_pool: constants,
+                ..Default::default()
+            },
+        )?;
+        let method = caller.try_get_method("<init>", "()V")?;
+        let frame = Frame::new(&Arc::downgrade(&thread), &unnamed_class, &method);
+        let unsafe_class = thread.class("jdk/internal/misc/Unsafe").await?;
+        check_class_access(&frame, &unsafe_class)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_class_access_array_inherits_element_module() -> Result<()> {
+        let (_vm, thread, frame) = crate::test::frame().await?;
+        let unsafe_array = thread.class("[Ljdk/internal/misc/Unsafe;").await?;
+        assert!(check_class_access(&frame, &unsafe_array).is_err());
+        let primitive_array = thread.class("[I").await?;
+        check_class_access(&frame, &primitive_array)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_class_access_named_to_unnamed_requires_reads() -> Result<()> {
+        let (vm, thread, _frame) = crate::test::frame().await?;
+        let object_class = thread.class("java/lang/Object").await?;
+        let method = object_class.try_get_method("<init>", "()V")?;
+
+        let mut constants_named = ristretto_classfile::ConstantPool::default();
+        let this_named = constants_named.add_class("app/NamedCaller")?;
+        let super_named = constants_named.add_class("java/lang/Object")?;
+        let named_class = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+                this_class: this_named,
+                super_class: super_named,
+                constant_pool: constants_named,
+                ..Default::default()
+            },
+        )?;
+        named_class.set_module_name(Some("app.mod".to_string()))?;
+
+        let mut constants_unnamed = ristretto_classfile::ConstantPool::default();
+        let this_unnamed = constants_unnamed.add_class("cp/UnnamedTarget")?;
+        let super_unnamed = constants_unnamed.add_class("java/lang/Object")?;
+        let unnamed_target = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                access_flags: ristretto_classfile::ClassAccessFlags::PUBLIC,
+                this_class: this_unnamed,
+                super_class: super_unnamed,
+                constant_pool: constants_unnamed,
+                ..Default::default()
+            },
+        )?;
+
+        let frame = Frame::new(&Arc::downgrade(&thread), &named_class, &method);
+        let denied = check_class_access(&frame, &unnamed_target);
+        assert!(denied.is_err());
+        assert!(format!("{denied:?}").contains("does not read unnamed module"));
+
+        vm.module_system().add_read("app.mod", ALL_UNNAMED);
+        check_class_access(&frame, &unnamed_target)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_check_reflection_access_arrays_and_enforcement() -> Result<()> {
+        let (_vm, thread, frame) = crate::test::frame().await?;
+        let primitive_array = thread.class("[I").await?;
+        check_reflection_access(&frame, &primitive_array)?;
+        let string_array = thread.class("[Ljava/lang/String;").await?;
+        assert!(check_reflection_access(&frame, &string_array).is_err());
+        let unsafe_array = thread.class("[Ljdk/internal/misc/Unsafe;").await?;
+        assert!(check_reflection_access(&frame, &unsafe_array).is_err());
+        check_reflection_access(&frame, frame.class())?;
+        Ok(())
     }
 }

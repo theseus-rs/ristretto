@@ -571,6 +571,9 @@ impl Class {
     ///
     /// Returns an error if the lock is poisoned.
     pub fn module_name(&self) -> Result<Option<String>> {
+        if let Some(base) = &self.array_base_class {
+            return base.module_name();
+        }
         let module_name = self
             .module_name
             .read()

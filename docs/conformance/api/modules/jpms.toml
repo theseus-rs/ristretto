@@ -63,3 +63,46 @@ spec = ["finder", "jpms"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "ModuleDescriptor equality/hashCode match built metadata, and Configuration.resolve rejects cyclic requires and split packages with ResolutionException."
+
+[[case]]
+id = "API.MODULES.JPMS_UNNAMED_INTERNAL_ENCAPSULATION"
+spec = ["jpms"]
+java = "$jdk11_plus"
+javac_args = ["--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"]
+evidence = ["Test.java#main", "InternalProbe.java#callStatic"]
+expect = "Unnamed classpath code attempting bytecode access (invokestatic, ldc, anewarray, checkcast) to an unexported java.base internal package fails with IllegalAccessError by default."
+
+[[case]]
+id = "API.MODULES.JPMS_UNNAMED_ADD_EXPORTS_INTERNAL"
+spec = ["jpms"]
+java = "$jdk11_plus"
+javac_args = ["--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"]
+jvm_args = ["--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "CLI --add-exports=java.base/jdk.internal.misc=ALL-UNNAMED grants unnamed classpath code bytecode access to jdk.internal.misc.Unsafe."
+
+[[case]]
+id = "API.MODULES.JPMS_NAMED_INTERNAL_ENCAPSULATION"
+spec = ["jpms"]
+java = "$jdk11_plus"
+main_module = "app.mod/app.Main"
+javac_args = ["--add-exports=java.base/jdk.internal.misc=app.mod"]
+evidence = ["modules/app.mod/app/Main.java#main", "modules/app.mod/app/InternalProbe.java#callStatic"]
+expect = "Named application module attempting bytecode access (invokestatic, ldc, anewarray, checkcast) to an unexported java.base internal package fails with IllegalAccessError by default."
+
+[[case]]
+id = "API.MODULES.JPMS_NAMED_ADD_EXPORTS_INTERNAL"
+spec = ["jpms"]
+java = "$jdk11_plus"
+main_module = "app.mod/app.Main"
+javac_args = ["--add-exports=java.base/jdk.internal.misc=app.mod"]
+jvm_args = ["--add-exports=java.base/jdk.internal.misc=app.mod"]
+evidence = ["modules/app.mod/app/Main.java#main"]
+expect = "CLI --add-exports=java.base/jdk.internal.misc=app.mod grants a named module bytecode access to jdk.internal.misc.Unsafe."
+
+[[case]]
+id = "API.MODULES.JPMS_BOOT_MODULE_REFERENCE"
+spec = ["layer", "finder"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Boot-layer ModuleReference reports jrt:/<module> location and opens a working ModuleReader supporting find, open, read, and list consistently with ModuleFinder.ofSystem."

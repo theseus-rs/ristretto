@@ -120,6 +120,11 @@ impl ModuleSystem {
             return AccessCheckResult::NotReadable;
         }
 
+        // Unnamed modules export all their packages to any module that reads them
+        if to_module == ALL_UNNAMED {
+            return AccessCheckResult::Allowed;
+        }
+
         // Check if the package is exported
         if !self.is_exported(to_module, package, from_module) {
             return AccessCheckResult::NotExported;
@@ -224,6 +229,11 @@ impl ModuleSystem {
         } else {
             ["module ", from_module].concat()
         };
+        let to_display = if to_module == ALL_UNNAMED {
+            "unnamed module".to_string()
+        } else {
+            ["module ", to_module].concat()
+        };
 
         // Use dot notation for package names in error messages (JDK style)
         let package_display = package.replace('/', ".");
@@ -236,22 +246,22 @@ impl ModuleSystem {
                 &from_display,
                 " cannot access class ",
                 &class_display,
-                " (in module ",
-                to_module,
+                " (in ",
+                &to_display,
                 ") because ",
                 &from_display,
-                " does not read module ",
-                to_module,
+                " does not read ",
+                &to_display,
             ]
             .concat(),
             AccessCheckResult::NotExported => [
                 &from_display,
                 " cannot access class ",
                 &class_display,
-                " (in module ",
-                to_module,
-                ") because module ",
-                to_module,
+                " (in ",
+                &to_display,
+                ") because ",
+                &to_display,
                 " does not export ",
                 &package_display,
                 " to ",
@@ -261,8 +271,7 @@ impl ModuleSystem {
             AccessCheckResult::NotOpened => {
                 // Format to match JDK's InaccessibleObjectException message
                 [
-                    "module ",
-                    to_module,
+                    &to_display,
                     " does not \"opens ",
                     &package_display,
                     "\" to ",

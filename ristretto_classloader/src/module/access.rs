@@ -138,6 +138,11 @@ impl<'a> AccessCheck<'a> {
             return AccessCheckResult::NotReadable;
         }
 
+        // Unnamed modules export all their packages to any module that reads them
+        if to_module == UNNAMED_MODULE {
+            return AccessCheckResult::Allowed;
+        }
+
         // Check export
         if !self.is_exported(to_module, package, from_module) {
             return AccessCheckResult::NotExported;
@@ -242,13 +247,29 @@ impl<'a> AccessCheck<'a> {
     fn check_unnamed_module_access(&self, to_module: &str, package: &str) -> AccessCheckResult {
         // Unnamed module can read all named modules, so just check exports
 
+        // Check --add-exports for ALL-UNNAMED (supporting both internal '/' and dotted '.' package names)
+        if let Some(module_exports) = self.config.add_exports().get(to_module) {
+            let targets = module_exports.get(package).or_else(|| {
+                if package.contains('/') {
+                    module_exports.get(&package.replace('/', "."))
+                } else if package.contains('.') {
+                    module_exports.get(&package.replace('.', "/"))
+                } else {
+                    None
+                }
+            });
+            if targets.is_some_and(|t| t.contains(UNNAMED_MODULE) || t.contains("ALL")) {
+                return AccessCheckResult::Allowed;
+            }
+        }
+
         // Check if package is exported (at least unqualified)
         if let Some(module) = self.config.get(to_module) {
             let descriptor = module.descriptor();
 
             // Automatic modules export all packages
             if module.reference().is_automatic() {
-                if descriptor.packages.contains(package) {
+                if descriptor.contains_package(package) {
                     return AccessCheckResult::Allowed;
                 }
                 return AccessCheckResult::NotExported;
@@ -263,16 +284,6 @@ impl<'a> AccessCheck<'a> {
             if descriptor.exports_package(package, Some(UNNAMED_MODULE)) {
                 return AccessCheckResult::Allowed;
             }
-
-            // Check --add-exports for ALL-UNNAMED (supporting both internal '/' and dotted '.' package names)
-            if let Some(module_exports) = self.config.add_exports().get(to_module)
-                && let Some(targets) = module_exports
-                    .get(package)
-                    .or_else(|| module_exports.get(&package.replace('/', ".")))
-                && targets.contains(UNNAMED_MODULE)
-            {
-                return AccessCheckResult::Allowed;
-            }
         }
 
         AccessCheckResult::NotExported
@@ -282,17 +293,33 @@ impl<'a> AccessCheck<'a> {
     fn check_unnamed_module_reflection(&self, to_module: &str, package: &str) -> AccessCheckResult {
         // Unnamed module can read all named modules, so just check opens
 
+        // Check --add-opens for ALL-UNNAMED (supporting both internal '/' and dotted '.' package names)
+        if let Some(module_opens) = self.config.add_opens().get(to_module) {
+            let targets = module_opens.get(package).or_else(|| {
+                if package.contains('/') {
+                    module_opens.get(&package.replace('/', "."))
+                } else if package.contains('.') {
+                    module_opens.get(&package.replace('.', "/"))
+                } else {
+                    None
+                }
+            });
+            if targets.is_some_and(|t| t.contains(UNNAMED_MODULE) || t.contains("ALL")) {
+                return AccessCheckResult::Allowed;
+            }
+        }
+
         if let Some(module) = self.config.get(to_module) {
             let descriptor = module.descriptor();
 
             // Open modules open all packages
-            if descriptor.is_open() && descriptor.packages.contains(package) {
+            if descriptor.is_open() && descriptor.contains_package(package) {
                 return AccessCheckResult::Allowed;
             }
 
             // Automatic modules open all packages
             if module.reference().is_automatic() {
-                if descriptor.packages.contains(package) {
+                if descriptor.contains_package(package) {
                     return AccessCheckResult::Allowed;
                 }
                 return AccessCheckResult::NotOpened;
@@ -305,16 +332,6 @@ impl<'a> AccessCheck<'a> {
 
             // Check qualified opens to ALL-UNNAMED
             if descriptor.opens_package(package, Some(UNNAMED_MODULE)) {
-                return AccessCheckResult::Allowed;
-            }
-
-            // Check --add-opens for ALL-UNNAMED (supporting both internal '/' and dotted '.' package names)
-            if let Some(module_opens) = self.config.add_opens().get(to_module)
-                && let Some(targets) = module_opens
-                    .get(package)
-                    .or_else(|| module_opens.get(&package.replace('/', ".")))
-                && targets.contains(UNNAMED_MODULE)
-            {
                 return AccessCheckResult::Allowed;
             }
         }
@@ -966,5 +983,61 @@ mod tests {
 
         let result = checker.require_reflection_access("module.a", "module.b", "module.b/api");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_unnamed_exports_opens_and_package_notation_variants() {
+        let mut add_exports = AHashMap::new();
+        let mut mod_b_exports = AHashMap::new();
+        let mut all_unnamed = AHashSet::new();
+        all_unnamed.insert(UNNAMED_MODULE.to_string());
+        mod_b_exports.insert("com.example.dotted".to_string(), all_unnamed.clone());
+        mod_b_exports.insert("com/example/slashed".to_string(), all_unnamed.clone());
+        let mut all_target = AHashSet::new();
+        all_target.insert("ALL".to_string());
+        mod_b_exports.insert("single".to_string(), all_target.clone());
+        add_exports.insert("module.b".to_string(), mod_b_exports);
+
+        let mut add_opens = AHashMap::new();
+        let mut mod_b_opens = AHashMap::new();
+        mod_b_opens.insert("com.example.dotted".to_string(), all_unnamed.clone());
+        mod_b_opens.insert("com/example/slashed".to_string(), all_unnamed);
+        mod_b_opens.insert("single".to_string(), all_target);
+        add_opens.insert("module.b".to_string(), mod_b_opens);
+
+        let module_a = create_resolved_module(create_descriptor("module.a"), vec![UNNAMED_MODULE]);
+        let module_b = create_resolved_module(create_descriptor("module.b"), vec![]);
+        let mut modules = BTreeMap::new();
+        modules.insert("module.a".to_string(), module_a);
+        modules.insert("module.b".to_string(), module_b);
+        let config = ResolvedConfiguration::new(modules, AHashMap::new(), add_exports, add_opens);
+        let checker = AccessCheck::new(&config);
+
+        // Named module reading ALL-UNNAMED can access unnamed module packages
+        assert_eq!(
+            checker.check_access("module.a", UNNAMED_MODULE, "unnamed/pkg"),
+            AccessCheckResult::Allowed
+        );
+        // Unnamed module accessing named module via dotted, slashed, single-segment, and miss
+        for pkg in ["com/example/dotted", "com.example.slashed", "single"] {
+            assert_eq!(
+                checker.check_access(UNNAMED_MODULE, "module.b", pkg),
+                AccessCheckResult::Allowed,
+                "export {pkg}"
+            );
+            assert_eq!(
+                checker.check_reflection_access(UNNAMED_MODULE, "module.b", pkg),
+                AccessCheckResult::Allowed,
+                "open {pkg}"
+            );
+        }
+        assert_eq!(
+            checker.check_access(UNNAMED_MODULE, "module.b", "unmatched"),
+            AccessCheckResult::NotExported
+        );
+        assert_eq!(
+            checker.check_reflection_access(UNNAMED_MODULE, "module.b", "unmatched"),
+            AccessCheckResult::NotOpened
+        );
     }
 }

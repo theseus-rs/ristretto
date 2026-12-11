@@ -1,8 +1,9 @@
 use ristretto_classfile::JAVA_17;
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classfile::attributes::RequiresFlags;
-use ristretto_classloader::module::ModuleDescriptor;
-use ristretto_classloader::module::{Exports, Opens, Provides, Requires, ResolvedConfiguration};
+use ristretto_classloader::module::{
+    Exports, ModuleDescriptor, Opens, Provides, Requires, ResolvedConfiguration, ResolvedModule,
+};
 use ristretto_classloader::{Class, Object, Reference, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::module_access::ModuleAccess;
@@ -94,6 +95,7 @@ async fn create_populated_layer<T: Thread + 'static>(
         let java_desc = create_module_descriptor_direct(
             thread,
             desc,
+            rm.reference().is_automatic(),
             &descriptor_class,
             &requires_class,
             &exports_class,
@@ -283,7 +285,7 @@ async fn populate_module_edges<T: Thread + 'static>(
     for rm in resolved_config.modules() {
         if let Some(module_value) = module_map.get(rm.name()) {
             let mut reads = Vec::new();
-            let mut reads_all_unnamed = rm.descriptor().is_automatic();
+            let mut reads_all_unnamed = rm.reference().is_automatic();
             for read_name in rm.reads() {
                 if read_name == "ALL-UNNAMED" {
                     reads_all_unnamed = true;
@@ -536,6 +538,10 @@ async fn create_resolved_modules<T: Thread + 'static>(
     let vm = thread.vm()?;
     let gc = vm.garbage_collector();
 
+    // Ensure ModuleBootstrap.<clinit> has initialized ModuleBootstrap.patcher before invoking
+    // SystemModuleFinders.toModuleReference (relevant when boot() is called directly in tests).
+    let _ = thread.class("jdk/internal/module/ModuleBootstrap").await;
+
     let mref_class = match thread
         .class("jdk/internal/module/ModuleReferenceImpl")
         .await
@@ -551,32 +557,9 @@ async fn create_resolved_modules<T: Thread + 'static>(
     if let (Some(mref_cls), Some(rm_cls)) = (mref_class.as_ref(), resolved_module_class.as_ref()) {
         for rm in resolved_config.modules() {
             let desc = rm.descriptor();
+            let java_desc = java_descriptors.get(&desc.name);
 
-            // Create ModuleReference directly. ModuleReference is abstract in OpenJDK,
-            // but Object::new does not enforce abstract-class checks. This is intentional:
-            // we only need the `descriptor` field (accessed via the final `descriptor()`
-            // method), and the abstract `open()` method is never called during bootstrap.
-            let mut mref_object =
-                Object::new_in_async(thread.vm()?.garbage_collector(), mref_cls.clone()).await?;
-            if let Some(java_desc) = java_descriptors.get(&desc.name) {
-                mref_object.set_value_unchecked("descriptor", java_desc.clone())?;
-            }
-            // JDK 17+ caches a descriptor-derived hash in ModuleReferenceImpl. Populate it
-            // directly so Configuration graph construction does not interpret hashCode for
-            // every reference. JDK 11 uses a different modifier hash and stays on the Java path.
-            if vm.java_major_version() >= JAVA_17.java()
-                && mref_cls.name() == "jdk/internal/module/ModuleReferenceImpl"
-            {
-                let hash = module_descriptor_hash_code(desc)
-                    .wrapping_mul(43)
-                    .wrapping_mul(43);
-                let hash = match hash {
-                    0 => -1,
-                    hash => hash,
-                };
-                mref_object.set_value_unchecked("hash", Value::Int(hash))?;
-            }
-            let mref_value = Value::try_from_object_async(gc, mref_object).await?;
+            let mref_value = create_boot_module_reference(thread, rm, java_desc, mref_cls).await?;
 
             let mut rm_object =
                 Object::new_in_async(thread.vm()?.garbage_collector(), rm_cls.clone()).await?;
@@ -593,6 +576,188 @@ async fn create_resolved_modules<T: Thread + 'static>(
 
     let config_name_to_module = create_hashed_map(thread, name_entries).await?;
     Ok((config_name_to_module, resolved_module_map))
+}
+
+/// Creates a `java.lang.module.ModuleReference` for a resolved boot-layer module.
+///
+/// For system modules, delegates to `jdk.internal.module.SystemModuleFinders.toModuleReference`,
+/// which constructs a `ModuleReferenceImpl` with `location = jrt:/<module>` and a working
+/// `Supplier<ModuleReader>` backed by `SystemModuleFinders$SystemModuleReader` / `ImageReader`
+/// across Java 11, 17, 21, and 25.
+///
+/// For non-system boot modules (`--module-path`, `--upgrade-module-path`, automatic modules),
+/// resolves via `ModuleFinder.of(Path...)` when possible so both `location()` and `open()` work,
+/// falling back to a `ModuleReferenceImpl` carrying the module's `file:` `URI`.
+async fn create_boot_module_reference<T: Thread + 'static>(
+    thread: &Arc<T>,
+    rm: &ResolvedModule,
+    java_desc: Option<&Value>,
+    mref_cls: &Arc<Class>,
+) -> Result<Value> {
+    let desc = rm.descriptor();
+
+    if rm.reference().is_system()
+        && let Some(java_desc) = java_desc
+    {
+        match thread
+            .invoke(
+                "jdk.internal.module.SystemModuleFinders",
+                "toModuleReference(Ljava/lang/module/ModuleDescriptor;Ljdk/internal/module/ModuleTarget;Ljdk/internal/module/ModuleHashes;Ljdk/internal/module/ModuleHashes$HashSupplier;Ljdk/internal/module/ModuleResolution;)Ljava/lang/module/ModuleReference;",
+                &[
+                    java_desc.clone(),
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                ],
+            )
+            .await
+        {
+            Ok(Some(mref)) if !mref.is_null() => return Ok(mref),
+            Ok(_) => {}
+            Err(error) => {
+                debug!(
+                    "SystemModuleFinders.toModuleReference failed for {}: {error}",
+                    desc.name
+                );
+            }
+        }
+    } else if let Some(location_path) = rm.reference().location() {
+        let path_str = location_path.to_string_lossy();
+        if let Ok(Some(mref)) = find_path_module_reference(thread, &path_str, &desc.name).await {
+            return Ok(mref);
+        }
+        if let Some(java_desc) = java_desc
+            && let Ok(uri) = create_file_uri(thread, &path_str).await
+            && !uri.is_null()
+            && let Ok(mref) = thread
+                .object(
+                    "jdk.internal.module.ModuleReferenceImpl",
+                    "Ljava/lang/module/ModuleDescriptor;Ljava/net/URI;Ljava/util/function/Supplier;Ljdk/internal/module/ModulePatcher;Ljdk/internal/module/ModuleTarget;Ljdk/internal/module/ModuleHashes;Ljdk/internal/module/ModuleHashes$HashSupplier;Ljdk/internal/module/ModuleResolution;",
+                    &[
+                        java_desc.clone(),
+                        uri,
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(None),
+                    ],
+                )
+                .await
+        {
+            return Ok(mref);
+        }
+    }
+
+    // Fallback when SystemModuleFinders or path lookup is unavailable.
+    let vm = thread.vm()?;
+    let gc = vm.garbage_collector();
+    let mut mref_object = Object::new_in_async(gc, mref_cls.clone()).await?;
+    if let Some(java_desc) = java_desc {
+        mref_object.set_value_unchecked("descriptor", java_desc.clone())?;
+    }
+    if vm.java_major_version() >= JAVA_17.java()
+        && mref_cls.name() == "jdk/internal/module/ModuleReferenceImpl"
+    {
+        let hash = module_descriptor_hash_code(desc)
+            .wrapping_mul(43)
+            .wrapping_mul(43);
+        let hash = match hash {
+            0 => -1,
+            hash => hash,
+        };
+        mref_object.set_value_unchecked("hash", Value::Int(hash))?;
+    }
+    Ok(Value::try_from_object_async(gc, mref_object).await?)
+}
+
+/// Resolves a `ModuleReference` for a module located on disk (JAR or exploded directory) via
+/// `ModuleFinder.of(Path...)`.
+async fn find_path_module_reference<T: Thread + 'static>(
+    thread: &Arc<T>,
+    path_str: &str,
+    module_name: &str,
+) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let gc = vm.garbage_collector();
+    let path_arg = thread.intern_string(path_str).await?;
+    let empty_strings_class = thread.class("[Ljava/lang/String;").await?;
+    let empty_strings = Value::try_new_object_async(
+        gc,
+        Reference::try_from((empty_strings_class, Vec::<Value>::new()))?,
+    )
+    .await?;
+    let Some(path_obj) = thread
+        .invoke(
+            "java.nio.file.Paths",
+            "get(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;",
+            &[path_arg, empty_strings],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let path_array_class = thread.class("[Ljava/nio/file/Path;").await?;
+    let path_array =
+        Value::try_new_object_async(gc, Reference::try_from((path_array_class, vec![path_obj]))?)
+            .await?;
+    let Some(finder) = thread
+        .invoke(
+            "java.lang.module.ModuleFinder",
+            "of([Ljava/nio/file/Path;)Ljava/lang/module/ModuleFinder;",
+            &[path_array],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if finder.is_null() {
+        return Ok(None);
+    }
+    let finder_class = finder.as_object_ref()?.class().name().replace('/', ".");
+    let name_arg = thread.intern_string(module_name).await?;
+    let Some(opt) = thread
+        .invoke(
+            &finder_class,
+            "find(Ljava/lang/String;)Ljava/util/Optional;",
+            &[finder, name_arg],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if opt.is_null() {
+        return Ok(None);
+    }
+    let Some(mref) = thread
+        .invoke(
+            "java.util.Optional",
+            "orElse(Ljava/lang/Object;)Ljava/lang/Object;",
+            &[opt, Value::Object(None)],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if mref.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(mref))
+}
+
+/// Converts a filesystem path string to a `java.net.URI` via `new File(path).toURI()`.
+async fn create_file_uri<T: Thread + 'static>(thread: &Arc<T>, path_str: &str) -> Result<Value> {
+    let path_arg = thread.intern_string(path_str).await?;
+    let file_obj = thread
+        .object("java.io.File", "Ljava/lang/String;", &[path_arg])
+        .await?;
+    let uri = thread
+        .invoke("java.io.File", "toURI()Ljava/net/URI;", &[file_obj])
+        .await?
+        .unwrap_or(Value::Object(None));
+    Ok(uri)
 }
 
 /// Creates a `HashSet` Java object from an iterator of Values.
@@ -873,6 +1038,7 @@ async fn create_empty_layer<T: Thread + 'static>(thread: &Arc<T>) -> Result<Opti
 async fn create_module_descriptor_direct<T: Thread + 'static>(
     thread: &Arc<T>,
     desc: &ModuleDescriptor,
+    is_automatic: bool,
     descriptor_class: &Arc<Class>,
     requires_class: &Arc<Class>,
     exports_class: &Arc<Class>,
@@ -895,7 +1061,8 @@ async fn create_module_descriptor_direct<T: Thread + 'static>(
     if let Err(e) = md_object.set_value_unchecked("open", Value::Int(i32::from(desc.is_open()))) {
         debug!("Failed to set ModuleDescriptor.open: {e}");
     }
-    if let Err(e) = md_object.set_value_unchecked("automatic", Value::Int(0)) {
+    if let Err(e) = md_object.set_value_unchecked("automatic", Value::Int(i32::from(is_automatic)))
+    {
         debug!("Failed to set ModuleDescriptor.automatic: {e}");
     }
 
@@ -1630,6 +1797,187 @@ mod tests {
                 resolved_module.name()
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_boot_module_reference_location_and_reader() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let layer = boot(Arc::clone(&thread), Parameters::default())
+            .await?
+            .expect("module layer");
+
+        let config = vm
+            .invoke(
+                "java.lang.ModuleLayer",
+                "configuration()Ljava/lang/module/Configuration;",
+                std::slice::from_ref(&layer),
+            )
+            .await?
+            .expect("configuration");
+        let base_name = thread.intern_string("java.base").await?;
+        let resolved_opt = vm
+            .invoke(
+                "java.lang.module.Configuration",
+                "findModule(Ljava/lang/String;)Ljava/util/Optional;",
+                &[config, base_name],
+            )
+            .await?
+            .expect("optional resolved module");
+        let resolved = vm
+            .invoke(
+                "java.util.Optional",
+                "orElseThrow()Ljava/lang/Object;",
+                &[resolved_opt],
+            )
+            .await?
+            .expect("resolved module");
+        let mref = vm
+            .invoke(
+                "java.lang.module.ResolvedModule",
+                "reference()Ljava/lang/module/ModuleReference;",
+                &[resolved],
+            )
+            .await?
+            .expect("module reference");
+        let loc_opt = vm
+            .invoke(
+                "java.lang.module.ModuleReference",
+                "location()Ljava/util/Optional;",
+                std::slice::from_ref(&mref),
+            )
+            .await?
+            .expect("location optional");
+        let loc_uri = vm
+            .invoke(
+                "java.util.Optional",
+                "orElseThrow()Ljava/lang/Object;",
+                &[loc_opt],
+            )
+            .await?
+            .expect("location uri");
+        let loc_str = vm
+            .invoke("java.net.URI", "toString()Ljava/lang/String;", &[loc_uri])
+            .await?
+            .expect("uri string")
+            .as_string()?;
+        assert_eq!(loc_str, "jrt:/java.base");
+
+        let reader = vm
+            .invoke(
+                "java.lang.module.ModuleReference",
+                "open()Ljava/lang/module/ModuleReader;",
+                &[mref],
+            )
+            .await?
+            .expect("module reader");
+        assert!(!reader.is_null());
+        let obj_class_name = thread.intern_string("java/lang/Object.class").await?;
+        let reader_class = reader.as_object_ref()?.class().name().replace('/', ".");
+        let found_opt = vm
+            .invoke(
+                &reader_class,
+                "find(Ljava/lang/String;)Ljava/util/Optional;",
+                &[reader.clone(), obj_class_name],
+            )
+            .await?
+            .expect("find optional");
+        let found_uri = vm
+            .invoke(
+                "java.util.Optional",
+                "orElseThrow()Ljava/lang/Object;",
+                &[found_opt],
+            )
+            .await?
+            .expect("found uri");
+        let found_str = vm
+            .invoke("java.net.URI", "toString()Ljava/lang/String;", &[found_uri])
+            .await?
+            .expect("found uri string")
+            .as_string()?;
+        assert_eq!(found_str, "jrt:/java.base/java/lang/Object.class");
+        let _ = vm.invoke(&reader_class, "close()V", &[reader]).await?;
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_create_boot_module_reference_non_system_and_fallback() -> Result<()> {
+        use ristretto_classloader::module::{ModuleReference, ModuleSource};
+        let (_vm, thread) = crate::test::thread().await?;
+        let _ = thread.class("jdk/internal/module/ModuleBootstrap").await?;
+        let mref_cls = thread
+            .class("jdk/internal/module/ModuleReferenceImpl")
+            .await?;
+
+        let layer = boot(Arc::clone(&thread), Parameters::default())
+            .await?
+            .expect("module layer");
+        let base_name = thread.intern_string("java.base").await?;
+        let base_mod_opt = thread
+            .invoke(
+                "java.lang.ModuleLayer",
+                "findModule(Ljava/lang/String;)Ljava/util/Optional;",
+                &[layer, base_name],
+            )
+            .await?
+            .expect("findModule");
+        let base_mod = thread
+            .invoke(
+                "java.util.Optional",
+                "orElseThrow()Ljava/lang/Object;",
+                &[base_mod_opt],
+            )
+            .await?
+            .expect("base module");
+        let java_desc = thread
+            .invoke(
+                "java.lang.Module",
+                "getDescriptor()Ljava/lang/module/ModuleDescriptor;",
+                &[base_mod],
+            )
+            .await?
+            .expect("descriptor");
+
+        // 1. Automatic JAR on disk resolved via ModuleFinder.of(Path...)
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ristretto-modref-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let jar_path = tmp_dir.join("demoauto.jar");
+        let empty_zip: [u8; 22] = [
+            0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        std::fs::write(&jar_path, empty_zip)?;
+        let rm_jar = ResolvedModule::new(ModuleReference::automatic(
+            ModuleDescriptor::new("demoauto".to_string()),
+            jar_path.clone(),
+        ));
+        let jar_mref =
+            create_boot_module_reference(&thread, &rm_jar, Some(&java_desc), &mref_cls).await?;
+        assert!(!jar_mref.is_null());
+
+        // 2. Non-existent disk path falls back to ModuleReferenceImpl with file: URI
+        let missing_path = tmp_dir.join("missing.jar");
+        let rm_missing = ResolvedModule::new(ModuleReference::new(
+            ModuleDescriptor::new("missing.mod".to_string()),
+            ModuleSource::ModulePath,
+            Some(missing_path),
+        ));
+        let file_mref =
+            create_boot_module_reference(&thread, &rm_missing, Some(&java_desc), &mref_cls).await?;
+        assert!(!file_mref.is_null());
+
+        // 3. Non-system module with no location falls back to direct ModuleReferenceImpl allocation
+        let rm_noloc = ResolvedModule::new(ModuleReference::new(
+            ModuleDescriptor::new("synthetic.mod".to_string()),
+            ModuleSource::Synthetic,
+            None,
+        ));
+        let fallback_mref =
+            create_boot_module_reference(&thread, &rm_noloc, Some(&java_desc), &mref_cls).await?;
+        assert!(!fallback_mref.is_null());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
 }

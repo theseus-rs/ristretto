@@ -164,15 +164,41 @@ impl ModuleDescriptor {
         false // Will be set by the caller when creating automatic modules
     }
 
+    /// Returns true if the package is contained in this module, accepting either internal (`/`)
+    /// or dotted (`.`) package name notation.
+    #[must_use]
+    pub fn contains_package(&self, package: &str) -> bool {
+        if self.packages.contains(package) {
+            return true;
+        }
+        if package.contains('/') {
+            self.packages.contains(&package.replace('/', "."))
+        } else if package.contains('.') {
+            self.packages.contains(&package.replace('.', "/"))
+        } else {
+            false
+        }
+    }
+
     /// Returns true if the package is exported (unqualified or to the target).
     #[must_use]
     pub fn exports_package(&self, package: &str, to_module: Option<&str>) -> bool {
+        let alt = if package.contains('/') {
+            Some(package.replace('/', "."))
+        } else if package.contains('.') {
+            Some(package.replace('.', "/"))
+        } else {
+            None
+        };
         for export in &self.exports {
-            if export.package == package {
-                return match to_module {
+            if export.package == package || alt.as_deref() == Some(export.package.as_str()) {
+                let allowed = match to_module {
                     Some(module) => export.exports_to(module),
                     None => !export.is_qualified(),
                 };
+                if allowed {
+                    return true;
+                }
             }
         }
         false
@@ -183,15 +209,25 @@ impl ModuleDescriptor {
     pub fn opens_package(&self, package: &str, to_module: Option<&str>) -> bool {
         // Open modules have all packages implicitly opened
         if self.is_open() {
-            return self.packages.contains(package);
+            return self.contains_package(package);
         }
 
+        let alt = if package.contains('/') {
+            Some(package.replace('/', "."))
+        } else if package.contains('.') {
+            Some(package.replace('.', "/"))
+        } else {
+            None
+        };
         for open in &self.opens {
-            if open.package == package {
-                return match to_module {
+            if open.package == package || alt.as_deref() == Some(open.package.as_str()) {
+                let allowed = match to_module {
                     Some(module) => open.opens_to(module),
                     None => !open.is_qualified(),
                 };
+                if allowed {
+                    return true;
+                }
             }
         }
         false
@@ -759,5 +795,43 @@ mod tests {
         };
         assert!(!export.is_qualified());
         assert!(export.exports_to("any.module"));
+    }
+
+    #[test]
+    fn test_package_notation_normalization() {
+        let mut descriptor = ModuleDescriptor::new("com.example".to_string());
+        descriptor
+            .packages
+            .insert("com/example/slashed".to_string());
+        descriptor.packages.insert("com.example.dotted".to_string());
+        descriptor.exports.push(Exports {
+            package: "com/example/slashed".to_string(),
+            targets: None,
+        });
+        descriptor.exports.push(Exports {
+            package: "com.example.dotted".to_string(),
+            targets: None,
+        });
+        descriptor.opens.push(Opens {
+            package: "com/example/slashed".to_string(),
+            targets: None,
+        });
+        descriptor.opens.push(Opens {
+            package: "com.example.dotted".to_string(),
+            targets: None,
+        });
+
+        assert!(descriptor.contains_package("com/example/slashed"));
+        assert!(descriptor.contains_package("com.example.slashed"));
+        assert!(descriptor.contains_package("com/example/dotted"));
+        assert!(!descriptor.contains_package("single"));
+
+        assert!(descriptor.exports_package("com.example.slashed", None));
+        assert!(descriptor.exports_package("com/example/dotted", Some("other")));
+        assert!(!descriptor.exports_package("single", None));
+
+        assert!(descriptor.opens_package("com.example.slashed", None));
+        assert!(descriptor.opens_package("com/example/dotted", Some("other")));
+        assert!(!descriptor.opens_package("single", None));
     }
 }

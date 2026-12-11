@@ -229,7 +229,7 @@ impl Resolver {
             }
         }
 
-        // Handle automatic modules; they read all resolved named modules
+        // Handle automatic modules; they read all resolved named modules and all unnamed modules
         let resolved_names: AHashSet<String> = resolved.keys().cloned().collect();
         for (name, module) in &mut resolved {
             if module.reference.is_automatic() {
@@ -238,6 +238,7 @@ impl Resolver {
                         module.add_read(other_name.clone());
                     }
                 }
+                module.add_read("ALL-UNNAMED".to_string());
             }
         }
 
@@ -588,10 +589,15 @@ impl ResolvedConfiguration {
     /// Returns true if module `to` exports `package` to module `from`.
     #[must_use]
     pub fn exports(&self, to: &str, package: &str, from: &str) -> bool {
-        // Check --add-exports override
+        // Unnamed modules export all their packages to every module that reads them.
+        if to == "ALL-UNNAMED" {
+            return true;
+        }
+
+        // Check --add-exports override (supporting both internal '/' and dotted '.' package names)
         if let Some(module_exports) = self.add_exports.get(to)
-            && let Some(targets) = module_exports.get(package)
-            && targets.contains(from)
+            && lookup_package_targets(module_exports, package)
+                .is_some_and(|targets| targets.contains(from) || targets.contains("ALL"))
         {
             return true;
         }
@@ -602,7 +608,7 @@ impl ResolvedConfiguration {
 
             // Automatic modules export all packages
             if module.reference().is_automatic() {
-                return descriptor.packages.contains(package);
+                return descriptor.contains_package(package);
             }
 
             return descriptor.exports_package(package, Some(from));
@@ -613,10 +619,15 @@ impl ResolvedConfiguration {
     /// Returns true if module `to` opens `package` to module `from`.
     #[must_use]
     pub fn opens(&self, to: &str, package: &str, from: &str) -> bool {
-        // Check --add-opens override
+        // Unnamed modules open all their packages.
+        if to == "ALL-UNNAMED" {
+            return true;
+        }
+
+        // Check --add-opens override (supporting both internal '/' and dotted '.' package names)
         if let Some(module_opens) = self.add_opens.get(to)
-            && let Some(targets) = module_opens.get(package)
-            && targets.contains(from)
+            && lookup_package_targets(module_opens, package)
+                .is_some_and(|targets| targets.contains(from) || targets.contains("ALL"))
         {
             return true;
         }
@@ -627,7 +638,7 @@ impl ResolvedConfiguration {
 
             // Automatic and open modules open all packages
             if module.reference().is_automatic() || descriptor.is_open() {
-                return descriptor.packages.contains(package);
+                return descriptor.contains_package(package);
             }
 
             return descriptor.opens_package(package, Some(from));
@@ -645,6 +656,23 @@ impl ResolvedConfiguration {
     #[must_use]
     pub fn add_opens(&self) -> &AHashMap<String, AHashMap<String, AHashSet<String>>> {
         &self.add_opens
+    }
+}
+
+/// Looks up package override targets accepting either internal (`/`) or dotted (`.`) package names.
+fn lookup_package_targets<'a>(
+    map: &'a AHashMap<String, AHashSet<String>>,
+    package: &str,
+) -> Option<&'a AHashSet<String>> {
+    if let Some(targets) = map.get(package) {
+        return Some(targets);
+    }
+    if package.contains('/') {
+        map.get(&package.replace('/', "."))
+    } else if package.contains('.') {
+        map.get(&package.replace('.', "/"))
+    } else {
+        None
     }
 }
 
@@ -1750,5 +1778,33 @@ mod tests {
 
         // Should not fail or duplicate
         assert_eq!(config.len(), 2); // java.base + mod.a
+    }
+
+    #[test]
+    fn test_exports_and_opens_unnamed_and_notation_variants() {
+        let mut add_exports = AHashMap::new();
+        let mut exp = AHashMap::new();
+        let mut targets = AHashSet::new();
+        targets.insert("ALL".to_string());
+        exp.insert("com.example.dotted".to_string(), targets.clone());
+        exp.insert("com/example/slashed".to_string(), targets.clone());
+        add_exports.insert("mod.a".to_string(), exp);
+
+        let mut add_opens = AHashMap::new();
+        let mut opn = AHashMap::new();
+        opn.insert("com.example.dotted".to_string(), targets.clone());
+        opn.insert("com/example/slashed".to_string(), targets);
+        add_opens.insert("mod.a".to_string(), opn);
+
+        let config =
+            ResolvedConfiguration::new(BTreeMap::new(), AHashMap::new(), add_exports, add_opens);
+        assert!(config.exports("ALL-UNNAMED", "any/pkg", "mod.b"));
+        assert!(config.opens("ALL-UNNAMED", "any/pkg", "mod.b"));
+        assert!(config.exports("mod.a", "com/example/dotted", "mod.b"));
+        assert!(config.exports("mod.a", "com.example.slashed", "mod.b"));
+        assert!(!config.exports("mod.a", "single", "mod.b"));
+        assert!(config.opens("mod.a", "com/example/dotted", "mod.b"));
+        assert!(config.opens("mod.a", "com.example.slashed", "mod.b"));
+        assert!(!config.opens("mod.a", "single", "mod.b"));
     }
 }
