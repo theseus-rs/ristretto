@@ -15,7 +15,7 @@ use crate::java_object::JavaObject;
 use crate::rust_value::process_values;
 use crate::{Frame, IntrinsicMethod, Result, RustValue, VM};
 use ristretto_classfile::{CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType, MethodAccessFlags};
-use ristretto_classloader::{Class, Method, Object, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, Method, Object, Value};
 use ristretto_intrinsics::get_monitor_id;
 use ristretto_types::VM as _;
 use ristretto_types::method_resolution;
@@ -590,7 +590,10 @@ impl Thread {
         // Drop `Arc<VM>` before potentially suspending on a contended monitor so blocked daemon
         // threads never pin the VM and prevent `VM::drop` / runtime teardown.
         drop(vm);
-        let mut monitor_guard = {
+        let mut monitor_guard = if method
+            .access_flags()
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+        {
             let arguments = parameters.as_values(caller.as_ref().map(CallerFrame::state))?;
             let acquired = self.acquire_sync_monitor(&class, &method, &arguments).await;
             drop(arguments);
@@ -613,29 +616,55 @@ impl Thread {
                     return Err(error);
                 }
             }
+        } else {
+            MonitorGuard::default()
         };
 
         if let Some(rust_method) = rust_method {
             let Some(thread) = self.thread.upgrade() else {
                 return Err(InternalError("Call stack is not available".to_string()));
             };
-            let parameters =
-                parameters.into_parameters(caller.as_mut().map(CallerFrame::state_mut))?;
             #[cfg(feature = "execution-profile")]
             self.vm()?.execution_recorder.intrinsic(&class, &method);
-            let result = {
-                let _restored = caller.as_mut().and_then(CallerFrame::restore);
-                match rust_method {
-                    IntrinsicMethod::Sync(function) => function(thread, parameters),
-                    IntrinsicMethod::FastSync {
-                        try_sync,
-                        async_fallback,
-                    } => match try_sync(&thread, &parameters) {
-                        Ok(Some(value)) => Ok(value),
-                        Ok(None) => async_fallback(thread, parameters).await,
-                        Err(error) => Err(error),
-                    },
-                    IntrinsicMethod::Async(function) => function(thread, parameters).await,
+            let result = match rust_method {
+                IntrinsicMethod::Sync(function) => {
+                    let parameters =
+                        parameters.into_parameters(caller.as_mut().map(CallerFrame::state_mut))?;
+                    let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                    function(thread, parameters)
+                }
+                IntrinsicMethod::SyncFast { try_fast, fallback } => {
+                    if let Some(fast_res) =
+                        Self::try_run_fast_intrinsic(&thread, try_fast, &parameters, &mut caller)?
+                    {
+                        fast_res
+                    } else {
+                        let parameters = parameters
+                            .into_parameters(caller.as_mut().map(CallerFrame::state_mut))?;
+                        let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                        fallback(thread, parameters)
+                    }
+                }
+                IntrinsicMethod::AsyncFast {
+                    try_fast,
+                    async_fallback,
+                } => {
+                    if let Some(fast_res) =
+                        Self::try_run_fast_intrinsic(&thread, try_fast, &parameters, &mut caller)?
+                    {
+                        fast_res
+                    } else {
+                        let parameters = parameters
+                            .into_parameters(caller.as_mut().map(CallerFrame::state_mut))?;
+                        let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                        async_fallback(thread, parameters).await
+                    }
+                }
+                IntrinsicMethod::Async(function) => {
+                    let parameters =
+                        parameters.into_parameters(caller.as_mut().map(CallerFrame::state_mut))?;
+                    let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                    function(thread, parameters).await
                 }
             };
             let monitor_result = monitor_guard.release();
@@ -743,6 +772,63 @@ impl Thread {
                 });
         }
         Ok(DispatchResult::FramePushed)
+    }
+
+    /// Runs a zero-refcount borrowed-argument fast intrinsic directly from caller stack or owned
+    /// arguments. Returns `Ok(None)` when the fast path delegates to its owning fallback, leaving
+    /// `caller`'s stack untouched; otherwise consumes stack arguments and returns `Ok(Some(res))`.
+    fn try_run_fast_intrinsic(
+        thread: &Arc<Self>,
+        try_fast: ristretto_types::FastIntrinsicMethod<Self>,
+        parameters: &CallParameters,
+        caller: &mut Option<CallerFrame<'_, '_>>,
+    ) -> Result<Option<Result<Option<Value>>>> {
+        let vm = thread.vm()?;
+        let gc = vm.garbage_collector();
+        let outcome: Result<Option<BorrowedReturn>> = match parameters {
+            CallParameters::Stack(count) => {
+                let caller_frame = caller.as_ref().ok_or_else(|| {
+                    InternalError("Missing caller for stack arguments".to_owned())
+                })?;
+                caller_frame
+                    .state()
+                    .stack
+                    .with_borrowed_last(*count, gc, |args| try_fast(thread, args))?
+            }
+            CallParameters::Owned(values) | CallParameters::Polymorphic(values, _) => {
+                if values.len() <= 8 {
+                    let mut buf = [BorrowedValue::Int(0); 8];
+                    for (slot, val) in buf.iter_mut().zip(values.iter()) {
+                        *slot = BorrowedValue::from_value(val);
+                    }
+                    let borrowed = buf.get(..values.len()).unwrap_or(&[]);
+                    try_fast(thread, borrowed)
+                } else {
+                    let args: Vec<BorrowedValue<'_>> =
+                        values.iter().map(BorrowedValue::from_value).collect();
+                    try_fast(thread, &args)
+                }
+            }
+        };
+        match outcome {
+            Ok(Some(ret)) => {
+                if let CallParameters::Stack(count) = *parameters
+                    && let Some(caller_frame) = caller.as_mut()
+                {
+                    caller_frame.state_mut().stack.discard(count);
+                }
+                Ok(Some(Ok(ret.into_opt_value(gc))))
+            }
+            Err(error) => {
+                if let CallParameters::Stack(count) = *parameters
+                    && let Some(caller_frame) = caller.as_mut()
+                {
+                    caller_frame.state_mut().stack.discard(count);
+                }
+                Ok(Some(Err(error)))
+            }
+            Ok(None) => Ok(None),
+        }
     }
 
     fn active_frame(&self) -> Result<ActiveFrame<'_>> {

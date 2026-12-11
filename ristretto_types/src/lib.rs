@@ -53,8 +53,8 @@ pub use instrumentation::{
     AgentCapabilities, AgentEntry, ClassTransformRequest, InstrumentationManager, JavaAgent,
 };
 pub use intrinsic::{
-    AsyncIntrinsicMethod, IntrinsicMetadata, IntrinsicMethod, IntrinsicRegistry,
-    SyncIntrinsicMethod, TrySyncIntrinsicMethod, intrinsic_version_bit,
+    AsyncIntrinsicMethod, FastIntrinsicMethod, IntrinsicMetadata, IntrinsicMethod,
+    IntrinsicRegistry, SyncIntrinsicMethod, intrinsic_version_bit,
 };
 pub use java_error::JavaError;
 pub use java_object::{JavaObject, build_protection_domain_for_class};

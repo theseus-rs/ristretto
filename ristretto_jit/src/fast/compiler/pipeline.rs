@@ -5,10 +5,11 @@ use super::dispatch::{
     field_type_to_value_kind,
 };
 use super::{
-    ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineProvider, MAX_INLINE_DEPTH,
-    MAX_INLINE_INSTRUCTIONS, NoInline, PendingExceptionDispatch, PrecountState, ShadowState,
-    ThrowPolicy, call_target_info, classify_intrinsic, emit_inline_thin_monitorenter,
-    emit_inline_thin_monitorexit, method_inline_key,
+    ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineProvider, LeafShadowMeta,
+    MAX_INLINE_DEPTH, MAX_TOTAL_INLINE_INSTRUCTIONS, NoInline, PendingExceptionDispatch,
+    PrecountState, ShadowState, ThrowPolicy, call_target_info, classify_intrinsic,
+    emit_inline_thin_monitorenter, emit_inline_thin_monitorexit, inline_instruction_budget,
+    method_inline_key,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod, UnsupportedTargetISA};
 use crate::Result;
@@ -18,7 +19,7 @@ use crate::fast::abi::{
     InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
 };
 use crate::fast::arena::{ArenaStats, HelperDecls, SharedJitArena};
-use crate::instruction::{CallTarget, call_signature};
+use crate::instruction::{CallTarget, call_signature, resolve_field_descriptor};
 use crate::local_type::LocalType;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
@@ -31,6 +32,7 @@ use cranelift::prelude::*;
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::{ClassFile, Constant, FieldType, Method, MethodAccessFlags};
 use std::any::Any;
+use std::cell::Cell;
 use std::sync::{Arc, Mutex};
 
 fn precount_method(
@@ -63,17 +65,101 @@ fn precount_method(
     };
 
     let constant_pool = &class_file.constant_pool;
+    let method_name_str = constant_pool
+        .try_get_utf8(method.name_index)
+        .ok()
+        .map(|s| s.to_str_lossy());
+    let method_kind_flags: i32 = match method_name_str.as_deref() {
+        Some("<init>") => 1 << 30,
+        Some("<clinit>") => 1 << 29,
+        _ => 0,
+    };
+    if method
+        .access_flags
+        .contains(MethodAccessFlags::SYNCHRONIZED)
+    {
+        state.has_monitors = true;
+    }
     let base_self_roots = usize::from(max_locals) + usize::from(max_stack);
     let mut self_max_call_args = 0usize;
     let mut max_child_shadow = 0usize;
 
     for (bci, ins) in Instruction::with_offsets(instructions) {
+        if ins.branch_offsets().any(|offset| offset <= 0) {
+            state.has_loops = true;
+        }
         match ins {
-            Instruction::New(_) | Instruction::Anewarray(_) => state.alloc_count += 1,
-            Instruction::Getfield(_) | Instruction::Putfield(_) => state.field_count += 1,
-            Instruction::Getstatic(_) | Instruction::Putstatic(_) => state.static_count += 1,
+            Instruction::New(_) | Instruction::Anewarray(_) => {
+                state.alloc_count += 1;
+                state.has_allocs = true;
+            }
+            Instruction::Newarray(_) => {
+                state.has_allocs = true;
+            }
+            Instruction::Getfield(idx) => {
+                state.field_count += 1;
+                if inliner
+                    .resolve_instance_field(declaring_class_ptr, *idx)
+                    .is_none()
+                {
+                    state.has_unfolded_ic_slow = true;
+                }
+            }
+            Instruction::Putfield(idx) => {
+                state.field_count += 1;
+                if resolve_field_descriptor(constant_pool, *idx)
+                    .is_ok_and(|d| matches!(d.as_bytes().first(), Some(b'L' | b'[')))
+                {
+                    state.has_ref_stores = true;
+                }
+                let folded = inliner
+                    .resolve_instance_field(declaring_class_ptr, *idx)
+                    .is_some_and(|r| {
+                        !r.is_final
+                            || (method_kind_flags == (1 << 30)
+                                && declaring_class_ptr == r.declaring_class_ptr)
+                    });
+                if !folded {
+                    state.has_unfolded_ic_slow = true;
+                }
+            }
+            Instruction::Getstatic(idx) => {
+                state.static_count += 1;
+                if inliner
+                    .resolve_static_field(declaring_class_ptr, *idx)
+                    .is_none()
+                {
+                    state.has_unfolded_ic_slow = true;
+                }
+            }
+            Instruction::Putstatic(idx) => {
+                state.static_count += 1;
+                let is_ref = resolve_field_descriptor(constant_pool, *idx)
+                    .is_ok_and(|d| matches!(d.as_bytes().first(), Some(b'L' | b'[')));
+                if is_ref {
+                    state.has_ref_stores = true;
+                    state.has_unfolded_ic_slow = true;
+                } else {
+                    let folded = inliner
+                        .resolve_static_field(declaring_class_ptr, *idx)
+                        .is_some_and(|r| {
+                            !r.is_final
+                                || (method_kind_flags == (1 << 29)
+                                    && declaring_class_ptr == r.declaring_class_ptr)
+                        });
+                    if !folded {
+                        state.has_unfolded_ic_slow = true;
+                    }
+                }
+            }
             Instruction::Checkcast(_) | Instruction::Instanceof(_) => state.type_check_count += 1,
-            Instruction::Aastore => state.aastore_count += 1,
+            Instruction::Aastore => {
+                state.aastore_count += 1;
+                state.has_ref_stores = true;
+            }
+            Instruction::Monitorenter | Instruction::Monitorexit => {
+                state.has_monitors = true;
+            }
             Instruction::Ldc(idx) => {
                 if !matches!(
                     constant_pool.try_get(u16::from(*idx))?,
@@ -97,12 +183,14 @@ fn precount_method(
                 }
             }
             Instruction::Multianewarray(_, dims) => {
+                state.has_allocs = true;
                 let d = usize::from(*dims);
                 self_max_call_args = self_max_call_args.max(d);
                 state.max_call_args = state.max_call_args.max(d);
             }
             Instruction::Invokedynamic(cp_idx) => {
                 state.indy_count += 1;
+                state.has_allocs = true;
                 let (_, nat_idx) = constant_pool.try_get_invoke_dynamic(*cp_idx)?;
                 let (_, desc_idx) = constant_pool.try_get_name_and_type(*nat_idx)?;
                 let desc = constant_pool.try_get_utf8(*desc_idx)?;
@@ -172,7 +260,9 @@ fn precount_method(
                                 return;
                             };
                             if !callee_exc_table.is_empty()
-                                || callee_code.len() > MAX_INLINE_INSTRUCTIONS
+                                || callee_code.len() > inline_instruction_budget(depth)
+                                || state.total_inlined_instructions + callee_code.len()
+                                    > MAX_TOTAL_INLINE_INSTRUCTIONS
                                 || callee_code.iter().any(|i| {
                                     matches!(
                                         i,
@@ -206,6 +296,8 @@ fn precount_method(
                                 class_ptr: callee_class_ptr,
                                 method_ptr: callee_method_ptr,
                             });
+                            let saved_inlined_insns = state.total_inlined_instructions;
+                            state.total_inlined_instructions += callee_code.len();
                             active_methods.insert(callee_key);
                             let res = precount_method(
                                 state,
@@ -246,9 +338,11 @@ fn precount_method(
                                 }
                                 Ok(_) => {
                                     state.inline_frames.truncate(saved_inline_frames);
+                                    state.total_inlined_instructions = saved_inlined_insns;
                                 }
                                 Err(err) => {
                                     state.inline_frames.truncate(saved_inline_frames);
+                                    state.total_inlined_instructions = saved_inlined_insns;
                                     attempt_res = Err(err);
                                 }
                             }
@@ -842,23 +936,58 @@ fn compile_to_ir_and_code(
         }
     }
 
+    let depth_cost = frame_depth_cost(shadow_capacity, max_call_args);
+    let has_calls = precount.call_count > 0 || precount.indy_count > 0;
+    let is_leaf_frame = depth_cost == 1
+        && !is_synchronized
+        && exception_table.is_empty()
+        && !precount.has_loops
+        && !precount.has_allocs
+        && !precount.has_monitors
+        && precount.call_count == 0
+        && precount.indy_count == 0
+        && precount.ldc_count == 0
+        && precount.type_check_count == 0
+        && precount.aastore_count == 0
+        && !precount.has_unfolded_ic_slow
+        && class_name != "jdk/internal/vm/vector/VectorSupport";
+
     // Compute backward reference liveness and allocate ShadowFrame on native stack.
-    // `frame_slot` is always linked so direct JIT calls and inlined callees carry exact
-    // class/method/bci metadata; `roots_slot` is only allocated when `shadow_capacity > 0`.
+    // Leaf frames skip prologue shadow-frame allocation/linking completely on the hot path and
+    // lazily materialize/link a minimal `FastShadowFrame` only inside cold throw / SATB blocks.
     let ref_local_indices = locals.reference_indices();
     let liveness = ReferenceLiveness::new(instructions, exception_table, ref_local_indices)?;
-    let frame_slot = builder.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        FastShadowFrame::SIZE,
-        3,
-    ));
-    let roots_slot = (shadow_capacity > 0).then(|| {
-        builder.create_sized_stack_slot(StackSlotData::new(
+    let class_ptr = builder.ins().iconst(ptr_type, declaring_class_ptr as i64);
+    let method_ptr_val = builder.ins().iconst(ptr_type, method_ptr as i64);
+    let ic_table_ptr = builder
+        .ins()
+        .iconst(ptr_type, Arc::as_ptr(&ic_table) as usize as i64);
+    let (frame_slot, roots_slot, leaf_meta) = if is_leaf_frame {
+        (
+            Cell::new(None),
+            Cell::new(None),
+            Some(LeafShadowMeta {
+                ctx_ptr,
+                class_ptr,
+                method_ptr: method_ptr_val,
+                ic_table_ptr,
+            }),
+        )
+    } else {
+        let sf = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            (shadow_capacity * 8) as u32,
+            FastShadowFrame::SIZE,
             3,
-        ))
-    });
+        ));
+        let rs = (shadow_capacity > 0).then(|| {
+            builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (shadow_capacity * 8) as u32,
+                3,
+            ))
+        });
+        (Cell::new(Some(sf)), Cell::new(rs), None)
+    };
     let mut shadow = ShadowState {
         liveness,
         frame_slot,
@@ -866,6 +995,7 @@ fn compile_to_ir_and_code(
         capacity: shadow_capacity,
         inherited_roots: Vec::new(),
         inline_frame_id: 0,
+        leaf_meta,
     };
 
     let call_args_slot = (max_call_args > 0).then(|| {
@@ -876,47 +1006,48 @@ fn compile_to_ir_and_code(
         ))
     });
 
-    // Load loop-invariant context fields once in prologue!
-    let class_ptr = builder.ins().iconst(ptr_type, declaring_class_ptr as i64);
-    let method_ptr_val = builder.ins().iconst(ptr_type, method_ptr as i64);
-    let ic_table_ptr = builder
-        .ins()
-        .iconst(ptr_type, Arc::as_ptr(&ic_table) as usize as i64);
-    let safepoint_flag_ptr = builder.ins().load(
-        ptr_type,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        FastJitContext::SAFEPOINT_FLAG_OFFSET,
-    );
-    let satb_active_ptr = builder.ins().load(
-        ptr_type,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        FastJitContext::SATB_ACTIVE_OFFSET,
-    );
-    let card_table_bias = builder.ins().load(
-        ptr_type,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        FastJitContext::CARD_TABLE_BIAS_OFFSET,
-    );
-    let arena_base = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        FastJitContext::ARENA_BASE_OFFSET,
-    );
-    let arena_len = builder.ins().load(
-        types::I64,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        FastJitContext::ARENA_LEN_OFFSET,
-    );
+    // Load immutable GC context fields conditionally: load the `readonly` safepoint flag pointer
+    // only when the method (or an inlined callee) contains a backward branch, and load GC barrier
+    // context fields only when reference stores exist.
+    let safepoint_flag_ptr = precount.has_loops.then(|| {
+        builder.ins().load(
+            ptr_type,
+            MemFlagsData::trusted().with_readonly(true),
+            ctx_ptr,
+            FastJitContext::SAFEPOINT_FLAG_OFFSET,
+        )
+    });
+    let (satb_active_ptr, card_table_bias, arena_base, arena_len) = if precount.has_ref_stores {
+        let ro = MemFlagsData::trusted().with_readonly(true);
+        (
+            Some(
+                builder
+                    .ins()
+                    .load(ptr_type, ro, ctx_ptr, FastJitContext::SATB_ACTIVE_OFFSET),
+            ),
+            Some(builder.ins().load(
+                ptr_type,
+                ro,
+                ctx_ptr,
+                FastJitContext::CARD_TABLE_BIAS_OFFSET,
+            )),
+            Some(
+                builder
+                    .ins()
+                    .load(types::I64, ro, ctx_ptr, FastJitContext::ARENA_BASE_OFFSET),
+            ),
+            Some(
+                builder
+                    .ins()
+                    .load(types::I64, ro, ctx_ptr, FastJitContext::ARENA_LEN_OFFSET),
+            ),
+        )
+    } else {
+        (None, None, None, None)
+    };
 
     // Shared epilogue block: releases `ACC_SYNCHRONIZED` monitor (if any), pops ShadowFrame,
-    // decrements call_depth, and returns u64. When `is_synchronized`, a separate
-    // `epilogue_no_unlock` handles monitor-acquisition failure in the prologue without
-    // attempting to unlock an unacquired monitor.
+    // decrements call_depth, and returns u64. Leaf frames return directly with zero overhead.
     let epilogue_block = builder.create_block();
     builder.append_block_param(epilogue_block, types::I64);
     let epilogue_no_unlock = if is_synchronized {
@@ -927,47 +1058,48 @@ fn compile_to_ir_and_code(
         epilogue_block
     };
 
-    // Call depth guard (prevents native stack overflow on unbounded Java recursion).
-    let depth_cost = frame_depth_cost(shadow_capacity, max_call_args);
-    let max_allowed_depth = MAX_FAST_CALL_DEPTH.saturating_sub(depth_cost);
-    let depth = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        FastJitContext::CALL_DEPTH_OFFSET,
-    );
-    let overflowed = builder.ins().icmp_imm_s(
-        IntCC::UnsignedGreaterThan,
-        depth,
-        i64::from(max_allowed_depth),
-    );
-    let overflow_block = builder.create_block();
-    let prologue_ok = builder.create_block();
-    builder.set_cold_block(overflow_block);
-    builder
-        .ins()
-        .brif(overflowed, overflow_block, &[], prologue_ok, &[]);
+    let prev_shadow = if is_leaf_frame {
+        None
+    } else {
+        // Call depth guard (prevents native stack overflow on unbounded Java recursion).
+        let max_allowed_depth = MAX_FAST_CALL_DEPTH.saturating_sub(depth_cost);
+        let depth = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            FastJitContext::CALL_DEPTH_OFFSET,
+        );
+        let overflowed = builder.ins().icmp_imm_s(
+            IntCC::UnsignedGreaterThan,
+            depth,
+            i64::from(max_allowed_depth),
+        );
+        let overflow_block = builder.create_block();
+        let prologue_ok = builder.create_block();
+        builder.set_cold_block(overflow_block);
+        builder
+            .ins()
+            .brif(overflowed, overflow_block, &[], prologue_ok, &[]);
 
-    builder.switch_to_block(overflow_block);
-    let bci_zero = builder.ins().iconst(types::I32, 0);
-    builder
-        .ins()
-        .call(helpers.throw_stack_overflow, &[ctx_ptr, bci_zero]);
-    let ret_zero = builder.ins().iconst(types::I64, 0);
-    builder.ins().return_(&[ret_zero]);
+        builder.switch_to_block(overflow_block);
+        let bci_zero = builder.ins().iconst(types::I32, 0);
+        builder
+            .ins()
+            .call(helpers.throw_stack_overflow, &[ctx_ptr, bci_zero]);
+        let ret_zero = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[ret_zero]);
 
-    builder.switch_to_block(prologue_ok);
-    let depth_inc = builder.ins().iadd_imm_s(depth, i64::from(depth_cost));
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        depth_inc,
-        ctx_ptr,
-        FastJitContext::CALL_DEPTH_OFFSET,
-    );
+        builder.switch_to_block(prologue_ok);
+        let depth_inc = builder.ins().iadd_imm_s(depth, i64::from(depth_cost));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            depth_inc,
+            ctx_ptr,
+            FastJitContext::CALL_DEPTH_OFFSET,
+        );
 
-    // Link ShadowFrame onto thread's chain (always linked for exact call-frame metadata).
-    let prev_shadow = {
-        let sf = shadow.frame_slot;
+        // Link ShadowFrame onto thread's chain (always linked for exact call-frame metadata).
+        let sf = shadow.ensure_frame_slot(&mut builder);
         let prev = builder.ins().load(
             ptr_type,
             MemFlagsData::trusted(),
@@ -976,7 +1108,7 @@ fn compile_to_ir_and_code(
         );
         let zero_cnt = builder.ins().iconst(types::I64, 0);
         let zero_u32 = builder.ins().iconst(types::I32, 0);
-        let slots_addr = if let Some(rs) = shadow.roots_slot {
+        let slots_addr = if let Some(rs) = shadow.ensure_roots_slot(&mut builder) {
             builder.ins().stack_addr(ptr_type, rs, 0)
         } else {
             builder.ins().iconst(ptr_type, 0)
@@ -1021,7 +1153,7 @@ fn compile_to_ir_and_code(
             ctx_ptr,
             FastJitContext::SHADOW_FRAME_TOP_OFFSET,
         );
-        prev
+        Some(prev)
     };
 
     let Some(&block_zero) = blocks.get(&0) else {
@@ -1029,7 +1161,7 @@ fn compile_to_ir_and_code(
     };
     let sync_monitor_obj = if is_synchronized {
         let spill_entry_refs = |b: &mut FunctionBuilder<'_>| -> Result<()> {
-            if let Some(rs) = shadow.roots_slot {
+            if let Some(rs) = shadow.ensure_roots_slot(b) {
                 let mut ref_idx = 0usize;
                 for (&raw_arg, &kind) in raw_entry_args.iter().zip(&arg_kinds) {
                     if kind == FastValueKind::Object && ref_idx < shadow.capacity {
@@ -1039,12 +1171,9 @@ fn compile_to_ir_and_code(
                     }
                 }
                 let cnt = b.ins().iconst(types::I64, ref_idx as i64);
-                b.ins().stack_store(
-                    types::I64,
-                    cnt,
-                    shadow.frame_slot,
-                    FastShadowFrame::COUNT_OFFSET,
-                );
+                let sf = shadow.ensure_frame_slot(b);
+                b.ins()
+                    .stack_store(types::I64, cnt, sf, FastShadowFrame::COUNT_OFFSET);
             }
             Ok(())
         };
@@ -1137,6 +1266,12 @@ fn compile_to_ir_and_code(
         "<clinit>" => 1 << 29,
         _ => 0,
     };
+    let mut initial_elision = super::BarrierElisionState::default();
+    // Every non-static JVM method is guaranteed to have a non-null receiver (`this`) at entry.
+    if !is_static && let Some(&this_val) = raw_entry_args.first() {
+        initial_elision.record_non_null(this_val);
+    }
+
     {
         let mut emit = EmitCtx {
             isa: target_isa,
@@ -1155,6 +1290,8 @@ fn compile_to_ir_and_code(
             card_table_bias,
             arena_base,
             arena_len,
+            has_calls,
+            rce_elided_bcis: AHashSet::default(),
             epilogue_block,
             return_block: epilogue_block,
             return_emitted: false,
@@ -1169,7 +1306,7 @@ fn compile_to_ir_and_code(
             cursors: &mut cursors,
             inliner,
             inline_plan: &inline_plan,
-            barrier_elision: super::BarrierElisionState::default(),
+            barrier_elision: initial_elision,
         };
         emit_bytecode_loop(
             &mut emit,
@@ -1265,9 +1402,10 @@ fn compile_to_ir_and_code(
     let ret_val = builder.block_params(epilogue_block)[0];
     if let Some(monitor_obj) = sync_monitor_obj {
         let spill_exit_roots = |b: &mut FunctionBuilder<'_>| -> Result<()> {
+            let sf = shadow.ensure_frame_slot(b);
             // Root both the locked monitor object and any returned reference while releasing the
             // monitor (in case an unbalanced unlock triggers `IllegalMonitorStateException`).
-            if let Some(rs) = shadow.roots_slot {
+            if let Some(rs) = shadow.ensure_roots_slot(b) {
                 b.ins().stack_store(types::I64, monitor_obj, rs, 0);
                 let root_cnt = if return_kind == FastValueKind::Object {
                     b.ins().stack_store(types::I64, ret_val, rs, 8);
@@ -1276,24 +1414,16 @@ fn compile_to_ir_and_code(
                     1i64
                 };
                 let cnt = b.ins().iconst(types::I64, root_cnt);
-                b.ins().stack_store(
-                    types::I64,
-                    cnt,
-                    shadow.frame_slot,
-                    FastShadowFrame::COUNT_OFFSET,
-                );
+                b.ins()
+                    .stack_store(types::I64, cnt, sf, FastShadowFrame::COUNT_OFFSET);
             }
             let zero_u32 = b.ins().iconst(types::I32, 0);
+            b.ins()
+                .stack_store(ptr_type, zero_u32, sf, FastShadowFrame::CURRENT_BCI_OFFSET);
             b.ins().stack_store(
                 ptr_type,
                 zero_u32,
-                shadow.frame_slot,
-                FastShadowFrame::CURRENT_BCI_OFFSET,
-            );
-            b.ins().stack_store(
-                ptr_type,
-                zero_u32,
-                shadow.frame_slot,
+                sf,
                 FastShadowFrame::INLINE_FRAME_ID_OFFSET,
             );
             Ok(())
@@ -1325,25 +1455,27 @@ fn compile_to_ir_and_code(
         builder.switch_to_block(epilogue_no_unlock);
     }
     let final_ret = builder.block_params(epilogue_no_unlock)[0];
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        prev_shadow,
-        ctx_ptr,
-        FastJitContext::SHADOW_FRAME_TOP_OFFSET,
-    );
-    let cur_depth = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ctx_ptr,
-        FastJitContext::CALL_DEPTH_OFFSET,
-    );
-    let dec_depth = builder.ins().iadd_imm_s(cur_depth, -i64::from(depth_cost));
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        dec_depth,
-        ctx_ptr,
-        FastJitContext::CALL_DEPTH_OFFSET,
-    );
+    if let Some(prev) = prev_shadow {
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            prev,
+            ctx_ptr,
+            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+        );
+        let cur_depth = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            FastJitContext::CALL_DEPTH_OFFSET,
+        );
+        let dec_depth = builder.ins().iadd_imm_s(cur_depth, -i64::from(depth_cost));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            dec_depth,
+            ctx_ptr,
+            FastJitContext::CALL_DEPTH_OFFSET,
+        );
+    }
     builder.ins().return_(&[final_ret]);
 
     builder.seal_all_blocks();

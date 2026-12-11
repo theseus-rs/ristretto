@@ -12,6 +12,7 @@
 
 mod array_alloc;
 mod calls;
+mod cfg_analysis;
 mod dispatch;
 mod fields;
 mod pipeline;
@@ -28,12 +29,15 @@ use crate::instruction::CallTarget;
 use crate::local_variables::LocalVariables;
 use crate::reference_liveness::ReferenceLiveness;
 use ahash::{AHashMap, AHashSet};
-use cranelift::codegen::ir::{AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRef, StackSlot};
+use cranelift::codegen::ir::{
+    AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRef, StackSlot, StackSlotData, StackSlotKind,
+};
 use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::ExceptionTableEntry;
 use ristretto_classfile::{BaseType, ClassFile, Constant, ConstantPool, Method};
 use std::any::Any;
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -62,10 +66,20 @@ pub(crate) extern "C" fn jit_cos(a: f64) -> f64 {
     libm::cos(a)
 }
 
-/// Maximum recursive bytecode inlining depth for small hot callees.
-const MAX_INLINE_DEPTH: usize = 2;
-/// Maximum instruction count of an inlinable callee (covers constructors, accessors, and hot helpers).
-const MAX_INLINE_INSTRUCTIONS: usize = 260;
+/// Maximum recursive bytecode inlining depth for hot callees (size-tiered by depth).
+const MAX_INLINE_DEPTH: usize = 5;
+/// Maximum total inlined bytecode instructions accumulated into a single root compiled method.
+const MAX_TOTAL_INLINE_INSTRUCTIONS: usize = 600;
+
+/// Returns the per-callee instruction budget at recursive inline `depth` (`0` = direct callee of root).
+const fn inline_instruction_budget(depth: usize) -> usize {
+    match depth {
+        0..=1 => 140,
+        2 => 80,
+        3 => 48,
+        _ => 28,
+    }
+}
 
 /// Callback signature passed to [`InlineProvider::with_inline_callee`].
 ///
@@ -395,16 +409,60 @@ fn classify_intrinsic(
     }
 }
 
+/// Leaf-frame context metadata used to lazily materialize and link a `FastShadowFrame` only inside
+/// cold error / SATB paths when a leaf method elides its prologue shadow frame.
+#[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "all four fields hold distinct raw pointer SSA values matching FastShadowFrame fields"
+)]
+struct LeafShadowMeta {
+    ctx_ptr: Value,
+    class_ptr: Value,
+    method_ptr: Value,
+    ic_table_ptr: Value,
+}
+
 struct ShadowState {
     liveness: ReferenceLiveness,
-    frame_slot: StackSlot,
-    roots_slot: Option<StackSlot>,
+    frame_slot: Cell<Option<StackSlot>>,
+    roots_slot: Cell<Option<StackSlot>>,
     capacity: usize,
     inherited_roots: Vec<Value>,
     inline_frame_id: u32,
+    leaf_meta: Option<LeafShadowMeta>,
 }
 
 impl ShadowState {
+    fn ensure_frame_slot(&self, builder: &mut FunctionBuilder<'_>) -> StackSlot {
+        if let Some(slot) = self.frame_slot.get() {
+            return slot;
+        }
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            FastShadowFrame::SIZE,
+            3,
+        ));
+        self.frame_slot.set(Some(slot));
+        slot
+    }
+
+    fn ensure_roots_slot(&self, builder: &mut FunctionBuilder<'_>) -> Option<StackSlot> {
+        if self.capacity == 0 {
+            return None;
+        }
+        if let Some(slot) = self.roots_slot.get() {
+            return Some(slot);
+        }
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (self.capacity * 8) as u32,
+            3,
+        ));
+        self.roots_slot.set(Some(slot));
+        Some(slot)
+    }
+
     fn spill(
         &self,
         builder: &mut FunctionBuilder<'_>,
@@ -413,13 +471,14 @@ impl ShadowState {
         extra_refs: &[Value],
         bci: usize,
     ) -> Result<()> {
+        let frame_slot = self.ensure_frame_slot(builder);
         // Always record exact bytecode offset and inline-frame index so slow helpers,
         // `Throwable.fillInStackTrace()`, and `StackWalker` observe exact Java frames.
         let bci_val = builder.ins().iconst(types::I32, i64::from(bci as u32));
         builder.ins().stack_store(
             types::I64,
             bci_val,
-            self.frame_slot,
+            frame_slot,
             FastShadowFrame::CURRENT_BCI_OFFSET,
         );
         let inline_val = builder
@@ -428,10 +487,10 @@ impl ShadowState {
         builder.ins().stack_store(
             types::I64,
             inline_val,
-            self.frame_slot,
+            frame_slot,
             FastShadowFrame::INLINE_FRAME_ID_OFFSET,
         );
-        let Some(roots_slot) = self.roots_slot else {
+        let Some(roots_slot) = self.ensure_roots_slot(builder) else {
             return Ok(());
         };
         let mut idx = 0usize;
@@ -467,10 +526,88 @@ impl ShadowState {
         builder.ins().stack_store(
             types::I64,
             count_val,
-            self.frame_slot,
+            frame_slot,
             FastShadowFrame::COUNT_OFFSET,
         );
         Ok(())
+    }
+
+    /// Spills live roots and, if this is a leaf frame whose prologue elided `FastShadowFrame`
+    /// linking, lazily populates and links `frame_slot` onto `ctx.shadow_frame_top` returning the
+    /// previous top pointer so [`Self::unlink_if_leaf`] restores it right after the cold FFI call.
+    fn spill_and_link(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        stack_refs: &[Value],
+        extra_refs: &[Value],
+        bci: usize,
+    ) -> Result<Option<Value>> {
+        self.spill(builder, locals, stack_refs, extra_refs, bci)?;
+        let Some(meta) = self.leaf_meta else {
+            return Ok(None);
+        };
+        let ptr_type = builder.func.dfg.value_type(meta.ctx_ptr);
+        let sf = self.ensure_frame_slot(builder);
+        let prev = builder.ins().load(
+            ptr_type,
+            MemFlagsData::trusted(),
+            meta.ctx_ptr,
+            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+        );
+        let slots_addr = if let Some(rs) = self.ensure_roots_slot(builder) {
+            builder.ins().stack_addr(ptr_type, rs, 0)
+        } else {
+            let zero_cnt = builder.ins().iconst(types::I64, 0);
+            builder
+                .ins()
+                .stack_store(types::I64, zero_cnt, sf, FastShadowFrame::COUNT_OFFSET);
+            builder.ins().iconst(ptr_type, 0)
+        };
+        let sf_addr = builder.ins().stack_addr(ptr_type, sf, 0);
+        builder
+            .ins()
+            .stack_store(ptr_type, prev, sf, FastShadowFrame::PREV_OFFSET);
+        builder
+            .ins()
+            .stack_store(ptr_type, slots_addr, sf, FastShadowFrame::SLOTS_OFFSET);
+        builder.ins().stack_store(
+            ptr_type,
+            meta.class_ptr,
+            sf,
+            FastShadowFrame::CLASS_PTR_OFFSET,
+        );
+        builder.ins().stack_store(
+            ptr_type,
+            meta.method_ptr,
+            sf,
+            FastShadowFrame::METHOD_PTR_OFFSET,
+        );
+        builder.ins().stack_store(
+            ptr_type,
+            meta.ic_table_ptr,
+            sf,
+            FastShadowFrame::IC_TABLE_PTR_OFFSET,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            sf_addr,
+            meta.ctx_ptr,
+            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+        );
+        Ok(Some(prev))
+    }
+
+    /// Restores `ctx.shadow_frame_top` after a cold FFI call inside a leaf frame.
+    fn unlink_if_leaf(&self, builder: &mut FunctionBuilder<'_>, prev: Option<Value>) {
+        if let (Some(meta), Some(prev_val)) = (self.leaf_meta, prev) {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                prev_val,
+                meta.ctx_ptr,
+                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+            );
+        }
     }
 
     fn spill_inherited_and_extra(
@@ -479,11 +616,12 @@ impl ShadowState {
         extra_refs: &[Value],
         bci: usize,
     ) {
+        let frame_slot = self.ensure_frame_slot(builder);
         let bci_val = builder.ins().iconst(types::I32, bci as i64);
         builder.ins().stack_store(
             types::I64,
             bci_val,
-            self.frame_slot,
+            frame_slot,
             FastShadowFrame::CURRENT_BCI_OFFSET,
         );
         let inline_val = builder
@@ -492,10 +630,10 @@ impl ShadowState {
         builder.ins().stack_store(
             types::I64,
             inline_val,
-            self.frame_slot,
+            frame_slot,
             FastShadowFrame::INLINE_FRAME_ID_OFFSET,
         );
-        let Some(roots_slot) = self.roots_slot else {
+        let Some(roots_slot) = self.ensure_roots_slot(builder) else {
             return;
         };
         let mut idx = 0usize;
@@ -512,7 +650,7 @@ impl ShadowState {
         builder.ins().stack_store(
             types::I64,
             count_val,
-            self.frame_slot,
+            frame_slot,
             FastShadowFrame::COUNT_OFFSET,
         );
     }
@@ -530,6 +668,10 @@ struct IcCursors {
     indy: usize,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent bytecode capability flags computed during precount for leaf-frame and prologue elision"
+)]
 struct PrecountState {
     alloc_count: usize,
     field_count: usize,
@@ -541,6 +683,12 @@ struct PrecountState {
     indy_count: usize,
     max_call_args: usize,
     next_scope_id: usize,
+    total_inlined_instructions: usize,
+    has_loops: bool,
+    has_allocs: bool,
+    has_ref_stores: bool,
+    has_monitors: bool,
+    has_unfolded_ic_slow: bool,
     inline_plan: AHashMap<(usize, usize), (usize, u32)>,
     inline_frames: Vec<InlineFrameEntry>,
     retained_owners: Vec<Arc<dyn Any + Send + Sync>>,
@@ -559,6 +707,12 @@ impl PrecountState {
             indy_count: 0,
             max_call_args: 0,
             next_scope_id: 1,
+            total_inlined_instructions: 0,
+            has_loops: false,
+            has_allocs: false,
+            has_ref_stores: false,
+            has_monitors: false,
+            has_unfolded_ic_slow: false,
             inline_plan: AHashMap::default(),
             inline_frames: Vec::new(),
             retained_owners: Vec::new(),
@@ -601,28 +755,21 @@ enum ThrowPolicy<'a> {
     LazyDispatch(&'a mut Option<Block>),
 }
 
-/// Per-basic-block intra-procedural state for V8-style write-barrier and null-check elision.
-///
-/// Tracks Cranelift SSA `Value` facts that remain provably valid along straight-line execution
-/// without intervening safepoints, calls, or bytecode CFG merges:
-/// - `fresh_young`: SSA references freshly allocated by `new` (never a `ReferenceArray` and
-///   never pretenured, because leaf pretenuring applies strictly to reference-free types).
-///   Guaranteed young (`!is_old()`) until the next safepoint or call, allowing card marks on
-///   stores into these objects to be elided.
-/// - `unescaped_fresh`: subset of `fresh_young` not yet stored into any heap object or array.
-///   Allocation zero-initializes the entire payload and no other thread can observe the object,
-///   so the first store to a statically resolved constant field offset overwrites a provably
-///   `null` slot and can elide the SATB pre-write check as well.
-/// - `fresh_written_fields`: `(owner_obj, byte_offset)` pairs already written on an unescaped
-///   fresh object; any subsequent write to the same field re-enables the SATB check.
-/// - `dirty_slots`: `(owner_obj, byte_offset)` pairs whose exact slot address already received
-///   a card mark since the last safepoint, call, or block boundary. Keying on exact byte offset
-///   is required because 16-byte-aligned objects can straddle a 512-byte card boundary.
-/// - `known_non_null`: SSA references proven non-null in the current straight-line basic block
-///   (fresh allocations or values that already passed `emit_null_check`). Survives calls within
-///   the same block because SSA values are immutable and the heap is non-moving.
-/// - `known_nulls`: SSA values directly produced by `aconst_null` (`iconst 0`), allowing card
-///   marks on `null` stores to be skipped cleanly.
+/// Immutable SSA facts propagated down the bytecode CFG dominator tree.
+#[derive(Clone, Default)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "matches BarrierElisionState field names for dominator-tree snapshots"
+)]
+pub(super) struct ImmutableFacts {
+    pub(super) known_non_null: AHashSet<Value>,
+    pub(super) known_nulls: AHashSet<Value>,
+    pub(super) known_array_length: AHashMap<Value, Value>,
+    pub(super) known_type_id: AHashMap<Value, u32>,
+}
+
+/// Intra-procedural state for V8-style write-barrier elision and dominator-tree SSA fact
+/// propagation (`known_non_null`, `known_array_length`, `known_type_id`).
 #[derive(Default)]
 pub(super) struct BarrierElisionState {
     fresh_young: AHashSet<Value>,
@@ -631,15 +778,40 @@ pub(super) struct BarrierElisionState {
     dirty_slots: AHashSet<(Value, u32)>,
     known_non_null: AHashSet<Value>,
     known_nulls: AHashSet<Value>,
+    known_array_length: AHashMap<Value, Value>,
+    known_type_id: AHashMap<Value, u32>,
 }
 
 impl BarrierElisionState {
+    pub(super) fn snapshot_immutable(&self) -> ImmutableFacts {
+        ImmutableFacts {
+            known_non_null: self.known_non_null.clone(),
+            known_nulls: self.known_nulls.clone(),
+            known_array_length: self.known_array_length.clone(),
+            known_type_id: self.known_type_id.clone(),
+        }
+    }
+
+    pub(super) fn restore_from_dominator(&mut self, dom: &ImmutableFacts) {
+        self.fresh_young.clear();
+        self.unescaped_fresh.clear();
+        self.fresh_written_fields.clear();
+        self.dirty_slots.clear();
+        self.known_non_null.clone_from(&dom.known_non_null);
+        self.known_nulls.clone_from(&dom.known_nulls);
+        self.known_array_length.clone_from(&dom.known_array_length);
+        self.known_type_id.clone_from(&dom.known_type_id);
+    }
+
+    #[cfg(test)]
     pub(super) fn on_block_boundary(&mut self) {
         self.fresh_young.clear();
         self.unescaped_fresh.clear();
         self.fresh_written_fields.clear();
         self.dirty_slots.clear();
         self.known_non_null.clear();
+        self.known_array_length.clear();
+        self.known_type_id.clear();
     }
 
     pub(super) fn on_safepoint_or_call(&mut self) {
@@ -665,6 +837,22 @@ impl BarrierElisionState {
 
     pub(super) fn is_known_non_null(&self, obj: Value) -> bool {
         self.known_non_null.contains(&obj)
+    }
+
+    pub(super) fn record_array_length(&mut self, arr: Value, len: Value) {
+        self.known_array_length.entry(arr).or_insert(len);
+    }
+
+    pub(super) fn known_array_length(&self, arr: Value) -> Option<Value> {
+        self.known_array_length.get(&arr).copied()
+    }
+
+    pub(super) fn record_type_id(&mut self, obj: Value, tid: u32) {
+        self.known_type_id.insert(obj, tid);
+    }
+
+    pub(super) fn known_type_id(&self, obj: Value) -> Option<u32> {
+        self.known_type_id.get(&obj).copied()
     }
 
     fn can_elide_satb_and_record_write(
@@ -730,6 +918,12 @@ impl BarrierElisionState {
             if self.known_nulls.contains(&val) {
                 child.known_nulls.insert(val);
             }
+            if let Some(&len) = self.known_array_length.get(&val) {
+                child.known_array_length.insert(val, len);
+            }
+            if let Some(&tid) = self.known_type_id.get(&val) {
+                child.known_type_id.insert(val, tid);
+            }
             for &(obj, off) in &self.dirty_slots {
                 if obj == val {
                     child.dirty_slots.insert((obj, off));
@@ -752,11 +946,13 @@ struct EmitCtx<'a> {
     method_ptr: Value,
     declaring_class_ptr: usize,
     ic_table_ptr: Value,
-    safepoint_flag_ptr: Value,
-    satb_active_ptr: Value,
-    card_table_bias: Value,
-    arena_base: Value,
-    arena_len: Value,
+    safepoint_flag_ptr: Option<Value>,
+    satb_active_ptr: Option<Value>,
+    card_table_bias: Option<Value>,
+    arena_base: Option<Value>,
+    arena_len: Option<Value>,
+    has_calls: bool,
+    rce_elided_bcis: AHashSet<usize>,
     epilogue_block: Block,
     return_block: Block,
     return_emitted: bool,
@@ -948,11 +1144,14 @@ impl EmitCtx<'_> {
         builder.set_cold_block(null_block);
         builder.ins().brif(obj, ok_block, &[], null_block, &[]);
         builder.switch_to_block(null_block);
-        self.shadow.spill(builder, locals, stack_refs, &[], bci)?;
+        let leaf_prev = self
+            .shadow
+            .spill_and_link(builder, locals, stack_refs, &[], bci)?;
         let bci_v = builder.ins().iconst(types::I32, bci as i64);
         builder
             .ins()
             .call(self.helpers.throw_npe, &[self.ctx_ptr, bci_v]);
+        self.shadow.unlink_if_leaf(builder, leaf_prev);
         self.jump_to_throw(builder, bci);
         builder.switch_to_block(ok_block);
         Ok(())
@@ -975,6 +1174,7 @@ impl EmitCtx<'_> {
         volatile: bool,
         slot_in_arena: bool,
     ) -> Result<()> {
+        let ptr_type = builder.func.dfg.value_type(self.ctx_ptr);
         let elide_satb =
             self.barrier_elision
                 .can_elide_satb_and_record_write(owner_obj, const_offset, new_val);
@@ -984,10 +1184,18 @@ impl EmitCtx<'_> {
 
         // 1. SATB pre-write check (1-byte Acquire load, predicted-not-taken when marking is inactive).
         if !elide_satb {
+            let satb_active_ptr = self.satb_active_ptr.unwrap_or_else(|| {
+                builder.ins().load(
+                    ptr_type,
+                    MemFlagsData::trusted().with_readonly(true),
+                    self.ctx_ptr,
+                    FastJitContext::SATB_ACTIVE_OFFSET,
+                )
+            });
             let satb_flag =
                 builder
                     .ins()
-                    .atomic_load(types::I8, MemFlagsData::trusted(), self.satb_active_ptr);
+                    .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
             let satb_cold = builder.create_block();
             let after_satb = builder.create_block();
             builder.set_cold_block(satb_cold);
@@ -1005,11 +1213,13 @@ impl EmitCtx<'_> {
                 .ins()
                 .brif(old_val, satb_call_block, &[], after_satb, &[]);
             builder.switch_to_block(satb_call_block);
-            self.shadow
-                .spill(builder, locals, stack_refs, extra_refs, bci)?;
+            let leaf_prev = self
+                .shadow
+                .spill_and_link(builder, locals, stack_refs, extra_refs, bci)?;
             builder
                 .ins()
                 .call(self.helpers.satb_barrier, &[self.ctx_ptr, old_val]);
+            self.shadow.unlink_if_leaf(builder, leaf_prev);
             builder.ins().jump(after_satb, &[]);
 
             builder.switch_to_block(after_satb);
@@ -1033,11 +1243,19 @@ impl EmitCtx<'_> {
         if elide_card {
             return Ok(());
         }
+        let card_table_bias = self.card_table_bias.unwrap_or_else(|| {
+            builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted().with_readonly(true),
+                self.ctx_ptr,
+                FastJitContext::CARD_TABLE_BIAS_OFFSET,
+            )
+        });
         if slot_in_arena && self.heap.arena_always_contiguous {
             let shifted = builder
                 .ins()
                 .ushr_imm_s(slot_addr, i64::from(self.heap.card_shift));
-            let card_addr = builder.ins().iadd(self.card_table_bias, shifted);
+            let card_addr = builder.ins().iadd(card_table_bias, shifted);
             let dirty = builder
                 .ins()
                 .iconst(types::I8, i64::from(self.heap.card_dirty));
@@ -1045,6 +1263,22 @@ impl EmitCtx<'_> {
                 .ins()
                 .store(MemFlagsData::trusted(), dirty, card_addr, 0);
         } else {
+            let arena_base = self.arena_base.unwrap_or_else(|| {
+                builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted().with_readonly(true),
+                    self.ctx_ptr,
+                    FastJitContext::ARENA_BASE_OFFSET,
+                )
+            });
+            let arena_len = self.arena_len.unwrap_or_else(|| {
+                builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted().with_readonly(true),
+                    self.ctx_ptr,
+                    FastJitContext::ARENA_LEN_OFFSET,
+                )
+            });
             let card_check = builder.create_block();
             let after_card = builder.create_block();
             builder
@@ -1052,10 +1286,8 @@ impl EmitCtx<'_> {
                 .brif(new_val, card_check, &[], after_card, &[]);
 
             builder.switch_to_block(card_check);
-            let rel = builder.ins().isub(slot_addr, self.arena_base);
-            let in_arena = builder
-                .ins()
-                .icmp(IntCC::UnsignedLessThan, rel, self.arena_len);
+            let rel = builder.ins().isub(slot_addr, arena_base);
+            let in_arena = builder.ins().icmp(IntCC::UnsignedLessThan, rel, arena_len);
             let mark_block = builder.create_block();
             let card_slow_block = builder.create_block();
             builder.set_cold_block(card_slow_block);
@@ -1067,7 +1299,7 @@ impl EmitCtx<'_> {
             let shifted = builder
                 .ins()
                 .ushr_imm_s(slot_addr, i64::from(self.heap.card_shift));
-            let card_addr = builder.ins().iadd(self.card_table_bias, shifted);
+            let card_addr = builder.ins().iadd(card_table_bias, shifted);
             let dirty = builder
                 .ins()
                 .iconst(types::I8, i64::from(self.heap.card_dirty));

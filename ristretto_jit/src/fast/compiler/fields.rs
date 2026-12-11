@@ -16,41 +16,35 @@ fn emit_plain_field_load(
     base: Value,
     offset: i32,
     field_byte: u8,
+    readonly: bool,
 ) -> Value {
+    let flags = if readonly {
+        MemFlagsData::trusted().with_readonly(true)
+    } else {
+        MemFlagsData::trusted()
+    };
     match field_byte {
         b'Z' | b'B' => {
-            let v = builder
-                .ins()
-                .sload8(types::I32, MemFlagsData::trusted(), base, offset);
+            let v = builder.ins().sload8(types::I32, flags, base, offset);
             builder.ins().sextend(types::I64, v)
         }
         b'C' => {
-            let v = builder
-                .ins()
-                .uload16(types::I32, MemFlagsData::trusted(), base, offset);
+            let v = builder.ins().uload16(types::I32, flags, base, offset);
             builder.ins().uextend(types::I64, v)
         }
         b'S' => {
-            let v = builder
-                .ins()
-                .sload16(types::I32, MemFlagsData::trusted(), base, offset);
+            let v = builder.ins().sload16(types::I32, flags, base, offset);
             builder.ins().sextend(types::I64, v)
         }
         b'I' => {
-            let v = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), base, offset);
+            let v = builder.ins().load(types::I32, flags, base, offset);
             builder.ins().sextend(types::I64, v)
         }
         b'F' => {
-            let v = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), base, offset);
+            let v = builder.ins().load(types::I32, flags, base, offset);
             builder.ins().uextend(types::I64, v)
         }
-        _ => builder
-            .ins()
-            .load(types::I64, MemFlagsData::trusted(), base, offset),
+        _ => builder.ins().load(types::I64, flags, base, offset),
     }
 }
 
@@ -225,13 +219,21 @@ pub(super) fn emit_getfield(
         }
         emit.emit_null_check(builder, locals, &refs, obj, bci)?;
         emit.barrier_elision.record_non_null(obj);
+        let is_readonly =
+            resolved.is_final && !emit.has_calls && emit.method_kind_flags != (1 << 30);
         let bits = if resolved.is_volatile {
             let addr = builder
                 .ins()
                 .iadd_imm_s(obj, i64::from(resolved.byte_offset));
             emit_volatile_field_load(builder, addr, field_byte)
         } else {
-            emit_plain_field_load(builder, obj, resolved.byte_offset as i32, field_byte)
+            emit_plain_field_load(
+                builder,
+                obj,
+                resolved.byte_offset as i32,
+                field_byte,
+                is_readonly,
+            )
         };
         return push_field_bits(builder, stack, kind, bits);
     }
@@ -275,7 +277,7 @@ pub(super) fn emit_getfield(
         .brif(is_vol, vol_load_block, &[], plain_load_block, &[]);
 
     builder.switch_to_block(plain_load_block);
-    let plain_bits = emit_plain_field_load(builder, addr, 0, field_byte);
+    let plain_bits = emit_plain_field_load(builder, addr, 0, field_byte, false);
     builder
         .ins()
         .jump(done_block, &[BlockArg::Value(plain_bits)]);
@@ -285,7 +287,9 @@ pub(super) fn emit_getfield(
     builder.ins().jump(done_block, &[BlockArg::Value(vol_bits)]);
 
     builder.switch_to_block(slow_block);
-    emit.shadow.spill(builder, locals, &refs, &[obj], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[obj], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
     let call = builder.ins().call(
@@ -300,6 +304,7 @@ pub(super) fn emit_getfield(
             emit.ic_table_ptr,
         ],
     );
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     let slow_bits = builder.inst_results(call)[0];
     emit.emit_pending_exception_check(builder, bci);
     builder
@@ -471,7 +476,9 @@ pub(super) fn emit_putfield(
     } else {
         &[obj]
     };
-    emit.shadow.spill(builder, locals, &refs, extra_slow, bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, extra_slow, bci)?;
     let bci_v = builder
         .ins()
         .iconst(types::I32, i64::from((bci as i32) | emit.method_kind_flags));
@@ -490,6 +497,7 @@ pub(super) fn emit_putfield(
             emit.ic_table_ptr,
         ],
     );
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[]);
 
@@ -519,14 +527,18 @@ pub(super) fn emit_getstatic(
             emit.ic_table.retain_owner(owner);
         }
         let cell_ptr = builder.ins().iconst(types::I64, resolved.cell_ptr as i64);
+        let static_flags =
+            if resolved.is_final && !emit.has_calls && emit.method_kind_flags != (1 << 29) {
+                MemFlagsData::trusted().with_readonly(true)
+            } else {
+                MemFlagsData::trusted()
+            };
         let bits = if resolved.is_volatile {
             builder
                 .ins()
                 .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr)
         } else {
-            builder
-                .ins()
-                .load(types::I64, MemFlagsData::trusted(), cell_ptr, 0)
+            builder.ins().load(types::I64, static_flags, cell_ptr, 0)
         };
         return push_field_bits(builder, stack, kind, bits);
     }
@@ -576,7 +588,9 @@ pub(super) fn emit_getstatic(
     builder.ins().jump(done_block, &[BlockArg::Value(vol_bits)]);
 
     builder.switch_to_block(slow_block);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
     let call = builder.ins().call(
@@ -590,6 +604,7 @@ pub(super) fn emit_getstatic(
             emit.ic_table_ptr,
         ],
     );
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     let slow_bits = builder.inst_results(call)[0];
     emit.emit_pending_exception_check(builder, bci);
     builder
@@ -645,7 +660,9 @@ pub(super) fn emit_putstatic(
 
     if matches!(kind, FieldKind::Object) {
         // Static reference stores update rooted `StaticFieldStorage::value` + `raw` mirror.
-        emit.shadow.spill(builder, locals, &refs, &[val], bci)?;
+        let leaf_prev = emit
+            .shadow
+            .spill_and_link(builder, locals, &refs, &[val], bci)?;
         let bci_v = builder
             .ins()
             .iconst(types::I32, i64::from((bci as i32) | emit.method_kind_flags));
@@ -662,6 +679,7 @@ pub(super) fn emit_putstatic(
                 emit.ic_table_ptr,
             ],
         );
+        emit.shadow.unlink_if_leaf(builder, leaf_prev);
         emit.emit_pending_exception_check(builder, bci);
         emit.barrier_elision.on_safepoint_or_call();
         return Ok(());
@@ -709,7 +727,9 @@ pub(super) fn emit_putstatic(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let bci_v = builder
         .ins()
         .iconst(types::I32, i64::from((bci as i32) | emit.method_kind_flags));
@@ -727,6 +747,7 @@ pub(super) fn emit_putstatic(
             emit.ic_table_ptr,
         ],
     );
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[]);
 
@@ -776,7 +797,7 @@ pub(super) fn emit_checkcast(
     builder.switch_to_block(cmp_block);
     let actual_tid = builder.ins().load(
         types::I32,
-        MemFlagsData::trusted(),
+        MemFlagsData::trusted().with_readonly(true),
         obj,
         emit.heap.type_id_offset as i32,
     );
@@ -893,7 +914,7 @@ pub(super) fn emit_instanceof(
     builder.switch_to_block(cmp_block);
     let actual_tid = builder.ins().load(
         types::I32,
-        MemFlagsData::trusted(),
+        MemFlagsData::trusted().with_readonly(true),
         obj,
         emit.heap.type_id_offset as i32,
     );

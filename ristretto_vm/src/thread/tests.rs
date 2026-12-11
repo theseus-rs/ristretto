@@ -651,7 +651,7 @@ async fn test_sync_and_async_intrinsic_dispatch_releases_monitor() -> Result<()>
         assert_eq!(
             matches!(
                 intrinsic,
-                Some(IntrinsicMethod::Async(_) | IntrinsicMethod::FastSync { .. })
+                Some(IntrinsicMethod::Async(_) | IntrinsicMethod::AsyncFast { .. })
             ),
             asynchronous
         );

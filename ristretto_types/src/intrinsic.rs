@@ -3,18 +3,23 @@
 use crate::{BoxFuture, Error, Parameters, Result};
 use ahash::AHashMap;
 use ristretto_classfile::{JAVA_11, JAVA_17, JAVA_21, JAVA_25, Version};
-use ristretto_classloader::Value;
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Value};
 use std::sync::Arc;
 
 /// Calling convention for a synchronous intrinsic.
 pub type SyncIntrinsicMethod<T> = fn(Arc<T>, Parameters) -> Result<Option<Value>>;
-/// Non-suspending fast-path probe for a [`IntrinsicMethod::FastSync`] intrinsic.
+/// Zero-allocation, borrowed-reference fast-path probe for a [`IntrinsicMethod::SyncFast`] or
+/// [`IntrinsicMethod::AsyncFast`] intrinsic.
+///
+/// Receives `&Arc<T>` and caller-rooted `&[BorrowedValue<'_>]` (zero `Arc<Thread>` clone, zero
+/// `Arc<GarbageCollector>` clone, zero `GlobalRoots` registration/removal).
 ///
 /// Returns:
-/// - `Ok(Some(value))`: handled synchronously with return value `value` (`None` for `void`).
-/// - `Ok(None)`: cold path needed; caller must invoke `async_fallback` with the original `Parameters`.
+/// - `Ok(Some(ret))`: handled synchronously with return value `ret`.
+/// - `Ok(None)`: cold path needed; caller falls back to the owning `fallback` / `async_fallback`.
 /// - `Err(error)`: failed synchronously with `error`.
-pub type TrySyncIntrinsicMethod<T> = fn(&Arc<T>, &Parameters) -> Result<Option<Option<Value>>>;
+pub type FastIntrinsicMethod<T> =
+    fn(&Arc<T>, &[BorrowedValue<'_>]) -> Result<Option<BorrowedReturn>>;
 /// Calling convention for a suspending intrinsic.
 pub type AsyncIntrinsicMethod<T> =
     fn(Arc<T>, Parameters) -> BoxFuture<'static, Result<Option<Value>>>;
@@ -24,12 +29,19 @@ pub type AsyncIntrinsicMethod<T> =
 pub enum IntrinsicMethod<T> {
     /// Executes without allocating a future.
     Sync(SyncIntrinsicMethod<T>),
-    /// Attempts a non-suspending synchronous fast path and falls back to `async_fallback` only
-    /// when `try_sync` returns `Ok(None)` (e.g., cold lazy class mirror materialization).
-    FastSync {
-        /// Synchronous fast-path attempt.
-        try_sync: TrySyncIntrinsicMethod<T>,
-        /// Async fallback invoked when `try_sync` returns `Ok(None)`.
+    /// Synchronous intrinsic with a zero-refcount borrowed fast path and an owning sync fallback.
+    SyncFast {
+        /// Borrowed-reference fast path.
+        try_fast: FastIntrinsicMethod<T>,
+        /// Owning synchronous fallback invoked when `try_fast` returns `Ok(None)`.
+        fallback: SyncIntrinsicMethod<T>,
+    },
+    /// Async intrinsic with a non-suspending borrowed fast path and an async fallback (e.g.,
+    /// `Object.getClass()` when the `Class` mirror is already materialized).
+    AsyncFast {
+        /// Borrowed-reference synchronous fast path.
+        try_fast: FastIntrinsicMethod<T>,
+        /// Async fallback invoked when `try_fast` returns `Ok(None)`.
         async_fallback: AsyncIntrinsicMethod<T>,
     },
     /// Boxes the future at the registry boundary.
