@@ -418,10 +418,10 @@ impl Thread {
                 frame_depth: 0,
                 monitor: Some(monitor.clone()),
                 thread_id: logical_id,
-                object: reference.rooted_clone(),
+                object: HeldMonitorObject::Rooted(reference.rooted_clone()),
             });
         }
-        self.explicit_monitors.held.lock().extend(entries);
+        self.explicit_monitors.state.lock().held.extend(entries);
         Ok(())
     }
 

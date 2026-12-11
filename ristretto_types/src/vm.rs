@@ -10,7 +10,7 @@ use crate::resource_manager::ResourceManager;
 use crate::{Result, StringFactory};
 use ahash::AHashMap;
 use ristretto_classfile::{VerifyMode, Version};
-use ristretto_classloader::{Class, ClassLoader, ClassPath, GcObject, Value};
+use ristretto_classloader::{BorrowedReturn, Class, ClassLoader, ClassPath, GcObject, Value};
 use ristretto_gc::GarbageCollector;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -153,9 +153,9 @@ pub trait VM: Send + Sync {
         false
     }
 
-    /// Returns the cached `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`),
-    /// if already materialized.
-    fn cached_primitive_array_mirror(&self, _type_id: u32) -> Option<GcObject> {
+    /// Returns the cached `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`)
+    /// as a zero-refcount [`BorrowedReturn`], if already materialized.
+    fn cached_primitive_array_mirror_return(&self, _type_id: u32) -> Option<BorrowedReturn> {
         None
     }
 
@@ -338,8 +338,8 @@ impl<V: VM> VM for Arc<V> {
         (**self).is_jit_enabled()
     }
 
-    fn cached_primitive_array_mirror(&self, type_id: u32) -> Option<GcObject> {
-        (**self).cached_primitive_array_mirror(type_id)
+    fn cached_primitive_array_mirror_return(&self, type_id: u32) -> Option<BorrowedReturn> {
+        (**self).cached_primitive_array_mirror_return(type_id)
     }
 
     fn cache_primitive_array_mirror(&self, type_id: u32, mirror: &GcObject) {

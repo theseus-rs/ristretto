@@ -1,7 +1,7 @@
 use crate::java::lang::thread::{ThreadState, clear_thread_interrupted_flag, set_thread_status};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{FlatReference, GcObject, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, FlatReference, GcObject, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Assignable;
 use ristretto_types::Error::InternalError;
@@ -98,31 +98,30 @@ pub async fn clone<T: Thread + 'static>(
     Ok(Some(value))
 }
 
-/// Synchronous fast path for `java/lang/Object.getClass()` when the receiver's `java.lang.Class`
-/// mirror has already been materialized.
+/// Zero-refcount fast path for `java/lang/Object.getClass()` when the receiver's
+/// `java.lang.Class` mirror has already been materialized.
 ///
 /// # Errors
 /// Returns an error if the VM cannot be accessed.
-pub fn get_class_try_sync<T: Thread + 'static>(
+pub fn get_class_fast<T: Thread + 'static>(
     thread: &Arc<T>,
-    parameters: &Parameters,
-) -> Result<Option<Option<Value>>> {
-    let Some(Value::Object(Some(object))) = parameters.as_slice().last() else {
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(object))] = args else {
         return Ok(None);
     };
     let tid = object.type_id();
-    let mirror = if tid <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY {
-        thread.vm()?.cached_primitive_array_mirror(tid)
+    if tid <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY {
+        Ok(thread.vm()?.cached_primitive_array_mirror_return(tid))
     } else {
-        object.cached_class_mirror()
-    };
-    Ok(mirror.map(|m| Some(Value::Object(Some(m)))))
+        Ok(object.cached_class_mirror_return())
+    }
 }
 
 #[intrinsic_method(
     "java/lang/Object.getClass()Ljava/lang/Class;",
     Any,
-    fast_sync = get_class_try_sync
+    fast_sync = get_class_fast
 )]
 pub async fn get_class<T: Thread + 'static>(
     thread: Arc<T>,
@@ -143,7 +142,25 @@ pub async fn get_class<T: Thread + 'static>(
     Ok(Some(class))
 }
 
-#[intrinsic_method("java/lang/Object.hashCode()I", Any)]
+/// Zero-refcount fast path for `java/lang/Object.hashCode()I`.
+///
+/// # Errors
+/// Never returns an error; delegates malformed argument lists to `hash_code`.
+pub fn hash_code_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(reference))] = args else {
+        return Ok(None);
+    };
+    let hash_code = u64::from_ne_bytes(reference.identity().to_i64().to_ne_bytes());
+    #[expect(clippy::cast_possible_truncation)]
+    let hash_code = (hash_code ^ (hash_code >> 32)) as u32;
+    let hash_code: i32 = zerocopy::transmute!(hash_code);
+    Ok(Some(BorrowedReturn::Int(hash_code)))
+}
+
+#[intrinsic_method("java/lang/Object.hashCode()I", Any, fast_sync = hash_code_fast)]
 pub fn hash_code<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,

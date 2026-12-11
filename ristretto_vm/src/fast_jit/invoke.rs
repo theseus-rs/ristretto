@@ -223,7 +223,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     && !resolved.has_call_site_type();
                 if sync_intrinsic_eligible
                     && let Some(
-                        intr @ (IntrinsicMethod::Sync(_) | IntrinsicMethod::FastSync { .. }),
+                        intr @ (IntrinsicMethod::Sync(_)
+                        | IntrinsicMethod::SyncFast { .. }
+                        | IntrinsicMethod::AsyncFast { .. }),
                     ) = intrinsic
                     && let Some(c) = vm.compiler()
                     && let Some(callee_fn) =
@@ -347,7 +349,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         {
                             let _ = ic_table.insert_megamorphic(
                                 call_epoch,
-                                ic_ptr as usize,
+                                ic,
                                 recv_tid,
                                 callee_fn.entry_point_addr(),
                                 callee_fn.clone(),
@@ -396,13 +398,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
                             && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
                         {
-                            let _ = ic_table.insert_megamorphic(
-                                call_epoch,
-                                ic_ptr as usize,
-                                recv_tid,
-                                fn_ptr,
-                                callee_fn,
-                            );
+                            let _ = ic_table
+                                .insert_megamorphic(call_epoch, ic, recv_tid, fn_ptr, callee_fn);
                         }
                     } else if mark_slow_only {
                         let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::SlowOnly);

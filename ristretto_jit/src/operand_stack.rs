@@ -24,6 +24,10 @@ impl OperandStack {
         }
     }
 
+    pub(crate) fn capacity(&self) -> u16 {
+        u16::try_from(self.stack.capacity()).unwrap_or(u16::MAX)
+    }
+
     /// Pushes a value onto the stack.
     pub fn push(&mut self, value: Value) -> Result<()> {
         if self.stack.len() >= self.stack.capacity() {
