@@ -150,6 +150,7 @@ impl VM {
                     method_ref_cache: MethodRefCache::new(),
                     field_ref_cache: FieldRefCache::new(),
                     alloc_ref_cache: AllocRefCache::new(),
+                    reg_vm_cache: crate::reg_vm::RegVmCache::new(),
                     object_array_type_id: std::sync::atomic::AtomicU32::new(0),
                     primitive_array_mirrors: std::array::from_fn(|_| OnceLock::new()),
                     #[cfg(all(

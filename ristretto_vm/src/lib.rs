@@ -116,6 +116,7 @@ pub mod monitor;
 mod native_stack;
 mod operand_stack;
 mod reference_cache;
+mod reg_vm;
 mod rust_value;
 pub mod startup_trace;
 mod string_pool;

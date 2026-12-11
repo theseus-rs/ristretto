@@ -375,6 +375,73 @@ impl ResolvedFieldRef {
             .clone())
     }
 
+    /// Zero-refcount fast read of an already-initialized static field into a [`FrameValue`].
+    #[inline]
+    pub(crate) fn try_get_static_raw(&self) -> Option<FrameValue> {
+        let FieldStorage::Static(storage) = &self.storage else {
+            return None;
+        };
+        if !matches!(self.declaring_class.is_initialized(), Ok(true)) {
+            return None;
+        }
+        let guard = storage.read().ok()?;
+        Some(FrameValue::from_value(&guard))
+    }
+
+    /// Fast write of an already-initialized primitive or null static field from a [`FrameValue`].
+    /// Returns `Ok(false)` for non-null references or uninitialized classes so caller falls back.
+    #[inline]
+    pub(crate) fn try_put_static_raw(
+        &self,
+        gc: &Arc<GarbageCollector>,
+        value: FrameValue,
+    ) -> Result<bool> {
+        let FieldStorage::Static(storage) = &self.storage else {
+            return Ok(false);
+        };
+        if !matches!(self.declaring_class.is_initialized(), Ok(true)) {
+            return Ok(false);
+        }
+        let owned = match (self.field.field_type(), value) {
+            (
+                FieldType::Base(
+                    ristretto_classfile::BaseType::Boolean
+                    | ristretto_classfile::BaseType::Byte
+                    | ristretto_classfile::BaseType::Char
+                    | ristretto_classfile::BaseType::Short
+                    | ristretto_classfile::BaseType::Int,
+                ),
+                FrameValue::Int(v),
+            ) => Value::Int(v),
+            (FieldType::Base(ristretto_classfile::BaseType::Long), FrameValue::Long(v)) => {
+                Value::Long(v)
+            }
+            (FieldType::Base(ristretto_classfile::BaseType::Float), FrameValue::Float(v)) => {
+                Value::Float(v)
+            }
+            (FieldType::Base(ristretto_classfile::BaseType::Double), FrameValue::Double(v)) => {
+                Value::Double(v)
+            }
+            (FieldType::Object(_) | FieldType::Array(_), FrameValue::Object(href)) => {
+                if href.is_null() {
+                    Value::Object(None)
+                } else if let Some(obj) =
+                    ristretto_classloader::GcObject::from_heap_ref_rooted(gc, href)
+                {
+                    Value::Object(Some(obj))
+                } else {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        };
+        let checked = self.field.checked_value(owned)?;
+        *storage
+            .write()
+            .map_err(|error| PoisonedLock(error.to_string()))? = checked;
+        Ok(true)
+    }
+
     pub(crate) fn put_static(&self, value: Value) -> Result<()> {
         self.check_kind(true)?;
         let FieldStorage::Static(storage) = &self.storage else {

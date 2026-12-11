@@ -104,6 +104,8 @@ pub struct VM {
     field_ref_cache: FieldRefCache,
     /// Allocation target cache for `new` and `anewarray` fast paths.
     alloc_ref_cache: AllocRefCache,
+    /// Lazy Register-VM lowered bytecode cache shared by all threads in this VM.
+    reg_vm_cache: crate::reg_vm::RegVmCache,
     /// Cached Immix `type_id` for `[Ljava/lang/Object;` (0 until first resolved).
     object_array_type_id: std::sync::atomic::AtomicU32,
     /// Cached `java.lang.Class` mirrors for primitive array type IDs `1..=8`.
@@ -644,10 +646,17 @@ impl VM {
         &self.method_ref_cache
     }
 
+    /// Get the per-VM lazy Register-VM bytecode program cache.
+    #[inline]
+    pub(crate) fn reg_vm_cache(&self) -> &crate::reg_vm::RegVmCache {
+        &self.reg_vm_cache
+    }
+
     /// Invalidate cached method resolutions and JIT-compiled code (called after class
     /// redefinition, class retransformation, or native-method prefix updates).
     pub(crate) fn invalidate_method_caches(&self) {
         self.method_ref_cache.clear();
+        self.reg_vm_cache.invalidate_all();
         if let Some(compiler) = &self.compiler {
             compiler.invalidate_all();
         }

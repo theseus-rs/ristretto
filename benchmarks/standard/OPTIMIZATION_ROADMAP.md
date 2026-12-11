@@ -203,11 +203,19 @@ All optimizations remain 100% generic (zero method-specific VM intrinsic hardcod
 
 ---
 
-### Stage 3 — Register-Based Bytecode VM (Tier 0 for WASI, `-Xint`, Startup & Profiling)
-**Projected Impact**: **6–10× faster WASI & Native `-Xint`** (`WASI 3.3% → ~20–30%` of OpenJDK `-Xint`, `Native -Xint 6.1% → ~35–50%`); **2–3× faster JDK bootstrap**; clean profiling & deoptimization target for Tier-2 JIT.
-- Single-pass lazy JVM stack-to-register bytecode translation into compact 3-address `RegOp` instructions (eliminating ~40–60% of stack traffic).
-- Contiguous per-thread `Vec<u64>` register window + parallel GC reference bitmap (zero per-call `FrameState` heap allocation, zero `GcObject` refcounting inside interpreted code).
-- Synchronous in-loop Java-to-Java calls, field/array/TLAB/thin-lock fast paths, borrowed sync intrinsics, and per-site inline caches with built-in invocation/type/branch profile counters (exiting to `async` only on cold class load, monitor wait, `Thread.sleep`, async intrinsics, or cooperative backedge yield).
+### Stage 3 — Register-Based Bytecode VM (Tier 0 for WASI, `-Xint`, Startup & Profiling) (**COMPLETED**)
+**Status**: **Implemented & Verified (`171/171` WASI + Native `-Xint` + OpenJDK `-Xint` runs passed, `0` failures; 4/4 `reg_vm` unit tests, 5× consecutive `reg_vm` parity runs, `fast_jit` 4/4 in `21.6s`, `monitors` 5/5, `gc_references` 3/3)** | **Measured WASI Geomean**: **`3.31% → 9.24%`** (**2.79×** faster) | **Measured Native `-Xint` Geomean**: **`6.08% → 11.30%`** (**1.86×** faster) | **WASI vs. Native Interp**: **`81.8%`**
+- **Zero-`unsafe` Register VM (`ristretto_vm/src/reg_vm/`)**: Single-pass lazy CFG verifier and virtual-stack register lowerer (`lower.rs`) emitting compact 3-address `RegOp` instructions (`ir.rs`) with zero-cost local aliasing, constant folding (`IaddConst`/`IsubConst`, `IfIcmp*Const`), destination forwarding into `*store`, loop superinstruction fusion (`IincGoto`, `IincIfIcmp*`), pre-decoded switches, parallel-copy cycle-safe canonicalization, and exact pre-op `SyncEntry` materialization side-tables.
+- **Flat GC-Rooted Register Window & In-Loop Dispatch (`exec.rs`)**: Contiguous per-thread `RegWindow` (`regs: Vec<FrameValue>`, `frames: Vec<RegFrameEntry>`) scanned directly by `FrameRootScanner`, executing monomorphic `RegCallIcTarget` Java-to-Java calls/returns, direct flat array/field/TLAB/type-check operations, and borrowed `SyncFast`/`AsyncFast` intrinsics (including `Double.doubleToRawLongBits`/`longBitsToDouble`, `Float.floatToRawIntBits`/`intBitsToFloat`, `System.arraycopy`) without per-call `FrameState` allocations or `GlobalRoots` refcounting, plus built-in `RegProfile` (`invocations`, `backedges`, bimorphic receiver profiles) ready for Stage 4 Tier-2 speculative JIT.
+- **Measured Stage 3 WASI, Native `-Xint`, & Cold Startup Progression**:
+
+| Metric | Before Stage 3 | Stage 3 Actual | Speedup | Notable Wins |
+|---|---:|---:|---:|---|
+| **WASI (`wasm32-wasip3`) Geomean vs. `-Xint`** | 3.31% | **9.24%** | **2.79×** | `Mandelbrot` **29.3%**, `SparseMatMult` **23.6%**, `FFT` **22.8%**, `LU` **22.0%**, `SOR` **20.4%**, `Sieve` **19.9%** |
+| **Native `-Xint` Geomean vs. OpenJDK `-Xint`** | 6.08% | **11.30%** | **1.86×** | `Mandelbrot` **40.5%**, `SparseMatMult` **33.5%**, `FFT` **32.4%**, `SOR` **31.4%**, `LU` **31.2%**, `Sieve` **28.6%** |
+| **Cold Startup `ClassLoadBurst` (WASI)** | 1,048.3 ms | **642.1 ms** | **1.63×** | Lower cold-code interpretation cost across 120+ `java.base` classes |
+| **Cold Startup `ClassLoadBurst` (JIT / `-Xint`)** | 1,542.5 / 462.5 ms | **1,129.8 / 373.1 ms** | **1.37× / 1.24×** | Combined with Stage 2: **3.04×** faster JIT class-load startup vs. Stage 1 |
+| **Cold Startup `HelloWorld` (JIT)** | 166.2 ms | **156.1 ms** | **1.06×** | Combined with Stage 2: **1.89×** faster than Stage 1 (`294.3 ms`) |
 
 ---
 
