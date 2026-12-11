@@ -266,6 +266,36 @@ impl FlatWeak {
             || self.slot.target.load(Ordering::Acquire).is_null()
     }
 
+    /// Returns the raw target `ObjectHeader` pointer if this weak reference has not been cleared.
+    ///
+    /// Intended for GC reachability/unloading callbacks executing within a collection cycle.
+    #[must_use]
+    pub fn target_header_raw(&self) -> *mut ObjectHeader {
+        if self.slot.cleared.load(Ordering::Acquire) {
+            return std::ptr::null_mut();
+        }
+        self.slot.target.load(Ordering::Acquire)
+    }
+
+    /// Emits a SATB pre-write shade for the target if concurrent marking is currently active.
+    pub fn shade_for_satb(&self) {
+        if self.slot.cleared.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(gc) = self.collector.upgrade()
+            && gc.satb_is_active()
+        {
+            let _guard = gc.reference_processing_lock();
+            if self.slot.cleared.load(Ordering::Acquire) {
+                return;
+            }
+            let header = self.slot.target.load(Ordering::Acquire);
+            if !header.is_null() {
+                gc.shade_for_resurrection(header);
+            }
+        }
+    }
+
     /// Upgrades to a rooted `(Arc<GarbageCollector>, *mut ObjectHeader, GlobalRootSlot)` if live,
     /// firing the SATB resurrection barrier under `reference_lock`.
     #[must_use]
@@ -301,5 +331,51 @@ impl FlatWeak {
                 .target
                 .store(std::ptr::null_mut(), Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collector::GarbageCollector;
+
+    #[test]
+    fn test_flat_weak_target_header_raw_and_shade_for_satb() {
+        let gc = GarbageCollector::new();
+        let tid = gc.register_type(crate::TypeDescriptor {
+            kind: crate::FlatObjectKind::Instance,
+            instance_size: 32,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 0,
+            klass_owner: None,
+        });
+        let (header, root) = gc.alloc_flat_zeroed_rooted(32, tid, 0, 0).expect("alloc");
+        // SAFETY: `header` is live and rooted in `gc`.
+        let weak = unsafe { FlatWeak::new(Arc::downgrade(&gc), header, ReferenceKind::Weak) };
+        assert_eq!(weak.target_header_raw(), header);
+
+        // SATB inactive path.
+        weak.shade_for_satb();
+
+        // SATB active path.
+        // SAFETY: `satb_active_flag_ptr` points to the live collector's `AtomicU8`.
+        unsafe {
+            (&*gc.satb_active_flag_ptr()).store(1, Ordering::Release);
+        }
+        weak.shade_for_satb();
+        // SAFETY: `satb_active_flag_ptr` points to the live collector's `AtomicU8`.
+        unsafe {
+            (&*gc.satb_active_flag_ptr()).store(0, Ordering::Release);
+        }
+
+        // Cleared paths for both `target_header_raw` and `shade_for_satb`.
+        weak.clear();
+        assert!(weak.target_header_raw().is_null());
+        weak.shade_for_satb();
+
+        gc.unroot_flat_header(root, header);
+        gc.stop().expect("stop");
     }
 }

@@ -622,7 +622,3 @@ spec = ["s5_3_4"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Overriding a method whose return type resolves to two distinct classes with the same name across parent and child loaders triggers LinkageError."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "VM does not enforce JVMS 5.3.4 class-loader constraints on overridden method return types across distinct class loaders"

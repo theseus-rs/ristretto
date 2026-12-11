@@ -65,7 +65,7 @@ pub(crate) fn try_invoke(
     let Some(resolution) = method_refs.get(index).and_then(|entry| entry.get(kind)) else {
         return Ok(None);
     };
-    if resolution.call_site_type.is_some() {
+    if resolution.has_call_site_type() {
         return Ok(None);
     }
     let receiver_count = usize::from(kind != InvokeKind::Static);

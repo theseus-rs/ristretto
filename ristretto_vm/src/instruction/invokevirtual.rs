@@ -34,10 +34,8 @@ pub(crate) async fn invokevirtual(
         intrinsic: crate::frame::IntrinsicBinding::Resolved(intrinsic),
         class: target.declaring_class,
         method: target.method,
-        parameters: match &resolution.call_site_type {
-            Some(method_type) => {
-                crate::frame::CallParameters::Polymorphic(parameters, method_type.clone())
-            }
+        parameters: match resolution.call_site_type() {
+            Some(method_type) => crate::frame::CallParameters::Polymorphic(parameters, method_type),
             None => parameters.into(),
         },
         has_return_type: resolution.has_return_type,
@@ -71,7 +69,7 @@ pub(crate) async fn select_virtual_target_for_thread(
         }
     };
 
-    if resolution.call_site_type.is_some() {
+    if resolution.has_call_site_type() {
         return Ok((
             ResolvedMethod {
                 declaring_class: resolution.declaring_class.clone(),

@@ -10,13 +10,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// distinguishing defining loaders as well as redefined constant-pool versions.
 #[derive(Debug)]
 pub(crate) struct ClassReferences<T> {
-    _class: Arc<Class>,
+    class: Arc<Class>,
     _class_file: Option<Arc<ClassFile<'static>>>,
     invalidated: AtomicBool,
     entries: Box<[T]>,
 }
 
 impl<T> ClassReferences<T> {
+    #[inline]
+    pub(crate) fn class(&self) -> &Arc<Class> {
+        &self.class
+    }
+
+    #[inline]
+    pub(crate) fn entries(&self) -> &[T] {
+        &self.entries
+    }
+
     pub(crate) fn get(&self, index: u16) -> Option<&T> {
         self.entries.get(usize::from(index))
     }
@@ -74,7 +84,7 @@ impl<T: Default> ReferenceCache<T> {
             .entry(identity)
             .or_insert_with(|| {
                 Arc::new(ClassReferences {
-                    _class: class.clone(),
+                    class: class.clone(),
                     _class_file: class_file.cloned(),
                     invalidated: AtomicBool::new(false),
                     // CP indices start at one; the length includes wide constant placeholders.
@@ -84,6 +94,33 @@ impl<T: Default> ReferenceCache<T> {
                 })
             })
             .clone()
+    }
+
+    /// Visits every cached class table synchronously (safe inside GC reachability hooks).
+    pub(crate) fn for_each_table(&self, mut f: impl FnMut(&ClassReferences<T>)) {
+        for entry in &self.classes {
+            f(entry.value());
+        }
+    }
+
+    /// Invalidates and removes entries belonging to classes whose custom defining loader unloaded.
+    pub(crate) fn retain_live_classes(
+        &self,
+        is_live: &dyn Fn(*mut ristretto_gc::ObjectHeader) -> bool,
+    ) {
+        self.classes.retain(|_, table| {
+            let dead = table.class.is_unloaded()
+                || table
+                    .class
+                    .defining_loader_header_raw()
+                    .is_some_and(|hdr| !is_live(hdr));
+            if dead {
+                table.invalidate();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Invalidate all existing tables and remove them so subsequent lookups re-resolve cleanly.

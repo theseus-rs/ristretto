@@ -1,5 +1,5 @@
 use super::*;
-use crate::Object;
+use crate::{Object, Value};
 use ristretto_classfile::FieldType;
 use ristretto_gc::{GarbageCollector, ReferenceKind};
 use std::borrow::Cow;

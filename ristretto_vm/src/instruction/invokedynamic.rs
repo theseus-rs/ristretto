@@ -587,10 +587,18 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
         .get(index)
         .ok_or(crate::Error::InvalidConstantIndex(index))?;
     if let Some(value) = entry.get() {
-        return value.clone().map_err(crate::Error::Throwable);
+        return match value {
+            Ok(slot) => Ok(slot.to_value().unwrap_or(Value::Object(None))),
+            Err(slot) => Err(crate::Error::Throwable(
+                slot.to_value().unwrap_or(Value::Object(None)),
+            )),
+        };
     }
+    let weak = caller.is_unloadable();
     let resolved = match resolve().await {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok(ristretto_classloader::ClassValueSlot::from_value(
+            value, weak,
+        )),
         Err(error) => {
             let cause = super::convert_error_to_throwable(thread, error).await?;
             let linkage_error = thread.class("java/lang/LinkageError").await?;
@@ -601,13 +609,17 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
             {
                 return Err(crate::Error::Throwable(cause));
             }
-            Err(cause)
+            Err(ristretto_classloader::ClassValueSlot::from_value(
+                cause, weak,
+            ))
         }
     };
-    entry
-        .get_or_init(|| resolved)
-        .clone()
-        .map_err(crate::Error::Throwable)
+    match entry.get_or_init(|| resolved) {
+        Ok(slot) => Ok(slot.to_value().unwrap_or(Value::Object(None))),
+        Err(slot) => Err(crate::Error::Throwable(
+            slot.to_value().unwrap_or(Value::Object(None)),
+        )),
+    }
 }
 
 async fn resolve_dynamic_constant_uncached(

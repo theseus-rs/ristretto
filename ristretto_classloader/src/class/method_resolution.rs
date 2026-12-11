@@ -438,6 +438,207 @@ impl Class {
         }
         Ok(())
     }
+
+    /// Impose JVMS §5.4.2 / §5.3.4 loading constraints for methods declared in this class or
+    /// interface that override superclass or superinterface methods across distinct defining
+    /// loaders, and for inherited superclass or default implementations of superinterface methods.
+    ///
+    /// # Errors
+    /// Returns [`MethodResolutionError::ClassLoaderError`] wrapping
+    /// [`crate::Error::LoadingConstraint`] if any parameter or return type in an overridden or
+    /// implemented method resolves to distinct definitions across the involved defining loaders.
+    pub fn enforce_overriding_loading_constraints(
+        self: &Arc<Self>,
+    ) -> Result<(), MethodResolutionError> {
+        if self.is_array() || self.is_primitive() {
+            return Ok(());
+        }
+        let Some(self_loader) = self.class_loader()? else {
+            return Ok(());
+        };
+
+        let mut superclasses = Vec::new();
+        let mut current = self.parent()?;
+        while let Some(ancestor) = current {
+            current = ancestor.parent()?;
+            superclasses.push(ancestor);
+        }
+        superclasses.reverse();
+
+        let mut superinterfaces = Vec::new();
+        let mut visited_interfaces = HashSet::new();
+        collect_all_superinterfaces(self, &mut visited_interfaces, &mut superinterfaces)?;
+        for ancestor in &superclasses {
+            collect_all_superinterfaces(ancestor, &mut visited_interfaces, &mut superinterfaces)?;
+        }
+
+        // JVMS §5.4.2 part 1: methods declared by `self` overriding superclass/superinterface methods.
+        for method in self.methods() {
+            if method.is_static()
+                || method.is_private()
+                || method.name() == CONSTRUCTOR_NAME
+                || method.name() == CLASS_INITIALIZER_NAME
+            {
+                continue;
+            }
+            if self.is_interface() {
+                if let Some(object) = self.parent()?
+                    && let Some(obj_method) = object.method(method.name(), method.descriptor())
+                    && obj_method.is_public()
+                    && !obj_method.is_static()
+                {
+                    constrain_method_loaders(&self_loader, &object, &method)?;
+                }
+            } else {
+                constrain_overridden_superclass_methods(
+                    self,
+                    &self_loader,
+                    &superclasses,
+                    &method,
+                )?;
+            }
+            for interface in &superinterfaces {
+                if let Some(iface_method) = interface.method(method.name(), method.descriptor())
+                    && !iface_method.is_static()
+                    && !iface_method.is_private()
+                {
+                    constrain_method_loaders(&self_loader, interface, &method)?;
+                }
+            }
+        }
+
+        // JVMS §5.4.2 part 2: superclass or default implementation inherited for a superinterface method.
+        if !self.is_interface() && !superinterfaces.is_empty() {
+            for interface in &superinterfaces {
+                let Some(iface_loader) = interface.class_loader()? else {
+                    continue;
+                };
+                for iface_method in interface.methods() {
+                    if iface_method.is_static()
+                        || iface_method.is_private()
+                        || iface_method.name() == CONSTRUCTOR_NAME
+                        || iface_method.name() == CLASS_INITIALIZER_NAME
+                    {
+                        continue;
+                    }
+                    if self
+                        .method(iface_method.name(), iface_method.descriptor())
+                        .is_some_and(|m| !m.is_static() && !m.is_private())
+                    {
+                        continue;
+                    }
+                    let inherited_super = superclasses.iter().rev().find(|ancestor| {
+                        ancestor
+                            .method(iface_method.name(), iface_method.descriptor())
+                            .is_some_and(|m| m.is_public() && !m.is_static())
+                    });
+                    if let Some(declaring_super) = inherited_super {
+                        constrain_method_loaders(&iface_loader, declaring_super, &iface_method)?;
+                    } else if let Ok(Some(default_target)) =
+                        interface_method(self, iface_method.name(), iface_method.descriptor())
+                    {
+                        constrain_method_loaders(
+                            &iface_loader,
+                            &default_target.declaring_class,
+                            &iface_method,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn constrain_overridden_superclass_methods(
+    class: &Class,
+    self_loader: &Arc<crate::ClassLoader>,
+    superclasses: &[Arc<Class>],
+    method: &Method,
+) -> Result<(), MethodResolutionError> {
+    let mut ancestor_decls: Vec<(Arc<Class>, Arc<Method>)> = Vec::new();
+    for ancestor in superclasses {
+        if let Some(anc_method) = ancestor.method(method.name(), method.descriptor())
+            && !anc_method.is_static()
+            && !anc_method.is_private()
+        {
+            ancestor_decls.push((ancestor.clone(), anc_method));
+        }
+    }
+    if ancestor_decls.is_empty() {
+        return Ok(());
+    }
+    let mut overridden = vec![false; ancestor_decls.len()];
+    for idx in (0..ancestor_decls.len()).rev() {
+        let Some((anc, anc_method)) = ancestor_decls.get(idx) else {
+            continue;
+        };
+        let is_overridden = can_override(class, anc, anc_method)?
+            || is_transitively_overridden(&ancestor_decls, &overridden, idx, anc, anc_method)?;
+        if is_overridden {
+            if let Some(slot) = overridden.get_mut(idx) {
+                *slot = true;
+            }
+            constrain_method_loaders(self_loader, anc, method)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_transitively_overridden(
+    ancestor_decls: &[(Arc<Class>, Arc<Method>)],
+    overridden: &[bool],
+    idx: usize,
+    anc: &Class,
+    anc_method: &Method,
+) -> Result<bool, MethodResolutionError> {
+    for (later_idx, (later_anc, _)) in ancestor_decls.iter().enumerate().skip(idx + 1) {
+        if overridden.get(later_idx).copied().unwrap_or(false)
+            && can_override(later_anc, anc, anc_method)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn collect_all_superinterfaces(
+    class: &Arc<Class>,
+    visited: &mut HashSet<usize>,
+    result: &mut Vec<Arc<Class>>,
+) -> Result<(), MethodResolutionError> {
+    for interface in class.interfaces()? {
+        let ptr = Arc::as_ptr(&interface) as usize;
+        if visited.insert(ptr) {
+            result.push(interface.clone());
+            collect_all_superinterfaces(&interface, visited, result)?;
+        }
+    }
+    Ok(())
+}
+
+fn constrain_method_loaders(
+    source: &Arc<crate::ClassLoader>,
+    target_class: &Arc<Class>,
+    method: &Method,
+) -> Result<(), MethodResolutionError> {
+    let Some(target) = target_class.class_loader()? else {
+        return Ok(());
+    };
+    if Arc::ptr_eq(source, &target) {
+        return Ok(());
+    }
+    for ty in method.parameters().iter().chain(method.return_type()) {
+        let mut component = ty;
+        while let ristretto_classfile::FieldType::Array(inner) = component {
+            component = inner;
+        }
+        if let ristretto_classfile::FieldType::Object(name) = component {
+            source.constrain(&target, name)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_final_method_overrides(class: &Arc<Class>) -> Result<(), MethodResolutionError> {
@@ -1185,6 +1386,212 @@ mod tests {
         assert!(first.same_runtime_package(&same)?);
         assert!(!first.same_runtime_package(&foreign)?);
         assert!(!first.same_runtime_package(&different)?);
+        Ok(())
+    }
+
+    fn class_with_descriptors(
+        name: &str,
+        parent: Option<&Arc<Class>>,
+        loader: Option<&Arc<ClassLoader>>,
+        is_interface: bool,
+        methods: &[(&str, &str, MethodAccessFlags)],
+    ) -> crate::Result<Arc<Class>> {
+        let mut constant_pool = ConstantPool::new();
+        let this_class = constant_pool.add_class(name)?;
+        let super_class = match parent {
+            Some(parent) => constant_pool.add_class(parent.name())?,
+            None => 0,
+        };
+        let mut parsed_methods = Vec::with_capacity(methods.len());
+        for &(method_name, descriptor, flags) in methods {
+            parsed_methods.push(ristretto_classfile::Method {
+                access_flags: flags,
+                name_index: constant_pool.add_utf8(method_name)?,
+                descriptor_index: constant_pool.add_utf8(descriptor)?,
+                ..Default::default()
+            });
+        }
+        let access_flags = if is_interface {
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::INTERFACE | ClassAccessFlags::ABSTRACT
+        } else {
+            ClassAccessFlags::PUBLIC
+        };
+        let class = Class::from(
+            loader.map(Arc::downgrade),
+            ClassFile {
+                version: JAVA_8,
+                access_flags,
+                constant_pool,
+                this_class,
+                super_class,
+                methods: parsed_methods,
+                ..Default::default()
+            },
+        )?;
+        if let Some(parent) = parent {
+            class.set_parent(Some(parent.clone()))?;
+        }
+        Ok(class)
+    }
+
+    #[test]
+    fn overriding_loading_constraints_check_return_param_array_and_non_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent_loader = ClassLoader::new("parent", ClassPath::new(Vec::new()));
+        let child_loader = ClassLoader::new("child", ClassPath::new(Vec::new()));
+        let token_parent = class_with_descriptors("Token", None, Some(&parent_loader), false, &[])?;
+        let token_child = class_with_descriptors("Token", None, Some(&child_loader), false, &[])?;
+        parent_loader.record_initiated(&token_parent)?;
+        child_loader.record_initiated(&token_child)?;
+
+        for (base_name, sub_name, method_name, descriptor) in [
+            ("BaseRet", "SubRet", "get", "()LToken;"),
+            ("BaseParam", "SubParam", "put", "(LToken;)V"),
+            ("BaseArr", "SubArr", "arr", "([[LToken;)V"),
+        ] {
+            let base = class_with_descriptors(
+                base_name,
+                None,
+                Some(&parent_loader),
+                false,
+                &[(method_name, descriptor, MethodAccessFlags::PUBLIC)],
+            )?;
+            let sub = class_with_descriptors(
+                sub_name,
+                Some(&base),
+                Some(&child_loader),
+                false,
+                &[(method_name, descriptor, MethodAccessFlags::PUBLIC)],
+            )?;
+            assert!(matches!(
+                sub.enforce_overriding_loading_constraints(),
+                Err(MethodResolutionError::ClassLoaderError(
+                    crate::Error::LoadingConstraint(_)
+                ))
+            ));
+        }
+
+        // Private and static methods do NOT override and must not impose loading constraints.
+        let base_non_override = class_with_descriptors(
+            "BaseNonOverride",
+            None,
+            Some(&parent_loader),
+            false,
+            &[
+                ("priv", "()LToken;", MethodAccessFlags::PRIVATE),
+                (
+                    "stat",
+                    "()LToken;",
+                    MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                ),
+            ],
+        )?;
+        let sub_non_override = class_with_descriptors(
+            "SubNonOverride",
+            Some(&base_non_override),
+            Some(&child_loader),
+            false,
+            &[
+                ("priv", "()LToken;", MethodAccessFlags::PRIVATE),
+                (
+                    "stat",
+                    "()LToken;",
+                    MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                ),
+            ],
+        )?;
+        sub_non_override.enforce_overriding_loading_constraints()?;
+        Ok(())
+    }
+
+    #[test]
+    fn overriding_loading_constraints_check_interfaces_inherited_impls_and_lazy_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent_loader = ClassLoader::new("parent", ClassPath::new(Vec::new()));
+        let child_loader = ClassLoader::new("child", ClassPath::new(Vec::new()));
+        let token_parent = class_with_descriptors("Token", None, Some(&parent_loader), false, &[])?;
+        let token_child = class_with_descriptors("Token", None, Some(&child_loader), false, &[])?;
+        parent_loader.record_initiated(&token_parent)?;
+        child_loader.record_initiated(&token_child)?;
+
+        // Interface method override conflict
+        let iface = class_with_descriptors(
+            "Iface",
+            None,
+            Some(&parent_loader),
+            true,
+            &[(
+                "make",
+                "()LToken;",
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+            )],
+        )?;
+        let impl_cls = class_with_descriptors(
+            "ImplCls",
+            None,
+            Some(&child_loader),
+            false,
+            &[("make", "()LToken;", MethodAccessFlags::PUBLIC)],
+        )?;
+        impl_cls.set_interfaces(vec![iface.clone()])?;
+        assert!(matches!(
+            impl_cls.enforce_overriding_loading_constraints(),
+            Err(MethodResolutionError::ClassLoaderError(
+                crate::Error::LoadingConstraint(_)
+            ))
+        ));
+
+        // Inherited superclass public implementation of superinterface method (JVMS §5.4.2 part 2)
+        let super_impl = class_with_descriptors(
+            "SuperImpl",
+            None,
+            Some(&child_loader),
+            false,
+            &[("make", "()LToken;", MethodAccessFlags::PUBLIC)],
+        )?;
+        let bridge_loader = ClassLoader::new("bridge", ClassPath::new(Vec::new()));
+        let inheriting = class_with_descriptors(
+            "Inheriting",
+            Some(&super_impl),
+            Some(&bridge_loader),
+            false,
+            &[],
+        )?;
+        inheriting.set_interfaces(vec![iface])?;
+        assert!(matches!(
+            inheriting.enforce_overriding_loading_constraints(),
+            Err(MethodResolutionError::ClassLoaderError(
+                crate::Error::LoadingConstraint(_)
+            ))
+        ));
+
+        // Lazy constraint recording: link before Token is loaded, then reject conflicting load.
+        let lazy_parent = ClassLoader::new("lazy_parent", ClassPath::new(Vec::new()));
+        let lazy_child = ClassLoader::new("lazy_child", ClassPath::new(Vec::new()));
+        let lazy_base = class_with_descriptors(
+            "LazyBase",
+            None,
+            Some(&lazy_parent),
+            false,
+            &[("get", "()LLazyToken;", MethodAccessFlags::PUBLIC)],
+        )?;
+        let lazy_sub = class_with_descriptors(
+            "LazySub",
+            Some(&lazy_base),
+            Some(&lazy_child),
+            false,
+            &[("get", "()LLazyToken;", MethodAccessFlags::PUBLIC)],
+        )?;
+        lazy_sub.enforce_overriding_loading_constraints()?;
+        let lazy_tok_a = class_with_descriptors("LazyToken", None, Some(&lazy_parent), false, &[])?;
+        let lazy_tok_b = class_with_descriptors("LazyToken", None, Some(&lazy_child), false, &[])?;
+        lazy_parent.record_initiated(&lazy_tok_a)?;
+        assert!(matches!(
+            lazy_child.record_initiated(&lazy_tok_b),
+            Err(crate::Error::LoadingConstraint(_))
+        ));
+        // Valid delegation (same Arc<Class>) succeeds.
+        lazy_child.record_initiated(&lazy_tok_a)?;
         Ok(())
     }
 }

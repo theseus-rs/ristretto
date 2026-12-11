@@ -683,6 +683,7 @@ impl Thread {
         class.validate_hierarchy()?;
         drop(derivation_guard);
         self.check_supertype_package_access(&class).await?;
+        class.enforce_overriding_loading_constraints()?;
         class.finalize_field_layout()?;
         let elapsed_ns = link_start.map_or(0, |s| {
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
@@ -888,6 +889,9 @@ impl Thread {
     /// if the class initialization fails
     #[async_method]
     pub(crate) async fn initialize_class(&self, class: &Arc<Class>) -> Result<()> {
+        if !class.is_linked() {
+            self.link_class(class.clone()).await?;
+        }
         {
             let vm = self.vm()?;
             vm.garbage_collector().register_heap_owner(class);

@@ -454,6 +454,10 @@ const PRETENURE_PROMOTION_THRESHOLD: u32 = 128;
 #[derive(Debug)]
 pub(crate) struct CompiledTypeEntry {
     pub descriptor: TypeDescriptor,
+    /// Optional managed object kept alive whenever an instance or array of this type is
+    /// marked during a Full collection (for example, a custom defining `ClassLoader`).
+    /// `HeapRef::NULL` for built-in types so hot-path marking incurs zero overhead.
+    pub keep_alive_header: HeapRef,
     /// Bit `k` (`0..64`) is 1 iff byte offset `HEADER_SIZE + k * size_of::<HeapRef>()` holds a
     /// traceable strong reference field (excluding `Reference.referent`), covering up to 64
     /// pointer-sized slots (512 bytes on 64-bit targets, 256 bytes on 32-bit targets).
@@ -461,7 +465,8 @@ pub(crate) struct CompiledTypeEntry {
     /// `true` iff any traceable strong reference lies outside the inline 64-word bitmap
     /// (`offset >= HEADER_SIZE + 64 * size_of::<HeapRef>()` or not `HeapRef`-aligned).
     pub has_overflow_refs: bool,
-    /// `true` iff instances of this type can never hold traceable strong references.
+    /// `true` iff instances of this type can never hold traceable strong references or a
+    /// `keep_alive_header`.
     pub is_leaf: bool,
     /// Cold counter of young->old promotions observed for this leaf type since the last Full GC.
     promoted_count: AtomicU32,
@@ -472,6 +477,13 @@ pub(crate) struct CompiledTypeEntry {
 
 impl CompiledTypeEntry {
     fn from_descriptor(descriptor: TypeDescriptor) -> Self {
+        Self::from_descriptor_with_keep_alive(descriptor, HeapRef::NULL)
+    }
+
+    fn from_descriptor_with_keep_alive(
+        descriptor: TypeDescriptor,
+        keep_alive_header: HeapRef,
+    ) -> Self {
         let mut ref_word_bitmap = 0u64;
         let mut has_overflow_refs = false;
         let is_leaf = match descriptor.kind {
@@ -494,13 +506,14 @@ impl CompiledTypeEntry {
                         has_overflow_refs = true;
                     }
                 }
-                !any_ref
+                !any_ref && keep_alive_header.is_null()
             }
             FlatObjectKind::PrimitiveArray { .. } => true,
             FlatObjectKind::ReferenceArray => false,
         };
         Self {
             descriptor,
+            keep_alive_header,
             ref_word_bitmap,
             has_overflow_refs,
             is_leaf,
@@ -727,6 +740,19 @@ impl TypeTable {
     /// # Panics
     /// Panics if the table capacity (`16,777,216` registered types) is exceeded.
     pub fn register(&self, descriptor: TypeDescriptor) -> u32 {
+        self.register_with_keep_alive(descriptor, HeapRef::NULL)
+    }
+
+    /// Registers a new flat JVM type descriptor together with an optional managed
+    /// `keep_alive_header` marked whenever an instance/array of this type survives a Full GC.
+    ///
+    /// # Panics
+    /// Panics if the table capacity (`16,777,216` registered types) is exceeded.
+    pub fn register_with_keep_alive(
+        &self,
+        descriptor: TypeDescriptor,
+        keep_alive_header: HeapRef,
+    ) -> u32 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let index = id as usize;
         assert!(
@@ -752,7 +778,9 @@ impl TypeTable {
             .entries
             .get(slot_idx)
             .expect("TypeTable slot index verified within bounds");
-        let raw = Box::into_raw(Box::new(CompiledTypeEntry::from_descriptor(descriptor)));
+        let raw = Box::into_raw(Box::new(
+            CompiledTypeEntry::from_descriptor_with_keep_alive(descriptor, keep_alive_header),
+        ));
         slot.store(raw, Ordering::Release);
         id
     }

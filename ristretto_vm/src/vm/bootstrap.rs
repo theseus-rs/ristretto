@@ -167,8 +167,10 @@ impl VM {
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
                     #[cfg(not(target_family = "wasm"))]
                     jni: crate::jni::JniRuntime::new(vm.clone(), check_jni),
+                    gc_reachability_hook: OnceLock::new(),
                     module_system,
                 });
+                vm.register_gc_reachability_hook();
                 startup_trace!("[vm] vm allocation");
 
                 #[cfg(not(target_family = "wasm"))]

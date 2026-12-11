@@ -2,7 +2,7 @@
 
 use super::Class;
 use crate::Error::{FieldNotFound, InternalError, PoisonedLock};
-use crate::{Field, Result, Value};
+use crate::{Field, GcObjectWeak, Result, Value};
 use portable_atomic::AtomicU64;
 use ristretto_classfile::{BaseType, FieldAccessFlags, FieldType};
 use ristretto_gc::{
@@ -108,35 +108,46 @@ fn decode_static_primitive(kind: FlatFieldKind, bits: u64) -> Value {
     }
 }
 
+#[derive(Debug)]
+struct StaticFieldCell {
+    strong: Value,
+    weak: Option<GcObjectWeak>,
+}
+
 /// Lock-free mirrored storage for a single Java static field.
 ///
 /// - Primitive static reads (`getstatic`) and writes (`putstatic`) operate directly on `raw`
 ///   without acquiring any lock, keeping JIT, interpreter, reflection, `Unsafe`, and `VarHandle`
 ///   100% coherent.
 /// - Reference static reads (`getstatic`) from JIT load the raw `HeapRef` directly from `raw`,
-///   while `value` keeps the strongly-rooted `Value::Object(Option<GcObject>)` alive in the GC.
+///   while `value` keeps either a strongly-rooted `Value::Object(Option<GcObject>)` (for built-in
+///   classes) or a conditionally-traced [`GcObjectWeak`] (for unloadable custom-loader classes).
 #[derive(Debug)]
 pub struct StaticFieldStorage {
     raw: AtomicU64,
     kind: FlatFieldKind,
-    value: RwLock<Value>,
+    weak_refs: bool,
+    value: RwLock<StaticFieldCell>,
+}
+
+#[derive(Debug)]
+enum StaticFieldReadGuardInner<'a> {
+    Inline(Value),
+    Locked(RwLockReadGuard<'a, StaticFieldCell>),
 }
 
 /// Read guard returned by [`StaticFieldStorage::read`].
 #[derive(Debug)]
-pub enum StaticFieldReadGuard<'a> {
-    Inline(Value),
-    Locked(RwLockReadGuard<'a, Value>),
-}
+pub struct StaticFieldReadGuard<'a>(StaticFieldReadGuardInner<'a>);
 
 impl Deref for StaticFieldReadGuard<'_> {
     type Target = Value;
 
     #[inline]
     fn deref(&self) -> &Value {
-        match self {
-            Self::Inline(v) => v,
-            Self::Locked(g) => g,
+        match &self.0 {
+            StaticFieldReadGuardInner::Inline(v) => v,
+            StaticFieldReadGuardInner::Locked(g) => &g.strong,
         }
     }
 }
@@ -145,7 +156,9 @@ impl Deref for StaticFieldReadGuard<'_> {
 #[derive(Debug)]
 pub struct StaticFieldWriteGuard<'a> {
     raw: &'a AtomicU64,
-    guard: RwLockWriteGuard<'a, Value>,
+    kind: FlatFieldKind,
+    weak_refs: bool,
+    guard: RwLockWriteGuard<'a, StaticFieldCell>,
 }
 
 impl Deref for StaticFieldWriteGuard<'_> {
@@ -153,14 +166,14 @@ impl Deref for StaticFieldWriteGuard<'_> {
 
     #[inline]
     fn deref(&self) -> &Value {
-        &self.guard
+        &self.guard.strong
     }
 }
 
 impl DerefMut for StaticFieldWriteGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Value {
-        &mut self.guard
+        &mut self.guard.strong
     }
 }
 
@@ -168,7 +181,16 @@ impl Drop for StaticFieldWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.raw
-            .store(encode_static_raw(&self.guard), Ordering::Release);
+            .store(encode_static_raw(&self.guard.strong), Ordering::Release);
+        if self.weak_refs && self.kind == FlatFieldKind::Reference {
+            if let Some(old_weak) = self.guard.weak.take() {
+                old_weak.shade_for_satb();
+            }
+            let new_val = std::mem::replace(&mut self.guard.strong, Value::Object(None));
+            if let Value::Object(Some(obj)) = new_val {
+                self.guard.weak = Some(obj.downgrade());
+            }
+        }
     }
 }
 
@@ -176,11 +198,34 @@ impl StaticFieldStorage {
     /// Creates a new mirrored static field storage cell.
     #[must_use]
     pub fn new(kind: FlatFieldKind, initial: Value) -> Self {
+        Self::new_with_weak(kind, initial, false)
+    }
+
+    /// Creates a new mirrored static field storage cell, storing reference values weakly when
+    /// `weak_refs` is `true` (for classes owned by unloadable custom class loaders).
+    #[must_use]
+    pub fn new_with_weak(kind: FlatFieldKind, initial: Value, weak_refs: bool) -> Self {
         let raw = AtomicU64::new(encode_static_raw(&initial));
+        let cell = if weak_refs && kind == FlatFieldKind::Reference {
+            let weak = match initial {
+                Value::Object(Some(obj)) => Some(obj.downgrade()),
+                _ => None,
+            };
+            StaticFieldCell {
+                strong: Value::Object(None),
+                weak,
+            }
+        } else {
+            StaticFieldCell {
+                strong: initial,
+                weak: None,
+            }
+        };
         Self {
             raw,
             kind,
-            value: RwLock::new(initial),
+            weak_refs,
+            value: RwLock::new(cell),
         }
     }
 
@@ -192,14 +237,30 @@ impl StaticFieldStorage {
     pub fn read(&self) -> LockResult<StaticFieldReadGuard<'_>> {
         if self.kind != FlatFieldKind::Reference {
             let bits = self.raw.load(Ordering::Acquire);
-            return Ok(StaticFieldReadGuard::Inline(decode_static_primitive(
-                self.kind, bits,
+            return Ok(StaticFieldReadGuard(StaticFieldReadGuardInner::Inline(
+                decode_static_primitive(self.kind, bits),
             )));
         }
+        if self.weak_refs {
+            let (weak, poisoned) = match self.value.read() {
+                Ok(g) => (g.weak.clone(), false),
+                Err(e) => (e.into_inner().weak.clone(), true),
+            };
+            let value = Value::Object(weak.and_then(|w| w.upgrade()));
+            return if poisoned {
+                Err(std::sync::PoisonError::new(StaticFieldReadGuard(
+                    StaticFieldReadGuardInner::Inline(value),
+                )))
+            } else {
+                Ok(StaticFieldReadGuard(StaticFieldReadGuardInner::Inline(
+                    value,
+                )))
+            };
+        }
         match self.value.read() {
-            Ok(g) => Ok(StaticFieldReadGuard::Locked(g)),
-            Err(e) => Err(std::sync::PoisonError::new(StaticFieldReadGuard::Locked(
-                e.into_inner(),
+            Ok(g) => Ok(StaticFieldReadGuard(StaticFieldReadGuardInner::Locked(g))),
+            Err(e) => Err(std::sync::PoisonError::new(StaticFieldReadGuard(
+                StaticFieldReadGuardInner::Locked(e.into_inner()),
             ))),
         }
     }
@@ -210,27 +271,101 @@ impl StaticFieldStorage {
     /// Returns a lock poison error if the backing lock was poisoned.
     #[inline]
     pub fn write(&self) -> LockResult<StaticFieldWriteGuard<'_>> {
+        if self.weak_refs && self.kind == FlatFieldKind::Reference {
+            loop {
+                let weak_snapshot = match self.value.read() {
+                    Ok(g) => g.weak.clone(),
+                    Err(e) => e.into_inner().weak.clone(),
+                };
+                let prev_hdr = weak_snapshot
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw);
+                let upgraded = weak_snapshot.as_ref().and_then(GcObjectWeak::upgrade);
+                let (mut guard, poisoned) = match self.value.write() {
+                    Ok(g) => (g, false),
+                    Err(e) => (e.into_inner(), true),
+                };
+                let cur_hdr = guard
+                    .weak
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw);
+                if cur_hdr != prev_hdr {
+                    drop(guard);
+                    continue;
+                }
+                guard.strong = Value::Object(upgraded);
+                let write_guard = StaticFieldWriteGuard {
+                    raw: &self.raw,
+                    kind: self.kind,
+                    weak_refs: self.weak_refs,
+                    guard,
+                };
+                return if poisoned {
+                    Err(std::sync::PoisonError::new(write_guard))
+                } else {
+                    Ok(write_guard)
+                };
+            }
+        }
         match self.value.write() {
             Ok(mut guard) => {
                 if self.kind != FlatFieldKind::Reference {
-                    *guard = decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                    guard.strong =
+                        decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
                 }
                 Ok(StaticFieldWriteGuard {
                     raw: &self.raw,
+                    kind: self.kind,
+                    weak_refs: self.weak_refs,
                     guard,
                 })
             }
             Err(e) => {
                 let mut guard = e.into_inner();
                 if self.kind != FlatFieldKind::Reference {
-                    *guard = decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                    guard.strong =
+                        decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
                 }
                 Err(std::sync::PoisonError::new(StaticFieldWriteGuard {
                     raw: &self.raw,
+                    kind: self.kind,
+                    weak_refs: self.weak_refs,
                     guard,
                 }))
             }
         }
+    }
+
+    /// Returns the raw `ObjectHeader` pointer held by a weak static reference slot, or null.
+    #[must_use]
+    pub fn weak_header_raw(&self) -> *mut ristretto_gc::ObjectHeader {
+        if !self.weak_refs || self.kind != FlatFieldKind::Reference {
+            return std::ptr::null_mut();
+        }
+        let guard = self
+            .value
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .weak
+            .as_ref()
+            .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw)
+    }
+
+    /// Clears any managed object reference held by this static field (during VM shutdown or class unloading).
+    pub fn clear_reference(&self) {
+        if self.kind != FlatFieldKind::Reference {
+            return;
+        }
+        let mut guard = self
+            .value
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.weak = None;
+        if matches!(guard.strong, Value::Object(_)) {
+            guard.strong = Value::Object(None);
+        }
+        self.raw.store(0, Ordering::Release);
     }
 
     /// Returns a pinned pointer to the 64-bit raw atomic cell for direct JIT `getstatic`/`putstatic`.
@@ -658,7 +793,10 @@ impl Class {
                 klass_owner: Some(klass_owner),
             }
         };
-        let id = collector.register_type(descriptor);
+        let keep_alive_header = self
+            .defining_loader_header_raw()
+            .map_or(HeapRef::NULL, HeapRef::from_header);
+        let id = collector.register_type_with_keep_alive(descriptor, keep_alive_header);
         collector.register_heap_owner(self);
         entries.push((gc_addr, id));
         if self.cached_collector.load(Ordering::Relaxed) == 0 {
@@ -777,5 +915,62 @@ impl Class {
                 class_name: self.name().to_owned(),
                 field_name: field.name().to_owned(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GcObject;
+
+    #[test]
+    fn test_static_field_storage_weak_refs_and_clear() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let obj1 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let obj2 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+
+        let weak_cell = StaticFieldStorage::new_with_weak(
+            FlatFieldKind::Reference,
+            Value::Object(Some(obj1.clone())),
+            true,
+        );
+        assert!(!weak_cell.weak_header_raw().is_null());
+        assert_eq!(
+            *weak_cell
+                .read()
+                .map_err(|error| PoisonedLock(error.to_string()))?,
+            Value::Object(Some(obj1))
+        );
+        {
+            let mut guard = weak_cell
+                .write()
+                .map_err(|error| PoisonedLock(error.to_string()))?;
+            *guard = Value::Object(Some(obj2.clone()));
+        }
+        assert_eq!(
+            *weak_cell
+                .read()
+                .map_err(|error| PoisonedLock(error.to_string()))?,
+            Value::Object(Some(obj2))
+        );
+        weak_cell.clear_reference();
+        assert!(weak_cell.weak_header_raw().is_null());
+        assert_eq!(
+            *weak_cell
+                .read()
+                .map_err(|error| PoisonedLock(error.to_string()))?,
+            Value::Object(None)
+        );
+
+        let prim_cell = StaticFieldStorage::new_with_weak(FlatFieldKind::Int, Value::Int(5), true);
+        assert!(prim_cell.weak_header_raw().is_null());
+        prim_cell.clear_reference();
+        assert_eq!(
+            *prim_cell
+                .read()
+                .map_err(|error| PoisonedLock(error.to_string()))?,
+            Value::Int(5)
+        );
+        Ok(())
     }
 }

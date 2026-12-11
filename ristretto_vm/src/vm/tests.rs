@@ -551,3 +551,106 @@ async fn test_jpms_enforcement_at_resolution_time() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_custom_classloader_unloads_when_unreachable_and_retains_while_instance_live()
+-> Result<()> {
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+    };
+    use ristretto_classloader::{Class, GcObject};
+    use ristretto_types::ClassRegistry;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+
+    // Allocate a custom java.lang.ClassLoader object and register its native ClassLoader.
+    let cl_class = thread.class("java/lang/ClassLoader").await?;
+    let java_loader_obj = GcObject::try_new_instance(gc, &cl_class)?;
+    let java_loader_val = Value::Object(Some(java_loader_obj.clone()));
+    let weak_loader = java_loader_obj.downgrade();
+    let custom_loader = ClassRegistry::loader(&*thread, &java_loader_val).await?;
+    assert!(custom_loader.is_unloadable());
+
+    // Define a 0-instance-field class with a static reference field pointing to a newly allocated object.
+    let mut pool = ConstantPool::new();
+    let this_class = pool.add_class("UnloadableTarget")?;
+    let super_class = pool.add_class("java/lang/Object")?;
+    let field_name = pool.add_utf8("HOLD")?;
+    let field_desc = pool.add_utf8("Ljava/lang/Object;")?;
+    let cf = ClassFile {
+        access_flags: ClassAccessFlags::PUBLIC,
+        constant_pool: pool,
+        this_class,
+        super_class,
+        fields: vec![Field {
+            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+            name_index: field_name,
+            descriptor_index: field_desc,
+            field_type: FieldType::parse("Ljava/lang/Object;")?,
+            attributes: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let custom_class = Class::from(Some(Arc::downgrade(&custom_loader)), cf)?;
+    let object_class = thread.class("java/lang/Object").await?;
+    custom_class.set_parent(Some(object_class.clone()))?;
+    custom_class.finalize_field_layout()?;
+    custom_loader.register(custom_class.clone()).await?;
+
+    // Populate static field with an object and materialize the class mirror.
+    let static_obj = GcObject::try_new_instance(gc, &object_class)?;
+    let weak_static = static_obj.downgrade();
+    custom_class.set_static_value("HOLD", Value::Object(Some(static_obj)))?;
+    let mirror = custom_class.to_object(&thread).await?;
+    let weak_mirror = match &mirror {
+        Value::Object(Some(obj)) => obj.downgrade(),
+        _ => panic!("expected class mirror object"),
+    };
+
+    // Populate VM caches with entries for the unloadable class.
+    let _ = vm.method_ref_cache().for_class(&custom_class);
+    let _ = vm.field_ref_cache().for_class(&custom_class);
+    let _ = vm.alloc_ref_cache().for_class(&custom_class);
+
+    // Keep ONLY a 0-field instance alive; drop direct loader and mirror references.
+    let instance = GcObject::try_new_instance(gc, &custom_class)?;
+    drop(java_loader_obj);
+    drop(java_loader_val);
+    drop(mirror);
+
+    gc.collect_full_async().await?;
+    assert!(
+        !weak_loader.is_cleared(),
+        "live instance must keep its defining ClassLoader alive (JLS §12.7)"
+    );
+    assert!(
+        !weak_mirror.is_cleared(),
+        "live instance must keep its Class<?> mirror alive (JLS §12.7)"
+    );
+    assert!(
+        !weak_static.is_cleared(),
+        "live class must keep its static field referents alive"
+    );
+    assert!(!custom_loader.is_unloaded());
+
+    // Now drop the instance and the Arc<Class>; Full GC must reclaim the custom ClassLoader.
+    drop(instance);
+    drop(custom_class);
+    gc.collect_full_async().await?;
+
+    assert!(
+        weak_loader.is_cleared(),
+        "unreachable custom ClassLoader must be reclaimed on Full GC"
+    );
+    assert!(
+        weak_mirror.is_cleared(),
+        "unreachable custom Class<?> mirror must be reclaimed on Full GC"
+    );
+    assert!(
+        weak_static.is_cleared(),
+        "static field referent of unloaded class must be reclaimed on Full GC"
+    );
+    assert!(custom_loader.is_unloaded());
+    Ok(())
+}

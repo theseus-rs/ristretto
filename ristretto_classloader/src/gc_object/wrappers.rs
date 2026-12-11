@@ -50,6 +50,75 @@ impl GcObjectWeak {
     pub fn clear(&self) {
         self.inner.clear();
     }
+
+    /// Returns the raw target `ObjectHeader` pointer if not cleared (for GC tracing hooks).
+    #[must_use]
+    pub fn target_header_raw(&self) -> *mut ObjectHeader {
+        self.inner.target_header_raw()
+    }
+
+    /// Emits a SATB pre-write shade if concurrent marking is currently active.
+    pub fn shade_for_satb(&self) {
+        self.inner.shade_for_satb();
+    }
+}
+
+/// A JVM [`Value`] stored either strongly or weakly depending on loader unloadability.
+///
+/// Built-in loaders and their classes store strong references; unloadable custom class loaders
+/// store [`GcObjectWeak`] handles kept alive conditionally by GC reachability hooks per JLS §12.7.
+#[derive(Clone, Debug)]
+pub enum ClassValueSlot {
+    /// Strongly rooted value (built-in class metadata, primitive, or `null`).
+    Strong(Value),
+    /// Non-rooting weak edge to a flat Immix heap object.
+    Weak(GcObjectWeak),
+}
+
+impl ClassValueSlot {
+    /// Constructs a slot from `value`, using a weak edge when `weak` is `true` and `value`
+    /// holds a non-null heap object.
+    #[must_use]
+    pub fn from_value(value: Value, weak: bool) -> Self {
+        if weak && let Value::Object(Some(obj)) = value {
+            return Self::Weak(obj.downgrade());
+        }
+        Self::Strong(value)
+    }
+
+    /// Materializes a rooted [`Value`], returning `None` if a weak reference was cleared by GC.
+    #[must_use]
+    pub fn to_value(&self) -> Option<Value> {
+        match self {
+            Self::Strong(value) => Some(value.clone()),
+            Self::Weak(weak) => weak.upgrade().map(|obj| Value::Object(Some(obj))),
+        }
+    }
+
+    /// Returns the raw `ObjectHeader` pointer for a live weak edge, or null for strong/cleared slots.
+    #[must_use]
+    pub fn weak_header_raw(&self) -> *mut ObjectHeader {
+        match self {
+            Self::Strong(_) => std::ptr::null_mut(),
+            Self::Weak(weak) => weak.target_header_raw(),
+        }
+    }
+
+    /// Returns true if this slot holds a cleared weak reference.
+    #[must_use]
+    pub fn is_cleared(&self) -> bool {
+        match self {
+            Self::Strong(_) => false,
+            Self::Weak(weak) => weak.is_cleared(),
+        }
+    }
+
+    /// Emits a SATB pre-write shade when replacing a weak slot during concurrent marking.
+    pub fn shade_for_satb(&self) {
+        if let Self::Weak(weak) = self {
+            weak.shade_for_satb();
+        }
+    }
 }
 
 /// Zero-cost guard wrapper providing `Deref<Target = T>` and `DerefMut` without

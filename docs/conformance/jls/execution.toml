@@ -83,10 +83,6 @@ java = "$all"
 evidence = ["Test.java#main"]
 timeout_secs = 30
 expect = "An unreachable custom ClassLoader and its defined class are reclaimed by garbage collection and their WeakReference clears."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "VM retains strong references to custom ClassLoaders preventing classloader unloading and WeakReference reclamation"
 
 [[case]]
 id = "JLS.12.6.REACHABILITY_FENCE_RETENTION"
