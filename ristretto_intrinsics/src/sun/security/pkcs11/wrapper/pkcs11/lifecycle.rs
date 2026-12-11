@@ -31,7 +31,7 @@ use ristretto_types::JavaError::IoException;
 use ristretto_types::JavaError::NullPointerException;
 use ristretto_types::{Parameters, Result, Thread};
 #[cfg(not(target_family = "wasm"))]
-use std::ffi::c_void;
+use std::ffi::{CString, c_void};
 #[cfg(not(target_family = "wasm"))]
 use std::ptr;
 use std::sync::Arc;
@@ -266,22 +266,30 @@ pub async fn c_initialize<T: Thread + 'static>(
             // SAFETY: Calls `C_Initialize(NULL)`.
             unsafe { func(ptr::null_mut()) }
         } else {
-            let (flags, has_mutex_cbs) = {
+            let (flags, has_mutex_cbs, reserved_cstr) = {
                 let obj = p_init_args.as_object_ref()?;
                 let f = obj.value("flags")?.as_i64()?;
                 let any_cb = !obj.value("CreateMutex")?.is_null()
                     || !obj.value("DestroyMutex")?.is_null()
                     || !obj.value("LockMutex")?.is_null()
                     || !obj.value("UnlockMutex")?.is_null();
-                (f, any_cb)
+                let reserved = obj
+                    .value("pReserved")
+                    .ok()
+                    .and_then(|v| v.as_string().ok())
+                    .and_then(|s| CString::new(s).ok());
+                (f, any_cb, reserved)
             };
+            let p_reserved = reserved_cstr
+                .as_ref()
+                .map_or(ptr::null_mut(), |c| c.as_ptr().cast_mut().cast::<c_void>());
             let mut args = CkCInitializeArgs {
                 create_mutex: has_mutex_cbs.then_some(rust_create_mutex),
                 destroy_mutex: has_mutex_cbs.then_some(rust_destroy_mutex),
                 lock_mutex: has_mutex_cbs.then_some(rust_lock_mutex),
                 unlock_mutex: has_mutex_cbs.then_some(rust_unlock_mutex),
                 flags: jlong_to_ck_ulong(flags),
-                p_reserved: ptr::null_mut(),
+                p_reserved,
             };
             // SAFETY: `args` is a valid `CkCInitializeArgs` for the duration of `C_Initialize`.
             unsafe { func((&raw mut args).cast::<c_void>()) }

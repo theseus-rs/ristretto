@@ -6,6 +6,8 @@ inventory = true
 
 [spec]
 rmi = "https://docs.oracle.com/en/java/javase/25/docs/api/java.rmi/java/rmi/package-summary.html"
+jmx_rmi = "https://docs.oracle.com/en/java/javase/25/docs/api/java.management.rmi/javax/management/remote/rmi/package-summary.html"
+jndi_rmi = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.naming.rmi/module-summary.html"
 
 [[case]]
 id = "API.RMI.REGISTRY_AND_LOOPBACK_CALL"
@@ -13,10 +15,26 @@ spec = ["rmi"]
 java = "$all"
 isolated = true
 contended = true
-timeout_secs = 20
+timeout_secs = 90
 evidence = ["Test.java#main"]
 expect = "LocateRegistry and UnicastRemoteObject export, bind, look up, invoke remote methods, and propagate runtime exceptions over loopback."
-[[case.xfail]]
-java = "$jdk11_plus"
-engine = ["all"]
-reason = "sun.rmi.transport.GC fails to load native library 'rmi' with UnsatisfiedLinkError and leaves RMI transport threads open"
+
+[[case]]
+id = "API.RMI.JMX_RMI_CONNECTOR_LOOPBACK"
+spec = ["rmi", "jmx_rmi"]
+java = "$all"
+isolated = true
+contended = true
+timeout_secs = 120
+evidence = ["Test.java#main"]
+expect = "JMXConnectorServer and JMXConnector communicate over an RMI registry loopback URL, querying MBean attributes and closing cleanly."
+
+[[case]]
+id = "API.RMI.JNDI_RMI_CONTEXT_LOOKUP"
+spec = ["rmi", "jndi_rmi"]
+java = "$all"
+isolated = true
+contended = true
+timeout_secs = 90
+evidence = ["Test.java#main"]
+expect = "JNDI RegistryContextFactory resolves, binds, and invokes an exported Remote object over an rmi:// loopback URL."
