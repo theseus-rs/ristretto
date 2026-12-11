@@ -161,34 +161,6 @@ All charts below are deterministic vector SVGs generated directly from the recor
 
 ---
 
-## 2. JIT Execution Profile Telemetry Audit (`--features execution-profile`)
-
-Diagnostic capture of method compilation coverage, JIT compile time, generated machine code size, compiled vs. interpreted entries, and JIT rejection reasons per benchmark (separate instrumented build; never substituted for timing measurements).
-
-| Benchmark | Compiled Methods | Compile Time (ms) | Code Size (KiB) | Compiled Entries | Intrinsic Entries | Interp Entries | Rejected w/ Interp Entries |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `Bounce` | 442 / 2516 | 1835.9 | 10600.7 | 14,339 | 3,294 | 12,575 | 0 |
-| `List` | 73 / 1447 | 217.2 | 1210.5 | 1,079 | 423 | 1,588 | 0 |
-| `Mandelbrot` | 67 / 1439 | 220.6 | 1224.9 | 926 | 387 | 1,483 | 0 |
-| `NBody` | 80 / 1452 | 233.0 | 1278.7 | 1,010 | 480 | 1,633 | 0 |
-| `Permute` | 68 / 1441 | 212.6 | 1189.9 | 944 | 408 | 1,498 | 0 |
-| `Queens` | 68 / 1441 | 213.7 | 1195.8 | 915 | 408 | 1,483 | 0 |
-| `Sieve` | 68 / 1446 | 196.7 | 1180.2 | 944 | 412 | 1,518 | 0 |
-| `Storage` | 443 / 2519 | 1853.9 | 10630.6 | 14,502 | 3,296 | 12,585 | 0 |
-| `Towers` | 72 / 1449 | 225.6 | 1258.8 | 1,003 | 402 | 1,618 | 0 |
-| `CD` | 567 / 2594 | 2190.2 | 12597.1 | 17,960 | 4,379 | 15,396 | 0 |
-| `DeltaBlue` | 676 / 2653 | 2498.1 | 14387.5 | 21,142 | 5,139 | 17,428 | 0 |
-| `Havlak` | 664 / 2651 | 2486.6 | 14454.9 | 21,029 | 5,326 | 17,287 | 0 |
-| `Json` | 107 / 1490 | 388.9 | 2208.4 | 1,784 | 431 | 2,082 | 0 |
-| `Richards` | 525 / 2576 | 2070.0 | 12052.2 | 16,628 | 3,706 | 14,536 | 0 |
-| `SciMark_FFT` | 87 / 1461 | 286.4 | 1597.9 | 1,025 | 410 | 1,810 | 1 |
-| `SciMark_SOR` | 81 / 1462 | 277.4 | 1532.7 | 1,239 | 417 | 1,836 | 1 |
-| `SciMark_MonteCarlo` | 80 / 1458 | 277.3 | 1537.3 | 1,257 | 499 | 1,824 | 1 |
-| `SciMark_SparseMatMult` | 81 / 1462 | 274.4 | 1531.8 | 1,242 | 418 | 1,831 | 1 |
-| `SciMark_LU` | 86 / 1464 | 282.9 | 1557.4 | 1,236 | 394 | 1,833 | 1 |
-
----
-
 ## 3. WASM/WASI (`wasm32-wasip3` / Wasmtime) & Interpreter-Tier Comparison
 
 Comparing Ristretto compiled to `wasm32-wasip3` (single-threaded cooperative GC, `workers = 0`) and Ristretto Native Interpreted (`-Xint` equivalent) against OpenJDK 25 `-Xint` on identical bytecode and scaled inner work counts.
@@ -199,26 +171,26 @@ Comparing Ristretto compiled to `wasm32-wasip3` (single-threaded cooperative GC,
 
 | Benchmark | Category | Ristretto WASI (ms) | Ristretto Native Interp (ms) | OpenJDK `-Xint` (ms) | WASI vs Native Interp | Native Interp vs `-Xint` | WASI vs `-Xint` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `Bounce` | `awfy-micro` | **25.36** | 14.32 | 0.903 | 56.5% | 6.3% | **3.6%** |
-| `List` | `awfy-micro` | **87.96** | 65.87 | 3.888 | 74.9% | 5.9% | **4.4%** |
-| `Mandelbrot` | `awfy-micro` | **28.39** | 11.70 | 1.767 | 41.2% | 15.1% | **6.2%** |
-| `NBody` | `awfy-micro` | **0.855** | 0.432 | 0.007 | 50.5% | 1.6% | **0.79%** |
-| `Permute` | `awfy-micro` | **34.21** | 22.99 | 1.427 | 67.2% | 6.2% | **4.2%** |
-| `Queens` | `awfy-micro` | **24.42** | 14.57 | 1.194 | 59.7% | 8.2% | **4.9%** |
-| `Sieve` | `awfy-micro` | **27.02** | 8.994 | 1.081 | 33.3% | 12.0% | **4.0%** |
-| `Storage` | `awfy-micro` | **169.71** | 78.17 | 3.233 | 46.1% | 4.1% | **1.9%** |
-| `Towers` | `awfy-micro` | **86.93** | 63.01 | 3.916 | 72.5% | 6.2% | **4.5%** |
-| `CD` | `awfy-macro` | **757.64** | 547.70 | 20.03 | 72.3% | 3.7% | **2.6%** |
-| `DeltaBlue` | `awfy-macro` | **120.79** | 78.00 | 2.006 | 64.6% | 2.6% | **1.7%** |
-| `Havlak` | `awfy-macro` | **77,831.0** | 32,834.9 | 872.72 | 42.2% | 2.7% | **1.1%** |
-| `Json` | `awfy-macro` | **367.87** | 259.79 | 13.03 | 70.6% | 5.0% | **3.5%** |
-| `Richards` | `awfy-macro` | **321.87** | 274.53 | 15.13 | 85.3% | 5.5% | **4.7%** |
-| `SciMark_FFT` | `scimark2` | **50.06** | 17.43 | 2.159 | 34.8% | 12.4% | **4.3%** |
-| `SciMark_SOR` | `scimark2` | **17.54** | 6.680 | 0.969 | 38.1% | 14.5% | **5.5%** |
-| `SciMark_MonteCarlo` | `scimark2` | **70.79** | 60.12 | 1.645 | 84.9% | 2.7% | **2.3%** |
-| `SciMark_SparseMatMult` | `scimark2` | **21.72** | 8.837 | 1.212 | 40.7% | 13.7% | **5.6%** |
-| `SciMark_LU` | `scimark2` | **59.49** | 27.34 | 3.282 | 46.0% | 12.0% | **5.5%** |
-| **Overall Geomean** | **All 19** | — | — | — | **54.4%** | **6.1%** | **3.3%** |
+| `Bounce` | `awfy-micro` | **7.494** | 6.289 | 0.905 | 83.9% | 14.4% | **12.1%** |
+| `List` | `awfy-micro` | **23.38** | 28.59 | 3.797 | 122.3% | 13.3% | **16.2%** |
+| `Mandelbrot` | `awfy-micro` | **6.134** | 4.435 | 1.798 | 72.3% | 40.5% | **29.3%** |
+| `NBody` | `awfy-micro` | **0.180** | 0.175 | 0.007 | 96.9% | 3.8% | **3.7%** |
+| `Permute` | `awfy-micro` | **9.444** | 9.635 | 1.419 | 102.0% | 14.7% | **15.0%** |
+| `Queens` | `awfy-micro` | **6.486** | 6.375 | 1.201 | 98.3% | 18.8% | **18.5%** |
+| `Sieve` | `awfy-micro` | **5.371** | 3.745 | 1.070 | 69.7% | 28.6% | **19.9%** |
+| `Storage` | `awfy-micro` | **166.15** | 91.96 | 3.209 | 55.3% | 3.5% | **1.9%** |
+| `Towers` | `awfy-micro` | **25.02** | 28.37 | 3.853 | 113.4% | 13.6% | **15.4%** |
+| `CD` | `awfy-macro` | **406.07** | 396.51 | 20.02 | 97.6% | 5.0% | **4.9%** |
+| `DeltaBlue` | `awfy-macro` | **99.18** | 68.90 | 2.051 | 69.5% | 3.0% | **2.1%** |
+| `Havlak` | `awfy-macro` | **67,058.8** | 29,567.1 | 865.04 | 44.1% | 2.9% | **1.3%** |
+| `Json` | `awfy-macro` | **177.24** | 171.24 | 12.65 | 96.6% | 7.4% | **7.1%** |
+| `Richards` | `awfy-macro` | **166.66** | 173.84 | 14.64 | 104.3% | 8.4% | **8.8%** |
+| `SciMark_FFT` | `scimark2` | **9.350** | 6.561 | 2.129 | 70.2% | 32.4% | **22.8%** |
+| `SciMark_SOR` | `scimark2` | **4.679** | 3.032 | 0.952 | 64.8% | 31.4% | **20.4%** |
+| `SciMark_MonteCarlo` | `scimark2` | **50.30** | 52.28 | 1.633 | 103.9% | 3.1% | **3.2%** |
+| `SciMark_SparseMatMult` | `scimark2` | **5.144** | 3.627 | 1.215 | 70.5% | 33.5% | **23.6%** |
+| `SciMark_LU` | `scimark2` | **15.03** | 10.60 | 3.312 | 70.5% | 31.2% | **22.0%** |
+| **Overall Geomean** | **All 19** | — | — | — | **81.8%** | **11.3%** | **9.2%** |
 
 ### Whole-Process Peak RSS Memory (WASI & Interpreter)
 
@@ -226,8 +198,8 @@ Comparing Ristretto compiled to `wasm32-wasip3` (single-threaded cooperative GC,
 
 | Runtime | Median Peak RSS (MiB) |
 |---|---:|
-| **Ristretto WASI (`wasm32-wasip3`)** | **105.1 MiB** |
-| **Ristretto Native (Interp)** | **64.9 MiB** |
+| **Ristretto WASI (`wasm32-wasip3`)** | **104.9 MiB** |
+| **Ristretto Native (Interp)** | **68.2 MiB** |
 | **OpenJDK 25 (`-Xint`)** | 37.0 MiB |
 
 ---
