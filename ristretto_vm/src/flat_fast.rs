@@ -60,6 +60,14 @@ pub(crate) fn header_type_id(href: HeapRef) -> u32 {
     unsafe { (*href.0).type_id }
 }
 
+/// Returns the stable numeric monitor handle ID for a live non-null flat [`HeapRef`].
+#[inline]
+#[must_use]
+pub(crate) fn object_handle_i64(gc: &GarbageCollector, href: HeapRef) -> i64 {
+    // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
+    unsafe { gc.register_flat_handle(href.0) }
+}
+
 /// Borrows the pinned [`Class`] for a live non-null flat [`HeapRef`] with zero atomic ops.
 #[inline]
 #[must_use]

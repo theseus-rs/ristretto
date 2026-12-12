@@ -368,14 +368,8 @@ pub(crate) fn ishr(stack: &mut OperandStack) -> Result<()> {
 pub(crate) fn iushr(stack: &mut OperandStack) -> Result<()> {
     let value2 = stack.pop_int()?;
     let value1 = stack.pop_int()?;
-    let result = if value1 > 0 {
-        value1 >> (value2 & 0x1f)
-    } else {
-        #[expect(clippy::cast_sign_loss)]
-        let value1 = value1 as u32;
-        let result = value1 >> (value2 & 0x1f);
-        zerocopy::transmute!(result)
-    };
+    #[expect(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
+    let result = ((value1 as u32) >> ((value2 as u32) & 0x1f)) as i32;
     stack.push_int(result)?;
     Ok(())
 }

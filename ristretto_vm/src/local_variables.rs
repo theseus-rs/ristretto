@@ -164,6 +164,52 @@ impl LocalVariables {
         }
     }
 
+    #[inline]
+    pub(crate) fn is_unpinned_sync(&self) -> bool {
+        self.pinned.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn raw_slots_mut(&mut self) -> &mut [FrameValue] {
+        debug_assert!(self.pinned.is_none());
+        &mut self.locals
+    }
+
+    /// Zero-refcount, zero-allocation refill directly from a caller operand-stack slice.
+    #[inline]
+    pub(crate) fn reset_from_slice_unpinned(
+        &mut self,
+        args: &[FrameValue],
+        max_size: usize,
+        has_wide_params: bool,
+    ) -> usize {
+        debug_assert!(self.pinned.is_none());
+        if self.locals.capacity() > max_size.saturating_mul(4).max(16) {
+            self.locals.clear();
+            self.locals.shrink_to(max_size);
+        }
+        if !has_wide_params && args.len() <= max_size {
+            self.locals.clear();
+            self.locals.extend_from_slice(args);
+            self.locals.resize(max_size, FrameValue::Unused);
+            return args.len();
+        }
+        self.locals.clear();
+        self.locals.reserve(max_size);
+        for &fv in args {
+            let wide = fv.is_wide();
+            self.locals.push(fv);
+            if wide {
+                self.locals.push(FrameValue::Unused);
+            }
+        }
+        let parameter_slots = self.locals.len();
+        if parameter_slots < max_size {
+            self.locals.resize(max_size, FrameValue::Unused);
+        }
+        parameter_slots
+    }
+
     /// Bind to `gc` and switch into zero-refcount sync mode (roots scanned by `FrameRootScanner`).
     /// Returns any previously pinned handles so the caller can drop them outside stack locks.
     #[inline]

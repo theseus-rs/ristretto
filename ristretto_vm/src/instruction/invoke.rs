@@ -22,6 +22,29 @@ pub(crate) fn receiver_class(value: &Value) -> Result<Option<Arc<Class>>> {
     }
 }
 
+/// Borrow the receiver's target directly from its flat `HeapRef` via `type_id` (zero refcounts).
+#[inline]
+pub(crate) fn receiver_target_from_href<'a>(
+    gc: Option<&GarbageCollector>,
+    href: ristretto_gc::HeapRef,
+    cache: &'a ReceiverCache,
+) -> Result<Option<&'a ReceiverTarget>> {
+    if href.is_null() {
+        return Err(NullPointerException(None).into());
+    }
+    let tid = flat_fast::header_type_id(href);
+    if let Some(target) = cache.get_by_type_id(tid) {
+        return Ok(Some(target));
+    }
+    let Some(gc) = gc else {
+        return Ok(None);
+    };
+    let Some(class) = flat_fast::header_class_ref(gc, href) else {
+        return Ok(None);
+    };
+    Ok(cache.get_by_ref(class))
+}
+
 /// Borrow the receiver's class directly from its flat `HeapRef` with zero atomic refcounts.
 #[inline]
 fn receiver_target<'a>(
@@ -30,18 +53,7 @@ fn receiver_target<'a>(
     cache: &'a ReceiverCache,
 ) -> Result<Option<&'a ReceiverTarget>> {
     match value {
-        FrameValue::Object(href) => {
-            if href.is_null() {
-                return Err(NullPointerException(None).into());
-            }
-            let Some(gc) = gc else {
-                return Ok(None);
-            };
-            let Some(class) = flat_fast::header_class_ref(gc, href) else {
-                return Ok(None);
-            };
-            Ok(cache.get_by_ref(class))
-        }
+        FrameValue::Object(href) => receiver_target_from_href(gc, href, cache),
         _ => Err(InternalError("Expected object reference".to_string())),
     }
 }
@@ -90,9 +102,17 @@ pub(crate) fn try_invoke(
                 _ => return Err(InternalError("Expected object reference".to_string())),
             }
             if kind == InvokeKind::Special {
-                let (target, intrinsic) = resolution
-                    .select_special(frame.class(), frame.thread()?.vm()?.method_registry())?;
-                (target.declaring_class, target.method, intrinsic)
+                if let Some(target) = resolution.special_target_fast() {
+                    (
+                        target.class.clone(),
+                        target.method.clone(),
+                        target.intrinsic,
+                    )
+                } else {
+                    let (target, intrinsic) = resolution
+                        .select_special(frame.class(), frame.thread()?.vm()?.method_registry())?;
+                    (target.declaring_class, target.method, intrinsic)
+                }
             } else {
                 (
                     resolution.declaring_class.clone(),

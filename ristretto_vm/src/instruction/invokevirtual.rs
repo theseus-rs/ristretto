@@ -4,7 +4,9 @@ use crate::Result;
 use crate::frame::{ExecutionResult, Frame, MethodCall};
 use crate::instruction::{receiver_class, resolve_method_ref};
 use crate::intrinsic_methods::IntrinsicMethod;
-use crate::method_ref_cache::{InvokeKind, ReceiverTarget, ResolvedMethodRef};
+use crate::method_ref_cache::{
+    InvokeKind, ReceiverTarget, ResolvedMethodRef, method_can_inline_interpret,
+};
 use crate::operand_stack::OperandStack;
 use ristretto_classloader::{ResolvedMethod, Value};
 use ristretto_types::JavaError;
@@ -132,8 +134,8 @@ pub(crate) async fn select_virtual_target_for_thread(
             )
             .into());
         }
-        let intrinsic = thread
-            .vm()?
+        let vm = thread.vm()?;
+        let intrinsic = vm
             .method_registry()
             .method(
                 target.declaring_class.name(),
@@ -141,11 +143,15 @@ pub(crate) async fn select_virtual_target_for_thread(
                 target.method.descriptor(),
             )
             .copied();
+        let receiver_type_id = object_class.gc_type_id(vm.garbage_collector()).unwrap_or(0);
+        let can_inline_interpret = method_can_inline_interpret(&target.method, intrinsic);
         resolution.dispatch.store(ReceiverTarget {
+            receiver_type_id,
             intrinsic,
             receiver_class: object_class,
             class: target.declaring_class.clone(),
             method: target.method.clone(),
+            can_inline_interpret,
         });
         (target.declaring_class, target.method, intrinsic)
     };

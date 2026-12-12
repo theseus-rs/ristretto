@@ -31,10 +31,11 @@ fn invalid_type(
 /// - [JVMS §2.6.2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html#jvms-2.6.2)
 #[derive(Debug)]
 pub struct OperandStack {
-    stack: Vec<FrameValue>,
+    slots: Vec<FrameValue>,
+    sp: usize,
     max_size: usize,
     gc: Option<Arc<GarbageCollector>>,
-    /// Present (`Some`) in standalone tests & leased `ActiveFrame`s (1-to-1 parallel with `stack`).
+    /// Present (`Some`) in standalone tests & leased `ActiveFrame`s (1-to-1 parallel with `slots[..sp]`).
     /// Absent (`None`) while inside `JavaStack` on a thread with an active `FrameRootScanner`.
     pinned: Option<Vec<Option<GcObject>>>,
 }
@@ -43,10 +44,50 @@ impl OperandStack {
     /// Create a new operand stack with a maximum size.
     pub fn with_max_size(max_size: usize) -> Self {
         Self {
-            stack: Vec::with_capacity(max_size),
+            slots: vec![FrameValue::Unused; max_size],
+            sp: 0,
             max_size,
             gc: None,
             pinned: Some(Vec::with_capacity(max_size)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sp(&self) -> usize {
+        self.sp
+    }
+
+    #[inline]
+    pub(crate) fn set_sp(&mut self, sp: usize) {
+        debug_assert!(self.pinned.is_none());
+        debug_assert!(sp <= self.slots.len());
+        self.sp = sp;
+    }
+
+    #[inline]
+    pub(crate) fn raw_slots_mut(&mut self) -> &mut [FrameValue] {
+        debug_assert!(self.pinned.is_none());
+        &mut self.slots
+    }
+
+    #[inline]
+    pub(crate) fn raw_live_slice(&self) -> &[FrameValue] {
+        self.slots.get(..self.sp).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(crate) fn reset_unpinned(&mut self, max_size: usize) {
+        debug_assert!(self.pinned.is_none());
+        self.sp = 0;
+        self.max_size = max_size;
+        if self.slots.capacity() > max_size.saturating_mul(4).max(16) {
+            self.slots.clear();
+            self.slots.shrink_to(max_size);
+        }
+        if self.slots.len() < max_size {
+            self.slots.resize(max_size, FrameValue::Unused);
+        } else {
+            self.slots.truncate(max_size);
         }
     }
 
@@ -79,8 +120,9 @@ impl OperandStack {
             self.gc = Some(Arc::clone(gc));
         }
         if self.pinned.is_none() {
-            let mut pinned = Vec::with_capacity(self.stack.len());
-            for &slot in &self.stack {
+            let live = self.slots.get(..self.sp).unwrap_or(&[]);
+            let mut pinned = Vec::with_capacity(live.len());
+            for &slot in live {
                 let obj = match slot {
                     FrameValue::Object(href) if !href.is_null() => {
                         GcObject::from_heap_ref_rooted(gc, href)
@@ -102,7 +144,7 @@ impl OperandStack {
     /// Visit every non-null managed reference held on this operand stack (`FrameRootScanner`).
     #[inline]
     pub(crate) fn visit_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
-        for &slot in &self.stack {
+        for &slot in self.slots.get(..self.sp).unwrap_or(&[]) {
             if let FrameValue::Object(href) = slot
                 && !href.is_null()
             {
@@ -113,11 +155,17 @@ impl OperandStack {
 
     #[inline]
     pub(crate) fn reset(&mut self, max_size: usize) {
-        self.stack.clear();
-        if self.stack.capacity() > max_size.saturating_mul(4).max(16) {
-            self.stack.shrink_to(max_size);
+        self.sp = 0;
+        self.max_size = max_size;
+        if self.slots.capacity() > max_size.saturating_mul(4).max(16) {
+            self.slots.clear();
+            self.slots.shrink_to(max_size);
         }
-        self.stack.reserve(max_size);
+        if self.slots.len() < max_size {
+            self.slots.resize(max_size, FrameValue::Unused);
+        } else {
+            self.slots.truncate(max_size);
+        }
         if let Some(pinned) = &mut self.pinned {
             pinned.clear();
             if pinned.capacity() > max_size.saturating_mul(4).max(16) {
@@ -125,11 +173,10 @@ impl OperandStack {
             }
             pinned.reserve(max_size);
         }
-        self.max_size = max_size;
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.stack.capacity()
+        self.slots.capacity()
     }
 
     #[inline]
@@ -142,10 +189,10 @@ impl OperandStack {
 
     /// Materialize the last `count` operands as rooted `Value`s (cold slow-path calls/monitors/JIT).
     pub(crate) fn last_values(&self, count: usize) -> Result<Vec<Value>> {
-        let Some(start) = self.stack.len().checked_sub(count) else {
+        let Some(start) = self.sp.checked_sub(count) else {
             return Err(OperandStackUnderflow);
         };
-        let Some(slice) = self.stack.get(start..) else {
+        let Some(slice) = self.slots.get(start..self.sp) else {
             return Err(OperandStackUnderflow);
         };
         let mut values = Vec::with_capacity(slice.len());
@@ -155,34 +202,43 @@ impl OperandStack {
         Ok(values)
     }
 
-    /// Drain the last `count` raw `FrameValue`s directly into a sync callee (zero refcounting!).
+    /// Pop and copy the last `count` raw `FrameValue`s (zero refcounting!).
     #[inline]
     pub(crate) fn drain_frame_values(
         &mut self,
         count: usize,
-    ) -> Result<std::vec::Drain<'_, FrameValue>> {
+    ) -> Result<std::vec::IntoIter<FrameValue>> {
         debug_assert!(self.pinned.is_none());
-        let Some(start) = self.stack.len().checked_sub(count) else {
+        let Some(start) = self.sp.checked_sub(count) else {
             return Err(OperandStackUnderflow);
         };
-        Ok(self.stack.drain(start..))
+        let Some(slice) = self.slots.get(start..self.sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        let drained = slice.to_vec();
+        self.sp = start;
+        Ok(drained.into_iter())
     }
 
     /// Move call arguments into rooted `Value`s.
     pub(crate) fn drain_values(&mut self, count: usize) -> Result<std::vec::IntoIter<Value>> {
-        let Some(start) = self.stack.len().checked_sub(count) else {
+        let Some(start) = self.sp.checked_sub(count) else {
+            return Err(OperandStackUnderflow);
+        };
+        let Some(slice) = self.slots.get(start..self.sp) else {
             return Err(OperandStackUnderflow);
         };
         let mut values = Vec::with_capacity(count);
         if let Some(pinned) = &mut self.pinned {
-            for (fv, pin) in self.stack.drain(start..).zip(pinned.drain(start..)) {
+            for (&fv, pin) in slice.iter().zip(pinned.drain(start..)) {
                 values.push(fv.into_value(self.gc.as_ref(), pin));
             }
         } else {
-            for fv in self.stack.drain(start..) {
+            for &fv in slice {
                 values.push(fv.into_value(self.gc.as_ref(), None));
             }
         }
+        self.sp = start;
         Ok(values.into_iter())
     }
 
@@ -190,17 +246,19 @@ impl OperandStack {
     ///
     /// If `n` is greater than the stack length, drains all values.
     pub fn drain_last(&mut self, n: usize) -> Vec<Value> {
-        let split_idx = self.stack.len().saturating_sub(n);
-        let mut values = Vec::with_capacity(self.stack.len() - split_idx);
+        let split_idx = self.sp.saturating_sub(n);
+        let slice = self.slots.get(split_idx..self.sp).unwrap_or(&[]);
+        let mut values = Vec::with_capacity(slice.len());
         if let Some(pinned) = &mut self.pinned {
-            for (fv, pin) in self.stack.drain(split_idx..).zip(pinned.drain(split_idx..)) {
+            for (&fv, pin) in slice.iter().zip(pinned.drain(split_idx..)) {
                 values.push(fv.into_value(self.gc.as_ref(), pin));
             }
         } else {
-            for fv in self.stack.drain(split_idx..) {
+            for &fv in slice {
                 values.push(fv.into_value(self.gc.as_ref(), None));
             }
         }
+        self.sp = split_idx;
         values
     }
 
@@ -208,10 +266,9 @@ impl OperandStack {
     #[inline]
     pub(crate) fn peek_frame_at(&self, depth: usize) -> Result<FrameValue> {
         let Some(value) = self
-            .stack
-            .len()
+            .sp
             .checked_sub(depth + 1)
-            .and_then(|index| self.stack.get(index).copied())
+            .and_then(|index| self.slots.get(index).copied())
         else {
             return Err(OperandStackUnderflow);
         };
@@ -221,8 +278,8 @@ impl OperandStack {
     /// Discard the top `count` entries after validated peek-based sync fast paths.
     #[inline]
     pub(crate) fn discard(&mut self, count: usize) {
-        let new_len = self.stack.len().saturating_sub(count);
-        self.stack.truncate(new_len);
+        let new_len = self.sp.saturating_sub(count);
+        self.sp = new_len;
         if let Some(pinned) = &mut self.pinned {
             pinned.truncate(new_len);
         }
@@ -230,7 +287,7 @@ impl OperandStack {
 
     /// Clear the operand stack.
     pub fn clear(&mut self) {
-        self.stack.clear();
+        self.sp = 0;
         if let Some(pinned) = &mut self.pinned {
             pinned.clear();
         }
@@ -243,10 +300,11 @@ impl OperandStack {
     )]
     #[inline(always)]
     pub(crate) fn push_frame_value(&mut self, value: FrameValue) -> Result<()> {
-        if self.stack.len() >= self.max_size {
+        let Some(slot) = self.slots.get_mut(self.sp) else {
             return Err(OperandStackOverflow);
-        }
-        self.stack.push(value);
+        };
+        *slot = value;
+        self.sp += 1;
         if self.pinned.is_some() {
             self.push_pinned_for_frame_value(value);
         }
@@ -275,9 +333,13 @@ impl OperandStack {
         reason = "Hot stack/local opcodes eliminate generic value handling when this is inlined"
     )]
     pub(crate) fn pop_frame_value(&mut self) -> Result<FrameValue> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         if let Some(pinned) = &mut self.pinned {
             let _ = pinned.pop();
         }
@@ -293,9 +355,13 @@ impl OperandStack {
     /// Zero-refcount pop of a `HeapRef` from the operand stack.
     #[inline]
     pub(crate) fn pop_heap_ref(&mut self) -> Result<HeapRef> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         match value {
             FrameValue::Object(href) => Ok(href),
@@ -310,11 +376,12 @@ impl OperandStack {
     )]
     #[inline(always)]
     pub fn push(&mut self, value: Value) -> Result<()> {
-        if self.stack.len() >= self.max_size {
+        let Some(slot) = self.slots.get_mut(self.sp) else {
             return Err(OperandStackOverflow);
-        }
+        };
         let fv = FrameValue::from_value(&value);
-        self.stack.push(fv);
+        *slot = fv;
+        self.sp += 1;
         if let Some(pinned) = &mut self.pinned {
             let obj = match value {
                 Value::Object(Some(o)) => {
@@ -363,9 +430,13 @@ impl OperandStack {
     /// Pop a value from the operand stack.
     #[inline]
     pub fn pop(&mut self) -> Result<Value> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         Ok(value.into_value(self.gc.as_ref(), pin))
     }
@@ -373,9 +444,13 @@ impl OperandStack {
     /// Pop an int from the operand stack.
     #[inline]
     pub fn pop_int(&mut self) -> Result<i32> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         match value {
             FrameValue::Int(value) => Ok(value),
@@ -386,9 +461,13 @@ impl OperandStack {
     /// Pop a long from the operand stack.
     #[inline]
     pub fn pop_long(&mut self) -> Result<i64> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         match value {
             FrameValue::Long(value) => Ok(value),
@@ -399,9 +478,13 @@ impl OperandStack {
     /// Pop a float from the operand stack.
     #[inline]
     pub fn pop_float(&mut self) -> Result<f32> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         match value {
             FrameValue::Float(value) => Ok(value),
@@ -412,9 +495,13 @@ impl OperandStack {
     /// Pop a double from the operand stack.
     #[inline]
     pub fn pop_double(&mut self) -> Result<f64> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         match value {
             FrameValue::Double(value) => Ok(value),
@@ -425,9 +512,13 @@ impl OperandStack {
     /// Pop a null or object from the operand stack.
     #[inline]
     pub fn pop_object(&mut self) -> Result<Option<GcObject>> {
-        let Some(value) = self.stack.pop() else {
+        let Some(new_sp) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
+        let Some(&value) = self.slots.get(new_sp) else {
+            return Err(OperandStackUnderflow);
+        };
+        self.sp = new_sp;
         let pin = self.pinned.as_mut().and_then(Vec::pop).flatten();
         match value {
             FrameValue::Object(href) => {
@@ -449,28 +540,30 @@ impl OperandStack {
     /// Peek at the top value on the operand stack.
     #[inline]
     pub fn peek(&self) -> Result<Value> {
-        let len = self.stack.len();
-        let Some(&value) = self.stack.last() else {
+        let Some(top) = self.sp.checked_sub(1) else {
             return Err(OperandStackUnderflow);
         };
-        Ok(value.into_value(self.gc.as_ref(), self.pinned_ref(len - 1).cloned()))
+        let Some(&value) = self.slots.get(top) else {
+            return Err(OperandStackUnderflow);
+        };
+        Ok(value.into_value(self.gc.as_ref(), self.pinned_ref(top).cloned()))
     }
 
     /// Get the number of values on the operand stack.
     pub fn len(&self) -> usize {
-        self.stack.len()
+        self.sp
     }
 
     /// Check if the operand stack is empty.
     pub fn is_empty(&self) -> bool {
-        self.stack.is_empty()
+        self.sp == 0
     }
 }
 
 impl Display for OperandStack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut values = Vec::new();
-        for (index, &stack_entry) in self.stack.iter().enumerate() {
+        for (index, &stack_entry) in self.slots.get(..self.sp).unwrap_or(&[]).iter().enumerate() {
             let value = stack_entry.format_for_error(self.gc.as_ref(), self.pinned_ref(index));
             let chars: Vec<char> = value.chars().collect();
             if chars.len() > 100 {
@@ -496,7 +589,7 @@ mod tests {
     fn reused_capacity_preserves_declared_limit_and_arguments() -> Result<()> {
         let mut stack = OperandStack::with_max_size(16);
         stack.push_long(42)?;
-        let allocation = stack.stack.as_ptr();
+        let allocation = stack.slots.as_ptr();
         stack.reset(2);
         assert!(stack.is_empty());
         stack.push_int(7)?;
@@ -508,7 +601,7 @@ mod tests {
         assert_eq!(stack.last_values(1)?, &[Value::Double(2.0)]);
         assert_eq!(stack.drain_values(1)?.next(), Some(Value::Double(2.0)));
         assert_eq!(stack.pop_int()?, 7);
-        assert_eq!(allocation, stack.stack.as_ptr());
+        assert_eq!(allocation, stack.slots.as_ptr());
         stack.reset(0);
         assert!(matches!(stack.push_int(1), Err(OperandStackOverflow)));
         Ok(())
@@ -731,5 +824,31 @@ mod tests {
         stack.push_int(2)?;
         assert_eq!("[int(1), int(2)]", stack.to_string());
         Ok(())
+    }
+
+    #[test]
+    fn test_unpinned_reset_shrink_and_typed_underflows() {
+        let mut stack = OperandStack::with_max_size(1);
+        assert!(matches!(stack.pop_int(), Err(OperandStackUnderflow)));
+        assert!(matches!(stack.pop_long(), Err(OperandStackUnderflow)));
+        assert!(matches!(stack.pop_float(), Err(OperandStackUnderflow)));
+        assert!(matches!(stack.pop_double(), Err(OperandStackUnderflow)));
+        assert!(matches!(stack.pop_object(), Err(OperandStackUnderflow)));
+
+        stack.reset(64);
+        stack.reset(1);
+        assert_eq!(stack.sp(), 0);
+
+        let gc = Arc::new(GarbageCollector::new());
+        let _ = stack.unpin_for_sync(&gc);
+        stack.reset_unpinned(64);
+        if let Some(first) = stack.raw_slots_mut().first_mut() {
+            *first = FrameValue::Int(99);
+        }
+        stack.set_sp(1);
+        assert_eq!(stack.raw_live_slice().len(), 1);
+        stack.reset_unpinned(1);
+        assert_eq!(stack.sp(), 0);
+        assert!(stack.is_empty());
     }
 }

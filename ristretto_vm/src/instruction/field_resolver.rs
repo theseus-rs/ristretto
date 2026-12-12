@@ -23,8 +23,22 @@ impl ResolvedFieldRef {
             self.check_write(frame)?;
         }
         match instruction {
-            Instruction::Getstatic(_) => stack.push(self.get_static()?)?,
-            Instruction::Putstatic(_) => self.put_static(stack.pop()?)?,
+            Instruction::Getstatic(_) => {
+                if let Some(fv) = self.try_get_static_frame(stack.is_unpinned_sync()) {
+                    stack.push_frame_value(fv)?;
+                } else {
+                    stack.push(self.get_static()?)?;
+                }
+            }
+            Instruction::Putstatic(_) => {
+                if let Ok(fv) = stack.peek_frame_at(0)
+                    && self.try_put_static_primitive(fv)
+                {
+                    stack.discard(1);
+                } else {
+                    self.put_static(stack.pop()?)?;
+                }
+            }
             Instruction::Getfield(_) => {
                 let href = stack.pop_heap_ref()?;
                 if href.is_null() {
