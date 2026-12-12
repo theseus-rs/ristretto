@@ -185,6 +185,8 @@ pub async fn get_members<T: Thread + 'static>(
                     ReferenceKind::NewInvokeSpecial
                 } else if method.access_flags().contains(MethodAccessFlags::STATIC) {
                     ReferenceKind::InvokeStatic
+                } else if method.access_flags().contains(MethodAccessFlags::PRIVATE) {
+                    ReferenceKind::InvokeSpecial
                 } else if class.is_interface() {
                     ReferenceKind::InvokeInterface
                 } else {
@@ -323,13 +325,22 @@ async fn init_from_method<T: Thread + 'static>(
             .await?
     };
 
+    let declaring_class = get_class_no_init(thread, &clazz).await?;
     let is_static = (modifiers & i32::from(MethodAccessFlags::STATIC.bits())) != 0;
+    let is_private = (modifiers & i32::from(MethodAccessFlags::PRIVATE.bits())) != 0;
+    let is_constructor = name.as_string().is_ok_and(|n| n == CONSTRUCTOR_NAME);
     let reference_kind = i32::from(if is_static {
         ReferenceKind::InvokeStatic.kind()
+    } else if is_private || is_constructor {
+        ReferenceKind::InvokeSpecial.kind()
+    } else if declaring_class.is_interface() {
+        ReferenceKind::InvokeInterface.kind()
     } else {
         ReferenceKind::InvokeVirtual.kind()
     });
-    let flags = MemberNameFlags::IS_METHOD.bits() | modifiers | (reference_kind << 24);
+    let flags = MemberNameFlags::IS_METHOD.bits()
+        | modifiers
+        | (reference_kind << MemberNameFlags::REFERENCE_KIND_SHIFT.bits());
 
     let mut member_name_object = member_name.as_object_mut()?;
     member_name_object.set_value("clazz", clazz)?;

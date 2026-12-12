@@ -27,19 +27,18 @@ pub async fn force_0<T: Thread + 'static>(
 
 /// `MappedByteBuffer.isLoaded0(long address, long length, int pageCount)` (Java <= 11).
 ///
-/// Returns whether the entire region is resident in physical memory. In our virtualized model
-/// memory is always resident, so we return `true`. This is spec-compliant: the result is a
-/// hint with no behavioral guarantees.
+/// Returns whether the entire region is resident in physical memory (`mincore` on Unix, `false`
+/// on Windows, `true` on WebAssembly).
 #[intrinsic_method("java/nio/MappedByteBuffer.isLoaded0(JJI)Z", LessThanOrEqual(JAVA_11))]
 pub fn is_loaded_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    #[cfg(target_os = "windows")]
-    let loaded = 0;
-    #[cfg(not(target_os = "windows"))]
-    let loaded = 1;
-    Ok(Some(Value::Int(loaded)))
+    let _page_count = parameters.pop_int()?;
+    let length = parameters.pop_long()?;
+    let address = parameters.pop_long()?;
+    let loaded = super::mappedmemoryutils::is_loaded_range(&thread, address, length)?;
+    Ok(Some(Value::Int(i32::from(loaded))))
 }
 
 /// `MappedByteBuffer.load0(long address, long length)` (Java <= 11).
@@ -145,10 +144,10 @@ mod tests {
         params.push_long(16);
         params.push_int(1);
         let result = is_loaded_0(thread, params)?;
-        #[cfg(target_os = "windows")]
-        let expected = 0;
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_family = "wasm")]
         let expected = 1;
+        #[cfg(not(target_family = "wasm"))]
+        let expected = 0;
         assert_eq!(result, Some(Value::Int(expected)));
         Ok(())
     }

@@ -4,8 +4,8 @@ use super::loading::{
 use super::*;
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::{
-    CONSTRUCTOR_NAME, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType, JAVA_8, JAVA_17,
-    Method, MethodAccessFlags, Version,
+    CONSTRUCTOR_NAME, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags,
+    FieldType, JAVA_8, JAVA_17, Method, MethodAccessFlags, Version,
 };
 use ristretto_classloader::{Class, Reference, Value};
 use ristretto_types::Error::JavaError;
@@ -811,7 +811,12 @@ async fn test_get_protection_domain_0_with_code_source() -> Result<()> {
     let class_loader_lock = vm.class_loader();
     let class_loader = class_loader_lock.read().await;
 
-    let mut class_file = create_mock_record_class_file()?;
+    let mut class_file = create_mock_record_class_file(
+        "MockRecord",
+        "java/lang/Record",
+        ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL | ClassAccessFlags::SUPER,
+        true,
+    )?;
     class_file.code_source_url = Some("file:/test/classes/".to_string());
     let class = Class::from(Some(Arc::downgrade(&class_loader)), class_file)?;
     class_loader.register(class.clone()).await?;
@@ -967,39 +972,47 @@ fn create_record_component_class_file() -> Result<ClassFile<'static>> {
     })
 }
 
-fn create_mock_record_class_file() -> Result<ClassFile<'static>> {
-    let class_name = "MockRecord";
+fn create_mock_record_class_file(
+    class_name: &str,
+    super_class_name: &str,
+    access_flags: ClassAccessFlags,
+    include_record_attribute: bool,
+) -> Result<ClassFile<'static>> {
     let mut constant_pool = ConstantPool::new();
     let this_class_idx = constant_pool.add_class(class_name)?;
-    let super_class_idx = constant_pool.add_class("java/lang/Record")?;
+    let super_class_idx = constant_pool.add_class(super_class_name)?;
 
-    let name_idx = constant_pool.add_utf8("id")?;
-    let descriptor_idx = constant_pool.add_utf8("I")?;
-    let name_second_idx = constant_pool.add_utf8("name")?;
-    let descriptor_second_idx = constant_pool.add_utf8("Ljava/lang/String;")?;
+    let mut attributes = Vec::new();
+    if include_record_attribute {
+        let name_idx = constant_pool.add_utf8("id")?;
+        let descriptor_idx = constant_pool.add_utf8("I")?;
+        let name_second_idx = constant_pool.add_utf8("name")?;
+        let descriptor_second_idx = constant_pool.add_utf8("Ljava/lang/String;")?;
 
-    let record_attr = Attribute::Record {
-        name_index: constant_pool.add_utf8("Record")?,
-        records: vec![
-            ristretto_classfile::attributes::Record {
-                name_index: name_idx,
-                descriptor_index: descriptor_idx,
-                attributes: vec![],
-            },
-            ristretto_classfile::attributes::Record {
-                name_index: name_second_idx,
-                descriptor_index: descriptor_second_idx,
-                attributes: vec![],
-            },
-        ],
-    };
+        attributes.push(Attribute::Record {
+            name_index: constant_pool.add_utf8("Record")?,
+            records: vec![
+                ristretto_classfile::attributes::Record {
+                    name_index: name_idx,
+                    descriptor_index: descriptor_idx,
+                    attributes: vec![],
+                },
+                ristretto_classfile::attributes::Record {
+                    name_index: name_second_idx,
+                    descriptor_index: descriptor_second_idx,
+                    attributes: vec![],
+                },
+            ],
+        });
+    }
 
     Ok(ClassFile {
         version: JAVA_17,
         constant_pool,
+        access_flags,
         this_class: this_class_idx,
         super_class: super_class_idx,
-        attributes: vec![record_attr],
+        attributes,
         ..Default::default()
     })
 }
@@ -1007,6 +1020,7 @@ fn create_mock_record_class_file() -> Result<ClassFile<'static>> {
 #[tokio::test]
 async fn test_get_record_components_0() -> Result<()> {
     let (_vm, thread) = crate::test::thread().await?;
+    let record_superclass = thread.class("java/lang/Record").await?;
     let vm = thread.vm()?;
     let class_loader_lock = vm.class_loader();
     let class_loader = class_loader_lock.read().await;
@@ -1016,13 +1030,25 @@ async fn test_get_record_components_0() -> Result<()> {
     let rc_class = Class::from(Some(Arc::downgrade(&class_loader)), class_file)?;
     class_loader.register(rc_class.clone()).await?;
 
-    // 2. Construct MockRecord class
-    let class_file = create_mock_record_class_file()?;
+    // 2. Construct valid MockRecord class (final, extends java/lang/Record, has Record attribute)
+    let class_file = create_mock_record_class_file(
+        "MockRecord",
+        "java/lang/Record",
+        ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL | ClassAccessFlags::SUPER,
+        true,
+    )?;
     let class = Class::from(Some(Arc::downgrade(&class_loader)), class_file)?;
+    class.set_parent(Some(record_superclass))?;
     class_loader.register(class.clone()).await?;
+    drop(class_loader);
+
+    // Verify isRecord0 returns true
+    let class_object = class.to_object(&thread).await?;
+    let is_record =
+        is_record_0(thread.clone(), Parameters::new(vec![class_object.clone()])).await?;
+    assert_eq!(is_record, Some(Value::from(true)));
 
     // Test getRecordComponents
-    let class_object = class.to_object(&thread).await?;
     let parameters = Parameters::new(vec![class_object]);
     let result = get_record_components_0(thread.clone(), parameters).await?;
 
@@ -1305,6 +1331,62 @@ async fn test_is_record_0_false() -> Result<()> {
     let parameters = Parameters::new(vec![object]);
     let result = is_record_0(thread, parameters).await?;
     assert_eq!(result, Some(Value::from(false)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_is_record_0_rejects_malformed_record_classes() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    let record_superclass = thread.class("java/lang/Record").await?;
+    let object_superclass = thread.class("java/lang/Object").await?;
+    let vm = thread.vm()?;
+    let class_loader_lock = vm.class_loader();
+    let class_loader = class_loader_lock.read().await;
+
+    // 1. Non-final class extending java/lang/Record with Record attribute
+    let non_final_cf = create_mock_record_class_file(
+        "NonFinalRecord",
+        "java/lang/Record",
+        ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        true,
+    )?;
+    let non_final = Class::from(Some(Arc::downgrade(&class_loader)), non_final_cf)?;
+    non_final.set_parent(Some(record_superclass.clone()))?;
+    class_loader.register(non_final.clone()).await?;
+
+    // 2. Final class extending java/lang/Object with Record attribute
+    let wrong_super_cf = create_mock_record_class_file(
+        "WrongSuperRecord",
+        "java/lang/Object",
+        ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL | ClassAccessFlags::SUPER,
+        true,
+    )?;
+    let wrong_super = Class::from(Some(Arc::downgrade(&class_loader)), wrong_super_cf)?;
+    wrong_super.set_parent(Some(object_superclass))?;
+    class_loader.register(wrong_super.clone()).await?;
+
+    // 3. Final class extending java/lang/Record WITHOUT Record attribute
+    let no_attr_cf = create_mock_record_class_file(
+        "NoAttrRecord",
+        "java/lang/Record",
+        ClassAccessFlags::PUBLIC | ClassAccessFlags::FINAL | ClassAccessFlags::SUPER,
+        false,
+    )?;
+    let no_attr = Class::from(Some(Arc::downgrade(&class_loader)), no_attr_cf)?;
+    no_attr.set_parent(Some(record_superclass))?;
+    class_loader.register(no_attr.clone()).await?;
+    drop(class_loader);
+
+    for invalid_class in [non_final, wrong_super, no_attr] {
+        let class_object = invalid_class.to_object(&thread).await?;
+        let is_rec =
+            is_record_0(thread.clone(), Parameters::new(vec![class_object.clone()])).await?;
+        assert_eq!(is_rec, Some(Value::from(false)));
+        let components =
+            get_record_components_0(thread.clone(), Parameters::new(vec![class_object])).await?;
+        assert_eq!(components, Some(Value::Object(None)));
+    }
+
     Ok(())
 }
 

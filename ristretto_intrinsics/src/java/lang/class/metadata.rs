@@ -77,18 +77,19 @@ pub async fn get_generic_signature_0<T: Thread + 'static>(
     Ok(Some(Value::Object(None)))
 }
 
-#[intrinsic_method("java/lang/Class.getNestHost0()Ljava/lang/Class;", GreaterThan(JAVA_8))]
-pub async fn get_nest_host_0<T: Thread + 'static>(
-    thread: Arc<T>,
-    mut parameters: Parameters,
-) -> Result<Option<Value>> {
-    let object = parameters.pop()?;
-    let class = get_class_no_init(&thread, &object).await?;
+/// Resolve the validated nest host of `class` per JVMS §5.4.4 and JEP 181/371.
+async fn resolve_nest_host<T: Thread + 'static>(
+    thread: &Arc<T>,
+    class: &Arc<Class>,
+) -> Result<Arc<Class>> {
+    if class.is_primitive() || class.is_array() {
+        return Ok(class.clone());
+    }
     if let Some(host) = class.dynamic_nest_host() {
-        return Ok(Some(host.to_object(&thread).await?));
+        return Ok(host.clone());
     }
     if class.is_hidden() {
-        return Ok(Some(object));
+        return Ok(class.clone());
     }
     let class_file = class.class_file();
     for attribute in &class_file.attributes {
@@ -97,18 +98,20 @@ pub async fn get_nest_host_0<T: Thread + 'static>(
         } = attribute
         {
             let constant_pool = &class_file.constant_pool;
-            let host_class_name = constant_pool.try_get_class(*host_class_index)?;
-            let Ok(host_class) = thread.load_referenced_class(&class, host_class_name).await else {
-                return Ok(Some(object));
+            let Ok(host_class_name) = constant_pool.try_get_class(*host_class_index) else {
+                return Ok(class.clone());
             };
-            if host_class.is_array()
-                || host_class.is_primitive()
+            let Ok(host_class) = thread.load_referenced_class(class, host_class_name).await else {
+                return Ok(class.clone());
+            };
+            if host_class.is_primitive()
+                || host_class.is_array()
                 || !class.same_runtime_package(&host_class)?
             {
-                return Ok(Some(object));
+                return Ok(class.clone());
             }
             let host_file = host_class.class_file();
-            let listed = Arc::ptr_eq(&class, &host_class)
+            let listed = Arc::ptr_eq(class, &host_class)
                 || host_file.attributes.iter().any(|attr| {
                     if let Attribute::NestMembers { class_indexes, .. } = attr {
                         class_indexes.iter().any(|&idx| {
@@ -122,13 +125,27 @@ pub async fn get_nest_host_0<T: Thread + 'static>(
                     }
                 });
             if !listed {
-                return Ok(Some(object));
+                return Ok(class.clone());
             }
-            let host_class_object = host_class.to_object(&thread).await?;
-            return Ok(Some(host_class_object));
+            return Ok(host_class);
         }
     }
-    Ok(Some(object))
+    Ok(class.clone())
+}
+
+#[intrinsic_method("java/lang/Class.getNestHost0()Ljava/lang/Class;", GreaterThan(JAVA_8))]
+pub async fn get_nest_host_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let object = parameters.pop()?;
+    let class = get_class_no_init(&thread, &object).await?;
+    let host = resolve_nest_host(&thread, &class).await?;
+    if Arc::ptr_eq(&host, &class) {
+        return Ok(Some(object));
+    }
+    let host_class_object = host.to_object(&thread).await?;
+    Ok(Some(host_class_object))
 }
 
 #[intrinsic_method(
@@ -145,16 +162,24 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
     // JDK 11 fails with NoClassDefFoundError/LinkageError on missing or invalid NestMembers;
     // JDK 15+ (JDK-8238358) silently omits unresolvable or invalid members.
     let strict_nest_members = vm.java_major_version() <= JAVA_11.java();
-    let class_file = class.class_file();
-    let mut members = Vec::new();
-    members.push(object.clone());
+    let host = resolve_nest_host(&thread, &class).await?;
+    let mut member_classes = vec![host.clone()];
 
-    for attribute in &class_file.attributes {
+    let host_file = host.class_file();
+    for attribute in &host_file.attributes {
         if let Attribute::NestMembers { class_indexes, .. } = attribute {
-            let constant_pool = &class_file.constant_pool;
-            for class_index in class_indexes {
-                let class_name = constant_pool.try_get_class(*class_index)?;
-                let member_class = match resolve_referenced_class(&thread, &class, class_name).await
+            let constant_pool = &host_file.constant_pool;
+            for &class_index in class_indexes {
+                let class_name = match constant_pool.try_get_class(class_index) {
+                    Ok(class_name) => class_name,
+                    Err(error) => {
+                        if strict_nest_members {
+                            return Err(error.into());
+                        }
+                        continue;
+                    }
+                };
+                let member_class = match resolve_referenced_class(&thread, &host, class_name).await
                 {
                     Ok(member_class) => member_class,
                     Err(error) => {
@@ -164,17 +189,31 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
                         continue;
                     }
                 };
-                if !strict_nest_members
-                    && (member_class.is_array()
-                        || member_class.is_primitive()
-                        || !class.same_runtime_package(&member_class)?)
+                if member_class.is_primitive()
+                    || member_class.is_array()
+                    || !member_class.same_runtime_package(&host)?
                 {
                     continue;
                 }
-                let member_object = member_class.to_object(&thread).await?;
-                members.push(member_object);
+                if member_classes
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, &member_class))
+                {
+                    continue;
+                }
+                // Bidirectional validation: the member must declare `host` as its nest host.
+                let member_host = resolve_nest_host(&thread, &member_class).await?;
+                if !Arc::ptr_eq(&member_host, &host) {
+                    continue;
+                }
+                member_classes.push(member_class);
             }
         }
+    }
+
+    let mut members = Vec::with_capacity(member_classes.len());
+    for member_class in &member_classes {
+        members.push(member_class.to_object(&thread).await?);
     }
 
     let class_array = thread.class("[Ljava/lang/Class;").await?;
@@ -193,7 +232,13 @@ pub async fn get_permitted_subclasses_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
+    if class.is_array() || class.is_primitive() {
+        return Ok(Some(Value::Object(None)));
+    }
     let class_file = class.class_file();
+    if class_file.access_flags.contains(ClassAccessFlags::FINAL) {
+        return Ok(Some(Value::Object(None)));
+    }
     let Some(class_indexes) = class_file.attributes.iter().find_map(|attr| match attr {
         Attribute::PermittedSubclasses { class_indexes, .. } => Some(class_indexes),
         _ => None,
@@ -201,17 +246,48 @@ pub async fn get_permitted_subclasses_0<T: Thread + 'static>(
         return Ok(Some(Value::Object(None)));
     };
 
-    let mut permitted = Vec::with_capacity(class_indexes.len());
+    let mut permitted_classes: Vec<Arc<Class>> = Vec::with_capacity(class_indexes.len());
     for &index in class_indexes {
-        if let Ok(name) = class_file.constant_pool.try_get_class(index)
-            && let Ok(sub_class) = thread.class_java_str(name).await
-        {
-            permitted.push(sub_class.to_object(&thread).await?);
+        let Ok(name) = class_file.constant_pool.try_get_class(index) else {
+            continue;
+        };
+        // Load through the sealed class's defining loader without triggering `<clinit>`.
+        let Ok(sub_class) = thread.load_referenced_class(&class, name).await else {
+            continue;
+        };
+        if sub_class.is_array() || sub_class.is_primitive() {
+            continue;
         }
+        // Per JEP 409, retain only direct subclasses / subinterfaces of `class`.
+        let is_direct_subtype = if class.is_interface() {
+            sub_class
+                .interfaces()?
+                .iter()
+                .any(|iface| Arc::ptr_eq(iface, &class))
+        } else {
+            sub_class
+                .parent()?
+                .is_some_and(|parent| Arc::ptr_eq(&parent, &class))
+        };
+        if !is_direct_subtype {
+            continue;
+        }
+        if permitted_classes
+            .iter()
+            .any(|existing| Arc::ptr_eq(existing, &sub_class))
+        {
+            continue;
+        }
+        permitted_classes.push(sub_class);
+    }
+
+    let mut permitted = Vec::with_capacity(permitted_classes.len());
+    for sub_class in &permitted_classes {
+        permitted.push(sub_class.to_object(&thread).await?);
     }
     let class_array_class = thread.class("[Ljava/lang/Class;").await?;
     let reference = Reference::try_from((class_array_class, permitted))?;
-    let array = Value::new_object(thread.vm()?.garbage_collector(), reference);
+    let array = Value::try_new_object_async(thread.vm()?.garbage_collector(), reference).await?;
     Ok(Some(array))
 }
 
@@ -294,6 +370,7 @@ pub async fn get_raw_type_annotations<T: Thread + 'static>(
     "java/lang/Class.getRecordComponents0()[Ljava/lang/reflect/RecordComponent;",
     GreaterThanOrEqual(JAVA_17)
 )]
+#[expect(clippy::too_many_lines)]
 pub async fn get_record_components_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -302,6 +379,9 @@ pub async fn get_record_components_0<T: Thread + 'static>(
     let gc = vm.garbage_collector();
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
+    if !is_valid_record(&class)? {
+        return Ok(Some(Value::Object(None)));
+    }
     let class_object = class.to_object(&thread).await?;
     let class_file = class.class_file();
     let constant_pool = &class_file.constant_pool;
@@ -552,6 +632,29 @@ async fn create_accessor_method<T: Thread + 'static>(
     Ok(Value::Object(None))
 }
 
+/// Returns `true` if `class` is a valid Java record class: `final`, direct superclass
+/// `java/lang/Record`, and declaring a `Record` classfile attribute (JVMS §4.7.30).
+fn is_valid_record(class: &Class) -> Result<bool> {
+    if class.is_array() || class.is_primitive() || class.is_interface() {
+        return Ok(false);
+    }
+    let class_file = class.class_file();
+    if !class_file.access_flags.contains(ClassAccessFlags::FINAL) {
+        return Ok(false);
+    }
+    let Some(parent_class) = class.parent()? else {
+        return Ok(false);
+    };
+    if parent_class.name() != "java/lang/Record" {
+        return Ok(false);
+    }
+    let has_record_attribute = class_file
+        .attributes
+        .iter()
+        .any(|attr| matches!(attr, Attribute::Record { .. }));
+    Ok(has_record_attribute)
+}
+
 #[intrinsic_method("java/lang/Class.isRecord0()Z", GreaterThanOrEqual(JAVA_17))]
 pub async fn is_record_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -559,17 +662,6 @@ pub async fn is_record_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let value = parameters.pop()?;
     let class = get_class_no_init(&thread, &value).await?;
-    let Some(parent_class) = class.parent()? else {
-        return Ok(Some(Value::from(false)));
-    };
-    if parent_class.name() != "java/lang/Record" {
-        return Ok(Some(Value::from(false)));
-    }
-    let class_file = class.class_file();
-    let is_record = class_file.access_flags.contains(ClassAccessFlags::FINAL)
-        && class_file
-            .attributes
-            .iter()
-            .any(|attribute| matches!(attribute, Attribute::Record { .. }));
+    let is_record = is_valid_record(&class)?;
     Ok(Some(Value::from(is_record)))
 }

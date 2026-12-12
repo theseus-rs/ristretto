@@ -1,7 +1,7 @@
 use super::resolution::{get_reference_kind, resolution_failure};
 use super::*;
 use crate::jdk::internal::misc::r#unsafe::STATIC_FIELD_OFFSET_MASK;
-use ristretto_classfile::{FieldAccessFlags, ReferenceKind};
+use ristretto_classfile::{FieldAccessFlags, MethodAccessFlags, ReferenceKind};
 use ristretto_classloader::{Object, Reference, Value};
 use ristretto_types::Error::InternalError;
 use ristretto_types::{JavaObject, Parameters, Result, Thread, VM};
@@ -310,6 +310,88 @@ async fn test_init_with_field() -> Result<()> {
 
     let result = init(thread, parameters).await?;
     assert_eq!(None, result);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_init_with_method_reference_kinds() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let collector = vm.garbage_collector();
+    let member_name_class = thread.class("java.lang.invoke.MemberName").await?;
+    let method_class = thread.class("java.lang.reflect.Method").await?;
+    let int_class = thread.class("int").await?.to_object(&thread).await?;
+    let class_array_class = thread.class("[Ljava/lang/Class;").await?;
+    let empty_params = Value::new_object(
+        collector,
+        Reference::try_from((class_array_class, Vec::<Value>::new()))?,
+    );
+
+    let cases = [
+        (
+            "java.lang.Integer",
+            "staticMethod",
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            ReferenceKind::InvokeStatic,
+        ),
+        (
+            "java.lang.String",
+            "virtualMethod",
+            MethodAccessFlags::PUBLIC,
+            ReferenceKind::InvokeVirtual,
+        ),
+        (
+            "java.lang.String",
+            "privateMethod",
+            MethodAccessFlags::PRIVATE,
+            ReferenceKind::InvokeSpecial,
+        ),
+        (
+            "java.lang.CharSequence",
+            "ifaceVirtual",
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+            ReferenceKind::InvokeInterface,
+        ),
+        (
+            "java.lang.CharSequence",
+            "ifaceStatic",
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            ReferenceKind::InvokeStatic,
+        ),
+        (
+            "java.lang.CharSequence",
+            "ifacePrivate",
+            MethodAccessFlags::PRIVATE,
+            ReferenceKind::InvokeSpecial,
+        ),
+    ];
+
+    for (owner_name, method_name, modifiers, expected_kind) in cases {
+        let member_name = Value::new_object(
+            collector,
+            Reference::Object(Object::new(member_name_class.clone())?),
+        );
+        let mut method_object = Object::new(method_class.clone())?;
+        let declaring_class = thread.class(owner_name).await?.to_object(&thread).await?;
+        method_object.set_value("clazz", declaring_class)?;
+        method_object.set_value("name", method_name.to_object(&thread).await?)?;
+        method_object.set_value("returnType", int_class.clone())?;
+        method_object.set_value("parameterTypes", empty_params.clone())?;
+        method_object.set_value("modifiers", Value::Int(i32::from(modifiers.bits())))?;
+        let method_val = Value::new_object(collector, Reference::Object(method_object));
+
+        let mut parameters = Parameters::default();
+        parameters.push(member_name.clone());
+        parameters.push(method_val);
+        assert_eq!(init(thread.clone(), parameters).await?, None);
+
+        let flags = member_name.as_object_ref()?.value("flags")?.as_i32()?;
+        let actual_kind = get_reference_kind(flags)?;
+        assert_eq!(
+            actual_kind, expected_kind,
+            "unexpected refKind for {owner_name}.{method_name}"
+        );
+    }
+
     Ok(())
 }
 

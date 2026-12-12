@@ -161,3 +161,32 @@ spec = ["reflect"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Constructor.getParameterAnnotations() preserves runtime parameter annotations on non-static inner class and enum constructors."
+
+[[case]]
+id = "API.REFLECT.TYPE_ANNOTATION_VISIBILITY"
+spec = ["reflect"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Executable, Field, and Class type-use annotation APIs expose RUNTIME-retention type annotations while excluding CLASS-retention RuntimeInvisibleTypeAnnotations."
+
+[[case]]
+id = "API.REFLECT.NEST_MEMBERS_FROM_MEMBER"
+spec = ["cls"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Class.getNestMembers() invoked on an inner member class resolves through the nest host and returns [host, ...members] matching the host's nest."
+
+[[case]]
+id = "API.REFLECT.RECORD_AND_SEALED_METADATA"
+spec = ["cls", "reflect"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Class.isRecord() and getRecordComponents() require final Record subclasses with a Record attribute, and Class.getPermittedSubclasses() resolves sealed subclasses without triggering <clinit>."
+
+[[case]]
+id = "API.REFLECT.CLASS_CLONE_UNSUPPORTED"
+spec = ["cls"]
+java = "$jdk11_plus"
+jvm_args = ["--add-opens=java.base/java.lang=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Invoking Object.clone() on a java.lang.Class instance throws CloneNotSupportedException because Class does not implement Cloneable."

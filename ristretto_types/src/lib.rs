@@ -62,6 +62,8 @@ pub use metrics::{ThreadMetrics, VmMetrics, WaitingLockInfo};
 pub use module_access::{
     ALL_UNNAMED, AccessCheckResult, DefinedModule, ModuleAccess, package_from_class_name,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use native_memory::NativeBacking;
 pub use native_memory::{NativeAccessResult, NativeMemory};
 pub use parameters::Parameters;
 pub use resource_manager::ResourceManager;

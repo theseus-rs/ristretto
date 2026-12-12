@@ -220,3 +220,10 @@ spec = ["nio"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "DatagramChannel.disconnect() clears connected state and remote address and permits sending datagrams to a different peer."
+
+[[case]]
+id = "API.IONIO.MAPPED_BYTE_BUFFER_SHARED_AND_PRIVATE"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "READ_WRITE MappedByteBuffers share live writes across sibling mappings and FileChannel.read without calling force(), PRIVATE mappings isolate writes via copy-on-write, and load()/isLoaded()/force() preserve NIO semantics."

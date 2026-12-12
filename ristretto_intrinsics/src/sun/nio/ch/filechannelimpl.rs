@@ -1,13 +1,15 @@
 use crate::bounds;
 use crate::java::io::filedescriptor::file_descriptor_from_java_object;
-use crate::java::nio::mapped_regions::{MapMode, MappedRegion, MappedRegions};
+use crate::java::nio::mapped_regions::{MapMode, MappedRegions};
+#[cfg(not(target_family = "wasm"))]
+use crate::java::nio::os_mapping;
 use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::VersionSpecification::{Equal, LessThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
-use ristretto_types::JavaError::{IllegalArgumentException, IoException, OutOfMemoryError};
+use ristretto_types::JavaError::{IllegalArgumentException, IoException};
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{NativeMemory, Parameters, Result};
@@ -18,11 +20,16 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Long(NativeMemory::PAGE_ALIGNMENT)))
+    #[cfg(not(target_family = "wasm"))]
+    let granularity =
+        i64::try_from(os_mapping::allocation_granularity()).unwrap_or(NativeMemory::PAGE_ALIGNMENT);
+    #[cfg(target_family = "wasm")]
+    let granularity = NativeMemory::PAGE_ALIGNMENT;
+    Ok(Some(Value::Long(granularity)))
 }
 
-/// Maps `length` bytes from the file (starting at `position`) into a freshly-allocated
-/// `NativeMemory` block, returning its base address.
+/// Maps `length` bytes from the file (starting at `position`) via [`MappedRegions::map_file`],
+/// returning its base address in [`NativeMemory`].
 async fn do_map<V: VM>(vm: &Arc<V>, fd: i64, prot: i32, position: i64, length: i64) -> Result<i64> {
     if position < 0 {
         return Err(IllegalArgumentException(format!("Invalid position: {position}")).into());
@@ -35,56 +42,10 @@ async fn do_map<V: VM>(vm: &Arc<V>, fd: i64, prot: i32, position: i64, length: i
     let length_usize = usize::try_from(length)?;
     let position_u64 = u64::try_from(position)?;
 
-    let allocation_size = length_usize.max(1);
-    let address = vm
-        .native_memory()
-        .allocate(allocation_size)
-        .ok_or_else(|| OutOfMemoryError(format!("Unable to map {length_usize} bytes")))?;
-
-    if length_usize > 0 {
-        // Read up to `length` bytes from the file. If the file is shorter, the tail of the
-        // mapping remains zero (as the JDK / OS would extend the file when MAP_RW; we mirror
-        // by leaving zeros in our buffer for the read-only case and writing zeros back on
-        // force for read-write).
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(length_usize).is_err() {
-            vm.native_memory().free(address);
-            return Err(OutOfMemoryError(format!("Unable to map {length_usize} bytes")).into());
-        }
-        buf.resize(length_usize, 0);
-        let n = match managed_files::read_at(vm.file_handles(), fd, &mut buf, position_u64).await {
-            Ok(n) => n,
-            Err(e) => {
-                vm.native_memory().free(address);
-                return Err(IoException(format!("map0: {e}")).into());
-            }
-        };
-        // Truncate to the actual number of bytes read; everything past this remains zero.
-        if n < length_usize {
-            for byte in buf.iter_mut().skip(n) {
-                *byte = 0;
-            }
-        }
-        vm.native_memory().write_bytes(address, &buf);
-    }
-
     let regions = vm.resource_manager().get_or_init(MappedRegions::new)?;
     regions
-        .register(
-            &**vm,
-            address,
-            MappedRegion {
-                channel_fd: Some(fd),
-                position: position_u64,
-                length: length_usize,
-                mode,
-                file_key: None,
-                path: None,
-            },
-        )
-        .await?;
-
-    Ok(address)
+        .map_file(&**vm, fd, mode, position_u64, length_usize, None, None)
+        .await
 }
 
 #[intrinsic_method("sun/nio/ch/FileChannelImpl.map0(IJJ)J", LessThanOrEqual(JAVA_11))]
@@ -234,7 +195,9 @@ mod tests {
     async fn test_init_ids() -> Result<()> {
         let (_vm, thread) = crate::test::java17_thread().await?;
         let result = init_ids(thread, Parameters::default())?;
-        assert_eq!(result, Some(Value::Long(NativeMemory::PAGE_ALIGNMENT)));
+        let expected = i64::try_from(os_mapping::allocation_granularity())
+            .unwrap_or(NativeMemory::PAGE_ALIGNMENT);
+        assert_eq!(result, Some(Value::Long(expected)));
         Ok(())
     }
 
@@ -309,7 +272,9 @@ mod tests {
         let result = do_map(&vm, fd, 0, 0, 512 * 1024 * 1024 + 1).await;
         assert!(matches!(
             result,
-            Err(ristretto_types::Error::JavaError(OutOfMemoryError(_)))
+            Err(ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::OutOfMemoryError(_)
+            ))
         ));
         assert!(!vm.native_memory().contains(0));
         let regions = vm.resource_manager().get_or_init(MappedRegions::new)?;

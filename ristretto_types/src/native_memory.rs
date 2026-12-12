@@ -76,12 +76,79 @@ impl std::fmt::Debug for PageBlock {
     }
 }
 
+/// External host memory backing (such as an OS `mmap` / `MapViewOfFile` file mapping) managed
+/// inside [`NativeMemory`].
+///
+/// Implementations own a live, pinned host address range `[base_address, base_address + len)`
+/// for the lifetime of the value and release it on [`Drop`].
+#[cfg(not(target_family = "wasm"))]
+pub trait NativeBacking: std::fmt::Debug + Send + Sync {
+    /// Base host virtual address of the logical view.
+    fn base_address(&self) -> i64;
+
+    /// Logical byte length of the view.
+    fn len(&self) -> usize;
+
+    /// Returns `true` when the logical view is empty.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Backing span length used for out-of-bounds classification.
+    fn backing_len(&self) -> usize {
+        self.len()
+    }
+
+    /// Raw host pointer to the start of the logical view.
+    fn host_ptr(&self) -> *const u8;
+
+    /// Copies `dst.len()` bytes starting at `offset` into `dst`.
+    fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()>;
+
+    /// Copies `src` into the backing starting at `offset`, returning `None` if out of bounds or
+    /// read-only.
+    fn copy_from(&self, offset: usize, src: &[u8]) -> Option<()>;
+
+    /// Fills `len` bytes starting at `offset` with `value`, returning `None` if out of bounds or
+    /// read-only.
+    fn fill(&self, offset: usize, len: usize, value: u8) -> Option<()>;
+
+    /// Performs a hardware-atomic compare-and-exchange for naturally aligned 1/2/4/8-byte values,
+    /// writing the previous bytes into `previous`.
+    fn compare_exchange_atomic(
+        &self,
+        offset: usize,
+        expected: &[u8],
+        replacement: &[u8],
+        previous: &mut [u8],
+    ) -> Option<()>;
+
+    /// Reads a NUL-terminated C string starting at `offset`.
+    fn read_cstring(&self, offset: usize) -> Option<Vec<u8>>;
+
+    /// Flushes dirty pages covering `[offset, offset + len)` to durable storage (`msync` /
+    /// `FlushViewOfFile`).
+    ///
+    /// # Errors
+    /// Returns an I/O error if the operating system fails to flush the mapping.
+    fn sync(&self, offset: usize, len: usize) -> std::io::Result<()>;
+
+    /// Reports whether the pages covering `[offset, offset + len)` are resident in physical memory.
+    fn is_loaded(&self, offset: usize, len: usize) -> bool;
+
+    /// Advises the operating system about expected access to `[offset, offset + len)`.
+    fn advise(&self, offset: usize, len: usize, will_need: bool);
+}
+
 /// Backing storage for a single VM-managed native memory allocation.
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
-struct ManagedBuffer {
-    blocks: Box<[PageBlock]>,
-    len: usize,
+enum ManagedBuffer {
+    Heap {
+        blocks: Box<[PageBlock]>,
+        len: usize,
+    },
+    External(Box<dyn NativeBacking>),
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -93,128 +160,165 @@ impl ManagedBuffer {
         blocks.resize_with(page_count, PageBlock::zeroed);
         let blocks = blocks.into_boxed_slice();
         let address = i64::try_from(blocks.as_ptr().expose_provenance()).ok()?;
-        Some((address, Self { blocks, len }))
+        Some((address, Self::Heap { blocks, len }))
+    }
+
+    fn is_external(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
+
+    fn external(&self) -> Option<&dyn NativeBacking> {
+        match self {
+            Self::External(backing) => Some(backing.as_ref()),
+            Self::Heap { .. } => None,
+        }
     }
 
     fn len(&self) -> usize {
-        self.len
+        match self {
+            Self::Heap { len, .. } => *len,
+            Self::External(backing) => backing.len(),
+        }
     }
 
     fn backing_len(&self) -> usize {
-        self.blocks.len().saturating_mul(PAGE_SIZE)
+        match self {
+            Self::Heap { blocks, .. } => blocks.len().saturating_mul(PAGE_SIZE),
+            Self::External(backing) => backing.backing_len(),
+        }
+    }
+
+    fn host_ptr(&self) -> *const u8 {
+        match self {
+            Self::Heap { blocks, .. } => blocks.as_ptr().cast::<u8>(),
+            Self::External(backing) => backing.host_ptr(),
+        }
     }
 
     fn copy_to(&self, offset: usize, dst: &mut [u8]) -> Option<()> {
-        let end = offset.checked_add(dst.len())?;
-        if end > self.len {
-            return None;
+        match self {
+            Self::External(backing) => backing.copy_to(offset, dst),
+            Self::Heap { blocks, len } => {
+                let end = offset.checked_add(dst.len())?;
+                if end > *len {
+                    return None;
+                }
+                let mut pos = offset;
+                let mut written = 0;
+                while written < dst.len() {
+                    let page = pos / PAGE_SIZE;
+                    let page_off = pos % PAGE_SIZE;
+                    let word_idx = page_off / 8;
+                    let lane = page_off % 8;
+                    let chunk = (8 - lane).min(dst.len() - written);
+                    let word = blocks.get(page)?.0.get(word_idx)?.load(Ordering::Relaxed);
+                    let word_bytes = word.to_ne_bytes();
+                    let src_slice = word_bytes.get(lane..lane + chunk)?;
+                    let dst_slice = dst.get_mut(written..written + chunk)?;
+                    dst_slice.copy_from_slice(src_slice);
+                    pos += chunk;
+                    written += chunk;
+                }
+                Some(())
+            }
         }
-        let mut pos = offset;
-        let mut written = 0;
-        while written < dst.len() {
-            let page = pos / PAGE_SIZE;
-            let page_off = pos % PAGE_SIZE;
-            let word_idx = page_off / 8;
-            let lane = page_off % 8;
-            let chunk = (8 - lane).min(dst.len() - written);
-            let word = self
-                .blocks
-                .get(page)?
-                .0
-                .get(word_idx)?
-                .load(Ordering::Relaxed);
-            let word_bytes = word.to_ne_bytes();
-            let src_slice = word_bytes.get(lane..lane + chunk)?;
-            let dst_slice = dst.get_mut(written..written + chunk)?;
-            dst_slice.copy_from_slice(src_slice);
-            pos += chunk;
-            written += chunk;
-        }
-        Some(())
     }
 
     fn copy_from(&self, offset: usize, src: &[u8]) -> Option<()> {
-        let end = offset.checked_add(src.len())?;
-        if end > self.len {
-            return None;
-        }
-        let mut pos = offset;
-        let mut read = 0;
-        while read < src.len() {
-            let page = pos / PAGE_SIZE;
-            let page_off = pos % PAGE_SIZE;
-            let word_idx = page_off / 8;
-            let lane = page_off % 8;
-            let chunk = (8 - lane).min(src.len() - read);
-            let atom = self.blocks.get(page)?.0.get(word_idx)?;
-            let src_slice = src.get(read..read + chunk)?;
-            if lane == 0 && chunk == 8 {
-                let word = <[u8; 8]>::try_from(src_slice).ok()?;
-                atom.store(u64::from_ne_bytes(word), Ordering::Relaxed);
-            } else {
-                // Use a CAS loop for partial-word updates so concurrent hardware atomic CAS
-                // on adjacent lanes in the same 64-bit word cannot be clobbered.
-                let mut cur = atom.load(Ordering::Relaxed);
-                loop {
-                    let mut bytes = cur.to_ne_bytes();
-                    let dst_slice = bytes.get_mut(lane..lane + chunk)?;
-                    dst_slice.copy_from_slice(src_slice);
-                    let next = u64::from_ne_bytes(bytes);
-                    match atom.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(observed) => cur = observed,
-                    }
+        match self {
+            Self::External(backing) => backing.copy_from(offset, src),
+            Self::Heap { blocks, len } => {
+                let end = offset.checked_add(src.len())?;
+                if end > *len {
+                    return None;
                 }
+                let mut pos = offset;
+                let mut read = 0;
+                while read < src.len() {
+                    let page = pos / PAGE_SIZE;
+                    let page_off = pos % PAGE_SIZE;
+                    let word_idx = page_off / 8;
+                    let lane = page_off % 8;
+                    let chunk = (8 - lane).min(src.len() - read);
+                    let atom = blocks.get(page)?.0.get(word_idx)?;
+                    let src_slice = src.get(read..read + chunk)?;
+                    if lane == 0 && chunk == 8 {
+                        let word = <[u8; 8]>::try_from(src_slice).ok()?;
+                        atom.store(u64::from_ne_bytes(word), Ordering::Relaxed);
+                    } else {
+                        // Use a CAS loop for partial-word updates so concurrent hardware atomic CAS
+                        // on adjacent lanes in the same 64-bit word cannot be clobbered.
+                        let mut cur = atom.load(Ordering::Relaxed);
+                        loop {
+                            let mut bytes = cur.to_ne_bytes();
+                            let dst_slice = bytes.get_mut(lane..lane + chunk)?;
+                            dst_slice.copy_from_slice(src_slice);
+                            let next = u64::from_ne_bytes(bytes);
+                            match atom.compare_exchange_weak(
+                                cur,
+                                next,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                    }
+                    pos += chunk;
+                    read += chunk;
+                }
+                Some(())
             }
-            pos += chunk;
-            read += chunk;
         }
-        Some(())
     }
 
     fn fill(&self, offset: usize, len: usize, value: u8) -> Option<()> {
-        let end = offset.checked_add(len)?;
-        if end > self.len {
-            return None;
-        }
-        let fill_word = u64::from_ne_bytes([value; 8]);
-        let mut pos = offset;
-        let mut remaining = len;
-        while remaining > 0 {
-            let page = pos / PAGE_SIZE;
-            let page_off = pos % PAGE_SIZE;
-            let word_idx = page_off / 8;
-            let lane = page_off % 8;
-            let chunk = (8 - lane).min(remaining);
-            let atom = self.blocks.get(page)?.0.get(word_idx)?;
-            if lane == 0 && chunk == 8 {
-                atom.store(fill_word, Ordering::Relaxed);
-            } else {
-                let mut cur = atom.load(Ordering::Relaxed);
-                loop {
-                    let mut bytes = cur.to_ne_bytes();
-                    bytes.get_mut(lane..lane + chunk)?.fill(value);
-                    let next = u64::from_ne_bytes(bytes);
-                    match atom.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => break,
-                        Err(observed) => cur = observed,
-                    }
+        match self {
+            Self::External(backing) => backing.fill(offset, len, value),
+            Self::Heap {
+                blocks,
+                len: total_len,
+            } => {
+                let end = offset.checked_add(len)?;
+                if end > *total_len {
+                    return None;
                 }
+                let fill_word = u64::from_ne_bytes([value; 8]);
+                let mut pos = offset;
+                let mut remaining = len;
+                while remaining > 0 {
+                    let page = pos / PAGE_SIZE;
+                    let page_off = pos % PAGE_SIZE;
+                    let word_idx = page_off / 8;
+                    let lane = page_off % 8;
+                    let chunk = (8 - lane).min(remaining);
+                    let atom = blocks.get(page)?.0.get(word_idx)?;
+                    if lane == 0 && chunk == 8 {
+                        atom.store(fill_word, Ordering::Relaxed);
+                    } else {
+                        let mut cur = atom.load(Ordering::Relaxed);
+                        loop {
+                            let mut bytes = cur.to_ne_bytes();
+                            bytes.get_mut(lane..lane + chunk)?.fill(value);
+                            let next = u64::from_ne_bytes(bytes);
+                            match atom.compare_exchange_weak(
+                                cur,
+                                next,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                    }
+                    pos += chunk;
+                    remaining -= chunk;
+                }
+                Some(())
             }
-            pos += chunk;
-            remaining -= chunk;
         }
-        Some(())
     }
 
     fn read_with<F, R>(&self, offset: usize, len: usize, f: F) -> Option<R>
@@ -222,7 +326,7 @@ impl ManagedBuffer {
         F: FnOnce(&[u8]) -> R,
     {
         let end = offset.checked_add(len)?;
-        if end > self.len {
+        if end > self.len() {
             return None;
         }
         if len == 0 {
@@ -242,47 +346,59 @@ impl ManagedBuffer {
     }
 
     /// Lock-free hardware atomic compare-and-exchange for naturally aligned 1/2/4/8-byte values
-    /// inside a single `PageBlock` word, linearizable with concurrent C/FFI hardware atomics.
+    /// inside a single `PageBlock` word or external mapping, linearizable with concurrent C/FFI
+    /// hardware atomics.
     fn compare_exchange_atomic<const N: usize>(
         &self,
         offset: usize,
         expected: [u8; N],
         replacement: [u8; N],
     ) -> Option<[u8; N]> {
-        let end = offset.checked_add(N)?;
-        if end > self.len || !matches!(N, 1 | 2 | 4 | 8) || !offset.is_multiple_of(N) {
-            return None;
-        }
-        let page = offset / PAGE_SIZE;
-        let page_off = offset % PAGE_SIZE;
-        let word_idx = page_off / 8;
-        let lane = page_off % 8;
-        let atom = self.blocks.get(page)?.0.get(word_idx)?;
-        if N == 8 {
-            let exp_bytes = <[u8; 8]>::try_from(expected.as_slice()).ok()?;
-            let rep_bytes = <[u8; 8]>::try_from(replacement.as_slice()).ok()?;
-            let exp = u64::from_ne_bytes(exp_bytes);
-            let rep = u64::from_ne_bytes(rep_bytes);
-            let prev = atom
-                .compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst)
-                .unwrap_or_else(|observed| observed);
-            let mut out = [0u8; N];
-            out.copy_from_slice(&prev.to_ne_bytes());
-            return Some(out);
-        }
-        let mut cur = atom.load(Ordering::SeqCst);
-        loop {
-            let mut bytes = cur.to_ne_bytes();
-            let mut old = [0u8; N];
-            old.copy_from_slice(bytes.get(lane..lane + N)?);
-            if old != expected {
-                return Some(old);
+        match self {
+            Self::External(backing) => {
+                let mut previous = [0u8; N];
+                backing
+                    .compare_exchange_atomic(offset, &expected, &replacement, &mut previous)
+                    .map(|()| previous)
             }
-            bytes.get_mut(lane..lane + N)?.copy_from_slice(&replacement);
-            let next = u64::from_ne_bytes(bytes);
-            match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(old),
-                Err(observed) => cur = observed,
+            Self::Heap { blocks, len } => {
+                let end = offset.checked_add(N)?;
+                if end > *len || !matches!(N, 1 | 2 | 4 | 8) || !offset.is_multiple_of(N) {
+                    return None;
+                }
+                let page = offset / PAGE_SIZE;
+                let page_off = offset % PAGE_SIZE;
+                let word_idx = page_off / 8;
+                let lane = page_off % 8;
+                let atom = blocks.get(page)?.0.get(word_idx)?;
+                if N == 8 {
+                    let exp_bytes = <[u8; 8]>::try_from(expected.as_slice()).ok()?;
+                    let rep_bytes = <[u8; 8]>::try_from(replacement.as_slice()).ok()?;
+                    let exp = u64::from_ne_bytes(exp_bytes);
+                    let rep = u64::from_ne_bytes(rep_bytes);
+                    let prev = atom
+                        .compare_exchange(exp, rep, Ordering::SeqCst, Ordering::SeqCst)
+                        .unwrap_or_else(|observed| observed);
+                    let mut out = [0u8; N];
+                    out.copy_from_slice(&prev.to_ne_bytes());
+                    return Some(out);
+                }
+                let mut cur = atom.load(Ordering::SeqCst);
+                loop {
+                    let mut bytes = cur.to_ne_bytes();
+                    let mut old = [0u8; N];
+                    old.copy_from_slice(bytes.get(lane..lane + N)?);
+                    if old != expected {
+                        return Some(old);
+                    }
+                    bytes.get_mut(lane..lane + N)?.copy_from_slice(&replacement);
+                    let next = u64::from_ne_bytes(bytes);
+                    match atom.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+                    {
+                        Ok(_) => return Some(old),
+                        Err(observed) => cur = observed,
+                    }
+                }
             }
         }
     }
@@ -302,37 +418,37 @@ impl ManagedBuffer {
     }
 
     fn read_cstring(&self, offset: usize) -> Option<Vec<u8>> {
-        if offset > self.len {
-            return None;
-        }
-        let mut result = Vec::new();
-        let mut pos = offset;
-        while pos < self.len {
-            let page = pos / PAGE_SIZE;
-            let page_off = pos % PAGE_SIZE;
-            let word_idx = page_off / 8;
-            let lane = page_off % 8;
-            let remaining = self.len - pos;
-            let chunk_len = (8 - lane).min(remaining);
-            let word = self
-                .blocks
-                .get(page)?
-                .0
-                .get(word_idx)?
-                .load(Ordering::Relaxed);
-            let word_bytes = word.to_ne_bytes();
-            let slice = word_bytes.get(lane..lane + chunk_len)?;
-            if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
-                let tail = slice.get(..nul_pos)?;
-                result.try_reserve_exact(tail.len()).ok()?;
-                result.extend_from_slice(tail);
-                return Some(result);
+        match self {
+            Self::External(backing) => backing.read_cstring(offset),
+            Self::Heap { blocks, len } => {
+                if offset > *len {
+                    return None;
+                }
+                let mut result = Vec::new();
+                let mut pos = offset;
+                while pos < *len {
+                    let page = pos / PAGE_SIZE;
+                    let page_off = pos % PAGE_SIZE;
+                    let word_idx = page_off / 8;
+                    let lane = page_off % 8;
+                    let remaining = *len - pos;
+                    let chunk_len = (8 - lane).min(remaining);
+                    let word = blocks.get(page)?.0.get(word_idx)?.load(Ordering::Relaxed);
+                    let word_bytes = word.to_ne_bytes();
+                    let slice = word_bytes.get(lane..lane + chunk_len)?;
+                    if let Some(nul_pos) = slice.iter().position(|&b| b == 0) {
+                        let tail = slice.get(..nul_pos)?;
+                        result.try_reserve_exact(tail.len()).ok()?;
+                        result.extend_from_slice(tail);
+                        return Some(result);
+                    }
+                    result.try_reserve(slice.len()).ok()?;
+                    result.extend_from_slice(slice);
+                    pos += chunk_len;
+                }
+                Some(result)
             }
-            result.try_reserve(slice.len()).ok()?;
-            result.extend_from_slice(slice);
-            pos += chunk_len;
         }
-        Some(result)
     }
 }
 
@@ -751,22 +867,103 @@ impl NativeMemory {
         Some(new_address)
     }
 
+    /// Registers an external host memory backing (such as an OS `mmap` / `MapViewOfFile` mapping)
+    /// and returns its base address.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn register_backing(&self, backing: Box<dyn NativeBacking>) -> Option<i64> {
+        let address = backing.base_address();
+        if address <= 0 {
+            return None;
+        }
+        let mut memory = self.memory.write();
+        memory.insert(address, RwLock::new(ManagedBuffer::External(backing)));
+        Some(address)
+    }
+
+    /// Returns `true` if `address` is the base address of a registered external backing.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn is_external_backing(&self, address: i64) -> bool {
+        let guard = self.memory.read();
+        guard
+            .get(&address)
+            .is_some_and(|buf_lock| buf_lock.read().is_external())
+    }
+
+    /// Flushes dirty pages in `[address, address + len)` when backed by an external OS mapping.
+    ///
+    /// Returns `None` if `address` does not fall within a registered external backing.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn sync_external(&self, address: i64, len: usize) -> Option<std::io::Result<()>> {
+        let guard = self.memory.read();
+        let (&base, buf_lock) = guard.range(..=address).next_back()?;
+        let offset = offset_from_base(address, base);
+        let buf = buf_lock.read();
+        let backing = buf.external()?;
+        let available = backing.len().checked_sub(offset)?;
+        let clamped_len = len.min(available);
+        Some(backing.sync(offset, clamped_len))
+    }
+
+    /// Queries physical residency (`mincore`) for `[address, address + len)` when backed by an
+    /// external OS mapping.
+    ///
+    /// Returns `None` if `address` does not fall within a registered external backing.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn is_external_loaded(&self, address: i64, len: usize) -> Option<bool> {
+        let guard = self.memory.read();
+        let (&base, buf_lock) = guard.range(..=address).next_back()?;
+        let offset = offset_from_base(address, base);
+        let buf = buf_lock.read();
+        let backing = buf.external()?;
+        let available = backing.len().checked_sub(offset)?;
+        let clamped_len = len.min(available);
+        Some(backing.is_loaded(offset, clamped_len))
+    }
+
+    /// Advises the OS on upcoming access for `[address, address + len)` when backed by an external
+    /// OS mapping. Returns `true` if handled by an external backing.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn advise_external(&self, address: i64, len: usize, will_need: bool) -> bool {
+        let guard = self.memory.read();
+        let Some((&base, buf_lock)) = guard.range(..=address).next_back() else {
+            return false;
+        };
+        let offset = offset_from_base(address, base);
+        let buf = buf_lock.read();
+        let Some(backing) = buf.external() else {
+            return false;
+        };
+        let Some(available) = backing.len().checked_sub(offset) else {
+            return false;
+        };
+        let clamped_len = len.min(available);
+        backing.advise(offset, clamped_len, will_need);
+        true
+    }
+
     /// Frees the memory at the given address and records a tombstone range so subsequent accesses
     /// fail instead of falling through to raw host memory.
     ///
-    /// On native targets, the freed backing pages are held in a bounded quarantine while their
+    /// On native targets, freed heap backing pages are held in a bounded quarantine while their
     /// tombstone exists so the host allocator cannot hand out those addresses to unrelated
-    /// allocations. Evicted buffers are dropped only after their tombstones are removed and locks
-    /// are released.
+    /// allocations. External OS mappings are released immediately on removal so OS resources and
+    /// Windows file handles are not held open after `unmap0`.
     pub fn free(&self, address: i64) {
         #[cfg(not(target_family = "wasm"))]
         let evicted = {
             let mut memory = self.memory.write();
             if let Some(buf_lock) = memory.remove(&address) {
-                let backing_len = buf_lock.read().backing_len();
-                self.freed
-                    .write()
-                    .insert_quarantined(address, backing_len, buf_lock)
+                let is_external = buf_lock.read().is_external();
+                if is_external {
+                    vec![buf_lock]
+                } else {
+                    let backing_len = buf_lock.read().backing_len();
+                    self.freed
+                        .write()
+                        .insert_quarantined(address, backing_len, buf_lock)
+                }
             } else {
                 Vec::new()
             }
@@ -940,7 +1137,9 @@ impl NativeMemory {
             let start = offset_from_base(address, base);
             #[cfg(not(target_family = "wasm"))]
             {
-                if matches!(N, 1 | 2 | 4 | 8) && start.is_multiple_of(N) {
+                let host_aligned =
+                    usize::try_from(address).is_ok_and(|addr| addr.is_multiple_of(N));
+                if matches!(N, 1 | 2 | 4 | 8) && host_aligned {
                     let buf = buf_lock.read();
                     if let Some(prev) = buf.compare_exchange_atomic(start, expected, replacement) {
                         return NativeAccessResult::Managed(prev);
@@ -1202,7 +1401,7 @@ impl NativeMemory {
         if end > buf.len() {
             return None;
         }
-        let ptr = buf.blocks.as_ptr().cast::<u8>().wrapping_add(offset);
+        let ptr = buf.host_ptr().wrapping_add(offset);
         Some(f(ptr, len))
     }
 }
