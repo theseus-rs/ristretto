@@ -9,11 +9,12 @@ use std::sync::Arc;
     "com/sun/media/sound/Platform.nGetExtraLibraries()Ljava/lang/String;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn n_get_extra_libraries<T: ristretto_types::Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn n_get_extra_libraries<T: ristretto_types::Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::Object(None)))
+    // Java 8 tokenizes this list even when no additional libraries are required.
+    Ok(Some(thread.intern_string("").await?))
 }
 
 #[intrinsic_method(
@@ -54,8 +55,8 @@ mod tests {
     #[tokio::test]
     async fn test_n_get_extra_libraries() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = n_get_extra_libraries(thread, Parameters::default())?;
-        assert_eq!(result, Some(Value::Object(None)));
+        let result = n_get_extra_libraries(thread, Parameters::default()).await?;
+        assert_eq!(result.expect("library list").as_string()?.as_str(), "");
         Ok(())
     }
 

@@ -614,7 +614,8 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "unpack"
             | "w2k_lsa_auth"
             | "zip"
-    ) || (FFM_SUPPORTED && stem == "fallbackLinker")
+    ) || (cfg!(feature = "audio") && stem == "jsound")
+        || (FFM_SUPPORTED && stem == "fallbackLinker")
 }
 
 #[cfg(test)]
@@ -860,6 +861,22 @@ mod tests {
             "libmanagement_ext.so.1",
         ] {
             assert!(!is_intrinsic_native_library(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn test_jsound_library_requires_audio_feature() {
+        for path in [
+            "jsound",
+            "libjsound.so",
+            "libjsound.dylib",
+            r"C:\Java\bin\jsound.dll",
+        ] {
+            assert_eq!(
+                is_intrinsic_native_library(path),
+                cfg!(feature = "audio"),
+                "{path}"
+            );
         }
     }
 

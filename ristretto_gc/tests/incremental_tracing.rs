@@ -282,6 +282,9 @@ fn parallel_preparing_dirty_cards_and_large_ref_array_slicing_under_four_workers
 
     stop.store(true, Ordering::Relaxed);
     assert!(mutator.join().is_ok(), "mutator thread panicked");
+    // A collection requested by the mutator can still be sweeping. Join the GC
+    // workers before comparing exact heap counters with the object-start bitmaps.
+    gc.stop()?;
 
     for idx in 0..arr_len {
         let child = read_ref_slot(arr, 16 + idx * size_of::<HeapRef>());
@@ -295,6 +298,5 @@ fn parallel_preparing_dirty_cards_and_large_ref_array_slicing_under_four_workers
     gc.verify_heap()?;
     gc.unroot_flat_header(arr_slot, arr);
     drop(rust_vec);
-    gc.stop()?;
     Ok(())
 }
