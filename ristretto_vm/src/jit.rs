@@ -666,19 +666,23 @@ impl Compiler {
         // `-Xbatch`), so cold bootstrap stays fast and Tokio shutdown/halt can cancel idle daemon
         // tasks cleanly instead of trapping them inside `block_in_place`.
         // Eagerly compile `VectorSupport` intrinsics so 128-bit Cranelift SIMD kicks in immediately.
+        let has_loop = ristretto_jit::fast::FastCompiler::has_loop(method.definition());
         let eager = name == "jdk/internal/vm/vector/VectorSupport"
             || (!is_jdk
                 && method_name != "<clinit>"
-                && (!self.batch_compilation_enabled
-                    || matches!(method_name, "main" | "run")
-                    || ristretto_jit::fast::FastCompiler::has_loop(method.definition())));
+                && (!self.batch_compilation_enabled || has_loop));
         if !eager {
+            let threshold = if is_jdk {
+                if has_loop { 32 } else { 128 }
+            } else {
+                16
+            };
             let count = self
                 .fast_invocations
                 .entry(key)
                 .or_insert_with(|| std::sync::atomic::AtomicU32::new(0))
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if count < 15 {
+            if count + 1 < threshold {
                 return None;
             }
         }

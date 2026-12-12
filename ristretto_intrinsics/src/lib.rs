@@ -33,9 +33,9 @@ pub mod apple;
 mod async_fs;
 mod bounds;
 mod registry;
-pub use registry::register;
 #[doc(hidden)]
 pub use registry::signatures_for_os;
+pub use registry::{register, static_entries};
 /// Methods from the COM-related packages
 pub mod com;
 /// Bridge for VM-managed native memory and foreign host pointers

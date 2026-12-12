@@ -45,7 +45,13 @@ python3 benchmarks/standard/run_openjdk_comparison.py \
   --heap-mib 256 --workers 2 --warmup 5 --measured 5 \
   --out-json benchmarks/standard/results/execution_profile.json
 
-# 6. Regenerate SVG graphs & PERFORMANCE.md from recorded JSON
+# 6. Run Cold Startup & First-Iteration Latency Benchmarks
+python3 benchmarks/standard/run_startup_benchmarks.py \
+  --jdk /path/to/jdk-25 --wasmtime /path/to/wasmtime --repeats 5 \
+  --out-json benchmarks/standard/results/startup_results.json \
+  --out-svg benchmarks/standard/results/graphs/startup_comparison.svg
+
+# 7. Regenerate SVG graphs & PERFORMANCE.md from recorded JSON
 python3 benchmarks/standard/plot_openjdk_comparison.py benchmarks/standard/results/native_results.json --output benchmarks/standard/results/graphs
 python3 benchmarks/standard/plot_openjdk_comparison.py benchmarks/standard/results/wasi_results.json --output benchmarks/standard/results/graphs --prefix wasi_
 python3 benchmarks/standard/render_performance_md.py \

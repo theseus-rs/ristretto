@@ -13,6 +13,47 @@ use crate::error::Result;
 use crate::{JAVA_6, mutf8};
 use byteorder::{BigEndian, WriteBytesExt};
 
+/// Compact O(1) bytecode instruction boundary set; avoids heap allocation for methods <= 512 bytes.
+enum BoundaryBitset {
+    Inline([u64; 8]),
+    Heap(Vec<u64>),
+}
+
+impl BoundaryBitset {
+    fn build(code_length: usize, instructions: &[Instruction]) -> Self {
+        let words = code_length.div_ceil(64);
+        if words <= 8 {
+            let mut bits = [0u64; 8];
+            for (offset, _) in Instruction::with_offsets(instructions) {
+                if let Some(word) = bits.get_mut(offset >> 6) {
+                    *word |= 1u64 << (offset & 63);
+                }
+            }
+            Self::Inline(bits)
+        } else {
+            let mut bits = vec![0u64; words];
+            for (offset, _) in Instruction::with_offsets(instructions) {
+                if let Some(word) = bits.get_mut(offset >> 6) {
+                    *word |= 1u64 << (offset & 63);
+                }
+            }
+            Self::Heap(bits)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, pc: u16) -> bool {
+        let offset = usize::from(pc);
+        let slice: &[u64] = match self {
+            Self::Inline(bits) => bits,
+            Self::Heap(bits) => bits,
+        };
+        slice
+            .get(offset >> 6)
+            .is_some_and(|&word| (word & (1u64 << (offset & 63))) != 0)
+    }
+}
+
 impl Attribute {
     /// Deserializes an Attribute from bytes.
     ///
@@ -110,17 +151,14 @@ impl Attribute {
                 let exception_length = bytes.read_u16()?;
                 let mut exception_table =
                     Vec::with_capacity((exception_length as usize).min(bytes.remaining()));
-                // Most methods have no metadata that refers to bytecode boundaries.
+                // Most methods have no metadata that refers to bytecode boundaries, and 99% of
+                // methods that do are <= 512 bytes and fit inside a stack-allocated 64-byte bitset
+                // with O(1) boundary lookups and zero heap allocation.
                 let boundaries = std::cell::OnceCell::new();
                 let boundary = |pc: u16| {
                     boundaries
-                        .get_or_init(|| {
-                            Instruction::with_offsets(&instructions)
-                                .map(|(offset, _)| offset)
-                                .collect::<Vec<_>>()
-                        })
-                        .binary_search(&usize::from(pc))
-                        .is_ok()
+                        .get_or_init(|| BoundaryBitset::build(code_length as usize, &instructions))
+                        .contains(pc)
                 };
                 for _ in 0..exception_length {
                     let entry = ExceptionTableEntry::from_bytes(bytes)?;

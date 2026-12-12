@@ -4,6 +4,15 @@ use ristretto_classloader::Value;
 use ristretto_types::{IntrinsicMetadata, IntrinsicMethod, IntrinsicRegistry, Parameters, Result};
 use std::sync::Arc;
 
+pub(crate) const ENTRIES: &[(&str, IntrinsicMethod)] = &[
+    (
+        "GcTelemetry.beginMeasurement()J",
+        IntrinsicMethod::Sync(begin),
+    ),
+    ("GcTelemetry.endMeasurement()J", IntrinsicMethod::Sync(end)),
+];
+
+#[allow(dead_code)]
 pub(crate) fn register(registry: &mut IntrinsicRegistry<Thread>) -> Result<()> {
     static BEGIN: IntrinsicMetadata = IntrinsicMetadata {
         signature: "GcTelemetry.beginMeasurement()J",
