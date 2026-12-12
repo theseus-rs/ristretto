@@ -79,6 +79,9 @@ pub struct MutatorSlot {
     pub satb_buffer: Mutex<Vec<*mut ObjectHeader>>,
     /// Per-mutator TLAB owned by this slot (also safely retirable by collector while DETACHED).
     pub(crate) tlab: Mutex<Option<Tlab>>,
+    /// Monotonic counter incremented whenever Rust code or a GC handshake modifies `self.tlab`,
+    /// letting synchronous Fast-JIT helpers skip `jit_tlab_sync_in` without locking when untouched.
+    pub(crate) tlab_epoch: AtomicU64,
     /// Saved TLAB block pointer if the mutator currently holds an Immix block.
     pub active_tlab_block: AtomicPtr<crate::arena::BlockHeader>,
     /// Pending un-flushed TLAB byte count for statistics/pacing.
@@ -131,6 +134,7 @@ impl MutatorSlot {
             handles: HandleStorage::new(),
             satb_buffer: Mutex::new(Vec::with_capacity(SATB_BUFFER_CAP)),
             tlab: Mutex::new(None),
+            tlab_epoch: AtomicU64::new(0),
             active_tlab_block: AtomicPtr::new(std::ptr::null_mut()),
             pending_alloc_bytes: AtomicUsize::new(0),
             pending_alloc_objects: AtomicUsize::new(0),
@@ -609,6 +613,7 @@ impl HandshakeCoordinator {
             && let Ok(mut guard) = current.tlab.try_lock()
             && let Some(tlab) = guard.as_mut()
         {
+            crate::tlab::flush_pending_jit_tlab_into(tlab, current);
             tlab.retire_block(collector, current);
         }
     }
@@ -700,7 +705,9 @@ impl HandshakeCoordinator {
             if let Ok(mut guard) = current.tlab.try_lock()
                 && let Some(tlab) = guard.as_mut()
             {
+                crate::tlab::flush_pending_jit_tlab_into(tlab, current);
                 tlab.alloc_mark_word = alloc_mark_word;
+                current.tlab_epoch.fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             current.acknowledge_self_with_epoch_recorded(
@@ -741,6 +748,7 @@ impl HandshakeCoordinator {
                         && let Some(tlab) = guard.as_mut()
                     {
                         tlab.alloc_mark_word = alloc_mark_word;
+                        slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
                     }
                     if slot.acked_epoch.load(Ordering::Acquire) < target_epoch {
                         // SAFETY: we exclusively hold `MUTATOR_SCANNING` on a detached slot.
@@ -775,6 +783,7 @@ impl HandshakeCoordinator {
                                 && let Some(tlab) = guard.as_mut()
                             {
                                 tlab.alloc_mark_word = alloc_mark_word;
+                                slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
                             }
                             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
                             let _stall = pause_recorder.map(|recorder| {

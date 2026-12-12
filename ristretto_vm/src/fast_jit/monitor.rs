@@ -1,17 +1,59 @@
 use super::exceptions::record_error;
-use super::{arc_owner_from_ptr, ctx_and_vm, guard_ffi, run_async_gc_safe};
+use super::{FastVmContext, arc_owner_from_ptr, ctx_and_vm, guard_ffi, run_async_gc_safe};
 use crate::Error::InternalError;
 use crate::JavaError::NullPointerException;
 use crate::JavaObject;
 use ristretto_classloader::{GcObject, Value};
+use ristretto_gc::header::{LOCK_MASK, THIN_LOCK_BIT};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::FastJitContext;
+use std::sync::atomic::Ordering;
 
-/// Fast-path `monitorenter` / instance `ACC_SYNCHRONIZED` helper.
+/// Inflates the current thread's single active thin lock (if any) into `vm.monitor_registry()`
+/// and `thread.explicit_monitors`, then publishes `INFLATED_LOCK_BIT` in `ObjectHeader::mark_word`.
 ///
-/// Uncontended and re-entrant monitor acquisitions complete synchronously via
-/// [`crate::Thread::try_enter_monitor`] without detaching from GC or touching Tokio; only
-/// contended monitors fall back to [`run_async_gc_safe`] so blocked threads never stall GC.
+/// Must be called before leaving JIT into `run_async_gc_safe`, before exiting `execute_fast`, and
+/// before acquiring a second/static/inflated monitor on the same thread so `wait`/`notify`/
+/// `holdsLock`/interpreter/contending threads always observe a consistent heavy monitor.
+#[inline]
+pub(super) fn inflate_current_thread_thin_lock(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+) {
+    let raw_obj = jit_ctx.thin_lock_obj;
+    if raw_obj == 0 {
+        return;
+    }
+    inflate_current_thread_thin_lock_cold(jit_ctx, vm_ctx, raw_obj);
+}
+
+#[cold]
+fn inflate_current_thread_thin_lock_cold(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    raw_obj: u64,
+) {
+    let depth = jit_ctx.thin_lock_depth.max(1);
+    jit_ctx.thin_lock_obj = 0;
+    jit_ctx.thin_lock_depth = 0;
+    let ptr = raw_obj as usize as *mut ObjectHeader;
+    let obj_gc = GcObject::from_live_header_rooted(vm_ctx.gc, ptr);
+    if let Err(err) = vm_ctx
+        .thread
+        .acquire_inflated_monitor_for_thin_lock(&obj_gc, depth)
+    {
+        tracing::error!("failed to inflate active thin lock: {err}");
+    }
+    // Publish `INFLATED_LOCK_BIT` AFTER `monitor` is already owned `depth` times by this thread,
+    // waking any contending thread spinning in `enter_monitor` to block cleanly on `Monitor`.
+    obj_gc.mark_monitor_inflated();
+}
+
+/// Fast-path `monitorenter` / instance `ACC_SYNCHRONIZED` slow helper.
+///
+/// Retries uncontended thin-lock acquisition if the JIT CAS lost only to a concurrent GC header
+/// update; otherwise inflates any active thin lock and falls back to synchronous
+/// [`crate::Thread::try_enter_monitor`] and async [`crate::Thread::enter_monitor`].
 pub(super) extern "C" fn jit_fast_monitorenter(ctx: *mut FastJitContext, bci: i32, obj: i64) {
     guard_ffi(
         ctx,
@@ -20,6 +62,39 @@ pub(super) extern "C" fn jit_fast_monitorenter(ctx: *mut FastJitContext, bci: i3
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let ptr = obj as usize as *mut ObjectHeader;
+            if ptr.is_null() {
+                record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
+                return;
+            }
+
+            // If this thread's thin-lock slot is free, retry thin CAS while the header is still
+            // unlocked (`00`) so a concurrent GC mark/age flip never forces unnecessary inflation.
+            if jit_ctx.thin_lock_obj == 0 {
+                // SAFETY: `ptr` is non-null and rooted by the caller's ShadowFrame.
+                let mw = unsafe { &(*ptr).mark_word };
+                let mut word = mw.load(Ordering::Acquire);
+                while (word & LOCK_MASK) == 0 {
+                    let desired = word | THIN_LOCK_BIT;
+                    match mw.compare_exchange_weak(
+                        word,
+                        desired,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            jit_ctx.thin_lock_obj = ptr as usize as u64;
+                            jit_ctx.thin_lock_depth = 1;
+                            return;
+                        }
+                        Err(observed) => word = observed,
+                    }
+                }
+            } else {
+                // Nested lock (distinct object or depth overflow): inflate our active thin lock
+                // first so both monitors live uniformly in `explicit_monitors`.
+                inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+            }
+
             let Some(obj_gc) = GcObject::from_heap_ref_rooted(vm_ctx.gc, HeapRef(ptr)) else {
                 record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
                 return;
@@ -56,6 +131,9 @@ pub(super) extern "C" fn jit_fast_monitorenter_static(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            // Inflate any active thin lock first in case the caller previously thin-locked this
+            // exact `Class` mirror (`synchronized(Foo.class)` -> `Foo.staticSync()`).
+            inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by `FastIcTable`.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let class = owner.class.clone();
@@ -111,8 +189,9 @@ pub(super) extern "C" fn jit_fast_monitorenter_static(
 
 /// Fast-path `monitorexit` / `ACC_SYNCHRONIZED` exit helper.
 ///
-/// Always completes synchronously via [`crate::Thread::exit_monitor`]. On
-/// `IllegalMonitorStateException`, preserves any non-Java host unwind (`HOST_ERROR_SENTINEL`).
+/// Handles contended (`11`) or GC-CAS-retry thin-lock exits directly in `mark_word`, and otherwise
+/// completes synchronously via [`crate::Thread::exit_monitor`]. On `IllegalMonitorStateException`,
+/// preserves any non-Java host unwind (`HOST_ERROR_SENTINEL`).
 pub(super) extern "C" fn jit_fast_monitorexit(ctx: *mut FastJitContext, bci: i32, obj: i64) {
     guard_ffi(
         ctx,
@@ -121,6 +200,40 @@ pub(super) extern "C" fn jit_fast_monitorexit(ctx: *mut FastJitContext, bci: i32
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let ptr = obj as usize as *mut ObjectHeader;
+            if ptr.is_null() {
+                if jit_ctx.pending_exception != FastJitContext::HOST_ERROR_SENTINEL {
+                    record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
+                }
+                return;
+            }
+
+            // Thin-lock exit fallback (concurrent GC header update or contended `11` state):
+            // clear `LOCK_MASK` (`01|11 -> 00`) with Release ordering so any waiting thread can
+            // immediately transition `00 -> 10` and acquire the heavy monitor.
+            if jit_ctx.thin_lock_obj == ptr as usize as u64 {
+                if jit_ctx.thin_lock_depth > 1 {
+                    jit_ctx.thin_lock_depth -= 1;
+                    return;
+                }
+                jit_ctx.thin_lock_obj = 0;
+                jit_ctx.thin_lock_depth = 0;
+                // SAFETY: `ptr` is non-null and rooted while we release its thin lock.
+                let mw = unsafe { &(*ptr).mark_word };
+                let mut word = mw.load(Ordering::Relaxed);
+                loop {
+                    let unlocked = word & !LOCK_MASK;
+                    match mw.compare_exchange_weak(
+                        word,
+                        unlocked,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return,
+                        Err(observed) => word = observed,
+                    }
+                }
+            }
+
             let Some(obj_gc) = GcObject::from_heap_ref_rooted(vm_ctx.gc, HeapRef(ptr)) else {
                 if jit_ctx.pending_exception != FastJitContext::HOST_ERROR_SENTINEL {
                     record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());

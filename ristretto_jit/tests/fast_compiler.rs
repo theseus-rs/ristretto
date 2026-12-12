@@ -21,9 +21,9 @@
 use ristretto_classfile::attributes::{Attribute, Instruction, MaxLocals, MaxStack};
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags};
 use ristretto_jit::fast::{
-    CallIc, CallIcTarget, FastCompiler, FastIcTable, FastJitContext, FlatHeapAbi, IndyIc,
-    InlineCalleeCallback, InlineProvider, MAX_FAST_CALL_DEPTH, PIC_ENTRIES, ResolvedInstanceField,
-    symbols,
+    CallIc, CallIcTarget, FastCompiler, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi,
+    IndyIc, InlineCalleeCallback, InlineProvider, MAX_FAST_CALL_DEPTH, PIC_ENTRIES,
+    ResolvedInstanceField, symbols,
 };
 use ristretto_jit::{CompilationRejection, Result};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
@@ -90,7 +90,7 @@ fn stub_symbols() -> Vec<(&'static str, *const u8)> {
         (symbols::ATHROW, stub_void as *const u8),
         (symbols::EXCEPTION_MATCHES, stub_i32 as *const u8),
         (symbols::TAKE_EXCEPTION, stub_i64 as *const u8),
-        (symbols::NANO_TIME, stub_i64 as *const u8),
+        (symbols::CALL_SYNC_INTRINSIC, stub_i64 as *const u8),
     ]
 }
 
@@ -112,6 +112,9 @@ fn test_jit_context(flag: &u8) -> FastJitContext {
         object_array_type_id: 0,
         call_depth: 0,
         vector_tids: std::ptr::null(),
+        thin_lock_obj: 0,
+        thin_lock_depth: 0,
+        thin_lock_pad: 0,
     }
 }
 
@@ -829,6 +832,13 @@ extern "C" fn test_throw_arith(ctx: *mut FastJitContext, _bci: i32) {
     reason = "tests instance/static ACC_SYNCHRONIZED prologue, normal exit, exception unwind, and enter failure"
 )]
 fn synchronized_method_prologue_epilogue_normal_exception_and_enter_failure() -> Result<()> {
+    #[repr(C, align(16))]
+    struct FakeHeader {
+        mark_word: u64,
+        type_id: u32,
+        aux: u32,
+    }
+
     let mut pool = ConstantPool::default();
     let this_class = pool.add_class("SyncHarness")?;
     let code_index = pool.add_utf8("Code")?;
@@ -906,35 +916,77 @@ fn synchronized_method_prologue_epilogue_normal_exception_and_enter_failure() ->
 
     let zero_flag = 0u8;
     let mut ctx = test_jit_context(&zero_flag);
-    let this_ptr: u64 = 0xABCD_1000;
 
-    // 1. Instance normal return enters & exits with `this`.
+    // 0. Uncontended instance synchronized method takes inline thin-lock fast path (zero FFI calls)
+    //    and releases mark_word + thin_lock_obj cleanly on both normal return and exception unwind.
+    let mut thin_hdr = FakeHeader {
+        mark_word: 0,
+        type_id: 9,
+        aux: 16,
+    };
+    let thin_ptr = std::ptr::from_mut(&mut thin_hdr) as usize as u64;
+    SYNC_ENTER_COUNT.store(0, Ordering::SeqCst);
+    SYNC_EXIT_COUNT.store(0, Ordering::SeqCst);
+    SYNC_FAIL_ENTER.store(0, Ordering::SeqCst);
+    // SAFETY: `thin_hdr` is a valid 16-byte aligned header live across the call.
+    let r_thin = unsafe { inst_fn.call_raw(&raw mut ctx, &[thin_ptr, 4]) };
+    assert_eq!(r_thin as i32, 25);
+    assert_eq!(ctx.pending_exception, 0);
+    assert_eq!(SYNC_ENTER_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(SYNC_EXIT_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(thin_hdr.mark_word, 0);
+    assert_eq!(ctx.thin_lock_obj, 0);
+    assert_eq!(ctx.thin_lock_depth, 0);
+
+    // SAFETY: dividing by 0 triggers `test_throw_arith`, thin-lock epilogue still releases mark_word.
+    let _ = unsafe { inst_fn.call_raw(&raw mut ctx, &[thin_ptr, 0]) };
+    assert_eq!(ctx.pending_exception, 0xCAFE_0000);
+    assert_eq!(SYNC_ENTER_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(SYNC_EXIT_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(thin_hdr.mark_word, 0);
+    assert_eq!(ctx.thin_lock_obj, 0);
+    assert_eq!(ctx.thin_lock_depth, 0);
+    ctx.pending_exception = 0;
+
+    // 1. Inflated instance normal return enters & exits via slow-path helpers with `this`.
+    let mut inflated_hdr = FakeHeader {
+        mark_word: ristretto_jit::fast::header_bits::INFLATED_LOCK_BIT,
+        type_id: 9,
+        aux: 16,
+    };
+    let inflated_ptr = std::ptr::from_mut(&mut inflated_hdr) as usize as u64;
     SYNC_ENTER_COUNT.store(0, Ordering::SeqCst);
     SYNC_EXIT_COUNT.store(0, Ordering::SeqCst);
     SYNC_FAIL_ENTER.store(0, Ordering::SeqCst);
     // SAFETY: valid test context and arguments.
-    let r = unsafe { inst_fn.call_raw(&raw mut ctx, &[this_ptr, 4]) };
+    let r = unsafe { inst_fn.call_raw(&raw mut ctx, &[inflated_ptr, 4]) };
     assert_eq!(r as i32, 25);
     assert_eq!(ctx.pending_exception, 0);
     assert_eq!(SYNC_ENTER_COUNT.load(Ordering::SeqCst), 1);
     assert_eq!(SYNC_EXIT_COUNT.load(Ordering::SeqCst), 1);
-    assert_eq!(SYNC_LAST_EXIT_OBJ.load(Ordering::SeqCst) as u64, this_ptr);
+    assert_eq!(
+        SYNC_LAST_EXIT_OBJ.load(Ordering::SeqCst) as u64,
+        inflated_ptr
+    );
     assert_eq!(ctx.call_depth, 0);
 
     // 2. Instance exception unwind MUST still unlock `this` while preserving pending_exception.
     // SAFETY: dividing by 0 triggers `test_throw_arith`.
-    let _ = unsafe { inst_fn.call_raw(&raw mut ctx, &[this_ptr, 0]) };
+    let _ = unsafe { inst_fn.call_raw(&raw mut ctx, &[inflated_ptr, 0]) };
     assert_eq!(ctx.pending_exception, 0xCAFE_0000);
     assert_eq!(SYNC_ENTER_COUNT.load(Ordering::SeqCst), 2);
     assert_eq!(SYNC_EXIT_COUNT.load(Ordering::SeqCst), 2);
-    assert_eq!(SYNC_LAST_EXIT_OBJ.load(Ordering::SeqCst) as u64, this_ptr);
+    assert_eq!(
+        SYNC_LAST_EXIT_OBJ.load(Ordering::SeqCst) as u64,
+        inflated_ptr
+    );
     assert_eq!(ctx.call_depth, 0);
     ctx.pending_exception = 0;
 
     // 3. Prologue enter failure MUST NOT call monitorexit!
     SYNC_FAIL_ENTER.store(1, Ordering::SeqCst);
     // SAFETY: tests prologue failure path skipping unlock.
-    let _ = unsafe { inst_fn.call_raw(&raw mut ctx, &[this_ptr, 4]) };
+    let _ = unsafe { inst_fn.call_raw(&raw mut ctx, &[inflated_ptr, 4]) };
     assert_eq!(ctx.pending_exception, FastJitContext::HOST_ERROR_SENTINEL);
     assert_eq!(SYNC_ENTER_COUNT.load(Ordering::SeqCst), 3);
     assert_eq!(
@@ -1779,5 +1831,88 @@ fn barrier_elision_known_null_skips_card_and_non_fresh_relaxed_store_dirties_car
     assert_eq!(SATB_COUNT.load(Ordering::SeqCst), 1);
     assert_eq!(SATB_LAST_OLD.load(Ordering::SeqCst), 0xBEEF);
     assert_eq!(cards[0], 0, "non-fresh reference store must dirty card");
+    Ok(())
+}
+
+#[test]
+fn sync_intrinsic_trampoline_dispatches_zero_reg_and_wide_arities() -> Result<()> {
+    #[repr(C)]
+    struct TestDesc {
+        arity: usize,
+        bias: i64,
+    }
+
+    extern "C" fn test_sync_dispatch(
+        _ctx: *mut FastJitContext,
+        desc_ptr: *const TestDesc,
+        args_ptr: *const u64,
+    ) -> i64 {
+        // SAFETY: `desc_ptr` is retained by the trampoline's `FastIcTable` for the test lifetime.
+        let desc = unsafe { &*desc_ptr };
+        if desc.arity == 0 {
+            assert!(args_ptr.is_null());
+            return desc.bias;
+        }
+        // SAFETY: trampoline passes a pointer to `desc.arity` contiguous 64-bit argument cells.
+        let slice = unsafe { std::slice::from_raw_parts(args_ptr, desc.arity) };
+        let sum: i64 = slice.iter().map(|&v| v.cast_signed()).sum();
+        sum + desc.bias
+    }
+
+    let compiler = FastCompiler::new()?;
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        if *name == symbols::CALL_SYNC_INTRINSIC {
+            *ptr = test_sync_dispatch as *const u8;
+        }
+    }
+
+    let flag = 0u8;
+    let mut ctx = test_jit_context(&flag);
+
+    // 0-arg trampoline (e.g. `System.nanoTime()J`).
+    let desc0 = Arc::new(TestDesc { arity: 0, bias: 77 });
+    let fn0 = compiler.compile_sync_intrinsic_trampoline(
+        Vec::new(),
+        FastValueKind::Long,
+        Arc::as_ptr(&desc0) as usize,
+        Arc::clone(&desc0) as Arc<dyn std::any::Any + Send + Sync>,
+        &syms,
+    )?;
+    // SAFETY: `ctx` and 0-arg slice match `fn0`.
+    assert_eq!(unsafe { fn0.call_raw(&raw mut ctx, &[]) }, 77);
+
+    // 2-arg register-ABI trampoline.
+    let desc2 = Arc::new(TestDesc { arity: 2, bias: 10 });
+    let fn2 = compiler.compile_sync_intrinsic_trampoline(
+        vec![FastValueKind::Int, FastValueKind::Int],
+        FastValueKind::Int,
+        Arc::as_ptr(&desc2) as usize,
+        Arc::clone(&desc2) as Arc<dyn std::any::Any + Send + Sync>,
+        &syms,
+    )?;
+    // SAFETY: `ctx` and 2-arg slice match `fn2`.
+    assert_eq!(unsafe { fn2.call_raw(&raw mut ctx, &[15, 25]) }, 50);
+
+    // 5-arg wide-ABI trampoline (same arity as `System.arraycopy`).
+    let desc5 = Arc::new(TestDesc {
+        arity: 5,
+        bias: 100,
+    });
+    let fn5 = compiler.compile_sync_intrinsic_trampoline(
+        vec![
+            FastValueKind::Object,
+            FastValueKind::Int,
+            FastValueKind::Object,
+            FastValueKind::Int,
+            FastValueKind::Int,
+        ],
+        FastValueKind::Void,
+        Arc::as_ptr(&desc5) as usize,
+        Arc::clone(&desc5) as Arc<dyn std::any::Any + Send + Sync>,
+        &syms,
+    )?;
+    // SAFETY: `ctx` and 5-arg slice match `fn5`.
+    assert_eq!(unsafe { fn5.call_raw(&raw mut ctx, &[1, 2, 3, 4, 5]) }, 115);
     Ok(())
 }

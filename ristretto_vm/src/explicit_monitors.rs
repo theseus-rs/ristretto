@@ -195,6 +195,9 @@ impl Thread {
         ))
     ))]
     pub(crate) fn try_enter_monitor(&self, reference: &GcObject) -> Result<bool> {
+        if !reference.try_inflate_monitor_sync() {
+            return Ok(false);
+        }
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
@@ -221,7 +224,75 @@ impl Thread {
         Ok(true)
     }
 
+    /// Inflates a thin lock currently owned `depth` times by this thread into `monitor_registry`
+    /// and `explicit_monitors` BEFORE publishing `INFLATED_LOCK_BIT` in `mark_word`.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn acquire_inflated_monitor_for_thin_lock(
+        &self,
+        reference: &GcObject,
+        depth: u32,
+    ) -> Result<()> {
+        let vm = self.vm()?;
+        let id = get_monitor_id(reference)
+            .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
+        let monitor = vm.monitor_registry().monitor(id);
+        let logical_id = self.logical_thread_id();
+        let mut entries = Vec::with_capacity(depth as usize);
+        for _ in 0..depth {
+            if !monitor.try_acquire(logical_id)? {
+                return Err(InternalError(
+                    "failed to inflate uncontended thin lock into heavy monitor".to_owned(),
+                ));
+            }
+            let serial = self
+                .explicit_monitors
+                .next_serial
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                    value.checked_add(1)
+                })
+                .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
+            entries.push(HeldMonitor {
+                serial,
+                monitor_id: id,
+                frame_depth: 0,
+                monitor: Some(monitor.clone()),
+                thread_id: logical_id,
+                object: reference.rooted_clone(),
+            });
+        }
+        self.explicit_monitors.held.lock().extend(entries);
+        Ok(())
+    }
+
     pub(crate) async fn enter_monitor(&self, reference: &GcObject) -> Result<()> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut spin = 0u32;
+            while !reference.try_inflate_monitor_sync() {
+                if spin < 8 {
+                    spin += 1;
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_micros(50)).await;
+                }
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            while !reference.try_inflate_monitor_sync() {
+                tokio::task::yield_now().await;
+            }
+        }
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;

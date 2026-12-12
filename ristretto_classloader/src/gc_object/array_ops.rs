@@ -136,6 +136,99 @@ unsafe fn atomic_copy_prim_bytes_relaxed(
     }
 }
 
+/// Copies `length` primitive array elements directly between live flat Immix array headers
+/// without allocating temporary GC root slots.
+///
+/// # Safety
+/// - `src_header` and `dst_header` must be live flat primitive arrays with matching element width
+///   `elem_size` (`1`, `2`, `4`, or `8`), rooted by the caller for the duration of the call.
+/// - `src_pos + length <= src.len` and `dst_pos + length <= dst.len`.
+#[inline]
+pub unsafe fn flat_arraycopy_prim_raw(
+    src_header: *mut ObjectHeader,
+    src_pos: usize,
+    dst_header: *mut ObjectHeader,
+    dst_pos: usize,
+    length: usize,
+    elem_size: usize,
+) {
+    if length == 0 || (src_header == dst_header && src_pos == dst_pos) {
+        return;
+    }
+    let byte_len = length.saturating_mul(elem_size);
+    let copy_backward = src_header == dst_header && dst_pos > src_pos;
+    // SAFETY: caller verified bounds and element size; `atomic_copy_prim_bytes_relaxed` handles
+    // overlapping same-array copies via `copy_backward` using `Relaxed` hardware atomics.
+    unsafe {
+        let src_ptr = ObjectHeader::payload_ptr(src_header).add(src_pos * elem_size);
+        let dst_ptr = ObjectHeader::payload_ptr(dst_header).add(dst_pos * elem_size);
+        atomic_copy_prim_bytes_relaxed(src_ptr, dst_ptr, byte_len, elem_size, copy_backward);
+    }
+}
+
+/// Copies `length` reference array elements directly between live flat Immix reference array
+/// headers with full SATB pre-write and card-table range barriers, without allocating temporary
+/// GC root slots.
+///
+/// # Safety
+/// - `src_header` and `dst_header` must be live flat reference arrays (`FlatObjectKind::ReferenceArray`)
+///   rooted by the caller for the duration of the call, and all copied elements must be type-compatible
+///   with `dst_header`.
+/// - `src_pos + length <= src.len` and `dst_pos + length <= dst.len`.
+pub unsafe fn flat_arraycopy_ref_raw(
+    gc: &ristretto_gc::GarbageCollector,
+    src_header: *mut ObjectHeader,
+    src_pos: usize,
+    dst_header: *mut ObjectHeader,
+    dst_pos: usize,
+    length: usize,
+) {
+    if length == 0 || (src_header == dst_header && src_pos == dst_pos) {
+        return;
+    }
+    let satb = gc.satb_is_active();
+    let src_base = ObjectHeader::payload_ptr(src_header).cast::<AtomicPtr<ObjectHeader>>();
+    let dst_base = ObjectHeader::payload_ptr(dst_header).cast::<AtomicPtr<ObjectHeader>>();
+    let copy_backward = src_header == dst_header && dst_pos > src_pos;
+    if copy_backward {
+        for offset in (0..length).rev() {
+            // SAFETY: caller verified bounds.
+            let val = unsafe { (&*src_base.add(src_pos + offset)).load(Ordering::Acquire) };
+            // SAFETY: caller verified bounds.
+            let dst_slot = unsafe { &*dst_base.add(dst_pos + offset) };
+            if satb {
+                let old = dst_slot.swap(val, Ordering::AcqRel);
+                if !old.is_null() {
+                    gc.write_barrier_ref(HeapRef(dst_header), 0, HeapRef(old));
+                }
+            } else {
+                dst_slot.store(val, Ordering::Release);
+            }
+        }
+    } else {
+        for offset in 0..length {
+            // SAFETY: caller verified bounds.
+            let val = unsafe { (&*src_base.add(src_pos + offset)).load(Ordering::Acquire) };
+            // SAFETY: caller verified bounds.
+            let dst_slot = unsafe { &*dst_base.add(dst_pos + offset) };
+            if satb {
+                let old = dst_slot.swap(val, Ordering::AcqRel);
+                if !old.is_null() {
+                    gc.write_barrier_ref(HeapRef(dst_header), 0, HeapRef(old));
+                }
+            } else {
+                dst_slot.store(val, Ordering::Release);
+            }
+        }
+    }
+    let start_off = HEADER_SIZE + dst_pos * size_of::<HeapRef>();
+    let end_off = HEADER_SIZE + (dst_pos + length) * size_of::<HeapRef>();
+    // SAFETY: caller keeps `dst_header` rooted and live.
+    unsafe {
+        gc.write_barrier_range(dst_header, start_off, end_off);
+    }
+}
+
 impl GcObject {
     /// Performs a lock-free `System.arraycopy` directly on flat Immix array memory.
     ///
@@ -168,22 +261,15 @@ impl GcObject {
                     "Array types must match for arraycopy".to_owned(),
                 ));
             }
-            if length == 0 || (self.header == dst.header && src_pos == dst_pos) {
-                return Ok(());
-            }
-            let byte_len = length.saturating_mul(elem_size);
-            let copy_backward = self.header == dst.header && dst_pos > src_pos;
-            // SAFETY: bounds verified above; `atomic_copy_prim_bytes_relaxed` handles overlapping
-            // same-array copies via `copy_backward` using `Relaxed` hardware atomics.
+            // SAFETY: bounds and matching primitive element sizes verified above; `self` & `dst` are rooted.
             unsafe {
-                let src_ptr = ObjectHeader::payload_ptr(self.header).add(src_pos * elem_size);
-                let dst_ptr = ObjectHeader::payload_ptr(dst.header).add(dst_pos * elem_size);
-                atomic_copy_prim_bytes_relaxed(
-                    src_ptr,
-                    dst_ptr,
-                    byte_len,
+                flat_arraycopy_prim_raw(
+                    self.header,
+                    src_pos,
+                    dst.header,
+                    dst_pos,
+                    length,
                     elem_size,
-                    copy_backward,
                 );
             }
             return Ok(());
@@ -204,49 +290,9 @@ impl GcObject {
                 "source and destination must be arrays".to_owned(),
             ));
         }
-        if length == 0 {
-            return Ok(());
-        }
-        let satb = gc.satb_is_active();
-        let src_base = ObjectHeader::payload_ptr(self.header).cast::<AtomicPtr<ObjectHeader>>();
-        let dst_base = ObjectHeader::payload_ptr(dst.header).cast::<AtomicPtr<ObjectHeader>>();
-        let copy_backward = self.header == dst.header && dst_pos > src_pos;
-        if copy_backward {
-            for offset in (0..length).rev() {
-                // SAFETY: bounds checked above.
-                let val = unsafe { (&*src_base.add(src_pos + offset)).load(Ordering::Acquire) };
-                // SAFETY: bounds checked above.
-                let dst_slot = unsafe { &*dst_base.add(dst_pos + offset) };
-                if satb {
-                    let old = dst_slot.swap(val, Ordering::AcqRel);
-                    if !old.is_null() {
-                        gc.write_barrier_ref(HeapRef(dst.header), 0, HeapRef(old));
-                    }
-                } else {
-                    dst_slot.store(val, Ordering::Release);
-                }
-            }
-        } else {
-            for offset in 0..length {
-                // SAFETY: bounds checked above.
-                let val = unsafe { (&*src_base.add(src_pos + offset)).load(Ordering::Acquire) };
-                // SAFETY: bounds checked above.
-                let dst_slot = unsafe { &*dst_base.add(dst_pos + offset) };
-                if satb {
-                    let old = dst_slot.swap(val, Ordering::AcqRel);
-                    if !old.is_null() {
-                        gc.write_barrier_ref(HeapRef(dst.header), 0, HeapRef(old));
-                    }
-                } else {
-                    dst_slot.store(val, Ordering::Release);
-                }
-            }
-        }
-        let start_off = HEADER_SIZE + dst_pos * size_of::<HeapRef>();
-        let end_off = HEADER_SIZE + (dst_pos + length) * size_of::<HeapRef>();
-        // SAFETY: `dst` is rooted and live.
+        // SAFETY: bounds and reference-array kinds verified above; `self` & `dst` are rooted.
         unsafe {
-            gc.write_barrier_range(dst.header, start_off, end_off);
+            flat_arraycopy_ref_raw(gc, self.header, src_pos, dst.header, dst_pos, length);
         }
         Ok(())
     }

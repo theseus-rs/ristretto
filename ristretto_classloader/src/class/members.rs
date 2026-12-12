@@ -454,19 +454,37 @@ impl Class {
         Ok(slot.and_then(|s| s.to_value()))
     }
 
+    /// Lock-free cached `ObjectHeader` pointer for this class's `java.lang.Class` mirror, or null
+    /// if the mirror has not been materialized yet.
+    ///
+    /// The returned pointer stays live as long as this `Class` keeps its rooted `Value` in
+    /// `self.object`.
+    #[inline]
+    #[must_use]
+    pub fn cached_object_header(&self) -> *mut ristretto_gc::ObjectHeader {
+        self.cached_object_header.load(Ordering::Acquire) as *mut ristretto_gc::ObjectHeader
+    }
+
     /// Set the object for the class.
     ///
     /// # Errors
     ///
     /// if the object cannot be set due to a poisoned lock.
     pub fn set_object(&self, object: Option<Value>) -> Result<()> {
+        let header_addr = match &object {
+            Some(Value::Object(Some(obj))) => obj.header_ptr() as usize,
+            _ => 0,
+        };
         let slot = object.map(|value| ClassValueSlot::from_value(value, self.unloadable));
         let old = {
             let mut object_guard = self
                 .object
                 .write()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
-            std::mem::replace(&mut *object_guard, slot)
+            let old = std::mem::replace(&mut *object_guard, slot);
+            self.cached_object_header
+                .store(header_addr, Ordering::Release);
+            old
         };
         if let Some(old) = old {
             old.shade_for_satb();
@@ -483,6 +501,10 @@ impl Class {
     ///
     /// if the object cannot be set due to a poisoned lock.
     pub fn set_object_if_absent(&self, object: Value) -> Result<Value> {
+        let header_addr = match &object {
+            Value::Object(Some(obj)) => obj.header_ptr() as usize,
+            _ => 0,
+        };
         loop {
             let existing_weak = {
                 let mut object_guard = self
@@ -495,6 +517,8 @@ impl Class {
                         if weak.is_cleared() {
                             *object_guard =
                                 Some(ClassValueSlot::from_value(object.clone(), self.unloadable));
+                            self.cached_object_header
+                                .store(header_addr, Ordering::Release);
                             return Ok(object);
                         }
                         weak.clone()
@@ -502,6 +526,8 @@ impl Class {
                     None => {
                         *object_guard =
                             Some(ClassValueSlot::from_value(object.clone(), self.unloadable));
+                        self.cached_object_header
+                            .store(header_addr, Ordering::Release);
                         return Ok(object);
                     }
                 }

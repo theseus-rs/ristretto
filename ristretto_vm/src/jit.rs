@@ -125,6 +125,7 @@ use inliner::{VmInlineProvider, preload_inline_provider};
     ))
 ))]
 use policy::{is_daemon_blocking_method, is_jdk_class_name, log_fast_jit_outcome};
+use ristretto_classloader::Class;
 #[cfg(all(
     not(target_family = "wasm"),
     target_endian = "little",
@@ -136,7 +137,7 @@ use policy::{is_daemon_blocking_method, is_jdk_class_name, log_fast_jit_outcome}
         target_os = "solaris"
     ))
 ))]
-use ristretto_classloader::{Class, Method};
+use ristretto_classloader::Method;
 use std::sync::Arc;
 #[cfg(all(
     not(target_family = "wasm"),
@@ -237,6 +238,20 @@ pub struct Compiler {
         ))
     ))]
     generation: std::sync::atomic::AtomicUsize,
+    /// Non-final classes (`Arc::as_ptr` addresses) assumed finalizer-free when eliding
+    /// `java/lang/Object.<init>()V`; cleared and invalidated if a finalizable subclass is linked.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    non_finalizable_assumed_classes: std::sync::Mutex<ahash::AHashSet<usize>>,
     /// Whether tiered threshold compilation is enabled (`false` = `-Xbatch`, compile on first call).
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
@@ -324,6 +339,7 @@ impl Compiler {
                 fast_invocations: DashMap::new(),
                 retired_fast_functions: std::sync::Mutex::new(Vec::new()),
                 generation: std::sync::atomic::AtomicUsize::new(0),
+                non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
                 metrics,
@@ -398,7 +414,140 @@ impl Compiler {
             }
             self.fast_cache.clear();
             self.fast_invocations.clear();
+            self.non_finalizable_assumed_classes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             drop(retired);
+        }
+    }
+
+    /// Returns `true` when `invokespecial java/lang/Object.<init>()V` executed by `caller_class`
+    /// can be elided because neither `caller_class` nor any currently linked subclass overrides
+    /// `finalize()V` (or finalization is disabled).
+    ///
+    /// For non-final classes, records `caller_class` in `non_finalizable_assumed_classes` before
+    /// re-checking `has_finalizable_subclass` (`SeqCst` Dekker ordering with
+    /// [`Self::on_finalizable_class_linked`]) so linking any future finalizable subclass
+    /// invalidates compiled code before any instance of that subclass can be constructed.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn can_elide_object_init(&self, vm: &VM, caller_class: &Arc<Class>) -> bool {
+        if !ristretto_types::VM::finalization_enabled(vm) {
+            return true;
+        }
+        if caller_class.name() == "java/lang/Object" {
+            return false;
+        }
+        if !caller_class
+            .resolve_method("finalize", "()V")
+            .is_ok_and(|resolved| resolved.declaring_class.name() == "java/lang/Object")
+        {
+            return false;
+        }
+        if caller_class
+            .class_file()
+            .access_flags
+            .contains(ristretto_classfile::ClassAccessFlags::FINAL)
+        {
+            return true;
+        }
+        if caller_class.has_finalizable_subclass() {
+            return false;
+        }
+        {
+            let mut assumed = self
+                .non_finalizable_assumed_classes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assumed.insert(Arc::as_ptr(caller_class) as usize);
+        }
+        // Re-check after recording the assumption so a concurrent `on_finalizable_class_linked`
+        // either observes our entry or our check observes `mark_finalizable_subclass()`.
+        !caller_class.has_finalizable_subclass()
+    }
+
+    /// Notifies the JIT compiler that a class declaring a `finalize()V` override was just linked.
+    ///
+    /// If any superclass was previously assumed finalizer-free for `Object.<init>()V` elision,
+    /// invalidates compiled functions and resets inline caches before any subclass instance can
+    /// be constructed.
+    #[cfg_attr(
+        not(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )),
+        expect(
+            clippy::unused_self,
+            reason = "no-op on targets without FastCompiler JIT"
+        )
+    )]
+    pub(crate) fn on_finalizable_class_linked(&self, class: &Arc<Class>) {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        {
+            let needs_invalidation = {
+                let assumed = self
+                    .non_finalizable_assumed_classes
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if assumed.is_empty() {
+                    false
+                } else {
+                    let mut hit = false;
+                    let mut ancestor = class.parent().ok().flatten();
+                    while let Some(super_cls) = ancestor {
+                        if assumed.contains(&(Arc::as_ptr(&super_cls) as usize)) {
+                            hit = true;
+                            break;
+                        }
+                        ancestor = super_cls.parent().ok().flatten();
+                    }
+                    hit
+                }
+            };
+            if needs_invalidation {
+                self.invalidate_all();
+            }
+        }
+        #[cfg(not(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )))]
+        {
+            let _ = class;
         }
     }
 
@@ -683,6 +832,98 @@ impl Compiler {
         };
         // Publish under the same lock as invalidation. Concurrent compilations of the
         // same method must share one cached function so every active IC remains reachable.
+        let _publication = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return None;
+        }
+        self.fast_cache.entry(key).or_insert(compiled).clone()
+    }
+
+    /// Compiles and caches a lightweight fast-JIT trampoline for any synchronous (or `FastSync`)
+    /// VM intrinsic method so JIT callers can dispatch directly through `CallIc` / `IndyIc`
+    /// without entering `run_async_gc_safe` or `FastStackSyncGuard`.
+    ///
+    /// Returns `None` if interpreted mode is active, the intrinsic is purely async, the method is
+    /// `ACC_SYNCHRONIZED` (requires VM monitor acquisition), or the method is stack-sensitive.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn compile_sync_intrinsic(
+        &self,
+        thread: &Thread,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        intrinsic: crate::intrinsic_methods::IntrinsicMethod,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted
+            || method
+                .access_flags()
+                .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+            || matches!(
+                intrinsic,
+                crate::intrinsic_methods::IntrinsicMethod::Async(_)
+            )
+            || is_stack_sensitive_method(class, method)
+            || is_daemon_blocking_method(class, method)
+        {
+            return None;
+        }
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let key = cache_key(method);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.clone();
+        }
+        let method_descriptor = ristretto_classfile::JavaStr::cow_from_str(method.descriptor());
+        let (param_types, ret_type) =
+            ristretto_classfile::FieldType::parse_method_descriptor(&method_descriptor).ok()?;
+        let mut arg_kinds =
+            Vec::with_capacity(param_types.len() + usize::from(!method.is_static()));
+        if !method.is_static() {
+            arg_kinds.push(ristretto_jit::fast::FastValueKind::Object);
+        }
+        for ft in &param_types {
+            arg_kinds.push(crate::fast_jit::field_type_to_fast_kind(ft));
+        }
+        let return_kind = ret_type.as_ref().map_or(
+            ristretto_jit::fast::FastValueKind::Void,
+            crate::fast_jit::field_type_to_fast_kind,
+        );
+        let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
+            intrinsic,
+            arg_kinds: arg_kinds.clone().into_boxed_slice(),
+            ret_type,
+        });
+        let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let compile = || {
+            stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+                self.fast_compiler.compile_sync_intrinsic_trampoline(
+                    arg_kinds,
+                    return_kind,
+                    trampoline_ptr,
+                    trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                    &symbols,
+                )
+            })
+        };
+        let function = if let Some(gc_ctx) = thread.gc_context() {
+            gc_ctx.detach_while(compile)
+        } else {
+            compile()
+        }
+        .ok()?;
+        let compiled = Some(Arc::new(function));
         let _publication = self
             .retired_fast_functions
             .lock()

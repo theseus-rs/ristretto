@@ -680,3 +680,342 @@ async fn invokedynamic_direct_constant_mutable_callsite_and_error_replay() -> cr
     assert_eq!(second.as_string()?, "constant-singleton");
     Ok(())
 }
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "white-box test builds a synthetic class exercising IndyIc::CONSTRUCT_FAST and thin-lock/inflation/static-sync JIT paths"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indy_construct_fast_and_jit_monitor_paths() -> crate::Result<()> {
+    use ristretto_classfile::attributes::{Attribute, BootstrapMethod, Instruction};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+        MethodAccessFlags, ReferenceKind,
+    };
+    use ristretto_classloader::{Object, Value};
+    use ristretto_jit::fast::IndyIc;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let object_class = thread.class("java/lang/Object").await?;
+
+    // Target box class: `public class IndyBox { public int v; public IndyBox(int v) { this.v = v; } }`
+    let mut bpool = ConstantPool::default();
+    let box_this = bpool.add_class("IndyConstructBox")?;
+    let box_super = bpool.add_class("java/lang/Object")?;
+    let box_obj_init = bpool.add_method_ref(box_super, "<init>", "()V")?;
+    let box_v_field = bpool.add_field_ref(box_this, "v", "I")?;
+    let box_code = bpool.add_utf8("Code")?;
+    let v_name = bpool.add_utf8("v")?;
+    let v_desc = bpool.add_utf8("I")?;
+    let box_init_name = bpool.add_utf8("<init>")?;
+    let box_init_desc = bpool.add_utf8("(I)V")?;
+    let box_class = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: bpool,
+            this_class: box_this,
+            super_class: box_super,
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: v_name,
+                descriptor_index: v_desc,
+                field_type: FieldType::Base(ristretto_classfile::BaseType::Int),
+                attributes: vec![],
+            }],
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: box_init_name,
+                descriptor_index: box_init_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: box_code,
+                    max_stack: 2,
+                    max_locals: 2,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(box_obj_init),
+                        Instruction::Aload_0,
+                        Instruction::Iload_1,
+                        Instruction::Putfield(box_v_field),
+                        Instruction::Return,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    box_class.set_parent(Some(object_class.clone()))?;
+    thread.register_class(box_class.clone()).await?;
+
+    // Harness class combining `IndyIc::CONSTRUCT_FAST` and JIT monitor/synchronized paths.
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("IndyConstructAndMonitorHarness")?;
+    let super_class = pool.add_class("java/lang/Object")?;
+    let box_cls_ref = pool.add_class("IndyConstructBox")?;
+    let lookup_cls = pool.add_class("java/lang/invoke/MethodHandles$Lookup")?;
+    let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+    let mt_cls = pool.add_class("java/lang/invoke/MethodType")?;
+    let int_cls = pool.add_class("java/lang/Integer")?;
+    let void_cls = pool.add_class("java/lang/Void")?;
+    let int_type = pool.add_field_ref(int_cls, "TYPE", "Ljava/lang/Class;")?;
+    let void_type = pool.add_field_ref(void_cls, "TYPE", "Ljava/lang/Class;")?;
+    let mt_of = pool.add_method_ref(
+        mt_cls,
+        "methodType",
+        "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+    )?;
+    let find_ctor = pool.add_method_ref(
+        lookup_cls,
+        "findConstructor",
+        "(Ljava/lang/Class;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+    )?;
+    let ccs_init = pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+    let bsm_desc = "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;";
+    let bsm_ref = pool.add_method_ref(this_class, "bsmCtor", bsm_desc)?;
+    let bsm_mh = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_ref)?;
+    let indy_ctor = pool.add_invoke_dynamic(0, "make", "(I)LIndyConstructBox;")?;
+    let static_sync_ref = pool.add_method_ref(this_class, "staticSync", "(I)I")?;
+    let reentrant_ref = pool.add_method_ref(this_class, "syncReentrant", "(I)I")?;
+    let code_name = pool.add_utf8("Code")?;
+    let bsm_attr = pool.add_utf8("BootstrapMethods")?;
+
+    let methods = vec![
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("bsmCtor")?,
+            descriptor_index: pool.add_utf8(bsm_desc)?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 6,
+                max_locals: 3,
+                code: vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Aload_0,
+                    Instruction::Ldc_w(box_cls_ref),
+                    Instruction::Getstatic(void_type),
+                    Instruction::Getstatic(int_type),
+                    Instruction::Invokestatic(mt_of),
+                    Instruction::Invokevirtual(find_ctor),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("makeBox")?,
+            descriptor_index: pool.add_utf8("(I)LIndyConstructBox;")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Iload_0,
+                    Instruction::Invokedynamic(indy_ctor),
+                    Instruction::Areturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        // `public static synchronized int staticSync(int x) { return x + 1; }`
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC
+                | MethodAccessFlags::STATIC
+                | MethodAccessFlags::SYNCHRONIZED,
+            name_index: pool.add_utf8("staticSync")?,
+            descriptor_index: pool.add_utf8("(I)I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Iload_0,
+                    Instruction::Iconst_1,
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        // `public synchronized int syncReentrant(int n) { return n <= 0 ? 0 : 1 + syncReentrant(n - 1); }`
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::SYNCHRONIZED,
+            name_index: pool.add_utf8("syncReentrant")?,
+            descriptor_index: pool.add_utf8("(I)I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 4,
+                max_locals: 2,
+                code: vec![
+                    Instruction::Iload_1,
+                    Instruction::Ifgt(5),
+                    Instruction::Iconst_0,
+                    Instruction::Ireturn,
+                    Instruction::Iconst_1,
+                    Instruction::Aload_0,
+                    Instruction::Iload_1,
+                    Instruction::Iconst_1,
+                    Instruction::Isub,
+                    Instruction::Invokevirtual(reentrant_ref),
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        // `public static int nestedMonitors(Object a, Object b) { synchronized(a) { synchronized(b) { return staticSync(10); } } }`
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("nestedMonitors")?,
+            descriptor_index: pool.add_utf8("(Ljava/lang/Object;Ljava/lang/Object;)I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 3,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Monitorenter,
+                    Instruction::Aload_1,
+                    Instruction::Monitorenter,
+                    Instruction::Bipush(10),
+                    Instruction::Invokestatic(static_sync_ref),
+                    Instruction::Istore_2,
+                    Instruction::Aload_1,
+                    Instruction::Monitorexit,
+                    Instruction::Aload_0,
+                    Instruction::Monitorexit,
+                    Instruction::Iload_2,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        // `public static void monitorNull(Object o) { synchronized(o) {} }`
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("monitorNull")?,
+            descriptor_index: pool.add_utf8("(Ljava/lang/Object;)V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Monitorenter,
+                    Instruction::Aload_0,
+                    Instruction::Monitorexit,
+                    Instruction::Return,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+    ];
+
+    let harness = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: pool,
+            this_class,
+            super_class,
+            methods,
+            attributes: vec![Attribute::BootstrapMethods {
+                name_index: bsm_attr,
+                methods: vec![BootstrapMethod {
+                    bootstrap_method_ref: bsm_mh,
+                    arguments: vec![],
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    harness.set_parent(Some(object_class.clone()))?;
+    thread.register_class(harness.clone()).await?;
+
+    // 1. Verify IndyIc::CONSTRUCT_FAST first-call resolution and second-call inline fast path.
+    let make_box = harness.try_get_method("makeBox", "(I)LIndyConstructBox;")?;
+    let first = thread
+        .execute(&harness, &make_box, &[Value::Int(77)])
+        .await
+        .expect("step 1 makeBox first call")
+        .expect("IndyConstructBox");
+    assert_eq!(first.as_object_ref()?.value("v")?.as_i32()?, 77);
+    let compiler = vm.compiler().expect("JIT compiler enabled");
+    let make_fn = compiler
+        .fast_cache
+        .get(&cache_key(&make_box))
+        .and_then(|e| e.clone())
+        .expect("makeBox compiled");
+    assert_eq!(
+        make_fn
+            .ic_table()
+            .indys
+            .first()
+            .expect("indy IC")
+            .state_value(),
+        IndyIc::CONSTRUCT_FAST
+    );
+    let second = thread
+        .execute(&harness, &make_box, &[Value::Int(99)])
+        .await
+        .expect("step 2 makeBox second call")
+        .expect("IndyConstructBox");
+    assert_eq!(second.as_object_ref()?.value("v")?.as_i32()?, 99);
+
+    // 2. Verify instance synchronized reentrant thin-locking, nested monitor inflation,
+    // static synchronized mirror acquisition (lazy + cached), and null monitorenter NPE.
+    let recv = Value::from_object(gc, Object::new(harness.clone())?);
+    let sync_reentrant = harness.try_get_method("syncReentrant", "(I)I")?;
+    assert_eq!(
+        thread
+            .execute(&harness, &sync_reentrant, &[recv.clone(), Value::Int(4)])
+            .await
+            .expect("step 3 syncReentrant"),
+        Some(Value::Int(4))
+    );
+    let lock_a = Value::from_object(gc, Object::new(object_class.clone())?);
+    let lock_b = Value::from_object(gc, Object::new(object_class)?);
+    let nested =
+        harness.try_get_method("nestedMonitors", "(Ljava/lang/Object;Ljava/lang/Object;)I")?;
+    assert_eq!(
+        thread
+            .execute(&harness, &nested, &[lock_a.clone(), lock_b.clone()])
+            .await
+            .expect("step 4 nestedMonitors first"),
+        Some(Value::Int(11))
+    );
+    // Second call hits the already-materialized Class mirror fast path in `jit_fast_monitorenter_static`.
+    assert_eq!(
+        thread
+            .execute(&harness, &nested, &[lock_a, lock_b])
+            .await
+            .expect("step 5 nestedMonitors second"),
+        Some(Value::Int(11))
+    );
+    let monitor_null = harness.try_get_method("monitorNull", "(Ljava/lang/Object;)V")?;
+    let err = thread
+        .execute(&harness, &monitor_null, &[Value::Object(None)])
+        .await
+        .unwrap_err();
+    let crate::Error::Throwable(exc) = err else {
+        panic!("expected NullPointerException, got {err:?}");
+    };
+    assert_eq!(
+        exc.as_object_ref()?.class().name(),
+        "java/lang/NullPointerException"
+    );
+    Ok(())
+}

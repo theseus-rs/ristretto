@@ -6,8 +6,9 @@ use super::{
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
 use crate::instruction::{select_interface_target_for_thread, select_virtual_target_for_thread};
+use crate::intrinsic_methods::IntrinsicMethod;
 use crate::method_ref_cache::InvokeKind;
-use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr};
+use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags};
 use ristretto_classloader::{GcObject, Value};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
@@ -15,6 +16,7 @@ use ristretto_jit::fast::{
     FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext,
 };
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 #[expect(
     clippy::too_many_lines,
@@ -37,24 +39,47 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
-            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
-            let caller_class = owner.class.clone();
-            let caller_cf = owner.class_file.clone();
             // SAFETY: `ic_ptr` points to a pinned `CallIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
+            let raw_args_slice = if nargs > 0 {
+                // SAFETY: `nargs > 0` and JIT passes a valid stack buffer of `nargs` initialized `u64` words.
+                unsafe { std::slice::from_raw_parts(args_ptr, nargs as usize) }
+            } else {
+                &[]
+            };
+
+            // Fast synchronous dispatch for `CallIc::MEGAMORPHIC` virtual/interface sites (>4
+            // receiver classes): looks up `(ic_addr, recv_tid) -> fn_ptr` directly without
+            // entering `run_async_gc_safe`, `block_in_place`, or `FastStackSyncGuard`.
+            if ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+                && let Some(&raw_recv) = raw_args_slice.first()
+                && raw_recv != 0
+            {
+                // SAFETY: receiver is non-null and rooted by the caller's ShadowFrame.
+                let recv_tid = unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
+                if recv_tid != 0
+                    && let Some(fn_ptr) = ic_table.lookup_megamorphic(ic_ptr as usize, recv_tid)
+                {
+                    let ret = with_fast_jit_stack(|| {
+                        // SAFETY: `fn_ptr` is retained in `ic_table.owners` for the caller's
+                        // lifetime, `jit_ctx` is live, and the caller's ShadowFrame roots args.
+                        unsafe { FastFunction::call_raw_addr(fn_ptr, jit_ctx, raw_args_slice) }
+                    });
+                    return ret as i64;
+                }
+            }
+
+            // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
+            let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = owner.class.clone();
+            let caller_cf = owner.class_file.clone();
             // Capture the call-site invalidation epoch BEFORE resolving the target so a
             // concurrent class redefinition (`FastIcTable::reset_calls`) prevents publishing a
             // stale pre-redefinition `fn_ptr` or `SLOW_ONLY` state afterwards.
             let call_epoch = ic_table.call_epoch();
-            let raw_args = if nargs > 0 {
-                // SAFETY: `nargs > 0` and JIT passes a valid stack buffer of `nargs` initialized `u64` words.
-                unsafe { std::slice::from_raw_parts(args_ptr, nargs as usize) }.to_vec()
-            } else {
-                Vec::new()
-            };
+            let raw_args = raw_args_slice.to_vec();
             let invoke_kind = match kind_code as u32 {
                 FAST_INVOKE_STATIC => InvokeKind::Static,
                 FAST_INVOKE_SPECIAL => InvokeKind::Special,
@@ -76,13 +101,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let gc = vm_ctx.gc.clone();
             let raw_args_for_async = raw_args.clone();
 
-            let caller_final_non_finalizable = caller_class
-                .class_file()
-                .access_flags
-                .contains(ClassAccessFlags::FINAL)
-                && caller_class
-                    .resolve_method("finalize", "()V")
-                    .is_ok_and(|r| r.declaring_class.name() == "java/lang/Object");
+            let caller_final_non_finalizable = vm
+                .compiler()
+                .is_some_and(|c| c.can_elide_object_init(&vm, &caller_class));
             let resolved_res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let resolved = resolve_method_ref_for_class_file(
@@ -171,6 +192,39 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     return Ok::<_, crate::Error>(InvokeSlowOutcome::NoopInit);
                 }
 
+                let devirtualizable = invoke_kind == InvokeKind::Virtual
+                    && (resolved
+                        .declaring_class
+                        .class_file()
+                        .access_flags
+                        .contains(ClassAccessFlags::FINAL)
+                        || resolved
+                            .method
+                            .access_flags()
+                            .contains(MethodAccessFlags::FINAL)
+                        || resolved.method.is_private())
+                    && Arc::ptr_eq(&target_class, &resolved.declaring_class)
+                    && Arc::ptr_eq(&target_method, &resolved.method);
+
+                let sync_intrinsic_eligible = !vm.is_debug_active()
+                    && !thread.has_mounted_continuation()
+                    && !resolved.is_polymorphic
+                    && !resolved.has_call_site_type();
+                if sync_intrinsic_eligible
+                    && let Some(
+                        intr @ (IntrinsicMethod::Sync(_) | IntrinsicMethod::FastSync { .. }),
+                    ) = intrinsic
+                    && let Some(c) = vm.compiler()
+                    && let Some(callee_fn) =
+                        c.compile_sync_intrinsic(&thread, &target_class, &target_method, intr)
+                {
+                    return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
+                        callee_fn,
+                        recv_tid,
+                        devirtualizable,
+                    });
+                }
+
                 let direct_jit_eligible = !vm.is_debug_active()
                     && !thread.has_mounted_continuation()
                     && intrinsic.is_none()
@@ -193,6 +247,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
                         callee_fn,
                         recv_tid,
+                        devirtualizable,
                     });
                 }
 
@@ -229,6 +284,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     ret_type,
                     promoted_callee,
                     recv_tid,
+                    devirtualizable,
                     mark_slow_only: matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
                         && permanently_slow,
                 })
@@ -242,13 +298,16 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 Ok(InvokeSlowOutcome::FastDirect {
                     callee_fn,
                     recv_tid,
+                    devirtualizable,
                 }) => {
                     // Populate CallIc atomically under its epoch-checked writer lock so concurrent
                     // resolvers never publish torn `(pic_type_ids[i], pic_fn_ptrs[i])` pairs and a
                     // concurrent class redefinition (`FastIcTable::reset_calls`) never gets
                     // overwritten with a stale target.
                     let ic_target =
-                        if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
+                        if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
+                            || devirtualizable
+                        {
                             Some(CallIcTarget::DirectFast {
                                 fn_ptr: callee_fn.entry_point_addr(),
                                 owner: callee_fn.clone(),
@@ -265,6 +324,19 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     if let Some(target) = ic_target {
                         let _ = ic_table.try_populate_call(ic, call_epoch, target);
                     }
+                    if recv_tid != 0
+                        && !devirtualizable
+                        && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                        && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+                    {
+                        let _ = ic_table.insert_megamorphic(
+                            call_epoch,
+                            ic_ptr as usize,
+                            recv_tid,
+                            callee_fn.entry_point_addr(),
+                            callee_fn.clone(),
+                        );
+                    }
                     // Immediately invoke the compiled callee directly on this thread!
                     let ret = with_fast_jit_stack(|| {
                         // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
@@ -277,26 +349,43 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     ret_type,
                     promoted_callee,
                     recv_tid,
+                    devirtualizable,
                     mark_slow_only,
                 }) => {
                     if let Some(callee_fn) = promoted_callee {
+                        let fn_ptr = callee_fn.entry_point_addr();
                         let ic_target =
-                            if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
+                            if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
+                                || devirtualizable
+                            {
                                 Some(CallIcTarget::DirectFast {
-                                    fn_ptr: callee_fn.entry_point_addr(),
-                                    owner: callee_fn,
+                                    fn_ptr,
+                                    owner: callee_fn.clone(),
                                 })
                             } else if recv_tid != 0 {
                                 Some(CallIcTarget::PolymorphicFast {
                                     expected_type_id: recv_tid,
-                                    fn_ptr: callee_fn.entry_point_addr(),
-                                    owner: callee_fn,
+                                    fn_ptr,
+                                    owner: callee_fn.clone(),
                                 })
                             } else {
                                 None
                             };
                         if let Some(target) = ic_target {
                             let _ = ic_table.try_populate_call(ic, call_epoch, target);
+                        }
+                        if recv_tid != 0
+                            && !devirtualizable
+                            && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                            && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+                        {
+                            let _ = ic_table.insert_megamorphic(
+                                call_epoch,
+                                ic_ptr as usize,
+                                recv_tid,
+                                fn_ptr,
+                                callee_fn,
+                            );
                         }
                     } else if mark_slow_only {
                         let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::SlowOnly);
@@ -317,12 +406,14 @@ enum InvokeSlowOutcome {
     FastDirect {
         callee_fn: Arc<FastFunction>,
         recv_tid: u32,
+        devirtualizable: bool,
     },
     Executed {
         result: Option<Value>,
         ret_type: Option<FieldType>,
         promoted_callee: Option<Arc<FastFunction>>,
         recv_tid: u32,
+        devirtualizable: bool,
         mark_slow_only: bool,
     },
 }

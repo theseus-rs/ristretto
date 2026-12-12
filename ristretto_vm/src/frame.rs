@@ -47,6 +47,9 @@ impl std::fmt::Debug for IntrinsicBinding {
             Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::Sync(_))) => {
                 f.write_str("Resolved(Some(Sync(..)))")
             }
+            Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::FastSync {
+                ..
+            })) => f.write_str("Resolved(Some(FastSync(..)))"),
             Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::Async(_))) => {
                 f.write_str("Resolved(Some(Async(..)))")
             }

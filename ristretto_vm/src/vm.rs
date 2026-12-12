@@ -20,7 +20,7 @@ use crate::{Configuration, ConfigurationBuilder, Result};
 use ahash::AHashMap;
 use portable_atomic::AtomicU64;
 use ristretto_classfile::Version;
-use ristretto_classloader::{Class, ClassLoader, ClassPath, ClassValueSlot, Value};
+use ristretto_classloader::{Class, ClassLoader, ClassPath, ClassValueSlot, GcObject, Value};
 use ristretto_gc::{GarbageCollector, GcReachabilityHook, ObjectHeader, Statistics};
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::handles::SocketHandle;
@@ -104,6 +104,8 @@ pub struct VM {
     alloc_ref_cache: AllocRefCache,
     /// Cached Immix `type_id` for `[Ljava/lang/Object;` (0 until first resolved).
     object_array_type_id: std::sync::atomic::AtomicU32,
+    /// Cached `java.lang.Class` mirrors for primitive array type IDs `1..=8`.
+    primitive_array_mirrors: [OnceLock<GcObject>; 9],
     /// Lazily populated 128-bit Vector API `type_id` and field-offset table for fast JIT SIMD.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -173,6 +175,9 @@ impl Drop for VM {
         self.monitor_registry.clear();
         if let Ok(registry) = ristretto_types::ClassRegistry::for_vm(self) {
             registry.release_heap_roots();
+        }
+        for slot in &mut self.primitive_array_mirrors {
+            let _ = slot.take();
         }
         self.garbage_collector.release_vm_roots();
         // Owning handles held by cancelled tasks keep their objects alive until cancellation completes.
@@ -597,6 +602,23 @@ impl VM {
         self.object_array_type_id.store(tid, Ordering::Release);
     }
 
+    /// Returns the cached `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`).
+    #[inline]
+    pub(crate) fn cached_primitive_array_mirror(&self, tid: u32) -> Option<GcObject> {
+        self.primitive_array_mirrors
+            .get(tid as usize)
+            .and_then(OnceLock::get)
+            .cloned()
+    }
+
+    /// Caches the materialized `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`).
+    #[inline]
+    pub(crate) fn cache_primitive_array_mirror(&self, tid: u32, mirror: &GcObject) {
+        if let Some(slot) = self.primitive_array_mirrors.get(tid as usize) {
+            let _ = slot.set(mirror.clone());
+        }
+    }
+
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
@@ -1008,6 +1030,14 @@ impl ristretto_types::VM for VM {
         self.compiler
             .as_ref()
             .is_some_and(|compiler| !compiler.is_interpreted())
+    }
+
+    fn cached_primitive_array_mirror(&self, type_id: u32) -> Option<GcObject> {
+        Self::cached_primitive_array_mirror(self, type_id)
+    }
+
+    fn cache_primitive_array_mirror(&self, type_id: u32, mirror: &GcObject) {
+        Self::cache_primitive_array_mirror(self, type_id, mirror);
     }
 
     #[cfg(not(target_family = "wasm"))]

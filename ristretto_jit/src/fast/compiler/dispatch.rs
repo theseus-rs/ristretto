@@ -9,7 +9,9 @@ use super::fields::{
     emit_checkcast, emit_getfield, emit_getstatic, emit_instanceof, emit_ldc, emit_putfield,
     emit_putstatic,
 };
-use super::{EmitCtx, PendingSafepoint};
+use super::{
+    EmitCtx, PendingSafepoint, emit_inline_thin_monitorenter, emit_inline_thin_monitorexit,
+};
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedInstruction};
 use crate::Result;
 use crate::control_flow_graph::{InstructionControlFlow, StackType};
@@ -586,25 +588,49 @@ fn emit_instruction(
             let obj = stack.pop_object(builder)?;
             let refs = stack_live_refs(stack);
             emit.emit_null_check(builder, locals, &refs, obj, bci)?;
-            emit.shadow.spill(builder, locals, &refs, &[obj], bci)?;
-            let bci_v = builder.ins().iconst(types::I32, bci as i64);
-            builder
-                .ins()
-                .call(emit.helpers.monitorenter, &[emit.ctx_ptr, bci_v, obj]);
-            emit.emit_pending_exception_check(builder, bci);
+            let ctx_ptr = emit.ctx_ptr;
+            let heap = emit.heap;
+            let helper = emit.helpers.monitorenter;
+            let shadow = emit.shadow;
+            emit_inline_thin_monitorenter(
+                builder,
+                ctx_ptr,
+                heap,
+                obj,
+                bci,
+                helper,
+                |b| shadow.spill(b, locals, &refs, &[obj], bci),
+                |b, done| {
+                    emit.emit_pending_exception_check(b, bci);
+                    b.ins().jump(done, &[]);
+                },
+            )?;
             emit.barrier_elision.on_safepoint_or_call();
+            emit.barrier_elision.record_non_null(obj);
         }
         Instruction::Monitorexit => {
             let obj = stack.pop_object(builder)?;
             let refs = stack_live_refs(stack);
             emit.emit_null_check(builder, locals, &refs, obj, bci)?;
-            emit.shadow.spill(builder, locals, &refs, &[obj], bci)?;
-            let bci_v = builder.ins().iconst(types::I32, bci as i64);
-            builder
-                .ins()
-                .call(emit.helpers.monitorexit, &[emit.ctx_ptr, bci_v, obj]);
-            emit.emit_pending_exception_check(builder, bci);
+            let ctx_ptr = emit.ctx_ptr;
+            let heap = emit.heap;
+            let helper = emit.helpers.monitorexit;
+            let shadow = emit.shadow;
+            emit_inline_thin_monitorexit(
+                builder,
+                ctx_ptr,
+                heap,
+                obj,
+                bci,
+                helper,
+                |b| shadow.spill(b, locals, &refs, &[obj], bci),
+                |b, done| {
+                    emit.emit_pending_exception_check(b, bci);
+                    b.ins().jump(done, &[]);
+                },
+            )?;
             emit.barrier_elision.on_safepoint_or_call();
+            emit.barrier_elision.record_non_null(obj);
         }
 
         // Exceptions

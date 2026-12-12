@@ -319,6 +319,7 @@ impl Tlab {
 
     /// Retires the currently held Immix block (marking it `BLOCK_STATE_FULL` so sweep may visit it).
     pub fn retire_block(&mut self, collector: &GarbageCollector, slot: &MutatorSlot) {
+        slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
         self.flush_counters(collector, slot);
         if !self.block.is_null() {
             // SAFETY: this TLAB exclusively owns `self.block`.
@@ -510,8 +511,72 @@ impl Tlab {
 // Thread-local active ExecutionContext binding (for GC-safe detach & self-handshake)
 // ---------------------------------------------------------------------------
 
+/// Deferred JIT TLAB bump state registered while a synchronous Fast-JIT helper runs on the
+/// attached mutator thread. Flushed lazily into `slot.tlab` only if Rust code actually accesses
+/// the mutator's TLAB, detaches, or executes a GC handshake.
+struct PendingJitTlabFlush {
+    slot_ptr: *const MutatorSlot,
+    cursor: *mut u8,
+    span_start: *mut u8,
+    alloc_objects: usize,
+    shadow_frame_top: *const ShadowFrame,
+    flushed: bool,
+}
+
 thread_local! {
     static CURRENT_CONTEXT: Cell<*const ExecutionContextInner> = const { Cell::new(std::ptr::null()) };
+    static PENDING_JIT_TLAB: Cell<*mut PendingJitTlabFlush> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Flushes any deferred JIT TLAB bump state belonging to `slot` into the already-locked `tlab`.
+#[inline]
+pub(crate) fn flush_pending_jit_tlab_into(tlab: &mut Tlab, slot: &MutatorSlot) {
+    let _ = PENDING_JIT_TLAB.try_with(|cell| {
+        let ptr = cell.get();
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ptr` points to a live `PendingJitTlabFlush` pinned on the current OS thread's
+        // stack by `ExecutionContext::with_lazy_jit_tlab_flush`.
+        let pending = unsafe { &mut *ptr };
+        if !std::ptr::eq(pending.slot_ptr, slot) {
+            return;
+        }
+        if !pending.flushed {
+            pending.flushed = true;
+            let delta = (pending.cursor as usize).saturating_sub(pending.span_start as usize);
+            tlab.cursor = pending.cursor;
+            tlab.shadow_frame_top = pending.shadow_frame_top;
+            if delta != 0 {
+                tlab.local_alloc_bytes = tlab.local_alloc_bytes.saturating_add(delta);
+            }
+            if pending.alloc_objects != 0 {
+                tlab.local_alloc_objects = tlab
+                    .local_alloc_objects
+                    .saturating_add(pending.alloc_objects);
+                tlab.local_hits = tlab
+                    .local_hits
+                    .saturating_add(u64::try_from(pending.alloc_objects).unwrap_or(u64::MAX));
+            }
+            slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        cell.set(std::ptr::null_mut());
+    });
+}
+
+#[inline]
+fn has_pending_jit_tlab_for(slot: &MutatorSlot) -> bool {
+    PENDING_JIT_TLAB
+        .try_with(|cell| {
+            let ptr = cell.get();
+            if ptr.is_null() {
+                return false;
+            }
+            // SAFETY: `ptr` points to a live stack-pinned `PendingJitTlabFlush` on this thread.
+            let pending = unsafe { &*ptr };
+            !pending.flushed && std::ptr::eq(pending.slot_ptr, slot)
+        })
+        .unwrap_or(false)
 }
 
 /// Returns the currently attached `MutatorSlot` on this OS thread, if any.
@@ -556,6 +621,8 @@ pub(crate) fn with_current_tlab<R>(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tlab = guard.as_mut()?;
+            flush_pending_jit_tlab_into(tlab, &inner.slot);
+            inner.slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
             Some(f(tlab, &inner.slot))
         })
         .ok()
@@ -584,6 +651,8 @@ pub(crate) fn try_with_current_tlab<R>(
                 return None;
             };
             let tlab = guard.as_mut()?;
+            flush_pending_jit_tlab_into(tlab, &inner.slot);
+            inner.slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
             Some(f(tlab, &inner.slot))
         })
         .ok()
@@ -670,6 +739,7 @@ impl Drop for AttachGuard {
             && let Ok(mut guard) = inner.slot.tlab.try_lock()
             && let Some(tlab) = guard.as_mut()
         {
+            flush_pending_jit_tlab_into(tlab, &inner.slot);
             tlab.flush_counters(&inner.collector, &inner.slot);
             inner
                 .slot
@@ -743,6 +813,8 @@ impl ExecutionContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tlab = guard.as_mut().expect("execution context TLAB initialized");
+        flush_pending_jit_tlab_into(tlab, &self.inner.slot);
+        self.inner.slot.tlab_epoch.fetch_add(1, Ordering::Relaxed);
         operation(tlab, &self.inner.slot)
     }
 
@@ -792,6 +864,17 @@ impl ExecutionContext {
             fn drop(&mut self) {
                 self.slot.resume_attach(self.saved, self.prev_tls);
                 let _ = CURRENT_CONTEXT.try_with(|cell| cell.set(self.prev_ctx));
+            }
+        }
+        if has_pending_jit_tlab_for(&self.inner.slot) {
+            let mut guard = self
+                .inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tlab) = guard.as_mut() {
+                flush_pending_jit_tlab_into(tlab, &self.inner.slot);
             }
         }
         let prev_ctx = CURRENT_CONTEXT
@@ -875,6 +958,7 @@ impl ExecutionContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tlab) = guard.as_mut() {
+            flush_pending_jit_tlab_into(tlab, &self.inner.slot);
             let delta = (cursor as usize).saturating_sub(span_start as usize);
             tlab.cursor = cursor;
             tlab.shadow_frame_top = shadow_frame_top;
@@ -888,6 +972,83 @@ impl ExecutionContext {
                     .saturating_add(u64::try_from(alloc_objects).unwrap_or(u64::MAX));
             }
         }
+    }
+
+    /// Publishes only the active JIT `ShadowFrame` chain head without touching the TLAB lock.
+    ///
+    /// Used by synchronous Fast-JIT runtime helpers when no JIT inline TLAB allocations have
+    /// occurred since the last sync, ensuring concurrent GC root scans see the caller's live
+    /// shadow frames with a single `Release` store.
+    #[inline]
+    pub fn jit_publish_shadow_frame_top(&self, shadow_frame_top: *const ShadowFrame) {
+        self.inner
+            .slot
+            .shadow_frame_top
+            .store(shadow_frame_top.cast_mut(), Ordering::Release);
+    }
+
+    /// Returns the per-mutator TLAB modification epoch counter.
+    ///
+    /// If unchanged across a synchronous runtime helper call (and `alloc_mark_word` has not
+    /// changed), the JIT's cached `(tlab_cursor, tlab_limit, alloc_mark_word)` stays valid and
+    /// `jit_tlab_sync_in` can be skipped without acquiring `slot.tlab`.
+    #[inline]
+    #[must_use]
+    pub fn jit_tlab_epoch(&self) -> u64 {
+        self.inner.slot.tlab_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Executes `operation` while publishing `shadow_frame_top` lock-free and deferring the
+    /// `slot.tlab` mutex flush unless `operation` actually touches this mutator's TLAB, detaches,
+    /// or triggers a GC handshake.
+    ///
+    /// Returns `(output, tlab_mutated)`. When `tlab_mutated` is `false` (and `alloc_mark_word` is
+    /// unchanged), the caller can skip `jit_tlab_sync_in` with zero mutex locks on both entry and
+    /// exit.
+    #[inline]
+    pub fn with_lazy_jit_tlab_flush<R>(
+        &self,
+        cursor: *mut u8,
+        span_start: *mut u8,
+        alloc_objects: usize,
+        shadow_frame_top: *const ShadowFrame,
+        operation: impl FnOnce() -> R,
+    ) -> (R, bool) {
+        struct PendingFlushGuard {
+            prev: *mut PendingJitTlabFlush,
+        }
+        impl Drop for PendingFlushGuard {
+            #[inline]
+            fn drop(&mut self) {
+                let _ = PENDING_JIT_TLAB.try_with(|cell| cell.set(self.prev));
+            }
+        }
+
+        self.inner
+            .slot
+            .shadow_frame_top
+            .store(shadow_frame_top.cast_mut(), Ordering::Release);
+        let epoch_before = self.inner.slot.tlab_epoch.load(Ordering::Relaxed);
+        let needs_flush = cursor != span_start || alloc_objects != 0;
+        let mut pending = PendingJitTlabFlush {
+            slot_ptr: Arc::as_ptr(&self.inner.slot),
+            cursor,
+            span_start,
+            alloc_objects,
+            shadow_frame_top,
+            flushed: !needs_flush,
+        };
+        let guard = needs_flush.then(|| {
+            let prev = PENDING_JIT_TLAB
+                .try_with(|cell| cell.replace(&raw mut pending))
+                .unwrap_or(std::ptr::null_mut());
+            PendingFlushGuard { prev }
+        });
+        let out = operation();
+        drop(guard);
+        let tlab_mutated = (needs_flush && pending.flushed)
+            || self.inner.slot.tlab_epoch.load(Ordering::Relaxed) != epoch_before;
+        (out, tlab_mutated)
     }
 
     /// Cold JIT safepoint handshake handler: flushes JIT TLAB state and `ShadowFrame` chain,
@@ -913,6 +1074,7 @@ impl ExecutionContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tlab) = guard.as_mut() {
+            flush_pending_jit_tlab_into(tlab, &self.inner.slot);
             let delta = (cursor as usize).saturating_sub(span_start as usize);
             tlab.cursor = cursor;
             tlab.shadow_frame_top = shadow_frame_top;
@@ -1116,5 +1278,62 @@ impl ExecutionContext {
         self.inner
             .slot
             .drain_satb(|ptr| self.inner.collector.enqueue_mark_root(ptr));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Configuration;
+
+    #[test]
+    fn lazy_jit_tlab_flush_defers_and_materializes_on_allocation() {
+        let gc = GarbageCollector::with_config(Configuration::default());
+        let ctx = ExecutionContext::new(gc);
+        ctx.with(|| {
+            // Prime a TLAB span via a fast-path allocation refill first.
+            ctx.with_tlab(|tlab, slot| {
+                tlab.refill(&ctx.inner.collector, slot, 64, true)
+                    .expect("refill");
+            });
+            let (cursor, limit, _mw) = ctx.jit_tlab_sync_in();
+            let epoch_before = ctx.jit_tlab_epoch();
+            ctx.jit_publish_shadow_frame_top(std::ptr::null());
+
+            // Operation that does not touch the TLAB skips flush completely.
+            let (val, mutated) =
+                ctx.with_lazy_jit_tlab_flush(cursor, cursor, 0, std::ptr::null(), || 42);
+            assert_eq!(val, 42);
+            assert!(!mutated);
+            assert_eq!(ctx.jit_tlab_epoch(), epoch_before);
+
+            // Simulate a 32-byte JIT bump without flushing; an operation that touches the TLAB
+            // triggers `flush_pending_jit_tlab_into` automatically.
+            let remaining = (limit as usize).saturating_sub(cursor as usize);
+            if remaining >= 64 {
+                // SAFETY: `remaining >= 64` keeps `bumped` strictly inside the active TLAB span.
+                let bumped = unsafe { cursor.add(32) };
+                let (no_touch, mutated_no_touch) =
+                    ctx.with_lazy_jit_tlab_flush(bumped, cursor, 1, std::ptr::null(), || 7);
+                assert_eq!(no_touch, 7);
+                assert!(!mutated_no_touch);
+
+                let (allocated, mutated_alloc) =
+                    ctx.with_lazy_jit_tlab_flush(bumped, cursor, 1, std::ptr::null(), || {
+                        ctx.with_tlab(|tlab, _| {
+                            tlab.try_alloc_flat_fast_zeroed(
+                                32,
+                                crate::header::TYPE_ID_BYTE_ARRAY,
+                                16,
+                                0,
+                            )
+                            .is_some()
+                        })
+                    });
+                assert!(allocated);
+                assert!(mutated_alloc);
+            }
+        });
+        ctx.flush();
     }
 }

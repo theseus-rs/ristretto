@@ -19,6 +19,7 @@ mod raw_ops;
 mod reference_view;
 mod wrappers;
 
+pub use array_ops::{flat_arraycopy_prim_raw, flat_arraycopy_ref_raw};
 pub use object_view::FlatObjectView;
 pub(crate) use object_view::resolve_instance_field_slot;
 pub use raw_ops::{
@@ -606,6 +607,66 @@ impl GcObject {
         self.identity().to_i64().cast_unsigned() as usize
     }
 
+    /// Attempts to ensure this object's monitor header state is inflated (`INFLATED_LOCK_BIT`).
+    ///
+    /// - If already inflated (`10`), returns `true`.
+    /// - If unlocked (`00`), atomically transitions `00 -> 10` and returns `true`.
+    /// - If thin-locked by another thread (`01`), marks contended (`01 -> 11`) and returns `false`.
+    /// - If already thin-locked + contended (`11`), returns `false`.
+    #[inline]
+    #[must_use]
+    pub fn try_inflate_monitor_sync(&self) -> bool {
+        use ristretto_gc::header::{
+            INFLATED_LOCK_BIT, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT,
+        };
+        use std::sync::atomic::Ordering;
+
+        // SAFETY: `self` keeps `self.header` rooted and live.
+        let mw = unsafe { &(*self.header).mark_word };
+        let mut word = mw.load(Ordering::Acquire);
+        loop {
+            match word & LOCK_MASK {
+                INFLATED_LOCK_BIT => return true,
+                0 => {
+                    let next = (word & !LOCK_MASK) | INFLATED_LOCK_BIT;
+                    match mw.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => return true,
+                        Err(observed) => word = observed,
+                    }
+                }
+                THIN_LOCK_BIT => {
+                    let next = (word & !LOCK_MASK) | THIN_CONTENDED_BITS;
+                    match mw.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire)
+                    {
+                        Ok(_) => return false,
+                        Err(observed) => word = observed,
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Atomically publishes the inflated monitor state (`10`) in this object's `mark_word` after
+    /// the current thin-lock owner has already acquired the heavy `Monitor`.
+    #[inline]
+    pub fn mark_monitor_inflated(&self) {
+        use ristretto_gc::header::{INFLATED_LOCK_BIT, LOCK_MASK};
+        use std::sync::atomic::Ordering;
+
+        // SAFETY: `self` keeps `self.header` rooted and live.
+        let mw = unsafe { &(*self.header).mark_word };
+        let mut word = mw.load(Ordering::Relaxed);
+        loop {
+            let next = (word & !LOCK_MASK) | INFLATED_LOCK_BIT;
+            match mw.compare_exchange_weak(word, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(observed) => word = observed,
+            }
+        }
+    }
+
     /// Returns the JVM class name (`[B`, `[Ljava/lang/Object;`, `java/lang/String`, etc.).
     ///
     /// # Errors
@@ -632,6 +693,34 @@ impl GcObject {
         unsafe { flat_header_class(&self.collector, self.header) }.ok_or_else(|| {
             InvalidValueType("Expected class instance or reference array".to_owned())
         })
+    }
+
+    /// Returns `true` if this flat heap object is a reference array (`FlatObjectKind::ReferenceArray`).
+    #[inline]
+    #[must_use]
+    pub fn is_reference_array(&self) -> bool {
+        let type_id = self.type_id();
+        type_id > TYPE_ID_DOUBLE_ARRAY
+            && self
+                .collector
+                .types()
+                .get(type_id)
+                .is_some_and(|desc| desc.kind == FlatObjectKind::ReferenceArray)
+    }
+
+    /// Lock-free lookup of this object's cached `java.lang.Class` mirror, if already materialized
+    /// on its [`Class`]. Returns `None` for primitive arrays or when the mirror has not been
+    /// materialized yet.
+    #[inline]
+    #[must_use]
+    pub fn cached_class_mirror(&self) -> Option<Self> {
+        if self.type_id() <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self` keeps `self.collector` alive and `self.header` rooted.
+        let class = unsafe { flat_header_class_ref(&self.collector, self.header) }?;
+        let mirror_hdr = class.cached_object_header();
+        (!mirror_hdr.is_null()).then(|| Self::from_live_header_rooted(&self.collector, mirror_hdr))
     }
 
     /// Lock-free read view classifying this flat object as a [`FlatReference`].

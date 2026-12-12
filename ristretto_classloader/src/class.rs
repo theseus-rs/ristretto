@@ -175,6 +175,9 @@ pub struct Class {
     /// like `getDeclaredMethods()` to return methods in a consistent order.
     methods: IndexMap<String, Arc<Method>>,
     object: RwLock<Option<ClassValueSlot>>,
+    /// Lock-free cached raw `ObjectHeader` pointer of this class's `java.lang.Class` mirror
+    /// (`0` until materialized via `set_object` / `set_object_if_absent`).
+    cached_object_header: AtomicUsize,
     protection_domain: RwLock<Option<ClassValueSlot>>,
     signers: RwLock<Option<ClassValueSlot>>,
     /// Live-object constant pool patches installed by `Unsafe.defineAnonymousClass`.
@@ -204,6 +207,8 @@ pub struct Class {
     metaspace_charged: AtomicBool,
     /// True once eager signed-JAR verification has run for this class.
     signed_jar_verified: AtomicBool,
+    /// True if any linked subclass overrides `java/lang/Object.finalize()V`.
+    has_finalizable_subclass: AtomicBool,
 }
 
 impl Class {
@@ -380,6 +385,7 @@ impl Class {
             object_fields,
             methods,
             object: RwLock::new(None),
+            cached_object_header: AtomicUsize::new(0),
             protection_domain: RwLock::new(None),
             signers: RwLock::new(None),
             constant_pool_patches: RwLock::new(None),
@@ -394,6 +400,7 @@ impl Class {
             jfr_instrumented: AtomicBool::new(false),
             metaspace_charged: AtomicBool::new(false),
             signed_jar_verified: AtomicBool::new(false),
+            has_finalizable_subclass: AtomicBool::new(false),
         }))
     }
 
@@ -787,6 +794,29 @@ impl Class {
     /// Reverts a claimed metaspace charge if reservation failed (for example on `OutOfMemoryError`).
     pub fn clear_metaspace_charge(&self) {
         self.metaspace_charged.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` if this class (excluding `java/lang/Object`) declares an instance
+    /// `finalize()V` override.
+    #[must_use]
+    pub fn declares_finalizer(&self) -> bool {
+        self.name() != "java/lang/Object"
+            && self
+                .method("finalize", "()V")
+                .is_some_and(|m| !m.is_static())
+    }
+
+    /// Returns `true` if any linked subclass of this class overrides `java/lang/Object.finalize()V`.
+    #[inline]
+    #[must_use]
+    pub fn has_finalizable_subclass(&self) -> bool {
+        self.has_finalizable_subclass.load(Ordering::SeqCst)
+    }
+
+    /// Records that a linked subclass of this class overrides `java/lang/Object.finalize()V`.
+    #[inline]
+    pub fn mark_finalizable_subclass(&self) {
+        self.has_finalizable_subclass.store(true, Ordering::SeqCst);
     }
 
     /// Get the resolved base element definition of an object array.
@@ -1195,6 +1225,7 @@ impl ristretto_gc::HeapOwner for Class {
         for value in &self.static_values {
             value.clear_reference();
         }
+        self.cached_object_header.store(0, Ordering::Release);
         *self
             .object
             .write()

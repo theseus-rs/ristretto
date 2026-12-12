@@ -8,6 +8,13 @@ use std::sync::Arc;
 
 /// Calling convention for a synchronous intrinsic.
 pub type SyncIntrinsicMethod<T> = fn(Arc<T>, Parameters) -> Result<Option<Value>>;
+/// Non-suspending fast-path probe for a [`IntrinsicMethod::FastSync`] intrinsic.
+///
+/// Returns:
+/// - `Ok(Some(value))`: handled synchronously with return value `value` (`None` for `void`).
+/// - `Ok(None)`: cold path needed; caller must invoke `async_fallback` with the original `Parameters`.
+/// - `Err(error)`: failed synchronously with `error`.
+pub type TrySyncIntrinsicMethod<T> = fn(&Arc<T>, &Parameters) -> Result<Option<Option<Value>>>;
 /// Calling convention for a suspending intrinsic.
 pub type AsyncIntrinsicMethod<T> =
     fn(Arc<T>, Parameters) -> BoxFuture<'static, Result<Option<Value>>>;
@@ -17,6 +24,14 @@ pub type AsyncIntrinsicMethod<T> =
 pub enum IntrinsicMethod<T> {
     /// Executes without allocating a future.
     Sync(SyncIntrinsicMethod<T>),
+    /// Attempts a non-suspending synchronous fast path and falls back to `async_fallback` only
+    /// when `try_sync` returns `Ok(None)` (e.g., cold lazy class mirror materialization).
+    FastSync {
+        /// Synchronous fast-path attempt.
+        try_sync: TrySyncIntrinsicMethod<T>,
+        /// Async fallback invoked when `try_sync` returns `Ok(None)`.
+        async_fallback: AsyncIntrinsicMethod<T>,
+    },
     /// Boxes the future at the registry boundary.
     Async(AsyncIntrinsicMethod<T>),
 }
