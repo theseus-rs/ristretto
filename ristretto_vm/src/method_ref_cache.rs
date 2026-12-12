@@ -164,6 +164,15 @@ impl ResolvedMethodRef {
             .map_or(std::ptr::null_mut(), ClassValueSlot::weak_header_raw)
     }
 
+    /// Zero-clone access to an already-cached `invokespecial` target.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cached_special_target(
+        &self,
+    ) -> Option<&(ResolvedMethod, Option<IntrinsicMethod>)> {
+        self.special_target.get()
+    }
+
     /// Select after checking the receiver for null, and cache only successful selections.
     pub(crate) fn select_special(
         &self,

@@ -446,12 +446,14 @@ impl Thread {
     ) -> Result<DispatchResult> {
         #[cfg(not(target_family = "wasm"))]
         crate::native_stack::check_entry()?;
-        let scoped_access = {
+        let scoped_access = if call.method.is_scoped_memory_access() {
             let arguments = call
                 .parameters
                 .as_values(caller.as_ref().map(CallerFrame::state))?;
             let vm = self.vm()?;
             Self::begin_scoped_access(&vm, &call.method, &arguments)
+        } else {
+            None
         };
 
         self.dispatch_ordinary_method(call, caller, scoped_access)
@@ -951,19 +953,65 @@ impl Thread {
         };
         let mut budget = self.instruction_budget();
         while remaining != 0 {
-            let entry = stack
+            let boundary = if !debug && !debug_active {
+                let reg_outcome = if in_continuation {
+                    crate::reg_vm::execute_reg_batch::<true>(
+                        self,
+                        vm,
+                        &mut stack,
+                        &mut budget,
+                        true,
+                    )?
+                } else {
+                    crate::reg_vm::execute_reg_batch::<false>(
+                        self,
+                        vm,
+                        &mut stack,
+                        &mut budget,
+                        false,
+                    )?
+                };
+                match reg_outcome {
+                    crate::reg_vm::RegBatchOutcome::RootReturn(Some(fv)) => {
+                        BatchExit::ReturnFrame(fv)
+                    }
+                    crate::reg_vm::RegBatchOutcome::RootReturn(None) => {
+                        BatchExit::Complete(ExecutionResult::Return(None))
+                    }
+                    crate::reg_vm::RegBatchOutcome::Exit(exit) => exit,
+                    crate::reg_vm::RegBatchOutcome::UseStackInterpreter => {
+                        let entry = stack.entries.last_mut().ok_or_else(|| {
+                            InternalError("Interpreter stack unexpectedly empty".to_owned())
+                        })?;
+                        let state = entry.state.as_mut().ok_or_else(|| {
+                            InternalError("Interpreter frame state is already in use".to_owned())
+                        })?;
+                        entry.frame.execute_sync_batch_with_budget(
+                            &mut budget,
+                            state,
+                            &mut remaining,
+                            false,
+                        )?
+                    }
+                }
+            } else {
+                let entry = stack.entries.last_mut().ok_or_else(|| {
+                    InternalError("Interpreter stack unexpectedly empty".to_owned())
+                })?;
+                let state = entry.state.as_mut().ok_or_else(|| {
+                    InternalError("Interpreter frame state is already in use".to_owned())
+                })?;
+                entry.frame.execute_sync_batch_with_budget(
+                    &mut budget,
+                    state,
+                    &mut remaining,
+                    debug,
+                )?
+            };
+            let entry_monitor_held = stack
                 .entries
-                .last_mut()
-                .ok_or_else(|| InternalError("Interpreter stack unexpectedly empty".to_owned()))?;
-            let state = entry.state.as_mut().ok_or_else(|| {
-                InternalError("Interpreter frame state is already in use".to_owned())
-            })?;
-            let boundary = entry.frame.execute_sync_batch_with_budget(
-                &mut budget,
-                state,
-                &mut remaining,
-                debug,
-            )?;
+                .last()
+                .is_some_and(|entry| entry.monitor.is_held());
             match boundary {
                 BatchExit::Complete(ExecutionResult::Call(call)) => {
                     if debug
@@ -991,7 +1039,7 @@ impl Thread {
                     }
                 }
                 BatchExit::ReturnFrame(ret_val) => {
-                    if debug || debug_active || entry.monitor.is_held() {
+                    if debug || debug_active || entry_monitor_held {
                         let rooted = ret_val.into_value(Some(vm.garbage_collector()), None);
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Return(Some(rooted)),
@@ -1023,7 +1071,7 @@ impl Thread {
                 }
                 BatchExit::Complete(ExecutionResult::Return(value)) => {
                     // Release monitors and log results outside the stack lock.
-                    if debug || debug_active || entry.monitor.is_held() {
+                    if debug || debug_active || entry_monitor_held {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Return(value),
                         )));

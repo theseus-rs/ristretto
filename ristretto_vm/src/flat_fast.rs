@@ -190,3 +190,50 @@ pub(crate) fn try_write_ref_elem(
     // SAFETY: `arr` is non-null and live in `gc`; `val` is null or live in `gc`.
     unsafe { flat_try_write_ref_elem_fast(gc, arr, index, val) }
 }
+
+/// Runs a zero-refcount borrowed-reference fast intrinsic directly from Register-VM [`FrameValue`]
+/// slots (which remain rooted for the lifetime of the thread's `JavaStack` borrow).
+#[inline]
+pub(crate) fn try_call_fast_intrinsic_raw(
+    gc: &Arc<GarbageCollector>,
+    thread: &Arc<crate::Thread>,
+    try_fast: ristretto_types::FastIntrinsicMethod<crate::Thread>,
+    args: &[FrameValue],
+) -> Result<Option<FrameValue>> {
+    use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue};
+
+    if args.len() > 8 {
+        return Ok(None);
+    }
+    let mut buf = [BorrowedValue::Int(0); 8];
+    for (slot, &fv) in buf.iter_mut().zip(args.iter()) {
+        *slot = match fv {
+            FrameValue::Int(v) => BorrowedValue::Int(v),
+            FrameValue::Long(v) => BorrowedValue::Long(v),
+            FrameValue::Float(v) => BorrowedValue::Float(v),
+            FrameValue::Double(v) => BorrowedValue::Double(v),
+            FrameValue::Object(href) => {
+                // SAFETY: `href` is a live managed reference stored in the thread's active
+                // `RegWindow` / `JavaStack` and stays rooted across the synchronous `try_fast` call.
+                let obj = unsafe { BorrowedObject::from_heap_ref(gc, href) };
+                BorrowedValue::Object(obj)
+            }
+            FrameValue::Unused => BorrowedValue::Int(0),
+        };
+    }
+    let slice = buf.get(..args.len()).unwrap_or(&[]);
+    let Some(ret) = try_fast(thread, slice)? else {
+        return Ok(None);
+    };
+    let fv = match ret {
+        BorrowedReturn::Void => FrameValue::Unused,
+        BorrowedReturn::Int(v) => FrameValue::Int(v),
+        BorrowedReturn::Long(v) => FrameValue::Long(v),
+        BorrowedReturn::Float(v) => FrameValue::Float(v),
+        BorrowedReturn::Double(v) => FrameValue::Double(v),
+        BorrowedReturn::Null => FrameValue::Object(HeapRef::NULL),
+        BorrowedReturn::PinnedHeader(ptr) => FrameValue::Object(HeapRef(ptr)),
+        BorrowedReturn::Object(obj) => FrameValue::Object(obj.heap_ref()),
+    };
+    Ok(Some(fv))
+}

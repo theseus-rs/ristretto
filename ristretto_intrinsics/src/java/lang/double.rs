@@ -1,12 +1,31 @@
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::Value;
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 use zerocopy::transmute;
 
-#[intrinsic_method("java/lang/Double.doubleToRawLongBits(D)J", Any)]
+/// Zero-refcount fast path for `Double.doubleToRawLongBits(D)J`.
+///
+/// # Errors
+/// Never returns an error; returns `Ok(None)` if arguments do not match `(double)`.
+pub fn double_to_raw_long_bits_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Double(double)] = args else {
+        return Ok(None);
+    };
+    let bits: i64 = transmute!(double.to_bits());
+    Ok(Some(BorrowedReturn::Long(bits)))
+}
+
+#[intrinsic_method(
+    "java/lang/Double.doubleToRawLongBits(D)J",
+    Any,
+    fast_sync = double_to_raw_long_bits_fast
+)]
 pub fn double_to_raw_long_bits<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
@@ -16,7 +35,26 @@ pub fn double_to_raw_long_bits<T: Thread + 'static>(
     Ok(Some(Value::Long(bits)))
 }
 
-#[intrinsic_method("java/lang/Double.longBitsToDouble(J)D", Any)]
+/// Zero-refcount fast path for `Double.longBitsToDouble(J)D`.
+///
+/// # Errors
+/// Never returns an error; returns `Ok(None)` if arguments do not match `(long)`.
+pub fn long_bits_to_double_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Long(long)] = args else {
+        return Ok(None);
+    };
+    let bits: u64 = transmute!(*long);
+    Ok(Some(BorrowedReturn::Double(f64::from_bits(bits))))
+}
+
+#[intrinsic_method(
+    "java/lang/Double.longBitsToDouble(J)D",
+    Any,
+    fast_sync = long_bits_to_double_fast
+)]
 pub fn long_bits_to_double<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,

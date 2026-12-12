@@ -314,6 +314,35 @@ impl LocalVariables {
         self.locals.capacity()
     }
 
+    /// Borrow the raw `FrameValue` locals slice for zero-copy Register-VM entry.
+    #[inline]
+    pub(crate) fn as_frame_slice(&self) -> &[FrameValue] {
+        &self.locals
+    }
+
+    /// Overwrite locals directly from a Register-VM register slice while in unpinned sync mode.
+    #[inline]
+    pub(crate) fn overwrite_from_frame_slice(&mut self, values: &[FrameValue]) {
+        self.locals.clear();
+        self.locals.extend_from_slice(values);
+        if let Some(pinned) = &mut self.pinned {
+            pinned.clear();
+            if let Some(gc) = &self.gc {
+                for &slot in values {
+                    let obj = match slot {
+                        FrameValue::Object(href) if !href.is_null() => {
+                            GcObject::from_heap_ref_rooted(gc, href)
+                        }
+                        _ => None,
+                    };
+                    pinned.push(obj);
+                }
+            } else {
+                pinned.resize(values.len(), None);
+            }
+        }
+    }
+
     #[inline]
     fn pinned_ref(&self, index: usize) -> Option<&GcObject> {
         self.pinned
