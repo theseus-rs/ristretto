@@ -1,7 +1,7 @@
 use crate::Error::{InvalidOperand, OperandStackOverflow, OperandStackUnderflow};
 use crate::Result;
 use crate::local_variables::FrameValue;
-use ristretto_classloader::{GcObject, Value};
+use ristretto_classloader::{BorrowedObject, BorrowedValue, GcObject, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use std::fmt::Display;
 use std::sync::Arc;
@@ -216,6 +216,53 @@ impl OperandStack {
             return Err(OperandStackUnderflow);
         };
         Ok(value)
+    }
+
+    /// Invokes `f` with a zero-allocation borrowed view of the top `count` stack operands.
+    ///
+    /// Every non-null reference currently on the stack remains rooted by `self.pinned` or the
+    /// thread's `FrameRootScanner` for the duration of the immutable borrow `&self`.
+    #[inline]
+    pub(crate) fn with_borrowed_last<R>(
+        &self,
+        count: usize,
+        gc: &Arc<GarbageCollector>,
+        f: impl FnOnce(&[BorrowedValue<'_>]) -> R,
+    ) -> Result<R> {
+        let start = self
+            .stack
+            .len()
+            .checked_sub(count)
+            .ok_or(OperandStackUnderflow)?;
+        let slice = self.stack.get(start..).ok_or(OperandStackUnderflow)?;
+        let convert = |fv: FrameValue| match fv {
+            FrameValue::Int(v) => BorrowedValue::Int(v),
+            FrameValue::Long(v) => BorrowedValue::Long(v),
+            FrameValue::Float(v) => BorrowedValue::Float(v),
+            FrameValue::Double(v) => BorrowedValue::Double(v),
+            FrameValue::Object(href) => {
+                #[expect(
+                    unsafe_code,
+                    reason = "all live stack references remain rooted for the lifetime of `&self`"
+                )]
+                // SAFETY: `href` is a live rooted reference stored in this frame's operand stack
+                // and remains rooted for the duration of `&self`.
+                let obj = unsafe { BorrowedObject::from_heap_ref(gc, href) };
+                BorrowedValue::Object(obj)
+            }
+            FrameValue::Unused => BorrowedValue::Int(0),
+        };
+        if slice.len() <= 8 {
+            let mut buf = [BorrowedValue::Int(0); 8];
+            for (slot, &fv) in buf.iter_mut().zip(slice.iter()) {
+                *slot = convert(fv);
+            }
+            let borrowed = buf.get(..slice.len()).unwrap_or(&[]);
+            Ok(f(borrowed))
+        } else {
+            let args: Vec<BorrowedValue<'_>> = slice.iter().copied().map(convert).collect();
+            Ok(f(&args))
+        }
     }
 
     /// Discard the top `count` entries after validated peek-based sync fast paths.

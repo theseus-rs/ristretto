@@ -20,7 +20,9 @@ use crate::{Configuration, ConfigurationBuilder, Result};
 use ahash::AHashMap;
 use portable_atomic::AtomicU64;
 use ristretto_classfile::Version;
-use ristretto_classloader::{Class, ClassLoader, ClassPath, ClassValueSlot, GcObject, Value};
+use ristretto_classloader::{
+    BorrowedReturn, Class, ClassLoader, ClassPath, ClassValueSlot, GcObject, PinnedGcObject, Value,
+};
 use ristretto_gc::{GarbageCollector, GcReachabilityHook, ObjectHeader, Statistics};
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::handles::SocketHandle;
@@ -105,7 +107,7 @@ pub struct VM {
     /// Cached Immix `type_id` for `[Ljava/lang/Object;` (0 until first resolved).
     object_array_type_id: std::sync::atomic::AtomicU32,
     /// Cached `java.lang.Class` mirrors for primitive array type IDs `1..=8`.
-    primitive_array_mirrors: [OnceLock<GcObject>; 9],
+    primitive_array_mirrors: [OnceLock<PinnedGcObject>; 9],
     /// Lazily populated 128-bit Vector API `type_id` and field-offset table for fast JIT SIMD.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -602,20 +604,21 @@ impl VM {
         self.object_array_type_id.store(tid, Ordering::Release);
     }
 
-    /// Returns the cached `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`).
+    /// Returns the cached `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`)
+    /// as a zero-refcount [`BorrowedReturn`].
     #[inline]
-    pub(crate) fn cached_primitive_array_mirror(&self, tid: u32) -> Option<GcObject> {
+    pub(crate) fn cached_primitive_array_mirror_return(&self, tid: u32) -> Option<BorrowedReturn> {
         self.primitive_array_mirrors
             .get(tid as usize)
             .and_then(OnceLock::get)
-            .cloned()
+            .map(PinnedGcObject::as_borrowed_return)
     }
 
     /// Caches the materialized `java.lang.Class` mirror for a primitive array `type_id` (`1..=8`).
     #[inline]
     pub(crate) fn cache_primitive_array_mirror(&self, tid: u32, mirror: &GcObject) {
         if let Some(slot) = self.primitive_array_mirrors.get(tid as usize) {
-            let _ = slot.set(mirror.clone());
+            let _ = slot.set(PinnedGcObject::new(mirror.clone()));
         }
     }
 
@@ -1032,8 +1035,8 @@ impl ristretto_types::VM for VM {
             .is_some_and(|compiler| !compiler.is_interpreted())
     }
 
-    fn cached_primitive_array_mirror(&self, type_id: u32) -> Option<GcObject> {
-        Self::cached_primitive_array_mirror(self, type_id)
+    fn cached_primitive_array_mirror_return(&self, type_id: u32) -> Option<BorrowedReturn> {
+        Self::cached_primitive_array_mirror_return(self, type_id)
     }
 
     fn cache_primitive_array_mirror(&self, type_id: u32, mirror: &GcObject) {

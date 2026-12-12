@@ -65,6 +65,47 @@ fn register_inline_class(
     register_inline_owner(&owner, by_ptr, by_name);
 }
 
+fn is_bootstrap_loader(class: &Class) -> bool {
+    match class.class_loader() {
+        Ok(None) => true,
+        Ok(Some(loader)) => {
+            loader.loader_type() == Some(ristretto_classloader::ClassLoaderType::Bootstrap)
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_builtin_loader(class: &Class) -> bool {
+    match class.class_loader() {
+        Ok(None) => true,
+        Ok(Some(loader)) => loader.loader_type().is_some(),
+        Err(_) => false,
+    }
+}
+
+fn compatible_inline_loader(caller: &Class, target: &Class) -> bool {
+    same_class_loader(caller, target)
+        || (is_builtin_loader(caller)
+            && is_bootstrap_loader(target)
+            && target.name().starts_with("java/"))
+}
+
+fn method_descriptor_is_bootstrap_only(method: &Method) -> bool {
+    let check_ty = |ft: &ristretto_classfile::FieldType| -> bool {
+        let mut cur = ft;
+        while let ristretto_classfile::FieldType::Array(inner) = cur {
+            cur = inner;
+        }
+        match cur {
+            ristretto_classfile::FieldType::Object(name) => name.as_bytes().starts_with(b"java/"),
+            ristretto_classfile::FieldType::Base(_) | ristretto_classfile::FieldType::Array(_) => {
+                true
+            }
+        }
+    };
+    method.parameters().iter().all(check_ty) && method.return_type().is_none_or(check_ty)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "inline provider preloads bounded bytecode call graphs with security and loader guards"
@@ -75,6 +116,9 @@ pub(super) async fn preload_inline_provider<'a>(
     root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     root_method: &Arc<Method>,
 ) -> VmInlineProvider<'a> {
+    const PRELOAD_MAX_DEPTH: usize = 5;
+    const PRELOAD_MAX_METHODS: usize = 64;
+
     let mut by_ptr = ahash::AHashMap::default();
     let mut by_name = ahash::AHashMap::default();
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
@@ -83,21 +127,18 @@ pub(super) async fn preload_inline_provider<'a>(
     // SecurityManager is active, or when the owning class was defined by a custom Java
     // ClassLoader (speculative compile-time loading runs before the callee frame is pushed and
     // would observe the caller's AccessControlContext or premature loadClass side effects).
+    let root_is_builtin = is_builtin_loader(&root_owner.class);
     let allow_speculative_preload = !is_jdk_class_name(root_owner.class.name())
         && thread.active_security_manager().await.is_none()
-        && root_owner
-            .class
-            .class_loader()
-            .ok()
-            .flatten()
-            .is_some_and(|loader| loader.loader_type().is_some());
-    if allow_speculative_preload {
+        && root_is_builtin;
+    let root_loader = root_owner.class.class_loader().ok().flatten();
+    if root_is_builtin {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
         let mut worklist = vec![(root_owner.clone(), root_method.clone(), 0usize)];
 
         while let Some((cur_owner, cur_method, depth)) = worklist.pop() {
-            if depth > 2 {
+            if depth > PRELOAD_MAX_DEPTH || visited_methods.len() >= PRELOAD_MAX_METHODS {
                 continue;
             }
             let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
@@ -145,14 +186,27 @@ pub(super) async fn preload_inline_provider<'a>(
                     continue;
                 };
                 let target_str = target_class_name.to_str_lossy();
-                if target_str.starts_with('[') || is_jdk_class_name(&target_str) {
+                if target_str.starts_with('[') {
                     continue;
                 }
                 let target_class = if let Some(existing) = by_name.get(target_str.as_ref()) {
                     existing.class.clone()
-                } else if let Ok(loaded) = thread
-                    .load_referenced_class(&cur_owner.class, target_class_name)
-                    .await
+                } else if let Some(loader) = cur_owner
+                    .class
+                    .class_loader()
+                    .ok()
+                    .flatten()
+                    .or_else(|| root_loader.clone())
+                    && let Some(loaded) = loader.find_loaded(target_class_name).await
+                    && compatible_inline_loader(&cur_owner.class, &loaded)
+                {
+                    register_inline_class(&loaded, &mut by_ptr, &mut by_name);
+                    loaded
+                } else if allow_speculative_preload
+                    && !is_jdk_class_name(&target_str)
+                    && let Ok(loaded) = thread
+                        .load_referenced_class(&cur_owner.class, target_class_name)
+                        .await
                     && same_class_loader(&root_owner.class, &loaded)
                 {
                     register_inline_class(&loaded, &mut by_ptr, &mut by_name);
@@ -160,14 +214,15 @@ pub(super) async fn preload_inline_provider<'a>(
                 } else {
                     continue;
                 };
-                if depth < 2
+                if depth < PRELOAD_MAX_DEPTH
+                    && visited_methods.len() < PRELOAD_MAX_METHODS
                     && let Some(name_and_type_index) = method_nat
                     && let Ok((name_idx, desc_idx)) = cp.try_get_name_and_type(name_and_type_index)
                     && let (Ok(mname), Ok(mdesc)) =
                         (cp.try_get_utf8(*name_idx), cp.try_get_utf8(*desc_idx))
                     && let Ok(resolved) =
                         target_class.resolve_method(&mname.to_str_lossy(), &mdesc.to_str_lossy())
-                    && same_class_loader(&root_owner.class, &resolved.declaring_class)
+                    && compatible_inline_loader(&cur_owner.class, &resolved.declaring_class)
                     && visited_methods.insert(cache_key(&resolved.method))
                 {
                     register_inline_class(&resolved.declaring_class, &mut by_ptr, &mut by_name);
@@ -187,14 +242,6 @@ pub(super) async fn preload_inline_provider<'a>(
             .then_some(Arc::as_ptr(root_owner) as usize),
         by_ptr,
         by_name,
-    }
-}
-
-fn class_package(class: &Class) -> &str {
-    let name = class.name();
-    match name.rfind('/') {
-        Some(idx) => name.get(..idx).unwrap_or(""),
-        None => "",
     }
 }
 
@@ -243,11 +290,13 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let referenced_class = &referenced_owner.class;
         if referenced_class.is_interface()
             || referenced_class.is_array()
-            || !same_class_loader(caller_class, referenced_class)
+            || !compatible_inline_loader(caller_class, referenced_class)
         {
             return false;
         }
-        let same_package = class_package(caller_class) == class_package(referenced_class);
+        let same_package = caller_class
+            .same_runtime_package(referenced_class)
+            .unwrap_or(false);
         if !referenced_class
             .class_file()
             .access_flags
@@ -258,7 +307,12 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         }
         let caller_mod = caller_class.module_name().ok().flatten();
         let target_mod = referenced_class.module_name().ok().flatten();
-        if caller_mod != target_mod {
+        if caller_mod.is_some() && target_mod.is_some() && caller_mod != target_mod {
+            return false;
+        }
+        if !same_class_loader(caller_class, referenced_class)
+            && target_mod.as_deref() != Some("java.base")
+        {
             return false;
         }
 
@@ -312,10 +366,18 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         };
 
         let declaring = &target.declaring_class;
-        if !same_class_loader(caller_class, declaring) {
+        let same_loader = same_class_loader(caller_class, declaring);
+        if !compatible_inline_loader(caller_class, declaring) {
             return false;
         }
         let method = &target.method;
+        if !same_loader
+            && (!method.is_public()
+                || !method_descriptor_is_bootstrap_only(method)
+                || declaring.module_name().ok().flatten().as_deref() != Some("java.base"))
+        {
+            return false;
+        }
         if method.is_native()
             || method.is_abstract()
             || (!declaring.is_verified() && Thread::should_verify_class(self.vm, declaring))
@@ -335,7 +397,9 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         {
             return false;
         }
-        let decl_same_pkg = class_package(caller_class) == class_package(declaring);
+        let decl_same_pkg = caller_class
+            .same_runtime_package(declaring)
+            .unwrap_or(false);
         let accessible = if method.is_private() {
             Arc::ptr_eq(caller_class, declaring)
         } else if method.is_public() {

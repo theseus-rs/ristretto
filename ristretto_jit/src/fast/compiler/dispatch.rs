@@ -5,17 +5,21 @@ use super::array_alloc::{
     emit_multianewarray, emit_new, emit_newarray, emit_prim_array_store,
 };
 use super::calls::{emit_invoke, emit_invokedynamic};
+use super::cfg_analysis::{
+    BytecodeCfg, LoopBound, LoopStep, VersionedCountedLoop, detect_versioned_counted_loops,
+};
 use super::fields::{
     emit_checkcast, emit_getfield, emit_getstatic, emit_instanceof, emit_ldc, emit_putfield,
     emit_putstatic,
 };
 use super::{
-    EmitCtx, PendingSafepoint, emit_inline_thin_monitorenter, emit_inline_thin_monitorexit,
+    EmitCtx, ImmutableFacts, PendingSafepoint, emit_inline_thin_monitorenter,
+    emit_inline_thin_monitorexit,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedInstruction};
 use crate::Result;
 use crate::control_flow_graph::{InstructionControlFlow, StackType};
-use crate::fast::abi::FastValueKind;
+use crate::fast::abi::{FastJitContext, FastValueKind};
 use crate::instruction::{
     CallTarget, FieldKind, aconst_null, aload_ref, aload_ref_0, aload_ref_1, aload_ref_2,
     aload_ref_3, aload_ref_w, astore_ref, astore_ref_0, astore_ref_1, astore_ref_2, astore_ref_3,
@@ -50,27 +54,142 @@ pub(super) fn emit_bytecode_loop(
     stack: &mut OperandStack,
     instructions: &[Instruction],
 ) -> Result<()> {
+    let cfg = BytecodeCfg::analyze(instructions, blocks, emit.exception_table)?;
+    let entry_facts = emit.barrier_elision.snapshot_immutable();
+    let mut block_exit_facts: AHashMap<usize, ImmutableFacts> = AHashMap::default();
+    let mut edge_non_null: AHashMap<usize, Value> = AHashMap::default();
+
+    // Detect pure counted inner loops eligible for pre-loop range-check versioning (`header_pc > 0`).
+    let versioned_loops: Vec<VersionedCountedLoop> = detect_versioned_counted_loops(
+        &cfg,
+        instructions,
+        emit.exception_table,
+        block_stack_params,
+        emit.constant_pool,
+        emit.inliner,
+        emit.declaring_class_ptr,
+        emit.method_kind_flags,
+    )
+    .into_iter()
+    .filter(|vl| vl.header_pc > 0)
+    .collect();
+
+    let mut header_guards: AHashMap<usize, Block> = AHashMap::default();
+    let mut block_to_loop_idx: AHashMap<usize, usize> = AHashMap::default();
+    let mut fast_loop_blocks: Vec<(AHashMap<usize, Block>, Vec<Value>)> =
+        Vec::with_capacity(versioned_loops.len());
+    for (idx, vl) in versioned_loops.iter().enumerate() {
+        let guard_block = builder.create_block();
+        header_guards.insert(vl.header_pc, guard_block);
+        let mut cloned = AHashMap::default();
+        let mut cloned_refs = Vec::new();
+        for &pc in &vl.loop_block_pcs {
+            block_to_loop_idx.insert(pc, idx);
+            let blk = builder.create_block();
+            if let Some(sig) = block_stack_params.get(&pc) {
+                for &(ty, is_ref) in sig {
+                    let param = builder.append_block_param(blk, ty);
+                    if is_ref {
+                        cloned_refs.push(param);
+                    }
+                }
+            }
+            cloned.insert(pc, blk);
+        }
+        fast_loop_blocks.push((cloned, cloned_refs));
+    }
+
+    // Outside any versioned loop, every entry edge targeting a versioned loop header routes
+    // through its pre-loop range-check `guard_block`. Inside the checked version of a loop,
+    // backedges stay on the checked header `blocks[header_pc]`.
+    let mut outside_blocks = blocks.clone();
+    for (&header_pc, &guard_block) in &header_guards {
+        outside_blocks.insert(header_pc, guard_block);
+    }
+
     let mut pending_safepoints: Vec<PendingSafepoint> = Vec::new();
-    let mut working_blocks = blocks.clone();
+    let mut working_blocks = outside_blocks.clone();
     let mut block_is_terminated = false;
+    let mut cur_block_pc = 0usize;
+    let mut active_checked_loop: Option<usize> = None;
+
+    let pc_of_ins: Vec<usize> = Instruction::with_offsets(instructions)
+        .map(|(pc, _)| pc)
+        .collect();
 
     for (bci, instruction) in Instruction::with_offsets(instructions) {
         if let Some(&block) = blocks.get(&bci) {
             if bci != 0 {
+                block_exit_facts.insert(cur_block_pc, emit.barrier_elision.snapshot_immutable());
                 if !block_is_terminated {
                     let args = stack.as_block_arguments();
-                    builder.ins().jump(block, &args);
+                    let target = match header_guards.get(&bci) {
+                        Some(&guard)
+                            if active_checked_loop != block_to_loop_idx.get(&bci).copied() =>
+                        {
+                            guard
+                        }
+                        _ => block,
+                    };
+                    builder.ins().jump(target, &args);
                 }
                 builder.switch_to_block(block);
                 stack.reset(builder)?;
-                emit.barrier_elision.on_block_boundary();
+                let dom_facts = cfg
+                    .idom_pc(bci)
+                    .and_then(|dom_pc| block_exit_facts.get(&dom_pc))
+                    .unwrap_or(&entry_facts);
+                emit.barrier_elision.restore_from_dominator(dom_facts);
+                if let Some(&nn) = edge_non_null.get(&bci) {
+                    emit.barrier_elision.record_non_null(nn);
+                }
+                cur_block_pc = bci;
+            }
+            // Keep `working_blocks` pointing directly at `blocks[header_pc]` while inside that
+            // loop's checked body so backedges remain on the checked loop.
+            let next_loop = block_to_loop_idx.get(&bci).copied();
+            if next_loop != active_checked_loop {
+                if let Some(prev_idx) = active_checked_loop {
+                    let prev_hdr = versioned_loops[prev_idx].header_pc;
+                    if let Some(&g) = header_guards.get(&prev_hdr) {
+                        working_blocks.insert(prev_hdr, g);
+                    }
+                }
+                if let Some(cur_idx) = next_loop {
+                    let cur_hdr = versioned_loops[cur_idx].header_pc;
+                    if let Some(&b) = blocks.get(&cur_hdr) {
+                        working_blocks.insert(cur_hdr, b);
+                    }
+                }
+                active_checked_loop = next_loop;
             }
             block_is_terminated = false;
         } else if block_is_terminated {
             continue;
         }
 
-        // Redirect any backward branches (loops!) through a 1-instruction safepoint poll trampoline.
+        // Propagate single-predecessor `ifnull` / `ifnonnull` non-null edge facts.
+        match instruction {
+            Instruction::Ifnull(_) => {
+                if let Some(&val) = stack.as_slice().last() {
+                    let next_pc = bci + instruction.byte_len(bci);
+                    if cfg.single_pred_pc(next_pc) == Some(cur_block_pc) {
+                        edge_non_null.insert(next_pc, val);
+                    }
+                }
+            }
+            Instruction::Ifnonnull(off) => {
+                if let Some(&val) = stack.as_slice().last()
+                    && let Ok(target_pc) = usize::try_from(i64::try_from(bci)? + i64::from(*off))
+                    && cfg.single_pred_pc(target_pc) == Some(cur_block_pc)
+                {
+                    edge_non_null.insert(target_pc, val);
+                }
+            }
+            _ => {}
+        }
+
+        // Redirect any backward branches (loops!) through a strip-mined safepoint trampoline.
         let mut redirected: Vec<(usize, Block)> = Vec::new();
         for offset in instruction.branch_offsets() {
             if offset <= 0 {
@@ -78,7 +197,7 @@ pub(super) fn emit_bytecode_loop(
                 if redirected.iter().any(|(pc, _)| *pc == target_pc) {
                     continue;
                 }
-                let Some(&real_block) = blocks.get(&target_pc) else {
+                let Some(&real_block) = working_blocks.get(&target_pc) else {
                     return Err(InvalidBlockAddress(target_pc));
                 };
                 let trampoline = builder.create_block();
@@ -123,7 +242,114 @@ pub(super) fn emit_bytecode_loop(
         }
     }
 
-    // Emit all backedge safepoint poll trampolines (hot path: 1 load + predicted-not-taken branch).
+    // Emit pre-loop range-check guards and unchecked fast loop versions for all versioned loops.
+    for (vl, (fast_blocks, fast_ref_params)) in versioned_loops.into_iter().zip(fast_loop_blocks) {
+        let guard_block = header_guards[&vl.header_pc];
+        let checked_header = blocks[&vl.header_pc];
+        let fast_header = fast_blocks[&vl.header_pc];
+        emit_versioned_loop_guard(
+            emit,
+            builder,
+            locals,
+            &vl,
+            guard_block,
+            checked_header,
+            fast_header,
+        )?;
+
+        let dom_facts = cfg
+            .idom_pc(vl.header_pc)
+            .and_then(|dom_pc| block_exit_facts.get(&dom_pc))
+            .unwrap_or(&entry_facts);
+        let mut fast_working_blocks = outside_blocks.clone();
+        for (&pc, &blk) in &fast_blocks {
+            fast_working_blocks.insert(pc, blk);
+        }
+
+        let mut fast_stack = OperandStack::with_capacity(stack.capacity());
+        fast_stack.mark_references(fast_ref_params);
+        let mut fast_terminated = false;
+        emit.rce_elided_bcis = vl.elided_bcis;
+
+        for ins_idx in vl.start_ins_idx..vl.end_ins_idx {
+            let bci = pc_of_ins[ins_idx];
+            let instruction = &instructions[ins_idx];
+            if let Some(&fblk) = fast_blocks.get(&bci) {
+                if ins_idx != vl.start_ins_idx && !fast_terminated {
+                    let args = fast_stack.as_block_arguments();
+                    builder.ins().jump(fblk, &args);
+                }
+                builder.switch_to_block(fblk);
+                fast_stack.reset(builder)?;
+                emit.barrier_elision.restore_from_dominator(dom_facts);
+                fast_terminated = false;
+            } else if fast_terminated {
+                continue;
+            }
+
+            let mut redirected: Vec<(usize, Block)> = Vec::new();
+            for offset in instruction.branch_offsets() {
+                if offset <= 0 {
+                    let target_pc = usize::try_from(i64::try_from(bci)? + i64::from(offset))?;
+                    if redirected.iter().any(|(pc, _)| *pc == target_pc) {
+                        continue;
+                    }
+                    let real_block = *fast_working_blocks
+                        .get(&target_pc)
+                        .ok_or(InvalidBlockAddress(target_pc))?;
+                    let trampoline = builder.create_block();
+                    let stack_sig = block_stack_params
+                        .get(&target_pc)
+                        .ok_or(InvalidBlockAddress(target_pc))?;
+                    let mut ref_param_indices = Vec::new();
+                    for (idx, &(ty, is_ref)) in stack_sig.iter().enumerate() {
+                        builder.append_block_param(trampoline, ty);
+                        if is_ref {
+                            ref_param_indices.push(idx);
+                        }
+                    }
+                    fast_working_blocks.insert(target_pc, trampoline);
+                    redirected.push((target_pc, real_block));
+                    pending_safepoints.push(PendingSafepoint {
+                        trampoline,
+                        target_pc,
+                        real_block,
+                        stack_param_count: stack_sig.len(),
+                        ref_param_indices,
+                    });
+                }
+            }
+
+            emit_instruction(
+                emit,
+                builder,
+                &fast_working_blocks,
+                locals,
+                &mut fast_stack,
+                bci,
+                instruction,
+            )?;
+
+            for (target_pc, real_block) in redirected {
+                fast_working_blocks.insert(target_pc, real_block);
+            }
+            if instruction.changes_control_flow() {
+                fast_terminated = true;
+            }
+        }
+        if !fast_terminated && vl.end_ins_idx < instructions.len() {
+            let next_pc = pc_of_ins[vl.end_ins_idx];
+            if let Some(&next_blk) = outside_blocks.get(&next_pc) {
+                let args = fast_stack.as_block_arguments();
+                builder.ins().jump(next_blk, &args);
+            }
+        }
+        emit.rce_elided_bcis.clear();
+    }
+
+    // Emit all backedge safepoint poll trampolines using strip-mined 1,024-iteration countdowns
+    // (hot path: single `dec + jnz` register op with zero memory loads or atomic barriers; cold
+    // path reloads `safepoint_flag_ptr` with `readonly` and polls via Acquire load).
     for sp in pending_safepoints {
         builder.switch_to_block(sp.trampoline);
         let params: Vec<Value> = builder
@@ -133,10 +359,19 @@ pub(super) fn emit_bytecode_loop(
             .copied()
             .collect();
         let block_args: Vec<BlockArg> = params.iter().copied().map(BlockArg::Value).collect();
-        let flag =
-            builder
-                .ins()
-                .atomic_load(types::I8, MemFlagsData::trusted(), emit.safepoint_flag_ptr);
+
+        let sp_flag_ptr = emit.safepoint_flag_ptr.unwrap_or_else(|| {
+            let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+            builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted().with_readonly(true),
+                emit.ctx_ptr,
+                FastJitContext::SAFEPOINT_FLAG_OFFSET,
+            )
+        });
+        let flag = builder
+            .ins()
+            .atomic_load(types::I8, MemFlagsData::trusted(), sp_flag_ptr);
         let cold_poll = builder.create_block();
         builder.set_cold_block(cold_poll);
         builder
@@ -157,6 +392,139 @@ pub(super) fn emit_bytecode_loop(
         builder.ins().jump(sp.real_block, &block_args);
     }
 
+    Ok(())
+}
+
+fn emit_versioned_loop_guard(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    locals: &LocalVariables,
+    vl: &VersionedCountedLoop,
+    guard_block: Block,
+    checked_header: Block,
+    fast_header: Block,
+) -> Result<()> {
+    builder.switch_to_block(guard_block);
+    let init = locals.get_int(builder, vl.iv_local)?;
+    let limit = match vl.bound {
+        LoopBound::Local(l) => locals.get_int(builder, l)?,
+        LoopBound::Const(c) => builder.ins().iconst(types::I32, i64::from(c)),
+        LoopBound::ArrayLength(arr_l) => {
+            let arr = locals.get_object(builder, arr_l)?;
+            let non_null_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(arr, non_null_blk, &[], checked_header, &[]);
+            builder.switch_to_block(non_null_blk);
+            builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_readonly(true),
+                arr,
+                emit.heap.aux_offset as i32,
+            )
+        }
+    };
+
+    // Empty loop executes 0 iterations: jump straight to `checked_header` which exits immediately.
+    let non_empty = builder.ins().icmp(
+        if vl.strict_lt {
+            IntCC::SignedLessThan
+        } else {
+            IntCC::SignedLessThanOrEqual
+        },
+        init,
+        limit,
+    );
+    let check_step_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(non_empty, check_step_blk, &[], checked_header, &[]);
+
+    builder.switch_to_block(check_step_blk);
+    let init64 = builder.ins().sextend(types::I64, init);
+    let limit64 = builder.ins().sextend(types::I64, limit);
+    let max_iv64 = if vl.strict_lt {
+        builder.ins().iadd_imm_s(limit64, -1)
+    } else {
+        limit64
+    };
+
+    // Guard against signed `i32` overflow on `iv + step` (guaranteed impossible for `iv < limit`
+    // with `step == 1`, since `limit <= i32::MAX` => `max_iv + 1 <= i32::MAX`).
+    match vl.step {
+        LoopStep::Const(1) if vl.strict_lt => {}
+        LoopStep::Const(s) => {
+            let max_next = builder.ins().iadd_imm_s(max_iv64, i64::from(s));
+            let no_ovf = builder.ins().icmp_imm_s(
+                IntCC::SignedLessThanOrEqual,
+                max_next,
+                i64::from(i32::MAX),
+            );
+            let next_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(no_ovf, next_blk, &[], checked_header, &[]);
+            builder.switch_to_block(next_blk);
+        }
+        LoopStep::Local(step_l) => {
+            let step_val = locals.get_int(builder, step_l)?;
+            let step_pos = builder
+                .ins()
+                .icmp_imm_s(IntCC::SignedGreaterThan, step_val, 0);
+            let step64 = builder.ins().sextend(types::I64, step_val);
+            let max_next = builder.ins().iadd(max_iv64, step64);
+            let no_ovf = builder.ins().icmp_imm_s(
+                IntCC::SignedLessThanOrEqual,
+                max_next,
+                i64::from(i32::MAX),
+            );
+            let step_ok = builder.ins().band(step_pos, no_ovf);
+            let next_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(step_ok, next_blk, &[], checked_header, &[]);
+            builder.switch_to_block(next_blk);
+        }
+    }
+
+    for g in &vl.guarded_arrays {
+        let arr = locals.get_object(builder, g.arr_local)?;
+        let arr_non_null = builder.create_block();
+        builder
+            .ins()
+            .brif(arr, arr_non_null, &[], checked_header, &[]);
+        builder.switch_to_block(arr_non_null);
+
+        let len32 = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted().with_readonly(true),
+            arr,
+            emit.heap.aux_offset as i32,
+        );
+        let len64 = builder.ins().uextend(types::I64, len32);
+        let min_idx = if g.min_off == 0 {
+            init64
+        } else {
+            builder.ins().iadd_imm_s(init64, i64::from(g.min_off))
+        };
+        let min_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, min_idx, 0);
+        let max_idx = if g.max_off == 0 {
+            max_iv64
+        } else {
+            builder.ins().iadd_imm_s(max_iv64, i64::from(g.max_off))
+        };
+        let max_ok = builder.ins().icmp(IntCC::SignedLessThan, max_idx, len64);
+        let in_bounds = builder.ins().band(min_ok, max_ok);
+        let next_arr = builder.create_block();
+        builder
+            .ins()
+            .brif(in_bounds, next_arr, &[], checked_header, &[]);
+        builder.switch_to_block(next_arr);
+    }
+
+    builder.ins().jump(fast_header, &[]);
     Ok(())
 }
 
@@ -637,11 +1005,14 @@ fn emit_instruction(
         Instruction::Athrow => {
             let exc = stack.pop_object(builder)?;
             let refs = stack_live_refs(stack);
-            emit.shadow.spill(builder, locals, &refs, &[exc], bci)?;
+            let leaf_prev = emit
+                .shadow
+                .spill_and_link(builder, locals, &refs, &[exc], bci)?;
             let bci_v = builder.ins().iconst(types::I32, bci as i64);
             builder
                 .ins()
                 .call(emit.helpers.athrow, &[emit.ctx_ptr, bci_v, exc]);
+            emit.shadow.unlink_if_leaf(builder, leaf_prev);
             emit.jump_to_throw(builder, bci);
         }
 
@@ -673,11 +1044,14 @@ fn emit_int_div_rem(
     builder.ins().brif(rhs, nz_block, &[], zero_block, &[]);
 
     builder.switch_to_block(zero_block);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     builder
         .ins()
         .call(emit.helpers.throw_arith, &[emit.ctx_ptr, bci_v]);
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.jump_to_throw(builder, bci);
 
     builder.switch_to_block(nz_block);
@@ -733,11 +1107,14 @@ fn emit_long_div_rem(
     builder.ins().brif(rhs, nz_block, &[], zero_block, &[]);
 
     builder.switch_to_block(zero_block);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     builder
         .ins()
         .call(emit.helpers.throw_arith, &[emit.ctx_ptr, bci_v]);
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.jump_to_throw(builder, bci);
 
     builder.switch_to_block(nz_block);

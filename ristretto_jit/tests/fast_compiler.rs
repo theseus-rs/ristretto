@@ -22,8 +22,8 @@ use ristretto_classfile::attributes::{Attribute, Instruction, MaxLocals, MaxStac
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FastCompiler, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi,
-    IndyIc, InlineCalleeCallback, InlineProvider, MAX_FAST_CALL_DEPTH, PIC_ENTRIES,
-    ResolvedInstanceField, symbols,
+    IndyIc, InlineCalleeCallback, InlineProvider, MAX_FAST_CALL_DEPTH, ResolvedInstanceField,
+    symbols,
 };
 use ristretto_jit::{CompilationRejection, Result};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
@@ -514,7 +514,7 @@ extern "C" fn pic_invoke_slow(
     _kind_code: i32,
     _cp_idx: i32,
     ic_ptr: *const CallIc,
-    _ic_table_ptr: *const FastIcTable,
+    ic_table_ptr: *const FastIcTable,
     args_ptr: *const u64,
     nargs: i32,
 ) -> i64 {
@@ -543,19 +543,22 @@ extern "C" fn pic_invoke_slow(
             _ => pic_wide_target_2 as *const () as usize,
         }
     };
-    // SAFETY: `ic_ptr` points to the compiled function's pinned `CallIc`.
-    let ic = unsafe { &*ic_ptr };
+    // SAFETY: `ic_ptr` and `ic_table_ptr` point to the compiled function's pinned IC table.
+    let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
+    let epoch = ic_table.call_epoch();
     let state = ic.state.load(Ordering::Acquire);
     if matches!(state, CallIc::UNRESOLVED | CallIc::POLYMORPHIC_FAST) {
-        let count = ic.pic_count.load(Ordering::Acquire) as usize;
-        if count < PIC_ENTRIES {
-            ic.pic_fn_ptrs[count].store(fn_addr, Ordering::Release);
-            ic.pic_type_ids[count].store(tid, Ordering::Release);
-            ic.pic_count.store((count + 1) as u32, Ordering::Release);
-            ic.state.store(CallIc::POLYMORPHIC_FAST, Ordering::Release);
-        } else {
-            ic.state.store(CallIc::MEGAMORPHIC, Ordering::Release);
-        }
+        let _ = ic_table.try_populate_call(
+            ic,
+            epoch,
+            CallIcTarget::PolymorphicFast {
+                expected_type_id: tid,
+                fn_ptr: fn_addr,
+                owner: Arc::new(()),
+            },
+        );
+    } else if state == CallIc::MEGAMORPHIC {
+        let _ = ic_table.insert_megamorphic(epoch, ic, tid, fn_addr, Arc::new(()));
     }
     if nargs == 2 {
         // SAFETY: `fn_addr` matches `(ctx, recv, x) -> u64`.
@@ -719,7 +722,7 @@ fn polymorphic_call_ic_four_way_megamorphic_null_wide_and_reset() -> Result<()> 
     assert_eq!(PIC_SLOW_CALLS.load(Ordering::SeqCst), 4);
     ctx.pending_exception = 0;
 
-    // 5th distinct receiver type transitions CallIc to MEGAMORPHIC.
+    // 5th distinct receiver type transitions CallIc to MEGAMORPHIC with inline `CallIcMega`!
     let ptr5 = std::ptr::from_ref(&h5) as usize as u64;
     // SAFETY: valid 5th receiver header.
     let res5 = unsafe { virt_fn.call_raw(&raw mut ctx, &[ptr5, 5]) };
@@ -729,15 +732,22 @@ fn polymorphic_call_ic_four_way_megamorphic_null_wide_and_reset() -> Result<()> 
         CallIc::MEGAMORPHIC
     );
     assert_eq!(PIC_SLOW_CALLS.load(Ordering::SeqCst), 5);
-    // Megamorphic site routes all calls (even previously cached h1) to invoke_slow.
+    // Inline megamorphic table serves both previously seen h1..h4 AND h5 with ZERO invoke_slow calls!
     let ptr1 = std::ptr::from_ref(&h1) as usize as u64;
     // SAFETY: valid receiver header.
     let res1 = unsafe { virt_fn.call_raw(&raw mut ctx, &[ptr1, 5]) };
     assert_eq!(res1 as i32, 15);
-    assert_eq!(PIC_SLOW_CALLS.load(Ordering::SeqCst), 6);
+    // SAFETY: valid 5th receiver header.
+    let res5_hit = unsafe { virt_fn.call_raw(&raw mut ctx, &[ptr5, 6]) };
+    assert_eq!(res5_hit as i32, 56);
+    assert_eq!(
+        PIC_SLOW_CALLS.load(Ordering::SeqCst),
+        5,
+        "inline CallIcMega must dispatch warmed megamorphic types without hitting invoke_slow"
+    );
 
-    // reset_calls() clears all PIC slots back to UNRESOLVED and bumps epoch cleanly.
-    let prev_epoch = virt_fn.ic_table().calls[0].epoch.load(Ordering::Acquire);
+    // reset_calls() clears all PIC/megamorphic pointers back to UNRESOLVED and bumps call_epoch.
+    let prev_epoch = virt_fn.ic_table().call_epoch();
     virt_fn.ic_table().reset_calls();
     assert_eq!(
         virt_fn.ic_table().calls[0].state_value(),
@@ -745,9 +755,14 @@ fn polymorphic_call_ic_four_way_megamorphic_null_wide_and_reset() -> Result<()> 
     );
     assert_eq!(virt_fn.ic_table().calls[0].pic_len(), 0);
     assert_eq!(
-        virt_fn.ic_table().calls[0].epoch.load(Ordering::Acquire),
-        prev_epoch + 2
+        virt_fn.ic_table().calls[0].pic_ptr.load(Ordering::Acquire),
+        0
     );
+    assert_eq!(
+        virt_fn.ic_table().calls[0].mega_ptr.load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(virt_fn.ic_table().call_epoch(), prev_epoch + 1);
     // Re-warming after reset works cleanly!
     // SAFETY: valid receiver header.
     let res_after = unsafe { virt_fn.call_raw(&raw mut ctx, &[ptr1, 9]) };
@@ -1676,7 +1691,7 @@ fn call_ic_stale_epoch_before_reset_cannot_publish() {
         },
     ));
     assert_eq!(ic.state.load(Ordering::Acquire), CallIc::DIRECT_FAST);
-    assert_eq!(ic.pic_fn_ptrs[0].load(Ordering::Acquire), 0x2222);
+    assert_eq!(ic.fn_ptr.load(Ordering::Acquire), 0x2222);
 }
 
 #[test]
@@ -1914,5 +1929,262 @@ fn sync_intrinsic_trampoline_dispatches_zero_reg_and_wide_arities() -> Result<()
     )?;
     // SAFETY: `ctx` and 5-arg slice match `fn5`.
     assert_eq!(unsafe { fn5.call_raw(&raw mut ctx, &[1, 2, 3, 4, 5]) }, 115);
+    Ok(())
+}
+
+#[test]
+fn leaf_frame_elides_shadow_on_hot_path_and_links_exact_frame_on_throw() -> Result<()> {
+    static SAW_CLASS_PTR: AtomicUsize = AtomicUsize::new(0);
+    static SAW_METHOD_PTR: AtomicUsize = AtomicUsize::new(0);
+    static SAW_BCI: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+    static SAW_PREV_PTR: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn capture_arith(ctx: *mut FastJitContext, bci: i32) {
+        // SAFETY: `ctx` is live on stack and leaf throw path must have lazily linked its
+        // 8-byte-aligned `FastShadowFrame`.
+        let (jit_ctx, sf) = unsafe {
+            let jit_ctx = &mut *ctx;
+            #[expect(clippy::cast_ptr_alignment)]
+            let sf = &*jit_ctx
+                .shadow_frame_top
+                .cast::<ristretto_jit::fast::FastShadowFrame>();
+            (jit_ctx, sf)
+        };
+        SAW_CLASS_PTR.store(sf.class_ptr, Ordering::SeqCst);
+        SAW_METHOD_PTR.store(sf.method_ptr, Ordering::SeqCst);
+        SAW_BCI.store(sf.current_bci.cast_signed(), Ordering::SeqCst);
+        SAW_PREV_PTR.store(sf.prev as usize, Ordering::SeqCst);
+        assert_eq!(sf.current_bci.cast_signed(), bci);
+        jit_ctx.pending_exception = 0xCAFE_BABE;
+    }
+
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("LeafDiv")?;
+    let name_index = pool.add_utf8("div")?;
+    let descriptor_index = pool.add_utf8("(II)I")?;
+    let code_index = pool.add_utf8("Code")?;
+    let method = Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index,
+        descriptor_index,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 2,
+            max_locals: 2,
+            code: vec![
+                Instruction::Iload_0,
+                Instruction::Iload_1,
+                Instruction::Idiv,
+                Instruction::Ireturn,
+            ],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let cf = ClassFile {
+        constant_pool: pool,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class,
+        methods: vec![method],
+        ..Default::default()
+    };
+
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        if *name == symbols::THROW_ARITH {
+            *ptr = capture_arith as *const u8;
+        }
+    }
+
+    let compiler = FastCompiler::new()?;
+    let func = compiler.compile(&cf, &cf.methods[0], 0x1111, 0x2222, TEST_HEAP_ABI, &syms)?;
+
+    let flag = 0u8;
+    let mut ctx = test_jit_context(&flag);
+    let sentinel_prev = 0x4444_0000usize as *const u8;
+    ctx.shadow_frame_top = sentinel_prev;
+    ctx.call_depth = 7;
+
+    // Hot path: returns 21, never touches shadow_frame_top or call_depth.
+    // SAFETY: `ctx` and `(42, 2)` match `(int, int) -> int`.
+    let ok = unsafe { func.call_raw(&raw mut ctx, &[42, 2]) };
+    assert_eq!(ok as i32, 21);
+    assert_eq!(ctx.shadow_frame_top, sentinel_prev);
+    assert_eq!(ctx.call_depth, 7);
+
+    // Cold throw path: links exact `(class_ptr, method_ptr, bci=2, prev)` during throw_arith
+    // and cleanly restores `shadow_frame_top == sentinel_prev` on return!
+    SAW_CLASS_PTR.store(0, Ordering::SeqCst);
+    SAW_METHOD_PTR.store(0, Ordering::SeqCst);
+    SAW_BCI.store(-1, Ordering::SeqCst);
+    SAW_PREV_PTR.store(0, Ordering::SeqCst);
+    // SAFETY: division by zero exercises cold leaf shadow-frame link/unlink.
+    let _ = unsafe { func.call_raw(&raw mut ctx, &[42, 0]) };
+    assert_eq!(ctx.pending_exception, 0xCAFE_BABE);
+    assert_eq!(SAW_CLASS_PTR.load(Ordering::SeqCst), 0x1111);
+    assert_eq!(SAW_METHOD_PTR.load(Ordering::SeqCst), 0x2222);
+    assert_eq!(SAW_BCI.load(Ordering::SeqCst), 2);
+    assert_eq!(SAW_PREV_PTR.load(Ordering::SeqCst), sentinel_prev as usize);
+    assert_eq!(ctx.shadow_frame_top, sentinel_prev);
+    Ok(())
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn counted_loop_rce_versioning_runs_unchecked_fast_path_and_preserves_exact_oob_npe() -> Result<()>
+{
+    #[repr(C, align(16))]
+    struct FakeIntArray {
+        mark_word: u64,
+        type_id: u32,
+        aux: u32,
+        data: [i32; 6],
+    }
+
+    static RCE_OOB_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RCE_NPE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn record_oob(ctx: *mut FastJitContext, _bci: i32, _idx: i32, _len: i32) {
+        RCE_OOB_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: `ctx` is live on stack.
+        unsafe {
+            (*ctx).pending_exception = 0x1111_2222;
+        }
+    }
+    extern "C" fn record_npe(ctx: *mut FastJitContext, _bci: i32) {
+        RCE_NPE_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: `ctx` is live on stack.
+        unsafe {
+            (*ctx).pending_exception = 0x3333_4444;
+        }
+    }
+
+    // Java:
+    // static int sumWindow(int[] a, int start, int end) {
+    //   int s = 0;
+    //   for (int i = start; i < end; i++) {
+    //     s += a[i - 1] + a[i] + a[i + 1];
+    //   }
+    //   return s;
+    // }
+    // Locals: 0=a, 1=start, 2=end, 3=s, 4=i
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("RceHarness")?;
+    let name_index = pool.add_utf8("sumWindow")?;
+    let descriptor_index = pool.add_utf8("([III)I")?;
+    let code_index = pool.add_utf8("Code")?;
+    let code = vec![
+        Instruction::Iconst_0,  // 0: s = 0
+        Instruction::Istore_3,  // 1
+        Instruction::Iload_1,   // 2: i = start
+        Instruction::Istore(4), // 3
+        // Loop header at bci 5:
+        Instruction::Iload(4),      // 5: iload i
+        Instruction::Iload_2,       // 7: iload end
+        Instruction::If_icmpge(29), // 8 -> 37 (exit)
+        Instruction::Iload_3,       // 11: s
+        Instruction::Aload_0,       // 12: a
+        Instruction::Iload(4),      // 13: i
+        Instruction::Iconst_1,      // 15: 1
+        Instruction::Isub,          // 16: i - 1
+        Instruction::Iaload,        // 17: a[i - 1]
+        Instruction::Aload_0,       // 18: a
+        Instruction::Iload(4),      // 19: i
+        Instruction::Iaload,        // 21: a[i]
+        Instruction::Iadd,          // 22
+        Instruction::Aload_0,       // 23: a
+        Instruction::Iload(4),      // 24: i
+        Instruction::Iconst_1,      // 26: 1
+        Instruction::Iadd,          // 27: i + 1
+        Instruction::Iaload,        // 28: a[i + 1]
+        Instruction::Iadd,          // 29
+        Instruction::Iadd,          // 30
+        Instruction::Istore_3,      // 31: s = ...
+        Instruction::Iinc(4, 1),    // 32: i++
+        Instruction::Goto(-30),     // 35 -> 5
+        // Exit at bci 38? Let's compute exact offsets:
+        // 32: Iinc(4,1) = 3 bytes -> 35: Goto(-30) = 3 bytes -> 38!
+        Instruction::Iload_3, // 38
+        Instruction::Ireturn, // 39
+    ];
+    // Verify `If_icmpge` target = 8 + 30 = 38!
+    let mut fixed_code = code;
+    fixed_code[6] = Instruction::If_icmpge(30);
+
+    let method = Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index,
+        descriptor_index,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 6,
+            max_locals: 5,
+            code: fixed_code,
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let cf = ClassFile {
+        constant_pool: pool,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class,
+        methods: vec![method],
+        ..Default::default()
+    };
+
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        if *name == symbols::THROW_AIOOBE {
+            *ptr = record_oob as *const u8;
+        } else if *name == symbols::THROW_NPE {
+            *ptr = record_npe as *const u8;
+        }
+    }
+
+    let compiler = FastCompiler::new()?;
+    let func = compiler.compile(&cf, &cf.methods[0], 0x1000, 0x2000, TEST_HEAP_ABI, &syms)?;
+
+    let arr = FakeIntArray {
+        mark_word: 0,
+        type_id: TEST_HEAP_ABI.type_id_int_array,
+        aux: 6,
+        data: [1, 2, 3, 4, 5, 6],
+    };
+    let arr_ptr = std::ptr::from_ref(&arr) as usize as u64;
+    let flag = 0u8;
+    let mut ctx = test_jit_context(&flag);
+
+    RCE_OOB_CALLS.store(0, Ordering::SeqCst);
+    RCE_NPE_CALLS.store(0, Ordering::SeqCst);
+
+    // Valid range `[1, 5)`: fast unchecked loop runs (`a[0..=5]`).
+    // i=1: 1+2+3=6, i=2: 2+3+4=9, i=3: 3+4+5=12, i=4: 4+5+6=15 => sum=42.
+    // SAFETY: `arr_ptr` points to a valid 16-byte aligned flat int array of length 6.
+    let sum = unsafe { func.call_raw(&raw mut ctx, &[arr_ptr, 1, 5]) };
+    assert_eq!(sum as i32, 42);
+    assert_eq!(ctx.pending_exception, 0);
+    assert_eq!(RCE_OOB_CALLS.load(Ordering::SeqCst), 0);
+
+    // Out-of-bounds range `[1, 6)` (`a[i + 1]` accesses index 6 at i=5): guard sends to checked
+    // loop, throwing exact AIOOBE!
+    // SAFETY: valid array, out-of-bounds end exercises checked fallback.
+    let _ = unsafe { func.call_raw(&raw mut ctx, &[arr_ptr, 1, 6]) };
+    assert_eq!(ctx.pending_exception, 0x1111_2222);
+    assert_eq!(RCE_OOB_CALLS.load(Ordering::SeqCst), 1);
+
+    // Null array with non-empty range: guard sends to checked loop, throwing exact NPE!
+    ctx.pending_exception = 0;
+    // SAFETY: null array tests checked fallback NPE.
+    let _ = unsafe { func.call_raw(&raw mut ctx, &[0, 1, 3]) };
+    assert_eq!(ctx.pending_exception, 0x3333_4444);
+    assert_eq!(RCE_NPE_CALLS.load(Ordering::SeqCst), 1);
+
+    // Null array with EMPTY range `[3, 1)`: 0 iterations, must NOT throw NPE!
+    ctx.pending_exception = 0;
+    // SAFETY: empty loop executes 0 iterations and returns 0 without dereferencing array.
+    let empty_sum = unsafe { func.call_raw(&raw mut ctx, &[0, 3, 1]) };
+    assert_eq!(empty_sum as i32, 0);
+    assert_eq!(ctx.pending_exception, 0);
+    assert_eq!(RCE_NPE_CALLS.load(Ordering::SeqCst), 1);
     Ok(())
 }

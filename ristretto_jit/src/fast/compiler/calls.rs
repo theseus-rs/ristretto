@@ -13,8 +13,8 @@ use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
-    CallIc, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi, IndyIc, MAX_REG_ARGS,
-    PIC_ENTRIES,
+    CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, FastIcTable, FastJitContext, FastValueKind,
+    FlatHeapAbi, IndyIc, MAX_REG_ARGS, PIC_ENTRIES,
 };
 use crate::instruction::{CallTarget, call_signature};
 use crate::local_type::LocalType;
@@ -348,6 +348,7 @@ pub(super) fn emit_invoke(
                         emit.card_table_bias,
                         emit.arena_base,
                         emit.arena_len,
+                        emit.has_calls,
                         emit.epilogue_block,
                         inline_done_block,
                         emit.call_args_slot,
@@ -476,17 +477,28 @@ pub(super) fn emit_invoke(
         CallTarget::Virtual(_) | CallTarget::Interface(_, _) => {
             let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
             let poly_block = builder.create_block();
+            let mega_block = builder.create_block();
             let fast_call_block = builder.create_block();
             builder.append_block_param(fast_call_block, types::I64);
             let is_poly =
                 builder
                     .ins()
                     .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::POLYMORPHIC_FAST));
+            let check_mega = builder.create_block();
+            builder
+                .ins()
+                .brif(is_poly, poly_block, &[], check_mega, &[]);
+
+            builder.switch_to_block(check_mega);
+            let is_mega =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::MEGAMORPHIC));
             if matches!(target, CallTarget::Virtual(_)) {
                 let check_direct = builder.create_block();
                 builder
                     .ins()
-                    .brif(is_poly, poly_block, &[], check_direct, &[]);
+                    .brif(is_mega, mega_block, &[], check_direct, &[]);
 
                 builder.switch_to_block(check_direct);
                 let direct_block = builder.create_block();
@@ -513,44 +525,43 @@ pub(super) fn emit_invoke(
             } else {
                 builder
                     .ins()
-                    .brif(is_poly, poly_block, &[], slow_block, &[]);
+                    .brif(is_mega, mega_block, &[], slow_block, &[]);
             }
 
+            // Single-load immutable PIC dispatch (zero seqlock, zero per-slot atomics).
             builder.switch_to_block(poly_block);
-            // Null-check receiver before loading `ObjectHeader::type_id` (JVMS NPE semantics).
             emit.emit_null_check(builder, locals, &refs, recv, bci)?;
-            let epoch_addr = builder
+            let pic_ptr_addr = builder
                 .ins()
-                .iadd_imm_s(ic_ptr, i64::from(CallIc::EPOCH_OFFSET));
-            let epoch0 = builder
-                .ins()
-                .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
+                .iadd_imm_s(ic_ptr, i64::from(CallIc::PIC_PTR_OFFSET));
+            let pic_ptr =
+                builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), pic_ptr_addr);
+            let pic_valid = builder.create_block();
+            builder.ins().brif(pic_ptr, pic_valid, &[], slow_block, &[]);
+
+            builder.switch_to_block(pic_valid);
             let actual_tid = builder.ins().load(
                 types::I32,
-                MemFlagsData::trusted(),
+                MemFlagsData::trusted().with_readonly(true),
                 recv,
                 emit.heap.type_id_offset as i32,
             );
-
-            // Guard against a zero type_id so an unpopulated PIC slot (0) can never match.
             let probe_entry = builder.create_block();
             builder
                 .ins()
                 .brif(actual_tid, probe_entry, &[], slow_block, &[]);
 
-            let pic_hit_block = builder.create_block();
-            builder.append_block_param(pic_hit_block, types::I64);
-
             let mut cur_probe = probe_entry;
             for slot in 0..PIC_ENTRIES {
                 builder.switch_to_block(cur_probe);
-                let tid_addr = builder
-                    .ins()
-                    .iadd_imm_s(ic_ptr, i64::from(CallIc::pic_type_id_offset(slot)));
-                let cached_tid =
-                    builder
-                        .ins()
-                        .atomic_load(types::I32, MemFlagsData::trusted(), tid_addr);
+                let cached_tid = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted().with_readonly(true),
+                    pic_ptr,
+                    CallIcPic::tid_offset(slot),
+                );
                 let tid_match = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
                 let hit_load_block = builder.create_block();
                 let miss_block = builder.create_block();
@@ -559,23 +570,18 @@ pub(super) fn emit_invoke(
                     .brif(tid_match, hit_load_block, &[], miss_block, &[]);
 
                 builder.switch_to_block(hit_load_block);
-                let fn_addr = builder
-                    .ins()
-                    .iadd_imm_s(ic_ptr, i64::from(CallIc::pic_fn_ptr_offset(slot)));
-                // Acquire load prevents the trailing `epoch1` load from hoisting above `fn_ptr`
-                // on weakly ordered architectures (AArch64/RISC-V).
-                let fn_ptr =
-                    builder
-                        .ins()
-                        .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+                let fn_ptr = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted().with_readonly(true),
+                    pic_ptr,
+                    CallIcPic::fn_offset(slot),
+                );
                 builder
                     .ins()
-                    .jump(pic_hit_block, &[BlockArg::Value(fn_ptr)]);
+                    .jump(fast_call_block, &[BlockArg::Value(fn_ptr)]);
 
                 builder.switch_to_block(miss_block);
                 if slot + 1 < PIC_ENTRIES {
-                    // Slots are filled contiguously from 0..pic_count; an empty slot (0)
-                    // guarantees all subsequent slots are empty so bail straight to slow path.
                     let next_probe = builder.create_block();
                     builder
                         .ins()
@@ -586,21 +592,100 @@ pub(super) fn emit_invoke(
                 }
             }
 
-            builder.switch_to_block(pic_hit_block);
-            let fn_ptr = builder.block_params(pic_hit_block)[0];
-            let epoch1 = builder
+            // Lock-free inline open-addressed megamorphic dispatch (2 readonly probes -> call_indirect).
+            builder.switch_to_block(mega_block);
+            emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+            let mega_ptr_addr = builder
                 .ins()
-                .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
-            let epoch_changed = builder.ins().bxor(epoch0, epoch1);
-            let epoch_odd = builder.ins().band_imm_s(epoch0, 1);
-            let epoch_stale = builder.ins().bor(epoch_changed, epoch_odd);
-            builder.ins().brif(
-                epoch_stale,
-                slow_block,
-                &[],
-                fast_call_block,
-                &[BlockArg::Value(fn_ptr)],
+                .iadd_imm_s(ic_ptr, i64::from(CallIc::MEGA_PTR_OFFSET));
+            let mega_ptr =
+                builder
+                    .ins()
+                    .atomic_load(types::I64, MemFlagsData::trusted(), mega_ptr_addr);
+            let mega_valid = builder.create_block();
+            builder
+                .ins()
+                .brif(mega_ptr, mega_valid, &[], slow_block, &[]);
+
+            builder.switch_to_block(mega_valid);
+            let mega_tid = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_readonly(true),
+                recv,
+                emit.heap.type_id_offset as i32,
             );
+            let mega_probe0 = builder.create_block();
+            builder
+                .ins()
+                .brif(mega_tid, mega_probe0, &[], slow_block, &[]);
+
+            builder.switch_to_block(mega_probe0);
+            let mask32 = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_readonly(true),
+                mega_ptr,
+                CallIcMega::MASK_OFFSET,
+            );
+            let entries_ptr = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted().with_readonly(true),
+                mega_ptr,
+                CallIcMega::ENTRIES_PTR_OFFSET,
+            );
+            let idx0 = builder.ins().band(mega_tid, mask32);
+            let idx0_64 = builder.ins().uextend(types::I64, idx0);
+            let off0 = builder.ins().ishl_imm_s(idx0_64, 4);
+            let slot0 = builder.ins().iadd(entries_ptr, off0);
+            let slot0_tid = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_readonly(true),
+                slot0,
+                CallIcMegaEntry::TID_OFFSET,
+            );
+            let hit0 = builder.ins().icmp(IntCC::Equal, mega_tid, slot0_tid);
+            let mega_hit0 = builder.create_block();
+            let mega_miss0 = builder.create_block();
+            builder.ins().brif(hit0, mega_hit0, &[], mega_miss0, &[]);
+
+            builder.switch_to_block(mega_hit0);
+            let fn0 = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted().with_readonly(true),
+                slot0,
+                CallIcMegaEntry::FN_PTR_OFFSET,
+            );
+            builder.ins().jump(fast_call_block, &[BlockArg::Value(fn0)]);
+
+            builder.switch_to_block(mega_miss0);
+            let mega_probe1 = builder.create_block();
+            builder
+                .ins()
+                .brif(slot0_tid, mega_probe1, &[], slow_block, &[]);
+
+            builder.switch_to_block(mega_probe1);
+            let idx1_raw = builder.ins().iadd_imm_s(idx0, 1);
+            let idx1 = builder.ins().band(idx1_raw, mask32);
+            let idx1_64 = builder.ins().uextend(types::I64, idx1);
+            let off1 = builder.ins().ishl_imm_s(idx1_64, 4);
+            let slot1 = builder.ins().iadd(entries_ptr, off1);
+            let slot1_tid = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_readonly(true),
+                slot1,
+                CallIcMegaEntry::TID_OFFSET,
+            );
+            let hit1 = builder.ins().icmp(IntCC::Equal, mega_tid, slot1_tid);
+            let mega_hit1 = builder.create_block();
+            builder.ins().brif(hit1, mega_hit1, &[], slow_block, &[]);
+
+            builder.switch_to_block(mega_hit1);
+            let fn1 = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted().with_readonly(true),
+                slot1,
+                CallIcMegaEntry::FN_PTR_OFFSET,
+            );
+            builder.ins().jump(fast_call_block, &[BlockArg::Value(fn1)]);
 
             builder.switch_to_block(fast_call_block);
             let target_fn_ptr = builder.block_params(fast_call_block)[0];
@@ -980,11 +1065,12 @@ fn emit_inlined_callee<'a>(
     parent_shadow: &ShadowState,
     ctx_ptr: Value,
     ic_table_ptr: Value,
-    safepoint_flag_ptr: Value,
-    satb_active_ptr: Value,
-    card_table_bias: Value,
-    arena_base: Value,
-    arena_len: Value,
+    safepoint_flag_ptr: Option<Value>,
+    satb_active_ptr: Option<Value>,
+    card_table_bias: Option<Value>,
+    arena_base: Option<Value>,
+    arena_len: Option<Value>,
+    has_calls: bool,
     epilogue_block: Block,
     inline_done_block: Block,
     call_args_slot: Option<StackSlot>,
@@ -1082,11 +1168,12 @@ fn emit_inlined_callee<'a>(
     };
     let callee_shadow = ShadowState {
         liveness: callee_liveness,
-        frame_slot: parent_shadow.frame_slot,
-        roots_slot: parent_shadow.roots_slot,
+        frame_slot: std::cell::Cell::new(parent_shadow.frame_slot.get()),
+        roots_slot: std::cell::Cell::new(parent_shadow.roots_slot.get()),
         capacity: parent_shadow.capacity,
         inherited_roots: caller_live_roots,
         inline_frame_id: child_inline_frame_id,
+        leaf_meta: parent_shadow.leaf_meta,
     };
 
     let ptr_type = builder.func.dfg.value_type(ctx_ptr);
@@ -1192,6 +1279,8 @@ fn emit_inlined_callee<'a>(
             card_table_bias,
             arena_base,
             arena_len,
+            has_calls,
+            rce_elided_bcis: AHashSet::default(),
             epilogue_block,
             return_block: body_return_block,
             return_emitted: false,

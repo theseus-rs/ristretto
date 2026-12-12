@@ -719,7 +719,7 @@ impl Compiler {
         // native code so concurrent GC handshakes never spin-wait on JIT compilation. Compilation
         // only reads immutable class/method metadata and never accesses GC heap objects.
         let compile = || {
-            stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+            stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, || {
                 self.fast_compiler.compile_with_inliner(
                     class_file, method_def, class_ptr, method_ptr, heap, &symbols, inliner,
                 )
@@ -842,9 +842,9 @@ impl Compiler {
         self.fast_cache.entry(key).or_insert(compiled).clone()
     }
 
-    /// Compiles and caches a lightweight fast-JIT trampoline for any synchronous (or `FastSync`)
-    /// VM intrinsic method so JIT callers can dispatch directly through `CallIc` / `IndyIc`
-    /// without entering `run_async_gc_safe` or `FastStackSyncGuard`.
+    /// Compiles and caches a lightweight fast-JIT trampoline for any synchronous (`Sync`,
+    /// `SyncFast`, or `AsyncFast`) VM intrinsic method so JIT callers can dispatch directly
+    /// through `CallIc` / `IndyIc` without entering `run_async_gc_safe` or `FastStackSyncGuard`.
     ///
     /// Returns `None` if interpreted mode is active, the intrinsic is purely async, the method is
     /// `ACC_SYNCHRONIZED` (requires VM monitor acquisition), or the method is stack-sensitive.
@@ -907,7 +907,7 @@ impl Compiler {
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
         let compile = || {
-            stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+            stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, || {
                 self.fast_compiler.compile_sync_intrinsic_trampoline(
                     arg_kinds,
                     return_kind,
