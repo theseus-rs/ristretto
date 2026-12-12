@@ -90,6 +90,8 @@ execution-profile = ["dep:serde", "dep:serde_json"]
 # Export standard C-ABI `JNI_CreateJavaVM`, `JNI_GetCreatedJavaVMs`, and
 # `JNI_GetDefaultJavaVMInitArgs` symbols (opt-in to avoid collisions with system libjvm).
 jni-c-api = []
+# Export Wizer pre-initialization snapshot entry point (`wizer.initialize`) for WASI targets.
+wasi-snapshot = []
 url = [
     "ristretto_classloader/url",
 ]
@@ -99,6 +101,10 @@ ignored = [
     # used by async functions in proc macros
     "async-recursion",
 ]
+
+[[example]]
+name = "wasi_snapshot_bench"
+required-features = ["wasi-snapshot"]
 
 [[bench]]
 harness = false

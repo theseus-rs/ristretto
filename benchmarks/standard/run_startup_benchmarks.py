@@ -30,17 +30,23 @@ COLORS = {
     "openjdk-c1": "#0891B2",
     "openjdk-int": "#64748B",
     "ristretto-jit": "#EA580C",
+    "ristretto-jit-cds": "#16A34A",
     "ristretto-int": "#D97706",
+    "ristretto-int-cds": "#059669",
     "ristretto-wasi": "#7C3AED",
+    "ristretto-wasi-aot": "#9333EA",
 }
 
 LABELS = {
     "openjdk-c2": "OpenJDK 25 (default)",
     "openjdk-c1": "OpenJDK 25 (C1)",
     "openjdk-int": "OpenJDK 25 (-Xint)",
-    "ristretto-jit": "Ristretto (Native JIT)",
-    "ristretto-int": "Ristretto (Native -Xint)",
-    "ristretto-wasi": "Ristretto (WASI / Wasmtime)",
+    "ristretto-jit": "Ristretto (JIT)",
+    "ristretto-jit-cds": "Ristretto (JIT + CDS)",
+    "ristretto-int": "Ristretto (-Xint)",
+    "ristretto-int-cds": "Ristretto (-Xint + CDS)",
+    "ristretto-wasi": "Ristretto (WASI)",
+    "ristretto-wasi-aot": "Ristretto (WASI AOT + CDS)",
 }
 
 
@@ -68,20 +74,33 @@ def build_cmd(
     workers: int,
     ristretto: Path,
     wasm: Path | None,
+    cwasm: Path | None,
     wasmtime: Path | None,
     wasm_jdk: Path | None,
-) -> list[str]:
+    cds_archive: Path | None,
+    wasi_cds_archive: Path | None,
+) -> tuple[list[str], dict[str, str] | None]:
     java = jdk / "bin" / exe_name("java")
     if runtime == "openjdk-c2":
-        return [str(java), f"-Xmx{heap_mib}m", "-cp", str(classes), main_class]
+        return [str(java), f"-Xmx{heap_mib}m", "-cp", str(classes), main_class], None
     if runtime == "openjdk-c1":
-        return [str(java), "-XX:TieredStopAtLevel=1", f"-Xmx{heap_mib}m", "-cp", str(classes), main_class]
+        return [str(java), "-XX:TieredStopAtLevel=1", f"-Xmx{heap_mib}m", "-cp", str(classes), main_class], None
     if runtime == "openjdk-int":
-        return [str(java), "-Xint", f"-Xmx{heap_mib}m", "-cp", str(classes), main_class]
+        return [str(java), "-Xint", f"-Xmx{heap_mib}m", "-cp", str(classes), main_class], None
     if runtime == "ristretto-jit":
-        return [str(ristretto), str(jdk), str(classes), str(heap_mib), str(workers), "jit", main_class]
+        return [str(ristretto), str(jdk), str(classes), str(heap_mib), str(workers), "jit", main_class], None
+    if runtime == "ristretto-jit-cds":
+        assert cds_archive is not None
+        env = dict(os.environ)
+        env["RISTRETTO_CDS_ARCHIVE"] = str(cds_archive)
+        return [str(ristretto), str(jdk), str(classes), str(heap_mib), str(workers), "jit", main_class], env
     if runtime == "ristretto-int":
-        return [str(ristretto), str(jdk), str(classes), str(heap_mib), str(workers), "int", main_class]
+        return [str(ristretto), str(jdk), str(classes), str(heap_mib), str(workers), "int", main_class], None
+    if runtime == "ristretto-int-cds":
+        assert cds_archive is not None
+        env = dict(os.environ)
+        env["RISTRETTO_CDS_ARCHIVE"] = str(cds_archive)
+        return [str(ristretto), str(jdk), str(classes), str(heap_mib), str(workers), "int", main_class], env
     if runtime == "ristretto-wasi":
         assert wasm is not None and wasmtime is not None
         guest_jdk = wasm_jdk or jdk
@@ -96,13 +115,42 @@ def build_cmd(
             "--dir", f"{classes}::/classes",
             str(wasm),
             "/jdk", "/classes", str(heap_mib), "0", "int", main_class,
+        ], None
+    if runtime == "ristretto-wasi-aot":
+        assert cwasm is not None and wasmtime is not None
+        guest_jdk = wasm_jdk or jdk
+        cmd = [
+            str(wasmtime),
+            "run",
+            "--allow-precompiled",
+            "-W", "max-wasm-stack=8388608",
+            "-W", "component-model-async",
+            "-S", "p3",
+            "-S", "http",
+            "--dir", f"{guest_jdk}::/jdk",
+            "--dir", f"{classes}::/classes",
         ]
+        if wasi_cds_archive is not None and wasi_cds_archive.is_file():
+            cmd.extend([
+                "--dir", f"{wasi_cds_archive.parent}::/cds",
+                "--env", f"RISTRETTO_CDS_ARCHIVE=/cds/{wasi_cds_archive.name}",
+            ])
+        cmd.extend([
+            str(cwasm),
+            "/jdk", "/classes", str(heap_mib), "0", "int", main_class,
+        ])
+        return cmd, None
     raise ValueError(f"unknown runtime: {runtime}")
 
 
-def measure_one(cmd: list[str], expected_substr: str, timeout: int) -> float:
+def measure_one(
+    cmd: list[str],
+    expected_substr: str,
+    timeout: int,
+    env: dict[str, str] | None = None,
+) -> float:
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     if proc.returncode != 0:
         raise RuntimeError(f"command failed rc={proc.returncode}: {proc.stderr[:400]}")
@@ -119,8 +167,9 @@ def render_svg(data: dict, out_path: Path) -> None:
     width = 980
     left_pad = 190
     right_pad = 90
-    top_pad = 92
-    row_h = 24
+    legend_rows = 2 if len(runtimes) > 5 else 1
+    top_pad = 92 + (legend_rows - 1) * 20
+    row_h = 22
     bench_gap = 24
     chart_w = width - left_pad - right_pad
 
@@ -146,18 +195,22 @@ def render_svg(data: dict, out_path: Path) -> None:
         '.leg{font-size:11px;fill:#334155}'
         '</style>',
         '<text x="24" y="34" class="title">Cold JVM Startup &amp; First-Iteration Latency (Lower is Better)</text>',
-        f'<text x="24" y="54" class="sub">Median wall-clock ms across {data["repeats"]} cold process launches per runtime (OpenJDK 25 vs Ristretto)</text>',
+        f'<text x="24" y="54" class="sub">Median wall-clock ms across {data["repeats"]} cold process launches per runtime (OpenJDK 25 vs Ristretto + CDS / WASI AOT)</text>',
     ]
 
-    # Legend
+    # Wrapped legend
     lx = 24
     ly = 74
     for rt in runtimes:
         col = COLORS.get(rt, "#334155")
         lbl = LABELS.get(rt, rt)
+        item_w = max(135, len(lbl) * 6 + 34)
+        if lx + item_w > width - 24:
+            lx = 24
+            ly += 20
         parts.append(f'<rect x="{lx}" y="{ly - 9}" width="11" height="11" rx="2" fill="{col}"/>')
         parts.append(f'<text x="{lx + 16}" y="{ly}" class="leg">{lbl}</text>')
-        lx += max(135, len(lbl) * 6 + 34)
+        lx += item_w
 
     # Vertical grid ticks
     for i in range(6):
@@ -202,15 +255,86 @@ def main() -> int:
 
     jdk = args.jdk.resolve()
     classes = compile_startup_benchmarks(jdk)
+    cds_dir = HERE / "build" / "startup_cds"
+    cds_dir.mkdir(parents=True, exist_ok=True)
 
-    runtimes = ["openjdk-c2", "openjdk-c1", "openjdk-int", "ristretto-jit", "ristretto-int"]
+    runtimes = [
+        "openjdk-c2",
+        "openjdk-c1",
+        "openjdk-int",
+        "ristretto-jit",
+        "ristretto-jit-cds",
+        "ristretto-int",
+        "ristretto-int-cds",
+    ]
+    cwasm_path: Path | None = None
+    wasm_jdk_resolved = args.wasm_jdk.resolve() if args.wasm_jdk else None
     if args.wasmtime and args.wasmtime.is_file() and args.wasm.is_file():
         runtimes.append("ristretto-wasi")
+        cwasm_candidate = cds_dir / "standard_bench.cwasm"
+        compile_proc = subprocess.run(
+            [
+                str(args.wasmtime),
+                "compile",
+                "-W", "max-wasm-stack=8388608",
+                "-W", "component-model-async",
+                "-o", str(cwasm_candidate),
+                str(args.wasm),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if compile_proc.returncode == 0 and cwasm_candidate.is_file():
+            cwasm_path = cwasm_candidate
+            runtimes.append("ristretto-wasi-aot")
 
     groups: dict[str, dict[str, dict[str, object]]] = {b: {} for b, _, _ in BENCHMARKS}
     for bench_name, expected, _ in BENCHMARKS:
+        # Dump a fresh native CDS archive for this workload before measuring *-cds runtimes.
+        cds_archive = cds_dir / f"{bench_name}_native.rcds"
+        dump_env = dict(os.environ)
+        dump_env["RISTRETTO_CDS_DUMP"] = "1"
+        dump_env["RISTRETTO_CDS_ARCHIVE"] = str(cds_archive)
+        dump_cmd = [
+            str(args.ristretto),
+            str(jdk),
+            str(classes),
+            str(args.heap_mib),
+            str(args.workers),
+            "int",
+            bench_name,
+        ]
+        _ = measure_one(dump_cmd, expected, args.timeout, env=dump_env)
+
+        wasi_cds_archive: Path | None = None
+        if cwasm_path is not None and args.wasmtime is not None:
+            wasi_cds_candidate = cds_dir / f"{bench_name}_wasi.rcds"
+            guest_jdk = wasm_jdk_resolved or jdk
+            wasi_dump_cmd = [
+                str(args.wasmtime),
+                "run",
+                "--allow-precompiled",
+                "-W", "max-wasm-stack=8388608",
+                "-W", "component-model-async",
+                "-S", "p3",
+                "-S", "http",
+                "--dir", f"{guest_jdk}::/jdk",
+                "--dir", f"{classes}::/classes",
+                "--dir", f"{cds_dir}::/cds",
+                "--env", "RISTRETTO_CDS_DUMP=1",
+                "--env", f"RISTRETTO_CDS_ARCHIVE=/cds/{wasi_cds_candidate.name}",
+                str(cwasm_path),
+                "/jdk", "/classes", str(args.heap_mib), "0", "int", bench_name,
+            ]
+            try:
+                _ = measure_one(wasi_dump_cmd, expected, args.timeout)
+                if wasi_cds_candidate.is_file():
+                    wasi_cds_archive = wasi_cds_candidate
+            except RuntimeError:
+                wasi_cds_archive = None
+
         for rt in runtimes:
-            cmd = build_cmd(
+            cmd, env = build_cmd(
                 rt,
                 bench_name,
                 jdk,
@@ -219,12 +343,15 @@ def main() -> int:
                 args.workers,
                 args.ristretto,
                 args.wasm,
+                cwasm_path,
                 args.wasmtime,
-                args.wasm_jdk.resolve() if args.wasm_jdk else None,
+                wasm_jdk_resolved,
+                cds_archive,
+                wasi_cds_archive,
             )
             # 1 untimed OS page-cache warmup run so disk cache state is uniform across runtimes
-            _ = measure_one(cmd, expected, args.timeout)
-            samples = [measure_one(cmd, expected, args.timeout) for _ in range(args.repeats)]
+            _ = measure_one(cmd, expected, args.timeout, env=env)
+            samples = [measure_one(cmd, expected, args.timeout, env=env) for _ in range(args.repeats)]
             med = statistics.median(samples)
             groups[bench_name][rt] = {
                 "samples_ms": [round(s, 2) for s in samples],
@@ -232,7 +359,7 @@ def main() -> int:
                 "min_ms": round(min(samples), 2),
                 "max_ms": round(max(samples), 2),
             }
-            print(f"{bench_name:20s} {rt:15s} med={med:7.1f} ms  min={min(samples):7.1f} ms", flush=True)
+            print(f"{bench_name:20s} {rt:20s} med={med:7.1f} ms  min={min(samples):7.1f} ms", flush=True)
 
     payload = {
         "schema_version": 1,

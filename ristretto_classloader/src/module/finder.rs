@@ -17,6 +17,21 @@ fn shared_descriptor_cache() -> &'static RwLock<DescriptorCache> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Pre-seeds the system module descriptor cache from a Class Data Sharing archive.
+///
+/// Populates the process-wide descriptor cache for `jimage_path` so
+/// `ClassLoader::read_module_descriptor` avoids re-parsing `module-info.class` from `lib/modules`.
+pub fn seed_shared_descriptor_cache(
+    jimage_path: &Path,
+    descriptors: impl IntoIterator<Item = ModuleDescriptor>,
+) {
+    let mut cache = shared_descriptor_cache().write();
+    for descriptor in descriptors {
+        let key = (jimage_path.to_path_buf(), descriptor.name.clone());
+        cache.entry(key).or_insert(descriptor);
+    }
+}
+
 /// Cache for system module descriptors owned by a class loader.
 #[derive(Debug, Default)]
 pub(crate) struct ModuleDescriptorCache {

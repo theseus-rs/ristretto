@@ -11,12 +11,31 @@ use std::sync::{Arc, LazyLock};
 
 type ClassCache = DashMap<Box<str>, Arc<ClassFile<'static>>, RandomState>;
 
+/// Pre-indexed `jimage` module names and `(package, module_index)` pairs exported for CDS archives.
+pub type CdsPackageIndex = (Vec<String>, Vec<(String, u16)>);
+
+/// Contiguous pre-extracted bootstrap classfile payload loaded from a Class Data Sharing archive.
+#[derive(Debug)]
+struct CdsClassBlob {
+    bytes: Arc<[u8]>,
+    entries: AHashMap<Box<str>, (usize, usize)>,
+}
+
+impl CdsClassBlob {
+    #[inline]
+    fn get_bytes(&self, class_name: &str) -> Option<&[u8]> {
+        let &(offset, len) = self.entries.get(class_name)?;
+        self.bytes.get(offset..offset.checked_add(len)?)
+    }
+}
+
 #[derive(Clone)]
 struct CachedImage {
     image: Arc<ristretto_jimage::Image>,
     packages: Arc<AHashMap<Box<str>, u16>>,
     modules: Arc<[String]>,
     classes: Arc<ClassCache>,
+    cds_blob: Option<Arc<CdsClassBlob>>,
 }
 
 /// Runtime images are immutable for the lifetime of a VM process. Reusing the parsed image, its
@@ -33,6 +52,7 @@ pub struct Image {
     packages: Arc<AHashMap<Box<str>, u16>>,
     modules: Arc<[String]>,
     classes: Arc<ClassCache>,
+    cds_blob: Option<Arc<CdsClassBlob>>,
 }
 
 impl Image {
@@ -51,6 +71,7 @@ impl Image {
                 packages: cached.packages,
                 modules: cached.modules,
                 classes: cached.classes,
+                cds_blob: cached.cds_blob,
             });
         }
 
@@ -64,6 +85,7 @@ impl Image {
                 packages: cached.packages,
                 modules: cached.modules,
                 classes: cached.classes,
+                cds_blob: cached.cds_blob,
             });
         }
 
@@ -83,6 +105,7 @@ impl Image {
             packages: Arc::new(packages),
             modules: Arc::from(modules),
             classes: Arc::new(DashMap::with_hasher(RandomState::new())),
+            cds_blob: None,
         };
         cache.insert(path.to_os_string(), cached.clone());
 
@@ -92,7 +115,133 @@ impl Image {
             packages: cached.packages,
             modules: cached.modules,
             classes: cached.classes,
+            cds_blob: None,
         })
+    }
+
+    /// Pre-seeds the process-wide `jimage` cache for `path` from a validated Class Data Sharing
+    /// archive, skipping `jimage::Image::package_modules()` scanning and serving archived
+    /// bootstrap classes directly from memory (with background parallel pre-parsing on native).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `jimage` file cannot be opened.
+    pub fn preload_cds_archive(
+        path: &std::path::Path,
+        modules: Vec<String>,
+        pkg_entries: Vec<(String, u16)>,
+        class_blob: Arc<[u8]>,
+        class_entries: Vec<(String, usize, usize)>,
+    ) -> Result<()> {
+        let mut cache = IMAGE_CACHE.write();
+        if cache.contains_key(path.as_os_str()) {
+            return Ok(());
+        }
+
+        let image = ristretto_jimage::Image::from_file(path)
+            .map_err(|error| ArchiveError(error.to_string()))?;
+        let mut packages =
+            AHashMap::with_capacity_and_hasher(pkg_entries.len(), RandomState::new());
+        for (package, module_index) in pkg_entries {
+            packages.entry(Box::from(package)).or_insert(module_index);
+        }
+
+        let ordered_names: Vec<Box<str>> = class_entries
+            .iter()
+            .map(|(name, _, _)| Box::from(name.as_str()))
+            .collect();
+        let mut entries =
+            AHashMap::with_capacity_and_hasher(class_entries.len(), RandomState::new());
+        for (name, offset, len) in class_entries {
+            entries.insert(Box::from(name), (offset, len));
+        }
+        let cds_blob = Arc::new(CdsClassBlob {
+            bytes: class_blob,
+            entries,
+        });
+        let classes = Arc::new(DashMap::with_capacity_and_hasher(
+            ordered_names.len(),
+            RandomState::new(),
+        ));
+
+        let cached = CachedImage {
+            image: Arc::new(image),
+            packages: Arc::new(packages),
+            modules: Arc::from(modules),
+            classes: Arc::clone(&classes),
+            cds_blob: Some(Arc::clone(&cds_blob)),
+        };
+        cache.insert(path.as_os_str().to_os_string(), cached);
+        drop(cache);
+
+        #[cfg(not(target_family = "wasm"))]
+        if !ordered_names.is_empty() {
+            let workers = std::thread::available_parallelism()
+                .map_or(2, std::num::NonZeroUsize::get)
+                .clamp(1, 4)
+                .min(ordered_names.len());
+            let chunk_size = ordered_names.len().div_ceil(workers);
+            let ordered = Arc::new(ordered_names);
+            for worker_id in 0..workers {
+                let start = worker_id * chunk_size;
+                if start >= ordered.len() {
+                    break;
+                }
+                let end = (start + chunk_size).min(ordered.len());
+                let names = Arc::clone(&ordered);
+                let blob = Arc::clone(&cds_blob);
+                let weak_classes = Arc::downgrade(&classes);
+                let _ = std::thread::Builder::new()
+                    .name(format!("ristretto-cds-{worker_id}"))
+                    .spawn(move || {
+                        let Some(slice) = names.get(start..end) else {
+                            return;
+                        };
+                        for name in slice {
+                            let Some(classes) = weak_classes.upgrade() else {
+                                return;
+                            };
+                            if classes.contains_key(name.as_ref()) {
+                                continue;
+                            }
+                            if let Some(raw) = blob.get_bytes(name.as_ref())
+                                && let Ok(cf) = ClassFile::from_bytes(raw)
+                            {
+                                classes.entry(name.clone()).or_insert_with(|| Arc::new(cf));
+                            }
+                        }
+                    });
+            }
+        }
+
+        #[cfg(target_family = "wasm")]
+        let _ = ordered_names;
+
+        Ok(())
+    }
+
+    /// Exports the cached `(modules, packages)` index for `path` (opening the `jimage` if not
+    /// already cached) for writing into a Class Data Sharing archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the `jimage` file cannot be opened.
+    pub fn export_cds_index(path: &std::path::Path) -> Result<CdsPackageIndex> {
+        let img = Self::new(path)?;
+        let modules = img.modules.to_vec();
+        let mut packages: Vec<(String, u16)> = img
+            .packages
+            .iter()
+            .map(|(pkg, &idx)| (pkg.to_string(), idx))
+            .collect();
+        packages.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Ok((modules, packages))
+    }
+
+    /// Removes `path` from the process-wide `IMAGE_CACHE` (used when resetting state between
+    /// cold-start CDS tests).
+    pub fn clear_cache_for_path(path: &std::path::Path) {
+        IMAGE_CACHE.write().remove(path.as_os_str());
     }
 
     /// Returns a shared handle to the underlying `ristretto_jimage::Image` for `path`, reusing
@@ -106,6 +255,7 @@ impl Image {
     }
 
     /// Get the name of the image.
+    #[must_use]
     pub fn name(&self) -> &OsString {
         &self.name
     }
@@ -118,6 +268,11 @@ impl Image {
     #[expect(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn read_class_bytes<S: AsRef<str>>(&self, name: S) -> Result<Vec<u8>> {
         let name = name.as_ref();
+        if let Some(blob) = &self.cds_blob
+            && let Some(raw) = blob.get_bytes(name)
+        {
+            return Ok(raw.to_vec());
+        }
         let (package, _class_name) = name.rsplit_once('/').unwrap_or(("", name));
 
         let Some(&module_index) = self.packages.get(package) else {
@@ -164,6 +319,21 @@ impl Image {
             .map(|entry| Arc::clone(entry.value()))
         {
             return Ok(class_file);
+        }
+
+        if let Some(blob) = &self.cds_blob
+            && let Some(raw) = blob.get_bytes(name)
+        {
+            let class_file = Arc::new(ClassFile::from_bytes(raw)?);
+            let cached_class_file = match self.classes.entry(Box::from(name)) {
+                dashmap::mapref::entry::Entry::Occupied(entry) => Arc::clone(entry.get()),
+                dashmap::mapref::entry::Entry::Vacant(entry) => {
+                    let cached_class_file = Arc::clone(&class_file);
+                    entry.insert(class_file);
+                    cached_class_file
+                }
+            };
+            return Ok(cached_class_file);
         }
 
         let (package, _class_name) = name.rsplit_once('/').unwrap_or(("", name));
@@ -278,6 +448,7 @@ impl Clone for Image {
             packages: Arc::clone(&self.packages),
             modules: Arc::clone(&self.modules),
             classes: Arc::clone(&self.classes),
+            cds_blob: self.cds_blob.clone(),
         }
     }
 }

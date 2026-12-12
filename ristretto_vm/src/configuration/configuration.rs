@@ -4,6 +4,7 @@
 //! needed to configure and run the VM.
 
 use super::{MainModule, ModuleExport, ModuleOpens, ModulePatch, ModuleRead};
+use crate::cds::ShareMode;
 use ahash::{AHashMap, AHashSet};
 pub use ristretto_classfile::VerifyMode;
 use ristretto_classloader::{ClassPath, ClassPathEntry};
@@ -33,6 +34,8 @@ pub struct Configuration {
     pub(super) jar: Option<PathBuf>,
     pub(super) java_home: Option<PathBuf>,
     pub(super) java_version: Option<String>,
+    pub(super) class_data_archive: Option<PathBuf>,
+    pub(super) share_mode: ShareMode,
     pub(super) system_properties: AHashMap<String, String>,
     pub(super) runtime_arguments: Vec<String>,
     pub(super) assertions: AssertionConfiguration,
@@ -136,6 +139,18 @@ impl Configuration {
     #[must_use]
     pub fn java_version(&self) -> Option<&String> {
         self.java_version.as_ref()
+    }
+
+    /// Returns the optional Class Data Sharing (CDS) archive path (`-XX:SharedArchiveFile`).
+    #[must_use]
+    pub fn class_data_archive(&self) -> Option<&PathBuf> {
+        self.class_data_archive.as_ref()
+    }
+
+    /// Returns the Class Data Sharing mode (`-Xshare:{off,auto,on,dump}`).
+    #[must_use]
+    pub fn share_mode(&self) -> ShareMode {
+        self.share_mode
     }
 
     /// Returns a reference to the system properties map.
