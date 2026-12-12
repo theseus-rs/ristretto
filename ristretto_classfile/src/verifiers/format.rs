@@ -140,6 +140,24 @@ pub(super) fn verify_method(class: &ClassFile<'_>, method: &Method) -> Result<()
     verify_method_contents(class, method)
 }
 
+pub(super) fn verify_method_with_code_info(
+    class: &ClassFile<'_>,
+    method: &Method,
+) -> Result<Option<super::bytecode::control_flow::CodeInfo>> {
+    super::method_access_flags::verify(class, method)?;
+    verify_method_format(class, method)?;
+    let Some(Attribute::Code { code, .. }) = method
+        .attributes
+        .iter()
+        .find(|attr| matches!(attr, Attribute::Code { .. }))
+    else {
+        return Ok(None);
+    };
+    let info = super::bytecode::control_flow::CodeInfo::from_code(code)?;
+    super::bytecode::constraints::verify_static_with_code_info(class, method, Some(&info))?;
+    Ok(Some(info))
+}
+
 pub(super) fn verify_method_contents(class: &ClassFile<'_>, method: &Method) -> Result<()> {
     verify_method_format(class, method)?;
     super::bytecode::constraints::verify_static(class, method)?;
@@ -526,6 +544,7 @@ pub(super) fn verify_code_metadata(
     class: &ClassFile<'_>,
     attribute: &Attribute,
     info: &super::bytecode::control_flow::CodeInfo,
+    check_stack_maps: bool,
 ) -> Result<()> {
     let pool = &class.constant_pool;
     let Attribute::Code {
@@ -552,9 +571,9 @@ pub(super) fn verify_code_metadata(
         }
     }
     for nested in attributes {
-        // Keep Java 6 stack maps for type checking and its inference fallback.
-        // All other metadata retains the ordinary structural checks.
-        if class.version.major() == JAVA_6.major()
+        // Java 6 can fall back to inference. Regeneration replaces stale maps
+        // on every version. Both paths still need the other structural checks.
+        if (!check_stack_maps || class.version.major() == JAVA_6.major())
             && matches!(nested, Attribute::StackMapTable { .. })
         {
             continue;
@@ -660,7 +679,7 @@ mod tests {
             return Ok(());
         };
         let info = crate::verifiers::bytecode::control_flow::CodeInfo::from_code(code)?;
-        super::verify_code_metadata(class, attribute, &info)
+        super::verify_code_metadata(class, attribute, &info, true)
     }
 
     #[test]

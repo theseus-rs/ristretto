@@ -128,8 +128,40 @@ pub(crate) fn verify_with_mode(
     code_info: Option<&CodeInfo>,
     mode: AttributeVerificationMode,
 ) -> Result<()> {
+    verify_selected(class_file, attributes, context, code_info, mode, |_| true)
+}
+
+/// Validate the attributes that will survive stack map regeneration, including
+/// names, local variable references and type annotation targets.
+pub(super) fn verify_retained_code_attributes(
+    class_file: &ClassFile<'_>,
+    method: &Method,
+    attributes: &[Attribute],
+    code_length: u16,
+) -> Result<()> {
+    verify_selected(
+        class_file,
+        attributes,
+        AttributeContext::Code(method, code_length),
+        None,
+        AttributeVerificationMode::Strict,
+        |attribute| !matches!(attribute, Attribute::StackMapTable { .. }),
+    )
+}
+
+fn verify_selected(
+    class_file: &ClassFile<'_>,
+    attributes: &[Attribute],
+    context: AttributeContext<'_>,
+    code_info: Option<&CodeInfo>,
+    mode: AttributeVerificationMode,
+    include: impl Fn(&Attribute) -> bool,
+) -> Result<()> {
     let location = context.location();
     for (index, attribute) in attributes.iter().enumerate() {
+        if !include(attribute) {
+            continue;
+        }
         let previous = attributes.get(..index).unwrap_or_default();
         if super::format::verify_attribute(class_file, attribute, previous, location)? {
             verify_attribute(class_file, attribute, previous, context, code_info, mode)?;
@@ -183,7 +215,7 @@ fn verify_attribute(
                 attributes,
                 info,
             )?;
-            super::format::verify_code_metadata(class_file, attribute, info)?;
+            super::format::verify_code_metadata(class_file, attribute, info, true)?;
             verify_with_mode(
                 class_file,
                 attributes,

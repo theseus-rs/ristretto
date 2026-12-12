@@ -13,6 +13,7 @@
 
 use crate::attributes::{ExceptionTableEntry, Instruction, LookupSwitch, TableSwitch};
 use crate::verifiers::error::{Result, VerifyError};
+use std::collections::VecDeque;
 
 // Per-thread counters keep the allocation regression independent of parallel tests.
 #[cfg(test)]
@@ -284,16 +285,39 @@ pub fn compute_successors(
     code_info: &CodeInfo,
 ) -> Result<(Vec<u16>, bool)> {
     let mut successors = Vec::new();
+    let falls_through =
+        visit_explicit_successors(offset, instruction, next_offset, code_info, |target| {
+            successors.push(target);
+            Ok(())
+        })?;
+
+    // Add fallthrough successor if applicable
+    if falls_through {
+        successors.push(next_offset);
+    }
+
+    Ok((successors, falls_through))
+}
+
+/// Visits explicit branch/switch targets without allocating a successor vector,
+/// validating fallthrough bounds and returning whether control falls through.
+pub(crate) fn visit_explicit_successors(
+    offset: u16,
+    instruction: &Instruction,
+    next_offset: u16,
+    code_info: &CodeInfo,
+    mut on_target: impl FnMut(u16) -> Result<()>,
+) -> Result<bool> {
     let mut falls_through = true;
 
     match instruction {
         // Unconditional branches
         Instruction::Goto(target) => {
-            successors.push(code_info.branch_target(offset, i32::from(*target))?);
+            on_target(code_info.branch_target(offset, i32::from(*target))?)?;
             falls_through = false;
         }
         Instruction::Goto_w(target) => {
-            successors.push(code_info.branch_target(offset, *target)?);
+            on_target(code_info.branch_target(offset, *target)?)?;
             falls_through = false;
         }
 
@@ -325,19 +349,25 @@ pub fn compute_successors(
         | Instruction::If_acmpne(target)
         | Instruction::Ifnull(target)
         | Instruction::Ifnonnull(target) => {
-            successors.push(code_info.branch_target(offset, i32::from(*target))?);
-            // Also falls through
+            let resolved = code_info.branch_target(offset, i32::from(*target))?;
+            if next_offset >= code_info.code_length() {
+                return Err(VerifyError::VerifyError(format!(
+                    "Instruction at offset {offset} falls off the end of code"
+                )));
+            }
+            on_target(resolved)?;
+            return Ok(true);
         }
 
         // Table switch
         Instruction::Tableswitch(table) => {
-            add_table_switch_successors(offset, table, code_info, &mut successors)?;
+            visit_table_switch_successors(offset, table, code_info, &mut on_target)?;
             falls_through = false;
         }
 
         // Lookup switch
         Instruction::Lookupswitch(lookup) => {
-            add_lookup_switch_successors(offset, lookup, code_info, &mut successors)?;
+            visit_lookup_switch_successors(offset, lookup, code_info, &mut on_target)?;
             falls_through = false;
         }
 
@@ -356,52 +386,38 @@ pub fn compute_successors(
         _ => {}
     }
 
-    // Add fallthrough successor if applicable
-    if falls_through {
-        add_fallthrough_successor(offset, next_offset, code_info, &mut successors)?;
-    }
-
-    Ok((successors, falls_through))
-}
-
-fn add_table_switch_successors(
-    offset: u16,
-    table: &TableSwitch,
-    code_info: &CodeInfo,
-    successors: &mut Vec<u16>,
-) -> Result<()> {
-    successors.push(code_info.branch_target(offset, table.default)?);
-    for &relative in &table.offsets {
-        successors.push(code_info.branch_target(offset, relative)?);
-    }
-    Ok(())
-}
-
-fn add_lookup_switch_successors(
-    offset: u16,
-    lookup: &LookupSwitch,
-    code_info: &CodeInfo,
-    successors: &mut Vec<u16>,
-) -> Result<()> {
-    successors.push(code_info.branch_target(offset, lookup.default)?);
-    for &relative in lookup.pairs.values() {
-        successors.push(code_info.branch_target(offset, relative)?);
-    }
-    Ok(())
-}
-
-fn add_fallthrough_successor(
-    offset: u16,
-    next_offset: u16,
-    code_info: &CodeInfo,
-    successors: &mut Vec<u16>,
-) -> Result<()> {
-    if next_offset >= code_info.code_length() {
+    if falls_through && next_offset >= code_info.code_length() {
         return Err(VerifyError::VerifyError(format!(
             "Instruction at offset {offset} falls off the end of code"
         )));
     }
-    successors.push(next_offset);
+
+    Ok(falls_through)
+}
+
+fn visit_table_switch_successors(
+    offset: u16,
+    table: &TableSwitch,
+    code_info: &CodeInfo,
+    on_target: &mut impl FnMut(u16) -> Result<()>,
+) -> Result<()> {
+    on_target(code_info.branch_target(offset, table.default)?)?;
+    for &relative in &table.offsets {
+        on_target(code_info.branch_target(offset, relative)?)?;
+    }
+    Ok(())
+}
+
+fn visit_lookup_switch_successors(
+    offset: u16,
+    lookup: &LookupSwitch,
+    code_info: &CodeInfo,
+    on_target: &mut impl FnMut(u16) -> Result<()>,
+) -> Result<()> {
+    on_target(code_info.branch_target(offset, lookup.default)?)?;
+    for &relative in lookup.pairs.values() {
+        on_target(code_info.branch_target(offset, relative)?)?;
+    }
     Ok(())
 }
 
@@ -413,8 +429,9 @@ pub struct Worklist {
     /// Bitset tracking which instruction indices are in the worklist.
     in_worklist: Vec<bool>,
 
-    /// Queue of instruction indices to process.
-    queue: Vec<usize>,
+    /// Process pending predecessors before newly discovered joins. In particular,
+    /// all queued switch arms can update a shared target before its first visit.
+    queue: VecDeque<usize>,
 }
 
 impl Worklist {
@@ -423,7 +440,7 @@ impl Worklist {
     pub fn new(instruction_count: usize) -> Self {
         Self {
             in_worklist: vec![false; instruction_count],
-            queue: Vec::with_capacity(instruction_count),
+            queue: VecDeque::new(),
         }
     }
 
@@ -433,14 +450,14 @@ impl Worklist {
             && !*in_worklist
         {
             *in_worklist = true;
-            self.queue.push(index);
+            self.queue.push_back(index);
         }
     }
 
     /// Removes and returns the next instruction index to process.
     #[must_use]
     pub fn pop(&mut self) -> Option<usize> {
-        let idx = self.queue.pop()?;
+        let idx = self.queue.pop_front()?;
         if let Some(in_worklist) = self.in_worklist.get_mut(idx) {
             *in_worklist = false;
         }
@@ -721,13 +738,10 @@ mod tests {
 
         assert!(!worklist.is_empty());
 
-        let first = worklist.pop();
-        let second = worklist.pop();
-
-        // Order is LIFO
-        assert!(first == Some(3) || first == Some(5));
-        assert!(second == Some(3) || second == Some(5));
-        assert_ne!(first, second);
+        assert_eq!(worklist.pop(), Some(5));
+        worklist.add(5);
+        assert_eq!(worklist.pop(), Some(3));
+        assert_eq!(worklist.pop(), Some(5));
 
         assert!(worklist.is_empty());
         assert_eq!(worklist.pop(), None);

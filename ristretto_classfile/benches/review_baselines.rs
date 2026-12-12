@@ -3,17 +3,19 @@
     clippy::expect_used,
     reason = "benchmark fixtures must fail loudly if invalid"
 )]
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use ristretto_classfile::attributes::{
     Attribute, ExceptionTableEntry, Instruction, StackFrame, VerificationType,
 };
 use ristretto_classfile::verifiers::bytecode::{
-    VerificationCache, VerifierConfig, verify_class_cached, verify_method,
+    VerificationCache, VerifierConfig, compute_stack_map, compute_stack_maps, verify_class_cached,
+    verify_method,
 };
 use ristretto_classfile::verifiers::context::{MemberAccess, VerificationContext};
 use ristretto_classfile::verifiers::{error, signature};
 use ristretto_classfile::{
-    ClassFile, Constant, JAVA_5, JAVA_6, JAVA_8, JavaStr, JavaString, Method, MethodAccessFlags,
+    ClassFile, Constant, JAVA_5, JAVA_6, JAVA_8, JAVA_21, JavaStr, JavaString, Method,
+    MethodAccessFlags,
 };
 use std::hint::black_box;
 
@@ -197,5 +199,164 @@ fn benchmarks(c: &mut Criterion) {
         c.bench_function(name, |b| b.iter(|| format!("{}", black_box(&string))));
     }
 }
-criterion_group! { name = benches; config = Criterion::default(); targets = benchmarks }
+
+fn stack_map_fixture(
+    descriptor: &str,
+    code: &[Instruction],
+    early_class: Option<&str>,
+    with_tables: bool,
+) -> ClassFile<'static> {
+    let mut class = ClassFile {
+        version: JAVA_21,
+        ..ClassFile::default()
+    };
+    let pool = &mut class.constant_pool;
+    class.this_class = pool.add_class("Benchmark").expect("class");
+    class.super_class = pool.add_class("java/lang/Object").expect("superclass");
+    let descriptor_index = pool.add_utf8(descriptor).expect("descriptor");
+    let code_name = pool.add_utf8("Code").expect("Code");
+    let table_name = with_tables.then(|| pool.add_utf8("StackMapTable").expect("StackMapTable"));
+    if let Some(name) = early_class {
+        pool.add_class(name).expect("early class");
+    }
+    for n in 0..500 {
+        let attributes = table_name.map_or_else(Vec::new, |name_index| {
+            vec![Attribute::StackMapTable {
+                name_index,
+                frames: vec![],
+            }]
+        });
+        class.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8(format!("run{n}")).expect("method name"),
+            descriptor_index,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 5,
+                max_locals: 5,
+                code: code.to_vec(),
+                exception_table: vec![],
+                attributes,
+            }],
+        });
+    }
+    class
+}
+
+fn pad_stack_map_fixture(
+    template: &ClassFile<'static>,
+    size: usize,
+    append_class: Option<&str>,
+) -> ClassFile<'static> {
+    let mut class = template.clone();
+    let pool = &mut class.constant_pool;
+    let reserved = if append_class.is_some() { 2 } else { 0 };
+    while pool.len() + reserved < size {
+        pool.add_utf8(format!("otherConstant{}", pool.len()))
+            .expect("padding");
+    }
+    if let Some(name) = append_class {
+        pool.add_class(name).expect("late class");
+    }
+    assert_eq!(pool.len(), size);
+    class
+}
+
+fn compute_all(class: &mut ClassFile<'_>) {
+    for index in 0..class.methods.len() {
+        compute_stack_map(black_box(class), index, &Context).expect("compute stack map");
+    }
+}
+
+fn compute_class(class: &mut ClassFile<'_>) {
+    compute_stack_maps(black_box(class), &Context).expect("compute stack maps");
+}
+
+fn stack_maps(c: &mut Criterion) {
+    use Instruction::{Aload_0, Goto, Ifeq, Iload_0, Pop, Return};
+    let sizes = [509, 5_509, 20_509];
+    let reference_code = [Aload_0, Goto(3), Pop, Return];
+
+    let mut per_method = c.benchmark_group("review/compute-stack-map");
+    for (case, template, append_class) in [
+        (
+            "same",
+            stack_map_fixture("(I)V", &[Iload_0, Ifeq(3), Return], None, true),
+            None,
+        ),
+        (
+            "object",
+            stack_map_fixture("(Ljava/lang/Object;)V", &reference_code, None, true),
+            None,
+        ),
+        (
+            "early",
+            stack_map_fixture(
+                "(Ljava/lang/String;)V",
+                &reference_code,
+                Some("java/lang/String"),
+                true,
+            ),
+            None,
+        ),
+        (
+            "late",
+            stack_map_fixture("(Ljava/lang/String;)V", &reference_code, None, true),
+            Some("java/lang/String"),
+        ),
+        (
+            "missing",
+            stack_map_fixture("(Ljava/lang/String;)V", &reference_code, None, true),
+            None,
+        ),
+    ] {
+        for size in sizes {
+            let class = pad_stack_map_fixture(&template, size, append_class);
+            let mut check = class.clone();
+            compute_all(&mut check);
+            check.verify().expect("valid recomputed class");
+            per_method.bench_function(BenchmarkId::new(case, size), |b| {
+                b.iter_batched_ref(|| class.clone(), compute_all, BatchSize::PerIteration);
+            });
+        }
+    }
+    per_method.finish();
+
+    let mut whole_class = c.benchmark_group("review/compute-stack-maps");
+    for (case, template, append_class) in [
+        (
+            "early",
+            stack_map_fixture(
+                "(Ljava/lang/String;)V",
+                &reference_code,
+                Some("java/lang/String"),
+                false,
+            ),
+            None,
+        ),
+        (
+            "late",
+            stack_map_fixture("(Ljava/lang/String;)V", &reference_code, None, false),
+            Some("java/lang/String"),
+        ),
+        (
+            "missing",
+            stack_map_fixture("(Ljava/lang/String;)V", &reference_code, None, false),
+            None,
+        ),
+    ] {
+        for size in sizes {
+            let class = pad_stack_map_fixture(&template, size, append_class);
+            let mut check = class.clone();
+            compute_class(&mut check);
+            check.verify().expect("valid recomputed class");
+            whole_class.bench_function(BenchmarkId::new(case, size), |b| {
+                b.iter_batched_ref(|| class.clone(), compute_class, BatchSize::PerIteration);
+            });
+        }
+    }
+    whole_class.finish();
+}
+
+criterion_group! { name = benches; config = Criterion::default(); targets = benchmarks, stack_maps }
 criterion_main!(benches);

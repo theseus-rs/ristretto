@@ -31,11 +31,20 @@ fn receiver<'a>(frame: &'a Frame, descriptor: &JavaStr) -> Result<&'a Verificati
 }
 
 /// Validate operand constraints that apply even to unreachable instructions.
+pub(crate) fn verify_static(class: &ClassFile<'_>, method: &Method) -> Result<()> {
+    verify_static_with_code_info(class, method, None)
+}
+
+/// Validate static operand constraints, reusing precomputed instruction boundaries when available.
 #[expect(
     clippy::too_many_lines,
     reason = "static operand rules for opcode families"
 )]
-pub(crate) fn verify_static(class: &ClassFile<'_>, method: &Method) -> Result<()> {
+pub(crate) fn verify_static_with_code_info(
+    class: &ClassFile<'_>,
+    method: &Method,
+    code_info: Option<&CodeInfo>,
+) -> Result<()> {
     let mut code_attributes = method
         .attributes
         .iter()
@@ -56,17 +65,23 @@ pub(crate) fn verify_static(class: &ClassFile<'_>, method: &Method) -> Result<()
     else {
         return Ok(());
     };
-    // Validate the same encoding constraints without serializing a temporary byte array.
-    let mut code_length = 0;
-    for instruction in code {
-        instruction.validate_encoding()?;
-        code_length += instruction.byte_len(code_length);
-        if code_length > 65535 {
+    if let Some(info) = code_info {
+        if info.code_length() == 0 {
             return Err(invalid("Invalid code length"));
         }
-    }
-    if code_length == 0 {
-        return Err(invalid("Invalid code length"));
+    } else {
+        // Validate the same encoding constraints without serializing a temporary byte array.
+        let mut code_length = 0;
+        for instruction in code {
+            instruction.validate_encoding()?;
+            code_length += instruction.byte_len(code_length);
+            if code_length > 65535 {
+                return Err(invalid("Invalid code length"));
+            }
+        }
+        if code_length == 0 {
+            return Err(invalid("Invalid code length"));
+        }
     }
     let resolver = ConstantPoolResolver::new(class);
     for instruction in code {
