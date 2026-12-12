@@ -1,11 +1,11 @@
 use crate::bounds;
 use crate::java::lang::class::get_class_name;
-use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
-use ristretto_classloader::{FlatReference, FlatReferenceMut, Value};
+use ristretto_classfile::{FieldAccessFlags, JAVA_11};
+use ristretto_classloader::{FlatReference, Value};
 use ristretto_macros::async_method;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::Error::{InternalError, PoisonedLock};
+use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::ClassCastException;
 use ristretto_types::JavaError::{
     ArrayIndexOutOfBoundsException, ArrayStoreException, NullPointerException,
@@ -717,21 +717,55 @@ async fn dispatch_field_static<T: Thread + 'static>(
         crate::java::lang::class::get_class_no_init(thread, &base).await?
     };
     let (field, storage) = class.static_field_value(field_offset)?;
-    Ok(if mode.read_only() {
-        Some(
-            storage
-                .read()
-                .map_err(|e| PoisonedLock(e.to_string()))?
-                .clone(),
-        )
-    } else {
-        let mut slot = storage.write().map_err(|e| PoisonedLock(e.to_string()))?;
-        let (result, new) = mode.update(slot.clone(), operands)?;
-        if let Some(value) = new {
-            *slot = field.checked_value(value)?;
+    let is_volatile = field.access_flags().contains(FieldAccessFlags::VOLATILE);
+    if let Some(ordering) = mode.load_ordering() {
+        let ord = if is_volatile {
+            Ordering::SeqCst
+        } else {
+            ordering
+        };
+        return Ok(Some(storage.load_ordered(ord)?));
+    }
+    if let Some(ordering) = mode.store_ordering() {
+        let value = operands
+            .last()
+            .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
+        let checked = field.checked_value(value.clone())?;
+        let ord = if is_volatile {
+            Ordering::SeqCst
+        } else {
+            ordering
+        };
+        storage.store_ordered(checked, ord)?;
+        return Ok(None);
+    }
+    if mode.is_cas() {
+        let expected = bounds::index(operands, 0, "VarHandle expected value")?;
+        let replacement = operands
+            .last()
+            .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
+        let checked = field.checked_value(replacement.clone())?;
+        let (witness, succeeded) = storage.compare_exchange(expected, checked)?;
+        let result = if mode.returns_witness() {
+            witness
+        } else {
+            Value::from(succeeded)
+        };
+        return Ok(Some(result));
+    }
+    let mut current = storage.load_ordered(Ordering::SeqCst)?;
+    loop {
+        let (result, new) = mode.update(current.clone(), operands)?;
+        let Some(replacement) = new else {
+            return Ok(result);
+        };
+        let checked = field.checked_value(replacement)?;
+        let (witness, succeeded) = storage.compare_exchange(&current, checked)?;
+        if succeeded {
+            return Ok(result);
         }
-        result
-    })
+        current = witness;
+    }
 }
 
 fn dispatch_field_instance(
@@ -1052,6 +1086,10 @@ fn encode_byte_array_view(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles 2/4/8-byte aligned and unaligned atomic byte-array view reads and writes"
+)]
 async fn dispatch_byte_array_view<T: Thread + 'static>(
     thread: &Arc<T>,
     mode: AccessMode,
@@ -1072,11 +1110,14 @@ async fn dispatch_byte_array_view<T: Thread + 'static>(
 
     match mode {
         AccessMode::Get => {
-            let oob_len = {
-                let reference = target.as_reference()?;
-                let bytes = match &*reference {
-                    FlatReference::ByteArray(_) => reference
-                        .as_bytes()
+            let Value::Object(Some(obj)) = target else {
+                return Err(InternalError("Expected byte array".into()));
+            };
+            let length = {
+                let reference = obj.as_reference()?;
+                match &reference {
+                    FlatReference::ByteArray(_) => obj
+                        .primitive_array_byte_len()
                         .ok_or_else(|| InternalError("Expected byte array".into()))?,
                     other => {
                         return Err(ClassCastException {
@@ -1085,43 +1126,102 @@ async fn dispatch_byte_array_view<T: Thread + 'static>(
                         }
                         .into());
                     }
-                };
-                if let Some(idx) = valid_byte_array_view_index(index, bytes.len(), byte_size) {
-                    let slice = bounds::range(bytes, idx..idx + byte_size, "byte array view read")?;
-                    let value = decode_byte_array_view(kind, big_endian, slice)?;
-                    return Ok(Some(value));
                 }
-                bytes.len()
             };
-            Err(byte_array_view_oob_error(thread, index, oob_len, byte_size).await)
+            if let Some(idx) = valid_byte_array_view_index(index, length, byte_size) {
+                let mut stack_buf = [0u8; 8];
+                let slice = match byte_size {
+                    2 => {
+                        let bytes = obj
+                            .read_primitive_bytes_ordered::<2>(idx, Ordering::Relaxed, false)?
+                            .ok_or_else(|| InternalError("Expected byte array".into()))?;
+                        let dst =
+                            bounds::range_to_mut(&mut stack_buf, ..2, "byte array view read")?;
+                        dst.copy_from_slice(&bytes);
+                        bounds::range_to(&stack_buf, ..2, "byte array view read")?
+                    }
+                    4 => {
+                        let bytes = obj
+                            .read_primitive_bytes_ordered::<4>(idx, Ordering::Relaxed, false)?
+                            .ok_or_else(|| InternalError("Expected byte array".into()))?;
+                        let dst =
+                            bounds::range_to_mut(&mut stack_buf, ..4, "byte array view read")?;
+                        dst.copy_from_slice(&bytes);
+                        bounds::range_to(&stack_buf, ..4, "byte array view read")?
+                    }
+                    8 => {
+                        let bytes = obj
+                            .read_primitive_bytes_ordered::<8>(idx, Ordering::Relaxed, false)?
+                            .ok_or_else(|| InternalError("Expected byte array".into()))?;
+                        stack_buf.copy_from_slice(&bytes);
+                        &stack_buf[..]
+                    }
+                    _ => return Err(InternalError("Invalid byte array view width".into())),
+                };
+                let value = decode_byte_array_view(kind, big_endian, slice)?;
+                return Ok(Some(value));
+            }
+            Err(byte_array_view_oob_error(thread, index, length, byte_size).await)
         }
         AccessMode::Set => {
             let operand = operands
                 .last()
                 .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
-            let oob_len = {
-                let mut reference = target.as_reference_mut()?;
-                if !matches!(&*reference, FlatReferenceMut::ByteArray(_)) {
-                    drop(reference);
-                    let source_class_name = target.as_reference()?.class_name()?.replace('/', ".");
-                    return Err(ClassCastException {
-                        source_class_name,
-                        target_class_name: "[B".to_owned(),
-                    }
-                    .into());
-                }
-                let bytes = reference
-                    .as_bytes_mut()
-                    .ok_or_else(|| InternalError("Expected byte array".into()))?;
-                if let Some(idx) = valid_byte_array_view_index(index, bytes.len(), byte_size) {
-                    let slice =
-                        bounds::range_mut(bytes, idx..idx + byte_size, "byte array view write")?;
-                    encode_byte_array_view(kind, big_endian, operand, slice)?;
-                    return Ok(None);
-                }
-                bytes.len()
+            let Value::Object(Some(obj)) = target else {
+                return Err(InternalError("Expected byte array".into()));
             };
-            Err(byte_array_view_oob_error(thread, index, oob_len, byte_size).await)
+            let length = {
+                let reference = obj.as_reference()?;
+                match &reference {
+                    FlatReference::ByteArray(_) => obj
+                        .primitive_array_byte_len()
+                        .ok_or_else(|| InternalError("Expected byte array".into()))?,
+                    other => {
+                        return Err(ClassCastException {
+                            source_class_name: other.class_name()?.replace('/', "."),
+                            target_class_name: "[B".to_owned(),
+                        }
+                        .into());
+                    }
+                }
+            };
+            if let Some(idx) = valid_byte_array_view_index(index, length, byte_size) {
+                let mut stack_buf = [0u8; 8];
+                let slice =
+                    bounds::range_to_mut(&mut stack_buf, ..byte_size, "byte array view write")?;
+                encode_byte_array_view(kind, big_endian, operand, slice)?;
+                match byte_size {
+                    2 => {
+                        let bytes: [u8; 2] =
+                            bounds::range_to(&stack_buf, ..2, "byte array view write")?
+                                .try_into()
+                                .map_err(|_| {
+                                    InternalError("Invalid byte array view short slice".into())
+                                })?;
+                        obj.write_primitive_bytes_ordered(idx, bytes, Ordering::Relaxed, false)?;
+                    }
+                    4 => {
+                        let bytes: [u8; 4] =
+                            bounds::range_to(&stack_buf, ..4, "byte array view write")?
+                                .try_into()
+                                .map_err(|_| {
+                                    InternalError("Invalid byte array view int slice".into())
+                                })?;
+                        obj.write_primitive_bytes_ordered(idx, bytes, Ordering::Relaxed, false)?;
+                    }
+                    8 => {
+                        obj.write_primitive_bytes_ordered(
+                            idx,
+                            stack_buf,
+                            Ordering::Relaxed,
+                            false,
+                        )?;
+                    }
+                    _ => return Err(InternalError("Invalid byte array view width".into())),
+                }
+                return Ok(None);
+            }
+            Err(byte_array_view_oob_error(thread, index, length, byte_size).await)
         }
         _ => Err(InternalError(format!(
             "Unsupported byte array view fast-path mode: {mode:?}"

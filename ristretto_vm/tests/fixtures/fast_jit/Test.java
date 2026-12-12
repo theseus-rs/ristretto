@@ -1,6 +1,19 @@
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+
 public final class Test {
     private static final Object[] ROOTS = new Object[256];
     private static volatile long VOLATILE_STATIC = 0L;
+    private static volatile int DEKKER_X = 0;
+    private static volatile int DEKKER_Y = 0;
+    private static volatile Object DEKKER_RX = null;
+    private static volatile Object DEKKER_RY = null;
+    private static volatile int STATIC_CAS_INT = 0;
+    private static volatile long STATIC_CAS_LONG = 0L;
+    private static volatile Node HOT_STATIC_VOL_REF = null;
+    private static Node HOT_STATIC_PLAIN_REF = null;
 
     private static final class Node {
         final int value;
@@ -698,5 +711,229 @@ public final class Test {
         }
         notifier.join();
         return consumedSum[0];
+    }
+
+    private static int dekkerThread1Int() {
+        DEKKER_X = 1;
+        return DEKKER_Y;
+    }
+
+    private static int dekkerThread2Int() {
+        DEKKER_Y = 1;
+        return DEKKER_X;
+    }
+
+    private static Object dekkerThread1Ref(Object marker) {
+        DEKKER_RX = marker;
+        return DEKKER_RY;
+    }
+
+    private static Object dekkerThread2Ref(Object marker) {
+        DEKKER_RY = marker;
+        return DEKKER_RX;
+    }
+
+    private static void putStaticCasInt(int v) {
+        STATIC_CAS_INT = v;
+    }
+
+    private static int getStaticCasInt() {
+        return STATIC_CAS_INT;
+    }
+
+    private static void putStaticCasLong(long v) {
+        STATIC_CAS_LONG = v;
+    }
+
+    private static long getStaticCasLong() {
+        return STATIC_CAS_LONG;
+    }
+
+    public static int runStaticVolatileDekkerAndVarHandleCas() throws Exception {
+        final Object marker = new Object();
+        // Warm up JIT for all static volatile helpers.
+        for (int i = 0; i < 64; i++) {
+            dekkerThread1Int();
+            dekkerThread2Int();
+            dekkerThread1Ref(marker);
+            dekkerThread2Ref(marker);
+            putStaticCasInt(i);
+            getStaticCasInt();
+            putStaticCasLong(i);
+            getStaticCasLong();
+        }
+
+        // 1. Dekker / Store-Buffering on static volatile int & Object.
+        final int rounds = 1000;
+        final int[] r1 = new int[1];
+        final int[] r2 = new int[1];
+        final Object[] o1 = new Object[1];
+        final Object[] o2 = new Object[1];
+        final CyclicBarrier start = new CyclicBarrier(2);
+        final CyclicBarrier end = new CyclicBarrier(2);
+        final Throwable[] failure = new Throwable[1];
+
+        Thread t1 = new Thread(() -> {
+            try {
+                for (int i = 0; i < rounds; i++) {
+                    start.await();
+                    r1[0] = dekkerThread1Int();
+                    end.await();
+                    start.await();
+                    o1[0] = dekkerThread1Ref(marker);
+                    end.await();
+                }
+            } catch (Throwable t) {
+                synchronized (failure) {
+                    if (failure[0] == null) {
+                        failure[0] = t;
+                    }
+                }
+                start.reset();
+                end.reset();
+            }
+        });
+        Thread t2 = new Thread(() -> {
+            try {
+                for (int i = 0; i < rounds; i++) {
+                    DEKKER_X = 0;
+                    DEKKER_Y = 0;
+                    start.await();
+                    r2[0] = dekkerThread2Int();
+                    end.await();
+                    if (r1[0] == 0 && r2[0] == 0) {
+                        throw new AssertionError("static volatile int Dekker violated at round " + i);
+                    }
+                    DEKKER_RX = null;
+                    DEKKER_RY = null;
+                    start.await();
+                    o2[0] = dekkerThread2Ref(marker);
+                    end.await();
+                    if (o1[0] == null && o2[0] == null) {
+                        throw new AssertionError("static volatile Object Dekker violated at round " + i);
+                    }
+                }
+            } catch (Throwable t) {
+                synchronized (failure) {
+                    if (failure[0] == null) {
+                        failure[0] = t;
+                    }
+                }
+                start.reset();
+                end.reset();
+            }
+        });
+        t1.start();
+        t2.start();
+        t1.join();
+        t2.join();
+        if (failure[0] != null) {
+            throw new AssertionError("Dekker test failed", failure[0]);
+        }
+
+        // 2. Static VarHandle CAS vs lock-free JIT putstatic/getstatic coherence.
+        VarHandle vhInt = MethodHandles.lookup()
+            .findStaticVarHandle(Test.class, "STATIC_CAS_INT", int.class);
+        VarHandle vhLong = MethodHandles.lookup()
+            .findStaticVarHandle(Test.class, "STATIC_CAS_LONG", long.class);
+        for (int i = 0; i < 200; i++) {
+            int expected = i * 7 + 3;
+            putStaticCasInt(expected);
+            if (!vhInt.compareAndSet(expected, expected + 1)) {
+                throw new AssertionError("VarHandle int CAS missed JIT putstatic value " + expected);
+            }
+            if (getStaticCasInt() != expected + 1) {
+                throw new AssertionError("JIT getstatic missed VarHandle int CAS value");
+            }
+            long expectedL = ((long) i << 33) | 0x1234_5678L;
+            putStaticCasLong(expectedL);
+            if (!vhLong.compareAndSet(expectedL, expectedL + 1L)) {
+                throw new AssertionError("VarHandle long CAS missed JIT putstatic value");
+            }
+            if (getStaticCasLong() != expectedL + 1L) {
+                throw new AssertionError("JIT getstatic missed VarHandle long CAS value");
+            }
+        }
+        return rounds;
+    }
+
+    private static void publishStaticRefs(int seed) {
+        Node n = new Node(seed, new Node(seed + 1, null));
+        HOT_STATIC_VOL_REF = n;
+        HOT_STATIC_PLAIN_REF = n;
+    }
+
+    private static int readStaticRefsCheck() {
+        Node a = HOT_STATIC_VOL_REF;
+        Node b = HOT_STATIC_PLAIN_REF;
+        int sum = 0;
+        if (a != null) {
+            Node next = a.next;
+            if (next == null || next.value != a.value + 1) {
+                throw new AssertionError("corrupted HOT_STATIC_VOL_REF node");
+            }
+            sum += a.value;
+        }
+        if (b != null) {
+            Node next = b.next;
+            if (next == null || next.value != b.value + 1) {
+                throw new AssertionError("corrupted HOT_STATIC_PLAIN_REF node");
+            }
+            sum += b.value;
+        }
+        return sum;
+    }
+
+    public static int runConcurrentStaticRefGetPutWithGc() throws Exception {
+        for (int i = 0; i < 64; i++) {
+            publishStaticRefs(i);
+            readStaticRefsCheck();
+        }
+        final Throwable[] failure = new Throwable[1];
+        final CountDownLatch done = new CountDownLatch(2);
+        Thread writer = new Thread(() -> {
+            try {
+                for (int i = 0; i < 2000; i++) {
+                    publishStaticRefs(i);
+                }
+            } catch (Throwable t) {
+                failure[0] = t;
+            } finally {
+                done.countDown();
+            }
+        });
+        Thread reader = new Thread(() -> {
+            try {
+                for (int i = 0; i < 2000; i++) {
+                    readStaticRefsCheck();
+                }
+            } catch (Throwable t) {
+                failure[0] = t;
+            } finally {
+                done.countDown();
+            }
+        });
+        Thread gcThread = new Thread(() -> {
+            try {
+                while (done.getCount() > 0) {
+                    System.gc();
+                    Thread.yield();
+                }
+            } catch (Throwable t) {
+                failure[0] = t;
+            }
+        });
+        writer.start();
+        reader.start();
+        gcThread.start();
+        writer.join();
+        reader.join();
+        gcThread.join();
+        HOT_STATIC_VOL_REF = null;
+        HOT_STATIC_PLAIN_REF = null;
+        if (failure[0] != null) {
+            throw new AssertionError("concurrent static ref + GC stress failed", failure[0]);
+        }
+        return 1;
     }
 }

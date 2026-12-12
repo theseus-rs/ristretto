@@ -199,6 +199,15 @@ impl FlatObjectView<'_> {
     /// # Errors
     /// Returns an error if `slot` is out of bounds.
     pub fn value_at_slot(&self, slot: usize) -> Result<Value> {
+        self.value_at_slot_ordered(slot, Ordering::Relaxed)
+    }
+
+    /// Reads an already resolved instance slot directly from flat Immix memory with at least
+    /// `ordering` memory ordering (upgraded to `Ordering::SeqCst` when the field is `volatile`).
+    ///
+    /// # Errors
+    /// Returns an error if `slot` is out of bounds.
+    pub fn value_at_slot_ordered(&self, slot: usize, ordering: Ordering) -> Result<Value> {
         let layout = self.class.instance_layout()?;
         let byte_offset = *layout.slot_offsets.get(slot).ok_or_else(|| FieldNotFound {
             class_name: self.class.name().to_owned(),
@@ -214,16 +223,10 @@ impl FlatObjectView<'_> {
         });
         let is_referent =
             layout.reference_kind.is_some() && layout.referent_byte_offset == Some(byte_offset);
+        let ord = if volatile { Ordering::SeqCst } else { ordering };
         // SAFETY: `self.header` is a live rooted instance with validated field at `byte_offset`.
         let raw = unsafe {
-            flat_read_field_raw(
-                &self.gc,
-                self.header,
-                byte_offset,
-                kind,
-                volatile,
-                is_referent,
-            )
+            flat_read_field_ordered(&self.gc, self.header, byte_offset, kind, ord, is_referent)
         };
         Ok(raw.into_value(&self.gc))
     }
@@ -232,11 +235,26 @@ impl FlatObjectView<'_> {
     ///
     /// # Errors
     /// Returns an error if `slot` is out of bounds or `value` has an incompatible type.
+    pub fn set_value_at_slot(&mut self, slot: usize, value: Value) -> Result<()> {
+        self.set_value_at_slot_ordered(slot, value, Ordering::Relaxed)
+    }
+
+    /// Writes an already resolved instance slot directly into flat Immix memory with barriers
+    /// and at least `ordering` memory ordering (upgraded to `Ordering::SeqCst` for `volatile`
+    /// fields).
+    ///
+    /// # Errors
+    /// Returns an error if `slot` is out of bounds or `value` has an incompatible type.
     #[expect(
         clippy::needless_pass_by_value,
         reason = "matches Object::set_value_at_slot signature"
     )]
-    pub fn set_value_at_slot(&mut self, slot: usize, value: Value) -> Result<()> {
+    pub fn set_value_at_slot_ordered(
+        &mut self,
+        slot: usize,
+        value: Value,
+        ordering: Ordering,
+    ) -> Result<()> {
         let layout = self.class.instance_layout()?;
         let byte_offset = *layout.slot_offsets.get(slot).ok_or_else(|| FieldNotFound {
             class_name: self.class.name().to_owned(),
@@ -253,15 +271,16 @@ impl FlatObjectView<'_> {
         let is_referent =
             layout.reference_kind.is_some() && layout.referent_byte_offset == Some(byte_offset);
         let raw = RawFieldValue::from_value(&value)?;
+        let ord = if volatile { Ordering::SeqCst } else { ordering };
         // SAFETY: `self.header` is a live rooted instance with validated field at `byte_offset`.
         unsafe {
-            flat_write_field_raw(
+            flat_write_field_ordered(
                 &self.gc,
                 self.header,
                 byte_offset,
                 kind,
                 raw,
-                volatile,
+                ord,
                 is_referent,
             )
         }

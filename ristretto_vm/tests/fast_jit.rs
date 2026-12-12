@@ -219,8 +219,29 @@ fn fast_jit_xbatch_compiles_synchronously_on_first_call() -> Result<()> {
             .as_i32()?;
         assert_eq!(val, 43);
 
+        let dekker_rounds = vm
+            .try_invoke(
+                "Test",
+                "runStaticVolatileDekkerAndVarHandleCas()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?;
+        assert_eq!(dekker_rounds, 1000);
+
+        let gc_stress = vm
+            .try_invoke(
+                "Test",
+                "runConcurrentStaticRefGetPutWithGc()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?;
+        assert_eq!(gc_stress, 1);
+
         // Host errors (`Error::Exit`) use sentinel `HOST_ERROR_SENTINEL` (0x1) and must unwind
         // past Java `finally` (`catch_type == 0`) blocks rather than passing 0x1 into Java code.
+        // Run this last on `vm` because `System.exit(42)` marks the VM as halted.
         let exit_res = vm
             .try_invoke("Test", "runHostErrorThroughFinally()I", &[] as &[Value])
             .await;
@@ -228,6 +249,130 @@ fn fast_jit_xbatch_compiles_synchronously_on_first_call() -> Result<()> {
             matches!(exit_res, Err(ristretto_vm::Error::Exit(42))),
             "expected Error::Exit(42) to unwind past finally, got {exit_res:?}"
         );
+
+        Ok(())
+    })
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds synthetic classfile with missing catch handler and runs both int and jit"
+)]
+fn fast_jit_missing_catch_class_propagates_ncdfe_past_catch_all() -> Result<()> {
+    use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction};
+    use ristretto_classfile::{
+        BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+        Method, MethodAccessFlags,
+    };
+
+    let mut pool = ConstantPool::new();
+    let this_class = pool.add_class("JitMissingCatchTest")?;
+    let super_class = pool.add_class("java/lang/Object")?;
+    let missing_catch = pool.add_class("NoSuchJitCatchClass")?;
+    let fin_name = pool.add_utf8("finallyRan")?;
+    let fin_desc = pool.add_utf8("I")?;
+    let fin_field_ref = pool.add_field_ref(this_class, "finallyRan", "I")?;
+    let code_name = pool.add_utf8("Code")?;
+    let run_name = pool.add_utf8("run")?;
+    let run_desc = pool.add_utf8("()V")?;
+
+    // bci 0: aconst_null
+    // bci 1: athrow                  (covered by [missing_catch -> bci 2] and [any -> bci 4])
+    // bci 2: pop                     (catch missing_catch)
+    // bci 3: return
+    // bci 4: astore_0                (catch-all finally: sets finallyRan = 1 and rethrows)
+    // bci 5: iconst_1
+    // bci 6: putstatic finallyRan
+    // bci 9: aload_0
+    // bci 10: athrow
+    let code = vec![
+        Instruction::Aconst_null,
+        Instruction::Athrow,
+        Instruction::Pop,
+        Instruction::Return,
+        Instruction::Astore_0,
+        Instruction::Iconst_1,
+        Instruction::Putstatic(fin_field_ref),
+        Instruction::Aload_0,
+        Instruction::Athrow,
+    ];
+    let cf = ClassFile {
+        version: ristretto_classfile::JAVA_5,
+        access_flags: ClassAccessFlags::PUBLIC,
+        constant_pool: pool,
+        this_class,
+        super_class,
+        fields: vec![Field {
+            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+            name_index: fin_name,
+            descriptor_index: fin_desc,
+            field_type: FieldType::Base(BaseType::Int),
+            attributes: vec![],
+        }],
+        methods: vec![Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: run_name,
+            descriptor_index: run_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 1,
+                code,
+                exception_table: vec![
+                    ExceptionTableEntry {
+                        range_pc: 0..2,
+                        handler_pc: 2,
+                        catch_type: missing_catch,
+                    },
+                    ExceptionTableEntry {
+                        range_pc: 0..2,
+                        handler_pc: 4,
+                        catch_type: 0,
+                    },
+                ],
+                attributes: vec![],
+            }],
+        }],
+        ..Default::default()
+    };
+
+    let mut bytes = Vec::new();
+    cf.to_bytes(&mut bytes)?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("JitMissingCatchTest.class"), &bytes)?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        for interpreted in [true, false] {
+            let config = ConfigurationBuilder::new()
+                .java_version(JAVA_25_VERSION)
+                .class_path(ClassPath::from(&[dir.path().to_path_buf()]))
+                .verify_mode(ristretto_vm::VerifyMode::None)
+                .batch_compilation(false)
+                .interpreted(interpreted)
+                .build()?;
+            let vm = VM::new(config).await?;
+            let res = vm.try_invoke("JitMissingCatchTest", "run()V", &[] as &[Value]).await;
+            let Err(ristretto_vm::Error::Throwable(throwable)) = res else {
+                panic!(
+                    "expected Throwable(NoClassDefFoundError) (interpreted={interpreted}), got {res:?}"
+                );
+            };
+            assert_eq!(
+                throwable.as_object_ref()?.class().name(),
+                "java/lang/NoClassDefFoundError",
+                "interpreted={interpreted}"
+            );
+            let cls = vm.class("JitMissingCatchTest").await?;
+            assert_eq!(
+                cls.static_value("finallyRan")?.as_i32()?,
+                0,
+                "catch-all finally must not run on catch-type resolution error (interpreted={interpreted})"
+            );
+        }
         Ok(())
     })
 }

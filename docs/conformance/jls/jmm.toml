@@ -166,3 +166,21 @@ evidence = ["Test.java#main"]
 contended = true
 timeout_secs = 30
 expect = "Concurrent reads and writes to volatile long and volatile double fields are atomic with no torn 32-bit halves."
+
+[[case]]
+id = "JLS.17.4.ATOMIC_ARRAY_AND_ORDERING"
+spec = ["jls17_4", "jls17_7"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "AtomicIntegerArray, AtomicLongArray, and AtomicReferenceArray enforce volatile/lazySet memory ordering and 64-bit atomicity without tearing."
+
+[[case]]
+id = "JLS.17.4.STATIC_VOLATILE_DEKKER"
+spec = ["jls17_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+contended = true
+timeout_secs = 30
+expect = "Static volatile primitive and reference fields uphold sequential consistency (StoreLoad / Dekker) across threads in both interpreted and JIT execution."

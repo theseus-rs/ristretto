@@ -252,6 +252,47 @@ mod tests {
         Ok(registry_methods)
     }
 
+    fn push_unsafe_ordered_methods(version_major: u16, required_methods: &mut Vec<String>) {
+        // Direct Acquire/Release/Opaque Unsafe intrinsics enforce exact memory ordering
+        // without a full SeqCst fence or intermediate Java frame hop to *Volatile.
+        for (name, desc) in [
+            ("Boolean", "Z"),
+            ("Byte", "B"),
+            ("Char", "C"),
+            ("Double", "D"),
+            ("Float", "F"),
+            ("Int", "I"),
+            ("Long", "J"),
+            ("Short", "S"),
+        ] {
+            required_methods.extend([
+                format!("jdk/internal/misc/Unsafe.get{name}Acquire(Ljava/lang/Object;J){desc}"),
+                format!("jdk/internal/misc/Unsafe.get{name}Opaque(Ljava/lang/Object;J){desc}"),
+                format!("jdk/internal/misc/Unsafe.put{name}Release(Ljava/lang/Object;J{desc})V"),
+                format!("jdk/internal/misc/Unsafe.put{name}Opaque(Ljava/lang/Object;J{desc})V"),
+            ]);
+        }
+        let ref_name = if version_major == JAVA_11.java() {
+            "Object"
+        } else {
+            "Reference"
+        };
+        required_methods.extend([
+            format!(
+                "jdk/internal/misc/Unsafe.get{ref_name}Acquire(Ljava/lang/Object;J)Ljava/lang/Object;"
+            ),
+            format!(
+                "jdk/internal/misc/Unsafe.get{ref_name}Opaque(Ljava/lang/Object;J)Ljava/lang/Object;"
+            ),
+            format!(
+                "jdk/internal/misc/Unsafe.put{ref_name}Release(Ljava/lang/Object;JLjava/lang/Object;)V"
+            ),
+            format!(
+                "jdk/internal/misc/Unsafe.put{ref_name}Opaque(Ljava/lang/Object;JLjava/lang/Object;)V"
+            ),
+        ]);
+    }
+
     fn required_methods_for_runtime(version_major: u16, os: &str) -> Vec<String> {
         // Required methods for ristretto; some are version-specific or OS-specific
         let mut required_methods = vec![
@@ -274,6 +315,7 @@ mod tests {
                 "jdk/internal/misc/Unsafe.compareAndExchangeShort(Ljava/lang/Object;JSS)S"
                     .to_string(),
             ]);
+            push_unsafe_ordered_methods(version_major, &mut required_methods);
             required_methods.extend([
                 "jdk/internal/loader/BootLoader.findResource(Ljava/lang/String;Ljava/lang/String;)Ljava/net/URL;"
                     .to_string(),

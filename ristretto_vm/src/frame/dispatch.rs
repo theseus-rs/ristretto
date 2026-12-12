@@ -975,6 +975,12 @@ impl Frame {
                         };
                     }
                     Instruction::Return => {
+                        if self.freeze_final_fields {
+                            // JLS §17.5 freeze fence for normal `<init>` exit so `final` instance
+                            // field stores are ordered before publication of `this` on weak memory
+                            // models (AArch64, RISC-V).
+                            std::sync::atomic::fence(Ordering::Release);
+                        }
                         break 'batch match r#return() {
                             Ok(result) => Ok(BatchExit::Complete(result)),
                             Err(error) => Ok(BatchExit::Fault(error)),

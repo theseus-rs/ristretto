@@ -631,3 +631,174 @@ fn pretenured_los_is_published_after_initialization_and_reclaimed_on_full_gc() -
     }
     Ok(())
 }
+
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn soft_reference_cleared_before_oom_on_single_oversized_allocation() -> Result<()> {
+    use crate::header::TYPE_ID_BYTE_ARRAY;
+    use std::task::{Context, Poll, Waker};
+
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .max_heap_bytes(LIMIT)
+            .allocation_threshold(usize::MAX)
+            .full_collection_interval(usize::MAX)
+            .build(),
+    );
+
+    // 1. Sync `make_room(2 * LIMIT)`: both GcWeak(Soft) and FlatWeak(Soft) must be cleared
+    //    even while their referents were freshly allocated in the caller's active TLAB.
+    let gc_obj = Gc::new(&gc, vec![0xAAu8; 64]).into_rooted();
+    let gc_soft = crate::GcWeak::new(&gc_obj, ReferenceKind::Soft, 0);
+    let (flat_hdr, flat_root) = gc.alloc_flat_zeroed_rooted(64, TYPE_ID_BYTE_ARRAY, 48, 0)?;
+    // SAFETY: `flat_hdr` is currently rooted by `flat_root`.
+    let flat_soft =
+        unsafe { crate::FlatWeak::new(Arc::downgrade(&gc), flat_hdr, ReferenceKind::Soft) };
+    drop(gc_obj);
+    gc.unroot_flat_header(flat_root, flat_hdr);
+
+    assert!(matches!(gc.make_room(2 * LIMIT), Err(Error::OutOfMemory)));
+    assert!(
+        gc_soft.is_cleared(),
+        "sync oversized OOM must clear GcWeak SoftReferences before failing"
+    );
+    assert!(
+        flat_soft.is_cleared(),
+        "sync oversized OOM must clear FlatWeak SoftReferences before failing"
+    );
+
+    // 2. Async `make_room_async(2 * LIMIT)`: same guarantee on the async allocation path.
+    let gc_obj2 = Gc::new(&gc, vec![0xBBu8; 64]).into_rooted();
+    let gc_soft2 = crate::GcWeak::new(&gc_obj2, ReferenceKind::Soft, 0);
+    let (flat_hdr2, flat_root2) = gc.alloc_flat_zeroed_rooted(64, TYPE_ID_BYTE_ARRAY, 48, 0)?;
+    // SAFETY: `flat_hdr2` is currently rooted by `flat_root2`.
+    let flat_soft2 =
+        unsafe { crate::FlatWeak::new(Arc::downgrade(&gc), flat_hdr2, ReferenceKind::Soft) };
+    drop(gc_obj2);
+    gc.unroot_flat_header(flat_root2, flat_hdr2);
+
+    let mut fut = std::pin::pin!(gc.make_room_async(2 * LIMIT));
+    let mut cx = Context::from_waker(Waker::noop());
+    let async_res = loop {
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => break res,
+            Poll::Pending => {
+                let _ = gc.step();
+                #[cfg(not(target_family = "wasm"))]
+                thread::yield_now();
+            }
+        }
+    };
+    assert!(matches!(async_res, Err(Error::OutOfMemory)));
+    assert!(
+        gc_soft2.is_cleared(),
+        "async oversized OOM must clear GcWeak SoftReferences before failing"
+    );
+    assert!(
+        flat_soft2.is_cleared(),
+        "async oversized OOM must clear FlatWeak SoftReferences before failing"
+    );
+    Ok(())
+}
+
+#[test]
+#[expect(clippy::panic_in_result_fn, reason = "regression test assertions")]
+fn flat_weak_phantom_survives_finalization_and_identity_checks_do_not_resurrect() -> Result<()> {
+    use crate::header::TYPE_ID_BYTE_ARRAY;
+
+    let gc = GarbageCollector::with_config(
+        Configuration::builder()
+            .allocation_threshold(usize::MAX)
+            .full_collection_interval(usize::MAX)
+            .build(),
+    );
+
+    let (h1, r1) = gc.alloc_flat_zeroed_rooted(64, TYPE_ID_BYTE_ARRAY, 48, 0)?;
+    let (h2, r2) = gc.alloc_flat_zeroed_rooted(64, TYPE_ID_BYTE_ARRAY, 48, 0)?;
+
+    // SAFETY: `h1` and `h2` are currently rooted by `r1` and `r2`.
+    let (weak_ref, final_ref, jweak_a, jweak_b, jweak_other) = unsafe {
+        (
+            crate::FlatWeak::new(Arc::downgrade(&gc), h1, ReferenceKind::Weak),
+            crate::FlatWeak::new(Arc::downgrade(&gc), h1, ReferenceKind::Final),
+            crate::FlatWeak::new(Arc::downgrade(&gc), h1, ReferenceKind::Phantom),
+            crate::FlatWeak::new(Arc::downgrade(&gc), h1, ReferenceKind::Phantom),
+            crate::FlatWeak::new(Arc::downgrade(&gc), h2, ReferenceKind::Phantom),
+        )
+    };
+
+    assert!(!jweak_a.is_cleared());
+    assert!(jweak_a.refers_to(h1));
+    assert!(!jweak_a.refers_to(h2));
+    assert!(!jweak_a.refers_to(std::ptr::null_mut()));
+    assert!(jweak_a.same_target(&jweak_b));
+    assert!(!jweak_a.same_target(&jweak_other));
+
+    // Drop the strong root to `h1` while `final_ref` still holds it finalizer-reachable.
+    // `Weak` must clear in Step 1, while `Phantom` (`jweak`) must survive finalization in Step 4.
+    gc.unroot_flat_header(r1, h1);
+    gc.retire_idle_and_self_tlabs();
+    gc.collect_full()?;
+    assert!(
+        weak_ref.is_cleared(),
+        "ReferenceKind::Weak must clear before finalization"
+    );
+    assert!(
+        !jweak_a.is_cleared(),
+        "ReferenceKind::Phantom (jweak) must stay alive while finalizer-reachable"
+    );
+    if let Some((upgraded_gc, upgraded_hdr, upgraded_slot)) = jweak_a.upgrade_rooted() {
+        assert_eq!(upgraded_hdr, h1);
+        upgraded_gc.unroot_flat_header(upgraded_slot, upgraded_hdr);
+    } else {
+        panic!("jweak must remain upgradeable while finalizer-reachable");
+    }
+
+    // Now clear the finalizer reference and drop the strong root to `h2`, start a full cycle
+    // so SATB marking is active, and invoke non-resurrecting identity probes on both objects.
+    final_ref.clear();
+    gc.unroot_flat_header(r2, h2);
+    gc.retire_idle_and_self_tlabs();
+
+    {
+        let mut cycle = lock(&gc.cycle);
+        gc.begin_cycle_locked(
+            &mut cycle,
+            CollectionKind::Full,
+            CycleTriggerReason::Explicit,
+        );
+    }
+    while lock(&gc.cycle).stage != CycleStage::Marking {
+        gc.step();
+    }
+    assert!(
+        gc.satb_is_active(),
+        "SATB marking must be active during Marking stage"
+    );
+
+    // Non-resurrecting identity checks during concurrent marking must NOT shade/resurrect referents.
+    assert!(!jweak_a.is_cleared());
+    assert!(jweak_a.refers_to(h1));
+    assert!(jweak_a.same_target(&jweak_b));
+    assert!(!jweak_a.same_target(&jweak_other));
+
+    // Finish the cycle; both unreachable objects must be cleared and reclaimed.
+    while lock(&gc.cycle).stage != CycleStage::Idle {
+        gc.step();
+    }
+    assert!(
+        jweak_a.is_cleared(),
+        "is_cleared/refers_to/same_target during active SATB must not resurrect h1"
+    );
+    assert!(jweak_b.is_cleared());
+    assert!(
+        jweak_other.is_cleared(),
+        "same_target during active SATB must not resurrect h2"
+    );
+    assert!(jweak_a.upgrade_rooted().is_none());
+    assert!(jweak_a.refers_to(std::ptr::null_mut()));
+    assert!(jweak_a.same_target(&jweak_b));
+    assert!(jweak_a.same_target(&jweak_other));
+    Ok(())
+}

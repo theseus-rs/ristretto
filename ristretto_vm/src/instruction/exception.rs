@@ -59,23 +59,15 @@ pub(crate) async fn process_throwable(
         } else {
             let exception_class_name =
                 constant_pool.try_get_class(exception_table_entry.catch_type)?;
-            let exception_class = match thread
-                .load_referenced_class(class, exception_class_name)
-                .await
-            {
-                Ok(class) => class,
-                Err(error) => {
-                    let error = match error {
-                        Error::ClassLoaderError(ristretto_classloader::Error::ClassNotFound(
-                            name,
-                        )) => crate::JavaError::NoClassDefFoundError(name).into(),
-                        error => error,
-                    };
-                    // Lookup failure propagates to the caller. Re-entering this
-                    // table would allow a later catch-all to swallow a linkage error.
-                    return Err(Throwable(convert_error_to_throwable(&thread, error).await?));
-                }
-            };
+            let exception_class =
+                match super::resolve_symbolic_class(&thread, class, exception_class_name).await {
+                    Ok(class) => class,
+                    Err(error) => {
+                        // Lookup failure propagates to the caller. Re-entering this
+                        // table would allow a later catch-all to swallow a linkage error.
+                        return Err(Throwable(convert_error_to_throwable(&thread, error).await?));
+                    }
+                };
             exception_class
                 .is_assignable_from(thread.as_ref(), &throwable_class)
                 .await?

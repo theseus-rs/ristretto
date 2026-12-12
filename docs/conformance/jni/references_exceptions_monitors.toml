@@ -67,3 +67,14 @@ isolated = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "Concurrent native OS threads safely attach with ThreadGroup and null contextClassLoader (matching HotSpot), use GlobalRef/WeakGlobalRef/FindClass/GetPrimitiveArrayCritical, and DetachCurrentThread releases held monitors and marks threads terminated."
+
+[[case]]
+id = "JNI.RT.WEAK_GLOBAL_FINALIZATION_AND_IDENTITY"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_jweak.c"]
+isolated = true
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "JNI weak global references (jweak) survive until after finalization (outliving Java WeakReference), clear once finalization completes, and IsSameObject compares jweak without resurrecting referents."
