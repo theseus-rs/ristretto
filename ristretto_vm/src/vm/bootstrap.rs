@@ -1,6 +1,7 @@
 use super::{CLASS_FILE_MAJOR_VERSION_OFFSET, VM};
 use crate::Error::InternalError;
 use crate::call_site_cache::CallSiteCache;
+use crate::cds::ShareMode;
 use crate::field_ref_cache::FieldRefCache;
 use crate::flat_fast::AllocRefCache;
 use crate::intrinsic_methods::MethodRegistry;
@@ -46,9 +47,14 @@ impl VM {
         let result = local_scheduler
             // Keep the bootstrap state off callers' future stacks on every target.
             .run(Box::pin(async move {
+                let mut cds_resolved = Self::try_preload_cds_before_bootstrap(&configuration)?;
                 let (java_home, java_version, bootstrap_class_loader) =
                     Self::create_bootstrap_loader(&configuration).await?;
                 startup_trace!("[vm] bootstrap class loader");
+                if cds_resolved.is_none() {
+                    cds_resolved =
+                        Self::try_preload_cds_for_home(&configuration, &java_home, &java_version)?;
+                }
 
                 debug!(
                     "Java home: {java_home}; version: {java_version}",
@@ -78,8 +84,13 @@ impl VM {
                 );
                 startup_trace!("[vm] jit compiler");
 
-                let module_system =
-                    ModuleSystem::new(&configuration, &java_home, java_major_version).await?;
+                let module_system = ModuleSystem::new_with_cds(
+                    &configuration,
+                    &java_home,
+                    java_major_version,
+                    cds_resolved,
+                )
+                .await?;
                 startup_trace!("[vm] module system");
 
                 let module_config = module_system.resolved_configuration_arc();
@@ -182,6 +193,11 @@ impl VM {
                 }
 
                 vm.initialize().await?;
+                if vm.configuration.share_mode() == ShareMode::Dump
+                    && let Some(archive_path) = vm.configuration.class_data_archive()
+                {
+                    let _ = vm.dump_class_data_archive(archive_path).await?;
+                }
                 Ok(vm)
             }))
             .await;
@@ -189,6 +205,111 @@ impl VM {
             local_scheduler.close();
         }
         result
+    }
+
+    /// Reads the JDK version string from `java_home` (`version.txt` or `release`) for early CDS
+    /// archive fingerprint validation before opening `lib/modules`.
+    fn read_java_home_version(java_home: &std::path::Path) -> Option<String> {
+        let version_file = java_home.join("version.txt");
+        if version_file.exists() {
+            return std::fs::read_to_string(version_file)
+                .ok()
+                .map(|s| s.trim().to_owned());
+        }
+        let release_file = java_home.join("release");
+        let release = std::fs::read_to_string(release_file).ok()?;
+        let line = release.lines().find(|l| l.starts_with("JAVA_VERSION"))?;
+        Some(line.split('=').next_back()?.replace('"', ""))
+    }
+
+    /// Preloads a validated CDS archive before `Image::new` runs when `java_home` is known up front,
+    /// avoiding `jimage::Image::package_modules()` scanning and starting parallel bootstrap class
+    /// pre-parsing immediately.
+    fn try_preload_cds_before_bootstrap(
+        configuration: &Configuration,
+    ) -> Result<Option<Arc<ristretto_classloader::module::ResolvedConfiguration>>> {
+        if !matches!(configuration.share_mode(), ShareMode::Auto | ShareMode::On) {
+            return Ok(None);
+        }
+        let Some(java_home) = configuration.java_home() else {
+            return Ok(None);
+        };
+        let Some(java_version) = Self::read_java_home_version(java_home) else {
+            return Ok(None);
+        };
+        Self::try_preload_cds_for_home(configuration, java_home, &java_version)
+    }
+
+    fn try_preload_cds_for_home(
+        configuration: &Configuration,
+        java_home: &std::path::Path,
+        java_version: &str,
+    ) -> Result<Option<Arc<ristretto_classloader::module::ResolvedConfiguration>>> {
+        let mode = configuration.share_mode();
+        if !matches!(mode, ShareMode::Auto | ShareMode::On) {
+            return Ok(None);
+        }
+        let Some(archive_path) = configuration.class_data_archive() else {
+            return if mode == ShareMode::On {
+                Err(InternalError(
+                    "CDS share mode is On but no archive path was configured".to_owned(),
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        let jimage_path = java_home.join("lib").join("modules");
+        if !jimage_path.is_file() {
+            return if mode == ShareMode::On {
+                Err(InternalError(format!(
+                    "CDS requires modular jimage at {}",
+                    jimage_path.display()
+                )))
+            } else {
+                Ok(None)
+            };
+        }
+        match crate::cds::load_archive_file(archive_path, &jimage_path, java_version) {
+            Ok(loaded) => {
+                let descriptors: Vec<_> = loaded
+                    .resolved_config
+                    .modules()
+                    .map(|m| m.descriptor().clone())
+                    .collect();
+                ristretto_classloader::module::seed_shared_descriptor_cache(
+                    &jimage_path,
+                    descriptors,
+                );
+                if let Err(error) = ristretto_classloader::Image::preload_cds_archive(
+                    &jimage_path,
+                    loaded.modules,
+                    loaded.packages,
+                    loaded.class_blob,
+                    loaded.class_entries,
+                ) {
+                    if mode == ShareMode::On {
+                        return Err(error.into());
+                    }
+                    debug!("Failed to seed jimage cache from CDS archive: {error}");
+                    return Ok(None);
+                }
+                debug!(
+                    "Loaded Class Data Sharing archive from {}",
+                    archive_path.display()
+                );
+                Ok(Some(loaded.resolved_config))
+            }
+            Err(error) => {
+                if mode == ShareMode::On {
+                    return Err(error);
+                }
+                debug!(
+                    "Falling back to standard cold startup (CDS archive {} unavailable: {error})",
+                    archive_path.display()
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Creates the bootstrap class loader.
@@ -429,6 +550,19 @@ impl VM {
     ///
     /// if the VM cannot be initialized
     async fn initialize(&self) -> Result<()> {
+        struct BootstrapJitGuard<'a>(Option<&'a Compiler>);
+        impl Drop for BootstrapJitGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(compiler) = self.0 {
+                    compiler.set_bootstrapping(false);
+                }
+            }
+        }
+        if let Some(compiler) = &self.compiler {
+            compiler.set_bootstrapping(true);
+        }
+        let bootstrap_jit_guard = BootstrapJitGuard(self.compiler.as_ref());
+
         self.garbage_collector.start();
         startup_trace!("[vm] garbage collector started");
 
@@ -511,6 +645,7 @@ impl VM {
             )
             .await?;
         let _ = self.emergency_oom.set(emergency);
+        drop(bootstrap_jit_guard);
 
         self.initialize_java_agents().await?;
         self.initialize_jvmti_and_jdwp().await?;

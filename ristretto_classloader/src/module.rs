@@ -26,7 +26,10 @@ pub use descriptor::{
 };
 pub use error::{ModuleError, Result};
 pub(crate) use finder::ModuleDescriptorCache;
-pub use finder::{ModuleFinder, ModuleFinderChain, ModulePathFinder, SystemModuleFinder};
+pub use finder::{
+    ModuleFinder, ModuleFinderChain, ModulePathFinder, SystemModuleFinder,
+    seed_shared_descriptor_cache,
+};
 pub use graph::ModuleGraph;
 pub use layer::ModuleLayer;
 pub use reference::{ModuleReference, ModuleSource};

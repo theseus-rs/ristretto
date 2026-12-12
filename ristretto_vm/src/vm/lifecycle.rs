@@ -1,11 +1,13 @@
 use super::VM;
 use crate::Error::InternalError;
+use crate::cds::CdsArchiveStats;
 use crate::thread::Thread;
 use crate::{Result, RustValue};
 use ristretto_classfile::ClassAccessFlags;
 use ristretto_classloader::{Class, Value};
 use std::ffi::OsStr;
 use std::fmt::Debug;
+use std::path::Path;
 use std::sync::Arc;
 
 impl VM {
@@ -40,17 +42,37 @@ impl VM {
     where
         S: AsRef<OsStr> + Debug,
     {
+        let Some(main_class_name) = self.main_class.clone() else {
+            return Err(InternalError("No main class specified".into()));
+        };
+        self.invoke_class_main(main_class_name, parameters).await
+    }
+
+    /// Invoke the main method of an explicit `main_class_name` on this VM (used by `invoke_main`
+    /// and pre-initialized WASI snapshot runners that accept the target class at launch time).
+    ///
+    /// # Errors
+    ///
+    /// - if `main_class_name` cannot be loaded or has no valid main method
+    /// - if the main method throws an uncaught exception
+    pub async fn invoke_class_main<C, S>(
+        &self,
+        main_class_name: C,
+        parameters: &[S],
+    ) -> Result<Option<Value>>
+    where
+        C: AsRef<str> + Debug,
+        S: AsRef<OsStr> + Debug,
+    {
+        let main_class_name = main_class_name.as_ref().to_owned();
         self.local_scheduler
             .run(async move {
                 self.wait_for_jdwp_start().await?;
-                let Some(main_class_name) = &self.main_class else {
-                    return Err(InternalError("No main class specified".into()));
-                };
                 let main_class = self.class(&main_class_name).await?;
                 let Some(mut target) = main_class.resolve_main_method(self.java_major_version)?
                 else {
                     return Err(InternalError(
-                        ["No main method found for ", main_class_name].concat(),
+                        ["No main method found for ", &main_class_name].concat(),
                     ));
                 };
 
@@ -64,7 +86,7 @@ impl VM {
                             .contains(ClassAccessFlags::ABSTRACT)
                     {
                         return Err(InternalError(
-                            ["Cannot instantiate main class ", main_class_name].concat(),
+                            ["Cannot instantiate main class ", &main_class_name].concat(),
                         ));
                     }
 
@@ -73,12 +95,12 @@ impl VM {
                         return Err(InternalError(
                             [
                                 "No non-private no-argument constructor found for ",
-                                main_class_name,
+                                &main_class_name,
                             ]
                             .concat(),
                         ));
                     }
-                    arguments.push(thread.object(main_class_name, "", &[] as &[Value]).await?);
+                    arguments.push(thread.object(&main_class_name, "", &[] as &[Value]).await?);
                     // Separately compiled hierarchies can expose an abstract entry point.
                     target = main_class.select_concrete_method(&target)?;
                 }
@@ -110,6 +132,49 @@ impl VM {
                 }
             })
             .await
+    }
+
+    /// Dumps a versioned, JDK-fingerprinted Class Data Sharing (CDS) archive to `archive_path`
+    /// containing the pre-indexed `jimage` package-to-module table, pre-resolved boot JPMS module
+    /// graph, and raw classfile payloads for all loaded bootstrap classes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the active runtime has no modular `jimage` (`lib/modules`), if the
+    /// archive cannot be encoded, or if writing to `archive_path` fails.
+    pub async fn dump_class_data_archive(&self, archive_path: &Path) -> Result<CdsArchiveStats> {
+        let jimage_path = self.java_home.join("lib").join("modules");
+        let fingerprint = crate::cds::JdkFingerprint::for_jimage(&jimage_path, &self.java_version)?;
+        let (modules, packages) = ristretto_classloader::Image::export_cds_index(&jimage_path)?;
+        let bootstrap_loader = self.class_loader.read().await.bootstrap().await?;
+        let loaded = bootstrap_loader.loaded_classes().await;
+
+        let mut archived_classes: Vec<(String, Vec<u8>)> = Vec::with_capacity(loaded.len());
+        for class in loaded {
+            if class.is_primitive() || class.is_array() {
+                continue;
+            }
+            let name = class.name();
+            // Skip synthetic hidden / anonymous classes not stored in `lib/modules`.
+            if name.contains('+') || name.contains('.') {
+                continue;
+            }
+            if let Ok((bytes, _)) = bootstrap_loader.read_class_bytes(name).await {
+                archived_classes.push((name.to_owned(), bytes));
+            }
+        }
+        archived_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        archived_classes.dedup_by(|a, b| a.0 == b.0);
+
+        let (encoded, stats) = crate::cds::encode_archive(
+            &fingerprint,
+            &modules,
+            &packages,
+            self.module_system.resolved_configuration(),
+            &archived_classes,
+        )?;
+        crate::cds::write_archive_file(archive_path, &encoded)?;
+        Ok(stats)
     }
 
     /// Invoke a method.  To invoke a method on an object reference, the object reference must be

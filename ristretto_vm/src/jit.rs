@@ -396,6 +396,9 @@ pub struct Compiler {
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
     interpreted: bool,
+    /// Defers Cranelift compilation while VM bootstrap (`System.initPhase1..3`) is running so cold
+    /// startup runs through the zero-compile-latency Stage-3 Register VM.
+    bootstrapping: std::sync::atomic::AtomicBool,
     /// Shared VM metrics for recording JIT compilation counts and durations.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -489,6 +492,7 @@ impl Compiler {
                 deopt_counts: DashMap::new(),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
+                bootstrapping: std::sync::atomic::AtomicBool::new(false),
                 metrics,
                 #[cfg(feature = "execution-profile")]
                 execution_recorder: Arc::new(crate::execution_profile::Recorder::default()),
@@ -1221,6 +1225,9 @@ impl Compiler {
         local_kinds: &[ristretto_jit::fast::FastValueKind],
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
         if self.interpreted
+            || self
+                .bootstrapping
+                .load(std::sync::atomic::Ordering::Acquire)
             || method.is_native()
             || method.is_abstract()
             || method
@@ -1301,6 +1308,16 @@ impl Compiler {
             return None;
         }
         self.osr_cache.entry(osr_key).or_insert(compiled).clone()
+    }
+
+    /// Enables or disables VM bootstrap deferral mode.
+    ///
+    /// While `active` is `true` (during `VM::initialize()`), JIT compilation is deferred so
+    /// one-shot JDK bootstrap methods run directly on the Stage-3 Register VM without paying
+    /// Cranelift compilation latency before `main()` starts.
+    pub(crate) fn set_bootstrapping(&self, active: bool) {
+        self.bootstrapping
+            .store(active, std::sync::atomic::Ordering::Release);
     }
 
     /// Returns whether the compiler is in interpreted-only mode.
@@ -1389,6 +1406,9 @@ impl Compiler {
         method: &Arc<Method>,
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
         if self.interpreted
+            || self
+                .bootstrapping
+                .load(std::sync::atomic::Ordering::Acquire)
             || method.is_native()
             || method.is_abstract()
             || is_daemon_blocking_method(class, method)

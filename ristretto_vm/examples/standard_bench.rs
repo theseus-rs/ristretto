@@ -64,13 +64,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .diagnostics(telemetry_enabled)
         .build();
     let gc = GarbageCollector::with_config(gc_configuration);
-    let configuration = ConfigurationBuilder::new()
+    let cds_dump = std::env::var_os("RISTRETTO_CDS_DUMP").is_some();
+    let cds_archive = std::env::var_os("RISTRETTO_CDS_ARCHIVE").map(PathBuf::from);
+    let mut config_builder = ConfigurationBuilder::new()
         .java_home(PathBuf::from(home))
         .class_path(ClassPath::from(&[PathBuf::from(classes)]))
         .main_class(main_class)
         .interpreted(!jit_enabled)
-        .garbage_collector(gc.clone())
-        .build()?;
+        .garbage_collector(gc.clone());
+    if let Some(archive_path) = &cds_archive {
+        config_builder = config_builder.class_data_archive(archive_path.clone());
+        if cds_dump {
+            config_builder = config_builder.share_mode(ristretto_vm::ShareMode::Off);
+        } else {
+            config_builder = config_builder.share_mode(ristretto_vm::ShareMode::On);
+        }
+    }
+    let configuration = config_builder.build()?;
     let vm = VM::new(configuration).await?;
     if vm.is_jit_enabled() != jit_enabled {
         return Err(
@@ -87,6 +97,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         vm.execution_profile_checkpoint("standard benchmark main invocation");
     let result = Box::pin(context.scope(vm.invoke_main(&main_args))).await;
     result?;
+
+    if cds_dump && let Some(archive_path) = &cds_archive {
+        let stats = vm.dump_class_data_archive(archive_path).await?;
+        println!(
+            "RISTRETTO_CDS_DUMP {{\"modules\":{},\"packages\":{},\"resolved_modules\":{},\"classes\":{},\"bytes\":{}}}",
+            stats.modules, stats.packages, stats.resolved_modules, stats.classes, stats.bytes
+        );
+    }
 
     #[cfg(feature = "execution-profile")]
     println!(
