@@ -121,6 +121,61 @@ impl RegVmCache {
         cached
     }
 
+    /// Returns observed concrete receiver Immix `type_id`s recorded at bytecode offset `bci`
+    /// during Tier-0 Register-VM execution (used by Stage-4 Tier-2 speculative inlining).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn observed_call_receivers(&self, method: &Arc<Method>, bci: u32) -> Vec<u32> {
+        let key = Arc::as_ptr(method) as usize;
+        let Some(entry) = self.entries.get(&key) else {
+            return Vec::new();
+        };
+        let Some(cached) = entry.value() else {
+            return Vec::new();
+        };
+        let Some(jvm_idx) = method.instruction_index(bci as usize) else {
+            return Vec::new();
+        };
+        let Some(site) = cached
+            .program
+            .call_sites
+            .iter()
+            .find(|s| s.jvm_idx as usize == jvm_idx)
+        else {
+            return Vec::new();
+        };
+        let Some(prof) = cached
+            .program
+            .profile
+            .call_sites
+            .get(usize::from(site.profile_idx))
+        else {
+            return Vec::new();
+        };
+        if prof.overflow.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(2);
+        let t0 = prof.type_id_0.load(std::sync::atomic::Ordering::Relaxed);
+        if t0 != 0 {
+            out.push(t0);
+        }
+        let t1 = prof.type_id_1.load(std::sync::atomic::Ordering::Relaxed);
+        if t1 != 0 && t1 != t0 {
+            out.push(t1);
+        }
+        out
+    }
+
     /// Invalidates all cached Register-VM programs and inline caches (called on class redefinition).
     pub(crate) fn invalidate_all(&self) {
         self.entries.clear();

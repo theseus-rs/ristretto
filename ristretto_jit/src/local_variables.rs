@@ -235,6 +235,39 @@ impl LocalVariables {
     ) -> Result<()> {
         self.set_type(function_builder, index, StackType::Reference, value)
     }
+
+    /// Reads the SSA value of `(index, kind)` if declared in this frame.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn get_by_kind(
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
+        index: usize,
+        kind: crate::fast::abi::FastValueKind,
+    ) -> Option<Value> {
+        use crate::fast::abi::FastValueKind;
+        let stack_type = match kind {
+            FastValueKind::Void => return None,
+            FastValueKind::Int => StackType::Primitive(types::I32),
+            FastValueKind::Long => StackType::Primitive(types::I64),
+            FastValueKind::Float => StackType::Primitive(types::F32),
+            FastValueKind::Double => StackType::Primitive(types::F64),
+            FastValueKind::Object => StackType::Reference,
+        };
+        let variable = *self.variables.get(&(index, stack_type))?;
+        function_builder.try_use_var(variable).ok()
+    }
+
+    /// Writes `value` to `(index, kind)` in this frame.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn set_by_stack_type(
+        &self,
+        function_builder: &mut FunctionBuilder<'_>,
+        index: usize,
+        kind: StackType,
+        value: Value,
+    ) -> Result<()> {
+        self.set_type(function_builder, index, kind, value)
+    }
 }
 
 #[cfg(test)]

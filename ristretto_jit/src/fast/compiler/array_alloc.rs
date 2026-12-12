@@ -4,7 +4,7 @@ use super::EmitCtx;
 use super::dispatch::stack_live_refs;
 use crate::Error::InternalError;
 use crate::Result;
-use crate::fast::abi::{AastoreIc, AllocIc, FastJitContext};
+use crate::fast::abi::{AastoreIc, AllocIc, FastFieldKind, FastJitContext};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
 use cranelift::codegen::ir::{BlockArg, MemFlagsData};
@@ -437,8 +437,99 @@ pub(super) fn emit_new(
     bci: usize,
     cp_idx: u16,
 ) -> Result<()> {
+    // Escape Analysis Scalar Replacement: eliminate heap allocation completely and zero-init
+    // the virtual object's Cranelift SSA field variables!
+    if let Some(vobj) = emit.virtual_objs.get(&(emit.scope_id, bci)) {
+        for &(var, fkind) in vobj.fields.values() {
+            let zero = match fkind {
+                FastFieldKind::Boolean
+                | FastFieldKind::Byte
+                | FastFieldKind::Char
+                | FastFieldKind::Short
+                | FastFieldKind::Int => builder.ins().iconst(types::I32, 0),
+                FastFieldKind::Long | FastFieldKind::Reference => {
+                    builder.ins().iconst(types::I64, 0)
+                }
+                FastFieldKind::Float => builder.ins().f32const(0.0),
+                FastFieldKind::Double => builder.ins().f64const(0.0),
+            };
+            builder.def_var(var, zero);
+        }
+        // Push a GC-safe dummy `0` handle (never dereferenced; all field accesses and null checks
+        // on this allocation are intercepted via `ea_plan`, and its reference fields are rooted
+        // directly in `ShadowState::virtual_ref_vars`).
+        let dummy = builder.ins().iconst(types::I64, 0);
+        emit.barrier_elision.record_non_null(dummy);
+        return stack.push_object(builder, dummy);
+    }
+
     let refs = stack_live_refs(stack);
     let ic_ptr = emit.next_alloc_ic(builder)?;
+    let alloc_info = emit
+        .inliner
+        .resolve_alloc_info(emit.declaring_class_ptr, cp_idx);
+
+    // Compile-time fast TLAB allocation for already-initialized concrete non-finalizable classes
+    // (skips `AllocIc::state` atomic load and branch completely!).
+    let known_tid = if let Some(info) = &alloc_info
+        && info.is_initialized
+        && !info.is_finalizable
+        && !info.is_reference_subclass
+        && info.type_id != 0
+        && info.alloc_size <= emit.heap.max_immix_object_size
+    {
+        if let Some(owner) = &info.owner {
+            emit.ic_table.retain_owner(std::sync::Arc::clone(owner));
+        }
+        let slow_block = builder.create_block();
+        let done_block = builder.create_block();
+        builder.set_cold_block(slow_block);
+        builder.append_block_param(done_block, types::I64);
+
+        let tid_val = builder.ins().iconst(types::I32, i64::from(info.type_id));
+        let size64 = builder.ins().iconst(types::I64, i64::from(info.alloc_size));
+        let aux_zero = builder.ins().iconst(types::I32, 0);
+        emit.emit_inline_tlab_alloc(
+            builder,
+            size64,
+            Some(info.alloc_size as usize),
+            tid_val,
+            aux_zero,
+            slow_block,
+            done_block,
+        );
+
+        builder.switch_to_block(slow_block);
+        emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+        let call = builder.ins().call(
+            emit.helpers.alloc_object_slow,
+            &[
+                emit.ctx_ptr,
+                bci_v,
+                emit.class_ptr,
+                cp_v,
+                ic_ptr,
+                emit.ic_table_ptr,
+            ],
+        );
+        let obj = builder.inst_results(call)[0];
+        emit.emit_pending_exception_check(builder, bci);
+        builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
+
+        builder.switch_to_block(done_block);
+        let result = builder.block_params(done_block)[0];
+        emit.barrier_elision.on_safepoint_or_call();
+        emit.barrier_elision.record_fresh_young(result);
+        emit.barrier_elision.record_type_id(result, info.type_id);
+        return stack.push_object(builder, result);
+    } else {
+        alloc_info
+            .as_ref()
+            .and_then(|info| (info.type_id != 0).then_some(info.type_id))
+    };
+
     let state = builder
         .ins()
         .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
@@ -502,6 +593,9 @@ pub(super) fn emit_new(
     let result = builder.block_params(done_block)[0];
     emit.barrier_elision.on_safepoint_or_call();
     emit.barrier_elision.record_fresh_young(result);
+    if let Some(tid) = known_tid {
+        emit.barrier_elision.record_type_id(result, tid);
+    }
     stack.push_object(builder, result)
 }
 

@@ -3,7 +3,7 @@
 use super::EmitCtx;
 use super::dispatch::{pop_field_value, push_field_bits, stack_live_refs};
 use crate::Result;
-use crate::fast::abi::{FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc};
+use crate::fast::abi::{FastFieldKind, FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc};
 use crate::instruction::{FieldKind, resolve_field_descriptor};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
@@ -209,6 +209,25 @@ pub(super) fn emit_getfield(
     let obj = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
 
+    // Escape Analysis Scalar Replacement: read directly from Cranelift SSA variable!
+    if let Some((alloc_key, byte_offset, _)) = emit.ea_plan.scalar_field(emit.scope_id, bci)
+        && let Some(vobj) = emit.virtual_objs.get(&alloc_key)
+        && let Some(&(var, fkind)) = vobj.fields.get(&byte_offset)
+    {
+        let v = builder.use_var(var);
+        return match fkind {
+            FastFieldKind::Boolean
+            | FastFieldKind::Byte
+            | FastFieldKind::Char
+            | FastFieldKind::Short
+            | FastFieldKind::Int => stack.push_int(builder, v),
+            FastFieldKind::Long => stack.push_long(builder, v),
+            FastFieldKind::Float => stack.push_float(builder, v),
+            FastFieldKind::Double => stack.push_double(builder, v),
+            FastFieldKind::Reference => stack.push_object(builder, v),
+        };
+    }
+
     // Compile-time constant field folding (eliminates FieldIc loads, branches, and slow path).
     if let Some(resolved) = emit
         .inliner
@@ -332,6 +351,29 @@ pub(super) fn emit_putfield(
     let val = pop_field_value(builder, stack, kind)?;
     let obj = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
+
+    // Escape Analysis Scalar Replacement: write directly into Cranelift SSA variable with
+    // exact JVM sub-int narrowing and zero memory/barrier traffic!
+    if let Some((alloc_key, byte_offset, _)) = emit.ea_plan.scalar_field(emit.scope_id, bci)
+        && let Some(vobj) = emit.virtual_objs.get(&alloc_key)
+        && let Some(&(var, fkind)) = vobj.fields.get(&byte_offset)
+    {
+        let stored = match fkind {
+            FastFieldKind::Boolean => builder.ins().band_imm_s(val, 1),
+            FastFieldKind::Byte => {
+                let b = builder.ins().ireduce(types::I8, val);
+                builder.ins().sextend(types::I32, b)
+            }
+            FastFieldKind::Char => builder.ins().band_imm_s(val, 0xFFFF),
+            FastFieldKind::Short => {
+                let s = builder.ins().ireduce(types::I16, val);
+                builder.ins().sextend(types::I32, s)
+            }
+            _ => val,
+        };
+        builder.def_var(var, stored);
+        return Ok(());
+    }
 
     // Compile-time constant field folding (preserves JVMS final-field write checks).
     if let Some(resolved) = emit

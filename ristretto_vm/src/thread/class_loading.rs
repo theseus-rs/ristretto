@@ -707,6 +707,9 @@ impl Thread {
         if class.is_unloadable() {
             ristretto_types::ClassRegistry::for_vm(&*vm)?.register_unloadable_class(class.clone());
         }
+        if let Some(compiler) = vm.compiler() {
+            compiler.on_class_linked(&class);
+        }
         if class.declares_finalizer() {
             let mut ancestor = class.parent()?;
             while let Some(super_cls) = ancestor {
@@ -1196,6 +1199,9 @@ impl Thread {
         debug!("register class: {class}");
         let vm = self.vm()?;
         vm.charge_metaspace_for_class(&class, 0).await?;
+        if let Some(compiler) = vm.compiler() {
+            compiler.on_class_linked(&class);
+        }
         // Weak hidden classes (JEP 371) are not discoverable by name and must not be strongly
         // pinned by their defining loader's `classes` table so they can unload while the loader
         // stays live.
