@@ -71,7 +71,7 @@ keywords = ["java", "jvm"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/theseus-rs/ristretto"
 rust-version = "1.100.1"
-version = "0.36.0"
+version = "0.37.0"
 
 [workspace.dependencies]
 ahash = "0.8.16"

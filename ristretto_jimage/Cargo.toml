@@ -34,7 +34,7 @@ byteorder = { workspace = true }
 flate2 = { workspace = true }
 memchr = { workspace = true }
 regex = { workspace = true, optional = true }
-ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0", optional = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0", optional = true }
 thiserror = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

@@ -30,8 +30,8 @@ required-features = ["cli"]
 workspace = true
 
 [dependencies]
-ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
-ristretto_jimage = { path = "../ristretto_jimage", version = "0.36.0", default-features = false, optional = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.37.0", default-features = false, optional = true }
 sha1 = { workspace = true }
 thiserror = { workspace = true }
 zip = { workspace = true, features = ["deflate"], optional = true }
