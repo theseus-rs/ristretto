@@ -320,7 +320,7 @@ pub(super) fn read_upcall_stack_word(caller_sp: *const u8, offset: usize, param_
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn write_upcall_return_values(
+pub(crate) fn write_upcall_return_values(
     frame: &mut UpcallFrame,
     ret_regs: &[VMStorageDescriptor],
     return_type: &str,
@@ -333,22 +333,28 @@ fn write_upcall_return_values(
         let mut buf_off = 0usize;
         for ret_reg in ret_regs {
             if ret_reg.storage_type == int_type {
+                let Some(next_off) = buf_off.checked_add(8) else {
+                    break;
+                };
                 if let Some(slot) = map_out_gpr_slot(ret_reg.index_or_offset)
                     && let Some(gpr) = frame.gpr_out.get_mut(slot)
-                    && let Some(slice) = return_buf.get(buf_off..buf_off + 8)
+                    && let Some(slice) = return_buf.get(buf_off..next_off)
                     && let Ok(bytes) = <[u8; 8]>::try_from(slice)
                 {
                     *gpr = u64::from_ne_bytes(bytes);
                 }
-                buf_off += 8;
+                buf_off = next_off;
             } else if ret_reg.storage_type == vec_type {
+                let Some(next_off) = buf_off.checked_add(16) else {
+                    break;
+                };
                 if let Ok(idx) = usize::try_from(ret_reg.index_or_offset)
                     && let Some(vec_slot) = frame.vec_out.get_mut(idx)
-                    && let Some(slice) = return_buf.get(buf_off..buf_off + 16)
+                    && let Some(slice) = return_buf.get(buf_off..next_off)
                 {
                     vec_slot.copy_from_slice(slice);
                 }
-                buf_off += 16;
+                buf_off = next_off;
             }
         }
     } else if let (Some(ret_reg), Some(ret_val)) = (ret_regs.first(), ret_opt) {

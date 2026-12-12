@@ -47,3 +47,85 @@ pub use types::{
     JavaVmAttachArgs, JavaVmInitArgs, JavaVmOption, JniInvokeInterface, JniNativeInterface,
     JniNativeMethod, jint, jsize,
 };
+
+/// Internal fuzzing entry points for JNI parsing, mangling, MUTF-8 conversion, and handle tables.
+#[doc(hidden)]
+#[cfg(not(target_family = "wasm"))]
+pub mod fuzz {
+    /// Decodes Modified UTF-8 bytes into UTF-16 code units.
+    #[must_use]
+    pub fn decode_mutf8_to_utf16(bytes: &[u8]) -> Vec<u16> {
+        super::env::strings::decode_mutf8_to_utf16(bytes)
+    }
+
+    /// Encodes UTF-16 code units into Modified UTF-8 bytes.
+    #[must_use]
+    pub fn encode_utf16_to_mutf8(units: &[u16], with_nul: bool) -> Vec<u8> {
+        super::env::strings::encode_utf16_to_mutf8(units, with_nul)
+    }
+
+    /// Computes the Modified UTF-8 byte length for a slice of UTF-16 code units.
+    #[must_use]
+    pub fn mutf8_byte_len(units: &[u16]) -> usize {
+        super::env::strings::mutf8_byte_len(units)
+    }
+
+    /// Escapes a JNI identifier component according to the JNI Specification.
+    #[must_use]
+    pub fn escape_jni_component(input: &str) -> String {
+        super::mangling::escape_jni_component(input)
+    }
+
+    /// Computes the JNI short symbol name (`Java_<pkg>_<cls>_<method>`).
+    #[must_use]
+    pub fn short_symbol_name(class_name: &str, method_name: &str) -> String {
+        super::mangling::short_symbol_name(class_name, method_name)
+    }
+
+    /// Computes the JNI overloaded long symbol name (`Java_<pkg>_<cls>_<method>__<params>`).
+    #[must_use]
+    pub fn long_symbol_name(class_name: &str, method_name: &str, descriptor: &str) -> String {
+        super::mangling::long_symbol_name(class_name, method_name, descriptor)
+    }
+
+    /// Returns candidate JNI symbol names in resolution order.
+    #[must_use]
+    pub fn candidate_symbol_names(
+        class_name: &str,
+        method_name: &str,
+        descriptor: &str,
+    ) -> Vec<String> {
+        super::mangling::candidate_symbol_names(class_name, method_name, descriptor)
+    }
+
+    /// Fuzzes JNI local/global reference handle tables and frame operations.
+    #[must_use]
+    pub fn fuzz_reference_handles(data: &[u8]) -> bool {
+        super::references::fuzz_reference_handles(data)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fuzz_entry_points_exercise_strings_mangling_and_handles() {
+            let units = decode_mutf8_to_utf16(b"hello\xc0\x80world");
+            let encoded = encode_utf16_to_mutf8(&units, true);
+            assert_eq!(mutf8_byte_len(&units) + 1, encoded.len());
+
+            assert_eq!(escape_jni_component("a_b"), "a_1b");
+            assert_eq!(short_symbol_name("pkg/Foo", "bar"), "Java_pkg_Foo_bar");
+            assert_eq!(
+                long_symbol_name("pkg/Foo", "bar", "(I)V"),
+                "Java_pkg_Foo_bar__I"
+            );
+            assert_eq!(candidate_symbol_names("pkg/Foo", "bar", "(I)V").len(), 2);
+
+            // Exercise all 8 opcode arms of `fuzz_reference_handles` (0..=7).
+            let mut ops = vec![0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+            ops.extend_from_slice(&[1, 8, 2, 3, 16, 4, 5, 6, 7]);
+            assert!(fuzz_reference_handles(&ops));
+        }
+    }
+}

@@ -21,7 +21,9 @@ pub use downcall::invoke_raw_downcall;
 #[cfg(not(target_family = "wasm"))]
 pub use upcall::block_on_upcall;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use upcall::{UpcallCallback, invoke_upcall_static, register_upcall_stub};
+pub(crate) use upcall::{
+    UpcallCallback, invoke_upcall_static, register_upcall_stub, write_upcall_return_values,
+};
 pub(crate) use upcall::{UpcallStubSpec, create_upcall_linker_stub, free_upcall_stub};
 
 use ristretto_classloader::Value;
@@ -121,6 +123,19 @@ pub(crate) struct UpcallFrame {
     pub(crate) vec_in: [[u8; 16]; 8],
     /// Return 128-bit SIMD/FP registers (`q0..=q3` on `AArch64`, `xmm0..=xmm1` on `x86_64`).
     pub(crate) vec_out: [[u8; 16]; 4],
+}
+
+impl Default for UpcallFrame {
+    fn default() -> Self {
+        Self {
+            caller_sp: std::ptr::null(),
+            _pad: 0,
+            gpr_in: [0; 10],
+            gpr_out: [0; 4],
+            vec_in: [[0; 16]; 8],
+            vec_out: [[0; 16]; 4],
+        }
+    }
 }
 
 #[cfg(all(
@@ -263,7 +278,7 @@ fn storage_classes_for_host() -> (i8, i8, i8, i8) {
 
 /// Encodes a primitive Java [`Value`] into an 8-byte little-endian word for GPR / stack passing.
 #[expect(clippy::cast_possible_truncation, reason = "Java byte/short narrowing")]
-fn encode_value_u64(value: &Value, param_type: &str) -> Result<u64> {
+pub(crate) fn encode_value_u64(value: &Value, param_type: &str) -> Result<u64> {
     match value {
         Value::Int(v) => match param_type {
             "boolean" => Ok(u64::from(*v != 0)),
@@ -282,7 +297,7 @@ fn encode_value_u64(value: &Value, param_type: &str) -> Result<u64> {
 }
 
 /// Encodes a primitive Java [`Value`] into a 16-byte SIMD/FP register slot.
-fn encode_value_vec16(value: &Value, param_type: &str) -> Result<[u8; 16]> {
+pub(crate) fn encode_value_vec16(value: &Value, param_type: &str) -> Result<[u8; 16]> {
     let mut reg = [0u8; 16];
     match value {
         Value::Float(v) => {

@@ -29,8 +29,15 @@ pub(crate) unsafe extern "system" fn push_local_frame(env: *mut JNIEnv, capacity
         return JNI_ERR;
     }
     let cap = usize::try_from(capacity).unwrap_or(0);
-    env.local_refs.lock().push_frame(cap);
-    JNI_OK
+    if env.local_refs.lock().push_frame(cap) {
+        JNI_OK
+    } else {
+        throw_java_error(
+            env,
+            JavaError::OutOfMemoryError("Failed to reserve JNI local frame capacity".to_string()),
+        );
+        JNI_ERR
+    }
 }
 
 /// `PopLocalFrame(JNIEnv *env, jobject result)`.

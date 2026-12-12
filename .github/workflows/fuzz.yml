@@ -83,6 +83,12 @@ jobs:
           - jmod_module_info_from_bytes
           # pom fuzzing
           - pom_from_str
+          # ffi (JNI & FFM) fuzzing
+          - ffm_abi_descriptors
+          - ffm_ffi_type_decode
+          - jni_mutf8_utf16
+          - jni_reference_handles
+          - jni_symbol_mangling
         include:
           - target: base_type_parse
             option: -max_len=1

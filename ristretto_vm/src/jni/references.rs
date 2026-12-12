@@ -117,15 +117,19 @@ impl LocalRefTable {
         }
     }
 
-    /// Pushes a new local reference frame with the requested capacity.
-    pub(crate) fn push_frame(&mut self, capacity: usize) {
+    /// Pushes a new local reference frame with the requested capacity, returning `false` if
+    /// reserving slot storage fails (per JNI spec, callers throw `OutOfMemoryError`).
+    pub(crate) fn push_frame(&mut self, capacity: usize) -> bool {
         let start = self.slots.len();
         let cap = capacity.max(Self::DEFAULT_FRAME_CAPACITY);
-        self.slots.reserve(cap);
+        if self.slots.try_reserve(cap).is_err() {
+            return false;
+        }
         self.frames.push(LocalFrame {
             start,
             capacity: cap,
         });
+        true
     }
 
     /// Ensures the current top local frame can hold at least `capacity` additional local refs.
@@ -493,6 +497,83 @@ pub(crate) fn resolve_ref(
     }
 }
 
+/// Exercises JNI handle decoding and local/global/weak reference table operations on arbitrary
+/// fuzzer bytes, returning `true` if all internal invariants hold.
+#[must_use]
+pub(crate) fn fuzz_reference_handles(data: &[u8]) -> bool {
+    let mut local = LocalRefTable::new();
+    let global = GlobalRefTable::default();
+    let weak = WeakGlobalRefTable::default();
+
+    let mut rest = data;
+    let mut steps = 0usize;
+    while !rest.is_empty() && steps < 256 {
+        let Some((&op, tail)) = rest.split_first() else {
+            break;
+        };
+        rest = tail;
+        steps += 1;
+
+        match op % 8 {
+            0 => {
+                // Probe arbitrary pointer bit pattern against decode/classify/resolve/delete.
+                let mut raw_bytes = [0u8; 8];
+                let take = rest.len().min(8);
+                if let (Some(dst), Some(src)) = (raw_bytes.get_mut(..take), rest.get(..take)) {
+                    dst.copy_from_slice(src);
+                }
+                rest = rest.get(take..).unwrap_or_default();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "handle bit pattern truncates naturally to pointer width"
+                )]
+                let addr = u64::from_le_bytes(raw_bytes) as usize;
+                let handle = std::ptr::without_provenance_mut::<c_void>(addr);
+                let _ = decode_handle(handle);
+                if classify_ref(&local, &global, &weak, handle) != JObjectRefType::Invalid {
+                    return false;
+                }
+                if resolve_ref(&local, &global, &weak, handle).is_some() {
+                    return false;
+                }
+                if local.delete(handle) || global.delete(handle) || weak.delete(handle) {
+                    return false;
+                }
+            }
+            1 => {
+                let cap = rest.first().map_or(0, |&b| usize::from(b));
+                rest = rest.get(1..).unwrap_or_default();
+                let _ = local.push_frame(cap);
+            }
+            2 => {
+                let _ = local.pop_frame(None);
+            }
+            3 => {
+                let cap = rest.first().map_or(0, |&b| usize::from(b));
+                rest = rest.get(1..).unwrap_or_default();
+                let _ = local.ensure_capacity(cap);
+            }
+            4 => {
+                let _ = local.top_frame_count();
+            }
+            5 => {
+                local.clear();
+            }
+            6 => {
+                // Stress-test extreme capacity rejection without panicking on OOM.
+                if local.push_frame(usize::MAX / 2) {
+                    return false;
+                }
+            }
+            _ => {
+                global.clear();
+                weak.clear();
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,11 +631,14 @@ mod tests {
             JObjectRefType::Invalid
         );
 
-        // `ensure_capacity` increases capacity and `pop_frame` on root frame is a safe no-op.
-        local.ensure_capacity(64);
+        // `ensure_capacity` increases capacity, `push_frame` rejects OOM capacities cleanly,
+        // and `pop_frame` on root frame is a safe no-op.
+        assert!(local.ensure_capacity(64));
         assert!(local.top_frame_count().1 >= 64);
         assert!(local.pop_frame(None).is_null());
-        local.push_frame(8);
+        assert!(local.push_frame(8));
+        assert!(!local.push_frame(usize::MAX / 2));
         assert!(local.pop_frame(None).is_null());
+        assert!(fuzz_reference_handles(&[0, 1, 2, 3, 4, 5, 6, 7, 0xFF]));
     }
 }

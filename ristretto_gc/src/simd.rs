@@ -521,6 +521,20 @@ pub(crate) unsafe fn visit_dirty_cards_scalar(
     }
 }
 
+/// Atomically snapshots `N` contiguous `AtomicU8` card slots into a local stack buffer using
+/// `Ordering::Relaxed` so SIMD comparisons never issue non-atomic loads against shared memory
+/// mutated concurrently by write barriers.
+#[cfg(any(
+    all(target_arch = "x86_64", not(miri)),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+    all(target_arch = "wasm32", target_feature = "simd128", not(miri)),
+))]
+#[inline]
+unsafe fn snapshot_atomic_cards<const N: usize>(cards: *const AtomicU8) -> [u8; N] {
+    // SAFETY: Caller guarantees `cards..cards + N` are valid readable `AtomicU8` elements.
+    std::array::from_fn(|k| unsafe { (&*cards.add(k)).load(Ordering::Relaxed) })
+}
+
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx512f", enable = "avx512bw")]
 unsafe fn visit_dirty_cards_avx512(
@@ -530,19 +544,22 @@ unsafe fn visit_dirty_cards_avx512(
     on_dirty: &mut impl FnMut(usize),
 ) {
     use std::arch::x86_64::{_mm512_cmpneq_epi8_mask, _mm512_loadu_si512, _mm512_set1_epi8};
-    // SAFETY: `i + 64 <= len` bounds every 64-byte unaligned load.
+    // SAFETY: `i + 64 <= len` bounds every 64-byte atomic snapshot and local SIMD load.
     unsafe {
         let clean = _mm512_set1_epi8(clean_byte.cast_signed());
         let mut i = 0usize;
         while i + 64 <= len {
-            let v = _mm512_loadu_si512(cards.add(i).cast());
+            let buf = snapshot_atomic_cards::<64>(cards.add(i));
+            let v = _mm512_loadu_si512(buf.as_ptr().cast());
             let mut dirty_mask = _mm512_cmpneq_epi8_mask(v, clean);
             if dirty_mask != 0 {
                 std::sync::atomic::fence(Ordering::Acquire);
                 while dirty_mask != 0 {
                     let bit = dirty_mask.trailing_zeros() as usize;
                     dirty_mask &= dirty_mask - 1;
-                    on_dirty(i + bit);
+                    if (&*cards.add(i + bit)).load(Ordering::Acquire) != clean_byte {
+                        on_dirty(i + bit);
+                    }
                 }
             }
             i += 64;
@@ -566,12 +583,13 @@ unsafe fn visit_dirty_cards_avx2(
     use std::arch::x86_64::{
         _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
     };
-    // SAFETY: `i + 32 <= len` bounds every 32-byte unaligned load.
+    // SAFETY: `i + 32 <= len` bounds every 32-byte atomic snapshot and local SIMD load.
     unsafe {
         let clean = _mm256_set1_epi8(clean_byte.cast_signed());
         let mut i = 0usize;
         while i + 32 <= len {
-            let v = _mm256_loadu_si256(cards.add(i).cast());
+            let buf = snapshot_atomic_cards::<32>(cards.add(i));
+            let v = _mm256_loadu_si256(buf.as_ptr().cast());
             let eq_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, clean)).cast_unsigned();
             let mut dirty_mask = !eq_mask;
             if dirty_mask != 0 {
@@ -579,7 +597,9 @@ unsafe fn visit_dirty_cards_avx2(
                 while dirty_mask != 0 {
                     let bit = dirty_mask.trailing_zeros() as usize;
                     dirty_mask &= dirty_mask - 1;
-                    on_dirty(i + bit);
+                    if (&*cards.add(i + bit)).load(Ordering::Acquire) != clean_byte {
+                        on_dirty(i + bit);
+                    }
                 }
             }
             i += 32;
@@ -601,12 +621,13 @@ unsafe fn visit_dirty_cards_sse2(
     on_dirty: &mut impl FnMut(usize),
 ) {
     use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
-    // SAFETY: `i + 16 <= len` bounds every 16-byte unaligned load.
+    // SAFETY: `i + 16 <= len` bounds every 16-byte atomic snapshot and local SIMD load.
     unsafe {
         let clean = _mm_set1_epi8(clean_byte.cast_signed());
         let mut i = 0usize;
         while i + 16 <= len {
-            let v = _mm_loadu_si128(cards.add(i).cast());
+            let buf = snapshot_atomic_cards::<16>(cards.add(i));
+            let v = _mm_loadu_si128(buf.as_ptr().cast());
             let eq_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(v, clean)).cast_unsigned();
             let mut dirty_mask = (!eq_mask) & 0xFFFF;
             if dirty_mask != 0 {
@@ -614,7 +635,9 @@ unsafe fn visit_dirty_cards_sse2(
                 while dirty_mask != 0 {
                     let bit = dirty_mask.trailing_zeros() as usize;
                     dirty_mask &= dirty_mask - 1;
-                    on_dirty(i + bit);
+                    if (&*cards.add(i + bit)).load(Ordering::Acquire) != clean_byte {
+                        on_dirty(i + bit);
+                    }
                 }
             }
             i += 16;
@@ -636,12 +659,13 @@ unsafe fn visit_dirty_cards_neon(
     on_dirty: &mut impl FnMut(usize),
 ) {
     use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8};
-    // SAFETY: `i + 16 <= len` bounds every 16-byte load.
+    // SAFETY: `i + 16 <= len` bounds every 16-byte atomic snapshot and local SIMD load.
     unsafe {
         let clean = vdupq_n_u8(clean_byte);
         let mut i = 0usize;
         while i + 16 <= len {
-            let v = vld1q_u8(cards.add(i).cast());
+            let buf = snapshot_atomic_cards::<16>(cards.add(i));
+            let v = vld1q_u8(buf.as_ptr());
             let eq = vceqq_u8(v, clean);
             if vminvq_u8(eq) == 0 {
                 for off in 0..16 {
@@ -669,12 +693,13 @@ unsafe fn visit_dirty_cards_wasm(
     on_dirty: &mut impl FnMut(usize),
 ) {
     use std::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_load};
-    // SAFETY: `i + 16 <= len` bounds every 16-byte load.
+    // SAFETY: `i + 16 <= len` bounds every 16-byte atomic snapshot and local SIMD load.
     unsafe {
         let clean = u8x16_splat(clean_byte);
         let mut i = 0usize;
         while i + 16 <= len {
-            let v = v128_load(cards.add(i).cast());
+            let buf = snapshot_atomic_cards::<16>(cards.add(i));
+            let v = v128_load(buf.as_ptr().cast());
             let eq_mask = u32::from(u8x16_bitmask(u8x16_eq(v, clean)));
             let mut dirty_mask = (!eq_mask) & 0xFFFF;
             if dirty_mask != 0 {
@@ -682,7 +707,9 @@ unsafe fn visit_dirty_cards_wasm(
                 while dirty_mask != 0 {
                     let bit = dirty_mask.trailing_zeros() as usize;
                     dirty_mask &= dirty_mask - 1;
-                    on_dirty(i + bit);
+                    if (&*cards.add(i + bit)).load(Ordering::Acquire) != clean_byte {
+                        on_dirty(i + bit);
+                    }
                 }
             }
             i += 16;
@@ -795,6 +822,24 @@ pub(crate) unsafe fn scan_ref_slots_scalar(
     }
 }
 
+/// Atomically snapshots `N` contiguous `AtomicPtr<ObjectHeader>` slots into a local stack buffer
+/// using `Ordering::Relaxed` so SIMD non-null filtering never issues non-atomic loads against
+/// heap slots mutated concurrently by mutator threads.
+#[cfg(any(
+    all(target_arch = "x86_64", target_pointer_width = "64", not(miri)),
+    all(
+        target_arch = "aarch64",
+        target_pointer_width = "64",
+        target_feature = "neon",
+        not(miri)
+    ),
+))]
+#[inline]
+unsafe fn snapshot_atomic_ptrs<const N: usize>(slots: *const AtomicPtr<ObjectHeader>) -> [u64; N] {
+    // SAFETY: Caller guarantees `slots..slots + N` are valid readable `AtomicPtr<ObjectHeader>` slots.
+    std::array::from_fn(|k| unsafe { (&*slots.add(k)).load(Ordering::Relaxed).addr() as u64 })
+}
+
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64", not(miri)))]
 #[target_feature(enable = "avx512f")]
 unsafe fn scan_ref_slots_avx512(
@@ -803,11 +848,12 @@ unsafe fn scan_ref_slots_avx512(
     on_non_null: &mut impl FnMut(*mut ObjectHeader),
 ) {
     use std::arch::x86_64::{_mm512_loadu_si512, _mm512_test_epi64_mask};
-    // SAFETY: `i + 8 <= len` bounds every 64-byte load of 8 pointers.
+    // SAFETY: `i + 8 <= len` bounds every 64-byte atomic snapshot and local SIMD load.
     unsafe {
         let mut i = 0usize;
         while i + 8 <= len {
-            let v = _mm512_loadu_si512(slots.add(i).cast());
+            let buf = snapshot_atomic_ptrs::<8>(slots.add(i));
+            let v = _mm512_loadu_si512(buf.as_ptr().cast());
             let mut non_null = _mm512_test_epi64_mask(v, v);
             if non_null != 0 {
                 while non_null != 0 {
@@ -838,12 +884,13 @@ unsafe fn scan_ref_slots_avx2(
         _mm256_castsi256_pd, _mm256_cmpeq_epi64, _mm256_loadu_si256, _mm256_movemask_pd,
         _mm256_setzero_si256,
     };
-    // SAFETY: `i + 4 <= len` bounds every 32-byte load of 4 pointers.
+    // SAFETY: `i + 4 <= len` bounds every 32-byte atomic snapshot and local SIMD load.
     unsafe {
         let zero = _mm256_setzero_si256();
         let mut i = 0usize;
         while i + 4 <= len {
-            let v = _mm256_loadu_si256(slots.add(i).cast());
+            let buf = snapshot_atomic_ptrs::<4>(slots.add(i));
+            let v = _mm256_loadu_si256(buf.as_ptr().cast());
             let eq_mask = _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v, zero)));
             let mut non_null = (!eq_mask.cast_unsigned()) & 0xF;
             if non_null != 0 {
@@ -874,12 +921,13 @@ unsafe fn scan_ref_slots_sse2(
     use std::arch::x86_64::{
         _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_epi8, _mm_setzero_si128,
     };
-    // SAFETY: `i + 2 <= len` bounds every 16-byte load of 2 pointers.
+    // SAFETY: `i + 2 <= len` bounds every 16-byte atomic snapshot and local SIMD load.
     unsafe {
         let zero = _mm_setzero_si128();
         let mut i = 0usize;
         while i + 2 <= len {
-            let v = _mm_loadu_si128(slots.add(i).cast());
+            let buf = snapshot_atomic_ptrs::<2>(slots.add(i));
+            let v = _mm_loadu_si128(buf.as_ptr().cast());
             let eq32 = _mm_movemask_epi8(_mm_cmpeq_epi32(v, zero)).cast_unsigned();
             if eq32 != 0xFFFF {
                 if (eq32 & 0x00FF) != 0x00FF {
@@ -919,11 +967,12 @@ unsafe fn scan_ref_slots_neon(
     on_non_null: &mut impl FnMut(*mut ObjectHeader),
 ) {
     use std::arch::aarch64::{vgetq_lane_u64, vld1q_u64};
-    // SAFETY: `i + 2 <= len` bounds every 16-byte load.
+    // SAFETY: `i + 2 <= len` bounds every 16-byte atomic snapshot and local SIMD load.
     unsafe {
         let mut i = 0usize;
         while i + 2 <= len {
-            let v = vld1q_u64(slots.add(i).cast());
+            let buf = snapshot_atomic_ptrs::<2>(slots.add(i));
+            let v = vld1q_u64(buf.as_ptr());
             let a = vgetq_lane_u64::<0>(v);
             let b = vgetq_lane_u64::<1>(v);
             if (a | b) != 0 {
