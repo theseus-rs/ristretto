@@ -2,9 +2,37 @@ use super::policy::{
     can_redefine_classes, is_daemon_blocking_method, is_jdk_class_name, is_stack_sensitive_method,
 };
 use super::{Compiler, cache_key, cha};
+use crate::intrinsic_methods::MethodRegistry;
 use crate::{Thread, VM};
 use ristretto_classloader::{Class, Method};
+use ristretto_gc::GarbageCollector;
 use std::sync::Arc;
+
+/// Borrowed read-only VM subsystems needed during JIT inlining without holding an `Arc<VM>`.
+#[derive(Clone, Copy)]
+pub(super) struct InlineContext<'a> {
+    pub(super) compiler: Option<&'a Compiler>,
+    pub(super) gc: &'a GarbageCollector,
+    pub(super) method_registry: &'a MethodRegistry,
+    pub(super) reg_vm_cache: &'a crate::reg_vm::RegVmCache,
+    pub(super) verify_mode: ristretto_classfile::VerifyMode,
+    pub(super) finalization_enabled: bool,
+    pub(super) can_redefine_classes: bool,
+}
+
+impl<'a> InlineContext<'a> {
+    pub(super) fn from_vm(vm: &'a VM) -> Self {
+        Self {
+            compiler: vm.compiler(),
+            gc: vm.garbage_collector(),
+            method_registry: vm.method_registry(),
+            reg_vm_cache: vm.reg_vm_cache(),
+            verify_mode: vm.configuration().verify_mode(),
+            finalization_enabled: ristretto_types::VM::finalization_enabled(vm),
+            can_redefine_classes: can_redefine_classes(vm),
+        }
+    }
+}
 
 struct SpeculativeTarget {
     expected_type_id: u32,
@@ -13,11 +41,13 @@ struct SpeculativeTarget {
 }
 
 pub(super) struct VmInlineProvider<'a> {
-    pub(super) vm: &'a VM,
+    pub(super) ctx: InlineContext<'a>,
     allow_inlining: bool,
     is_tier2: bool,
     /// `cache_key` of the root method being compiled (recorded as CHA dependency owner).
     root_method_key: usize,
+    /// Unique CHA compilation token for this compilation attempt (`ChaRegistry::begin_compile`).
+    root_compile_id: u64,
     /// Pointer to the root `CompiledClassOwner` when compiling `<clinit>`, allowing the class
     /// initializer to fold writes to its own `static final` primitive fields while `BeingInitialized`.
     root_is_clinit_ptr: Option<usize>,
@@ -78,8 +108,10 @@ fn register_inline_class(
 }
 
 /// Returns `true` if initializing `class` per JVMS §5.5 is guaranteed to execute zero `<clinit>`
-/// bytecode (no uninitialized superclass has `<clinit>`, no uninitialized superinterface with
-/// concrete default methods has `<clinit>`, and no ancestor previously failed initialization).
+/// bytecode and zero initialization side effects (no uninitialized superclass has `<clinit>`,
+/// JFR event auto-registration, or `static final String` `ConstantValue` initialization; no
+/// uninitialized superinterface has `<clinit>`; and no ancestor is currently initializing or
+/// previously failed initialization).
 fn has_trivial_init_chain(class: &Arc<Class>) -> bool {
     let mut visited_ifaces = ahash::AHashSet::default();
     let mut iface_stack: Vec<Arc<Class>> = Vec::new();
@@ -88,13 +120,16 @@ fn has_trivial_init_chain(class: &Arc<Class>) -> bool {
         if matches!(c.is_initialized(), Ok(true)) {
             break;
         }
-        if matches!(
+        if !matches!(
             c.initialization_state(),
-            Ok(ristretto_classloader::InitializationState::Failed { .. })
+            Ok(ristretto_classloader::InitializationState::NotInitialized)
         ) {
             return false;
         }
-        if c.method("<clinit>", "()V").is_some() {
+        if c.is_jfr_event_hierarchy()
+            || c.method("<clinit>", "()V").is_some()
+            || has_string_constant_static_field(&c)
+        {
             return false;
         }
         if let Ok(ifaces) = c.interfaces() {
@@ -110,13 +145,13 @@ fn has_trivial_init_chain(class: &Arc<Class>) -> bool {
         if matches!(iface.is_initialized(), Ok(true)) {
             continue;
         }
-        if matches!(
+        if !matches!(
             iface.initialization_state(),
-            Ok(ristretto_classloader::InitializationState::Failed { .. })
+            Ok(ristretto_classloader::InitializationState::NotInitialized)
         ) {
             return false;
         }
-        if iface.method("<clinit>", "()V").is_some() {
+        if iface.method("<clinit>", "()V").is_some() || has_string_constant_static_field(&iface) {
             return false;
         }
         if let Ok(parents) = iface.interfaces() {
@@ -124,6 +159,23 @@ fn has_trivial_init_chain(class: &Arc<Class>) -> bool {
         }
     }
     true
+}
+
+fn has_string_constant_static_field(class: &Class) -> bool {
+    class.static_fields().iter().any(|field| {
+        field.access_flags().contains(
+            ristretto_classfile::FieldAccessFlags::STATIC
+                | ristretto_classfile::FieldAccessFlags::FINAL,
+        ) && matches!(
+            field.field_type(),
+            ristretto_classfile::FieldType::Object(name) if name == "java/lang/String"
+        ) && field.attributes().iter().any(|attr| {
+            matches!(
+                attr,
+                ristretto_classfile::attributes::Attribute::ConstantValue { .. }
+            )
+        })
+    })
 }
 
 fn is_bootstrap_loader(class: &Class) -> bool {
@@ -168,7 +220,7 @@ fn method_descriptor_is_bootstrap_only(method: &Method) -> bool {
 }
 
 fn can_inline_target_method(
-    vm: &VM,
+    ctx: &InlineContext<'_>,
     caller_class: &Arc<Class>,
     declaring: &Arc<Class>,
     method: &Arc<Method>,
@@ -186,7 +238,9 @@ fn can_inline_target_method(
     }
     if method.is_native()
         || method.is_abstract()
-        || (!declaring.is_verified() && Thread::should_verify_class(vm, declaring))
+        || declaring.is_jfr_event_hierarchy()
+        || (!declaring.is_verified()
+            && Thread::should_verify_class_with_mode(ctx.verify_mode, declaring))
         || is_stack_sensitive_method(declaring, method)
         || is_daemon_blocking_method(declaring, method)
         || (method.is_static()
@@ -216,14 +270,13 @@ fn can_inline_target_method(
     if !accessible {
         return false;
     }
-    vm.method_registry()
+    ctx.method_registry
         .method(declaring.name(), method.name(), method.descriptor())
         .is_none()
 }
 
 fn collect_observed_tids(
-    vm: &VM,
-    compiler: Option<&Compiler>,
+    ctx: &InlineContext<'_>,
     cur_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
     is_root: bool,
@@ -235,7 +288,7 @@ fn collect_observed_tids(
             tids.push(tid);
         }
     };
-    if let Some(c) = compiler {
+    if let Some(c) = ctx.compiler {
         for tid in c.observed_call_receivers(cache_key(cur_method), bci) {
             push_unique(tid);
         }
@@ -245,7 +298,7 @@ fn collect_observed_tids(
             push_unique(tid);
         }
     }
-    for tid in vm.reg_vm_cache().observed_call_receivers(cur_method, bci) {
+    for tid in ctx.reg_vm_cache.observed_call_receivers(cur_method, bci) {
         push_unique(tid);
     }
     tids
@@ -256,9 +309,9 @@ fn collect_observed_tids(
     reason = "shared CHA + profile-guided speculative target preload helper"
 )]
 fn preload_speculative_and_cha_targets(
-    vm: &VM,
-    compiler: Option<&Compiler>,
+    ctx: &InlineContext<'_>,
     root_method_key: usize,
+    root_compile_id: u64,
     cur_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     cur_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
@@ -277,11 +330,11 @@ fn preload_speculative_and_cha_targets(
     speculative_by_site: &mut ahash::AHashMap<(usize, u16, usize), Vec<SpeculativeTarget>>,
 ) {
     // 1. Preload CHA single-implementation concrete target (virtual or interface).
-    if let Some(c) = compiler {
+    if let Some(c) = ctx.compiler {
         let cha_target = if is_interface {
-            c.cha_single_interface_target(target_class, resolved, root_method_key)
+            c.cha_single_interface_target(target_class, resolved, root_method_key, root_compile_id)
         } else {
-            c.cha_single_virtual_target(target_class, resolved, root_method_key)
+            c.cha_single_virtual_target(target_class, resolved, root_method_key, root_compile_id)
         };
         if let Some(cha_rm) = cha_target
             && compatible_inline_loader(&cur_owner.class, &cha_rm.declaring_class)
@@ -300,8 +353,7 @@ fn preload_speculative_and_cha_targets(
 
     // 2. Otherwise collect profile-guided monomorphic/bimorphic concrete receiver classes.
     let tids = collect_observed_tids(
-        vm,
-        compiler,
+        ctx,
         cur_method,
         old_fn,
         depth == 0,
@@ -312,7 +364,7 @@ fn preload_speculative_and_cha_targets(
     }
     let mut specs = Vec::with_capacity(tids.len());
     for tid in tids {
-        let Some(recv_cls) = cha::class_for_type_id(vm, tid) else {
+        let Some(recv_cls) = cha::class_for_type_id(ctx.gc, tid) else {
             continue;
         };
         if !recv_cls.is_linked()
@@ -333,7 +385,7 @@ fn preload_speculative_and_cha_targets(
             continue;
         }
         if !can_inline_target_method(
-            vm,
+            ctx,
             &cur_owner.class,
             &selected.declaring_class,
             &selected.method,
@@ -370,6 +422,7 @@ pub(super) async fn preload_inline_provider<'a>(
     thread: &Thread,
     root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     root_method: &Arc<Method>,
+    root_compile_id: u64,
 ) -> VmInlineProvider<'a> {
     const PRELOAD_MAX_DEPTH: usize = 5;
     const PRELOAD_MAX_METHODS: usize = 64;
@@ -384,7 +437,7 @@ pub(super) async fn preload_inline_provider<'a>(
         && thread.active_security_manager().await.is_none()
         && root_is_builtin;
     let root_loader = root_owner.class.class_loader().ok().flatten();
-    let compiler = vm.compiler();
+    let ctx = InlineContext::from_vm(vm);
 
     if root_is_builtin {
         let mut visited_methods = ahash::AHashSet::default();
@@ -509,9 +562,9 @@ pub(super) async fn preload_inline_provider<'a>(
                     };
                     if is_virtual || is_interface {
                         preload_speculative_and_cha_targets(
-                            vm,
-                            compiler,
+                            &ctx,
                             cache_key(root_method),
+                            root_compile_id,
                             &cur_owner,
                             &cur_method,
                             None,
@@ -549,10 +602,11 @@ pub(super) async fn preload_inline_provider<'a>(
     }
 
     VmInlineProvider {
-        vm,
-        allow_inlining: !can_redefine_classes(vm),
+        ctx,
+        allow_inlining: !ctx.can_redefine_classes,
         is_tier2: false,
         root_method_key: cache_key(root_method),
+        root_compile_id,
         root_is_clinit_ptr: (root_method.name() == "<clinit>")
             .then_some(Arc::as_ptr(root_owner) as usize),
         by_ptr,
@@ -569,11 +623,12 @@ pub(super) async fn preload_inline_provider<'a>(
     reason = "synchronous Tier-2 inline graph preloader over already-linked CHA and profile targets"
 )]
 pub(super) fn build_sync_inline_provider<'a>(
-    vm: &'a VM,
-    compiler: &Compiler,
+    ctx: InlineContext<'a>,
+    compiler: &'a Compiler,
     root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     root_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
+    root_compile_id: u64,
 ) -> VmInlineProvider<'a> {
     const PRELOAD_MAX_DEPTH: usize = 6;
     const PRELOAD_MAX_METHODS: usize = 96;
@@ -700,9 +755,9 @@ pub(super) fn build_sync_inline_provider<'a>(
                     };
                     if is_virtual || is_interface {
                         preload_speculative_and_cha_targets(
-                            vm,
-                            Some(compiler),
+                            &ctx,
                             cache_key(root_method),
+                            root_compile_id,
                             &cur_owner,
                             &cur_method,
                             old_fn,
@@ -740,10 +795,11 @@ pub(super) fn build_sync_inline_provider<'a>(
     }
 
     VmInlineProvider {
-        vm,
-        allow_inlining: !can_redefine_classes(vm),
+        ctx,
+        allow_inlining: !ctx.can_redefine_classes,
         is_tier2: true,
         root_method_key: cache_key(root_method),
+        root_compile_id,
         root_is_clinit_ptr: (root_method.name() == "<clinit>")
             .then_some(Arc::as_ptr(root_owner) as usize),
         by_ptr,
@@ -875,8 +931,13 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                     .contains(ristretto_classfile::MethodAccessFlags::FINAL);
                 if class_is_final || method_is_final || resolved.method.is_private() {
                     (resolved, ristretto_jit::fast::InlineCalleeKind::Direct)
-                } else if let Some(cha_target) = self.vm.compiler().and_then(|c| {
-                    c.cha_single_virtual_target(referenced_class, &resolved, self.root_method_key)
+                } else if let Some(cha_target) = self.ctx.compiler.and_then(|c| {
+                    c.cha_single_virtual_target(
+                        referenced_class,
+                        &resolved,
+                        self.root_method_key,
+                        self.root_compile_id,
+                    )
                 }) {
                     (
                         cha_target,
@@ -890,8 +951,13 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                 if resolved.method.is_static() {
                     return false;
                 }
-                let Some(cha_target) = self.vm.compiler().and_then(|c| {
-                    c.cha_single_interface_target(referenced_class, &resolved, self.root_method_key)
+                let Some(cha_target) = self.ctx.compiler.and_then(|c| {
+                    c.cha_single_interface_target(
+                        referenced_class,
+                        &resolved,
+                        self.root_method_key,
+                        self.root_compile_id,
+                    )
                 }) else {
                     return false;
                 };
@@ -905,7 +971,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
 
         let declaring = &target.declaring_class;
         let method = &target.method;
-        if !can_inline_target_method(self.vm, caller_class, declaring, method) {
+        if !can_inline_target_method(&self.ctx, caller_class, declaring, method) {
             return false;
         }
 
@@ -980,9 +1046,10 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
             return false;
         };
-        self.vm
-            .compiler()
-            .is_some_and(|compiler| compiler.can_elide_object_init(self.vm, &caller_owner.class))
+        self.ctx.compiler.is_some_and(|compiler| {
+            compiler
+                .can_elide_object_init_with_flag(self.ctx.finalization_enabled, &caller_owner.class)
+        })
     }
 
     fn resolve_instance_field(
@@ -1131,7 +1198,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         if (layout.instance_size as usize) > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
             return None;
         }
-        let type_id = target.gc_type_id(self.vm.garbage_collector()).ok()?;
+        let type_id = target.gc_type_id(self.ctx.gc).ok()?;
         let is_initialized =
             matches!(target.is_initialized(), Ok(true)) || has_trivial_init_chain(target);
         let is_finalizable = !target
@@ -1233,5 +1300,90 @@ impl VmInlineProvider<'_> {
             return None;
         }
         Some((declaring_class, field))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags};
+
+    fn build_class(
+        name: &str,
+        parent: Option<Arc<Class>>,
+        with_string_const: bool,
+    ) -> ristretto_classloader::Result<Arc<Class>> {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class(name)?;
+        let super_class = if let Some(p) = &parent {
+            pool.add_class(p.name())?
+        } else {
+            0
+        };
+        let fields = if with_string_const {
+            let fname = pool.add_utf8("LABEL")?;
+            let fdesc = pool.add_utf8("Ljava/lang/String;")?;
+            let attr_name = pool.add_utf8("ConstantValue")?;
+            let str_idx = pool.add_string("hello")?;
+            vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC
+                    | FieldAccessFlags::STATIC
+                    | FieldAccessFlags::FINAL,
+                name_index: fname,
+                descriptor_index: fdesc,
+                field_type: ristretto_classfile::FieldType::Object(
+                    "java/lang/String".to_owned().into(),
+                ),
+                attributes: vec![Attribute::ConstantValue {
+                    name_index: attr_name,
+                    constant_value_index: str_idx,
+                }],
+            }]
+        } else {
+            vec![]
+        };
+        let class = Class::from(
+            None,
+            ClassFile {
+                version: ristretto_classfile::JAVA_21,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: pool,
+                this_class,
+                super_class,
+                fields,
+                ..Default::default()
+            },
+        )?;
+        if let Some(p) = parent {
+            class.set_parent(Some(p))?;
+        }
+        Ok(class)
+    }
+
+    #[test]
+    fn has_trivial_init_chain_guards_jfr_string_constants_and_init_states()
+    -> ristretto_classloader::Result<()> {
+        let plain = build_class("test/Plain", None, false)?;
+        assert!(has_trivial_init_chain(&plain));
+
+        // Static final String with ConstantValue requires `initialize_string_constants`.
+        let with_str = build_class("test/WithStringConst", None, true)?;
+        assert!(!has_trivial_init_chain(&with_str));
+
+        // JFR event hierarchy classes require `initialize_class` for auto-registration.
+        let jfr_base = build_class("jdk/jfr/Event", None, false)?;
+        assert!(jfr_base.is_jfr_event_hierarchy());
+        assert!(!has_trivial_init_chain(&jfr_base));
+
+        // BeingInitialized and Failed classes cannot bypass `initialize_class`.
+        let initializing = build_class("test/Initializing", None, false)?;
+        let _ = initializing.begin_initialization(1)?;
+        assert!(!has_trivial_init_chain(&initializing));
+
+        let failed = build_class("test/Failed", None, false)?;
+        failed.fail_initialization("boom".to_owned())?;
+        assert!(!has_trivial_init_chain(&failed));
+        Ok(())
     }
 }

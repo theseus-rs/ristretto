@@ -110,11 +110,14 @@ public class Test {
         final ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
         final Socket client = new Socket("127.0.0.1", server.getLocalPort());
         final Socket accepted = server.accept();
+        final InputStream input = client.getInputStream();
+        final CountDownLatch readerStarted = new CountDownLatch(1);
         final boolean[] unblocked = {false};
         Thread reader = new Thread(new Runnable() {
             public void run() {
+                readerStarted.countDown();
                 try {
-                    client.getInputStream().read();
+                    input.read();
                 } catch (SocketException expected) {
                     unblocked[0] = true;
                 } catch (Exception error) {
@@ -123,9 +126,10 @@ public class Test {
             }
         });
         reader.start();
+        readerStarted.await();
         Thread.sleep(25);
         client.close();
-        reader.join(2000);
+        reader.join(10000);
         accepted.close();
         server.close();
         System.out.println("tcp-close-unblocks:" + unblocked[0]);

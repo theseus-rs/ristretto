@@ -82,7 +82,7 @@ fn reg_vm_executes_switches_recursion_wide_ops_and_exceptions() -> Result<()> {
     reason = "end-to-end parity test covers all fast_jit fixture methods under -Xint"
 )]
 fn reg_vm_parity_on_full_fast_jit_stress_fixture() -> Result<()> {
-    let output = compile_fixture("fast_jit", "fast-jit-fixtures")?;
+    let output = compile_fixture("fast_jit", "reg-vm-fast-jit-fixtures")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

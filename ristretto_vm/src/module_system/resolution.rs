@@ -49,6 +49,21 @@ impl ModuleSystem {
         java_home: &Path,
         java_major_version: u16,
     ) -> Result<Self> {
+        Self::new_with_cds(configuration, java_home, java_major_version, None).await
+    }
+
+    /// Creates a new module system, reusing a pre-resolved boot [`ResolvedConfiguration`] loaded
+    /// from a validated Class Data Sharing archive when applicable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if module resolution fails.
+    pub(crate) async fn new_with_cds(
+        configuration: &Configuration,
+        java_home: &Path,
+        java_major_version: u16,
+        cds_resolved: Option<Arc<ResolvedConfiguration>>,
+    ) -> Result<Self> {
         let mut module_system = Self::empty();
 
         // Build the resolver with command line overrides
@@ -63,13 +78,16 @@ impl ModuleSystem {
         }
 
         // A classpath VM has the same immutable boot module graph as every other classpath VM
-        // using this runtime image. Resolve it once per process, while preserving the complete
-        // JPMS reads/exports/opens information required by access checks.
+        // using this runtime image. Resolve it once per process (or load directly from a validated
+        // CDS archive), while preserving complete JPMS reads/exports/opens information.
         if Self::is_cacheable_classpath_app(configuration) {
             let jimage_path = java_home.join("lib").join("modules");
             let cell = resolved_configuration_cell(&jimage_path);
             module_system.resolved_configuration = Arc::clone(
                 cell.get_or_init(|| async {
+                    if let Some(pre_resolved) = cds_resolved {
+                        return pre_resolved;
+                    }
                     Arc::new(Self::resolve_configuration(configuration, java_home, &resolver).await)
                 })
                 .await,

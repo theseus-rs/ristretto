@@ -284,3 +284,72 @@ pub(crate) fn try_call_fast_intrinsic_raw(
     };
     Ok(Some(fv))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::{ClassFile, ConstantPool};
+
+    fn dummy_class(name: &str) -> Result<Arc<Class>> {
+        let mut constant_pool = ConstantPool::default();
+        let this_class = constant_pool.add_class(name)?;
+        let class_file = ClassFile {
+            constant_pool,
+            this_class,
+            ..Default::default()
+        };
+        Ok(Class::from(None, class_file)?)
+    }
+
+    #[test]
+    fn alloc_ref_entry_references_unloaded_all_variants() -> Result<()> {
+        let cls = dummy_class("TestAllocUnload")?;
+        let arr_cls = dummy_class("[LTestAllocUnload;")?;
+        let empty_ptrs = AHashSet::new();
+        let empty_tids = AHashSet::new();
+
+        let entry_inst = AllocRefEntry::default();
+        assert!(!entry_inst.references_unloaded(&empty_ptrs, &empty_tids));
+        let _ = entry_inst.instance.set((101, 24, 0, Arc::clone(&cls)));
+        assert!(!entry_inst.references_unloaded(&empty_ptrs, &empty_tids));
+        let mut tids = AHashSet::new();
+        tids.insert(101);
+        assert!(entry_inst.references_unloaded(&empty_ptrs, &tids));
+        let mut ptrs = AHashSet::new();
+        ptrs.insert(Arc::as_ptr(&cls) as usize);
+        assert!(entry_inst.references_unloaded(&ptrs, &empty_tids));
+
+        let entry_arr = AllocRefEntry::default();
+        let _ = entry_arr.ref_array.set((202, Arc::clone(&arr_cls)));
+        assert!(!entry_arr.references_unloaded(&empty_ptrs, &empty_tids));
+        tids.insert(202);
+        assert!(entry_arr.references_unloaded(&empty_ptrs, &tids));
+        ptrs.insert(Arc::as_ptr(&arr_cls) as usize);
+        assert!(entry_arr.references_unloaded(&ptrs, &empty_tids));
+
+        let entry_tc = AllocRefEntry::default();
+        let _ = entry_tc.type_check.set(CachedTypeCheck::ExactClass {
+            type_id: 303,
+            is_final_non_array: true,
+        });
+        assert!(!entry_tc.references_unloaded(&empty_ptrs, &empty_tids));
+        tids.insert(303);
+        assert!(entry_tc.references_unloaded(&empty_ptrs, &tids));
+
+        // write_field rejects FrameValue::Unused cleanly without touching the header.
+        let gc = GarbageCollector::new();
+        assert!(
+            write_field(
+                &gc,
+                HeapRef::NULL,
+                0,
+                FlatFieldKind::Int,
+                FrameValue::Unused,
+                false,
+                false,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}

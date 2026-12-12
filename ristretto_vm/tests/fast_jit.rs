@@ -20,9 +20,17 @@ use ristretto_classloader::{JAVA_25_VERSION, Value};
 use ristretto_gc::{Configuration, GarbageCollector};
 use ristretto_vm::{ClassPath, ConfigurationBuilder, Result, VM};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 fn compile_fast_jit_fixture() -> Result<PathBuf> {
+    static FIXTURE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    let mut guard = FIXTURE_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(dir) = guard.as_ref() {
+        return Ok(dir.clone());
+    }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source = root.join("tests/fixtures/fast_jit");
     let output = root.join("../target/fast-jit-fixtures");
@@ -35,6 +43,7 @@ fn compile_fast_jit_fixture() -> Result<PathBuf> {
         false,
         Duration::from_secs(30),
     )?;
+    *guard = Some(output.clone());
     Ok(output)
 }
 

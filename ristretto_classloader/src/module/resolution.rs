@@ -26,6 +26,12 @@ impl ResolvedModule {
         }
     }
 
+    /// Creates a new resolved module with pre-computed direct & transitive readability edges.
+    #[must_use]
+    pub fn with_reads(reference: ModuleReference, reads: BTreeSet<String>) -> Self {
+        Self { reference, reads }
+    }
+
     /// Returns the module reference.
     #[must_use]
     pub fn reference(&self) -> &ModuleReference {
@@ -542,6 +548,12 @@ impl ResolvedConfiguration {
 }
 
 impl ResolvedConfiguration {
+    /// Returns the package-to-module lookup map for this resolved configuration.
+    #[must_use]
+    pub fn package_to_module(&self) -> &AHashMap<String, String> {
+        &self.package_to_module
+    }
+
     /// Returns the resolved module by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&ResolvedModule> {

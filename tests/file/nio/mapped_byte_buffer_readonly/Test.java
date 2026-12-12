@@ -20,8 +20,8 @@ public class Test {
             MappedByteBuffer buffer = channel.map(FileChannel.MapMode.READ_ONLY, 0, initial.length);
             System.out.println("capacity: " + buffer.capacity());
             System.out.println("isReadOnly: " + buffer.isReadOnly());
-            System.out.println("isLoaded: " + buffer.isLoaded());
             buffer.load();
+            System.out.println("isLoaded: " + buffer.isLoaded());
 
             byte[] data = new byte[initial.length];
             buffer.get(data);

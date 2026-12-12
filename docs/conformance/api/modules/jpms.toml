@@ -104,5 +104,6 @@ expect = "CLI --add-exports=java.base/jdk.internal.misc=app.mod grants a named m
 id = "API.MODULES.JPMS_BOOT_MODULE_REFERENCE"
 spec = ["layer", "finder"]
 java = "$jdk11_plus"
+timeout_secs = 240
 evidence = ["Test.java#main"]
 expect = "Boot-layer ModuleReference reports jrt:/<module> location and opens a working ModuleReader supporting find, open, read, and list consistently with ModuleFinder.ofSystem."

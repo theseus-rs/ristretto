@@ -256,12 +256,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 &resolved.referenced_class,
                                 &rm,
                                 root_caller_method_ptr,
+                                0,
                             )
                         } else {
                             c.cha_single_interface_target(
                                 &resolved.referenced_class,
                                 &rm,
                                 root_caller_method_ptr,
+                                0,
                             )
                         };
                         unique.is_some_and(|u| {

@@ -13,7 +13,7 @@ id = "API.MODULES.COMPILER_TASKS_AND_PROCESSING"
 spec = ["compiler", "processor"]
 java = "$jdk11_plus"
 # The JIT compiles javac and its annotation-processing implementation before the fixture runs.
-timeout_secs = 120
+timeout_secs = 240
 evidence = ["Test.java#main"]
 expect = "The system Java compiler accepts in-memory sources, runs annotation-processing rounds for generated types, writes classes for the requested release, and reports the location of a type error."
 

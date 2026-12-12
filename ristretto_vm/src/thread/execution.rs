@@ -1168,12 +1168,19 @@ impl Thread {
         let debug = event_enabled!(Level::DEBUG);
         let debug_active = !self.debug_exempt && vm.is_debug_active();
         let in_continuation = self.has_mounted_continuation();
+        let is_interpreted = vm
+            .compiler()
+            .is_none_or(crate::jit::Compiler::is_interpreted);
 
-        if !debug && !debug_active && self.gc_context.is_some() {
-            let allow_inline_calls = in_continuation
-                || vm
-                    .compiler()
-                    .is_none_or(crate::jit::Compiler::is_interpreted);
+        // Use the fast stack-bytecode dispatch loop for `-Xint` and mounted continuations;
+        // use the Stage-3 Register-Based Bytecode VM below for JIT Tier-0 warmup, bootstrap
+        // deferral, receiver profiling, and Stage-4 OSR promotion.
+        if !debug
+            && !debug_active
+            && self.gc_context.is_some()
+            && (is_interpreted || in_continuation)
+        {
+            let allow_inline_calls = in_continuation || is_interpreted;
             let cfg = FastDispatchConfig {
                 allow_inline_calls,
                 allow_inline_intrinsics: !in_continuation,

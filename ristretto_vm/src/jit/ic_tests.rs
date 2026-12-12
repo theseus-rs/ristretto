@@ -835,7 +835,12 @@ async fn on_classes_unloaded_evicts_retires_and_resets_fast_jit_caches() -> crat
         .retired_fast_functions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((Arc::as_ptr(&caller) as usize, Vec::new(), fn_active.clone()));
+        .push((
+            cache_key(&call_method),
+            Arc::as_ptr(&caller) as usize,
+            Vec::new(),
+            fn_active.clone(),
+        ));
     compiler.on_classes_unloaded(&AHashSet::new(), &AHashSet::from([sub2_tid]));
     assert_eq!(
         fn_active
@@ -846,6 +851,41 @@ async fn on_classes_unloaded_evicts_retires_and_resets_fast_jit_caches() -> crat
             .state_value(),
         CallIc::UNRESOLVED
     );
+
+    // 3b. Recompile once, push a retired copy for `call_method`, and verify CHA invalidation
+    //     resets both the active cache entry and the still-executing retired copy.
+    assert_eq!(
+        thread
+            .execute(&caller, &call_method, std::slice::from_ref(&obj2))
+            .await?,
+        Some(Value::Int(22))
+    );
+    let fn_retired = compiler
+        .fast_cache
+        .get(&cache_key(&call_method))
+        .and_then(|e| e.function.clone())
+        .expect("caller recompiled before CHA invalidation");
+    compiler
+        .retired_fast_functions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((
+            cache_key(&call_method),
+            Arc::as_ptr(&caller) as usize,
+            Vec::new(),
+            fn_retired.clone(),
+        ));
+    compiler.invalidate_cha_dependents(&[cache_key(&call_method)]);
+    assert_eq!(
+        fn_retired
+            .ic_table()
+            .calls
+            .first()
+            .expect("call IC")
+            .state_value(),
+        CallIc::UNRESOLVED
+    );
+    assert!(!compiler.fast_cache.contains_key(&cache_key(&call_method)));
 
     // 4. Recompile once more, then unload `caller` itself -> evicts active AND drops retired entries.
     assert_eq!(

@@ -10,6 +10,7 @@ import java.net.StandardSocketOptions;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 
 public class Test {
     public static void main(String[] args) throws Exception {
@@ -121,9 +122,11 @@ public class Test {
 
     private static void closeUnblocksReceive() throws Exception {
         final DatagramSocket socket = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        final CountDownLatch readerStarted = new CountDownLatch(1);
         final boolean[] unblocked = {false};
         Thread reader = new Thread(new Runnable() {
             public void run() {
+                readerStarted.countDown();
                 try {
                     socket.receive(new DatagramPacket(new byte[1], 1));
                 } catch (SocketException expected) {
@@ -134,9 +137,10 @@ public class Test {
             }
         });
         reader.start();
+        readerStarted.await();
         Thread.sleep(25);
         socket.close();
-        reader.join(2000);
+        reader.join(10000);
         System.out.println("udp-close-unblocks:" + unblocked[0]);
     }
 

@@ -31,6 +31,9 @@ pub async fn socket_write_0<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let _this = parameters.pop()?;
 
+    if fd_value.is_null() {
+        return Err(JavaError::SocketException("Socket closed".to_string()).into());
+    }
     let fd = {
         let guard = fd_value.as_object_ref()?;
         guard.value("fd")?.as_i32()?
@@ -112,5 +115,24 @@ mod tests {
         let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
         let result = socket_write_0(thread, Parameters::default()).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_socket_write_0_null_fd_returns_socket_exception() {
+        let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
+        let parameters = Parameters::new(vec![
+            Value::Object(None),
+            Value::Object(None),
+            Value::Object(None),
+            Value::Int(0),
+            Value::Int(1),
+        ]);
+        let result = socket_write_0(thread, parameters).await;
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(
+                JavaError::SocketException(_)
+            ))
+        ));
     }
 }

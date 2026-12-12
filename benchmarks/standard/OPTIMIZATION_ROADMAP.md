@@ -236,22 +236,34 @@ All optimizations remain 100% generic (zero method-specific VM intrinsic hardcod
 
 ---
 
-### Stage 5 — Optional Startup Snapshots (CDS + Wizer)
-**Projected Impact**: **Sub-10 ms cold JVM startup** on native and instant cold instantiation on `wasm32-wasip3`.
-- Optional native CDS archive (`-Xshare:dump` / `-Xshare:on`) persisting post-`initPhase3` class metadata, interned strings, and pre-translated Register IR.
-- Optional Wizer pre-initialization snapshots for `wasm32-wasip3` modules.
+### Stage 5 — Optional Startup Snapshots (CDS + Wizer & WASI AOT) (**COMPLETED**)
+**Status**: **Implemented & Verified (`cds::tests` 1/1, `cds_archive` 2/2, `fast_jit` 4/4, `ristretto_java` 34/34 passing; 0 Clippy warnings on native & `wasm32-wasip3 --features wasi-snapshot`; `wasi_snapshot_bench.wasm` verified on Wasmtime 51)** | **Cold `HelloWorld` JIT + CDS**: **`294.3 → 89.4 ms`** (**3.29×** faster than Stage 1, **1.75×** faster than Stage 3) | **Cold `HelloWorld` `-Xint` + CDS**: **`83.1 ms`** | **Cold `HelloWorld` WASI AOT + CDS**: **`139.5 ms`** (**1.46×** faster than Stage 1)
+- **S5.1 Native & WASI Class Data Sharing (CDS) Archive (`ristretto_vm/src/cds.rs`, `ristretto_classloader/src/class_path_entry/image.rs`, `ristretto_java`)**:
+  - Versioned, JDK-fingerprinted (`lib/modules` size + mtime + `java_version`), FNV-1a 64-bit checksum-verified `RCDS` v1 binary archive persisting: (1) pre-indexed `jimage` package-to-module tables, (2) pre-resolved boot JPMS `ResolvedConfiguration` & system module descriptors, and (3) a contiguous bootstrap classfile payload blob with O(1) slice lookups and parallel background `ClassFile::from_bytes` pre-parsing on native.
+  - Added `ConfigurationBuilder::{class_data_archive, share_mode}`, `ShareMode::{Off, Auto, On, Dump}`, `VM::dump_class_data_archive`, and `-Xshare:{off,auto,on,dump}` + `-XX:SharedArchiveFile=<path>` CLI flags in `ristretto_java` (safe rejection under `ShareMode::On`, transparent cold-start fallback under `ShareMode::Auto`).
+  - Added `Compiler::set_bootstrapping` during `VM::initialize()` so one-shot `System.initPhase1..3` bootstrap code runs cleanly on the Stage-3 Register VM without paying synchronous Cranelift compilation latency before `main()` starts.
+- **S5.2 WASI Wizer Snapshot Runner & AOT Precompilation (`ristretto_vm/examples/wasi_snapshot_bench.rs`, `ristretto_vm/Cargo.toml`, `benchmarks/standard/run_startup_benchmarks.py`)**:
+  - Added opt-in `wasi-snapshot` feature and `wasi_snapshot_bench` example exporting `wizer.initialize` / `wizer-initialize` plus `VM::invoke_class_main` so Wizer-snapshotted WASI modules jump directly from linear memory into any target `MAIN_CLASS`.
+  - Extended `run_startup_benchmarks.py` and `startup_comparison.svg` to measure `ristretto-jit-cds`, `ristretto-int-cds`, and `ristretto-wasi-aot` (`wasmtime compile` `.cwasm` + CDS archive).
+- **Measured Stage 5 Cold Startup Progression (Median Wall-Clock ms, 5 Cold Process Launches)**:
+
+| Benchmark | Stage 1 JIT | Stage 3 JIT | Stage 5 JIT + CDS | Stage 5 `-Xint` + CDS | Stage 5 WASI AOT + CDS | OpenJDK 25 C2 (Ref) |
+|---|---:|---:|---:|---:|---:|---:|
+| `HelloWorld` | 294.3 ms | 156.1 ms | **89.4 ms** (**3.29×**) | **83.1 ms** (**1.43×**) | **139.5 ms** (**1.46×**) | 29.9 ms |
+| `ClassLoadBurst` | 3,432.8 ms | 1,129.8 ms | 1,506.4 ms (**2.28×**) | **342.3 ms** (**1.50×**) | **584.4 ms** (**1.85×**) | 54.0 ms |
+| `StartupToFirstIter` | 420.6 ms | 304.2 ms | **261.2 ms** (**1.61×**) | **94.2 ms** (**1.44×**) | **151.8 ms** (**1.53×**) | 31.4 ms |
 
 ---
 
-## 4. Measured & Projected Multi-Stage Performance Trajectory
+## 4. Measured Multi-Stage Performance Trajectory
 
-| Metric | Baseline | Phase 1 (PR #1327) | Stage 1 (PR #1328) | Stages 2–3 (PRs #1329, #1331) | Stage 4 (Tier-2 + Deopt/CHA/EA) | After Stage 5 (CDS + Wizer) |
+| Metric | Baseline | Phase 1 (PR #1327) | Stage 1 (PR #1328) | Stages 2–3 (PRs #1329, #1331) | Stage 4 (PR #1332) | Stage 5 (CDS + WASI AOT/Wizer) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Native JIT Geomean vs. C2** | 2.3% | 20.6% | 24.7% | 24.7% | **32.4%** *(65.3% of C1)* | 32.4% |
-| **Native JIT Floor (Min of 19)** | 0.06% | 5.6% | 5.6% | 5.6% | **9.9%** (`Towers`) | 9.9% |
-| **WASI (`wasm32-wasip3`) vs. `-Xint`** | — | 3.3% | 3.3% | **9.24%** *(2.79×)* | 9.24% | 9.24% |
-| **Native `-Xint` vs. OpenJDK `-Xint`** | — | 6.1% | 6.1% | **11.30%** *(1.86×)* | 11.30% | 11.30% |
-| **Cold JVM Startup (`HelloWorld` / `ClassLoadBurst` JIT)** | 294 / 3,433 ms | 294 / 3,433 ms | 294 / 3,433 ms | **156 / 1,130 ms** *(1.89× / 3.04×)* | 156 / 1,130 ms | **CDS + Wizer** |
+| **Native JIT Geomean vs. C2** | 2.3% | 20.6% | 24.7% | 24.7% | **32.4%** *(65.3% of C1)* | **32.4%** |
+| **Native JIT Floor (Min of 19)** | 0.06% | 5.6% | 5.6% | 5.6% | **9.9%** (`Towers`) | **9.9%** |
+| **WASI (`wasm32-wasip3`) vs. `-Xint`** | — | 3.3% | 3.3% | **9.24%** *(2.79×)* | 9.24% | **9.24%** |
+| **Native `-Xint` vs. OpenJDK `-Xint`** | — | 6.1% | 6.1% | **11.30%** *(1.86×)* | 11.30% | **11.30%** |
+| **Cold Startup `HelloWorld` (JIT / `-Xint` / WASI)** | 294 / 119 / 204 ms | 294 / 119 / 204 ms | 294 / 119 / 204 ms | 156 / 91 / 184 ms | 156 / 91 / 184 ms | **89.4 / 83.1 / 139.5 ms** (**3.29× / 1.43× / 1.46×**) |
 
 ---
 

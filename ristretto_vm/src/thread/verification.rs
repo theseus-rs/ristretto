@@ -357,10 +357,17 @@ impl Thread {
     }
 
     pub(crate) fn should_verify_class(vm: &VM, class: &Arc<Class>) -> bool {
+        Self::should_verify_class_with_mode(vm.configuration().verify_mode(), class)
+    }
+
+    pub(crate) fn should_verify_class_with_mode(
+        verify_mode: VerifyMode,
+        class: &Arc<Class>,
+    ) -> bool {
         if class.is_array() || class.is_primitive() {
             return false;
         }
-        match vm.configuration().verify_mode() {
+        match verify_mode {
             VerifyMode::All => true,
             VerifyMode::Remote => {
                 let is_bootstrap =

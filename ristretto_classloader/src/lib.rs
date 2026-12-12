@@ -78,7 +78,7 @@ pub use class::{
 pub use class_loader::ClassLoader;
 pub use class_loader_type::ClassLoaderType;
 pub use class_path::ClassPath;
-pub use class_path_entry::{ClassPathEntry, Manifest, Memory, manifest};
+pub use class_path_entry::{CdsPackageIndex, ClassPathEntry, Image, Manifest, Memory, manifest};
 pub use error::{Error, Result};
 pub use field::Field;
 pub use gc_object::{

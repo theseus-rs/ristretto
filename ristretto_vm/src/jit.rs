@@ -124,7 +124,9 @@ use dashmap::DashMap;
         target_os = "solaris"
     ))
 ))]
-use inliner::{VmInlineProvider, build_sync_inline_provider, preload_inline_provider};
+use inliner::{
+    InlineContext, VmInlineProvider, build_sync_inline_provider, preload_inline_provider,
+};
 #[cfg(all(
     not(target_family = "wasm"),
     target_endian = "little",
@@ -261,6 +263,7 @@ fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
     retired: &mut Vec<RetiredFastEntry>,
     unloaded_class_ptrs: &ahash::AHashSet<usize>,
     unloaded_type_ids: &ahash::AHashSet<u32>,
+    method_key_of: impl Fn(&K) -> usize,
 ) -> Vec<K> {
     let mut evict_drop = Vec::new();
     let mut evict_retire = Vec::new();
@@ -296,13 +299,15 @@ fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
         cache.remove(key);
     }
     for (key, decl_ptr, inlined, func) in evict_retire {
+        let mkey = method_key_of(&key);
         cache.remove(&key);
-        retired.push((decl_ptr, inlined, func));
+        retired.push((mkey, decl_ptr, inlined, func));
     }
     evict_drop
 }
 
-/// Retired fast-JIT function along with its declaring and inlined class pointers.
+/// Retired fast-JIT function along with its method key, declaring class pointer, and inlined class
+/// pointers so CHA invalidation and class unloading can reset still-executing retired frames.
 #[cfg(all(
     not(target_family = "wasm"),
     target_endian = "little",
@@ -314,7 +319,89 @@ fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
         target_os = "solaris"
     ))
 ))]
-type RetiredFastEntry = (usize, Vec<usize>, Arc<ristretto_jit::fast::FastFunction>);
+type RetiredFastEntry = (
+    usize,
+    usize,
+    Vec<usize>,
+    Arc<ristretto_jit::fast::FastFunction>,
+);
+
+/// RAII token tracking one in-flight compilation attempt in [`cha::ChaRegistry`].
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+struct ChaCompileGuard<'a> {
+    cha: &'a std::sync::Mutex<cha::ChaRegistry>,
+    compile_id: u64,
+    finished: bool,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+impl<'a> ChaCompileGuard<'a> {
+    fn begin(cha: &'a std::sync::Mutex<cha::ChaRegistry>) -> Self {
+        let compile_id = cha
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_compile();
+        Self {
+            cha,
+            compile_id,
+            finished: false,
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.compile_id
+    }
+
+    fn finish_is_stale(&mut self) -> bool {
+        self.finished = true;
+        self.cha
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish_compile(self.compile_id)
+    }
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+impl Drop for ChaCompileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cha
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .abort_compile(self.compile_id);
+        }
+    }
+}
 
 /// Background Tier-2 recompilation job dispatched asynchronously off the mutator thread.
 #[cfg(all(
@@ -329,7 +416,13 @@ type RetiredFastEntry = (usize, Vec<usize>, Arc<ristretto_jit::fast::FastFunctio
     ))
 ))]
 struct Tier2Job {
-    vm: std::sync::Weak<VM>,
+    compiler: std::sync::Weak<Compiler>,
+    gc: std::sync::Weak<ristretto_gc::GarbageCollector>,
+    method_registry: Arc<crate::intrinsic_methods::MethodRegistry>,
+    reg_vm_cache: Arc<crate::reg_vm::RegVmCache>,
+    verify_mode: ristretto_classfile::VerifyMode,
+    finalization_enabled: bool,
+    jvmti: std::sync::Weak<crate::jvmti::JvmtiManager>,
     class: Arc<Class>,
     method: Arc<Method>,
     old_fn: Arc<ristretto_jit::fast::FastFunction>,
@@ -512,7 +605,20 @@ pub struct Compiler {
             target_os = "solaris"
         ))
     ))]
-    tier2_tx: std::sync::OnceLock<std::sync::mpsc::SyncSender<Tier2Job>>,
+    tier2_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Tier2Job>>>,
+    /// Set during `VM::drop` so background Tier-2 workers stop accepting or publishing jobs.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    shut_down: std::sync::atomic::AtomicBool,
     /// Per-method deoptimization trap counts for infinite-deopt-loop protection.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -530,6 +636,9 @@ pub struct Compiler {
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
     interpreted: bool,
+    /// Defers Cranelift compilation while VM bootstrap (`System.initPhase1..3`) is running so cold
+    /// startup runs through the zero-compile-latency Stage-3 Register VM.
+    bootstrapping: std::sync::atomic::AtomicBool,
     /// Shared VM metrics for recording JIT compilation counts and durations.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -619,10 +728,12 @@ impl Compiler {
                 observed_call_receivers: DashMap::new(),
                 tier2_attempts: DashMap::new(),
                 tier2_in_flight: dashmap::DashSet::new(),
-                tier2_tx: std::sync::OnceLock::new(),
+                tier2_tx: std::sync::Mutex::new(None),
+                shut_down: std::sync::atomic::AtomicBool::new(false),
                 deopt_counts: DashMap::new(),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
+                bootstrapping: std::sync::atomic::AtomicBool::new(false),
                 metrics,
                 #[cfg(feature = "execution-profile")]
                 execution_recorder: Arc::new(crate::execution_profile::Recorder::default()),
@@ -684,13 +795,14 @@ impl Compiler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
-            for (_, _, existing) in retired.iter() {
+            for (_, _, _, existing) in retired.iter() {
                 existing.ic_table().reset_calls();
             }
             for entry in self.fast_cache.iter() {
                 if let Some(func) = &entry.value().function {
                     func.ic_table().reset_calls();
                     retired.push((
+                        *entry.key(),
                         entry.value().declaring_class_ptr,
                         entry.value().inlined_class_ptrs.clone(),
                         func.clone(),
@@ -701,6 +813,7 @@ impl Compiler {
                 if let Some(func) = &entry.value().function {
                     func.ic_table().reset_calls();
                     retired.push((
+                        entry.key().0,
                         entry.value().declaring_class_ptr,
                         entry.value().inlined_class_ptrs.clone(),
                         func.clone(),
@@ -767,7 +880,7 @@ impl Compiler {
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
 
-            retired.retain(|(decl_ptr, inlined, func)| {
+            retired.retain(|(_, decl_ptr, inlined, func)| {
                 let belongs_to_unloaded = unloaded_class_ptrs.contains(decl_ptr)
                     || inlined.iter().any(|p| unloaded_class_ptrs.contains(p));
                 if belongs_to_unloaded {
@@ -791,6 +904,7 @@ impl Compiler {
                 &mut retired,
                 unloaded_class_ptrs,
                 unloaded_type_ids,
+                |&k| k,
             );
             for key in &evict_drop {
                 self.tier2_attempts.remove(key);
@@ -801,6 +915,7 @@ impl Compiler {
                 &mut retired,
                 unloaded_class_ptrs,
                 unloaded_type_ids,
+                |k| k.0,
             );
             let dropped_methods: ahash::AHashSet<usize> = evict_drop.into_iter().collect();
             self.observed_call_receivers.retain(|(method_ptr, _), arr| {
@@ -856,7 +971,29 @@ impl Compiler {
         ))
     ))]
     pub(crate) fn can_elide_object_init(&self, vm: &VM, caller_class: &Arc<Class>) -> bool {
-        if !ristretto_types::VM::finalization_enabled(vm) {
+        self.can_elide_object_init_with_flag(
+            ristretto_types::VM::finalization_enabled(vm),
+            caller_class,
+        )
+    }
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn can_elide_object_init_with_flag(
+        &self,
+        finalization_enabled: bool,
+        caller_class: &Arc<Class>,
+    ) -> bool {
+        if !finalization_enabled {
             return true;
         }
         if caller_class.name() == "java/lang/Object" {
@@ -1037,11 +1174,18 @@ impl Compiler {
         ))
     ))]
     fn invalidate_cha_dependents(&self, method_keys: &[usize]) {
+        let affected_set: ahash::AHashSet<usize> = method_keys.iter().copied().collect();
         let mut retired = self
             .retired_fast_functions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut evicted_addrs: Vec<usize> = Vec::new();
+        for (mkey, _, _, func) in retired.iter() {
+            if affected_set.contains(mkey) {
+                evicted_addrs.push(func.entry_point_addr());
+                func.ic_table().reset_calls();
+            }
+        }
         for &key in method_keys {
             self.tier2_attempts.remove(&key);
             if let Some((_, entry)) = self.fast_cache.remove(&key)
@@ -1049,15 +1193,21 @@ impl Compiler {
             {
                 evicted_addrs.push(func.entry_point_addr());
                 func.ic_table().reset_calls();
-                retired.push((entry.declaring_class_ptr, entry.inlined_class_ptrs, func));
+                retired.push((
+                    key,
+                    entry.declaring_class_ptr,
+                    entry.inlined_class_ptrs,
+                    func,
+                ));
             }
         }
         let mut evicted_osr_keys = Vec::new();
         for entry in &self.osr_cache {
-            if method_keys.contains(&entry.key().0) {
+            if affected_set.contains(&entry.key().0) {
                 if let Some(func) = &entry.value().function {
                     func.ic_table().reset_calls();
                     retired.push((
+                        entry.key().0,
                         entry.value().declaring_class_ptr,
                         entry.value().inlined_class_ptrs.clone(),
                         func.clone(),
@@ -1070,7 +1220,7 @@ impl Compiler {
             self.osr_cache.remove(&k);
         }
         for old_addr in evicted_addrs {
-            for (_, _, existing) in retired.iter() {
+            for (_, _, _, existing) in retired.iter() {
                 existing.ic_table().invalidate_target_addr(old_addr);
             }
             for entry in self.fast_cache.iter() {
@@ -1083,7 +1233,7 @@ impl Compiler {
     }
 
     /// Queries CHA for a unique concrete `invokevirtual` target across `base` and all linked
-    /// subclasses, registering `dependent_method_key` atomically under the CHA lock.
+    /// subclasses, registering `dependent_method_key` (and `compile_id`) atomically under the CHA lock.
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
@@ -1100,15 +1250,17 @@ impl Compiler {
         base: &Arc<Class>,
         resolved: &ristretto_classloader::ResolvedMethod,
         dependent_method_key: usize,
+        compile_id: u64,
     ) -> Option<ristretto_classloader::ResolvedMethod> {
         self.cha
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .single_virtual_target(base, resolved, dependent_method_key)
+            .single_virtual_target(base, resolved, dependent_method_key, compile_id)
     }
 
     /// Queries CHA for a unique concrete public `invokeinterface` target across all linked
-    /// implementors of `iface`, registering `dependent_method_key` atomically under the CHA lock.
+    /// implementors of `iface`, registering `dependent_method_key` (and `compile_id`) atomically
+    /// under the CHA lock.
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
@@ -1125,11 +1277,12 @@ impl Compiler {
         iface: &Arc<Class>,
         resolved: &ristretto_classloader::ResolvedMethod,
         dependent_method_key: usize,
+        compile_id: u64,
     ) -> Option<ristretto_classloader::ResolvedMethod> {
         self.cha
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .single_interface_target(iface, resolved, dependent_method_key)
+            .single_interface_target(iface, resolved, dependent_method_key, compile_id)
     }
 
     /// Records a concrete observed receiver Immix `type_id` at polymorphic call site
@@ -1235,7 +1388,7 @@ impl Compiler {
             self.fast_cache.remove(&method_ptr).map(|(_, v)| v)
         };
         if let Some(old_entry) = removed {
-            self.retire_replaced_entry(&mut retired, old_entry, true);
+            self.retire_replaced_entry(&mut retired, method_ptr, old_entry, true);
         }
         drop(retired);
     }
@@ -1273,6 +1426,47 @@ impl Compiler {
     /// Lazily spawns the background Tier-2 worker thread (once per VM) and enqueues `method` for
     /// profile-guided speculative recompilation if it has populated PIC sites and remaining
     /// Tier-2 specialization budget (`<= 2` attempts per generation).
+    /// Signals VM teardown so background Tier-2 workers discard pending jobs and exit cleanly
+    /// without retaining an `Arc<VM>`.
+    #[cfg_attr(
+        not(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )),
+        expect(clippy::unused_self, reason = "no-op on targets without native JIT")
+    )]
+    pub(crate) fn shutdown(&self) {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        {
+            self.shut_down
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let mut slot = self
+                .tier2_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(slot.take());
+        }
+    }
+
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
@@ -1293,12 +1487,16 @@ impl Compiler {
     ) {
         const MAX_TIER2_ATTEMPTS: u8 = 2;
         if self.interpreted
+            || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
             || !class.is_linked()
             || can_redefine_classes(vm)
             || !old_fn.ic_table().has_populated_pic_sites()
         {
             return;
         }
+        let Some(compiler_arc) = vm.compiler_arc() else {
+            return;
+        };
         let key = cache_key(method);
         if self
             .tier2_attempts
@@ -1310,37 +1508,73 @@ impl Compiler {
         if !self.tier2_in_flight.insert(key) {
             return;
         }
-        let tx = self.tier2_tx.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(64);
-            let _ = std::thread::Builder::new()
-                .name("ristretto-jit-t2".to_owned())
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        if let Some(vm) = job.vm.upgrade()
-                            && let Some(compiler) = vm.compiler()
-                        {
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let job = Tier2Job {
+            compiler: Arc::downgrade(compiler_arc),
+            gc: Arc::downgrade(vm.garbage_collector()),
+            method_registry: Arc::clone(vm.method_registry_arc()),
+            reg_vm_cache: Arc::clone(vm.reg_vm_cache_arc()),
+            verify_mode: vm.configuration().verify_mode(),
+            finalization_enabled: ristretto_types::VM::finalization_enabled(vm),
+            jvmti: Arc::downgrade(vm.jvmti_manager()),
+            class: class.clone(),
+            method: method.clone(),
+            old_fn: old_fn.clone(),
+            generation,
+        };
+        let tx = {
+            let mut slot = self
+                .tier2_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
+                self.tier2_in_flight.remove(&key);
+                return;
+            }
+            if slot.is_none() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(64);
+                let _ = std::thread::Builder::new()
+                    .name("ristretto-jit-t2".to_owned())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            let (Some(compiler), Some(gc), Some(jvmti)) = (
+                                job.compiler.upgrade(),
+                                job.gc.upgrade(),
+                                job.jvmti.upgrade(),
+                            ) else {
+                                continue;
+                            };
+                            if compiler
+                                .shut_down
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                || jvmti.is_active()
+                            {
+                                continue;
+                            }
+                            let ctx = InlineContext {
+                                compiler: Some(&compiler),
+                                gc: &gc,
+                                method_registry: &job.method_registry,
+                                reg_vm_cache: &job.reg_vm_cache,
+                                verify_mode: job.verify_mode,
+                                finalization_enabled: job.finalization_enabled,
+                                can_redefine_classes: jvmti.is_active(),
+                            };
                             compiler.compile_tier2_sync(
-                                &vm,
+                                ctx,
                                 &job.class,
                                 &job.method,
                                 &job.old_fn,
                                 job.generation,
                             );
                         }
-                    }
-                });
-            tx
-        });
-        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
-        let job = Tier2Job {
-            vm: vm.weak_self(),
-            class: class.clone(),
-            method: method.clone(),
-            old_fn: old_fn.clone(),
-            generation,
+                    });
+                *slot = Some(tx);
+            }
+            slot.clone()
         };
-        if tx.try_send(job).is_err() {
+        if tx.is_none_or(|sender| sender.try_send(job).is_err()) {
             self.tier2_in_flight.remove(&key);
         }
     }
@@ -1359,6 +1593,7 @@ impl Compiler {
     fn retire_replaced_entry(
         &self,
         retired: &mut Vec<RetiredFastEntry>,
+        method_key: usize,
         prev_entry: FastCacheEntry,
         reset_self_calls: bool,
     ) {
@@ -1369,7 +1604,7 @@ impl Compiler {
         if reset_self_calls {
             prev_fn.ic_table().reset_calls();
         }
-        for (_, _, existing) in retired.iter() {
+        for (_, _, _, existing) in retired.iter() {
             existing.ic_table().invalidate_target_addr(old_addr);
         }
         for entry in self.fast_cache.iter() {
@@ -1378,6 +1613,7 @@ impl Compiler {
             }
         }
         retired.push((
+            method_key,
             prev_entry.declaring_class_ptr,
             prev_entry.inlined_class_ptrs,
             prev_fn,
@@ -1400,7 +1636,7 @@ impl Compiler {
     ))]
     fn compile_tier2_sync(
         &self,
-        vm: &VM,
+        ctx: InlineContext<'_>,
         class: &Arc<Class>,
         method: &Arc<Method>,
         old_fn: &Arc<ristretto_jit::fast::FastFunction>,
@@ -1415,7 +1651,9 @@ impl Compiler {
         let key = cache_key(method);
         let _guard = InFlightGuard(&self.tier2_in_flight, key);
 
-        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+        if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+            || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+        {
             return;
         }
         {
@@ -1425,10 +1663,7 @@ impl Compiler {
             }
             *attempts += 1;
         }
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_compile(key);
+        let mut cha_guard = ChaCompileGuard::begin(&self.cha);
 
         let class_file = method
             .class_file()
@@ -1438,12 +1673,18 @@ impl Compiler {
             class: class.clone(),
             class_file: class_file.clone(),
         });
-        let inliner = build_sync_inline_provider(vm, self, &root_owner, method, Some(old_fn));
+        let inliner = build_sync_inline_provider(
+            ctx,
+            self,
+            &root_owner,
+            method,
+            Some(old_fn),
+            cha_guard.id(),
+        );
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
-        let heap =
-            crate::fast_jit::flat_heap_abi(vm.garbage_collector().arena().is_always_contiguous());
+        let heap = crate::fast_jit::flat_heap_abi(ctx.gc.arena().is_always_contiguous());
         let compile_started = ristretto_types::metrics::monotonic_now();
         let compiled = stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, || {
             self.fast_compiler.compile_with_inliner(
@@ -1474,12 +1715,15 @@ impl Compiler {
             .retired_fast_functions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
-            || self
-                .cha
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_stale_compile(key)
+        let still_matches_old = self
+            .fast_cache
+            .get(&key)
+            .and_then(|entry| entry.function.clone())
+            .is_some_and(|cur| Arc::ptr_eq(&cur, old_fn));
+        if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+            || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+            || cha_guard.finish_is_stale()
+            || !still_matches_old
         {
             return;
         }
@@ -1492,7 +1736,7 @@ impl Compiler {
             },
         );
         if let Some(prev_entry) = prev {
-            self.retire_replaced_entry(&mut retired, prev_entry, false);
+            self.retire_replaced_entry(&mut retired, key, prev_entry, false);
         }
         drop(retired);
     }
@@ -1520,6 +1764,9 @@ impl Compiler {
         local_kinds: &[ristretto_jit::fast::FastValueKind],
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
         if self.interpreted
+            || self
+                .bootstrapping
+                .load(std::sync::atomic::Ordering::Acquire)
             || method.is_native()
             || method.is_abstract()
             || method
@@ -1549,12 +1796,9 @@ impl Compiler {
             class: class.clone(),
             class_file: class_file.clone(),
         });
-        let method_key = cache_key(method);
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_compile(method_key);
-        let inliner = preload_inline_provider(vm, thread, &root_owner, method).await;
+        let mut cha_guard = ChaCompileGuard::begin(&self.cha);
+        let inliner =
+            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id()).await;
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
@@ -1594,11 +1838,7 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
-            || self
-                .cha
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_stale_compile(method_key)
+            || cha_guard.finish_is_stale()
         {
             return None;
         }
@@ -1611,6 +1851,35 @@ impl Compiler {
             })
             .function
             .clone()
+    }
+
+    /// Enables or disables VM bootstrap deferral mode.
+    ///
+    /// While `active` is `true` (during `VM::initialize()`), JIT compilation is deferred so
+    /// one-shot JDK bootstrap methods run directly on the Stage-3 Register VM without paying
+    /// Cranelift compilation latency before `main()` starts.
+    pub(crate) fn set_bootstrapping(&self, active: bool) {
+        self.bootstrapping
+            .store(active, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Returns whether VM bootstrap deferral mode is active.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_bootstrapping(&self) -> bool {
+        self.bootstrapping
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns whether the compiler is in interpreted-only mode.
@@ -1699,6 +1968,9 @@ impl Compiler {
         method: &Arc<Method>,
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
         if self.interpreted
+            || self
+                .bootstrapping
+                .load(std::sync::atomic::Ordering::Acquire)
             || method.is_native()
             || method.is_abstract()
             || is_daemon_blocking_method(class, method)
@@ -1804,13 +2076,7 @@ impl Compiler {
         inliner: &VmInlineProvider<'_>,
     ) -> ristretto_jit::Result<ristretto_jit::fast::FastFunction> {
         let symbols = crate::fast_jit::fast_helper_symbols();
-        let heap = crate::fast_jit::flat_heap_abi(
-            inliner
-                .vm
-                .garbage_collector()
-                .arena()
-                .is_always_contiguous(),
-        );
+        let heap = crate::fast_jit::flat_heap_abi(inliner.ctx.gc.arena().is_always_contiguous());
         // Detach this mutator thread's GC safepoint state while Cranelift compiles bytecode into
         // native code so concurrent GC handshakes never spin-wait on JIT compilation. Compilation
         // only reads immutable class/method metadata and never accesses GC heap objects.
@@ -1885,11 +2151,9 @@ impl Compiler {
             class: class.clone(),
             class_file: class_file.clone(),
         });
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_compile(key);
-        let inliner = preload_inline_provider(vm, thread, &root_owner, method).await;
+        let mut cha_guard = ChaCompileGuard::begin(&self.cha);
+        let inliner =
+            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id()).await;
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let compile_started = ristretto_types::metrics::monotonic_now();
@@ -1956,11 +2220,7 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
-            || self
-                .cha
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_stale_compile(key)
+            || cha_guard.finish_is_stale()
         {
             return None;
         }
