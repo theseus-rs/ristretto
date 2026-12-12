@@ -32,7 +32,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, RwLock};
 use tokio::time::{Instant, timeout_at};
-use verification::RuntimeVerificationContext;
 
 const STACK_OVERFLOW_RESERVE_SLOTS: usize = 1_024;
 

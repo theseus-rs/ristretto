@@ -5,9 +5,10 @@ use ristretto_classfile::VersionSpecification::{
     Any, GreaterThan, GreaterThanOrEqual, LessThanOrEqual,
 };
 use ristretto_classfile::attributes::Attribute;
-use ristretto_classfile::{ClassAccessFlags, FieldType, JAVA_8, JAVA_11, JAVA_17, JavaStr};
+use ristretto_classfile::{ClassAccessFlags, FieldType, JAVA_8, JAVA_15, JAVA_17, JavaStr};
 use ristretto_classloader::{Class, Object, Reference, Value};
 use ristretto_macros::intrinsic_method;
+use ristretto_types::JavaError::IncompatibleClassChangeError;
 use ristretto_types::{JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
@@ -101,6 +102,9 @@ async fn resolve_nest_host<T: Thread + 'static>(
             let Ok(host_class_name) = constant_pool.try_get_class(*host_class_index) else {
                 return Ok(class.clone());
             };
+            if host_class_name.as_bytes().starts_with(b"[") {
+                return Ok(class.clone());
+            }
             let Ok(host_class) = thread.load_referenced_class(class, host_class_name).await else {
                 return Ok(class.clone());
             };
@@ -118,7 +122,7 @@ async fn resolve_nest_host<T: Thread + 'static>(
                             host_file
                                 .constant_pool
                                 .try_get_class(idx)
-                                .is_ok_and(|member_name| member_name == class.name())
+                                .is_ok_and(|member_name| member_name == class.java_name())
                         })
                     } else {
                         false
@@ -158,11 +162,11 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
-    let vm = thread.vm()?;
-    // JDK 11 fails with NoClassDefFoundError/LinkageError on missing or invalid NestMembers;
-    // JDK 15+ (JDK-8238358) silently omits unresolvable or invalid members.
-    let strict_nest_members = vm.java_major_version() <= JAVA_11.java();
     let host = resolve_nest_host(&thread, &class).await?;
+    let vm = thread.vm()?;
+    // Java 15+ (JDK-8238358 / JDK-8254312) silently skips unresolvable or invalid NestMembers;
+    // Java 11-14 throws LinkageError (NoClassDefFoundError / IncompatibleClassChangeError).
+    let ignore_invalid = *vm.java_class_file_version() >= JAVA_15;
     let mut member_classes = vec![host.clone()];
 
     let host_file = host.class_file();
@@ -173,27 +177,45 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
                 let class_name = match constant_pool.try_get_class(class_index) {
                     Ok(class_name) => class_name,
                     Err(error) => {
-                        if strict_nest_members {
-                            return Err(error.into());
+                        if ignore_invalid {
+                            continue;
                         }
-                        continue;
+                        return Err(error.into());
                     }
                 };
+                if class_name.as_bytes().starts_with(b"[") {
+                    if ignore_invalid {
+                        continue;
+                    }
+                    return Err(IncompatibleClassChangeError(format!(
+                        "Nest member {} is an array class",
+                        class_name.to_str_lossy()
+                    ))
+                    .into());
+                }
                 let member_class = match resolve_referenced_class(&thread, &host, class_name).await
                 {
                     Ok(member_class) => member_class,
                     Err(error) => {
-                        if strict_nest_members {
-                            return Err(error);
+                        if ignore_invalid {
+                            continue;
                         }
-                        continue;
+                        return Err(error);
                     }
                 };
                 if member_class.is_primitive()
                     || member_class.is_array()
                     || !member_class.same_runtime_package(&host)?
                 {
-                    continue;
+                    if ignore_invalid {
+                        continue;
+                    }
+                    return Err(IncompatibleClassChangeError(format!(
+                        "Type {} is not a nest member of {}",
+                        member_class.name(),
+                        host.name()
+                    ))
+                    .into());
                 }
                 if member_classes
                     .iter()
@@ -204,7 +226,15 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
                 // Bidirectional validation: the member must declare `host` as its nest host.
                 let member_host = resolve_nest_host(&thread, &member_class).await?;
                 if !Arc::ptr_eq(&member_host, &host) {
-                    continue;
+                    if ignore_invalid {
+                        continue;
+                    }
+                    return Err(IncompatibleClassChangeError(format!(
+                        "Type {} is not a nest member of {}",
+                        member_class.name(),
+                        host.name()
+                    ))
+                    .into());
                 }
                 member_classes.push(member_class);
             }

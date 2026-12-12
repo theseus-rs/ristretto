@@ -183,7 +183,7 @@ fn verify_attribute(
                 attributes,
                 info,
             )?;
-            super::format::verify_code_metadata(class_file, attribute, info)?;
+            super::format::verify_code_metadata_with_mode(class_file, attribute, info, mode)?;
             verify_with_mode(
                 class_file,
                 attributes,

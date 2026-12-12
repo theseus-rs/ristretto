@@ -40,6 +40,9 @@ bitflags! {
         const ALLOW_JSR_RET = 0b0000_1000;
         /// Retained for compatibility; exception handler type checking is always enforced.
         const STRICT_EXCEPTION_HANDLERS = 0b0001_0000;
+        /// Defer validation of reflection-only attributes (`MethodParameters`, annotations,
+        /// type annotations, array `NestHost` descriptors) to runtime reflection per JVMS §4.8.
+        const DEFER_REFLECTION_ATTRIBUTES = 0b0010_0000;
     }
 }
 
@@ -247,6 +250,21 @@ impl VerifierConfig {
     pub fn with_cache_results(mut self, cache: bool) -> Self {
         self.flags.set(VerifierFlags::CACHE_RESULTS, cache);
         self
+    }
+
+    /// Enables or disables deferring reflection-only attribute validation to runtime reflection.
+    #[must_use]
+    pub fn with_deferred_reflection_attributes(mut self, defer: bool) -> Self {
+        self.flags
+            .set(VerifierFlags::DEFER_REFLECTION_ATTRIBUTES, defer);
+        self
+    }
+
+    /// Returns whether reflection-only attribute validation is deferred to runtime reflection.
+    #[must_use]
+    pub const fn defer_reflection_attributes(&self) -> bool {
+        self.flags
+            .contains(VerifierFlags::DEFER_REFLECTION_ATTRIBUTES)
     }
 
     /// Returns whether verbose output is enabled.

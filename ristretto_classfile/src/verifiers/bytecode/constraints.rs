@@ -123,7 +123,10 @@ pub(crate) fn verify_static(class: &ClassFile<'_>, method: &Method) -> Result<()
             _ => None,
         };
         if let Some((index, interface, either)) = invocation {
-            let constant = class.constant_pool.try_get(index)?;
+            let constant = class
+                .constant_pool
+                .try_get(index)
+                .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
             if !match constant {
                 Constant::MethodRef { .. } => !interface,
                 Constant::InterfaceMethodRef { .. } => interface || either,
@@ -349,6 +352,19 @@ pub(super) fn verify_state<C: crate::verifiers::context::VerificationContext>(
 }
 
 /// A failed constructor call makes aliases of its receiver unusable in a handler.
+///
+/// For `Uninitialized(offset)` (`new`), replacing saved local aliases with `Top` matches
+/// `HotSpot`'s pre/post-`<init>` check (only `Top` is assignable from both the uninitialized
+/// allocation and the initialized class). For `UninitializedThis` (`super.<init>()` or
+/// `this.<init>()`), replacing `UninitializedThis` with `Top` while retaining
+/// `handler.this_uninitialized = true` enforces JVMS §4.10.1.6 / §4.10.1.9 and `OpenJDK`'s
+/// JDK-7020118 / JDK-8050485 / JDK-8167104 (CVE-2017-3289) rules:
+/// - In classfile version 51+ (`StackMapTable` type-checking), no stack map frame can satisfy
+///   both pre-init (`uninitializedThis`, `flagThisUninit`) and post-init (`CurrentClass`,
+///   `flagThisUninit`), rejecting `try` blocks around `super()`/`this()`.
+/// - In classfile version 49/50 (type-inference verifier), handlers covering `super()`/`this()`
+///   cannot use `this`, cannot re-invoke `<init>`, and cannot `return` normally, while
+///   abruptly rethrowing (`athrow`) remains legal.
 pub(super) fn invalidate_constructor_receiver(
     class: &ClassFile<'_>,
     code: &[Instruction],

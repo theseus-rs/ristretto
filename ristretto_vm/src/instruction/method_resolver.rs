@@ -304,22 +304,7 @@ fn enforce_method_loading_constraints(
     declaring: &Arc<Class>,
     method: &Method,
 ) -> Result<()> {
-    let (Some(source), Some(target)) = (caller.class_loader()?, declaring.class_loader()?) else {
-        return Ok(());
-    };
-    if Arc::ptr_eq(&source, &target) {
-        return Ok(());
-    }
-    let types = method.parameters().iter().chain(method.return_type());
-    for ty in types {
-        let mut component = ty;
-        while let FieldType::Array(inner) = component {
-            component = inner;
-        }
-        if let FieldType::Object(name) = component {
-            source.constrain(&target, name)?;
-        }
-    }
+    caller.constrain_method_signature(declaring, method)?;
     Ok(())
 }
 

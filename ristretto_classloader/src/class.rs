@@ -4,6 +4,7 @@ use ahash::AHashMap;
 use indexmap::IndexMap;
 use portable_atomic::AtomicU64;
 use ristretto_classfile::attributes::Attribute;
+use ristretto_classfile::verifiers::bytecode::ErrorClass;
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, Constant, ConstantPool, FieldAccessFlags, FieldType, JavaStr,
     JavaString, MethodAccessFlags,
@@ -27,6 +28,41 @@ pub use layout::{
 pub use method_resolution::{MethodResolutionError, ResolvedMethod};
 pub use polymorphic::POLYMORPHIC_METHODS;
 use redefinition::RedefinedClassPayload;
+
+/// Cached class verification failure preserving its JVMS error classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationFailure {
+    /// JVMS error class to throw when linking fails verification.
+    pub error_class: ErrorClass,
+    /// Diagnostic detail message.
+    pub message: String,
+}
+
+impl VerificationFailure {
+    /// Create a new cached verification failure.
+    #[must_use]
+    pub fn new(error_class: ErrorClass, message: impl Into<String>) -> Self {
+        Self {
+            error_class,
+            message: message.into(),
+        }
+    }
+
+    /// Classify a bytecode verifier error into a cached verification failure.
+    #[must_use]
+    pub fn from_verify_error(error: &ristretto_classfile::verifiers::VerifyError) -> Self {
+        Self {
+            error_class: ErrorClass::classify(error),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl Display for VerificationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
 
 /// Represents the initialization state of a class.
 ///
@@ -156,7 +192,7 @@ pub struct Class {
     /// Cold fallback for classes shared across multiple collectors in tests.
     extra_type_ids: OnceLock<Mutex<Vec<(usize, u32)>>>,
     /// Verification is independent of linking and initialization.
-    verification: OnceLock<std::result::Result<(), String>>,
+    verification: OnceLock<std::result::Result<(), VerificationFailure>>,
     interfaces: RwLock<Vec<Arc<Self>>>,
     /// Static fields declared in this class.
     /// These are initialized during class initialization (`<clinit>`).
@@ -1117,16 +1153,28 @@ impl Class {
 
     /// Verify this definition once, retaining both success and failure.
     /// The VM must apply its verification policy before calling this method.
-    pub fn verify_cached(&self) -> &std::result::Result<(), String> {
-        self.verification
-            .get_or_init(|| self.class_file.verify().map_err(|error| error.to_string()))
+    pub fn verify_cached(&self) -> &std::result::Result<(), VerificationFailure> {
+        self.verification.get_or_init(|| {
+            self.class_file.verify().map_err(|error| {
+                let error_class = match &error {
+                    ristretto_classfile::Error::VerificationError(verify_error) => {
+                        ErrorClass::classify(verify_error)
+                    }
+                    ristretto_classfile::Error::InvalidVersion { .. } => {
+                        ErrorClass::UnsupportedClassVersionError
+                    }
+                    _ => ErrorClass::ClassFormatError,
+                };
+                VerificationFailure::new(error_class, error.to_string())
+            })
+        })
     }
 
     /// Verify this definition once using the provided verification closure,
     /// retaining both success and failure.
-    pub fn verify_cached_with<F>(&self, verify: F) -> &std::result::Result<(), String>
+    pub fn verify_cached_with<F>(&self, verify: F) -> &std::result::Result<(), VerificationFailure>
     where
-        F: FnOnce() -> std::result::Result<(), String>,
+        F: FnOnce() -> std::result::Result<(), VerificationFailure>,
     {
         self.verification.get_or_init(verify)
     }

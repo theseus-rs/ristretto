@@ -207,9 +207,13 @@ fn verify_with_fast_path<C: VerificationContext>(
             Some(VerificationResult::success(VerificationPath::FastPath)),
             None,
         )),
-        FastPathResult::Failed(_) | FastPathResult::NeedsFallback(_)
-            if class_file.version == JAVA_6 =>
+        FastPathResult::Failed(e)
+            if class_file.version == JAVA_6
+                && ErrorClass::classify(&e) == ErrorClass::VerifyError =>
         {
+            Ok((None, Some(fast_verifier.into_code_info())))
+        }
+        FastPathResult::NeedsFallback(_) if class_file.version == JAVA_6 => {
             Ok((None, Some(fast_verifier.into_code_info())))
         }
         FastPathResult::Failed(e) => Err(e),
@@ -312,7 +316,12 @@ pub fn verify_class<C: VerificationContext>(
     context: &C,
     config: &VerifierConfig,
 ) -> Result<Vec<VerificationResult>> {
-    let verified = crate::verifiers::verifier::verify_with_code_info(class_file)?;
+    let mode = if config.defer_reflection_attributes() {
+        crate::verifiers::attributes::AttributeVerificationMode::Runtime
+    } else {
+        crate::verifiers::attributes::AttributeVerificationMode::Strict
+    };
+    let verified = crate::verifiers::verifier::verify_with_code_info_mode(class_file, mode)?;
     let mut results = Vec::with_capacity(class_file.methods.len());
 
     for (method, verified) in class_file.methods.iter().zip(verified) {
@@ -338,7 +347,12 @@ pub fn verify_class_cached<C: VerificationContext>(
     let Some(context_token) = context.cache_token().filter(|_| cache.is_enabled()) else {
         return verify_class(class_file, context, config);
     };
-    let verified = crate::verifiers::verifier::verify_with_code_info(class_file)?;
+    let mode = if config.defer_reflection_attributes() {
+        crate::verifiers::attributes::AttributeVerificationMode::Runtime
+    } else {
+        crate::verifiers::attributes::AttributeVerificationMode::Strict
+    };
+    let verified = crate::verifiers::verifier::verify_with_code_info_mode(class_file, mode)?;
     // Method names/descriptors are unique after class verification. The complete
     // class bytes include every method, so all keys can borrow one exact scope.
     let mut scope = vec![1]; // Distinguish class-wide from standalone method scopes.
@@ -365,11 +379,12 @@ pub fn verify_class_cached<C: VerificationContext>(
 /// Error classification for proper JVM error types.
 ///
 /// This helps map verification failures to the correct JVM exception type.
-#[expect(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClass {
     /// `ClassFormatError` - malformed class file structure
     ClassFormatError,
+    /// `UnsupportedClassVersionError` - unsupported class file version
+    UnsupportedClassVersionError,
     /// `VerifyError` - bytecode verification failure
     VerifyError,
     /// `NoClassDefFoundError` - missing class reference
@@ -385,14 +400,39 @@ impl ErrorClass {
     #[must_use]
     pub fn classify(error: &VerifyError) -> Self {
         match error {
-            VerifyError::ClassFormatError(_) => Self::ClassFormatError,
+            VerifyError::ClassFormatError(_)
+            | VerifyError::BootstrapMethodsNotDefined
+            | VerifyError::InvalidAnnotationElementTag(_)
+            | VerifyError::InvalidAttributeLength(_)
+            | VerifyError::InvalidAttributeNameIndex(_)
+            | VerifyError::InvalidBaseTypeCode(_)
+            | VerifyError::InvalidBootstrapMethodIndex(_)
+            | VerifyError::InvalidClassAccessFlags(_)
+            | VerifyError::InvalidConstantPoolIndex(_)
+            | VerifyError::InvalidConstantPoolIndexType(_)
+            | VerifyError::InvalidConstantTag(_)
+            | VerifyError::InvalidFieldAccessFlags(_)
+            | VerifyError::InvalidFieldTypeCode(_)
+            | VerifyError::InvalidFieldTypeDescriptor(_)
+            | VerifyError::InvalidMethodAccessFlags(_)
+            | VerifyError::InvalidMethodDescriptor(_)
+            | VerifyError::InvalidReferenceKind(_)
+            | VerifyError::InvalidStackFrameType(_)
+            | VerifyError::InvalidTargetTypeCode(_)
+            | VerifyError::InvalidVerificationTypeTag(_)
+            | VerifyError::InvalidVersionConstant(_) => Self::ClassFormatError,
+            VerifyError::UnsupportedClassVersionError(_) => Self::UnsupportedClassVersionError,
             VerifyError::NoClassDefFoundError(_) => Self::NoClassDefFoundError,
             VerifyError::IllegalAccessError(_) => Self::IllegalAccessError,
             VerifyError::IncompatibleClassChangeError(_) => Self::IncompatibleClassChangeError,
-            VerifyError::VerifyError(_) | VerifyError::VerificationError { .. } => {
-                Self::VerifyError
-            }
-            _ => Self::VerifyError,
+            VerifyError::VerifyError(_)
+            | VerifyError::VerificationError { .. }
+            | VerifyError::InvalidArrayTypeCode(_)
+            | VerifyError::InvalidInstruction(_)
+            | VerifyError::InvalidInstructionOffset(_)
+            | VerifyError::InvalidStackFrameOffset(_)
+            | VerifyError::InvalidWideInstruction(_)
+            | VerifyError::TryFromIntError(_) => Self::VerifyError,
         }
     }
 }
@@ -1100,5 +1140,391 @@ mod tests {
             *code = vec![Instruction::Goto(1), Instruction::Return];
         }
         assert!(verify_method(&class, &method, &MockContext::PERMISSIVE, &config).is_err());
+    }
+
+    #[test]
+    fn error_class_preserves_format_version_and_verify_variants() {
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::ClassFormatError("bad".into())),
+            ErrorClass::ClassFormatError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::InvalidConstantPoolIndex(99)),
+            ErrorClass::ClassFormatError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::InvalidConstantPoolIndexType(1)),
+            ErrorClass::ClassFormatError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::InvalidClassAccessFlags(0xFFFF)),
+            ErrorClass::ClassFormatError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::InvalidStackFrameType(254)),
+            ErrorClass::ClassFormatError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::UnsupportedClassVersionError("99.0".into())),
+            ErrorClass::UnsupportedClassVersionError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::NoClassDefFoundError("Missing".into())),
+            ErrorClass::NoClassDefFoundError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::IllegalAccessError("private".into())),
+            ErrorClass::IllegalAccessError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::IncompatibleClassChangeError("final".into())),
+            ErrorClass::IncompatibleClassChangeError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::VerifyError("type mismatch".into())),
+            ErrorClass::VerifyError
+        );
+        assert_eq!(
+            ErrorClass::classify(&VerifyError::InvalidStackFrameOffset(42)),
+            ErrorClass::VerifyError
+        );
+    }
+
+    #[test]
+    fn java6_fallback_does_not_mask_class_format_or_no_class_def_errors() {
+        use crate::attributes::VerificationType;
+
+        struct MissingTypeContext;
+        impl VerificationContext for MissingTypeContext {
+            fn verify_member_access(&self, _access: &MemberAccess<'_>) -> Result<()> {
+                Ok(())
+            }
+            fn is_subclass(&self, _subclass: &JavaStr, _superclass: &JavaStr) -> Result<bool> {
+                Err(VerifyError::NoClassDefFoundError("MissingType".into()))
+            }
+            fn is_assignable(&self, target: &JavaStr, source: &JavaStr) -> Result<bool> {
+                if target == source {
+                    return Ok(true);
+                }
+                Err(VerifyError::NoClassDefFoundError("MissingType".into()))
+            }
+            fn common_superclass(
+                &self,
+                _class1: &JavaStr,
+                _class2: &JavaStr,
+            ) -> Result<JavaString> {
+                Err(VerifyError::NoClassDefFoundError("MissingType".into()))
+            }
+        }
+
+        // Case 1: ClassFormatError in StackMapTable must NOT fall back to inference on Java 6.
+        let mut cf_class = create_mock_class_file();
+        cf_class.version = JAVA_6;
+        let smt_name = cf_class.constant_pool.add_utf8("StackMapTable").unwrap();
+        let bad_utf8 = cf_class.constant_pool.add_utf8("NotAClass").unwrap();
+        cf_class.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: 3,
+            descriptor_index: 4,
+            attributes: vec![Attribute::Code {
+                name_index: 5,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Goto(3), Instruction::Return],
+                exception_table: vec![],
+                attributes: vec![Attribute::StackMapTable {
+                    name_index: smt_name,
+                    frames: vec![StackFrame::FullFrame {
+                        frame_type: 255,
+                        offset_delta: 3,
+                        locals: vec![VerificationType::Object {
+                            cpool_index: bad_utf8,
+                        }],
+                        stack: vec![],
+                    }],
+                }],
+            }],
+        });
+        let err = verify_class(
+            &cf_class,
+            &MockContext::PERMISSIVE,
+            &VerifierConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(ErrorClass::classify(&err), ErrorClass::ClassFormatError);
+
+        // Case 2: NoClassDefFoundError during assignability must NOT fall back to inference.
+        let mut ncdf_class = create_mock_class_file();
+        ncdf_class.version = JAVA_6;
+        let desc = ncdf_class
+            .constant_pool
+            .add_utf8("(Ljava/lang/String;)LMissingType;")
+            .unwrap();
+        ncdf_class.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: 3,
+            descriptor_index: desc,
+            attributes: vec![Attribute::Code {
+                name_index: 5,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Aload_0, Instruction::Areturn],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        });
+        let err =
+            verify_class(&ncdf_class, &MissingTypeContext, &VerifierConfig::default()).unwrap_err();
+        assert_eq!(ErrorClass::classify(&err), ErrorClass::NoClassDefFoundError);
+    }
+
+    #[test]
+    fn v52_ignores_acc_module_flag_and_defers_reflection_attributes_in_runtime_mode() {
+        use crate::attributes::{MethodParameter, MethodParameterAccessFlags};
+        use crate::{ClassAccessFlags, JAVA_9};
+
+        // v52.0 ignores reserved bit 0x8000 (ACC_MODULE) during binary deserialization.
+        let mut class_file = create_mock_class_file();
+        class_file.version = JAVA_8;
+        class_file.access_flags = ClassAccessFlags::PUBLIC | ClassAccessFlags::MODULE;
+        let mut bytes = Vec::new();
+        class_file.to_bytes(&mut bytes).unwrap();
+        let parsed_v52 = ClassFile::from_bytes(bytes.as_slice()).unwrap();
+        assert!(!parsed_v52.access_flags.contains(ClassAccessFlags::MODULE));
+        assert!(parsed_v52.access_flags.contains(ClassAccessFlags::PUBLIC));
+
+        // v53.0+ preserves ACC_MODULE.
+        let mut v53_class = create_mock_class_file();
+        v53_class.version = JAVA_9;
+        v53_class.access_flags = ClassAccessFlags::MODULE;
+        let mut v53_bytes = Vec::new();
+        v53_class.to_bytes(&mut v53_bytes).unwrap();
+        let parsed_v53 = ClassFile::from_bytes(v53_bytes.as_slice()).unwrap();
+        assert!(parsed_v53.access_flags.contains(ClassAccessFlags::MODULE));
+
+        // Deferred reflection attributes: invalid MethodParameters CP index fails strict mode
+        // but succeeds when defer_reflection_attributes(true) is configured.
+        let mut mp_class = create_mock_class_file();
+        let mp_name = mp_class.constant_pool.add_utf8("MethodParameters").unwrap();
+        let class_entry = mp_class
+            .constant_pool
+            .add_class("java/lang/String")
+            .unwrap();
+        mp_class.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: 3,
+            descriptor_index: 4,
+            attributes: vec![
+                Attribute::Code {
+                    name_index: 5,
+                    max_stack: 0,
+                    max_locals: 0,
+                    code: vec![Instruction::Return],
+                    exception_table: vec![],
+                    attributes: vec![],
+                },
+                Attribute::MethodParameters {
+                    name_index: mp_name,
+                    parameters: vec![MethodParameter {
+                        name_index: class_entry,
+                        access_flags: MethodParameterAccessFlags::empty(),
+                    }],
+                },
+            ],
+        });
+        assert!(
+            verify_class(
+                &mp_class,
+                &MockContext::PERMISSIVE,
+                &VerifierConfig::default()
+            )
+            .is_err()
+        );
+        let runtime_config = VerifierConfig::default().with_deferred_reflection_attributes(true);
+        assert!(verify_class(&mp_class, &MockContext::PERMISSIVE, &runtime_config).is_ok());
+    }
+
+    fn build_init_class(
+        version: Version,
+        code: Vec<Instruction>,
+        exception_table: Vec<ExceptionTableEntry>,
+        frames: Option<Vec<StackFrame>>,
+    ) -> ClassFile<'static> {
+        let mut class = create_mock_class_file();
+        class.version = version;
+        let init_name = class.constant_pool.add_utf8("<init>").unwrap();
+        let obj_init = class
+            .constant_pool
+            .add_method_ref(7, "<init>", "()V")
+            .unwrap();
+        let resolved_code: Vec<Instruction> = code
+            .into_iter()
+            .map(|ins| match ins {
+                Instruction::Invokespecial(0) => Instruction::Invokespecial(obj_init),
+                other => other,
+            })
+            .collect();
+        let mut code_attrs = Vec::new();
+        if let Some(frames) = frames {
+            let smt_name = class.constant_pool.add_utf8("StackMapTable").unwrap();
+            code_attrs.push(Attribute::StackMapTable {
+                name_index: smt_name,
+                frames,
+            });
+        }
+        class.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: init_name,
+            descriptor_index: 4,
+            attributes: vec![Attribute::Code {
+                name_index: 5,
+                max_stack: 2,
+                max_locals: 1,
+                code: resolved_code,
+                exception_table,
+                attributes: code_attrs,
+            }],
+        });
+        class
+    }
+
+    fn attach_handler_full_frame(
+        class: &mut ClassFile<'static>,
+        offset_delta: u16,
+        local_ty: crate::attributes::VerificationType,
+    ) {
+        use crate::attributes::VerificationType;
+        let t_cp = class
+            .constant_pool
+            .add_class("java/lang/Throwable")
+            .unwrap();
+        let smt_name = class.constant_pool.add_utf8("StackMapTable").unwrap();
+        if let Some(Attribute::Code { attributes, .. }) = class.methods[0].attributes.first_mut() {
+            attributes.push(Attribute::StackMapTable {
+                name_index: smt_name,
+                frames: vec![StackFrame::FullFrame {
+                    frame_type: 255,
+                    offset_delta,
+                    locals: vec![local_ty],
+                    stack: vec![VerificationType::Object { cpool_index: t_cp }],
+                }],
+            });
+        }
+    }
+
+    #[test]
+    fn init_exception_handler_conformance() {
+        use crate::attributes::VerificationType;
+
+        let config = VerifierConfig::default();
+
+        // 1. v50 inference: try { super(); } catch (any) { athrow } -> OK
+        let v50_rethrow = build_init_class(
+            JAVA_6,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Invokespecial(0),
+                Instruction::Return,
+                Instruction::Athrow,
+            ],
+            vec![ExceptionTableEntry {
+                range_pc: 0..4,
+                handler_pc: 5,
+                catch_type: 0,
+            }],
+            None,
+        );
+        assert!(verify_class(&v50_rethrow, &MockContext::PERMISSIVE, &config).is_ok());
+
+        // 2. v50 inference: try { super(); } catch (any) { pop; return } -> VerifyError
+        let v50_return = build_init_class(
+            JAVA_6,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Invokespecial(0),
+                Instruction::Return,
+                Instruction::Pop,
+                Instruction::Return,
+            ],
+            vec![ExceptionTableEntry {
+                range_pc: 0..4,
+                handler_pc: 5,
+                catch_type: 0,
+            }],
+            None,
+        );
+        assert!(verify_class(&v50_return, &MockContext::PERMISSIVE, &config).is_err());
+
+        // 3. v52 StackMapTable: pre-super try { nop; } catch (any) { athrow } -> OK
+        let mut pre_super_ok = build_init_class(
+            JAVA_8,
+            vec![
+                Instruction::Nop,
+                Instruction::Aload_0,
+                Instruction::Invokespecial(0),
+                Instruction::Return,
+                Instruction::Athrow,
+            ],
+            vec![ExceptionTableEntry {
+                range_pc: 0..1,
+                handler_pc: 6,
+                catch_type: 0,
+            }],
+            None,
+        );
+        attach_handler_full_frame(&mut pre_super_ok, 6, VerificationType::UninitializedThis);
+        assert!(verify_class(&pre_super_ok, &MockContext::PERMISSIVE, &config).is_ok());
+
+        // 4. v52 StackMapTable: try { super(); } catch (any) { athrow } -> VerifyError
+        for local_ty in [VerificationType::UninitializedThis, VerificationType::Top] {
+            let mut c = build_init_class(
+                JAVA_8,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokespecial(0),
+                    Instruction::Return,
+                    Instruction::Athrow,
+                ],
+                vec![ExceptionTableEntry {
+                    range_pc: 0..4,
+                    handler_pc: 5,
+                    catch_type: 0,
+                }],
+                None,
+            );
+            attach_handler_full_frame(&mut c, 5, local_ty);
+            let err = verify_class(&c, &MockContext::PERMISSIVE, &config).unwrap_err();
+            assert_eq!(ErrorClass::classify(&err), ErrorClass::VerifyError);
+        }
+    }
+
+    #[test]
+    fn init_flag_this_uninit_derived_from_locals_only() {
+        use crate::attributes::VerificationType;
+
+        // JVMS §4.10.1.6 derives flagThisUninit strictly from locals, not operand stack.
+        let stack_only = build_init_class(
+            JAVA_8,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Goto(4),
+                Instruction::Invokespecial(0),
+                Instruction::Return,
+            ],
+            vec![],
+            Some(vec![StackFrame::FullFrame {
+                frame_type: 255,
+                offset_delta: 4,
+                locals: vec![VerificationType::Top],
+                stack: vec![VerificationType::UninitializedThis],
+            }]),
+        );
+        let err = verify_class(
+            &stack_only,
+            &MockContext::PERMISSIVE,
+            &VerifierConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(ErrorClass::classify(&err), ErrorClass::VerifyError);
     }
 }
