@@ -139,6 +139,12 @@ pub(crate) struct StackEntry {
     pop_frame_args: Option<Vec<Value>>,
 }
 
+impl StackEntry {
+    pub(crate) fn has_held_monitor(&self) -> bool {
+        self.monitor.is_held()
+    }
+}
+
 /// A small, bounded cache retains both identities, including synthetic methods and loaders.
 #[derive(Debug)]
 struct InterpretedTarget {
@@ -491,9 +497,44 @@ enum DispatchResult {
     Completed(Option<Value>),
 }
 
+/// Reconstructed frame input passed from Tier-2 fast-JIT deoptimization into the Register VM.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+pub(crate) struct DeoptFrameInput {
+    pub(crate) class: Arc<Class>,
+    pub(crate) method: Arc<Method>,
+    pub(crate) bci: usize,
+    pub(crate) locals: Vec<(u16, Value)>,
+    pub(crate) stack: Vec<Value>,
+    pub(crate) has_return_type: bool,
+}
+
 enum InterpreterExit {
     Boundary(BatchExit),
     Completed(Option<Value>),
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    Osr {
+        osr_bci: usize,
+    },
 }
 
 struct ExecutionBoundary<'a> {

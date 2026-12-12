@@ -219,12 +219,20 @@ All optimizations remain 100% generic (zero method-specific VM intrinsic hardcod
 
 ---
 
-### Stage 4 — Background Tier-2 Cranelift with Register-VM Deoptimization, CHA, OSR & Escape Analysis
-**Projected Overall Geomean**: **`~48% → ~60–70%+` of OpenJDK 25 C2** | **Every Benchmark ≥ 35%**
-- **Background Tier-2 compilation + OSR**: Asynchronous worker-thread compilation with hot loop-header OSR entries for non-blocking warmup.
-- **Register-VM Deoptimization & Uncommon Traps**: Compact `(native_pc → reg_pc, reg_slot → register/stack-slot)` deopt maps reconstructing flat Register-VM frames cleanly on cold guard failure.
-- **Class Hierarchy Analysis (CHA) + Profile-Guided Speculative Virtual/Interface/Lambda Inlining**: Inline monomorphic/bimorphic virtual, interface, and capturing-lambda calls using Register-VM type profiles + 1-instruction `type_id` guards + uncommon traps.
-- **Intraprocedural Escape Analysis (Lock Elision & Scalar Replacement)**: Elide synchronization on non-escaping objects (`SciMark_MonteCarlo` `5.8% → ~50–70%`, beating OpenJDK C1 by >8×!) and scalar-replace non-escaping short-lived objects/lambdas (`CD`, `DeltaBlue`, `Havlak`, `Json`, `Bounce`, `Storage`).
+### Stage 4 — Background Tier-2 Cranelift with Register-VM Deoptimization, CHA, OSR & Escape Analysis (**COMPLETED**)
+**Status**: **Implemented & Verified (`171/171` native JIT + `19/19` profile runs passed, `0` failures; 190/190 `ristretto_jit` lib + 21/21 `fast_compiler` + 12/12 `jit::tests` + 2/2 `tier2_jit` + 4/4 `fast_jit` + 3/3 `reg_vm` + 5/5 `monitors` + 3/3 `gc_references` passing; 0 Clippy warnings on native & `wasm32-wasip3`)** | **Measured Overall Geomean**: **`24.71% → 32.4%` of OpenJDK 25 C2** (**1.31×** faster vs. Stage 1, **13.9×** faster vs. baseline; **`65.3%` of OpenJDK 25 C1**, beating C1 outright on `SciMark_MonteCarlo` **224.5%**, `Queens` **129.8%**, `Bounce` **121.7%**, and `SciMark_SOR` **104.0%**) | **7/19 benchmarks ≥ 50% of OpenJDK C2** (`Permute` **72.4%**, `Mandelbrot` **72.0%**, `SciMark_SOR` **68.4%**, `Sieve` **64.0%**, `SciMark_FFT` **58.1%**, `SciMark_SparseMatMult` **57.2%**, `Queens` **53.1%**)
+- **Class Hierarchy Analysis (CHA) & Per-Method Targeted Invalidation (`ristretto_vm/src/jit/cha.rs`, `ristretto_jit`)**: Tracks linked subclasses and interface implementors with exact per-method dependency sets (`ChaRegistry::dependents`), devirtualizing unique virtual/interface calls into `CallIc::DIRECT_FAST` and `InlineCalleeKind::ChaSpeculative` with zero collateral invalidation. Speculative CHA sites check a single per-function `FastIcTable::cha_valid` flag once per unique receiver SSA value and exit cleanly via one-way `DEOPT_TRAP` (eliminating cold-call diamond merges across repeated calls on the same receiver).
+- **Background Tier-2 Speculative Recompilation + Profile-Guided Monomorphic/Bimorphic Inlining (`ristretto_vm/src/jit.rs`, `ristretto_jit/src/fast/compiler/calls.rs`)**: Lazy background `"ristretto-jit-t2"` worker thread compiles hot methods with expanded inline budgets (`max_inline_depth = 6`, `900` instructions) using Stage-3 `RegProfile` + Tier-1 `CallIcPic` receiver `type_id` profiles, emitting 1-/2-way `readonly` `type_id` inline dispatch with exact dynamic fallback and caller `CallIc` target redirection (`invalidate_target_addr`).
+- **Register-VM Deoptimization (`ristretto_vm/src/fast_jit/deopt.rs`) & Hot-Loop OSR (`ristretto_jit/src/fast/compiler/pipeline.rs`, `ristretto_vm/src/thread/execution.rs`)**: `jit_fast_deopt_trap` roots every live managed object before crossing any GC safepoint, reconstructs exact outer→inner JVM frames (using CFG forward local-type analysis and backward reference liveness), hides the deoptimizing JIT frame from stack traces, and resumes to completion in the Stage-3 Register VM; hot interpreted loops (`≥ 4,096` backedges, including `<clinit>`) promote directly into native OSR entries (`FastCompiler::compile_osr`).
+- **Intraprocedural Escape Analysis (`ristretto_jit/src/fast/compiler/ea.rs`) + Tail Self-Recursion Elimination & Bounded Self-Inlining**: Elides `monitorenter`/`monitorexit` and inlined `synchronized` locks on non-escaping allocations (`SciMark_MonteCarlo` **2.45×** → **224.5% of OpenJDK C1**), scalar-replaces `NoEscape` objects (`≤ 24` non-volatile fields) directly into GC-rooted Cranelift SSA variables, eliminates direct tail self-calls with a `StackOverflowError`-safe depth guard (`4096`) and cooperative safepoint poll, and performs bounded 1-level direct self-recursion inlining (`Permute` **2.02×** → **72.4% of C2**, `List` **2.25×**, `Queens` **1.42×**).
+- **Measured Stage 4 Native JIT Progression**:
+
+| Category | Stage 1 vs. C2 | Stage 4 Actual vs. C2 | Speedup | Stage 4 vs. C1 | Notable Wins vs. Stage 1 |
+|---|---:|---:|---:|---:|---|
+| AWFY Micro (9) | 27.80% | **39.9%** | **1.44×** | 65.4% | `List` **2.25×**, `Permute` **2.02×** (**72.4% C2**), `NBody` **1.98×**, `Bounce` **1.88×** (**122% C1**), `Queens` **1.42×** (**130% C1**) |
+| AWFY Macro (5) | 15.20% | **18.8%** | **1.24×** | 43.2% | `CD` **1.71×**, `Havlak` **1.25×**, `Richards` **1.22×**, `Json` **1.17×** |
+| SciMark 2.0 (5) | 32.53% | **38.5%** | **1.18×** | **98.7%** | `SciMark_MonteCarlo` **2.45×** (**225% C1**), `SciMark_SOR` **68.4% C2** (**104% C1**) |
+| **Overall Geomean (19)** | **24.71%** | **32.4%** | **1.31×** | **65.3%** | **7/19 ≥ 50% C2**, **4/19 beating OpenJDK C1**, **0 regressions** |
 
 ---
 
@@ -235,15 +243,15 @@ All optimizations remain 100% generic (zero method-specific VM intrinsic hardcod
 
 ---
 
-## 4. Projected Multi-Stage Performance Trajectory
+## 4. Measured & Projected Multi-Stage Performance Trajectory
 
-| Metric | Baseline | Current (PR #1327) | After Stage 1 (Tier-1 + Borrowed Intrinsics) | After Stages 2–3 (Lazy Load + Register VM) | After Stage 4 (Tier-2 + Deopt/CHA/EA) | After Stage 5 (CDS + Wizer) |
+| Metric | Baseline | Phase 1 (PR #1327) | Stage 1 (PR #1328) | Stages 2–3 (PRs #1329, #1331) | Stage 4 (Tier-2 + Deopt/CHA/EA) | After Stage 5 (CDS + Wizer) |
 |---|---:|---:|---:|---:|---:|---:|
-| **Native JIT Geomean vs. C2** | 2.3% | **20.6%** | **~44–50%** *(≈ C1)* | ~44–50% | **~60–70%** | ~60–70% |
-| **Native JIT Floor (Min of 19)** | 0.06% | **5.6%** | ~6–10% *(MonteCarlo)* | ~6–10% | **~35–45%** | ~35–45% |
-| **WASI (`wasm32-wasip3`) vs. `-Xint`** | — | **3.3%** | ~3.6–4.0% | **~20–30%** *(6–9×)* | ~20–30% | ~20–30% |
-| **Native `-Xint` vs. OpenJDK `-Xint`** | — | **6.1%** | ~6.5–7.0% | **~35–50%** *(6–8×)* | ~35–50% | ~35–50% |
-| **Cold JVM Startup (Time to `main`)** | 1× | ~1× | ~1.05× | **~4–8× faster** | ~4–8× faster | **Sub-10 ms** |
+| **Native JIT Geomean vs. C2** | 2.3% | 20.6% | 24.7% | 24.7% | **32.4%** *(65.3% of C1)* | 32.4% |
+| **Native JIT Floor (Min of 19)** | 0.06% | 5.6% | 5.6% | 5.6% | **9.9%** (`Towers`) | 9.9% |
+| **WASI (`wasm32-wasip3`) vs. `-Xint`** | — | 3.3% | 3.3% | **9.24%** *(2.79×)* | 9.24% | 9.24% |
+| **Native `-Xint` vs. OpenJDK `-Xint`** | — | 6.1% | 6.1% | **11.30%** *(1.86×)* | 11.30% | 11.30% |
+| **Cold JVM Startup (`HelloWorld` / `ClassLoadBurst` JIT)** | 294 / 3,433 ms | 294 / 3,433 ms | 294 / 3,433 ms | **156 / 1,130 ms** *(1.89× / 3.04×)* | 156 / 1,130 ms | **CDS + Wizer** |
 
 ---
 

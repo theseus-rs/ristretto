@@ -1019,3 +1019,175 @@ async fn indy_construct_fast_and_jit_monitor_paths() -> crate::Result<()> {
     );
     Ok(())
 }
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "white-box test constructing synthetic bytecode and verifying both deopt and OSR"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deopt_frame_reconstruction_and_direct_osr_entry() -> crate::Result<()> {
+    use crate::thread::DeoptFrameInput;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+    use ristretto_classloader::Value;
+    use ristretto_jit::fast::FastValueKind;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("DeoptAndOsrWhitebox")?;
+    let super_class = pool.add_class("java/lang/Object")?;
+    let code_name = pool.add_utf8("Code")?;
+    let inner_ref = pool.add_method_ref(this_class, "inner", "(I)I")?;
+    let methods = vec![
+        // static int inner(int x) { int y = x + 5; return y * 3; }
+        // bci: 0:iload_0, 1:iconst_5, 2:iadd, 3:istore_1, 4:iload_1, 5:iconst_3, 6:imul, 7:ireturn
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("inner")?,
+            descriptor_index: pool.add_utf8("(I)I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 2,
+                code: vec![
+                    Instruction::Iload_0,
+                    Instruction::Iconst_5,
+                    Instruction::Iadd,
+                    Instruction::Istore_1,
+                    Instruction::Iload_1,
+                    Instruction::Iconst_3,
+                    Instruction::Imul,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        // static int outer(int a, int b) { return a + inner(b); }
+        // bci: 0:iload_0, 1:iload_1, 2:invokestatic(3B), 5:iadd, 6:ireturn
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("outer")?,
+            descriptor_index: pool.add_utf8("(II)I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 2,
+                code: vec![
+                    Instruction::Iload_0,
+                    Instruction::Iload_1,
+                    Instruction::Invokestatic(inner_ref),
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        // static int loopSum(int n) { int acc = 0; int i = 0; while (i < n) { acc += i; i++; } return acc; }
+        // bci: 0:iconst_0, 1:istore_1, 2:iconst_0, 3:istore_2,
+        //      4:iload_2, 5:iload_0, 6:if_icmpge(+13 -> 19),
+        //      9:iload_1, 10:iload_2, 11:iadd, 12:istore_1,
+        //      13:iinc(2,1), 16:goto(-12 -> 4),
+        //      19:iload_1, 20:ireturn
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("loopSum")?,
+            descriptor_index: pool.add_utf8("(I)I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 3,
+                code: vec![
+                    Instruction::Iconst_0,
+                    Instruction::Istore_1,
+                    Instruction::Iconst_0,
+                    Instruction::Istore_2,
+                    Instruction::Iload_2,
+                    Instruction::Iload_0,
+                    Instruction::If_icmpge(13),
+                    Instruction::Iload_1,
+                    Instruction::Iload_2,
+                    Instruction::Iadd,
+                    Instruction::Istore_1,
+                    Instruction::Iinc(2, 1),
+                    Instruction::Goto(-12),
+                    Instruction::Iload_1,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+    ];
+    let class = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: pool,
+            this_class,
+            super_class,
+            methods,
+            ..Default::default()
+        },
+    )?;
+    thread.register_class(class.clone()).await?;
+    let class = thread
+        .load_referenced_class(&class, class.java_name())
+        .await?;
+
+    let inner = class.try_get_method("inner", "(I)I")?;
+    let outer = class.try_get_method("outer", "(II)I")?;
+    let loop_sum = class.try_get_method("loopSum", "(I)I")?;
+
+    // 1. Nested 2-frame Register-VM deoptimization: `outer` suspended at `bci=2` (with `a=10`
+    //    on its operand stack waiting for `inner`'s return!) + `inner` suspended mid-body at
+    //    `bci=4` (with `y = 25` in local 1). Expected result: 10 + (25 * 3) = 85.
+    let deopt_res = thread
+        .execute_deopt_frames(
+            vec![
+                DeoptFrameInput {
+                    class: class.clone(),
+                    method: outer.clone(),
+                    bci: 2,
+                    locals: vec![(0, Value::Int(10)), (1, Value::Int(20))],
+                    stack: vec![Value::Int(10)],
+                    has_return_type: true,
+                },
+                DeoptFrameInput {
+                    class: class.clone(),
+                    method: inner.clone(),
+                    bci: 4,
+                    locals: vec![(0, Value::Int(20)), (1, Value::Int(25))],
+                    stack: vec![],
+                    has_return_type: true,
+                },
+            ],
+            false,
+        )
+        .await?;
+    assert_eq!(deopt_res, Some(Value::Int(85)));
+
+    // 2. Direct OSR compilation & mid-loop execution at `osr_bci = 4` with `n=100, acc=45, i=10`:
+    //    computes 45 + sum(10..100) = sum(0..100) = 4950!
+    let compiler = vm.compiler().expect("JIT compiler enabled");
+    let local_kinds = [FastValueKind::Int, FastValueKind::Int, FastValueKind::Int];
+    let osr_fn = compiler
+        .compile_osr(&vm, &thread, &class, &loop_sum, 4, &local_kinds)
+        .await
+        .expect("OSR loop header must compile");
+    let raw_locals = [100u64, 45u64, 10u64];
+    let osr_res = crate::fast_jit::execute_fast_osr(
+        &osr_fn,
+        &raw_locals,
+        &[],
+        vm.garbage_collector(),
+        &vm,
+        &thread,
+    )
+    .await?;
+    assert_eq!(osr_res, Some(Value::Int(4950)));
+
+    Ok(())
+}

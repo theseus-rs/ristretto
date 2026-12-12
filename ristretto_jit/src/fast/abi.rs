@@ -13,7 +13,7 @@ use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Maximum native call depth for fast JIT-to-JIT calls before throwing `StackOverflowError`.
 pub const MAX_FAST_CALL_DEPTH: u32 = 512;
@@ -41,7 +41,7 @@ pub mod header_bits {
 }
 
 /// Discriminant for JVM value representations carried across the fast native ABI.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum FastValueKind {
     Void = 0,
@@ -624,6 +624,28 @@ impl CallIc {
         self.pic_count.load(Ordering::Acquire) as usize
     }
 
+    /// Returns the observed concrete receiver `type_id`s from this site's polymorphic inline cache
+    /// (up to [`PIC_ENTRIES`], empty if unresolved/direct/megamorphic).
+    #[must_use]
+    pub fn observed_pic_type_ids(&self) -> Vec<u32> {
+        if self.state.load(Ordering::Acquire) != Self::POLYMORPHIC_FAST {
+            return Vec::new();
+        }
+        let pic_addr = self.pic_ptr.load(Ordering::Acquire);
+        if pic_addr == 0 {
+            return Vec::new();
+        }
+        let count = (self.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
+        // SAFETY: `pic_addr` points to an immutable `Arc<CallIcPic>` retained in `FastIcTable::owners`.
+        let pic = unsafe { &*(pic_addr as *const CallIcPic) };
+        pic.tids
+            .iter()
+            .take(count)
+            .copied()
+            .filter(|&tid| tid != 0)
+            .collect()
+    }
+
     /// Resets this call site back to [`Self::UNRESOLVED`] and clears published PIC/megamorphic
     /// table pointers (used after class redefinition or native-method prefix updates).
     pub fn reset(&self) {
@@ -888,6 +910,46 @@ pub const FAST_INVOKE_SPECIAL: u32 = 1;
 pub const FAST_INVOKE_VIRTUAL: u32 = 2;
 pub const FAST_INVOKE_INTERFACE: u32 = 3;
 
+/// Reason why a compiled Tier-2 function triggered on-stack deoptimization to the Register VM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DeoptReason {
+    /// A Class Hierarchy Analysis (CHA) single-implementation assumption was invalidated.
+    ClassHierarchyInvalidated = 0,
+    /// A speculative monomorphic/bimorphic receiver `type_id` guard failed.
+    TypeGuardFailed = 1,
+    /// An uncommon-trap cold path was reached.
+    UncommonTrap = 2,
+}
+
+/// Static frame-reconstruction descriptor for one logical Java frame inside a [`DeoptSite`].
+///
+/// Ordered from outer compiled method (index `0`) to innermost inlined callee so the runtime can
+/// push exact reconstructed frames onto `JavaStack` and resume execution in the Stage-3 Register VM.
+#[derive(Clone, Debug)]
+pub struct DeoptFrameDesc {
+    /// Raw `Arc<CompiledClassOwner>` pointer retained in `FastIcTable`'s owner table.
+    pub class_ptr: usize,
+    /// Raw `Arc<Method>` pointer retained in `FastIcTable`'s owner table.
+    pub method_ptr: usize,
+    /// Exact JVM bytecode offset (`bci`) at which execution resumes in this frame.
+    pub bci: u32,
+    /// Local variable indices and value kinds serialized into the deopt value buffer.
+    pub locals: Box<[(u16, FastValueKind)]>,
+    /// Operand stack slot value kinds serialized into the deopt value buffer (bottom to top).
+    pub stack: Box<[FastValueKind]>,
+    /// Whether this frame expects a return value from the nested callee above it (non-top frames).
+    pub has_return_type: bool,
+}
+
+/// Complete Register-VM deoptimization metadata for a single uncommon-trap site inside a
+/// [`FastFunction`].
+#[derive(Clone, Debug)]
+pub struct DeoptSite {
+    pub frames: Box<[DeoptFrameDesc]>,
+    pub reason: DeoptReason,
+}
+
 /// Pinned inline-cache storage owned by a single [`FastFunction`].
 pub struct FastIcTable {
     pub allocs: Box<[AllocIc]>,
@@ -899,6 +961,15 @@ pub struct FastIcTable {
     pub calls: Box<[CallIc]>,
     pub indys: Box<[IndyIc]>,
     pub inline_frames: Box<[InlineFrameEntry]>,
+    /// Per-`CallIc` bytecode offset `(scope_id, bci)` metadata for Tier-2 profile extraction.
+    call_site_locations: OnceLock<Box<[(usize, u32)]>>,
+    /// Deoptimization descriptors indexed by `site_id` passed to [`symbols::DEOPT_TRAP`].
+    deopt_sites: OnceLock<Box<[DeoptSite]>>,
+    /// Number of times a deoptimization trap has fired on this compiled function.
+    deopt_count: AtomicU32,
+    /// Per-function Class Hierarchy Analysis validity flag (`1` = valid, `0` = invalidated).
+    /// Checked by speculative CHA-inlined sites and cleared by [`Self::reset_calls`].
+    cha_valid: AtomicU32,
     /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
     /// call resolutions from populating [`CallIc`] slots after class redefinition.
     call_epoch: AtomicU64,
@@ -1002,10 +1073,67 @@ impl FastIcTable {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             inline_frames: inline_frames.into_boxed_slice(),
+            call_site_locations: OnceLock::new(),
+            deopt_sites: OnceLock::new(),
+            deopt_count: AtomicU32::new(0),
+            cha_valid: AtomicU32::new(1),
             call_epoch: AtomicU64::new(0),
             megamorphic: RwLock::new(AHashMap::default()),
             owners: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Publishes the `(scope_id, bci)` mapping for each [`CallIc`] slot once at compile end.
+    pub fn set_call_site_locations(&self, locations: Vec<(usize, u32)>) {
+        let _ = self.call_site_locations.set(locations.into_boxed_slice());
+    }
+
+    /// Returns all observed concrete receiver `type_id`s at root-method call site `bci` from this
+    /// function's populated [`CallIc`] PICs (used by Tier-2 speculative recompilation).
+    #[must_use]
+    pub fn observed_call_receivers_at(&self, bci: u32) -> Vec<u32> {
+        let Some(locs) = self.call_site_locations.get() else {
+            return Vec::new();
+        };
+        for (idx, &(scope_id, site_bci)) in locs.iter().enumerate() {
+            if scope_id == 0
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+            {
+                return ic.observed_pic_type_ids();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Returns `true` if any root-method virtual/interface [`CallIc`] slot has populated PIC entries
+    /// (a strong signal that Tier-2 profile-guided speculative inlining will accelerate this method).
+    #[must_use]
+    pub fn has_populated_pic_sites(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|ic| ic.state_value() == CallIc::POLYMORPHIC_FAST && ic.pic_len() <= 2)
+            || self
+                .indys
+                .iter()
+                .any(|ic| ic.state_value() == IndyIc::CONSTRUCT_FAST)
+    }
+
+    /// Publishes finalized [`DeoptSite`] descriptors for this function once at compile end.
+    pub fn set_deopt_sites(&self, sites: Vec<DeoptSite>) {
+        let _ = self.deopt_sites.set(sites.into_boxed_slice());
+    }
+
+    /// Looks up a [`DeoptSite`] by index during [`symbols::DEOPT_TRAP`].
+    #[must_use]
+    pub fn deopt_site(&self, site_id: usize) -> Option<&DeoptSite> {
+        let sites = self.deopt_sites.get()?;
+        sites.get(site_id)
+    }
+
+    /// Increments and returns the deoptimization count for this compiled function.
+    pub fn record_deopt(&self) -> u32 {
+        self.deopt_count.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Looks up a previously cached fast-JIT entry point for a `CallIc::MEGAMORPHIC` site.
@@ -1118,12 +1246,67 @@ impl FastIcTable {
         guard.commit(target)
     }
 
+    /// Resets any `DIRECT_FAST`, `POLYMORPHIC_FAST`, or `MEGAMORPHIC` call IC slot pointing at
+    /// `old_fn_ptr` back to `UNRESOLVED` so already-compiled callers transparently re-link to a
+    /// newly promoted Tier-2 function without disturbing `CallIc::INLINED` slots.
+    pub fn invalidate_target_addr(&self, old_fn_ptr: usize) {
+        if old_fn_ptr == 0 {
+            return;
+        }
+        for ic in &self.calls {
+            let state = ic.state.load(Ordering::Acquire);
+            match state {
+                CallIc::DIRECT_FAST => {
+                    if ic.fn_ptr.load(Ordering::Acquire) == old_fn_ptr {
+                        ic.reset();
+                    }
+                }
+                CallIc::POLYMORPHIC_FAST => {
+                    let pic_addr = ic.pic_ptr.load(Ordering::Acquire);
+                    if pic_addr != 0 {
+                        let count =
+                            (ic.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
+                        // SAFETY: `pic_addr` is an immutable `Arc<CallIcPic>` retained in `owners`.
+                        let pic = unsafe { &*(pic_addr as *const CallIcPic) };
+                        if pic.fns.iter().take(count).any(|&f| f == old_fn_ptr) {
+                            ic.reset();
+                        }
+                    }
+                }
+                CallIc::MEGAMORPHIC => {
+                    let ic_addr = std::ptr::from_ref(ic) as usize;
+                    let has_old = self
+                        .megamorphic
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter()
+                        .any(|(&(addr, _), &f)| addr == ic_addr && f == old_fn_ptr);
+                    if has_old {
+                        self.megamorphic
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .retain(|&(addr, _), _| addr != ic_addr);
+                        ic.reset();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns the pinned address of the per-function CHA validity flag (`1` = valid, `0` = invalidated).
+    #[must_use]
+    pub fn cha_valid_ptr(&self) -> *const AtomicU32 {
+        &raw const self.cha_valid
+    }
+
     /// Resets all direct/polymorphic call and `invokedynamic` inline-cache slots back to
     /// `UNRESOLVED` (used after class redefinition or native-method prefix updates).
     ///
     /// Increments [`Self::call_epoch`] before resetting slots so any in-flight resolver refuses
     /// to publish a stale pre-redefinition target.
     pub fn reset_calls(&self) {
+        self.cha_valid.store(0, Ordering::SeqCst);
         self.call_epoch.fetch_add(1, Ordering::SeqCst);
         self.megamorphic
             .write()
@@ -1168,6 +1351,7 @@ pub mod symbols {
     pub const EXCEPTION_MATCHES: &str = "jit_fast_exception_matches";
     pub const TAKE_EXCEPTION: &str = "jit_fast_take_exception";
     pub const CALL_SYNC_INTRINSIC: &str = "jit_fast_call_sync_intrinsic";
+    pub const DEOPT_TRAP: &str = "jit_fast_deopt_trap";
     pub const FREM: &str = "__ristretto_frem";
     pub const DREM: &str = "__ristretto_drem";
     pub const SIN: &str = "__ristretto_sin";
@@ -1179,6 +1363,7 @@ pub mod symbols {
 pub struct FastFunction {
     entry_point: usize,
     code_bytes: usize,
+    tier: u8,
     arg_kinds: Arc<[FastValueKind]>,
     return_kind: FastValueKind,
     ic_table: Arc<FastIcTable>,
@@ -1210,11 +1395,27 @@ impl FastFunction {
         Self {
             entry_point: entry_point as usize,
             code_bytes,
+            tier: 1,
             arg_kinds: Arc::from(arg_kinds),
             return_kind,
             ic_table,
             _arena: arena,
         }
+    }
+
+    /// Compilation tier of this function (`1` = Tier-1, `2` = Tier-2 profile-guided speculative).
+    #[inline]
+    #[must_use]
+    pub const fn tier(&self) -> u8 {
+        self.tier
+    }
+
+    /// Marks this function's compilation tier (`1` or `2`).
+    #[inline]
+    #[must_use]
+    pub const fn with_tier(mut self, tier: u8) -> Self {
+        self.tier = tier;
+        self
     }
 
     /// Size in bytes of the emitted native machine code for this function.
@@ -1317,5 +1518,21 @@ impl FastFunction {
         debug_assert_eq!(args.len(), self.arg_kinds.len());
         // SAFETY: `self.entry_point` is alive for `&self` and matches `self.arg_kinds()`.
         unsafe { Self::call_raw_addr(self.entry_point, ctx, args) }
+    }
+
+    /// Invokes an OSR-compiled entry point (`FastCompiler::compile_osr`) synchronously with a
+    /// pointer to the raw 64-bit JVM local-variable slot buffer.
+    ///
+    /// # Safety
+    /// `self` must have been compiled via [`FastCompiler::compile_osr`](crate::fast::FastCompiler::compile_osr),
+    /// `ctx` must be a properly initialized, attached [`FastJitContext`], and `locals_ptr` must
+    /// point to a valid buffer matching the `local_kinds` slice passed to `compile_osr`.
+    #[inline]
+    pub unsafe fn call_osr(&self, ctx: *mut FastJitContext, locals_ptr: *const u64) -> u64 {
+        // SAFETY: compiled with OSR signature `(ctx, locals_ptr) -> u64`.
+        let f: unsafe extern "C" fn(*mut FastJitContext, *const u64) -> u64 =
+            unsafe { std::mem::transmute(self.entry_point) };
+        // SAFETY: caller upholds `call_osr`'s safety contract for `ctx` and `locals_ptr`.
+        unsafe { f(ctx, locals_ptr) }
     }
 }

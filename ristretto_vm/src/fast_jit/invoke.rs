@@ -1,7 +1,7 @@
 use super::exceptions::record_error;
 use super::{
-    arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value, guard_ffi,
-    refresh_vector_type_ids, run_async_gc_safe, with_fast_jit_stack,
+    arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
+    guard_ffi, refresh_vector_type_ids, run_async_gc_safe, with_fast_jit_stack,
 };
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
@@ -95,6 +95,33 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     return 0;
                 }
             };
+
+            // Identify the active root compiled method (and current logical method if inside an
+            // inlined frame) from `FastShadowFrame` so Tier-2 profiling accumulates exact receiver
+            // `type_id`s per `(method_ptr, bci)` and can promote hot callers with populated PICs.
+            let (root_caller_class_ptr, root_caller_method_ptr, site_method_ptr) =
+                if !jit_ctx.shadow_frame_top.is_null()
+                    && jit_ctx.shadow_frame_top != vm_ctx.entry_shadow_frame_top
+                {
+                    // SAFETY: `shadow_frame_top` points to the live top `FastShadowFrame`.
+                    let sf = unsafe {
+                        &*jit_ctx
+                            .shadow_frame_top
+                            .cast::<ristretto_jit::fast::FastShadowFrame>()
+                    };
+                    let site_m = if sf.inline_frame_id != 0
+                        && let Some(entry) = ic_table
+                            .inline_frames
+                            .get((sf.inline_frame_id - 1) as usize)
+                    {
+                        entry.method_ptr
+                    } else {
+                        sf.method_ptr
+                    };
+                    (sf.class_ptr, sf.method_ptr, site_m)
+                } else {
+                    (0usize, 0usize, 0usize)
+                };
 
             let thread = vm_ctx.thread.clone();
             let vm = vm_ctx.vm.clone();
@@ -192,7 +219,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     return Ok::<_, crate::Error>(InvokeSlowOutcome::NoopInit);
                 }
 
-                let devirtualizable = invoke_kind == InvokeKind::Virtual
+                let static_devirt = invoke_kind == InvokeKind::Virtual
                     && (resolved
                         .declaring_class
                         .class_file()
@@ -205,6 +232,46 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         || resolved.method.is_private())
                     && Arc::ptr_eq(&target_class, &resolved.declaring_class)
                     && Arc::ptr_eq(&target_method, &resolved.method);
+                let cha_devirt = !static_devirt
+                    && root_caller_method_ptr != 0
+                    && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                    && vm.compiler().is_some_and(|c| {
+                        let rm = ristretto_classloader::ResolvedMethod {
+                            declaring_class: resolved.declaring_class.clone(),
+                            method: resolved.method.clone(),
+                        };
+                        let unique = if invoke_kind == InvokeKind::Virtual {
+                            c.cha_single_virtual_target(
+                                &resolved.referenced_class,
+                                &rm,
+                                root_caller_method_ptr,
+                            )
+                        } else {
+                            c.cha_single_interface_target(
+                                &resolved.referenced_class,
+                                &rm,
+                                root_caller_method_ptr,
+                            )
+                        };
+                        unique.is_some_and(|u| {
+                            Arc::ptr_eq(&u.declaring_class, &target_class)
+                                && Arc::ptr_eq(&u.method, &target_method)
+                        })
+                    });
+                let devirtualizable = static_devirt || cha_devirt;
+
+                if recv_tid != 0
+                    && !devirtualizable
+                    && site_method_ptr != 0
+                    && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                    && let Some(c) = vm.compiler()
+                {
+                    c.record_call_receiver(
+                        site_method_ptr,
+                        u32::try_from(bci).unwrap_or(0),
+                        recv_tid,
+                    );
+                }
 
                 let sync_intrinsic_eligible = !vm.is_debug_active()
                     && !thread.has_mounted_continuation()
@@ -324,7 +391,28 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             None
                         };
                     if let Some(target) = ic_target {
-                        let _ = ic_table.try_populate_call(ic, call_epoch, target);
+                        let populated = ic_table.try_populate_call(ic, call_epoch, target);
+                        if populated
+                            && !devirtualizable
+                            && recv_tid != 0
+                            && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                            && root_caller_class_ptr != 0
+                            && root_caller_method_ptr != 0
+                            && let Some(c) = vm_ctx.vm.compiler()
+                        {
+                            // SAFETY: `root_caller_class_ptr` and `root_caller_method_ptr` live in
+                            // the active `FastShadowFrame` and are retained by `ic_table.owners`.
+                            let root_owner =
+                                unsafe { arc_owner_from_ptr(root_caller_class_ptr as *const u8) };
+                            // SAFETY: retained by `ic_table.owners`.
+                            let root_method =
+                                unsafe { arc_method_from_ptr(root_caller_method_ptr) };
+                            c.maybe_enqueue_tier2_from_ic(
+                                vm_ctx.vm,
+                                &root_owner.class,
+                                &root_method,
+                            );
+                        }
                     }
                     if recv_tid != 0
                         && !devirtualizable
@@ -374,7 +462,31 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 None
                             };
                         if let Some(target) = ic_target {
-                            let _ = ic_table.try_populate_call(ic, call_epoch, target);
+                            let populated = ic_table.try_populate_call(ic, call_epoch, target);
+                            if populated
+                                && !devirtualizable
+                                && recv_tid != 0
+                                && matches!(
+                                    invoke_kind,
+                                    InvokeKind::Virtual | InvokeKind::Interface
+                                )
+                                && root_caller_class_ptr != 0
+                                && root_caller_method_ptr != 0
+                                && let Some(c) = vm_ctx.vm.compiler()
+                            {
+                                // SAFETY: retained by `ic_table.owners`.
+                                let root_owner = unsafe {
+                                    arc_owner_from_ptr(root_caller_class_ptr as *const u8)
+                                };
+                                // SAFETY: retained by `ic_table.owners`.
+                                let root_method =
+                                    unsafe { arc_method_from_ptr(root_caller_method_ptr) };
+                                c.maybe_enqueue_tier2_from_ic(
+                                    vm_ctx.vm,
+                                    &root_owner.class,
+                                    &root_method,
+                                );
+                            }
                         }
                         if recv_tid != 0
                             && !devirtualizable

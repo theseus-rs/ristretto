@@ -66,6 +66,21 @@ pub(super) struct FastStackSyncGuard<'a> {
 
 impl<'a> FastStackSyncGuard<'a> {
     pub(super) fn enter(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'a>) -> Self {
+        Self::enter_inner(jit_ctx, vm_ctx, false)
+    }
+
+    pub(super) fn enter_excluding_top(
+        jit_ctx: &FastJitContext,
+        vm_ctx: &FastVmContext<'a>,
+    ) -> Self {
+        Self::enter_inner(jit_ctx, vm_ctx, true)
+    }
+
+    fn enter_inner(
+        jit_ctx: &FastJitContext,
+        vm_ctx: &FastVmContext<'a>,
+        exclude_top_frame: bool,
+    ) -> Self {
         let mut raw_frames: Vec<&FastShadowFrame> = Vec::new();
         let mut cur = jit_ctx.shadow_frame_top;
         let cap = (ristretto_jit::fast::MAX_FAST_CALL_DEPTH as usize) + 64;
@@ -77,6 +92,9 @@ impl<'a> FastStackSyncGuard<'a> {
             cur = sf.prev;
         }
         raw_frames.reverse();
+        if exclude_top_frame {
+            raw_frames.pop();
+        }
 
         let mut entry_bci: Option<usize> = None;
         let mut extra_frames: Vec<(Arc<Class>, Arc<ristretto_classloader::Method>, usize)> =

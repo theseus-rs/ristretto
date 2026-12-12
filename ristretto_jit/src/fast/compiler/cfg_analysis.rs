@@ -203,6 +203,197 @@ impl BytecodeCfg {
         }
         Some(self.leaders[self.preds[bi][0]])
     }
+
+    /// Computes exact live JVM local variable types (`(slot, FastValueKind)`) at each requested
+    /// bytecode offset in `target_bcis` via forward dataflow over the CFG (including exception
+    /// edges). Handles `javac` local-slot reuse across disjoint loops and branches cleanly.
+    pub(super) fn compute_local_types_for_bcis(
+        &self,
+        instructions: &[Instruction],
+        exception_table: &[ExceptionTableEntry],
+        max_locals: usize,
+        param_slots: &[(usize, crate::control_flow_graph::StackType)],
+        target_bcis: &AHashSet<usize>,
+    ) -> AHashMap<usize, Vec<(u16, crate::fast::abi::FastValueKind)>> {
+        use crate::control_flow_graph::StackType;
+        use crate::fast::abi::FastValueKind;
+        use cranelift::prelude::types;
+        use std::collections::VecDeque;
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SlotType {
+            Bot,
+            Exact(FastValueKind),
+            Conflict,
+        }
+
+        impl SlotType {
+            #[inline]
+            fn join(self, other: Self) -> Self {
+                match (self, other) {
+                    (Self::Bot, x) | (x, Self::Bot) => x,
+                    (Self::Exact(a), Self::Exact(b)) if a == b => Self::Exact(a),
+                    _ => Self::Conflict,
+                }
+            }
+        }
+
+        fn apply_local_write(state: &mut [SlotType], ins: &Instruction) {
+            let write = match ins {
+                Instruction::Istore_0 => Some((0usize, FastValueKind::Int)),
+                Instruction::Istore_1 => Some((1, FastValueKind::Int)),
+                Instruction::Istore_2 => Some((2, FastValueKind::Int)),
+                Instruction::Istore_3 => Some((3, FastValueKind::Int)),
+                Instruction::Istore(i) | Instruction::Iinc(i, ..) => {
+                    Some((usize::from(*i), FastValueKind::Int))
+                }
+                Instruction::Istore_w(i) | Instruction::Iinc_w(i, ..) => {
+                    Some((usize::from(*i), FastValueKind::Int))
+                }
+                Instruction::Lstore_0 => Some((0, FastValueKind::Long)),
+                Instruction::Lstore_1 => Some((1, FastValueKind::Long)),
+                Instruction::Lstore_2 => Some((2, FastValueKind::Long)),
+                Instruction::Lstore_3 => Some((3, FastValueKind::Long)),
+                Instruction::Lstore(i) => Some((usize::from(*i), FastValueKind::Long)),
+                Instruction::Lstore_w(i) => Some((usize::from(*i), FastValueKind::Long)),
+                Instruction::Fstore_0 => Some((0, FastValueKind::Float)),
+                Instruction::Fstore_1 => Some((1, FastValueKind::Float)),
+                Instruction::Fstore_2 => Some((2, FastValueKind::Float)),
+                Instruction::Fstore_3 => Some((3, FastValueKind::Float)),
+                Instruction::Fstore(i) => Some((usize::from(*i), FastValueKind::Float)),
+                Instruction::Fstore_w(i) => Some((usize::from(*i), FastValueKind::Float)),
+                Instruction::Dstore_0 => Some((0, FastValueKind::Double)),
+                Instruction::Dstore_1 => Some((1, FastValueKind::Double)),
+                Instruction::Dstore_2 => Some((2, FastValueKind::Double)),
+                Instruction::Dstore_3 => Some((3, FastValueKind::Double)),
+                Instruction::Dstore(i) => Some((usize::from(*i), FastValueKind::Double)),
+                Instruction::Dstore_w(i) => Some((usize::from(*i), FastValueKind::Double)),
+                Instruction::Astore_0 => Some((0, FastValueKind::Object)),
+                Instruction::Astore_1 => Some((1, FastValueKind::Object)),
+                Instruction::Astore_2 => Some((2, FastValueKind::Object)),
+                Instruction::Astore_3 => Some((3, FastValueKind::Object)),
+                Instruction::Astore(i) => Some((usize::from(*i), FastValueKind::Object)),
+                Instruction::Astore_w(i) => Some((usize::from(*i), FastValueKind::Object)),
+                _ => None,
+            };
+            if let Some((idx, kind)) = write
+                && idx < state.len()
+            {
+                if idx > 0
+                    && matches!(
+                        state[idx - 1],
+                        SlotType::Exact(FastValueKind::Long | FastValueKind::Double)
+                    )
+                {
+                    state[idx - 1] = SlotType::Conflict;
+                }
+                state[idx] = SlotType::Exact(kind);
+                if matches!(kind, FastValueKind::Long | FastValueKind::Double)
+                    && idx + 1 < state.len()
+                {
+                    state[idx + 1] = SlotType::Conflict;
+                }
+            }
+        }
+
+        let mut out = AHashMap::default();
+        if target_bcis.is_empty() || self.leaders.is_empty() {
+            return out;
+        }
+        let n = self.leaders.len();
+        let pc_of_ins: Vec<usize> = Instruction::with_offsets(instructions)
+            .map(|(pc, _)| pc)
+            .collect();
+        let mut in_states: Vec<Vec<SlotType>> = vec![vec![SlotType::Bot; max_locals]; n];
+        let Some(&entry_bi) = self.leader_index.get(&0) else {
+            return out;
+        };
+        in_states[entry_bi].fill(SlotType::Conflict);
+        for &(slot, st) in param_slots {
+            if slot < max_locals {
+                let kind = match st {
+                    StackType::Reference => FastValueKind::Object,
+                    StackType::Primitive(types::I32) => FastValueKind::Int,
+                    StackType::Primitive(types::I64) => FastValueKind::Long,
+                    StackType::Primitive(types::F32) => FastValueKind::Float,
+                    StackType::Primitive(types::F64) => FastValueKind::Double,
+                    StackType::Primitive(_) => continue,
+                };
+                in_states[entry_bi][slot] = SlotType::Exact(kind);
+            }
+        }
+
+        let mut worklist = VecDeque::new();
+        let mut in_queue = vec![false; n];
+        worklist.push_back(entry_bi);
+        in_queue[entry_bi] = true;
+
+        let merge_into = |dst: &mut [SlotType], src: &[SlotType]| -> bool {
+            let mut changed = false;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                let joined = d.join(s);
+                if joined != *d {
+                    *d = joined;
+                    changed = true;
+                }
+            }
+            changed
+        };
+
+        while let Some(bi) = worklist.pop_front() {
+            in_queue[bi] = false;
+            let mut cur = in_states[bi].clone();
+            let (start_idx, end_idx) = self.block_ranges[bi];
+            for ins_idx in start_idx..end_idx {
+                if !exception_table.is_empty() {
+                    let pc_u16 = u16::try_from(pc_of_ins[ins_idx]).unwrap_or(u16::MAX);
+                    for entry in exception_table {
+                        if entry.range_pc.contains(&pc_u16)
+                            && let Some(&hbi) =
+                                self.leader_index.get(&usize::from(entry.handler_pc))
+                            && merge_into(&mut in_states[hbi], &cur)
+                            && !in_queue[hbi]
+                        {
+                            in_queue[hbi] = true;
+                            worklist.push_back(hbi);
+                        }
+                    }
+                }
+                apply_local_write(&mut cur, &instructions[ins_idx]);
+            }
+            for &succ_bi in &self.succs[bi] {
+                if merge_into(&mut in_states[succ_bi], &cur) && !in_queue[succ_bi] {
+                    in_queue[succ_bi] = true;
+                    worklist.push_back(succ_bi);
+                }
+            }
+        }
+
+        for bi in 0..n {
+            if in_states[bi].iter().all(|&s| s == SlotType::Bot) {
+                continue;
+            }
+            let mut cur = in_states[bi].clone();
+            let (start_idx, end_idx) = self.block_ranges[bi];
+            for ins_idx in start_idx..end_idx {
+                let bci = pc_of_ins[ins_idx];
+                if target_bcis.contains(&bci) {
+                    let mut live = Vec::new();
+                    for (slot, &st) in cur.iter().enumerate() {
+                        if let SlotType::Exact(kind) = st
+                            && let Ok(slot_u16) = u16::try_from(slot)
+                        {
+                            live.push((slot_u16, kind));
+                        }
+                    }
+                    out.insert(bci, live);
+                }
+                apply_local_write(&mut cur, &instructions[ins_idx]);
+            }
+        }
+
+        out
+    }
 }
 
 /// Loop upper-bound expression recognized in a counted-loop header.

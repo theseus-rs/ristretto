@@ -449,6 +449,23 @@ impl VM {
         self.compiler.as_ref()
     }
 
+    /// Returns a weak handle to this VM (used by background JIT workers without pinning teardown).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[must_use]
+    pub(crate) fn weak_self(&self) -> Weak<Self> {
+        self.vm.clone()
+    }
+
     /// Whether this VM can dispatch compiled methods on its current runtime.
     /// Unsupported methods can still execute through the interpreter.
     #[must_use]
