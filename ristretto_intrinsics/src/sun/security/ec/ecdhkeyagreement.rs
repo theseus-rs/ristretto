@@ -49,7 +49,7 @@ pub async fn derive_key<T: Thread + 'static>(
     Ok(Some(bytes_to_java_byte_array(
         vm.garbage_collector(),
         &secret,
-    )))
+    )?))
 }
 
 #[cfg(test)]
@@ -75,9 +75,9 @@ mod tests {
             let secret_ab = derive_key(
                 Arc::clone(&thread),
                 Parameters::new(vec![
-                    bytes_to_java_byte_array(gc, &s_a),
-                    bytes_to_java_byte_array(gc, &w_b),
-                    bytes_to_java_byte_array(gc, oid),
+                    bytes_to_java_byte_array(gc, &s_a)?,
+                    bytes_to_java_byte_array(gc, &w_b)?,
+                    bytes_to_java_byte_array(gc, oid)?,
                 ]),
             )
             .await?
@@ -85,9 +85,9 @@ mod tests {
             let secret_ba = derive_key(
                 Arc::clone(&thread),
                 Parameters::new(vec![
-                    bytes_to_java_byte_array(gc, &s_b),
-                    bytes_to_java_byte_array(gc, &w_a),
-                    bytes_to_java_byte_array(gc, oid),
+                    bytes_to_java_byte_array(gc, &s_b)?,
+                    bytes_to_java_byte_array(gc, &w_a)?,
+                    bytes_to_java_byte_array(gc, oid)?,
                 ]),
             )
             .await?

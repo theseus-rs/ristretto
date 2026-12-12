@@ -1,12 +1,14 @@
 //! Per-instruction linkage results for invokedynamic (JVMS §5.4.3.6).
 use crate::{Error, JavaError, Result, Thread};
+use ahash::AHashSet;
 use dashmap::DashMap;
 use ristretto_classfile::{CONSTRUCTOR_NAME, JavaString};
-use ristretto_classloader::{Class, ClassValueSlot, Method, Object, Value};
+use ristretto_classloader::{Class, ClassHeapValue, Method, Object, Value};
 use ristretto_gc::ObjectHeader;
 use ristretto_types::Assignable;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Unique identifier for an invokedynamic call site
@@ -62,7 +64,7 @@ impl Hash for CallSiteKey {
 #[derive(Debug)]
 struct LinkageFailure {
     class_name: JavaString,
-    message: ClassValueSlot,
+    message: ClassHeapValue,
 }
 
 impl LinkageFailure {
@@ -100,69 +102,17 @@ impl LinkageFailure {
     }
 }
 
-type SiteEntry = OnceLock<Result<ClassValueSlot, LinkageFailure>>;
+type SiteEntry = OnceLock<Result<ClassHeapValue, LinkageFailure>>;
 
 #[derive(Debug, Default)]
 pub struct CallSiteCache {
     states: DashMap<CallSiteKey, Arc<SiteEntry>>,
+    unloadable_count: AtomicUsize,
 }
 
 impl CallSiteCache {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Visits weak call-site and linkage-failure objects for unloadable caller classes on Young GC.
-    pub(crate) fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
-        for entry in &self.states {
-            if !entry.key().class.is_unloadable() {
-                continue;
-            }
-            if let Some(result) = entry.value().get() {
-                let hdr = match result {
-                    Ok(slot) => slot.weak_header_raw(),
-                    Err(failure) => failure.message.weak_header_raw(),
-                };
-                if !hdr.is_null() {
-                    visitor(hdr);
-                }
-            }
-        }
-    }
-
-    /// Conditionally traces weak call-site values when their caller class's defining loader is marked.
-    pub(crate) fn trace_full_conditional(
-        &self,
-        is_marked: &dyn Fn(*mut ObjectHeader) -> bool,
-        mark: &mut dyn FnMut(*mut ObjectHeader),
-    ) -> bool {
-        let mut marked_any = false;
-        for entry in &self.states {
-            let Some(loader_hdr) = entry.key().class.defining_loader_header_raw() else {
-                continue;
-            };
-            if !is_marked(loader_hdr) {
-                continue;
-            }
-            if let Some(result) = entry.value().get() {
-                let hdr = match result {
-                    Ok(slot) => slot.weak_header_raw(),
-                    Err(failure) => failure.message.weak_header_raw(),
-                };
-                if !hdr.is_null() && !is_marked(hdr) {
-                    mark(hdr);
-                    marked_any = true;
-                }
-            }
-        }
-        marked_any
-    }
-
-    /// Removes call sites belonging to unloaded custom-loader classes.
-    pub(crate) fn prune_unloaded(&self, is_live: &dyn Fn(*mut ObjectHeader) -> bool) {
-        self.states.retain(|key, _| {
-            !key.class.is_unloaded() && key.class.defining_loader_header_raw().is_none_or(is_live)
-        });
     }
 
     /// Publish a single outcome. Bootstrap code can re-enter the same instruction or
@@ -177,13 +127,21 @@ impl CallSiteCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Value>>,
     {
-        let weak = key.class.is_unloadable();
-        let entry = self.states.entry(key).or_default().clone();
+        let unrooted = key.class.is_unloadable();
+        let entry = match self.states.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => occ.get().clone(),
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                if unrooted {
+                    self.unloadable_count.fetch_add(1, Ordering::Release);
+                }
+                vac.insert(Arc::default()).clone()
+            }
+        };
         if entry.get().is_none() {
             match resolver().await {
                 Ok(site) => {
-                    let slot = ClassValueSlot::from_value(site, weak);
-                    let _ = entry.set(Ok(slot));
+                    let stored = ClassHeapValue::from_value(unrooted, site);
+                    let _ = entry.set(Ok(stored));
                 }
                 Err(error) => {
                     let throwable =
@@ -198,10 +156,11 @@ impl CallSiteCache {
                         return Err(Error::Throwable(throwable));
                     }
                     let message = throwable.as_object_ref()?.value("detailMessage")?;
+                    let stored_message = ClassHeapValue::from_value(unrooted, message);
                     if entry
                         .set(Err(LinkageFailure {
                             class_name: class.java_name().to_owned(),
-                            message: ClassValueSlot::from_value(message, weak),
+                            message: stored_message,
                         }))
                         .is_ok()
                     {
@@ -218,14 +177,80 @@ impl CallSiteCache {
             .get()
             .ok_or_else(|| Error::InternalError("Missing invokedynamic linkage result".into()))?
         {
-            Ok(site) => Ok(site.to_value().unwrap_or(Value::Object(None))),
+            Ok(site) => site
+                .to_value()
+                .ok_or_else(|| Error::InternalError("Collected invokedynamic call site".into())),
             Err(error) => error.replay(thread).await,
+        }
+    }
+
+    fn visit_entry(entry: &SiteEntry, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+        if let Some(outcome) = entry.get() {
+            let hdr = match outcome {
+                Ok(site) => site.raw_header(),
+                Err(failure) => failure.message.raw_header(),
+            };
+            if !hdr.is_null() {
+                visit(hdr);
+            }
+        }
+    }
+
+    /// Traces all unrooted `CallSite` entries owned by unloadable classes during Young GC.
+    pub(crate) fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+        if self.unloadable_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for entry in &self.states {
+            if entry.key().class.is_unloadable() {
+                Self::visit_entry(entry.value(), visit);
+            }
+        }
+    }
+
+    /// Traces all unrooted `CallSite` entries owned by `class_ptr` during Full GC marking.
+    pub(crate) fn trace_for_class(
+        &self,
+        class_ptr: usize,
+        visit: &mut dyn FnMut(*mut ObjectHeader),
+    ) {
+        if self.unloadable_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        for entry in &self.states {
+            if Arc::as_ptr(&entry.key().class) as usize == class_ptr {
+                Self::visit_entry(entry.value(), visit);
+            }
+        }
+    }
+
+    /// Removes all cached call sites belonging to unloaded classes.
+    pub(crate) fn prune_unloaded_classes(&self, unloaded_class_ptrs: &AHashSet<usize>) {
+        if self.unloadable_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut removed_unloadable = 0usize;
+        self.states.retain(|key, _| {
+            let class_ptr = Arc::as_ptr(&key.class) as usize;
+            if unloaded_class_ptrs.contains(&class_ptr) {
+                if key.class.is_unloadable() {
+                    removed_unloadable += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if removed_unloadable > 0 {
+            self.unloadable_count
+                .fetch_sub(removed_unloadable, Ordering::Release);
         }
     }
 
     /// Clear all cached call sites
     pub fn clear(&self) {
         self.states.clear();
+        self.unloadable_count.store(0, Ordering::Release);
     }
 
     /// Get the number of cached call sites
@@ -367,11 +392,7 @@ mod tests {
         let (vm, thread) = crate::test::thread().await?;
         let object_class = thread.class("java/lang/Object").await?;
         let method = object_class.try_get_method("<init>", "()V")?;
-        let loader_obj = thread
-            .object("java/lang/Object", "", &[] as &[Value])
-            .await?;
         let loader = ClassLoader::new_custom("custom-callsite-loader", ClassPath::from(&[""]));
-        loader.set_object(Some(loader_obj.clone())).await;
 
         let mut constant_pool = ristretto_classfile::ConstantPool::new();
         let this_class = constant_pool.add_class("UnloadableCaller")?;
@@ -384,18 +405,23 @@ mod tests {
             },
         )?;
         assert!(unloadable_class.is_unloadable());
-        let loader_hdr = unloadable_class
-            .defining_loader_header_raw()
-            .expect("custom loader header");
+        let class_ptr = Arc::as_ptr(&unloadable_class) as usize;
 
         let cache = CallSiteCache::new();
-        // Also populate a non-unloadable entry to exercise the skip branch.
+        // Empty fast-path checks.
+        let mut visited = Vec::new();
+        cache.trace_all_for_young(&mut |h| visited.push(h));
+        cache.trace_for_class(class_ptr, &mut |h| visited.push(h));
+        cache.prune_unloaded_classes(&AHashSet::from_iter([class_ptr]));
+        assert_eq!(visited, Vec::new());
+
+        // Non-unloadable entry.
         let non_unloadable_key = CallSiteKey::new(test_class()?, method.clone(), 1);
         cache
             .resolve_with_cache(&thread, non_unloadable_key, || async { Ok(Value::Int(7)) })
             .await?;
 
-        // Populate an Ok object call site on the unloadable class.
+        // Ok object entry on unloadable class.
         let site_obj = thread
             .object("java/lang/Object", "", &[] as &[Value])
             .await?;
@@ -404,7 +430,7 @@ mod tests {
             .resolve_with_cache(&thread, ok_key, || async { Ok(site_obj.clone()) })
             .await?;
 
-        // Populate a LinkageError failure entry with a non-null detailMessage on the unloadable class.
+        // Linkage failure entry on unloadable class.
         let err_key = CallSiteKey::new(unloadable_class.clone(), method, 3);
         let err_res = cache
             .resolve_with_cache(&thread, err_key.clone(), || async {
@@ -412,7 +438,6 @@ mod tests {
             })
             .await;
         assert!(err_res.is_err());
-        // Replay cached linkage failure.
         let replay_res = cache
             .resolve_with_cache(&thread, err_key, || async {
                 panic!("should replay cached linkage failure")
@@ -420,29 +445,19 @@ mod tests {
             .await;
         assert!(replay_res.is_err());
 
-        // Exercise visit_young_roots.
-        let mut young_visited = Vec::new();
-        cache.visit_young_roots(&mut |hdr| young_visited.push(hdr));
-        assert_eq!(young_visited.len(), 2);
+        // Trace young + trace_for_class.
+        cache.trace_all_for_young(&mut |h| visited.push(h));
+        assert_eq!(visited.len(), 2);
+        visited.clear();
+        cache.trace_for_class(class_ptr, &mut |h| visited.push(h));
+        assert_eq!(visited.len(), 2);
 
-        // Exercise trace_full_conditional when loader is NOT marked -> nothing marked.
-        let mut full_marked = Vec::new();
-        assert!(!cache.trace_full_conditional(&|_| false, &mut |hdr| full_marked.push(hdr)));
-        assert_eq!(full_marked, Vec::new());
-
-        // Exercise trace_full_conditional when loader IS marked -> both site and message marked.
-        assert!(
-            cache
-                .trace_full_conditional(&|hdr| hdr == loader_hdr, &mut |hdr| full_marked.push(hdr))
-        );
-        assert_eq!(full_marked.len(), 2);
-
-        // Exercise prune_unloaded when loader is live vs dead.
-        cache.prune_unloaded(&|hdr| hdr == loader_hdr);
-        assert_eq!(cache.len(), 3);
-        cache.prune_unloaded(&|_| false);
+        // Prune unloaded class.
+        let mut unloaded = AHashSet::new();
+        unloaded.insert(class_ptr);
+        cache.prune_unloaded_classes(&unloaded);
         assert_eq!(cache.len(), 1);
-        let _ = (vm, loader, loader_obj, site_obj);
+        let _ = (vm, loader, site_obj);
         Ok(())
     }
 }

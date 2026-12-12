@@ -234,7 +234,8 @@ async fn attach_foreign_java_thread<T: Thread + 'static>(
             ristretto_types::JavaObject::to_object(&format!("ForeignUpcallThread-{tid}"), thread)
                 .await?;
         let _ = java_thread.set_value("name", name);
-        let java_thread_val = Value::from_object(vm.garbage_collector(), java_thread);
+        let java_thread_val =
+            Value::try_from_object_async(vm.garbage_collector(), java_thread).await?;
         thread.set_java_object(java_thread_val).await;
     }
     Ok(())

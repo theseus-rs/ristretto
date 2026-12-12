@@ -53,10 +53,9 @@ pub(crate) fn read_java_bytes(array: &GcObject) -> Result<Vec<u8>> {
 }
 
 /// Allocates a Java `byte[]` from unsigned Rust bytes.
-#[must_use]
-pub(crate) fn bytes_to_java_byte_array(gc: &Arc<GarbageCollector>, bytes: &[u8]) -> Value {
+pub(crate) fn bytes_to_java_byte_array(gc: &Arc<GarbageCollector>, bytes: &[u8]) -> Result<Value> {
     let signed: Vec<i8> = bytes.iter().map(|&b| b.cast_signed()).collect();
-    Value::new_object(gc, Reference::from(signed))
+    Ok(Value::try_new_object(gc, Reference::from(signed))?)
 }
 
 /// Throws a Java `java.security.InvalidAlgorithmParameterException`.

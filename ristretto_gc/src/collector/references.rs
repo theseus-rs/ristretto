@@ -131,28 +131,19 @@ impl GarbageCollector {
         cycle_id: u64,
     ) -> Option<MutexGuard<'_, ()>> {
         loop {
-            let epoch_before = self.resurrection_epoch.load(Ordering::Acquire);
             if !self.drain_mark_queue(kind, cycle_id, true) {
                 return None;
             }
-            if kind == CollectionKind::Full
-                && !self.drain_full_conditional_hooks(kind, cycle_id, true)
-            {
+            if !self.drain_class_unloading_fixpoint(kind, cycle_id, true) {
                 return None;
             }
             let ref_guard = lock(&self.reference_lock);
-            let epoch_after = self.resurrection_epoch.load(Ordering::Acquire);
-            if epoch_after != epoch_before
-                && kind == CollectionKind::Full
-                && self.has_reachability_hooks.load(Ordering::Acquire)
-            {
-                drop(ref_guard);
-                continue;
-            }
             // Non-blocking drain (`force_complete = false`) traces all newly shaded referents
-            // and their transitive children under `reference_lock` without ever blocking on a
-            // mutator's `cell::RwLock` guard.
-            if self.drain_mark_queue(kind, cycle_id, false) {
+            // and their transitive children (including newly reachable custom loaders/classes)
+            // under `reference_lock` without ever blocking on a mutator's `cell::RwLock` guard.
+            if self.drain_mark_queue(kind, cycle_id, false)
+                && self.drain_class_unloading_fixpoint(kind, cycle_id, false)
+            {
                 return Some(ref_guard);
             }
             drop(ref_guard);
@@ -318,9 +309,7 @@ impl GarbageCollector {
 
         if final_marked_any {
             let _ = self.drain_mark_queue(kind, cycle_id, true);
-            if kind == CollectionKind::Full {
-                let _ = self.drain_full_conditional_hooks(kind, cycle_id, true);
-            }
+            let _ = self.drain_class_unloading_fixpoint(kind, cycle_id, true);
         }
 
         // Scope 2: Re-acquire `reference_lock` with `mark_queue` drained under the lock before
@@ -442,9 +431,7 @@ impl GarbageCollector {
         }
         if phantom_retained_any {
             let _ = self.drain_mark_queue(kind, cycle_id, true);
-            if kind == CollectionKind::Full {
-                let _ = self.drain_full_conditional_hooks(kind, cycle_id, true);
-            }
+            let _ = self.drain_class_unloading_fixpoint(kind, cycle_id, true);
         }
 
         if woke_waiters {
@@ -455,16 +442,21 @@ impl GarbageCollector {
         }
 
         // Close mark-barrier admission and finish draining every admitted barrier's transitive
-        // closure BEFORE pruning `flat_refs`, `foreign_slots`, and unloaded class loaders, so no
-        // late-shaded surviving object can ever be pruned from tracking tables before Sweep.
+        // closure BEFORE pruning `flat_refs`, `foreign_slots`, and classifying unreachable
+        // unloadable classes/loaders so no late-shaded surviving object can ever be unloaded.
         if !self.close_mark_barriers(kind, cycle_id) {
             return;
         }
-        if kind == CollectionKind::Full && self.has_reachability_hooks.load(Ordering::Acquire) {
-            let _ = self.drain_full_conditional_hooks(kind, cycle_id, true);
+
+        if kind == CollectionKind::Full && self.has_class_unloading_hooks.load(Ordering::Acquire) {
+            let hooks: Vec<Arc<dyn super::ClassUnloadingHook>> = self
+                .class_unloading_hooks
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let is_live = |hdr: *mut ObjectHeader| self.is_live_for_cycle(hdr, kind, cycle_id);
-            for hook in self.snapshot_reachability_hooks() {
-                hook.on_full_unload(&is_live);
+            for hook in hooks {
+                hook.on_full_mark_complete(cycle_id, &is_live);
             }
         }
 

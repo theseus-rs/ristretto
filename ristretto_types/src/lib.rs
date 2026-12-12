@@ -46,7 +46,7 @@ pub use agent::{
 };
 pub use assertions::AssertionConfiguration;
 pub use assignable::Assignable;
-pub use class_registry::{ClassRegistry, VmExitState};
+pub use class_registry::{ClassRegistry, PendingUnload, VmExitState};
 pub use error::{Error, Result};
 pub use frame::Frame;
 pub use instrumentation::{

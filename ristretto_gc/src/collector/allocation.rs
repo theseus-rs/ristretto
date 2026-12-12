@@ -129,6 +129,10 @@ impl GarbageCollector {
         .flatten();
         if alloc.is_none() {
             self.release_managed_bytes(aligned);
+        } else if self.satb_active.load(Ordering::Relaxed) != 0
+            && self.active_kind.load(Ordering::Relaxed) != 0
+        {
+            self.shade_type_mirror_if_unloadable(type_id);
         }
         alloc
     }
@@ -252,6 +256,11 @@ impl GarbageCollector {
                 self.old_gen_bytes.fetch_add(aligned, Ordering::Relaxed);
             }
             self.live_objects.fetch_add(1, Ordering::Relaxed);
+            if self.satb_active.load(Ordering::Relaxed) != 0
+                && self.active_kind.load(Ordering::Relaxed) != 0
+            {
+                self.shade_type_mirror_if_unloadable(type_id);
+            }
             (header, root_slot)
         };
 
@@ -431,6 +440,12 @@ impl GarbageCollector {
         };
         self.live_objects.fetch_add(1, Ordering::Relaxed);
         self.old_gen_bytes.fetch_add(aligned, Ordering::Relaxed);
+        drop(old);
+        if self.satb_active.load(Ordering::Relaxed) != 0
+            && self.active_kind.load(Ordering::Relaxed) != 0
+        {
+            self.shade_type_mirror_if_unloadable(type_id);
+        }
         Some((header, root_slot))
     }
 

@@ -653,3 +653,117 @@ fn validates_versions_and_jvm_identity() -> Result<()> {
     assert!(skip_reason(JAVA_25.java(), "jni", true).is_some());
     Ok(())
 }
+
+#[test]
+fn oom_stack_trace_reflection_and_string_do_not_panic() -> Result<()> {
+    use ristretto_classloader::{JAVA_25_VERSION, Value};
+    use ristretto_gc::{Gc, Trace};
+    use ristretto_vm::{ClassPath, ConfigurationBuilder, JavaObject, Thread, VM};
+    use std::sync::Arc;
+
+    struct LiveBytes(Vec<u8>);
+    // SAFETY: this test fixture contains no outgoing GC references.
+    #[expect(unsafe_code, reason = "Trace requires an explicit ownership contract")]
+    unsafe impl Trace for LiveBytes {
+        fn trace(&self, _: &ristretto_gc::GarbageCollector) {}
+        fn external_size(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let source = root.join("tests/fixtures/gc_oom");
+    let output = root.join("../target/gc-oom-harness");
+    let home = java::home(JAVA_25_VERSION)?;
+    let compile = java::compile_sources(
+        &home,
+        &source,
+        &output,
+        &[source.join("OomSafetyTest.java")],
+        &[],
+        Some("8"),
+        false,
+        Duration::from_secs(30),
+    )?;
+    assert!(
+        compile.success(),
+        "javac failed for OomSafetyTest.java: {}",
+        compile.stderr
+    );
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let limit = 16 * 1024 * 1024;
+            let gc = ristretto_gc::GarbageCollector::with_config(
+                ristretto_gc::Configuration::builder()
+                    .threads(4)
+                    .max_heap_bytes(limit)
+                    .allocation_threshold(1024 * 1024)
+                    .build(),
+            );
+            let config = ConfigurationBuilder::new()
+                .java_version(JAVA_25_VERSION)
+                .class_path(ClassPath::from(std::slice::from_ref(&output)))
+                .garbage_collector(gc.clone())
+                .build()?;
+            let vm = VM::new(config).await?;
+
+            // 1. End-to-end Java OOM test exercising getStackTrace(), toString(), reflection,
+            //    and String.intern() right at the heap limit without panicking Rust.
+            assert!(
+                vm.try_invoke("OomSafetyTest", "exerciseOomPaths()Z", &[] as &[Value])
+                    .await?
+                    .as_bool()?,
+                "OomSafetyTest.exerciseOomPaths() failed"
+            );
+
+            // 2. Deterministic zero-slack OOM test directly against Throwable.getStackTrace()
+            //    and String conversion while the managed heap is pinned right at max_heap_bytes.
+            let thread = Thread::new(&Arc::downgrade(&vm), 1_000_002);
+            let throwable = thread
+                .object("java/lang/RuntimeException", "", &[] as &[Value])
+                .await?;
+            // Ensure StackTraceElement class is already loaded before pinning heap to limit.
+            let _ = thread.class("java/lang/StackTraceElement").await?;
+            gc.collect_full_async().await?;
+            gc.collect_full_async().await?;
+
+            let overhead = Gc::allocation_size(&LiveBytes(Vec::new()))?;
+            let remaining = limit.saturating_sub(gc.managed_bytes()).saturating_sub(overhead);
+            let ballast = Gc::try_new_async(&gc, LiveBytes(vec![1u8; remaining])).await?;
+
+            let trace_result = thread
+                .try_invoke(
+                    "java/lang/Throwable",
+                    "getStackTrace()[Ljava/lang/StackTraceElement;",
+                    std::slice::from_ref(&throwable),
+                )
+                .await;
+            assert!(
+                is_oom_error(&trace_result),
+                "expected OutOfMemoryError from getStackTrace() at exact heap limit, got {trace_result:?}"
+            );
+
+            let string_result = "oom-direct-string-probe".to_object(&thread).await;
+            assert!(
+                is_oom_error(&string_result),
+                "expected OutOfMemoryError from String allocation at exact heap limit, got {string_result:?}"
+            );
+
+            assert!(ballast.0.iter().all(|&byte| byte == 1));
+            drop(ballast);
+            Ok(())
+        })
+}
+
+fn is_oom_error(result: &Result<ristretto_classloader::Value>) -> bool {
+    match result {
+        Err(ristretto_vm::Error::JavaError(ristretto_vm::JavaError::OutOfMemoryError(_))) => true,
+        Err(ristretto_vm::Error::Throwable(value)) => value
+            .as_object_ref()
+            .is_ok_and(|obj| obj.class().name() == "java/lang/OutOfMemoryError"),
+        _ => false,
+    }
+}

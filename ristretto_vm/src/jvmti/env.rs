@@ -1282,7 +1282,7 @@ pub(crate) async fn collect_loaded_classes(vm: &VM) -> Vec<Arc<Class>> {
 
     // Walk custom Java class loaders and canonical class mirrors.
     if let Ok(registry) = ristretto_types::ClassRegistry::for_vm(vm) {
-        for loader in registry.all_loaders().await {
+        for loader in registry.all_loaders() {
             for class in loader.loaded_classes().await {
                 push_unique(class);
             }

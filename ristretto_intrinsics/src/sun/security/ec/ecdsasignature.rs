@@ -53,7 +53,7 @@ pub async fn sign_digest<T: Thread + 'static>(
     Ok(Some(bytes_to_java_byte_array(
         vm.garbage_collector(),
         &signature,
-    )))
+    )?))
 }
 
 #[intrinsic_method(
@@ -119,10 +119,10 @@ mod tests {
                 let sig_val = sign_digest(
                     Arc::clone(&thread),
                     Parameters::new(vec![
-                        bytes_to_java_byte_array(gc, &digest),
-                        bytes_to_java_byte_array(gc, &s_signed),
-                        bytes_to_java_byte_array(gc, oid),
-                        bytes_to_java_byte_array(gc, &[0x11u8; 140]),
+                        bytes_to_java_byte_array(gc, &digest)?,
+                        bytes_to_java_byte_array(gc, &s_signed)?,
+                        bytes_to_java_byte_array(gc, oid)?,
+                        bytes_to_java_byte_array(gc, &[0x11u8; 140])?,
                         Value::Int(1),
                     ]),
                 )
@@ -134,9 +134,9 @@ mod tests {
                     Arc::clone(&thread),
                     Parameters::new(vec![
                         sig_val.clone(),
-                        bytes_to_java_byte_array(gc, &digest),
-                        bytes_to_java_byte_array(gc, &w_bytes),
-                        bytes_to_java_byte_array(gc, oid),
+                        bytes_to_java_byte_array(gc, &digest)?,
+                        bytes_to_java_byte_array(gc, &w_bytes)?,
+                        bytes_to_java_byte_array(gc, oid)?,
                     ]),
                 )
                 .await?;
@@ -151,9 +151,9 @@ mod tests {
                     Arc::clone(&thread),
                     Parameters::new(vec![
                         sig_val,
-                        bytes_to_java_byte_array(gc, &bad_digest),
-                        bytes_to_java_byte_array(gc, &w_bytes),
-                        bytes_to_java_byte_array(gc, oid),
+                        bytes_to_java_byte_array(gc, &bad_digest)?,
+                        bytes_to_java_byte_array(gc, &w_bytes)?,
+                        bytes_to_java_byte_array(gc, oid)?,
                     ]),
                 )
                 .await?;

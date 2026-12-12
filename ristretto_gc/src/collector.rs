@@ -31,7 +31,7 @@ mod worklist;
 mod tests;
 
 pub use types::{
-    CollectionKind, GcReachabilityHook, HeapOwner, SchedulingStatistics, Trace, TraceProgress,
+    ClassUnloadingHook, CollectionKind, HeapOwner, SchedulingStatistics, Trace, TraceProgress,
 };
 pub use verify::HeapVerificationReport;
 use worklist::{ChunkWork, MarkWorkPool};
@@ -424,14 +424,12 @@ pub struct GarbageCollector {
     has_handle_reclaim_hooks: AtomicBool,
     /// Callbacks invoked during sweep whenever a handle-registered object is reclaimed.
     handle_reclaim_hooks: RwLock<Vec<HandleReclaimHook>>,
+    /// Fast flag indicating at least one class-unloading hook is registered.
+    has_class_unloading_hooks: AtomicBool,
+    /// VM hooks participating in conditional class/loader tracing and post-sweep unloading.
+    class_unloading_hooks: RwLock<Vec<Arc<dyn ClassUnloadingHook>>>,
     /// Registered VM heap owners released on shutdown, deduplicated by pointer address.
     heap_owners: Mutex<HashMap<usize, Weak<dyn HeapOwner>>>,
-    /// Fast flag indicating at least one reachability/unloading hook is registered.
-    has_reachability_hooks: AtomicBool,
-    /// Weakly held VM reachability/unloading hooks (e.g., JLS §12.7 class-loader tracing).
-    reachability_hooks: RwLock<Vec<Weak<dyn GcReachabilityHook>>>,
-    /// Monotonic counter incremented when a mutator resurrects an object via weak/referent barriers.
-    resurrection_epoch: AtomicU64,
     /// Aggregate statistics updated at cycle boundaries.
     stats: Mutex<Statistics>,
     /// Optional diagnostic counters and end-to-end latency histograms.
@@ -565,10 +563,9 @@ impl GarbageCollector {
             handle_index: RwLock::new(HashMap::new()),
             has_handle_reclaim_hooks: AtomicBool::new(false),
             handle_reclaim_hooks: RwLock::new(Vec::new()),
+            has_class_unloading_hooks: AtomicBool::new(false),
+            class_unloading_hooks: RwLock::new(Vec::new()),
             heap_owners: Mutex::new(HashMap::new()),
-            has_reachability_hooks: AtomicBool::new(false),
-            reachability_hooks: RwLock::new(Vec::new()),
-            resurrection_epoch: AtomicU64::new(0),
             stats: Mutex::new(Statistics::default()),
             diagnostics: Arc::new(Counters::default()),
             recent_cycles: Mutex::new(CycleSummaryRing::new()),
@@ -637,15 +634,22 @@ impl GarbageCollector {
         self.types.register(descriptor)
     }
 
-    /// Registers a flat JVM class/array layout descriptor with an optional `keep_alive_header`
-    /// marked whenever an instance or array of this type is visited during a Full collection.
-    pub fn register_type_with_keep_alive(
+    /// Associates unloadable class mirror headers with `type_id` so live instances/arrays
+    /// keep their defining `Class` mirror reachable during Full GC marking.
+    pub fn set_type_unloadable_mirrors(
         &self,
-        descriptor: TypeDescriptor,
-        keep_alive_header: crate::header::HeapRef,
-    ) -> u32 {
+        type_id: u32,
+        mirror: *mut ObjectHeader,
+        base_mirror: *mut ObjectHeader,
+    ) {
         self.types
-            .register_with_keep_alive(descriptor, keep_alive_header)
+            .set_unloadable_mirrors(type_id, mirror, base_mirror);
+    }
+
+    /// Unregisters and recycles a dynamic `TypeTable` slot after Full GC sweep guarantees no
+    /// live heap object or inline cache still references `type_id`.
+    pub fn unregister_type(&self, type_id: u32) -> bool {
+        self.types.unregister(type_id)
     }
 
     /// Returns the zero-STW [`HandshakeCoordinator`].
@@ -985,43 +989,15 @@ impl GarbageCollector {
         self.has_handle_reclaim_hooks.store(true, Ordering::Release);
     }
 
-    /// Registers a weakly held VM reachability/unloading hook (deduplicated by `Arc` address).
-    pub fn register_reachability_hook<T: GcReachabilityHook + 'static>(&self, hook: &Arc<T>) {
-        let ptr = Arc::as_ptr(hook).cast::<()>();
-        let mut hooks = self
-            .reachability_hooks
+    /// Registers a VM class-unloading hook participating in Young root scanning, Full GC
+    /// conditional reachability fixpoint marking, and post-sweep reclamation.
+    pub fn register_class_unloading_hook(&self, hook: Arc<dyn ClassUnloadingHook>) {
+        self.class_unloading_hooks
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut exists = false;
-        hooks.retain(|weak| {
-            if let Some(existing) = weak.upgrade() {
-                if std::ptr::eq(Arc::as_ptr(&existing).cast::<()>(), ptr) {
-                    exists = true;
-                }
-                true
-            } else {
-                false
-            }
-        });
-        if !exists {
-            let weak: Weak<dyn GcReachabilityHook> =
-                Arc::downgrade(hook) as Weak<dyn GcReachabilityHook>;
-            hooks.push(weak);
-        }
-        self.has_reachability_hooks
-            .store(!hooks.is_empty(), Ordering::Release);
-    }
-
-    pub(super) fn snapshot_reachability_hooks(&self) -> Vec<Arc<dyn GcReachabilityHook>> {
-        if !self.has_reachability_hooks.load(Ordering::Acquire) {
-            return Vec::new();
-        }
-        self.reachability_hooks
-            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect()
+            .push(hook);
+        self.has_class_unloading_hooks
+            .store(true, Ordering::Release);
     }
 
     /// Registers a VM metadata owner whose roots will be released during shutdown.
@@ -1040,14 +1016,6 @@ impl GarbageCollector {
 
     /// Releases all registered VM heap-owner roots (called during VM shutdown).
     pub fn release_vm_roots(&self) {
-        {
-            let mut hooks = self
-                .reachability_hooks
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            hooks.clear();
-            self.has_reachability_hooks.store(false, Ordering::Release);
-        }
         let owners: Vec<Arc<dyn HeapOwner>> = {
             let mut guard = lock(&self.heap_owners);
             guard

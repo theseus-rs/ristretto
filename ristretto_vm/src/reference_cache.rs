@@ -17,12 +17,10 @@ pub(crate) struct ClassReferences<T> {
 }
 
 impl<T> ClassReferences<T> {
-    #[inline]
     pub(crate) fn class(&self) -> &Arc<Class> {
         &self.class
     }
 
-    #[inline]
     pub(crate) fn entries(&self) -> &[T] {
         &self.entries
     }
@@ -96,39 +94,35 @@ impl<T: Default> ReferenceCache<T> {
             .clone()
     }
 
-    /// Visits every cached class table synchronously (safe inside GC reachability hooks).
-    pub(crate) fn for_each_table(&self, mut f: impl FnMut(&ClassReferences<T>)) {
-        for entry in &self.classes {
-            f(entry.value());
-        }
-    }
-
-    /// Invalidates and removes entries belonging to classes whose custom defining loader unloaded.
-    pub(crate) fn retain_live_classes(
-        &self,
-        is_live: &dyn Fn(*mut ristretto_gc::ObjectHeader) -> bool,
-    ) {
-        self.classes.retain(|_, table| {
-            let dead = table.class.is_unloaded()
-                || table
-                    .class
-                    .defining_loader_header_raw()
-                    .is_some_and(|hdr| !is_live(hdr));
-            if dead {
-                table.invalidate();
-                false
-            } else {
-                true
-            }
-        });
-    }
-
     /// Invalidate all existing tables and remove them so subsequent lookups re-resolve cleanly.
     pub(crate) fn clear(&self) {
         for entry in &self.classes {
             entry.value().invalidate();
         }
         self.classes.clear();
+    }
+
+    /// Visits every cached table whose caller class satisfies `filter`.
+    pub(crate) fn for_each_table(&self, mut f: impl FnMut(usize, &ClassReferences<T>)) {
+        for entry in &self.classes {
+            f(entry.key().0, entry.value());
+        }
+    }
+
+    /// Retains tables for which `keep(class_ptr, table)` returns `true`, invalidating and
+    /// removing all others (used during post-sweep class unloading).
+    pub(crate) fn retain_with_invalidation(
+        &self,
+        mut keep: impl FnMut(usize, &ClassReferences<T>) -> bool,
+    ) {
+        self.classes.retain(|&(class_ptr, _), table| {
+            if keep(class_ptr, table) {
+                true
+            } else {
+                table.invalidate();
+                false
+            }
+        });
     }
 
     #[cfg(test)]

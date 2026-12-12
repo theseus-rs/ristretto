@@ -108,7 +108,7 @@ pub fn tesselate_fill_native<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     if point_array_val.is_null() || ops_val.is_null() || op_cnt <= 0 {
-        let empty = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32; 5]));
+        let empty = Value::try_new_object(vm.garbage_collector(), Reference::from(vec![0i32; 5]))?;
         return Ok(Some(empty));
     }
 
@@ -125,7 +125,7 @@ pub fn tesselate_fill_native<T: Thread + 'static>(
     feed_jules_ops(&mut iter, &points, &ops, count);
 
     let traps = spans_to_trapezoids(&mut iter);
-    let arr = Value::new_object(vm.garbage_collector(), Reference::from(traps));
+    let arr = Value::try_new_object(vm.garbage_collector(), Reference::from(traps))?;
     Ok(Some(arr))
 }
 
@@ -163,7 +163,7 @@ pub fn tesselate_stroke_native<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     if point_array_val.is_null() || ops_val.is_null() || op_cnt <= 0 {
-        let empty = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32; 5]));
+        let empty = Value::try_new_object(vm.garbage_collector(), Reference::from(vec![0i32; 5]))?;
         return Ok(Some(empty));
     }
 
@@ -202,7 +202,7 @@ pub fn tesselate_stroke_native<T: Thread + 'static>(
     iter.path_done();
 
     let traps = spans_to_trapezoids(&mut iter);
-    let arr = Value::new_object(vm.garbage_collector(), Reference::from(traps));
+    let arr = Value::try_new_object(vm.garbage_collector(), Reference::from(traps))?;
     Ok(Some(arr))
 }
 

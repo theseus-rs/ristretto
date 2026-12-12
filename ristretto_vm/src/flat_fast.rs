@@ -11,6 +11,7 @@
 use crate::Result;
 use crate::local_variables::FrameValue;
 use crate::reference_cache::ReferenceCache;
+use ahash::AHashSet;
 use ristretto_classloader::gc_object::{
     flat_array_length_raw, flat_header_class_ref, flat_read_byte_elem_raw, flat_read_field_raw,
     flat_read_prim_elem_raw, flat_read_ref_elem_checked, flat_try_write_ref_elem_fast,
@@ -47,6 +48,35 @@ pub(crate) struct AllocRefEntry {
     pub(crate) ref_array: OnceLock<(u32, Arc<Class>)>,
     /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
     pub(crate) type_check: OnceLock<CachedTypeCheck>,
+}
+
+impl AllocRefEntry {
+    /// Returns `true` if any cached allocation or type-check target references an unloaded class
+    /// or `TypeTable` ID.
+    pub(crate) fn references_unloaded(
+        &self,
+        unloaded_class_ptrs: &AHashSet<usize>,
+        unloaded_type_ids: &AHashSet<u32>,
+    ) -> bool {
+        if let Some((tid, _, _, class)) = self.instance.get()
+            && (unloaded_type_ids.contains(tid)
+                || unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize)))
+        {
+            return true;
+        }
+        if let Some((tid, class)) = self.ref_array.get()
+            && (unloaded_type_ids.contains(tid)
+                || unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize)))
+        {
+            return true;
+        }
+        if let Some(CachedTypeCheck::ExactClass { type_id, .. }) = self.type_check.get()
+            && unloaded_type_ids.contains(type_id)
+        {
+            return true;
+        }
+        false
+    }
 }
 
 /// Per-class constant-pool cache of resolved flat allocation and type-check targets.

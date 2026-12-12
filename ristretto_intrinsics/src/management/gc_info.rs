@@ -171,7 +171,7 @@ pub(crate) async fn get_all_memory_pools<T: Thread + 'static>(thread: &Arc<T>) -
         .class("[Ljava/lang/management/MemoryPoolMXBean;")
         .await?;
     let reference = Reference::try_from((array_class, vec![heap, metaspace]))?;
-    Ok(Value::new_object(vm.garbage_collector(), reference))
+    Ok(Value::try_new_object_async(vm.garbage_collector(), reference).await?)
 }
 
 /// Builds `[Ljava/lang/management/MemoryManagerMXBean;` with `[Ristretto GC, Ristretto Metaspace Manager]`.
@@ -183,7 +183,7 @@ pub(crate) async fn get_all_memory_managers<T: Thread + 'static>(thread: &Arc<T>
         .class("[Ljava/lang/management/MemoryManagerMXBean;")
         .await?;
     let reference = Reference::try_from((array_class, vec![gc, metaspace]))?;
-    Ok(Value::new_object(vm.garbage_collector(), reference))
+    Ok(Value::try_new_object_async(vm.garbage_collector(), reference).await?)
 }
 
 /// Builds the memory pools managed by a `MemoryManagerImpl` (`this`).
@@ -210,7 +210,9 @@ pub(crate) async fn get_manager_memory_pools<T: Thread + 'static>(
         .class("[Ljava/lang/management/MemoryPoolMXBean;")
         .await?;
     let reference = Reference::try_from((array_class, pools))?;
-    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
+    Ok(Some(
+        Value::try_new_object_async(vm.garbage_collector(), reference).await?,
+    ))
 }
 
 /// Shared implementation for `GcInfoBuilder.getLastGcInfo0` across JDK 8 and JDK 11–25.

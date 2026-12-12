@@ -39,7 +39,6 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by `FastIcTable`.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
-            let caller_is_unloadable = caller_class.is_unloadable();
             let caller_cf = owner.class_file.clone();
             // SAFETY: `method_ptr` is an `Arc<Method>` pointer retained by `FastIcTable`.
             let caller_method = unsafe { arc_method_from_ptr(method_ptr as usize) };
@@ -61,6 +60,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
             let raw_args_for_async = raw_args.clone();
             let site_bci = usize::try_from(bci).unwrap_or(0);
 
+            let caller_unloadable = caller_class.is_unloadable();
             let outcome = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                 let cp_index = u16::try_from(cp_idx)?;
                 let (_, nat_idx) = caller_cf.constant_pool.try_get_invoke_dynamic(cp_index)?;
@@ -108,6 +108,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         &indy_desc_str,
                         &param_types,
                         ret_type.as_ref(),
+                        caller_unloadable,
                     )
                     .await?
                     {
@@ -136,9 +137,13 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         Value::Object(Some(obj)) => Some(obj),
                         _ => None,
                     };
-                    if caller_is_unloadable && object_owner.is_some() {
-                        // Do not pin object constants in FastIcTable for unloadable custom-loader
-                        // classes; the CallSiteCache holds the constant conditionally instead.
+                    let skip_strong_owner = object_owner.as_ref().is_some_and(|obj| {
+                        caller_unloadable || obj.object_class().is_ok_and(|c| c.is_unloadable())
+                    });
+                    if skip_strong_owner {
+                        if let Some(obj) = &object_owner {
+                            vm_ctx.gc.shade_flat_header(obj.header_ptr());
+                        }
                         populate_indy_slow_only(ic, ic_table, call_epoch);
                     } else {
                         populate_indy_constant(ic, ic_table, call_epoch, encoded, object_owner);
@@ -319,6 +324,7 @@ async fn try_resolve_direct_fast(
     indy_desc_str: &str,
     param_types: &[FieldType],
     ret_type: Option<&FieldType>,
+    caller_unloadable: bool,
 ) -> crate::Result<Option<(Arc<FastFunction>, bool)>> {
     let (mh_class, member_class_val, member_type_val, member_name, member_desc_val, flags) = {
         let Ok(mh_obj) = target_mh.as_object_ref() else {
@@ -469,6 +475,10 @@ async fn try_resolve_direct_fast(
         }
         _ => return Ok(None),
     };
+
+    if !caller_unloadable && resolved.declaring_class.is_unloadable() {
+        return Ok(None);
+    }
 
     if vm
         .method_registry()

@@ -423,7 +423,7 @@ async fn create_attach_thread<V: VM + 'static>(vm: &Arc<V>) -> Result<Arc<V::Thr
         let _ = java_thread.set_value("tid", Value::Long(tid.cast_signed()));
         let name = "Attach Listener".to_object(&thread).await?;
         let _ = java_thread.set_value("name", name);
-        let val = Value::from_object(vm.garbage_collector(), java_thread);
+        let val = Value::try_from_object_async(vm.garbage_collector(), java_thread).await?;
         thread.set_java_object(val).await;
     }
     Ok(thread)

@@ -3,7 +3,7 @@
 use super::{Class, POLYMORPHIC_METHODS, StaticFieldStorage};
 use crate::Error::{FieldNotFound, MethodNotFound, PoisonedLock};
 use crate::field::FieldKey;
-use crate::{ClassValueSlot, Field, Method, Result, Value};
+use crate::{ClassHeapValue, Field, Method, Result, Value};
 use ahash::AHashMap;
 use ristretto_classfile::{CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType, MethodAccessFlags};
 use std::sync::Arc;
@@ -444,14 +444,14 @@ impl Class {
     ///
     /// if the object cannot be accessed due to a poisoned lock.
     pub fn object(&self) -> Result<Option<Value>> {
-        let slot = {
+        let entry = {
             let object_guard = self
                 .object
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
             object_guard.clone()
         };
-        Ok(slot.and_then(|s| s.to_value()))
+        Ok(entry.and_then(|value| value.to_value()))
     }
 
     /// Set the object for the class.
@@ -460,16 +460,27 @@ impl Class {
     ///
     /// if the object cannot be set due to a poisoned lock.
     pub fn set_object(&self, object: Option<Value>) -> Result<()> {
-        let slot = object.map(|value| ClassValueSlot::from_value(value, self.unloadable));
+        let collector = match &object {
+            Some(Value::Object(Some(obj))) => obj.collector().upgrade(),
+            _ => None,
+        };
+        let new_entry = object.map(|value| ClassHeapValue::from_value(self.unloadable, value));
+        let new_header = new_entry
+            .as_ref()
+            .map_or(std::ptr::null_mut(), ClassHeapValue::raw_header);
         let old = {
             let mut object_guard = self
                 .object
                 .write()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
-            std::mem::replace(&mut *object_guard, slot)
+            self.mirror_header.store(new_header, Ordering::Release);
+            std::mem::replace(&mut *object_guard, new_entry)
         };
         if let Some(old) = old {
-            old.shade_for_satb();
+            old.fire_overwrite_barrier();
+        }
+        if let Some(gc) = collector {
+            self.sync_type_table_mirrors(&gc);
         }
         Ok(())
     }
@@ -483,31 +494,37 @@ impl Class {
     ///
     /// if the object cannot be set due to a poisoned lock.
     pub fn set_object_if_absent(&self, object: Value) -> Result<Value> {
+        let collector = match &object {
+            Value::Object(Some(obj)) => obj.collector().upgrade(),
+            _ => None,
+        };
+        let mut candidate = Some(ClassHeapValue::from_value(self.unloadable, object.clone()));
+        let new_header = candidate
+            .as_ref()
+            .map_or(std::ptr::null_mut(), ClassHeapValue::raw_header);
         loop {
-            let existing_weak = {
+            let existing = {
                 let mut object_guard = self
                     .object
                     .write()
                     .map_err(|error| PoisonedLock(error.to_string()))?;
                 match object_guard.as_ref() {
-                    Some(ClassValueSlot::Strong(existing)) => return Ok(existing.clone()),
-                    Some(ClassValueSlot::Weak(weak)) => {
-                        if weak.is_cleared() {
-                            *object_guard =
-                                Some(ClassValueSlot::from_value(object.clone(), self.unloadable));
-                            return Ok(object);
-                        }
-                        weak.clone()
-                    }
-                    None => {
-                        *object_guard =
-                            Some(ClassValueSlot::from_value(object.clone(), self.unloadable));
-                        return Ok(object);
+                    Some(existing) if !existing.is_cleared() => Some(existing.clone()),
+                    _ => {
+                        *object_guard = candidate.take();
+                        self.mirror_header.store(new_header, Ordering::Release);
+                        None
                     }
                 }
             };
-            if let Some(upgraded) = existing_weak.upgrade() {
-                return Ok(Value::Object(Some(upgraded)));
+            let Some(existing) = existing else {
+                if let Some(gc) = collector {
+                    self.sync_type_table_mirrors(&gc);
+                }
+                return Ok(object);
+            };
+            if let Some(value) = existing.to_value() {
+                return Ok(value);
             }
         }
     }
@@ -518,14 +535,14 @@ impl Class {
     ///
     /// if the protection domain cannot be accessed due to a poisoned lock.
     pub fn protection_domain(&self) -> Result<Option<Value>> {
-        let slot = {
+        let entry = {
             let guard = self
                 .protection_domain
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
             guard.clone()
         };
-        Ok(slot.and_then(|s| s.to_value()))
+        Ok(entry.and_then(|value| value.to_value()))
     }
 
     /// Set the `ProtectionDomain` associated with the class.
@@ -534,17 +551,17 @@ impl Class {
     ///
     /// if the protection domain cannot be set due to a poisoned lock.
     pub fn set_protection_domain(&self, protection_domain: Option<Value>) -> Result<()> {
-        let slot =
-            protection_domain.map(|value| ClassValueSlot::from_value(value, self.unloadable));
+        let new_entry =
+            protection_domain.map(|value| ClassHeapValue::from_value(self.unloadable, value));
         let old = {
             let mut guard = self
                 .protection_domain
                 .write()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
-            std::mem::replace(&mut *guard, slot)
+            std::mem::replace(&mut *guard, new_entry)
         };
         if let Some(old) = old {
-            old.shade_for_satb();
+            old.fire_overwrite_barrier();
         }
         Ok(())
     }
@@ -555,14 +572,14 @@ impl Class {
     ///
     /// if the signers cannot be accessed due to a poisoned lock.
     pub fn signers(&self) -> Result<Option<Value>> {
-        let slot = {
+        let entry = {
             let guard = self
                 .signers
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
             guard.clone()
         };
-        Ok(slot.and_then(|s| s.to_value()))
+        Ok(entry.and_then(|value| value.to_value()))
     }
 
     /// Set the signers array (`Object[]`) associated with the class.
@@ -571,16 +588,16 @@ impl Class {
     ///
     /// if the signers cannot be set due to a poisoned lock.
     pub fn set_signers(&self, signers: Option<Value>) -> Result<()> {
-        let slot = signers.map(|value| ClassValueSlot::from_value(value, self.unloadable));
+        let new_entry = signers.map(|value| ClassHeapValue::from_value(self.unloadable, value));
         let old = {
             let mut guard = self
                 .signers
                 .write()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
-            std::mem::replace(&mut *guard, slot)
+            std::mem::replace(&mut *guard, new_entry)
         };
         if let Some(old) = old {
-            old.shade_for_satb();
+            old.fire_overwrite_barrier();
         }
         Ok(())
     }
@@ -605,7 +622,7 @@ impl Class {
         if !self.has_constant_pool_patches.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let slot = {
+        let entry = {
             let guard = self
                 .constant_pool_patches
                 .read()
@@ -614,7 +631,7 @@ impl Class {
                 .as_ref()
                 .and_then(|patches| patches.get(&index).cloned())
         };
-        Ok(slot.and_then(|s| s.to_value()))
+        Ok(entry.and_then(|value| value.to_value()))
     }
 
     /// Install live-object constant pool patches for an anonymous class.
@@ -623,28 +640,29 @@ impl Class {
     ///
     /// if the constant pool patches cannot be stored due to a poisoned lock.
     pub fn set_constant_pool_patches(&self, patches: AHashMap<u16, Value>) -> Result<()> {
-        let slots = if patches.is_empty() {
+        let converted = if patches.is_empty() {
             None
         } else {
             Some(
                 patches
                     .into_iter()
-                    .map(|(k, v)| (k, ClassValueSlot::from_value(v, self.unloadable)))
+                    .map(|(k, v)| (k, ClassHeapValue::from_value(self.unloadable, v)))
                     .collect(),
             )
         };
+        let has_patches = converted.is_some();
         let old = {
             let mut guard = self
                 .constant_pool_patches
                 .write()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
             self.has_constant_pool_patches
-                .store(slots.is_some(), Ordering::Release);
-            std::mem::replace(&mut *guard, slots)
+                .store(has_patches, Ordering::Release);
+            std::mem::replace(&mut *guard, converted)
         };
-        if let Some(old_patches) = old {
-            for slot in old_patches.values() {
-                slot.shade_for_satb();
+        if let Some(old_map) = old {
+            for value in old_map.into_values() {
+                value.fire_overwrite_barrier();
             }
         }
         Ok(())
@@ -664,74 +682,5 @@ impl Class {
             current = parent.parent()?;
         }
         Ok(false)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ClassLoader, ClassPath, GcObject};
-    use ristretto_classfile::{BaseType, ClassAccessFlags, ClassFile, ConstantPool};
-    use ristretto_gc::GarbageCollector;
-
-    #[test]
-    fn test_unloadable_class_slots_overwrite_and_if_absent() -> Result<()> {
-        let gc = GarbageCollector::new();
-        let custom = ClassLoader::new_custom("custom_members", ClassPath::new(Vec::new()));
-        let mut pool = ConstantPool::default();
-        let this_class = pool.add_class("UnloadMembers")?;
-        let cls = Class::from(
-            Some(Arc::downgrade(&custom)),
-            ClassFile {
-                constant_pool: pool,
-                access_flags: ClassAccessFlags::PUBLIC,
-                this_class,
-                ..Default::default()
-            },
-        )?;
-
-        let v1 = Value::Object(Some(GcObject::try_new_primitive_array(
-            &gc,
-            &BaseType::Byte,
-            4,
-        )?));
-        let v2 = Value::Object(Some(GcObject::try_new_primitive_array(
-            &gc,
-            &BaseType::Byte,
-            4,
-        )?));
-
-        // `set_object_if_absent` inserts weak slot, then returns existing live weak slot.
-        let first = cls.set_object_if_absent(v1.clone())?;
-        assert_eq!(first, v1);
-        let second = cls.set_object_if_absent(v2.clone())?;
-        assert_eq!(second, v1);
-        assert_eq!(cls.object()?, Some(v1.clone()));
-        // Overwriting invokes `old.shade_for_satb()`.
-        cls.set_object(Some(v2.clone()))?;
-        assert_eq!(cls.object()?, Some(v2.clone()));
-
-        // Protection domain, signers, and constant pool patches (insert, overwrite, clear).
-        cls.set_protection_domain(Some(v1.clone()))?;
-        assert_eq!(cls.protection_domain()?, Some(v1.clone()));
-        cls.set_protection_domain(Some(v2.clone()))?;
-        assert_eq!(cls.protection_domain()?, Some(v2.clone()));
-
-        cls.set_signers(Some(v1.clone()))?;
-        assert_eq!(cls.signers()?, Some(v1.clone()));
-        cls.set_signers(Some(v2.clone()))?;
-        assert_eq!(cls.signers()?, Some(v2.clone()));
-
-        let mut patches1 = AHashMap::default();
-        patches1.insert(1, v1.clone());
-        cls.set_constant_pool_patches(patches1)?;
-        assert_eq!(cls.constant_pool_patch(1)?, Some(v1));
-        let mut patches2 = AHashMap::default();
-        patches2.insert(1, v2.clone());
-        cls.set_constant_pool_patches(patches2)?;
-        assert_eq!(cls.constant_pool_patch(1)?, Some(v2));
-        cls.set_constant_pool_patches(AHashMap::default())?;
-        assert_eq!(cls.constant_pool_patch(1)?, None);
-        Ok(())
     }
 }

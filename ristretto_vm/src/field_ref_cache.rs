@@ -7,6 +7,7 @@ use crate::flat_fast;
 use crate::frame::Frame;
 use crate::local_variables::FrameValue;
 use crate::reference_cache::ReferenceCache;
+use ahash::AHashSet;
 use dashmap::DashMap;
 use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JAVA_9,
@@ -65,6 +66,22 @@ impl ReceiverChecks {
                 .or_insert_with(|| class.clone());
         }
     }
+
+    fn references_unloaded_classes(&self, unloaded_class_ptrs: &AHashSet<usize>) -> bool {
+        if let Some(first) = self.first.get()
+            && unloaded_class_ptrs.contains(&(Arc::as_ptr(first) as usize))
+        {
+            return true;
+        }
+        if let Some(others) = self.others.get()
+            && others
+                .iter()
+                .any(|entry| unloaded_class_ptrs.contains(entry.key()))
+        {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -78,6 +95,23 @@ pub(crate) struct ResolvedFieldRef {
 }
 
 impl ResolvedFieldRef {
+    /// Returns `true` if this resolved field reference caches any class in `unloaded_class_ptrs`.
+    pub(crate) fn references_unloaded_classes(
+        &self,
+        unloaded_class_ptrs: &AHashSet<usize>,
+    ) -> bool {
+        if unloaded_class_ptrs.contains(&(Arc::as_ptr(&self.declaring_class) as usize)) {
+            return true;
+        }
+        if let Some(protected) = &self.protected_receiver
+            && unloaded_class_ptrs.contains(&(Arc::as_ptr(protected) as usize))
+        {
+            return true;
+        }
+        self.receivers
+            .references_unloaded_classes(unloaded_class_ptrs)
+    }
+
     pub(crate) fn field_name(&self) -> &str {
         self.field.name()
     }
@@ -266,12 +300,15 @@ impl ResolvedFieldRef {
         }
         // Standalone classloader users can still change unlinked hierarchies. Only publish
         // successes once all dependencies are immutable; never cache a failed access.
+        // Skip caching unloadable receiver subclasses on permanent declaring classes so
+        // long-running frames never retain `Arc<Class>` for unloaded subclasses.
         if receiver.is_linked()
             && self.declaring_class.is_linked()
             && self
                 .protected_receiver
                 .as_ref()
                 .is_none_or(|class| class.is_linked())
+            && (!receiver.is_unloadable() || self.declaring_class.is_unloadable())
         {
             self.receivers.insert(receiver);
         }

@@ -2,18 +2,21 @@
 
 use super::Class;
 use crate::Error::{FieldNotFound, InternalError, PoisonedLock};
-use crate::{Field, GcObjectWeak, Result, Value};
+use crate::{Field, GcObject, Result, Value};
 use portable_atomic::AtomicU64;
 use ristretto_classfile::{BaseType, FieldAccessFlags, FieldType};
 use ristretto_gc::{
-    FlatObjectKind, GarbageCollector, HEADER_SIZE, HeapRef, ReferenceKind, TYPE_ID_BOOLEAN_ARRAY,
-    TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY,
-    TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY, TypeDescriptor, align_granule,
+    FlatObjectKind, GarbageCollector, HEADER_SIZE, HeapRef, ObjectHeader, ReferenceKind,
+    TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY,
+    TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
+    TypeDescriptor, align_granule,
 };
 use std::borrow::Cow;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LockResult, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, LockResult, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 
 /// Storage kind of a packed instance field in a flat Immix Java object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,7 +86,7 @@ fn encode_static_raw(value: &Value) -> u64 {
         Value::Float(v) => u64::from(v.to_bits()),
         Value::Double(v) => v.to_bits(),
         Value::Object(None) | Value::Unused => 0,
-        Value::Object(Some(obj)) => obj.header_ptr() as usize as u64,
+        Value::Object(Some(obj)) => obj.header_ptr().expose_provenance() as u64,
     }
 }
 
@@ -108,46 +111,39 @@ fn decode_static_primitive(kind: FlatFieldKind, bits: u64) -> Value {
     }
 }
 
-#[derive(Debug)]
-struct StaticFieldCell {
-    strong: Value,
-    weak: Option<GcObjectWeak>,
-}
-
 /// Lock-free mirrored storage for a single Java static field.
 ///
 /// - Primitive static reads (`getstatic`) and writes (`putstatic`) operate directly on `raw`
 ///   without acquiring any lock, keeping JIT, interpreter, reflection, `Unsafe`, and `VarHandle`
 ///   100% coherent.
-/// - Reference static reads (`getstatic`) from JIT load the raw `HeapRef` directly from `raw`,
-///   while `value` keeps either a strongly-rooted `Value::Object(Option<GcObject>)` (for built-in
-///   classes) or a conditionally-traced [`GcObjectWeak`] (for unloadable custom-loader classes).
+/// - Reference static reads (`getstatic`) from JIT load the raw `HeapRef` directly from `raw`.
+///   Permanent/built-in classes keep a strong `Value::Object(Option<GcObject>)` root in `value`;
+///   unloadable classes store only the raw header in `raw` and trace it conditionally during GC
+///   marking while the declaring class mirror is reachable.
 #[derive(Debug)]
 pub struct StaticFieldStorage {
     raw: AtomicU64,
     kind: FlatFieldKind,
-    weak_refs: bool,
-    value: RwLock<StaticFieldCell>,
-}
-
-#[derive(Debug)]
-enum StaticFieldReadGuardInner<'a> {
-    Inline(Value),
-    Locked(RwLockReadGuard<'a, StaticFieldCell>),
+    unrooted: bool,
+    collector: OnceLock<Weak<GarbageCollector>>,
+    value: RwLock<Value>,
 }
 
 /// Read guard returned by [`StaticFieldStorage::read`].
 #[derive(Debug)]
-pub struct StaticFieldReadGuard<'a>(StaticFieldReadGuardInner<'a>);
+pub enum StaticFieldReadGuard<'a> {
+    Inline(Value),
+    Locked(RwLockReadGuard<'a, Value>),
+}
 
 impl Deref for StaticFieldReadGuard<'_> {
     type Target = Value;
 
     #[inline]
     fn deref(&self) -> &Value {
-        match &self.0 {
-            StaticFieldReadGuardInner::Inline(v) => v,
-            StaticFieldReadGuardInner::Locked(g) => &g.strong,
+        match self {
+            Self::Inline(v) => v,
+            Self::Locked(g) => g,
         }
     }
 }
@@ -156,9 +152,9 @@ impl Deref for StaticFieldReadGuard<'_> {
 #[derive(Debug)]
 pub struct StaticFieldWriteGuard<'a> {
     raw: &'a AtomicU64,
-    kind: FlatFieldKind,
-    weak_refs: bool,
-    guard: RwLockWriteGuard<'a, StaticFieldCell>,
+    unrooted_ref: bool,
+    collector: &'a OnceLock<Weak<GarbageCollector>>,
+    guard: RwLockWriteGuard<'a, Value>,
 }
 
 impl Deref for StaticFieldWriteGuard<'_> {
@@ -166,67 +162,95 @@ impl Deref for StaticFieldWriteGuard<'_> {
 
     #[inline]
     fn deref(&self) -> &Value {
-        &self.guard.strong
+        &self.guard
     }
 }
 
 impl DerefMut for StaticFieldWriteGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Value {
-        &mut self.guard.strong
+        &mut self.guard
     }
 }
 
 impl Drop for StaticFieldWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.raw
-            .store(encode_static_raw(&self.guard.strong), Ordering::Release);
-        if self.weak_refs && self.kind == FlatFieldKind::Reference {
-            if let Some(old_weak) = self.guard.weak.take() {
-                old_weak.shade_for_satb();
+        let encoded = encode_static_raw(&self.guard);
+        if self.unrooted_ref {
+            if let Value::Object(Some(obj)) = &*self.guard {
+                let _ = self.collector.set(obj.collector());
+                let header = obj.header_ptr();
+                self.raw.store(encoded, Ordering::Release);
+                if let Some(gc) = self.collector.get().and_then(Weak::upgrade) {
+                    gc.shade_flat_header(header);
+                }
+            } else {
+                self.raw.store(0, Ordering::Release);
             }
-            let new_val = std::mem::replace(&mut self.guard.strong, Value::Object(None));
-            if let Value::Object(Some(obj)) = new_val {
-                self.guard.weak = Some(obj.downgrade());
-            }
+            // Drop the temporary rooted handle while keeping `raw` published for JIT & GC tracing.
+            *self.guard = Value::Object(None);
+        } else {
+            self.raw.store(encoded, Ordering::Release);
         }
     }
 }
 
 impl StaticFieldStorage {
-    /// Creates a new mirrored static field storage cell.
+    /// Creates a new strongly rooted mirrored static field storage cell.
     #[must_use]
     pub fn new(kind: FlatFieldKind, initial: Value) -> Self {
-        Self::new_with_weak(kind, initial, false)
-    }
-
-    /// Creates a new mirrored static field storage cell, storing reference values weakly when
-    /// `weak_refs` is `true` (for classes owned by unloadable custom class loaders).
-    #[must_use]
-    pub fn new_with_weak(kind: FlatFieldKind, initial: Value, weak_refs: bool) -> Self {
         let raw = AtomicU64::new(encode_static_raw(&initial));
-        let cell = if weak_refs && kind == FlatFieldKind::Reference {
-            let weak = match initial {
-                Value::Object(Some(obj)) => Some(obj.downgrade()),
-                _ => None,
-            };
-            StaticFieldCell {
-                strong: Value::Object(None),
-                weak,
-            }
-        } else {
-            StaticFieldCell {
-                strong: initial,
-                weak: None,
-            }
-        };
         Self {
             raw,
             kind,
-            weak_refs,
-            value: RwLock::new(cell),
+            unrooted: false,
+            collector: OnceLock::new(),
+            value: RwLock::new(initial),
         }
+    }
+
+    /// Creates a new unrooted static field storage cell for an unloadable class.
+    #[must_use]
+    pub fn new_unrooted(kind: FlatFieldKind, initial: Value) -> Self {
+        let collector = OnceLock::new();
+        let raw_bits = encode_static_raw(&initial);
+        let initial_stored = if kind == FlatFieldKind::Reference {
+            if let Value::Object(Some(obj)) = &initial {
+                let _ = collector.set(obj.collector());
+                if let Some(gc) = obj.collector().upgrade() {
+                    gc.shade_flat_header(obj.header_ptr());
+                }
+            }
+            Value::Object(None)
+        } else {
+            initial
+        };
+        Self {
+            raw: AtomicU64::new(raw_bits),
+            kind,
+            unrooted: true,
+            collector,
+            value: RwLock::new(initial_stored),
+        }
+    }
+
+    #[inline]
+    fn materialize_unrooted_ref(&self) -> Value {
+        let bits = self.raw.load(Ordering::Acquire);
+        if bits == 0 {
+            return Value::Object(None);
+        }
+        let Some(gc) = self.collector.get().and_then(Weak::upgrade) else {
+            return Value::Object(None);
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "header pointer width is at most 64 bits"
+        )]
+        let header: *mut ObjectHeader = std::ptr::with_exposed_provenance_mut(bits as usize);
+        gc.shade_flat_header(header);
+        Value::Object(Some(GcObject::from_live_header_rooted(&gc, header)))
     }
 
     /// Reads the current static field value (lock-free for primitives).
@@ -237,30 +261,24 @@ impl StaticFieldStorage {
     pub fn read(&self) -> LockResult<StaticFieldReadGuard<'_>> {
         if self.kind != FlatFieldKind::Reference {
             let bits = self.raw.load(Ordering::Acquire);
-            return Ok(StaticFieldReadGuard(StaticFieldReadGuardInner::Inline(
-                decode_static_primitive(self.kind, bits),
+            return Ok(StaticFieldReadGuard::Inline(decode_static_primitive(
+                self.kind, bits,
             )));
         }
-        if self.weak_refs {
-            let (weak, poisoned) = match self.value.read() {
-                Ok(g) => (g.weak.clone(), false),
-                Err(e) => (e.into_inner().weak.clone(), true),
-            };
-            let value = Value::Object(weak.and_then(|w| w.upgrade()));
-            return if poisoned {
-                Err(std::sync::PoisonError::new(StaticFieldReadGuard(
-                    StaticFieldReadGuardInner::Inline(value),
-                )))
-            } else {
-                Ok(StaticFieldReadGuard(StaticFieldReadGuardInner::Inline(
-                    value,
-                )))
+        if self.unrooted {
+            return match self.value.read() {
+                Ok(_guard) => Ok(StaticFieldReadGuard::Inline(
+                    self.materialize_unrooted_ref(),
+                )),
+                Err(_poisoned) => Err(std::sync::PoisonError::new(StaticFieldReadGuard::Inline(
+                    self.materialize_unrooted_ref(),
+                ))),
             };
         }
         match self.value.read() {
-            Ok(g) => Ok(StaticFieldReadGuard(StaticFieldReadGuardInner::Locked(g))),
-            Err(e) => Err(std::sync::PoisonError::new(StaticFieldReadGuard(
-                StaticFieldReadGuardInner::Locked(e.into_inner()),
+            Ok(g) => Ok(StaticFieldReadGuard::Locked(g)),
+            Err(e) => Err(std::sync::PoisonError::new(StaticFieldReadGuard::Locked(
+                e.into_inner(),
             ))),
         }
     }
@@ -271,89 +289,61 @@ impl StaticFieldStorage {
     /// Returns a lock poison error if the backing lock was poisoned.
     #[inline]
     pub fn write(&self) -> LockResult<StaticFieldWriteGuard<'_>> {
-        if self.weak_refs && self.kind == FlatFieldKind::Reference {
-            loop {
-                let weak_snapshot = match self.value.read() {
-                    Ok(g) => g.weak.clone(),
-                    Err(e) => e.into_inner().weak.clone(),
-                };
-                let prev_hdr = weak_snapshot
-                    .as_ref()
-                    .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw);
-                let upgraded = weak_snapshot.as_ref().and_then(GcObjectWeak::upgrade);
-                let (mut guard, poisoned) = match self.value.write() {
-                    Ok(g) => (g, false),
-                    Err(e) => (e.into_inner(), true),
-                };
-                let cur_hdr = guard
-                    .weak
-                    .as_ref()
-                    .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw);
-                if cur_hdr != prev_hdr {
-                    drop(guard);
-                    continue;
-                }
-                guard.strong = Value::Object(upgraded);
-                let write_guard = StaticFieldWriteGuard {
-                    raw: &self.raw,
-                    kind: self.kind,
-                    weak_refs: self.weak_refs,
-                    guard,
-                };
-                return if poisoned {
-                    Err(std::sync::PoisonError::new(write_guard))
-                } else {
-                    Ok(write_guard)
-                };
-            }
-        }
+        let unrooted_ref = self.unrooted && self.kind == FlatFieldKind::Reference;
         match self.value.write() {
             Ok(mut guard) => {
                 if self.kind != FlatFieldKind::Reference {
-                    guard.strong =
-                        decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                    *guard = decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                } else if unrooted_ref {
+                    *guard = self.materialize_unrooted_ref();
                 }
                 Ok(StaticFieldWriteGuard {
                     raw: &self.raw,
-                    kind: self.kind,
-                    weak_refs: self.weak_refs,
+                    unrooted_ref,
+                    collector: &self.collector,
                     guard,
                 })
             }
             Err(e) => {
                 let mut guard = e.into_inner();
                 if self.kind != FlatFieldKind::Reference {
-                    guard.strong =
-                        decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                    *guard = decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
+                } else if unrooted_ref {
+                    *guard = self.materialize_unrooted_ref();
                 }
                 Err(std::sync::PoisonError::new(StaticFieldWriteGuard {
                     raw: &self.raw,
-                    kind: self.kind,
-                    weak_refs: self.weak_refs,
+                    unrooted_ref,
+                    collector: &self.collector,
                     guard,
                 }))
             }
         }
     }
 
-    /// Returns the raw `ObjectHeader` pointer held by a weak static reference slot, or null.
+    /// Returns the raw [`ObjectHeader`] pointer held by an unrooted reference static field for
+    /// lock-free GC marking, or null for primitives, strongly rooted statics, or `null` values.
+    #[inline]
     #[must_use]
-    pub fn weak_header_raw(&self) -> *mut ristretto_gc::ObjectHeader {
-        if !self.weak_refs || self.kind != FlatFieldKind::Reference {
+    pub fn raw_header_for_gc(&self) -> *mut ObjectHeader {
+        if !self.unrooted || self.kind != FlatFieldKind::Reference {
             return std::ptr::null_mut();
         }
-        let guard = self
-            .value
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .weak
-            .as_ref()
-            .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw)
+        let bits = self.raw.load(Ordering::Acquire);
+        if bits == 0 {
+            std::ptr::null_mut()
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "header pointer width is at most 64 bits"
+            )]
+            std::ptr::with_exposed_provenance_mut(bits as usize)
+        }
     }
 
-    /// Clears any managed object reference held by this static field (during VM shutdown or class unloading).
-    pub fn clear_reference(&self) {
+    /// Clears a reference static field during class unloading or VM teardown without re-rooting any
+    /// previously stored object.
+    pub fn clear_for_unload(&self) {
         if self.kind != FlatFieldKind::Reference {
             return;
         }
@@ -361,11 +351,8 @@ impl StaticFieldStorage {
             .value
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.weak = None;
-        if matches!(guard.strong, Value::Object(_)) {
-            guard.strong = Value::Object(None);
-        }
         self.raw.store(0, Ordering::Release);
+        *guard = Value::Object(None);
     }
 
     /// Returns a pinned pointer to the 64-bit raw atomic cell for direct JIT `getstatic`/`putstatic`.
@@ -793,11 +780,13 @@ impl Class {
                 klass_owner: Some(klass_owner),
             }
         };
-        let keep_alive_header = self
-            .defining_loader_header_raw()
-            .map_or(HeapRef::NULL, HeapRef::from_header);
-        let id = collector.register_type_with_keep_alive(descriptor, keep_alive_header);
-        collector.register_heap_owner(self);
+        let id = collector.register_type(descriptor);
+        if self.unloadable {
+            let (mirror, base) = self.type_table_mirrors();
+            collector.set_type_unloadable_mirrors(id, mirror, base);
+        } else {
+            collector.register_heap_owner(self);
+        }
         entries.push((gc_addr, id));
         if self.cached_collector.load(Ordering::Relaxed) == 0 {
             self.cached_type_id.store(id, Ordering::Relaxed);
@@ -809,6 +798,85 @@ impl Class {
             );
         }
         Ok(id)
+    }
+
+    /// Computes `(mirror_header, base_or_loader_header)` to store in the GC `TypeTable` entry
+    /// so any live instance or array of this unloadable class marks its defining class mirror
+    /// and/or defining `ClassLoader`.
+    pub(super) fn type_table_mirrors(&self) -> (*mut ObjectHeader, *mut ObjectHeader) {
+        let mirror = self.mirror_header.load(Ordering::Acquire);
+        let base_or_loader = if let Some(base) = &self.array_base_class {
+            let base_mirror = base.mirror_header.load(Ordering::Acquire);
+            if !base_mirror.is_null() {
+                base_mirror
+            } else if !self.weak_hidden {
+                self.class_loader
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .map_or(std::ptr::null_mut(), |loader| loader.object_header_raw())
+            } else {
+                std::ptr::null_mut()
+            }
+        } else if !self.weak_hidden {
+            self.class_loader
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map_or(std::ptr::null_mut(), |loader| loader.object_header_raw())
+        } else {
+            std::ptr::null_mut()
+        };
+        (mirror, base_or_loader)
+    }
+
+    /// Returns this class's already-registered `TypeTable` ID in `collector`, if any (without
+    /// allocating a new ID).
+    #[must_use]
+    pub fn registered_type_id(&self, collector: &GarbageCollector) -> Option<u32> {
+        let gc_addr = std::ptr::from_ref(collector) as usize;
+        if self.cached_collector.load(Ordering::Acquire) == gc_addr {
+            let id = self.cached_type_id.load(Ordering::Relaxed);
+            if id != 0 {
+                return Some(id);
+            }
+        }
+        if let Some(map) = self.extra_type_ids.get() {
+            let entries = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(addr, id) in entries.iter() {
+                if addr == gc_addr {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Updates `collector`'s `TypeTable` mirror pointers for this unloadable class after its
+    /// `java.lang.Class` mirror or defining loader is attached.
+    pub fn sync_type_table_mirrors(&self, collector: &GarbageCollector) {
+        if !self.unloadable {
+            return;
+        }
+        if let Some(id) = self.registered_type_id(collector) {
+            let (mirror, base) = self.type_table_mirrors();
+            collector.set_type_unloadable_mirrors(id, mirror, base);
+        }
+    }
+
+    /// Clears the cached `TypeTable` registration for `collector` when unloading this class.
+    pub fn clear_registered_type_id(&self, collector: &GarbageCollector) {
+        let gc_addr = std::ptr::from_ref(collector) as usize;
+        if self.cached_collector.load(Ordering::Acquire) == gc_addr {
+            self.cached_type_id.store(0, Ordering::Relaxed);
+            self.cached_collector.store(0, Ordering::Release);
+        }
+        if let Some(map) = self.extra_type_ids.get() {
+            let mut entries = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.retain(|&(addr, _)| addr != gc_addr);
+        }
     }
 
     /// Borrow the immutable layout of a linked class. Unlinked standalone classes retain the
@@ -921,55 +989,115 @@ impl Class {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GcObject;
+    use crate::Error::PoisonedLock;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
 
-    #[test]
-    fn test_static_field_storage_weak_refs_and_clear() -> Result<()> {
-        let gc = GarbageCollector::new();
-        let obj1 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
-        let obj2 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+    fn dummy_class(name: &str) -> Result<Arc<Class>> {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class(name)?;
+        Class::from(
+            None,
+            ClassFile {
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class,
+                ..Default::default()
+            },
+        )
+    }
 
-        let weak_cell = StaticFieldStorage::new_with_weak(
+    #[tokio::test]
+    async fn test_unrooted_static_field_storage_and_multi_gc_type_ids() -> Result<()> {
+        let gc1 = GarbageCollector::new();
+        let gc2 = GarbageCollector::new();
+        let obj1 = GcObject::try_new_primitive_array(&gc1, &BaseType::Byte, 4)?;
+        let obj2 = GcObject::try_new_primitive_array(&gc1, &BaseType::Byte, 4)?;
+
+        let cell = StaticFieldStorage::new_unrooted(
             FlatFieldKind::Reference,
             Value::Object(Some(obj1.clone())),
-            true,
         );
-        assert!(!weak_cell.weak_header_raw().is_null());
+        assert!(!cell.raw_header_for_gc().is_null());
         assert_eq!(
-            *weak_cell
+            *cell
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?,
             Value::Object(Some(obj1))
         );
         {
-            let mut guard = weak_cell
+            let mut guard = cell
                 .write()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
             *guard = Value::Object(Some(obj2.clone()));
         }
         assert_eq!(
-            *weak_cell
+            *cell
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?,
             Value::Object(Some(obj2))
         );
-        weak_cell.clear_reference();
-        assert!(weak_cell.weak_header_raw().is_null());
+        {
+            let mut guard = cell
+                .write()
+                .map_err(|error| PoisonedLock(error.to_string()))?;
+            *guard = Value::Object(None);
+        }
+        assert!(cell.raw_header_for_gc().is_null());
+
+        // Exercise primary `cached_collector` AND overflow `extra_type_ids` registration/clear.
+        let cls = dummy_class("MultiGcType")?;
+        assert!(cls.registered_type_id(&gc1).is_none());
+        let id1 = cls.gc_type_id(&gc1)?;
+        let id2 = cls.gc_type_id(&gc2)?;
+        assert_eq!(cls.registered_type_id(&gc1), Some(id1));
+        assert_eq!(cls.registered_type_id(&gc2), Some(id2));
+        cls.sync_type_table_mirrors(&gc1);
+        cls.clear_registered_type_id(&gc1);
+        assert!(cls.registered_type_id(&gc1).is_none());
+        assert_eq!(cls.registered_type_id(&gc2), Some(id2));
+        cls.clear_registered_type_id(&gc2);
+        assert!(cls.registered_type_id(&gc2).is_none());
+
+        // Exercise `type_table_mirrors` on unloadable array classes when base mirror is null
+        // (both normal custom-loader array and weak-hidden array).
+        let custom_loader =
+            crate::ClassLoader::new_custom("layout_test", crate::ClassPath::new(Vec::new()));
+        let make_cf = |name: &str| -> Result<ClassFile<'static>> {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class(name)?;
+            Ok(ClassFile {
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class,
+                ..Default::default()
+            })
+        };
+        let base_norm = Class::from(
+            Some(Arc::downgrade(&custom_loader)),
+            make_cf("UnloadArrBase")?,
+        )?;
+        let arr_norm = custom_loader.array_class(&base_norm, 1).await?;
+        assert!(arr_norm.type_table_mirrors().1.is_null());
+
+        let base_hidden = Class::from_hidden(
+            Some(Arc::downgrade(&custom_loader)),
+            make_cf("UnloadHiddenBase")?,
+            1,
+        )?;
+        let arr_hidden = custom_loader.array_class(&base_hidden, 1).await?;
+        assert!(arr_hidden.type_table_mirrors().1.is_null());
+
+        // Reading an unrooted static ref after its collector has been dropped returns null.
+        let ephemeral_cell = {
+            let tmp_gc = GarbageCollector::new();
+            let tmp_obj = GcObject::try_new_primitive_array(&tmp_gc, &BaseType::Byte, 2)?;
+            StaticFieldStorage::new_unrooted(FlatFieldKind::Reference, Value::Object(Some(tmp_obj)))
+        };
         assert_eq!(
-            *weak_cell
+            *ephemeral_cell
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?,
             Value::Object(None)
-        );
-
-        let prim_cell = StaticFieldStorage::new_with_weak(FlatFieldKind::Int, Value::Int(5), true);
-        assert!(prim_cell.weak_header_raw().is_null());
-        prim_cell.clear_reference();
-        assert_eq!(
-            *prim_cell
-                .read()
-                .map_err(|error| PoisonedLock(error.to_string()))?,
-            Value::Int(5)
         );
         Ok(())
     }

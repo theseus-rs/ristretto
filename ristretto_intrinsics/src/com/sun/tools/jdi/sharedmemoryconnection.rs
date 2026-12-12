@@ -87,10 +87,10 @@ pub async fn receive_packet0<T: Thread + 'static>(
     match pkt_res {
         Ok(bytes) => {
             let signed: Vec<i8> = bytes.into_iter().map(u8::cast_signed).collect();
-            Ok(Some(Value::new_object(
-                vm.garbage_collector(),
-                Reference::from(signed),
-            )))
+            Ok(Some(
+                Value::try_new_object_async(vm.garbage_collector(), Reference::from(signed))
+                    .await?,
+            ))
         }
         Err(e) => Err(map_shmem_error(&thread, e).await),
     }

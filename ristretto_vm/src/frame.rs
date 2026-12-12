@@ -397,12 +397,29 @@ impl Frame {
             self.allocation_class.take();
             self.class = class.clone();
             self.class_file_ptr = new_cf_ptr;
-        } else if self
-            .method_refs
-            .get()
-            .is_some_and(|refs| refs.is_invalidated())
-        {
-            self.method_refs.take();
+        } else {
+            if self
+                .method_refs
+                .get()
+                .is_some_and(|refs| refs.is_invalidated())
+            {
+                self.method_refs.take();
+            }
+            if self
+                .field_refs
+                .get()
+                .is_some_and(|refs| refs.is_invalidated())
+            {
+                self.field_refs.take();
+            }
+            if self
+                .alloc_refs
+                .get()
+                .is_some_and(|refs| refs.is_invalidated())
+            {
+                self.alloc_refs.take();
+                self.allocation_class.take();
+            }
         }
         if !Arc::ptr_eq(&self.method, method) {
             self.method = method.clone();

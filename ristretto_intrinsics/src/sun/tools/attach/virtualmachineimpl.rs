@@ -826,10 +826,10 @@ pub fn generate_stub<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
     let stub: Vec<i8> = vec![0xC3u8.cast_signed()];
-    Ok(Some(Value::new_object(
+    Ok(Some(Value::try_new_object(
         vm.garbage_collector(),
         ristretto_classloader::Reference::from(stub),
-    )))
+    )?))
 }
 
 #[cfg(target_os = "windows")]

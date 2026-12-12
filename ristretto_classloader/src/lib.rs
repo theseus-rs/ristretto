@@ -82,7 +82,7 @@ pub use class_path_entry::{ClassPathEntry, Manifest, Memory, manifest};
 pub use error::{Error, Result};
 pub use field::Field;
 pub use gc_object::{
-    AtomicPrimitiveElement, ClassValueSlot, FastArrayAccess, FastRefStore, FlatGuard,
+    AtomicPrimitiveElement, ClassHeapValue, FastArrayAccess, FastRefStore, FlatGuard,
     FlatObjectArray, FlatObjectView, FlatRefArrayWriteGuard, FlatReference, FlatReferenceMut,
     FlatSliceMut, FlatSliceRef, GcObject, GcObjectWeak, RawFieldValue,
 };

@@ -44,10 +44,10 @@ pub async fn generate_ec_key_pair<T: Thread + 'static>(
     let array_class = thread.class("[[B").await?;
     let vm = thread.vm()?;
     let gc = vm.garbage_collector();
-    let s_val = bytes_to_java_byte_array(gc, &s_bytes);
-    let w_val = bytes_to_java_byte_array(gc, &w_bytes);
+    let s_val = bytes_to_java_byte_array(gc, &s_bytes)?;
+    let w_val = bytes_to_java_byte_array(gc, &w_bytes)?;
     let reference = Reference::try_from((array_class, vec![s_val, w_val]))?;
-    Ok(Some(Value::new_object(gc, reference)))
+    Ok(Some(Value::try_new_object_async(gc, reference).await?))
 }
 
 #[intrinsic_method(
@@ -85,7 +85,7 @@ mod tests {
             (OID_SECP521R1, true),
             (&[0x06, 0x02, 0x01, 0x02][..], false),
         ] {
-            let params = bytes_to_java_byte_array(gc, oid);
+            let params = bytes_to_java_byte_array(gc, oid)?;
             let result = is_curve_supported(Arc::clone(&thread), Parameters::new(vec![params]))?;
             assert_eq!(result, Some(Value::from(expected)));
         }
@@ -110,8 +110,8 @@ mod tests {
                 Arc::clone(&thread),
                 Parameters::new(vec![
                     Value::Int(bits),
-                    bytes_to_java_byte_array(gc, oid),
-                    bytes_to_java_byte_array(gc, &seed),
+                    bytes_to_java_byte_array(gc, oid)?,
+                    bytes_to_java_byte_array(gc, &seed)?,
                 ]),
             )
             .await?
