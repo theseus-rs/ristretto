@@ -15,7 +15,7 @@ workspace = true
 
 [dependencies]
 ahash = { workspace = true }
-ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
 thiserror = { workspace = true }
 
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris"))))'.dependencies]

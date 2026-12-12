@@ -33,7 +33,7 @@ workspace = true
 indexmap = { workspace = true }
 jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 regex = { workspace = true }
-ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
