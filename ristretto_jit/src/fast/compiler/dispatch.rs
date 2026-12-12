@@ -76,13 +76,13 @@ pub(super) fn emit_bytecode_loop(
                 if redirected.iter().any(|(pc, _)| *pc == target_pc) {
                     continue;
                 }
-                let real_block = *blocks
-                    .get(&target_pc)
-                    .ok_or(InvalidBlockAddress(target_pc))?;
+                let Some(&real_block) = blocks.get(&target_pc) else {
+                    return Err(InvalidBlockAddress(target_pc));
+                };
                 let trampoline = builder.create_block();
-                let stack_sig = block_stack_params
-                    .get(&target_pc)
-                    .ok_or(InvalidBlockAddress(target_pc))?;
+                let Some(stack_sig) = block_stack_params.get(&target_pc) else {
+                    return Err(InvalidBlockAddress(target_pc));
+                };
                 let mut ref_param_indices = Vec::new();
                 for (idx, &(ty, is_ref)) in stack_sig.iter().enumerate() {
                     builder.append_block_param(trampoline, ty);

@@ -265,7 +265,9 @@ impl Tlab {
 
         // Refill TLAB (try next hole in recyclable block, else acquire new recyclable/empty block).
         self.refill(collector, slot, aligned, true)?;
-        let raw = self.alloc_fast(aligned).ok_or(Error::OutOfMemory)?;
+        let Some(raw) = self.alloc_fast(aligned) else {
+            return Err(Error::OutOfMemory);
+        };
         // SAFETY: `raw` is a fresh 16-byte-aligned slice of `aligned` bytes inside `self.block`.
         unsafe {
             if aligned > HEADER_SIZE {
@@ -967,7 +969,9 @@ impl ExecutionContext {
             .tlab
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tlab = guard.as_mut().ok_or(Error::OutOfMemory)?;
+        let Some(tlab) = guard.as_mut() else {
+            return Err(Error::OutOfMemory);
+        };
         let delta = (cursor as usize).saturating_sub(span_start as usize);
         tlab.cursor = cursor;
         tlab.shadow_frame_top = shadow_frame_top;

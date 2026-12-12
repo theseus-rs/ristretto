@@ -978,7 +978,7 @@ pub(crate) fn write_tagged_return_value(
         writer.write_u8(tag::VOID);
         return;
     };
-    let val = value.cloned().unwrap_or(Value::Object(None));
+    let val = value.cloned().unwrap_or_else(Value::null);
     write_tagged_value(writer, Some(ret_type), &val, ids);
 }
 

@@ -456,9 +456,10 @@ pub(crate) async fn member_field_offset<T: Thread + 'static>(
     };
     // Members created by reflection or enumeration can lack a cached offset.
     let class = get_class_no_init(thread, &owner).await?;
-    let (declaring, field) = class
-        .resolve_field(&name, member_field_type(&ty)?.as_ref())?
-        .ok_or(NoSuchFieldError(name))?;
+    let Some((declaring, field)) = class.resolve_field(&name, member_field_type(&ty)?.as_ref())?
+    else {
+        return Err(NoSuchFieldError(name).into());
+    };
     Ok(i64::try_from(declaring.field_storage_slot(&field)?)?)
 }
 

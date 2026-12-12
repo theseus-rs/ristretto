@@ -53,7 +53,7 @@ pub async fn try_finally<T: Thread + 'static>(
         Err(error) => return Err(error),
     };
 
-    let mut cleanup_arguments = vec![thrown.clone().unwrap_or(Value::Object(None))];
+    let mut cleanup_arguments = vec![thrown.clone().unwrap_or_else(Value::null)];
     if has_result {
         cleanup_arguments.push(result);
     }

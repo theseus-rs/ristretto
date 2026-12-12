@@ -29,7 +29,7 @@ pub async fn expand_stack_frame_info<T: Thread + 'static>(
         let this_ref = this.as_object_ref()?;
         this_ref
             .value("classOrMemberName")
-            .unwrap_or(Value::Object(None))
+            .unwrap_or_else(|_| Value::null())
     };
 
     // If the member/class reference is null, there is nothing to expand

@@ -97,8 +97,11 @@ async fn exchange_int_word<T: Thread + 'static, const N: usize>(
     } else if offset & STATIC_FIELD_OFFSET_MASK != 0 {
         exchange_field_word(thread, &base, offset, BaseType::Int, |old| {
             let old = old.as_i32()?;
-            Ok(((old & mask) == (expected & mask))
-                .then_some(Value::Int((old & !mask) | (new & mask))))
+            if (old & mask) == (expected & mask) {
+                Ok(Some(Value::Int((old & !mask) | (new & mask))))
+            } else {
+                Ok(None)
+            }
         })
         .await?
         .as_i32()?
@@ -191,7 +194,11 @@ pub async fn compare_and_exchange_long<T: Thread + 'static>(
         offset
     } else if offset & STATIC_FIELD_OFFSET_MASK != 0 {
         exchange_field_word(&*thread, &base, offset, BaseType::Long, |old| {
-            Ok((old.as_i64()? == expected).then_some(Value::Long(new)))
+            if old.as_i64()? == expected {
+                Ok(Some(Value::Long(new)))
+            } else {
+                Ok(None)
+            }
         })
         .await?
         .as_i64()?

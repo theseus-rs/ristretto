@@ -205,10 +205,10 @@ pub async fn get_stack_trace_element<T: Thread + 'static>(
         };
         let (class_mirror, method_name_val, method_desc_val, pc_val) = {
             let (_class, parts) = frame_info.as_class_vec_ref()?;
-            let class_mirror = parts.first().cloned().unwrap_or(Value::Object(None));
-            let method_name = parts.get(1).cloned().unwrap_or(Value::Object(None));
-            let method_desc = parts.get(2).cloned().unwrap_or(Value::Object(None));
-            let pc = parts.get(3).cloned().unwrap_or(Value::Object(None));
+            let class_mirror = parts.first().cloned().unwrap_or_else(Value::null);
+            let method_name = parts.get(1).cloned().unwrap_or_else(Value::null);
+            let method_desc = parts.get(2).cloned().unwrap_or_else(Value::null);
+            let pc = parts.get(3).cloned().unwrap_or_else(Value::null);
             (class_mirror, method_name, method_desc, pc)
         };
         let class = crate::java::lang::class::get_class(&thread, &class_mirror).await?;

@@ -583,9 +583,9 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
         .vm()?
         .resolved_constants
         .for_class_file(caller, class_file);
-    let entry = entries
-        .get(index)
-        .ok_or(crate::Error::InvalidConstantIndex(index))?;
+    let Some(entry) = entries.get(index) else {
+        return Err(crate::Error::InvalidConstantIndex(index));
+    };
     if let Some(value) = entry.get() {
         return match value {
             Ok(slot) => Ok(slot.to_value().unwrap_or(Value::Object(None))),

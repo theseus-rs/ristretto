@@ -38,7 +38,9 @@ impl GarbageCollector {
             return result;
         }
         let mut fallback = lock(&self.fallback);
-        let fb = fallback.as_mut().ok_or(Error::OutOfMemory)?;
+        let Some(fb) = fallback.as_mut() else {
+            return Err(Error::OutOfMemory);
+        };
         fb.tlab
             .alloc_flat_zeroed(self, &fb.slot, total_size, type_id, aux, extra_flags)
     }
@@ -146,7 +148,9 @@ impl GarbageCollector {
         // SAFETY: caller guarantees `src` is a live rooted flat JVM header.
         let (type_id, aux, is_ref, total_size, has_refs) = unsafe {
             let hdr = &*src.0;
-            let desc = self.types.get(hdr.type_id).ok_or(Error::OutOfMemory)?;
+            let Some(desc) = self.types.get(hdr.type_id) else {
+                return Err(Error::OutOfMemory);
+            };
             let total = desc.total_alloc_size(hdr.aux);
             let refs = match desc.kind {
                 FlatObjectKind::Instance => !desc.ref_offsets.is_empty(),
@@ -280,9 +284,9 @@ impl GarbageCollector {
                     let prev = slot.attach();
                     DetachSlot(slot, prev)
                 });
-                let raw = tlab
-                    .alloc_fast_uncounted(aligned)
-                    .ok_or(Error::OutOfMemory)?;
+                let Some(raw) = tlab.alloc_fast_uncounted(aligned) else {
+                    return Err(Error::OutOfMemory);
+                };
                 Ok(publish_flat(raw.cast::<ObjectHeader>(), None))
             };
 
@@ -588,9 +592,9 @@ impl GarbageCollector {
                     let prev = slot.attach();
                     DetachSlot(slot, prev)
                 });
-                let raw = tlab
-                    .alloc_fast_uncounted(total_size)
-                    .ok_or(Error::OutOfMemory)?;
+                let Some(raw) = tlab.alloc_fast_uncounted(total_size) else {
+                    return Err(Error::OutOfMemory);
+                };
                 let header = raw.cast::<ObjectHeader>();
                 let Some(val) = value_opt.take() else {
                     return Err(Error::OutOfMemory);

@@ -121,11 +121,9 @@ pub async fn resolve_method_ref_for_class_file(
     let refs = vm
         .method_ref_cache()
         .for_class_file(caller_class, class_file);
-    let entry =
-        refs.get(method_index)
-            .ok_or(ristretto_classfile::Error::InvalidConstantPoolIndex(
-                method_index,
-            ))?;
+    let Some(entry) = refs.get(method_index) else {
+        return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(method_index).into());
+    };
     if let Some(resolved) = entry.get(invoke_kind) {
         return Ok(resolved.clone());
     }

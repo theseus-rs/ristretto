@@ -318,7 +318,7 @@ impl FlatObjectArray<'_> {
             Value::Object(None) => std::ptr::null_mut(),
             _ => {
                 // Can never match a reference slot; return current value.
-                let cur = self.get(index).unwrap_or(Value::Object(None));
+                let cur = self.get(index).unwrap_or_else(Value::null);
                 return Ok((cur, false));
             }
         };

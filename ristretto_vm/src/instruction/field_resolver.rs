@@ -35,8 +35,9 @@ impl ResolvedFieldRef {
                         stack.push_frame_value(value)?;
                         return Ok(ExecutionResult::Continue);
                     }
-                    let obj = GcObject::from_heap_ref_rooted(gc, href)
-                        .ok_or(NullPointerException(None))?;
+                    let Some(obj) = GcObject::from_heap_ref_rooted(gc, href) else {
+                        return Err(NullPointerException(None).into());
+                    };
                     let object = obj.as_object_view()?;
                     stack.push(self.get(&object)?)?;
                 } else {
@@ -53,8 +54,9 @@ impl ResolvedFieldRef {
                     if self.try_put_raw(gc, href, value)? {
                         return Ok(ExecutionResult::Continue);
                     }
-                    let obj = GcObject::from_heap_ref_rooted(gc, href)
-                        .ok_or(NullPointerException(None))?;
+                    let Some(obj) = GcObject::from_heap_ref_rooted(gc, href) else {
+                        return Err(NullPointerException(None).into());
+                    };
                     let rooted_val = value.into_value(Some(gc), None);
                     let mut object = obj.as_reference_mut()?;
                     self.put(&mut object, rooted_val)?;

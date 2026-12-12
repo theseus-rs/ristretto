@@ -78,7 +78,7 @@ fn intern_thread_group_recursive(inner: &mut JfrInner, group_val: &Value, depth:
         let Ok(obj) = group_val.as_object_ref() else {
             return 0;
         };
-        let parent_val = obj.value("parent").unwrap_or(Value::Object(None));
+        let parent_val = obj.value("parent").unwrap_or_else(|_| Value::null());
         let name = obj
             .value("name")
             .ok()
@@ -113,7 +113,7 @@ fn register_java_thread(inner: &mut JfrInner, thread_obj: &Value, fallback_tid: 
             && !holder.is_null()
             && let Ok(holder_obj) = holder.as_object_ref()
         {
-            holder_obj.value("group").unwrap_or(Value::Object(None))
+            holder_obj.value("group").unwrap_or_else(|_| Value::null())
         } else {
             Value::Object(None)
         }

@@ -67,12 +67,13 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
                 "copySwapMemory0: invalid source type".to_string(),
             ));
         };
-        let src_end = src_off
-            .checked_add(bytes)
-            .ok_or(ArrayIndexOutOfBoundsException {
+        let Some(src_end) = src_off.checked_add(bytes) else {
+            return Err(ArrayIndexOutOfBoundsException {
                 index: i32::MAX,
                 length: src_bytes.len(),
-            })?;
+            }
+            .into());
+        };
         if src_end > src_bytes.len() {
             return Err(ArrayIndexOutOfBoundsException {
                 index: i32::try_from(src_end).unwrap_or(i32::MAX),
@@ -100,12 +101,13 @@ pub fn copy_swap_memory_0<T: Thread + 'static>(
                 "copySwapMemory0: invalid destination type".to_string(),
             ));
         };
-        let dest_end = dest_off
-            .checked_add(bytes)
-            .ok_or(ArrayIndexOutOfBoundsException {
+        let Some(dest_end) = dest_off.checked_add(bytes) else {
+            return Err(ArrayIndexOutOfBoundsException {
                 index: i32::MAX,
                 length: dest_bytes.len(),
-            })?;
+            }
+            .into());
+        };
         if dest_end > dest_bytes.len() {
             return Err(ArrayIndexOutOfBoundsException {
                 index: i32::try_from(dest_end).unwrap_or(i32::MAX),

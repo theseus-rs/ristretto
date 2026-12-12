@@ -188,11 +188,10 @@ impl RustValue for &str {
             this_class: class_index,
             ..Default::default()
         };
-        Class::from(None, class_file)
-            .and_then(Object::new)
-            .map_or(Value::Object(None), |object| {
-                Value::from_object(collector, object)
-            })
+        match Class::from(None, class_file).and_then(Object::new) {
+            Ok(object) => Value::from_object(collector, object),
+            Err(_) => Value::null(),
+        }
     }
 
     fn as_rust_string(&self) -> Option<&str> {

@@ -62,7 +62,7 @@ fn inspect_raw_raster(raster: &Value) -> Result<Option<RawRasterInfo>> {
         .value("data")
         .ok()
         .filter(|v| !v.is_null())
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     let data_offsets: Vec<usize> = obj
         .value("dataOffsets")
         .ok()

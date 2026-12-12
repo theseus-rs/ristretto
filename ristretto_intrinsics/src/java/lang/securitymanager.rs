@@ -80,7 +80,7 @@ async fn is_system_or_ancestor_loader<T: Thread + 'static>(
             .as_object_ref()
             .ok()
             .and_then(|obj| obj.value("parent").ok())
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
         current = next;
     }
     false

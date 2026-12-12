@@ -185,14 +185,20 @@ pub async fn wrap<T: Thread + 'static>(
         let prop_class = thread.class("org/ietf/jgss/MessageProp").await?;
         let get_priv = prop_class.try_get_method("getPrivacy", "()Z")?;
         let get_qop = prop_class.try_get_method("getQOP", "()I")?;
-        let priv_v = thread
+        let priv_v = match thread
             .execute(&prop_class, &get_priv, std::slice::from_ref(&prop))
             .await?
-            .map_or(Ok(false), |v| v.as_bool())?;
-        let qop_v = thread
+        {
+            Some(v) => v.as_bool()?,
+            None => false,
+        };
+        let qop_v = match thread
             .execute(&prop_class, &get_qop, std::slice::from_ref(&prop))
             .await?
-            .map_or(Ok(0), |v| v.as_i32())?;
+        {
+            Some(v) => v.as_i32()?,
+            None => 0,
+        };
         (priv_v, qop_v)
     };
     let msg_bytes = signed_to_bytes(&msg.as_byte_vec_ref()?);

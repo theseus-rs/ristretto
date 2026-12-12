@@ -1420,7 +1420,7 @@ pub async fn scan_keychain_0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let receiver = parameters.pop().unwrap_or(Value::Object(None));
+    let receiver = parameters.pop().unwrap_or_else(|_| Value::null());
     scan_keychain_impl(thread, receiver, None).await
 }
 
@@ -1433,7 +1433,7 @@ pub async fn scan_keychain_1<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let store_name_val = Value::Object(parameters.pop_reference()?);
-    let receiver = parameters.pop().unwrap_or(Value::Object(None));
+    let receiver = parameters.pop().unwrap_or_else(|_| Value::null());
     let store_name = if store_name_val.is_null() {
         None
     } else {

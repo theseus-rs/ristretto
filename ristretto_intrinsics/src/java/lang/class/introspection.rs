@@ -227,7 +227,7 @@ pub async fn get_signers<T: Thread + 'static>(
     if class.is_primitive() || class.is_array() {
         return Ok(Some(Value::Object(None)));
     }
-    Ok(Some(class.signers()?.unwrap_or(Value::Object(None))))
+    Ok(Some(class.signers()?.unwrap_or_else(Value::null)))
 }
 
 #[intrinsic_method(

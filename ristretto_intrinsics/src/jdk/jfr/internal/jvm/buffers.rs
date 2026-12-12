@@ -201,7 +201,7 @@ fn get_cached_event_writer<T: Thread + 'static>(thread: &Arc<T>) -> Result<Value
     Ok(inner
         .thread_buffers
         .get(&tid_key)
-        .map_or(Value::Object(None), |b| b.writer_object.clone()))
+        .map_or_else(Value::null, |b| b.writer_object.clone()))
 }
 
 #[intrinsic_method(

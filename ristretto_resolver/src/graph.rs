@@ -444,7 +444,10 @@ fn validate_coordinate(coordinate: &ArtifactCoordinate) -> Result<()> {
 }
 
 fn validate_optional_coordinate(coordinate: Option<&ArtifactCoordinate>) -> Result<()> {
-    coordinate.map_or(Ok(()), validate_coordinate)
+    if let Some(coordinate) = coordinate {
+        validate_coordinate(coordinate)?;
+    }
+    Ok(())
 }
 
 fn artifact_resource_url(

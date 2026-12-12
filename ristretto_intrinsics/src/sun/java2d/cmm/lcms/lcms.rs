@@ -673,7 +673,7 @@ pub async fn get_profile_id<T: Thread + 'static>(
         let activated = thread
             .execute(&icc_class, &method, std::slice::from_ref(&profile))
             .await?;
-        return Ok(Some(activated.unwrap_or(Value::Object(None))));
+        return Ok(Some(activated.unwrap_or_else(Value::null)));
     }
     if let Some(method) = icc_class.method("activate", "()V") {
         let _ = thread

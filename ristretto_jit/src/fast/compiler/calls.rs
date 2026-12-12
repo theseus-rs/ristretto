@@ -894,7 +894,9 @@ fn emit_inlined_callee<'a>(
         _ => 0,
     };
 
-    let block_zero = *callee_blocks.get(&0).ok_or(InvalidBlockAddress(0))?;
+    let Some(&block_zero) = callee_blocks.get(&0) else {
+        return Err(InvalidBlockAddress(0));
+    };
     builder.ins().jump(block_zero, &[]);
     builder.switch_to_block(block_zero);
 

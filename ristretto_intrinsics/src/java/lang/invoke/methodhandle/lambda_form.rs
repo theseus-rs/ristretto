@@ -151,7 +151,7 @@ async fn interpret_name<T: Thread + 'static>(
         call_args.extend(resolved_args);
         invoke_handle(thread.clone(), Parameters::new(call_args), "invokeBasic")
             .await?
-            .unwrap_or(Value::Object(None))
+            .unwrap_or_else(Value::null)
     } else {
         return Err(InternalError(
             "NamedFunction has neither member nor resolvedHandle - cannot invoke".to_string(),

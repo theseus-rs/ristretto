@@ -816,12 +816,13 @@ pub fn read<T: Thread + 'static>(
     {
         let mut guard = output_ref.as_reference_mut()?;
         let output_bytes = guard.as_byte_vec_mut()?;
-        let output_end = off.checked_add(to_read).ok_or({
-            ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
+        let Some(output_end) = off.checked_add(to_read) else {
+            return Err(ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
                 index: i32::MAX,
                 length: output_bytes.len(),
             }
-        })?;
+            .into());
+        };
         if output_end > output_bytes.len() {
             return Err(ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
                 #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -830,12 +831,13 @@ pub fn read<T: Thread + 'static>(
             }
             .into());
         }
-        let input_end = pos.checked_add(to_read).ok_or({
-            ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
+        let Some(input_end) = pos.checked_add(to_read) else {
+            return Err(ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
                 index: i32::MAX,
                 length: entry.data.len(),
             }
-        })?;
+            .into());
+        };
         let output = bounds::range_mut(output_bytes, off..output_end, "ZipFile.read output")?;
         let input = bounds::range(&entry.data, pos..input_end, "ZipFile.read entry")?;
         for (slot, byte) in output.iter_mut().zip(input) {

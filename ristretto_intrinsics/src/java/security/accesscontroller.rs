@@ -368,7 +368,7 @@ async fn construct_access_control_context<T: Thread + 'static>(
     acc.set_value("isAuthorized", Value::from(true))?;
     acc.set_value(
         "privilegedContext",
-        privileged_context.unwrap_or(Value::Object(None)),
+        privileged_context.unwrap_or_else(Value::null),
     )?;
     Ok(Value::try_from_object_async(vm.garbage_collector(), acc).await?)
 }

@@ -32,7 +32,9 @@ pub(crate) fn get_blocks(
     }
     let mut reference_parameters = Vec::new();
     for (address, block) in &blocks {
-        let stack = states.get(address).ok_or(InvalidBlockAddress(*address))?;
+        let Some(stack) = states.get(address) else {
+            return Err(InvalidBlockAddress(*address));
+        };
         let parameters = function_builder.func.dfg.block_params(*block);
         if stack.len() != parameters.len() {
             return Err(InternalError("block stack arity mismatch".to_owned()));
@@ -96,14 +98,14 @@ fn analyze_stacks(
         )?;
     }
     while let Some(mut address) = pending.pop_front() {
-        let mut stack = states
-            .get(&address)
-            .ok_or(InvalidBlockAddress(address))?
-            .clone();
+        let Some(stack) = states.get(&address) else {
+            return Err(InvalidBlockAddress(address));
+        };
+        let mut stack = stack.clone();
         loop {
-            let instruction = by_address
-                .get(&address)
-                .ok_or(InvalidBlockAddress(address))?;
+            let Some(instruction) = by_address.get(&address) else {
+                return Err(InvalidBlockAddress(address));
+            };
             instruction::simulate(&mut stack, constant_pool, instruction)?;
             for offset in instruction.branch_offsets() {
                 let target = usize::try_from(i64::try_from(address)? + i64::from(offset))?;

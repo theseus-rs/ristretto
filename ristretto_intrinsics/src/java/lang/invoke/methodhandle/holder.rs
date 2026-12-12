@@ -208,8 +208,10 @@ async fn dispatch_holder_method_internal<T: Thread + 'static>(
             } else {
                 let mirror = member.as_object_ref()?.value("clazz")?;
                 let target_class = crate::java::lang::class::get_class(&*thread, &mirror).await?;
-                let allocation_mirror = direct_constructor_instance_class(&method_handle)?
-                    .or(method_handle_return_class(&method_handle)?);
+                let allocation_mirror = match direct_constructor_instance_class(&method_handle)? {
+                    Some(mirror) => Some(mirror),
+                    None => method_handle_return_class(&method_handle)?,
+                };
                 if let Some(allocation_mirror) = allocation_mirror {
                     let allocation_class =
                         crate::java::lang::class::get_class(&*thread, &allocation_mirror).await?;

@@ -705,7 +705,9 @@ fn emit_switch(
     let mut forwarding = std::collections::BTreeMap::new();
     let mut target = |offset: i32| -> Result<Block> {
         let address = usize::try_from(i64::try_from(program_counter)? + i64::from(offset))?;
-        let block = *blocks.get(&address).ok_or(InvalidBlockAddress(address))?;
+        let Some(&block) = blocks.get(&address) else {
+            return Err(InvalidBlockAddress(address));
+        };
         if arguments.is_empty() {
             Ok(block)
         } else {
@@ -724,7 +726,9 @@ fn emit_switch(
     let default_block = target(default)?;
     switch.emit(function_builder, index, default_block);
     for (address, block) in forwarding {
-        let target = *blocks.get(&address).ok_or(InvalidBlockAddress(address))?;
+        let Some(&target) = blocks.get(&address) else {
+            return Err(InvalidBlockAddress(address));
+        };
         function_builder.switch_to_block(block);
         function_builder.ins().jump(target, &arguments);
     }

@@ -54,12 +54,13 @@ impl DeflaterContext {
 }
 
 fn checked_array_end(offset: usize, len: usize, array_len: usize) -> Result<usize> {
-    let end = offset.checked_add(len).ok_or(
-        ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
+    let Some(end) = offset.checked_add(len) else {
+        return Err(ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
             index: i32::MAX,
             length: array_len,
-        },
-    )?;
+        }
+        .into());
+    };
     if offset > array_len || end > array_len {
         return Err(ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
             index: i32::try_from(end).unwrap_or(i32::MAX),

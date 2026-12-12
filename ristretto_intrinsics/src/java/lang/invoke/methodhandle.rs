@@ -117,9 +117,9 @@ pub async fn link_to_interface<T: Thread + 'static>(
     // after being drained from the stack using the call site descriptor.
     // The last parameter is the MemberName.
     let mut arguments: Vec<Value> = parameters.into_vec();
-    let member = arguments
-        .pop()
-        .ok_or(InternalError("Missing MemberName".to_string()))?;
+    let Some(member) = arguments.pop() else {
+        return Err(InternalError("Missing MemberName".to_string()));
+    };
     let result = call_method_handle_target(thread, &member, arguments).await?;
     Ok(Some(result))
 }
@@ -137,9 +137,11 @@ pub async fn link_to_native<T: Thread + 'static>(
     // The trailing parameter is either a `jdk.internal.foreign.abi.NativeEntryPoint` (FFM
     // downcall) or a `java.lang.invoke.MemberName` (legacy fallback).
     let mut arguments: Vec<Value> = parameters.into_vec();
-    let trailing = arguments.pop().ok_or(InternalError(
-        "Missing NativeEntryPoint or MemberName".to_string(),
-    ))?;
+    let Some(trailing) = arguments.pop() else {
+        return Err(InternalError(
+            "Missing NativeEntryPoint or MemberName".to_string(),
+        ));
+    };
 
     let trailing_class_name = trailing
         .as_object_ref()
@@ -186,9 +188,9 @@ pub async fn link_to_special<T: Thread + 'static>(
     // after being drained from the stack using the call site descriptor.
     // The last parameter is the MemberName.
     let mut arguments: Vec<Value> = parameters.into_vec();
-    let member = arguments
-        .pop()
-        .ok_or(InternalError("Missing MemberName".to_string()))?;
+    let Some(member) = arguments.pop() else {
+        return Err(InternalError("Missing MemberName".to_string()));
+    };
     let result = call_method_handle_target(thread, &member, arguments).await?;
     Ok(Some(result))
 }
@@ -205,9 +207,9 @@ pub async fn link_to_static<T: Thread + 'static>(
     // after being drained from the stack using the call site descriptor.
     // The last parameter is the MemberName.
     let mut arguments: Vec<Value> = parameters.into_vec();
-    let member = arguments
-        .pop()
-        .ok_or(InternalError("Missing MemberName".to_string()))?;
+    let Some(member) = arguments.pop() else {
+        return Err(InternalError("Missing MemberName".to_string()));
+    };
     let result = call_method_handle_target(thread, &member, arguments).await?;
     Ok(Some(result))
 }
@@ -224,9 +226,9 @@ pub async fn link_to_virtual<T: Thread + 'static>(
     // after being drained from the stack using the call site descriptor.
     // The last parameter is the MemberName.
     let mut arguments: Vec<Value> = parameters.into_vec();
-    let member = arguments
-        .pop()
-        .ok_or(InternalError("Missing MemberName".to_string()))?;
+    let Some(member) = arguments.pop() else {
+        return Err(InternalError("Missing MemberName".to_string()));
+    };
     let result = call_method_handle_target(thread, &member, arguments).await?;
     Ok(Some(result))
 }

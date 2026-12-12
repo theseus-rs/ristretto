@@ -61,13 +61,13 @@ impl<'a> ByteReader<'a> {
     /// Returns a reference to an array of exactly `N` bytes.
     #[inline]
     fn read_array<const N: usize>(&mut self) -> crate::Result<&[u8; N]> {
-        let end = self.pos.checked_add(N).ok_or(EOF_ERR)?;
-        let array = self
-            .data
-            .get(self.pos..end)
-            .ok_or(EOF_ERR)?
-            .try_into()
-            .map_err(|_| EOF_ERR)?;
+        let Some(end) = self.pos.checked_add(N) else {
+            return Err(EOF_ERR);
+        };
+        let Some(slice) = self.data.get(self.pos..end) else {
+            return Err(EOF_ERR);
+        };
+        let array = slice.try_into().map_err(|_| EOF_ERR)?;
         self.pos = end;
         Ok(array)
     }
@@ -167,8 +167,12 @@ impl<'a> ByteReader<'a> {
     /// Returns `UnexpectedEof` if fewer than `len` bytes remain.
     #[inline]
     pub fn read_bytes(&mut self, len: usize) -> crate::Result<&'a [u8]> {
-        let end = self.pos.checked_add(len).ok_or(EOF_ERR)?;
-        let slice = self.data.get(self.pos..end).ok_or(EOF_ERR)?;
+        let Some(end) = self.pos.checked_add(len) else {
+            return Err(EOF_ERR);
+        };
+        let Some(slice) = self.data.get(self.pos..end) else {
+            return Err(EOF_ERR);
+        };
         self.pos = end;
         Ok(slice)
     }
@@ -190,7 +194,9 @@ impl<'a> ByteReader<'a> {
     /// Returns `UnexpectedEof` if fewer than `len` bytes remain.
     #[inline]
     pub fn skip(&mut self, len: usize) -> crate::Result<()> {
-        let end = self.pos.checked_add(len).ok_or(EOF_ERR)?;
+        let Some(end) = self.pos.checked_add(len) else {
+            return Err(EOF_ERR);
+        };
         if end > self.data.len() {
             return Err(EOF_ERR);
         }

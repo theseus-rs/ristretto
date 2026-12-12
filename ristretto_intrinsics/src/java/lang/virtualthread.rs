@@ -28,7 +28,7 @@ pub fn notify_jvmti_end<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    let vthread = parameters.pop().unwrap_or_else(|_| Value::null());
     if let Ok(vm) = thread.vm()
         && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
         && hooks.is_active()
@@ -59,7 +59,7 @@ pub fn notify_jvmti_mount<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let hide = parameters.pop_bool().unwrap_or(false);
-    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    let vthread = parameters.pop().unwrap_or_else(|_| Value::null());
     if let Ok(vm) = thread.vm()
         && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
         && hooks.is_active()
@@ -74,7 +74,7 @@ pub fn notify_jvmti_start<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    let vthread = parameters.pop().unwrap_or_else(|_| Value::null());
     if let Ok(vm) = thread.vm()
         && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
         && hooks.is_active()
@@ -90,7 +90,7 @@ pub fn notify_jvmti_unmount<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let hide = parameters.pop_bool().unwrap_or(false);
-    let vthread = parameters.pop().unwrap_or(Value::Object(None));
+    let vthread = parameters.pop().unwrap_or_else(|_| Value::null());
     if let Ok(vm) = thread.vm()
         && let Some(hooks) = JvmtiHookRegistry::try_for_vm(&*vm)
         && hooks.is_active()

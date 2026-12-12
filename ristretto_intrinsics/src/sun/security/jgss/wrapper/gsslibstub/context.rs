@@ -69,14 +69,14 @@ async fn extract_channel_bindings<T: Thread + 'static>(
     let init_addr_val = thread
         .execute(&cb_class, &get_init, std::slice::from_ref(cb_val))
         .await?
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     let (initiator_addrtype, initiator_address) = if init_addr_val.is_null() {
         (default_addr_type, Vec::new())
     } else {
         let bytes_val = thread
             .execute(&inet_class, &get_addr, &[init_addr_val])
             .await?
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
         if bytes_val.is_null() {
             (default_addr_type, Vec::new())
         } else {
@@ -91,14 +91,14 @@ async fn extract_channel_bindings<T: Thread + 'static>(
     let acc_addr_val = thread
         .execute(&cb_class, &get_acc, std::slice::from_ref(cb_val))
         .await?
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     let (acceptor_addrtype, acceptor_address) = if acc_addr_val.is_null() {
         (default_addr_type, Vec::new())
     } else {
         let bytes_val = thread
             .execute(&inet_class, &get_addr, &[acc_addr_val])
             .await?
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(Value::null);
         if bytes_val.is_null() {
             (default_addr_type, Vec::new())
         } else {
@@ -113,7 +113,7 @@ async fn extract_channel_bindings<T: Thread + 'static>(
     let app_val = thread
         .execute(&cb_class, &get_app, std::slice::from_ref(cb_val))
         .await?
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     let application_data = if app_val.is_null() {
         Vec::new()
     } else {

@@ -476,7 +476,7 @@ impl Thread {
         let scope_object = continuation
             .as_object_ref()?
             .value("scope")
-            .unwrap_or(Value::Object(None));
+            .unwrap_or_else(|_| Value::null());
         let vm = self.vm()?;
         let registry = ContinuationRegistry::for_vm(&vm)?;
 

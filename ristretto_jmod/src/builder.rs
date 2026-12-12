@@ -446,10 +446,9 @@ impl JmodBuilder {
     /// [`Error::ClassFile`], [`Error::InvalidOption`], [`Error::Zip`], or [`Error::Io`] on build
     /// failure.
     pub fn write_to<W: Write + Seek>(&self, mut writer: W) -> Result<usize> {
-        let raw_module_info = self
-            .module_info
-            .as_deref()
-            .ok_or(Error::MissingModuleInfo)?;
+        let Some(raw_module_info) = self.module_info.as_deref() else {
+            return Err(Error::MissingModuleInfo);
+        };
 
         if let Some(version) = &self.module_version {
             validate_module_version(version)?;
@@ -645,10 +644,9 @@ pub fn create_jmod(output: impl AsRef<Path>, options: &CreateOptions) -> Result<
         )?;
     }
 
-    let raw_module_info = builder
-        .module_info
-        .as_deref()
-        .ok_or(Error::MissingModuleInfo)?;
+    let Some(raw_module_info) = builder.module_info.as_deref() else {
+        return Err(Error::MissingModuleInfo);
+    };
 
     // 3. Optionally compute ModuleHashes if --hash-modules was supplied
     if let Some(pattern) = &options.hash_modules {

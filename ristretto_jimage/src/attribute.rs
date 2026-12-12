@@ -122,25 +122,33 @@ impl Attributes {
     pub(crate) fn from_slice(bytes: &[u8], mut offset: usize) -> Result<Self> {
         let mut attributes = Self::default();
         while offset < bytes.len() {
-            let data = *bytes.get(offset).ok_or(InvalidAttributeData)?;
+            let Some(&data) = bytes.get(offset) else {
+                return Err(InvalidAttributeData);
+            };
             let attribute_type = AttributeType::try_from(data >> 3)?;
             if attribute_type == AttributeType::End {
                 break;
             }
 
             let length = (data as usize & 0x7) + 1;
-            offset = offset.checked_add(1).ok_or(InvalidAttributeData)?;
-            let end = offset.checked_add(length).ok_or(InvalidAttributeData)?;
-            let value_bytes = bytes.get(offset..end).ok_or(InvalidAttributeData)?;
+            let Some(next_offset) = offset.checked_add(1) else {
+                return Err(InvalidAttributeData);
+            };
+            offset = next_offset;
+            let Some(end) = offset.checked_add(length) else {
+                return Err(InvalidAttributeData);
+            };
+            let Some(value_bytes) = bytes.get(offset..end) else {
+                return Err(InvalidAttributeData);
+            };
             let mut buffer = [0u8; 8];
-            let start = buffer
-                .len()
-                .checked_sub(value_bytes.len())
-                .ok_or(InvalidAttributeData)?;
-            buffer
-                .get_mut(start..)
-                .ok_or(InvalidAttributeData)?
-                .copy_from_slice(value_bytes);
+            let Some(start) = buffer.len().checked_sub(value_bytes.len()) else {
+                return Err(InvalidAttributeData);
+            };
+            let Some(target) = buffer.get_mut(start..) else {
+                return Err(InvalidAttributeData);
+            };
+            target.copy_from_slice(value_bytes);
             let value = usize::try_from(u64::from_be_bytes(buffer))?;
             attributes.apply_attribute(attribute_type, value);
             offset = end;
@@ -161,9 +169,13 @@ impl Attributes {
         };
 
         while offset < limit {
-            let end = offset.checked_add(1).ok_or(InvalidAttributeData)?;
+            let Some(end) = offset.checked_add(1) else {
+                return Err(InvalidAttributeData);
+            };
             let bytes = byte_source.get_bytes(offset..end)?;
-            let data = bytes.first().copied().ok_or(InvalidAttributeData)?;
+            let Some(data) = bytes.first().copied() else {
+                return Err(InvalidAttributeData);
+            };
             let attribute_type = AttributeType::try_from(data >> 3)?;
             if attribute_type == AttributeType::End {
                 break;
@@ -182,13 +194,17 @@ impl Attributes {
     /// Reads a multiple byte value from the byte source.
     #[inline]
     fn read_value(byte_source: &ByteSource, offset: usize, length: usize) -> Result<usize> {
-        let end = offset.checked_add(length).ok_or(InvalidAttributeData)?;
+        let Some(end) = offset.checked_add(length) else {
+            return Err(InvalidAttributeData);
+        };
         let bytes = byte_source.get_bytes(offset..end)?;
         let mut buffer = [0u8; 8];
-        let start = 8usize
-            .checked_sub(bytes.len())
-            .ok_or(InvalidAttributeData)?;
-        let target = buffer.get_mut(start..).ok_or(InvalidAttributeData)?;
+        let Some(start) = 8usize.checked_sub(bytes.len()) else {
+            return Err(InvalidAttributeData);
+        };
+        let Some(target) = buffer.get_mut(start..) else {
+            return Err(InvalidAttributeData);
+        };
         target.copy_from_slice(&bytes);
         let value = u64::from_be_bytes(buffer);
         let value = usize::try_from(value)?;

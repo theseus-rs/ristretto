@@ -135,12 +135,13 @@ pub fn update_bytes_0<T: Thread + 'static>(
     let guard = array_ref.as_reference()?;
     let bytes = guard.as_byte_vec_ref()?;
 
-    let end = off.checked_add(len).ok_or({
-        ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
+    let Some(end) = off.checked_add(len) else {
+        return Err(ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
             index: i32::MAX,
             length: bytes.len(),
         }
-    })?;
+        .into());
+    };
     if off >= bytes.len() || end > bytes.len() {
         return Err(ristretto_types::JavaError::ArrayIndexOutOfBoundsException {
             #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]

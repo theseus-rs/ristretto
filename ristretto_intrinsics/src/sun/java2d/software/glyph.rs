@@ -71,8 +71,8 @@ pub(crate) fn draw_glyph_list<T: Thread + 'static>(
             .ok()
             .and_then(|v| v.as_bool().ok())
             .unwrap_or(true);
-        let images = obj.value("images").unwrap_or(Value::Object(None));
-        let positions = obj.value("positions").unwrap_or(Value::Object(None));
+        let images = obj.value("images").unwrap_or_else(|_| Value::null());
+        let positions = obj.value("positions").unwrap_or_else(|_| Value::null());
         (len, gx, gy, use_pos, rgb_order, images, positions)
     };
 

@@ -71,10 +71,9 @@ impl LocalVariables {
         index: usize,
     ) -> Result<Value> {
         let kind = expected_type.into();
-        let variable = *self
-            .variables
-            .get(&(index, kind))
-            .ok_or(InvalidLocalVariableIndex(index))?;
+        let Some(&variable) = self.variables.get(&(index, kind)) else {
+            return Err(InvalidLocalVariableIndex(index));
+        };
         function_builder
             .try_use_var(variable)
             .map_err(|error| InternalError(error.to_string()))
@@ -159,10 +158,9 @@ impl LocalVariables {
                 "Expected {kind:?}, found {value_type:?}"
             )));
         }
-        let variable = *self
-            .variables
-            .get(&(index, kind))
-            .ok_or(InvalidLocalVariableIndex(index))?;
+        let Some(&variable) = self.variables.get(&(index, kind)) else {
+            return Err(InvalidLocalVariableIndex(index));
+        };
         function_builder
             .try_def_var(variable, value)
             .map_err(|error| InternalError(error.to_string()))

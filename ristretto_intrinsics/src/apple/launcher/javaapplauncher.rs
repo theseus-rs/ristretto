@@ -37,7 +37,7 @@ pub fn native_convert_and_release<T: Thread + 'static>(
         .objects
         .write()
         .remove(&handle)
-        .unwrap_or(Value::Object(None));
+        .unwrap_or_else(Value::null);
     Ok(Some(value))
 }
 

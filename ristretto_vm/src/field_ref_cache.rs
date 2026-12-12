@@ -389,10 +389,9 @@ impl ResolvedFieldRef {
 }
 
 pub(crate) async fn resolve_field_ref(frame: &Frame, index: u16) -> Result<Arc<ResolvedFieldRef>> {
-    let entry = frame
-        .field_refs()?
-        .get(index)
-        .ok_or(ristretto_classfile::Error::InvalidConstantPoolIndex(index))?;
+    let Some(entry) = frame.field_refs()?.get(index) else {
+        return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(index).into());
+    };
     // Preserve the interpreter's cache-hit path without upgrading its weak thread.
     if let Some(resolved) = entry.get() {
         return Ok(resolved.clone());

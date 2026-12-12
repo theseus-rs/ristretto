@@ -457,7 +457,7 @@ impl StackFrame {
             }
             Self::SameLocals1StackItemFrame { frame_type, stack } => {
                 bytes.write_u8(*frame_type)?;
-                let stack = stack.first().ok_or(InvalidStackFrameType(*frame_type))?;
+                let [stack] = stack;
                 stack.to_bytes(bytes)?;
             }
             Self::SameLocals1StackItemFrameExtended {
@@ -467,7 +467,7 @@ impl StackFrame {
             } => {
                 bytes.write_u8(*frame_type)?;
                 bytes.write_u16::<BigEndian>(*offset_delta)?;
-                let stack = stack.first().ok_or(InvalidStackFrameType(*frame_type))?;
+                let [stack] = stack;
                 stack.to_bytes(bytes)?;
             }
             Self::ChopFrame {
