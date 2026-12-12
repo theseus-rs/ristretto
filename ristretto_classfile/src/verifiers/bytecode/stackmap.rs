@@ -1,25 +1,37 @@
-//! # Stack Map Table Decoder
+//! # Stack Map Table Decoder and Generator
 //!
-//! This module provides efficient decoding and caching of `StackMapTable` attributes. The decoded
-//! frames are stored in a compact representation for fast lookup during the verification pass.
+//! This module provides efficient decoding, caching, and generation of `StackMapTable` attributes.
+//! The decoded frames are stored in a compact representation for fast lookup during the
+//! verification pass, and [`compute_stack_map`] computes `StackMapTable` frames for a method body
+//! using type-inference dataflow analysis.
 //!
 //! # Architecture
 //!
 //! The decoder converts the delta-encoded `StackMapTable` into absolute offsets and canonical frame
-//! representations, supporting O(1) lookup by bytecode offset.
+//! representations, supporting O(1) lookup by bytecode offset. The generator performs the inverse
+//! transformation, compacting inferred frames into the minimal JVMS §4.7.4 frame representations.
 //!
 //! # References
 //!
 //! - [JVMS §4.7.4 - The StackMapTable Attribute](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.4)
 
+use std::borrow::Cow;
+
 use ahash::{AHashMap, RandomState};
 
-use crate::JavaString;
-use crate::attributes::{self, StackFrame};
+use crate::attributes::{self, Attribute, StackFrame};
 use crate::class_file::ClassFile;
+use crate::constant::Constant;
+use crate::constant_pool::ConstantPool;
+use crate::method::Method;
+use crate::verifiers::bytecode::config::VerifierConfig;
+use crate::verifiers::bytecode::control_flow::{CodeInfo, compute_successors};
 use crate::verifiers::bytecode::frame::Frame;
+use crate::verifiers::bytecode::inference::InferenceVerifier;
 use crate::verifiers::bytecode::type_system::VerificationType;
+use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
+use crate::{JavaStr, JavaString};
 
 /// Decoded stack map table with efficient lookup by bytecode offset.
 ///
@@ -487,12 +499,357 @@ fn validate_frame_kind(frame: &StackFrame) -> Result<()> {
     }
 }
 
+/// Computes `StackMapTable` frames for a method in a class file.
+///
+/// Runs type-inference dataflow analysis on the method's bytecode and encodes
+/// the resulting frames at all required control-flow targets (branch targets,
+/// exception handler entries, and instructions immediately following
+/// unconditional control transfers) using compact JVMS §4.7.4 frame encodings.
+///
+/// Any `Object` or array verification types whose class names are not already
+/// present as `Constant::Class` entries in `class_file.constant_pool` are added
+/// to the constant pool.
+///
+/// Straight-line methods without branches or exception handlers return an empty
+/// `Vec`.
+///
+/// # Errors
+///
+/// Returns an error if `method_index` is out of bounds, the method has no `Code`
+/// attribute, the bytecode fails type inference, the method contains legacy
+/// `jsr`/`ret` subroutines, or the constant pool cannot hold additional class
+/// entries.
+pub fn compute_stack_map<C: VerificationContext>(
+    class_file: &mut ClassFile<'_>,
+    method_index: usize,
+    context: &C,
+) -> Result<Vec<StackFrame>> {
+    let config = VerifierConfig::default();
+
+    let (initial_frame, inferred_frames, code_info, target_indices) = {
+        let class_ref: &ClassFile<'_> = class_file;
+        let method = class_ref.methods.get(method_index).ok_or_else(|| {
+            VerifyError::ClassFormatError(format!(
+                "Method index {method_index} out of bounds (len {})",
+                class_ref.methods.len()
+            ))
+        })?;
+
+        let mut verifier =
+            InferenceVerifier::with_code_info(class_ref, method, context, &config, None)?;
+        let (initial_frame, inferred_frames) = verifier.infer_frames()?;
+        let code_info = verifier.into_code_info();
+        let target_indices = collect_stack_map_targets(method, &code_info)?;
+        (initial_frame, inferred_frames, code_info, target_indices)
+    };
+
+    if target_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut pool_cache = ClassPoolCache::from_pool(&class_file.constant_pool)?;
+    let mut prev_locals = encode_locals(
+        &initial_frame.locals,
+        &mut class_file.constant_pool,
+        &mut pool_cache,
+    )?;
+    let mut prev_offset: Option<u16> = None;
+    let mut stack_frames = Vec::with_capacity(target_indices.len());
+
+    for index in target_indices {
+        let Some(frame) = inferred_frames.get(index).and_then(Option::as_ref) else {
+            continue;
+        };
+        let offset = code_info.offset_at(index).ok_or_else(|| {
+            VerifyError::VerifyError(format!("Invalid instruction index {index}"))
+        })?;
+        let offset_delta = match prev_offset {
+            None => offset,
+            Some(prev) => offset
+                .checked_sub(prev)
+                .and_then(|diff| diff.checked_sub(1))
+                .ok_or_else(|| {
+                    VerifyError::VerifyError(
+                        "StackMapTable frame offsets must be strictly increasing".to_string(),
+                    )
+                })?,
+        };
+
+        let curr_locals = encode_locals(
+            &frame.locals,
+            &mut class_file.constant_pool,
+            &mut pool_cache,
+        )?;
+        let curr_stack =
+            encode_stack(&frame.stack, &mut class_file.constant_pool, &mut pool_cache)?;
+
+        let stack_frame =
+            encode_stack_frame(offset_delta, &prev_locals, &curr_locals, &curr_stack)?;
+        stack_frames.push(stack_frame);
+        prev_locals = curr_locals;
+        prev_offset = Some(offset);
+    }
+
+    Ok(stack_frames)
+}
+
+#[derive(Debug)]
+struct ClassPoolCache {
+    classes: AHashMap<JavaString, u16>,
+    utf8s: AHashMap<JavaString, u16>,
+}
+
+impl ClassPoolCache {
+    fn from_pool(constant_pool: &ConstantPool<'_>) -> Result<Self> {
+        let mut classes = AHashMap::default();
+        let mut utf8s = AHashMap::default();
+        let len = u16::try_from(constant_pool.len())?;
+
+        for index in 1..=len {
+            match constant_pool.get(index) {
+                Some(Constant::Utf8(value)) => {
+                    utf8s.entry(value.as_ref().to_owned()).or_insert(index);
+                }
+                Some(Constant::Class(_)) => {
+                    if let Ok(name) = constant_pool.try_get_class(index) {
+                        classes.entry(name.to_owned()).or_insert(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(Self { classes, utf8s })
+    }
+
+    fn get_or_add_class(
+        &mut self,
+        constant_pool: &mut ConstantPool<'_>,
+        name: &JavaStr,
+    ) -> Result<u16> {
+        if let Some(&index) = self.classes.get(name) {
+            return Ok(index);
+        }
+        let utf8_index = if let Some(&index) = self.utf8s.get(name) {
+            index
+        } else {
+            let index = constant_pool.add(Constant::Utf8(Cow::Owned(name.to_owned())))?;
+            self.utf8s.insert(name.to_owned(), index);
+            index
+        };
+        let class_index = constant_pool.add(Constant::Class(utf8_index))?;
+        self.classes.insert(name.to_owned(), class_index);
+        Ok(class_index)
+    }
+}
+
+fn collect_stack_map_targets(method: &Method, code_info: &CodeInfo) -> Result<Vec<usize>> {
+    let (code, exception_table) = method
+        .attributes
+        .iter()
+        .find_map(|attr| match attr {
+            Attribute::Code {
+                code,
+                exception_table,
+                ..
+            } => Some((code, exception_table)),
+            _ => None,
+        })
+        .ok_or_else(|| VerifyError::ClassFormatError("Method has no Code attribute".to_string()))?;
+
+    let mut is_target = vec![false; code_info.instruction_count()];
+
+    for handler in exception_table {
+        if let Some(index) = code_info.index_at(handler.handler_pc)
+            && let Some(slot) = is_target.get_mut(index)
+        {
+            *slot = true;
+        }
+    }
+
+    let code_length = code_info.code_length();
+    for (index, instruction) in code.iter().enumerate() {
+        let offset = code_info.offset_at(index).unwrap_or(0);
+        let next_offset = code_info.offset_at(index + 1).unwrap_or(code_length);
+
+        if let Ok((successors, falls_through)) =
+            compute_successors(offset, instruction, next_offset, code_info)
+        {
+            let explicit_count = successors.len().saturating_sub(usize::from(falls_through));
+            for target_offset in successors.into_iter().take(explicit_count) {
+                if let Some(target_index) = code_info.index_at(target_offset)
+                    && let Some(slot) = is_target.get_mut(target_index)
+                {
+                    *slot = true;
+                }
+            }
+            if !falls_through && let Some(slot) = is_target.get_mut(index + 1) {
+                *slot = true;
+            }
+        }
+    }
+
+    Ok(is_target
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, marked)| marked.then_some(index))
+        .collect())
+}
+
+fn encode_locals(
+    slots: &[VerificationType],
+    constant_pool: &mut ConstantPool<'_>,
+    pool_cache: &mut ClassPoolCache,
+) -> Result<Vec<attributes::VerificationType>> {
+    let mut encoded = encode_slot_list(slots, constant_pool, pool_cache)?;
+    while encoded.last() == Some(&attributes::VerificationType::Top) {
+        encoded.pop();
+    }
+    Ok(encoded)
+}
+
+fn encode_stack(
+    slots: &[VerificationType],
+    constant_pool: &mut ConstantPool<'_>,
+    pool_cache: &mut ClassPoolCache,
+) -> Result<Vec<attributes::VerificationType>> {
+    encode_slot_list(slots, constant_pool, pool_cache)
+}
+
+fn encode_slot_list(
+    slots: &[VerificationType],
+    constant_pool: &mut ConstantPool<'_>,
+    pool_cache: &mut ClassPoolCache,
+) -> Result<Vec<attributes::VerificationType>> {
+    let mut encoded = Vec::with_capacity(slots.len());
+    let mut index = 0;
+    while let Some(ty) = slots.get(index) {
+        encoded.push(encode_single_type(ty, constant_pool, pool_cache)?);
+        if ty.is_category2() && slots.get(index + 1) == Some(&VerificationType::Top) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(encoded)
+}
+
+fn encode_single_type(
+    ty: &VerificationType,
+    constant_pool: &mut ConstantPool<'_>,
+    pool_cache: &mut ClassPoolCache,
+) -> Result<attributes::VerificationType> {
+    match ty {
+        VerificationType::Top => Ok(attributes::VerificationType::Top),
+        VerificationType::Integer
+        | VerificationType::Boolean
+        | VerificationType::Byte
+        | VerificationType::Char
+        | VerificationType::Short => Ok(attributes::VerificationType::Integer),
+        VerificationType::Float => Ok(attributes::VerificationType::Float),
+        VerificationType::Long => Ok(attributes::VerificationType::Long),
+        VerificationType::Double => Ok(attributes::VerificationType::Double),
+        VerificationType::Null => Ok(attributes::VerificationType::Null),
+        VerificationType::UninitializedThis => Ok(attributes::VerificationType::UninitializedThis),
+        VerificationType::Uninitialized(offset) => {
+            Ok(attributes::VerificationType::Uninitialized { offset: *offset })
+        }
+        VerificationType::Object(name) => {
+            let cpool_index = pool_cache.get_or_add_class(constant_pool, name.as_java_str())?;
+            Ok(attributes::VerificationType::Object { cpool_index })
+        }
+        VerificationType::Array(_) => {
+            let descriptor = ty.to_descriptor().ok_or_else(|| {
+                VerifyError::VerifyError(format!(
+                    "Cannot encode array verification type {ty} in StackMapTable"
+                ))
+            })?;
+            let cpool_index =
+                pool_cache.get_or_add_class(constant_pool, descriptor.as_java_str())?;
+            Ok(attributes::VerificationType::Object { cpool_index })
+        }
+        VerificationType::ReturnAddress(_) => Err(VerifyError::VerifyError(
+            "ReturnAddress verification type cannot be encoded in StackMapTable".to_string(),
+        )),
+    }
+}
+
+fn encode_stack_frame(
+    offset_delta: u16,
+    prev_locals: &[attributes::VerificationType],
+    curr_locals: &[attributes::VerificationType],
+    curr_stack: &[attributes::VerificationType],
+) -> Result<StackFrame> {
+    if curr_locals == prev_locals {
+        if curr_stack.is_empty() {
+            return Ok(
+                if let Ok(delta) = u8::try_from(offset_delta)
+                    && delta <= 63
+                {
+                    StackFrame::SameFrame { frame_type: delta }
+                } else {
+                    StackFrame::SameFrameExtended {
+                        frame_type: 251,
+                        offset_delta,
+                    }
+                },
+            );
+        }
+        if let [single_stack] = curr_stack {
+            return Ok(
+                if let Ok(delta) = u8::try_from(offset_delta)
+                    && delta <= 63
+                {
+                    StackFrame::SameLocals1StackItemFrame {
+                        frame_type: 64 + delta,
+                        stack: [single_stack.clone()],
+                    }
+                } else {
+                    StackFrame::SameLocals1StackItemFrameExtended {
+                        frame_type: 247,
+                        offset_delta,
+                        stack: [single_stack.clone()],
+                    }
+                },
+            );
+        }
+    }
+
+    if curr_stack.is_empty() {
+        if prev_locals.starts_with(curr_locals) {
+            let chop_count = prev_locals.len() - curr_locals.len();
+            if (1..=3).contains(&chop_count) {
+                let frame_type = 251 - u8::try_from(chop_count)?;
+                return Ok(StackFrame::ChopFrame {
+                    frame_type,
+                    offset_delta,
+                });
+            }
+        } else if curr_locals.starts_with(prev_locals) {
+            let added = curr_locals.get(prev_locals.len()..).unwrap_or_default();
+            if (1..=3).contains(&added.len()) {
+                let frame_type = 251 + u8::try_from(added.len())?;
+                return Ok(StackFrame::AppendFrame {
+                    frame_type,
+                    offset_delta,
+                    locals: added.to_vec(),
+                });
+            }
+        }
+    }
+
+    Ok(StackFrame::FullFrame {
+        frame_type: 255,
+        offset_delta,
+        locals: curr_locals.to_vec(),
+        stack: curr_stack.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ConstantPool;
     use crate::Version;
-    use crate::constant::Constant;
 
     fn create_test_class_file() -> ClassFile<'static> {
         let mut constant_pool = ConstantPool::default();
