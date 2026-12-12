@@ -229,12 +229,27 @@ impl VM {
     /// This method should be called after the main method returns to ensure all spawned threads
     /// have completed their execution before the VM shuts down. This is similar to how the JVM
     /// waits for all non-daemon threads to complete before exiting.
+    /// Wait for all non-daemon threads (other than the primordial thread) to finish.
     ///
     /// # Errors
     ///
     /// if waiting for threads fails
     #[cfg(not(target_family = "wasm"))]
     pub async fn wait_for_non_daemon_threads(&self) -> Result<()> {
+        self.wait_for_non_daemon_threads_excluding(1).await
+    }
+
+    /// Wait for all non-daemon threads (other than the primordial thread `1` and `exclude_thread_id`,
+    /// e.g. the caller of `(*JavaVM)->DestroyJavaVM`) to finish.
+    ///
+    /// # Errors
+    ///
+    /// if waiting for threads fails
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn wait_for_non_daemon_threads_excluding(
+        &self,
+        exclude_thread_id: u64,
+    ) -> Result<()> {
         enum NextNonDaemon {
             Watch(u64, tokio::sync::watch::Receiver<bool>),
             Join(u64, tokio::task::JoinHandle<()>),
@@ -242,8 +257,8 @@ impl VM {
             Done,
         }
 
-        // Poll until all spawned non-daemon threads have completed (or the VM halts)
-        // We check for threads other than the primordial thread (id=1) and skip daemon threads
+        // Poll until all spawned non-daemon threads have completed (or the VM halts).
+        // Skip the primordial thread (id=1), the calling thread (`exclude_thread_id`), and daemons.
         loop {
             if self.exit_code().is_some() {
                 break;
@@ -257,8 +272,13 @@ impl VM {
                 let mut handles = self.thread_handles.write().await;
                 let mut next = NextNonDaemon::Done;
                 let mut target_join_id = None;
+                let primordial_is_active_foreign = self
+                    .jni
+                    .primordial_foreign_attached
+                    .load(std::sync::atomic::Ordering::Acquire);
                 for (&id, handle) in handles.iter() {
-                    if id != 1 && !handle.daemon {
+                    let skip_primordial = id == 1 && !primordial_is_active_foreign;
+                    if !skip_primordial && id != exclude_thread_id && !handle.daemon {
                         if let Some(completed) = &handle.completed {
                             next = NextNonDaemon::Watch(id, completed.clone());
                             break;

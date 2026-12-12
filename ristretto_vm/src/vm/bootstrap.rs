@@ -166,7 +166,7 @@ impl VM {
                     monitor_registry,
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
                     #[cfg(not(target_family = "wasm"))]
-                    jni: crate::jni::JniRuntime::new(vm.clone(), check_jni),
+                    jni: crate::jni::JniRuntime::new(vm.clone(), java_major_version, check_jni),
                     gc_reachability_hook: OnceLock::new(),
                     module_system,
                 });
@@ -974,6 +974,8 @@ impl VM {
                 Value::try_from_object_async(&self.garbage_collector, new_thread).await?,
             )
             .await;
+        #[cfg(not(target_family = "wasm"))]
+        self.jni_runtime().set_primordial_thread(&thread);
         self.thread_handles
             .insert(thread.id(), ThreadHandle::from(thread))
             .await?;

@@ -13,20 +13,181 @@
 use parking_lot::Mutex as SyncMutex;
 use ristretto_vm::jni::{
     JNI_ABORT, JNI_COMMIT, JNI_EDETACHED, JNI_EINVAL, JNI_ERR, JNI_EVERSION, JNI_FALSE, JNI_OK,
-    JNI_TRUE, JNI_VERSION_1_2, JNI_VERSION_1_4, JNI_VERSION_1_6, JNI_VERSION_1_8, JNI_VERSION_9,
-    JNI_VERSION_10, JNI_VERSION_19, JNI_VERSION_20, JNI_VERSION_21, JNI_VERSION_24, JNIEnv,
-    JObjectRefType, JValue, JavaVM, JavaVmAttachArgs, JavaVmInitArgs, JavaVmOption,
+    JNI_TRUE, JNI_VERSION_1_1, JNI_VERSION_1_2, JNI_VERSION_1_4, JNI_VERSION_1_6, JNI_VERSION_1_8,
+    JNI_VERSION_9, JNI_VERSION_10, JNI_VERSION_19, JNI_VERSION_20, JNI_VERSION_21, JNI_VERSION_24,
+    JNIEnv, JObjectRefType, JValue, JavaVM, JavaVmAttachArgs, JavaVmInitArgs, JavaVmOption,
     JniNativeInterface, JniNativeMethod, create_java_vm, get_created_java_vms,
     get_default_java_vm_init_args, jint, jsize,
 };
 use ristretto_vm::{ClassPath, ConfigurationBuilder, JvmtiAgentSpec, Result, VM};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(not(target_os = "windows"))]
+use std::process::Stdio;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
+
+/// Compiles a single C source file into a shared library using JDK JNI/JVMTI headers on Unix
+/// (`$CC` / `cc`) or Windows (`cl` / `clang` / `gcc`). Returns `None` if no compiler or required
+/// header is available in the environment.
+#[expect(
+    clippy::too_many_lines,
+    clippy::expect_used,
+    reason = "cross-platform test helper compiles C fixtures with MSVC/clang/cc"
+)]
+fn compile_c_shared_lib(
+    java_home: &Path,
+    required_header: &str,
+    source_file: &Path,
+    output_dir: &Path,
+) -> Option<PathBuf> {
+    let include_dir = java_home.join("include");
+    if !include_dir.join(required_header).is_file() {
+        return None;
+    }
+    let stem = source_file.file_stem()?.to_str()?;
+    let (platform_include, output_path) = if cfg!(target_os = "macos") {
+        (
+            include_dir.join("darwin"),
+            output_dir.join(format!("lib{stem}.dylib")),
+        )
+    } else if cfg!(target_os = "windows") {
+        (
+            include_dir.join("win32"),
+            output_dir.join(format!("{stem}.dll")),
+        )
+    } else {
+        (
+            include_dir.join("linux"),
+            output_dir.join(format!("lib{stem}.so")),
+        )
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut failures: Vec<String> = Vec::new();
+        let mut cl = Command::new("cl");
+        cl.args(["/nologo", "/LD", "/O2"])
+            .arg(format!("/I{}", include_dir.display()));
+        if platform_include.is_dir() {
+            cl.arg(format!("/I{}", platform_include.display()));
+        }
+        let obj_path = output_dir.join(format!("{stem}.obj"));
+        cl.arg(source_file)
+            .arg(format!("/Fo:{}", obj_path.display()))
+            .arg(format!("/Fe:{}", output_path.display()))
+            .current_dir(output_dir);
+        if let Ok(out) = cl.output() {
+            if out.status.success() {
+                return Some(output_path);
+            }
+            failures.push(format!(
+                "cl failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        for cc in ["clang", "gcc"] {
+            let mut cmd = Command::new(cc);
+            cmd.args(["-shared", "-O2"]).arg("-I").arg(&include_dir);
+            if platform_include.is_dir() {
+                cmd.arg("-I").arg(&platform_include);
+            }
+            cmd.arg(source_file).arg("-o").arg(&output_path);
+            if let Ok(out) = cmd.output() {
+                if out.status.success() {
+                    return Some(output_path);
+                }
+                failures.push(format!(
+                    "{cc} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "C compiler failed building {}: {}",
+            source_file.display(),
+            failures.join("; ")
+        );
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "No C compiler (cl/clang/gcc) found in CI to compile {}",
+            source_file.display()
+        );
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        if !Command::new(&compiler)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "C compiler `{compiler}` not found in CI to compile {}",
+                source_file.display()
+            );
+            return None;
+        }
+        let mut cmd = Command::new(&compiler);
+        if cfg!(target_os = "macos") {
+            cmd.arg("-dynamiclib");
+        } else {
+            cmd.args(["-shared", "-pthread"]);
+        }
+        cmd.args(["-fPIC", "-O2"]).arg("-I").arg(&include_dir);
+        if platform_include.is_dir() {
+            cmd.arg("-I").arg(&platform_include);
+        }
+        cmd.arg(source_file).arg("-o").arg(&output_path);
+        let out = cmd.output().expect("failed to invoke C compiler");
+        assert!(
+            out.status.success(),
+            "{compiler} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(output_path)
+    }
+}
+
+/// Serializes `get_created_java_vms` unregistration assertions against other `create_java_vm`
+/// tests in the same process so a concurrently created VM cannot reuse a just-freed `Box<JavaVmBox>`
+/// address (ABA) during unregistration verification.
+static CREATED_VMS_CHECK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Reads the complete list of currently active `JavaVM*` handles, resizing dynamically on any
+/// concurrent VM creation so truncation can never hide a leaked VM.
+fn snapshot_created_java_vms() -> Vec<*mut JavaVM> {
+    let mut cap = 16usize;
+    loop {
+        let mut buf: Vec<*mut JavaVM> = vec![null_mut(); cap];
+        let mut actual: jsize = 0;
+        // SAFETY: `buf` has capacity `cap` and `actual` is writable.
+        let rc = unsafe {
+            get_created_java_vms(
+                buf.as_mut_ptr(),
+                jsize::try_from(cap).unwrap_or(jsize::MAX),
+                &raw mut actual,
+            )
+        };
+        assert_eq!(rc, JNI_OK);
+        let filled = usize::try_from(actual).unwrap_or(0);
+        if filled < cap {
+            buf.truncate(filled);
+            return buf;
+        }
+        cap *= 2;
+    }
+}
 
 /// In-memory `Write` sink capturing VM stderr output for `-Xcheck:jni` assertions.
 #[derive(Clone, Default)]
@@ -56,6 +217,9 @@ impl Write for SharedBuffer {
     reason = "end-to-end Invocation API lifecycle test exercises create/attach/get/destroy in one VM"
 )]
 fn invocation_api_default_args_create_get_created_attach_and_destroy() {
+    let _vms_guard = CREATED_VMS_CHECK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // 1. Null and unsupported version handling for `get_default_java_vm_init_args`.
     let null_rc = {
         // SAFETY: Testing null argument handling directly per JNI Invocation API spec.
@@ -111,18 +275,19 @@ fn invocation_api_default_args_create_get_created_attach_and_destroy() {
     assert!(!vm_ptr.is_null());
     assert!(!env_raw.is_null());
 
-    // 3. `get_created_java_vms` should report this live VM.
-    let mut vm_buf: [*mut JavaVM; 8] = [null_mut(); 8];
+    // 3. `get_created_java_vms` should report this live VM (loop-resized so truncation cannot hide it).
     let mut num_vms: jsize = 0;
-    // SAFETY: `vm_buf` has capacity 8 and `num_vms` is writable.
-    let get_rc = unsafe { get_created_java_vms(vm_buf.as_mut_ptr(), 8, &raw mut num_vms) };
-    assert_eq!(get_rc, JNI_OK);
+    let count_rc = {
+        // SAFETY: Querying total VM count with null buffer and zero length.
+        unsafe { get_created_java_vms(null_mut(), 0, &raw mut num_vms) }
+    };
+    assert_eq!(count_rc, JNI_OK);
     assert!(num_vms >= 1);
-    let count = usize::try_from(num_vms).unwrap_or(0);
-    let found = vm_buf
-        .get(..count)
-        .is_some_and(|slice| slice.contains(&vm_ptr));
-    assert!(found, "created JavaVM* must appear in get_created_java_vms");
+    let live_vms = snapshot_created_java_vms();
+    assert!(
+        live_vms.contains(&vm_ptr),
+        "created JavaVM* must appear in get_created_java_vms"
+    );
 
     // 4. Use the returned `JNIEnv*` to query `System.getProperty("ristretto.jni.invocation")`.
     let env: *mut JNIEnv = env_raw.cast::<JNIEnv>();
@@ -199,20 +364,22 @@ fn invocation_api_default_args_create_get_created_attach_and_destroy() {
     });
     handle.join().expect("native thread join");
 
-    // 6. Destroy the VM cleanly.
+    // 6. Destroy the VM cleanly and verify it disappears from `get_created_java_vms`.
     // SAFETY: `vm_ptr` is owned by this test via `create_java_vm`.
     let destroy_rc = unsafe {
         let invoke = &*(*vm_ptr);
         (invoke.destroy_java_vm)(vm_ptr)
     };
     assert_eq!(destroy_rc, JNI_OK);
+
+    let post_vms = snapshot_created_java_vms();
+    assert!(
+        !post_vms.contains(&vm_ptr),
+        "destroyed JavaVM* must be unregistered from get_created_java_vms"
+    );
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies unified JNI/JVMTI GetEnv and compiles+loads a native JVMTI agent verifying VMInit JNIEnv*"
-)]
 async fn unified_java_vm_serves_jni_and_jvmti_and_callbacks_receive_jni_env() -> Result<()> {
     let config = ConfigurationBuilder::default().build()?;
     let vm = VM::new(config).await?;
@@ -260,33 +427,12 @@ async fn unified_java_vm_serves_jni_and_jvmti_and_callbacks_receive_jni_env() ->
     }
 
     // Verify a native C JVMTI agent's `VMInit` callback receives non-null `JNIEnv*` and `jthread`
-    // and can invoke JNI functions directly from `VMInit` (when `cc` and JDK headers exist).
-    let cc_ok = Command::new("cc")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    let include_dir = vm.java_home().join("include");
-    let platform_include = if cfg!(target_os = "macos") {
-        include_dir.join("darwin")
-    } else if cfg!(target_os = "windows") {
-        include_dir.join("win32")
-    } else {
-        include_dir.join("linux")
-    };
-    if cc_ok && include_dir.join("jvmti.h").is_file() && !cfg!(target_os = "windows") {
-        let temp = tempfile::tempdir()?;
-        let c_path = temp.path().join("jni_jvmti_agent.c");
-        let so_ext = if cfg!(target_os = "macos") {
-            "dylib"
-        } else {
-            "so"
-        };
-        let so_path = temp.path().join(format!("libjni_jvmti_agent.{so_ext}"));
-        let report_path = temp.path().join("report.txt");
+    // and can invoke JNI functions directly from `VMInit` (when a C compiler and JDK headers exist).
+    let temp = tempfile::tempdir()?;
+    let c_path = temp.path().join("jni_jvmti_agent.c");
+    let report_path = temp.path().join("report.txt");
 
-        let agent_src = r#"
+    let agent_src = r#"
 #include <jvmti.h>
 #include <stdio.h>
 #include <string.h>
@@ -304,8 +450,8 @@ static void JNICALL on_vm_init(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread) {
         jclass cls = (*jni)->GetObjectClass(jni, thread);
         jmethodID getName = (*jni)->GetMethodID(jni, cls, "getName", "()Ljava/lang/String;");
         jstring name = (jstring)(*jni)->CallObjectMethod(jni, thread, getName);
-        const char *utf = name ? (*jni)->GetStringUTFChars(jni, name, NULL) : "null";
-        fprintf(f, "OK ver=%x thread=%s\n", (unsigned int)ver, utf);
+        const char *utf = name ? (*jni)->GetStringUTFChars(jni, name, NULL) : NULL;
+        fprintf(f, "OK ver=%x thread=%s\n", (unsigned int)ver, utf ? utf : "null");
         if (name && utf) (*jni)->ReleaseStringUTFChars(jni, name, utf);
     }
     fclose(f);
@@ -329,31 +475,10 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void *reserved) {
     return JNI_OK;
 }
 "#;
-        std::fs::write(&c_path, agent_src)?;
-        let mut cmd = Command::new("cc");
-        if cfg!(target_os = "macos") {
-            cmd.arg("-dynamiclib");
-        } else {
-            cmd.arg("-shared");
-        }
-        let out = cmd
-            .args(["-fPIC", "-O2"])
-            .arg("-I")
-            .arg(&include_dir)
-            .arg("-I")
-            .arg(&platform_include)
-            .arg(&c_path)
-            .arg("-o")
-            .arg(&so_path)
-            .output()?;
-        assert!(
-            out.status.success(),
-            "cc failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-
+    std::fs::write(&c_path, agent_src)?;
+    if let Some(so_path) = compile_c_shared_lib(vm.java_home(), "jvmti.h", &c_path, temp.path()) {
         let agent_spec = JvmtiAgentSpec::from_agentpath(
-            PathBuf::from(&so_path),
+            so_path,
             Some(report_path.to_string_lossy().into_owned()),
         );
         let agent_cfg = ConfigurationBuilder::default()
@@ -362,8 +487,8 @@ JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void *reserved) {
         let _agent_vm = VM::new(agent_cfg).await?;
         let report = std::fs::read_to_string(&report_path)?;
         assert!(
-            report.starts_with("OK ver="),
-            "expected VMInit to receive valid JNIEnv* and jthread, got: {report}"
+            report.starts_with("OK ver=") && report.contains("thread=main"),
+            "expected VMInit to receive valid JNIEnv* and main jthread, got: {report}"
         );
     }
 
@@ -452,7 +577,7 @@ async fn weak_global_ref_is_cleared_after_gc() -> Result<()> {
     let vm_ptr = vm.java_vm_ptr();
 
     // SAFETY: `vm_ptr` is alive for the entire test.
-    let weak_addr = unsafe {
+    let (weak_addr, strong_addr) = unsafe {
         let invoke = &*(*vm_ptr);
         let mut env_raw: *mut c_void = null_mut();
         assert_eq!(
@@ -465,25 +590,29 @@ async fn weak_global_ref_is_cleared_after_gc() -> Result<()> {
         let obj_name = CString::new("java/lang/Object").expect("cstring");
         let obj_cls = (fns.find_class)(env, obj_name.as_ptr());
         let local_obj = (fns.alloc_object)(env, obj_cls);
-        assert!(!local_obj.is_null());
+        let local_strong = (fns.alloc_object)(env, obj_cls);
+        assert!(!local_obj.is_null() && !local_strong.is_null());
 
         let weak = (fns.new_weak_global_ref)(env, local_obj);
-        assert!(!weak.is_null());
+        let strong = (fns.new_global_ref)(env, local_strong);
+        assert!(!weak.is_null() && !strong.is_null());
         assert_eq!((fns.is_same_object)(env, weak, null_mut()), JNI_FALSE);
+        assert_eq!((fns.is_same_object)(env, strong, null_mut()), JNI_FALSE);
 
-        // Drop the only strong reference (`local_obj`).
+        // Drop all local references; only `strong` roots its referent across GC.
         (fns.delete_local_ref)(env, local_obj);
+        (fns.delete_local_ref)(env, local_strong);
         (fns.delete_local_ref)(env, obj_cls);
 
         assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
-        weak.expose_provenance()
+        (weak.expose_provenance(), strong.expose_provenance())
     };
 
     // Trigger synchronous full GC cycles to reclaim the unreachable object.
     vm.garbage_collector().collect_full()?;
     vm.garbage_collector().collect_full()?;
 
-    // SAFETY: `vm_ptr` and `weak` remain valid until `DeleteWeakGlobalRef`.
+    // SAFETY: `vm_ptr`, `weak`, and `strong` remain valid until deleted.
     unsafe {
         let invoke = &*(*vm_ptr);
         let mut env_raw: *mut c_void = null_mut();
@@ -494,12 +623,28 @@ async fn weak_global_ref_is_cleared_after_gc() -> Result<()> {
         let env = env_raw.cast::<JNIEnv>();
         let fns = &*(*env);
         let weak = std::ptr::with_exposed_provenance_mut::<c_void>(weak_addr);
+        let strong = std::ptr::with_exposed_provenance_mut::<c_void>(strong_addr);
 
-        // Cleared weak ref compares equal to NULL and `NewLocalRef` returns NULL.
+        // Strong global ref MUST survive full GC.
+        assert_eq!((fns.is_same_object)(env, strong, null_mut()), JNI_FALSE);
+        assert_eq!(
+            (fns.get_object_ref_type)(env, strong),
+            JObjectRefType::Global
+        );
+        assert!(!(fns.new_local_ref)(env, strong).is_null());
+
+        // Cleared weak ref compares equal to NULL, retains WeakGlobal ref type, and both
+        // `NewLocalRef` and `NewGlobalRef` return NULL.
         assert_eq!((fns.is_same_object)(env, weak, null_mut()), JNI_TRUE);
+        assert_eq!(
+            (fns.get_object_ref_type)(env, weak),
+            JObjectRefType::WeakGlobal
+        );
         assert!((fns.new_local_ref)(env, weak).is_null());
+        assert!((fns.new_global_ref)(env, weak).is_null());
 
         (fns.delete_weak_global_ref)(env, weak);
+        (fns.delete_global_ref)(env, strong);
         assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
     }
 
@@ -566,6 +711,19 @@ fn invocation_api_options_and_error_paths() {
     let zero_rc = unsafe { get_default_java_vm_init_args((&raw mut zero_args).cast::<c_void>()) };
     assert_eq!(zero_rc, JNI_OK);
     assert_eq!(zero_args.version, JNI_VERSION_1_8);
+
+    // `JNI_VERSION_1_1` is rejected by `GetDefaultJavaVMInitArgs` per Invocation API spec.
+    let mut v11_args = JavaVmInitArgs {
+        version: JNI_VERSION_1_1,
+        n_options: 0,
+        options: null_mut(),
+        ignore_unrecognized: JNI_FALSE,
+    };
+    let v11_rc = {
+        // SAFETY: `v11_args` is a valid stack-allocated `JavaVmInitArgs`.
+        unsafe { get_default_java_vm_init_args((&raw mut v11_args).cast::<c_void>()) }
+    };
+    assert_eq!(v11_rc, JNI_EVERSION);
 
     for ver in [
         JNI_VERSION_1_2,
@@ -664,6 +822,7 @@ fn invocation_api_options_and_error_paths() {
             "-Xmxnotanumber",
             "-Xmsnotanumber",
             "-Xssnotanumber",
+            "-Xbogus",
             "--unknown-flag",
         ] {
             let cs = CString::new(bad_opt_str).expect("cstring");
@@ -786,6 +945,19 @@ fn invocation_api_options_and_error_paths() {
             ),
             JNI_EVERSION
         );
+        let mut v11_attach = JavaVmAttachArgs {
+            version: JNI_VERSION_1_1,
+            name: null_mut(),
+            group: null_mut(),
+        };
+        assert_eq!(
+            (invoke.attach_current_thread)(
+                vm_ptr,
+                &raw mut out_env,
+                (&raw mut v11_attach).cast::<c_void>()
+            ),
+            JNI_EVERSION
+        );
         assert_eq!((invoke.detach_current_thread)(null_mut()), JNI_ERR);
         assert_eq!((invoke.destroy_java_vm)(null_mut()), JNI_ERR);
 
@@ -802,10 +974,12 @@ fn invocation_api_options_and_error_paths() {
             options: &raw mut bad_home_opt,
             ignore_unrecognized: JNI_TRUE,
         };
+        let mut bad_vm_ptr: *mut JavaVM = null_mut();
+        let mut bad_env_raw: *mut c_void = null_mut();
         assert_eq!(
             create_java_vm(
-                &raw mut vm_ptr,
-                &raw mut env_raw,
+                &raw mut bad_vm_ptr,
+                &raw mut bad_env_raw,
                 (&raw mut bad_home_args).cast::<c_void>()
             ),
             JNI_ERR
@@ -845,21 +1019,54 @@ fn invocation_api_options_and_error_paths() {
         std::thread::spawn(move || {
             let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
             let inv = &*(*vp);
-            let _ = (inv.detach_current_thread)(vp);
+            assert_eq!((inv.detach_current_thread)(vp), JNI_OK);
             let mut e: *mut c_void = null_mut();
-            // Unsupported version on detached thread still reports JNI_EVERSION or JNI_EDETACHED.
+            // Per JNI spec, detached thread check MUST precede version check (`JNI_EDETACHED`).
             let r = (inv.get_env)(vp, &raw mut e, 0x0099_0000);
-            assert!(r == JNI_EVERSION || r == JNI_EDETACHED);
+            assert_eq!(r, JNI_EDETACHED);
             let tname = CString::new("grouped-native").expect("cstring");
+            let grp_ptr = std::ptr::with_exposed_provenance_mut::<c_void>(grp_addr);
             let mut aargs = JavaVmAttachArgs {
                 version: JNI_VERSION_1_8,
                 name: tname.as_ptr().cast_mut(),
-                group: std::ptr::with_exposed_provenance_mut::<c_void>(grp_addr),
+                group: grp_ptr,
             };
             assert_eq!(
                 (inv.attach_current_thread)(vp, &raw mut e, (&raw mut aargs).cast::<c_void>()),
                 JNI_OK
             );
+            // Verify attached thread has the requested name and ThreadGroup.
+            let t_env = e.cast::<JNIEnv>();
+            let t_fns = &*(*t_env);
+            let t_cls = (t_fns.find_class)(t_env, c"java/lang/Thread".as_ptr());
+            let t_cur_mid = (t_fns.get_static_method_id)(
+                t_env,
+                t_cls,
+                c"currentThread".as_ptr(),
+                c"()Ljava/lang/Thread;".as_ptr(),
+            );
+            let t_cur = (t_fns.call_static_object_method)(t_env, t_cls, t_cur_mid);
+            let t_name_mid = (t_fns.get_method_id)(
+                t_env,
+                t_cls,
+                c"getName".as_ptr(),
+                c"()Ljava/lang/String;".as_ptr(),
+            );
+            let t_name_obj = (t_fns.call_object_method)(t_env, t_cur, t_name_mid);
+            let utf = (t_fns.get_string_utf_chars)(t_env, t_name_obj, null_mut());
+            assert_eq!(
+                CStr::from_ptr(utf).to_str().expect("utf8"),
+                "grouped-native"
+            );
+            (t_fns.release_string_utf_chars)(t_env, t_name_obj, utf);
+            let t_grp_mid = (t_fns.get_method_id)(
+                t_env,
+                t_cls,
+                c"getThreadGroup".as_ptr(),
+                c"()Ljava/lang/ThreadGroup;".as_ptr(),
+            );
+            let t_grp = (t_fns.call_object_method)(t_env, t_cur, t_grp_mid);
+            assert_eq!((t_fns.is_same_object)(t_env, t_grp, grp_ptr), JNI_TRUE);
             assert_eq!((inv.detach_current_thread)(vp), JNI_OK);
         })
         .join()
@@ -1256,7 +1463,7 @@ unsafe fn exercise_null_env_checked_table(fns: &JniNativeInterface) {
 #[expect(
     clippy::too_many_lines,
     clippy::similar_names,
-    reason = "exercises all 235 checked JNIEnv wrappers and error branches in one VM"
+    reason = "exercises all 231 non-FatalError checked JNIEnv wrappers and error branches in one VM"
 )]
 async fn check_jni_exercises_full_checked_dispatch_table_and_error_paths() -> Result<()> {
     // 1. Discover `javac` from a bootstrap VM home, then compile fixture classes.
@@ -1374,12 +1581,14 @@ public class JniFixtureBase {
 }
 "#;
     let sub_src = "
-public class JniFixtureSub extends JniFixtureBase {
+public class JniFixtureSub extends JniFixtureBase implements Runnable {
     public JniFixtureSub() { super(); }
     public JniFixtureSub(int seed) { super(seed); }
+    @Override public void run() {}
     @Override public int mI(int x) { return x + 1000; }
     public native int nativeAdd(int a, int b);
     public static void loadLib(String path) { System.load(path); }
+    public static native void setUnloadMarkerPath(String path);
     public static native int runVaListChecked(
         Class<?> baseCls,
         Class<?> subCls,
@@ -1420,45 +1629,27 @@ public class JniFixtureExtra implements java.io.Serializable {
     std::fs::remove_file(temp.path().join("JniFixtureExtra.class"))?;
 
     // Optional C helper for `*V` (`va_list`) checked wrappers + `JNI_OnLoad` / `JNI_OnUnload`.
-    let cc_ok = !cfg!(target_os = "windows")
-        && Command::new("cc")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-    let include_dir = java_home.join("include");
-    let platform_include = if cfg!(target_os = "macos") {
-        include_dir.join("darwin")
-    } else {
-        include_dir.join("linux")
-    };
     let unload_marker = temp.path().join("on_unload.txt");
-    let helper_so = if cc_ok && include_dir.join("jni.h").is_file() {
-        let so_ext = if cfg!(target_os = "macos") {
-            "dylib"
-        } else {
-            "so"
-        };
-        let c_path = temp.path().join("jni_va_helper.c");
-        let so_path = temp.path().join(format!("libjni_va_helper.{so_ext}"));
-        let c_src = format!(
-            r#"
+    let c_path = temp.path().join("jni_va_helper.c");
+    let c_src = r#"
 #include <jni.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
-static int call_new_obj_v(JNIEnv *env, jclass cls, jmethodID ctor, ...) {{
+static char g_marker_path[1024] = {0};
+static jobject g_onload_ref = NULL;
+
+static int call_new_obj_v(JNIEnv *env, jclass cls, jmethodID ctor, ...) {
     va_list ap;
     va_start(ap, ctor);
     jobject o = (*env)->NewObjectV(env, cls, ctor, ap);
     va_end(ap);
     return o != NULL ? 1 : 0;
-}}
+}
 
-static int call_inst_v(JNIEnv *env, jobject obj, jclass base, jmethodID m[10], ...) {{
+static int call_inst_v(JNIEnv *env, jobject obj, jclass base, jmethodID m[10], ...) {
     int sum = 0;
     va_list ap;
     va_start(ap, m);
@@ -1485,9 +1676,9 @@ static int call_inst_v(JNIEnv *env, jobject obj, jclass base, jmethodID m[10], .
     va_list n10; va_copy(n10, ap); (*env)->CallNonvirtualVoidMethodV(env, obj, base, m[9], n10); va_end(n10);
     va_end(ap);
     return sum;
-}}
+}
 
-static int call_static_v(JNIEnv *env, jclass base, jmethodID sm[10], ...) {{
+static int call_static_v(JNIEnv *env, jclass base, jmethodID sm[10], ...) {
     int sum = 0;
     va_list ap;
     va_start(ap, sm);
@@ -1503,25 +1694,96 @@ static int call_static_v(JNIEnv *env, jclass base, jmethodID sm[10], ...) {{
     va_list s10; va_copy(s10, ap); (*env)->CallStaticVoidMethodV(env, base, sm[9], s10); va_end(s10);
     va_end(ap);
     return sum;
-}}
+}
 
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {{
-    (void)vm; (void)reserved;
+static void call_null_env_v_slots(
+    const struct JNINativeInterface_ *tbl,
+    jclass base, jclass sub, jobject inst, jmethodID ctor,
+    jmethodID m[10], jmethodID sm[10], ...
+) {
+    va_list ap;
+    va_start(ap, sm);
+#define CALL_WITH_VA(expr) do { va_list _c; va_copy(_c, ap); expr; va_end(_c); } while (0)
+    CALL_WITH_VA((void)tbl->NewObjectV(NULL, sub, ctor, _c));
+    CALL_WITH_VA((void)tbl->CallObjectMethodV(NULL, inst, m[0], _c));
+    CALL_WITH_VA((void)tbl->CallBooleanMethodV(NULL, inst, m[1], _c));
+    CALL_WITH_VA((void)tbl->CallByteMethodV(NULL, inst, m[2], _c));
+    CALL_WITH_VA((void)tbl->CallCharMethodV(NULL, inst, m[3], _c));
+    CALL_WITH_VA((void)tbl->CallShortMethodV(NULL, inst, m[4], _c));
+    CALL_WITH_VA((void)tbl->CallIntMethodV(NULL, inst, m[5], _c));
+    CALL_WITH_VA((void)tbl->CallLongMethodV(NULL, inst, m[6], _c));
+    CALL_WITH_VA((void)tbl->CallFloatMethodV(NULL, inst, m[7], _c));
+    CALL_WITH_VA((void)tbl->CallDoubleMethodV(NULL, inst, m[8], _c));
+    CALL_WITH_VA(tbl->CallVoidMethodV(NULL, inst, m[9], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualObjectMethodV(NULL, inst, base, m[0], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualBooleanMethodV(NULL, inst, base, m[1], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualByteMethodV(NULL, inst, base, m[2], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualCharMethodV(NULL, inst, base, m[3], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualShortMethodV(NULL, inst, base, m[4], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualIntMethodV(NULL, inst, base, m[5], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualLongMethodV(NULL, inst, base, m[6], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualFloatMethodV(NULL, inst, base, m[7], _c));
+    CALL_WITH_VA((void)tbl->CallNonvirtualDoubleMethodV(NULL, inst, base, m[8], _c));
+    CALL_WITH_VA(tbl->CallNonvirtualVoidMethodV(NULL, inst, base, m[9], _c));
+    CALL_WITH_VA((void)tbl->CallStaticObjectMethodV(NULL, base, sm[0], _c));
+    CALL_WITH_VA((void)tbl->CallStaticBooleanMethodV(NULL, base, sm[1], _c));
+    CALL_WITH_VA((void)tbl->CallStaticByteMethodV(NULL, base, sm[2], _c));
+    CALL_WITH_VA((void)tbl->CallStaticCharMethodV(NULL, base, sm[3], _c));
+    CALL_WITH_VA((void)tbl->CallStaticShortMethodV(NULL, base, sm[4], _c));
+    CALL_WITH_VA((void)tbl->CallStaticIntMethodV(NULL, base, sm[5], _c));
+    CALL_WITH_VA((void)tbl->CallStaticLongMethodV(NULL, base, sm[6], _c));
+    CALL_WITH_VA((void)tbl->CallStaticFloatMethodV(NULL, base, sm[7], _c));
+    CALL_WITH_VA((void)tbl->CallStaticDoubleMethodV(NULL, base, sm[8], _c));
+    CALL_WITH_VA(tbl->CallStaticVoidMethodV(NULL, base, sm[9], _c));
+#undef CALL_WITH_VA
+    va_end(ap);
+}
+
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_8) == JNI_OK && env != NULL) {
+        jclass objCls = (*env)->FindClass(env, "java/lang/Object");
+        if (objCls != NULL) {
+            g_onload_ref = (*env)->NewGlobalRef(env, objCls);
+        }
+    }
     return JNI_VERSION_1_8;
-}}
+}
 
-JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {{
-    (void)vm; (void)reserved;
-    FILE *f = fopen("{marker}", "w");
-    if (f) {{ fputs("unloaded", f); fclose(f); }}
-}}
+JNIEXPORT void JNICALL JNI_OnUnload(JavaVM *vm, void *reserved) {
+    (void)reserved;
+    JNIEnv *env = NULL;
+    int env_ok = ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) == JNI_OK && env != NULL);
+    if (env_ok && g_onload_ref != NULL) {
+        (*env)->DeleteGlobalRef(env, g_onload_ref);
+        g_onload_ref = NULL;
+    }
+    if (g_marker_path[0] != '\0') {
+        FILE *f = fopen(g_marker_path, "w");
+        if (f) {
+            fputs(env_ok ? "unloaded:env_ok" : "unloaded:env_failed", f);
+            fclose(f);
+        }
+    }
+}
+
+JNIEXPORT void JNICALL Java_JniFixtureSub_setUnloadMarkerPath(JNIEnv *env, jclass cls, jstring path) {
+    (void)cls;
+    const char *utf = path != NULL ? (*env)->GetStringUTFChars(env, path, NULL) : NULL;
+    if (utf != NULL) {
+        strncpy(g_marker_path, utf, sizeof(g_marker_path) - 1);
+        g_marker_path[sizeof(g_marker_path) - 1] = '\0';
+        (*env)->ReleaseStringUTFChars(env, path, utf);
+    }
+}
 
 JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
     JNIEnv *env, jclass this_cls, jclass base, jclass sub, jobject inst, jstring dummy
-) {{
+) {
     (void)this_cls; (void)dummy;
     jmethodID ctor = (*env)->GetMethodID(env, sub, "<init>", "(I)V");
-    jmethodID m[10] = {{
+    jmethodID m[10] = {
         (*env)->GetMethodID(env, base, "mObj", "(I)Ljava/lang/Object;"),
         (*env)->GetMethodID(env, base, "mZ", "(I)Z"),
         (*env)->GetMethodID(env, base, "mB", "(I)B"),
@@ -1532,8 +1794,8 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
         (*env)->GetMethodID(env, base, "mF", "(I)F"),
         (*env)->GetMethodID(env, base, "mD", "(I)D"),
         (*env)->GetMethodID(env, base, "mV", "(I)V"),
-    }};
-    jmethodID sm[10] = {{
+    };
+    jmethodID sm[10] = {
         (*env)->GetStaticMethodID(env, base, "smObj", "(I)Ljava/lang/Object;"),
         (*env)->GetStaticMethodID(env, base, "smZ", "(I)Z"),
         (*env)->GetStaticMethodID(env, base, "smB", "(I)B"),
@@ -1544,81 +1806,20 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
         (*env)->GetStaticMethodID(env, base, "smF", "(I)F"),
         (*env)->GetStaticMethodID(env, base, "smD", "(I)D"),
         (*env)->GetStaticMethodID(env, base, "smV", "(I)V"),
-    }};
+    };
     int total = 0;
     total += call_new_obj_v(env, sub, ctor, (jint)9);
     total += call_inst_v(env, inst, base, m, (jint)2);
     total += call_static_v(env, base, sm, (jint)3);
-    // Also exercise null NewObjectV path + null-env paths for all 31 `*V` slots.
+    /* Also exercise null NewObjectV path + null-env paths for all 31 `*V` slots. */
     total += call_new_obj_v(env, sub, NULL, (jint)1);
     (*env)->ExceptionClear(env);
-    {{
-        const struct JNINativeInterface_ *tbl = *env;
-        va_list empty;
-        memset(&empty, 0, sizeof(empty));
-        (void)tbl->NewObjectV(NULL, sub, ctor, empty);
-        (void)tbl->CallObjectMethodV(NULL, inst, m[0], empty);
-        (void)tbl->CallBooleanMethodV(NULL, inst, m[1], empty);
-        (void)tbl->CallByteMethodV(NULL, inst, m[2], empty);
-        (void)tbl->CallCharMethodV(NULL, inst, m[3], empty);
-        (void)tbl->CallShortMethodV(NULL, inst, m[4], empty);
-        (void)tbl->CallIntMethodV(NULL, inst, m[5], empty);
-        (void)tbl->CallLongMethodV(NULL, inst, m[6], empty);
-        (void)tbl->CallFloatMethodV(NULL, inst, m[7], empty);
-        (void)tbl->CallDoubleMethodV(NULL, inst, m[8], empty);
-        tbl->CallVoidMethodV(NULL, inst, m[9], empty);
-        (void)tbl->CallNonvirtualObjectMethodV(NULL, inst, base, m[0], empty);
-        (void)tbl->CallNonvirtualBooleanMethodV(NULL, inst, base, m[1], empty);
-        (void)tbl->CallNonvirtualByteMethodV(NULL, inst, base, m[2], empty);
-        (void)tbl->CallNonvirtualCharMethodV(NULL, inst, base, m[3], empty);
-        (void)tbl->CallNonvirtualShortMethodV(NULL, inst, base, m[4], empty);
-        (void)tbl->CallNonvirtualIntMethodV(NULL, inst, base, m[5], empty);
-        (void)tbl->CallNonvirtualLongMethodV(NULL, inst, base, m[6], empty);
-        (void)tbl->CallNonvirtualFloatMethodV(NULL, inst, base, m[7], empty);
-        (void)tbl->CallNonvirtualDoubleMethodV(NULL, inst, base, m[8], empty);
-        tbl->CallNonvirtualVoidMethodV(NULL, inst, base, m[9], empty);
-        (void)tbl->CallStaticObjectMethodV(NULL, base, sm[0], empty);
-        (void)tbl->CallStaticBooleanMethodV(NULL, base, sm[1], empty);
-        (void)tbl->CallStaticByteMethodV(NULL, base, sm[2], empty);
-        (void)tbl->CallStaticCharMethodV(NULL, base, sm[3], empty);
-        (void)tbl->CallStaticShortMethodV(NULL, base, sm[4], empty);
-        (void)tbl->CallStaticIntMethodV(NULL, base, sm[5], empty);
-        (void)tbl->CallStaticLongMethodV(NULL, base, sm[6], empty);
-        (void)tbl->CallStaticFloatMethodV(NULL, base, sm[7], empty);
-        (void)tbl->CallStaticDoubleMethodV(NULL, base, sm[8], empty);
-        tbl->CallStaticVoidMethodV(NULL, base, sm[9], empty);
-    }}
+    call_null_env_v_slots(*env, base, sub, inst, ctor, m, sm, (jint)0);
     return (jint)total;
-}}
-"#,
-            marker = unload_marker.display()
-        );
-        std::fs::write(&c_path, c_src)?;
-        let mut cmd = Command::new("cc");
-        if cfg!(target_os = "macos") {
-            cmd.arg("-dynamiclib");
-        } else {
-            cmd.arg("-shared");
-        }
-        let out = cmd
-            .args(["-fPIC", "-O2"])
-            .arg("-I")
-            .arg(&include_dir)
-            .arg("-I")
-            .arg(&platform_include)
-            .arg(&c_path)
-            .arg("-o")
-            .arg(&so_path)
-            .output()?;
-        assert!(
-            out.status.success(),
-            "cc failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Some(so_path)
-    } else {
-        None
-    };
+}
+"#;
+    std::fs::write(&c_path, c_src)?;
+    let helper_so = compile_c_shared_lib(&java_home, "jni.h", &c_path, temp.path());
 
     // 2. Start a `-Xcheck:jni` VM with the compiled fixture classes on the classpath.
     let stderr_buf = SharedBuffer::default();
@@ -1735,6 +1936,7 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
         );
         assert_eq!((fns.is_instance_of)(env, null_mut(), base_cls), JNI_TRUE);
         assert_eq!((fns.is_instance_of)(env, obj1, null_mut()), JNI_FALSE);
+        (fns.exception_clear)(env);
         assert_eq!((fns.is_instance_of)(env, obj1, base_cls), JNI_TRUE);
         assert_eq!((fns.is_instance_of)(env, obj1, str_cls), JNI_FALSE);
 
@@ -1765,11 +1967,13 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
                 cs("unstarted").as_ptr(),
                 cs("(Ljava/lang/Runnable;)Ljava/lang/Thread;").as_ptr(),
             );
-            let vthread =
-                (fns.call_object_method)(env, builder, unstarted_mid, null_mut::<c_void>());
-            if !vthread.is_null() {
-                assert_eq!((fns.is_virtual_thread)(env, vthread), JNI_TRUE);
-            }
+            let vthread = (fns.call_object_method)(env, builder, unstarted_mid, obj1);
+            assert_eq!((fns.exception_check)(env), JNI_FALSE);
+            assert!(
+                !vthread.is_null(),
+                "Thread.ofVirtual().unstarted(Runnable) returned null"
+            );
+            assert_eq!((fns.is_virtual_thread)(env, vthread), JNI_TRUE);
         }
         (fns.exception_clear)(env);
 
@@ -2236,6 +2440,10 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
         assert_eq!(reg16, u16_chars);
         let mut reg_utf: [c_char; 16] = [0; 16];
         (fns.get_string_utf_region)(env, s16, 0, 4, reg_utf.as_mut_ptr());
+        assert_eq!(
+            CStr::from_ptr(reg_utf.as_ptr()).to_bytes(),
+            "Hi\u{00E9}\u{20AC}".as_bytes()
+        );
 
         // String error/OOB branches.
         assert!((fns.new_string)(env, null_mut(), -1).is_null());
@@ -2283,7 +2491,7 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
 
         // Boolean array
         let za = (fns.new_boolean_array)(env, 3);
-        let mut zb: [u8; 3] = [JNI_TRUE, JNI_FALSE, JNI_TRUE];
+        let zb: [u8; 3] = [JNI_TRUE, JNI_FALSE, JNI_TRUE];
         (fns.set_boolean_array_region)(env, za, 0, 3, zb.as_ptr());
         let mut zo: [u8; 3] = [0; 3];
         (fns.get_boolean_array_region)(env, za, 0, 3, zo.as_mut_ptr());
@@ -2382,8 +2590,6 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
             (fns.release_primitive_array_critical)(env, arr, p, JNI_ABORT);
         }
         (fns.release_primitive_array_critical)(env, ia, null_mut(), 0);
-        zb[0] = JNI_FALSE;
-        let _ = zb;
 
         // --- RegisterNatives, UnregisterNatives, Monitors, GetJavaVM, DirectByteBuffer ---
         assert_eq!(
@@ -2472,6 +2678,18 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
             (fns.call_static_void_method)(env, sub_cls, load_mid, path_jstr);
             assert_eq!((fns.exception_check)(env), JNI_FALSE);
 
+            let marker_mid = (fns.get_static_method_id)(
+                env,
+                sub_cls,
+                cs("setUnloadMarkerPath").as_ptr(),
+                cs("(Ljava/lang/String;)V").as_ptr(),
+            );
+            assert!(!marker_mid.is_null());
+            let marker_jstr =
+                (fns.new_string_utf)(env, cs(&unload_marker.to_string_lossy()).as_ptr());
+            (fns.call_static_void_method)(env, sub_cls, marker_mid, marker_jstr);
+            assert_eq!((fns.exception_check)(env), JNI_FALSE);
+
             let va_mid = (fns.get_static_method_id)(
                 env,
                 sub_cls,
@@ -2489,9 +2707,14 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
                 (fns.exception_clear)(env);
             }
             assert!(
-                va_sum > 0,
-                "expected positive va_list sum, got {va_sum}, exc_was_null={}, stderr:\n{}",
                 exc.is_null(),
+                "runVaListChecked threw an exception, stderr:\n{}",
+                stderr_buf.contents()
+            );
+            assert_eq!(
+                va_sum,
+                1488,
+                "unexpected va_list sum across 31 *V slots, stderr:\n{}",
                 stderr_buf.contents()
             );
         }
@@ -2624,8 +2847,10 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
         );
         assert_eq!(
             (fns.call_nonvirtual_int_method)(env, obj1, null_mut(), m_i, 5 as jint),
-            15
+            0
         );
+        assert_eq!((fns.exception_check)(env), JNI_TRUE);
+        (fns.exception_clear)(env);
 
         assert!((fns.new_object_a)(env, null_mut(), ctor_mid, null_mut()).is_null());
         assert!((fns.new_object_a)(env, runnable_cls, ctor_mid, null_mut()).is_null());
@@ -2721,27 +2946,1358 @@ JNIEXPORT jint JNICALL Java_JniFixtureSub_runVaListChecked(
     }
 
     let diagnostics = stderr_buf.contents();
-    assert!(
-        diagnostics.contains("DeleteGlobalRef called with non-global or already deleted reference"),
-        "expected DeleteGlobalRef warning:\n{diagnostics}"
-    );
-    assert!(
-        diagnostics
-            .contains("DeleteWeakGlobalRef called with non-weak or already deleted reference"),
-        "expected DeleteWeakGlobalRef warning:\n{diagnostics}"
-    );
-    assert!(
-        diagnostics.contains("exceeds capacity"),
-        "expected local ref capacity warning:\n{diagnostics}"
-    );
+    for expected_warning in [
+        "DeleteGlobalRef called with non-global or already deleted reference",
+        "DeleteWeakGlobalRef called with non-weak or already deleted reference",
+        "DeleteLocalRef called with non-local or already deleted reference",
+        "ReleaseStringChars called with unknown or already released buffer",
+        "ReleaseStringUTFChars called with unknown or already released buffer",
+        "ReleaseIntArrayElements called with unknown or already released buffer",
+        "Invalid jmethodID passed to CallIntMethodA",
+        "Invalid jmethodID passed to CallNonvirtualIntMethodA",
+        "Invalid jmethodID passed to CallStaticIntMethodA",
+        "exceeds capacity",
+    ] {
+        assert!(
+            diagnostics.contains(expected_warning),
+            "expected `-Xcheck:jni` warning `{expected_warning}` in stderr:\n{diagnostics}"
+        );
+    }
 
-    // Dropping the VM triggers `JniRuntime::shutdown()` -> `JNI_OnUnload`.
+    // Dropping the VM triggers `JniRuntime::shutdown()` -> `JNI_OnUnload` with live `GetEnv`.
     drop(vm);
     if helper_so.is_some() {
         assert_eq!(
             std::fs::read_to_string(&unload_marker).unwrap_or_default(),
-            "unloaded"
+            "unloaded:env_ok"
         );
+    }
+
+    Ok(())
+}
+
+/// Regression test: if a native JVMTI agent registers callbacks (`VMDeath`) and then fails
+/// `Agent_OnLoad` with a non-zero status, its JVMTI environment MUST be disposed BEFORE the
+/// shared library is unloaded (`dlclose`), AND per JVMTI spec `Agent_OnUnload` MUST NOT be invoked
+/// (preventing UAF if the agent touches its disposed `jvmtiEnv*` or leaks callbacks).
+#[tokio::test]
+async fn jvmti_agent_onload_failure_disposes_envs_before_unload() -> Result<()> {
+    let probe_vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    let java_home = probe_vm.java_home().clone();
+    drop(probe_vm);
+
+    let temp = tempfile::tempdir()?;
+    let c_path = temp.path().join("failing_jvmti_agent.c");
+    let bad_marker = temp.path().join("must_not_exist.txt");
+    let agent_src = r#"
+#include <jvmti.h>
+#include <stdio.h>
+#include <string.h>
+
+static char g_marker[512];
+
+static void write_marker(const char *tag) {
+    FILE *f = fopen(g_marker, "a");
+    if (f) {
+        fprintf(f, "%s\n", tag);
+        fclose(f);
+    }
+}
+
+static void JNICALL on_vm_death(jvmtiEnv *jvmti, JNIEnv *jni) {
+    (void)jvmti;
+    (void)jni;
+    write_marker("VM_DEATH_SPURIOUS");
+}
+
+JNIEXPORT void JNICALL Agent_OnUnload(JavaVM *vm) {
+    (void)vm;
+    write_marker("AGENT_ONUNLOAD_SPURIOUS");
+}
+
+JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void *reserved) {
+    jvmtiEnv *jvmti = NULL;
+    jvmtiEventCallbacks cbs;
+    (void)reserved;
+    if (options) {
+        strncpy(g_marker, options, sizeof(g_marker) - 1);
+        g_marker[sizeof(g_marker) - 1] = '\0';
+    }
+    if ((*vm)->GetEnv(vm, (void **)&jvmti, JVMTI_VERSION_1_2) != JNI_OK || !jvmti) {
+        return JNI_ERR;
+    }
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.VMDeath = &on_vm_death;
+    (*jvmti)->SetEventCallbacks(jvmti, &cbs, (jint)sizeof(cbs));
+    (*jvmti)->SetEventNotificationMode(jvmti, JVMTI_ENABLE, JVMTI_EVENT_VM_DEATH, NULL);
+    /* Return failure after registering VMDeath: VM must dispose this env before dlclose
+     * and MUST NOT invoke Agent_OnUnload or VMDeath. */
+    return JNI_ERR;
+}
+"#;
+    std::fs::write(&c_path, agent_src)?;
+    if let Some(so_path) = compile_c_shared_lib(&java_home, "jvmti.h", &c_path, temp.path()) {
+        let agent_spec = JvmtiAgentSpec::from_agentpath(
+            so_path,
+            Some(bad_marker.to_string_lossy().into_owned()),
+        );
+        let cfg = ConfigurationBuilder::default()
+            .add_native_agent(agent_spec)
+            .build()?;
+        let res = VM::new(cfg).await;
+        assert!(
+            res.is_err(),
+            "VM startup must fail when Agent_OnLoad returns non-zero"
+        );
+        assert!(
+            !bad_marker.exists(),
+            "neither VMDeath nor Agent_OnUnload may run after failed Agent_OnLoad, got: {:?}",
+            std::fs::read_to_string(&bad_marker).ok()
+        );
+    }
+    Ok(())
+}
+
+/// Native callback used to verify `DetachCurrentThread` returns `JNI_ERR` while a native method
+/// call is active on the current thread (preventing UAF on the live `JNIEnv*`).
+unsafe extern "system" fn native_try_detach_self(env: *mut JNIEnv, _cls: *mut c_void) -> jint {
+    // SAFETY: `env` is a live `JNIEnv*` passed by Ristretto's JNI dispatch.
+    unsafe {
+        let fns = &*(*env);
+        let mut vm: *mut JavaVM = null_mut();
+        if (fns.get_java_vm)(env, &raw mut vm) != JNI_OK || vm.is_null() {
+            return -99;
+        }
+        let invoke = &*(*vm);
+        let rc = (invoke.detach_current_thread)(vm);
+        // Verify `env` is still completely usable after the rejected detach attempt.
+        let ver = (fns.get_version)(env);
+        if ver <= 0 {
+            return -98;
+        }
+        rc
+    }
+}
+
+/// Regression test: calling `DetachCurrentThread` from inside an active JNI native method MUST
+/// return `JNI_ERR` instead of freeing the in-use `JniEnvBox`.
+#[tokio::test]
+async fn detach_current_thread_rejected_during_active_native_call() -> Result<()> {
+    let probe_vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    let java_home = probe_vm.java_home().clone();
+    drop(probe_vm);
+
+    let temp = tempfile::tempdir()?;
+    let src = "
+public class DetachSelfFixture {
+    public static native int tryDetach();
+}
+";
+    std::fs::write(temp.path().join("DetachSelfFixture.java"), src)?;
+    let javac_name = if cfg!(target_os = "windows") {
+        "javac.exe"
+    } else {
+        "javac"
+    };
+    let out = Command::new(java_home.join("bin").join(javac_name))
+        .arg("-d")
+        .arg(temp.path())
+        .arg(temp.path().join("DetachSelfFixture.java"))
+        .output()?;
+    assert!(
+        out.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let config = ConfigurationBuilder::default()
+        .class_path(ClassPath::from(&[temp.path()]))
+        .build()?;
+    let vm = VM::new(config).await?;
+    let vm_ptr = vm.java_vm_ptr();
+
+    // SAFETY: `vm_ptr` is alive across this test.
+    unsafe {
+        let invoke = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+
+        let cls_name = CString::new("DetachSelfFixture").expect("cstring");
+        let cls = (fns.find_class)(env, cls_name.as_ptr());
+        assert!(!cls.is_null());
+
+        let m_name = CString::new("tryDetach").expect("cstring");
+        let m_sig = CString::new("()I").expect("cstring");
+        let method = JniNativeMethod {
+            name: m_name.as_ptr().cast_mut(),
+            signature: m_sig.as_ptr().cast_mut(),
+            fn_ptr: (native_try_detach_self as *const c_void).cast_mut(),
+        };
+        assert_eq!(
+            (fns.register_natives)(env, cls, &raw const method, 1),
+            JNI_OK
+        );
+
+        let mid = (fns.get_static_method_id)(env, cls, m_name.as_ptr(), m_sig.as_ptr());
+        assert!(!mid.is_null());
+        let rc = (fns.call_static_int_method)(env, cls, mid);
+        assert_eq!((fns.exception_check)(env), JNI_FALSE);
+        assert_eq!(
+            rc, JNI_ERR,
+            "DetachCurrentThread during an active native method must return JNI_ERR"
+        );
+
+        assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+    }
+
+    Ok(())
+}
+
+/// Regression test: calling `DestroyJavaVM` from a non-daemon thread attached via
+/// `AttachCurrentThread` must exclude the calling thread from non-daemon wait and complete without
+/// deadlocking.
+#[test]
+fn destroy_java_vm_from_non_daemon_attached_thread_does_not_deadlock() {
+    let mut init_args = JavaVmInitArgs {
+        version: JNI_VERSION_1_8,
+        n_options: 0,
+        options: null_mut(),
+        ignore_unrecognized: JNI_FALSE,
+    };
+    let mut vm_ptr: *mut JavaVM = null_mut();
+    let mut env_raw: *mut c_void = null_mut();
+    // SAFETY: Stack pointers and `init_args` are valid.
+    let rc = unsafe {
+        create_java_vm(
+            &raw mut vm_ptr,
+            &raw mut env_raw,
+            (&raw mut init_args).cast::<c_void>(),
+        )
+    };
+    assert_eq!(rc, JNI_OK);
+
+    // Detach the primordial thread so only the non-daemon attached thread remains.
+    // SAFETY: `vm_ptr` is live and current thread is attached.
+    unsafe {
+        let invoke = &*(*vm_ptr);
+        assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let vm_addr = vm_ptr.expose_provenance();
+    let handle = std::thread::spawn(move || {
+        let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+        // SAFETY: `vp` stays alive until `destroy_java_vm` completes.
+        let destroy_rc = unsafe {
+            let invoke = &*(*vp);
+            let mut e: *mut c_void = null_mut();
+            assert_eq!(
+                (invoke.attach_current_thread)(vp, &raw mut e, null_mut()),
+                JNI_OK
+            );
+            (invoke.destroy_java_vm)(vp)
+        };
+        let _ = tx.send(destroy_rc);
+    });
+
+    let destroy_rc = rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("DestroyJavaVM from non-daemon attached thread timed out (deadlock)");
+    assert_eq!(destroy_rc, JNI_OK);
+    handle.join().expect("destroyer thread join");
+}
+
+/// Regression test for `-Xcheck:jni`: bogus non-null `jmethodID`/`jfieldID` must NOT crash,
+/// strict pending-exception & critical-section allowlists must warn on disallowed calls, and
+/// root-frame underflow, invalid release mode, invalid MUTF-8, and `SetObjectField` ref checks
+/// must emit diagnostics.
+#[tokio::test]
+async fn check_jni_bogus_ids_and_strict_allowlists_and_type_checks() -> Result<()> {
+    let stderr_buf = SharedBuffer::default();
+    let config = ConfigurationBuilder::default()
+        .check_jni(true)
+        .stderr(Arc::new(AsyncMutex::new(stderr_buf.clone())))
+        .build()?;
+    let vm = VM::new(config).await?;
+    let vm_ptr = vm.java_vm_ptr();
+    let cs = |s: &str| CString::new(s).expect("cstring");
+
+    // SAFETY: `vm_ptr` is live; intentionally passing bogus non-null IDs to verify CheckJNI blocks
+    // dereferencing them before delegating.
+    unsafe {
+        let invoke = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+
+        let obj_cls = (fns.find_class)(env, cs("java/lang/Object").as_ptr());
+        let obj = (fns.alloc_object)(env, obj_cls);
+        let bogus_method = std::ptr::with_exposed_provenance_mut::<c_void>(0x1234);
+        let bogus_field = std::ptr::with_exposed_provenance_mut::<c_void>(0x5678);
+
+        // 1. Bogus non-null `jmethodID` & `jfieldID` must return default values without crashing.
+        assert_eq!(
+            (fns.call_int_method_a)(env, obj, bogus_method, null_mut()),
+            0
+        );
+        assert_eq!(
+            (fns.call_nonvirtual_int_method_a)(env, obj, obj_cls, bogus_method, null_mut()),
+            0
+        );
+        assert_eq!(
+            (fns.call_static_int_method_a)(env, obj_cls, bogus_method, null_mut()),
+            0
+        );
+        assert!((fns.new_object_a)(env, obj_cls, bogus_method, null_mut()).is_null());
+        assert!((fns.to_reflected_method)(env, obj_cls, bogus_method, JNI_FALSE).is_null());
+        assert_eq!((fns.get_int_field)(env, obj, bogus_field), 0);
+        (fns.set_int_field)(env, obj, bogus_field, 42);
+        assert_eq!((fns.get_static_int_field)(env, obj_cls, bogus_field), 0);
+        (fns.set_static_int_field)(env, obj_cls, bogus_field, 42);
+        assert!((fns.to_reflected_field)(env, obj_cls, bogus_field, JNI_FALSE).is_null());
+
+        // 2. Strict pending-exception allowlist: `GetObjectClass` is NOT allowed with pending exc.
+        let rt_ex = (fns.find_class)(env, cs("java/lang/RuntimeException").as_ptr());
+        assert_eq!((fns.throw_new)(env, rt_ex, cs("pending").as_ptr()), JNI_OK);
+        let _ = (fns.get_object_class)(env, obj);
+        (fns.exception_clear)(env);
+
+        // 3. Strict critical-section allowlist: `ExceptionCheck` is NOT allowed in critical section.
+        let arr1 = (fns.new_int_array)(env, 2);
+        let arr2 = (fns.new_int_array)(env, 2);
+        let pcrit = (fns.get_primitive_array_critical)(env, arr1, null_mut());
+        assert!(!pcrit.is_null());
+        let _ = (fns.exception_check)(env);
+        (fns.release_primitive_array_critical)(env, arr1, pcrit, 0);
+
+        // 4. Invalid release mode + mismatched array handle on ReleaseIntArrayElements.
+        let elems = (fns.get_int_array_elements)(env, arr1, null_mut());
+        assert!(!elems.is_null());
+        (fns.release_int_array_elements)(env, arr2, elems, 99);
+        (fns.release_int_array_elements)(env, arr1, elems, 0);
+
+        // 5. Invalid Modified UTF-8 passed to NewStringUTF.
+        let invalid_mutf8: [c_char; 2] = [-1i8 as c_char, 0];
+        let _ = (fns.new_string_utf)(env, invalid_mutf8.as_ptr());
+
+        // 6. Deleted local ref passed as `value` to `SetObjectField`.
+        let tmp_s = (fns.new_string_utf)(env, cs("deleted").as_ptr());
+        (fns.delete_local_ref)(env, tmp_s);
+        (fns.set_object_field)(env, obj, bogus_field, tmp_s);
+
+        // 7. Root-frame PopLocalFrame underflow warning (clears root refs, so run last).
+        let _ = (fns.pop_local_frame)(env, null_mut());
+
+        assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+    }
+
+    let diagnostics = stderr_buf.contents();
+    for expected in [
+        "Invalid jmethodID passed to CallIntMethodA",
+        "Invalid jmethodID passed to CallNonvirtualIntMethodA",
+        "Invalid jmethodID passed to CallStaticIntMethodA",
+        "Invalid jmethodID passed to NewObjectA",
+        "Invalid jmethodID passed to ToReflectedMethod",
+        "Invalid jfieldID passed to GetIntField",
+        "Invalid jfieldID passed to SetIntField",
+        "Invalid jfieldID passed to GetStaticIntField",
+        "Invalid jfieldID passed to SetStaticIntField",
+        "Invalid jfieldID passed to ToReflectedField",
+        "JNI call to GetObjectClass made without checking exceptions",
+        "JNI call to ExceptionCheck made inside critical section",
+        "PopLocalFrame called without matching PushLocalFrame",
+        "Invalid release mode 99 passed to ReleaseIntArrayElements",
+        "ReleaseIntArrayElements called with mismatched array handle",
+        "Invalid Modified UTF-8 string passed to NewStringUTF",
+        "Invalid or deleted jobject passed to SetObjectField",
+    ] {
+        assert!(
+            diagnostics.contains(expected),
+            "expected CheckJNI warning `{expected}` in stderr:\n{diagnostics}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Regression test covering `JNIEnv` safety & spec edge cases:
+/// - Mismatched primitive array element/region access safely rejected (no heap overflow),
+/// - `PushLocalFrame(i32::MAX)` and `NewLongArray(i32::MAX)` throw `OutOfMemoryError`,
+/// - Popped local frame handles stay `Invalid` after slot reuse (generational handles),
+/// - Bit-63-set `NewDirectByteBuffer` address round-trips via `GetDirectBufferAddress`,
+/// - `NewObjectArray` enforces `ArrayStoreException` on `initialElement` and rejects primitives,
+/// - `ToReflectedMethod`/`ToReflectedField` reject null `jclass` with NPE,
+/// - `ToReflectedMethod` preserves checked exceptions & runtime-visible annotations,
+/// - `FromReflectedField` triggers `<clinit>` on static field read,
+/// - `GetStaticMethodID` rejects `<clinit>`, `CallIntMethodA` with null `args` throws NPE,
+/// - `AllocObject` on abstract class throws `InstantiationException` without triggering `<clinit>`,
+/// - `NewString(env, NULL, 5)` throws `NullPointerException`,
+/// - `JValue` `Debug` formatting on narrow variants is sound.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies all JNIEnv edge-case regressions against one compiled fixture"
+)]
+async fn jni_env_safety_and_spec_edge_cases() -> Result<()> {
+    let probe_vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    let java_home = probe_vm.java_home().clone();
+    drop(probe_vm);
+
+    let temp = tempfile::tempdir()?;
+    let fixture_src = r#"
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+
+public class EdgeFixture {
+    public static int lazyInitCount = 0;
+    public static int abstractClinitCount = 0;
+
+    public static class LazyStatic {
+        public static int VALUE;
+        static {
+            lazyInitCount++;
+            VALUE = 777;
+        }
+    }
+
+    public static abstract class AbstractWithClinit {
+        static {
+            abstractClinitCount++;
+        }
+    }
+
+    @Deprecated
+    public String annotatedThrowing(int x) throws IOException {
+        return "v=" + x;
+    }
+
+    public static Field getLazyValueField() throws Exception {
+        return LazyStatic.class.getDeclaredField("VALUE");
+    }
+
+    public static Class<?> getAbstractClassUninit() throws Exception {
+        return Class.forName(
+            "EdgeFixture$AbstractWithClinit",
+            false,
+            EdgeFixture.class.getClassLoader()
+        );
+    }
+}
+"#;
+    std::fs::write(temp.path().join("EdgeFixture.java"), fixture_src)?;
+    let javac_name = if cfg!(target_os = "windows") {
+        "javac.exe"
+    } else {
+        "javac"
+    };
+    let out = Command::new(java_home.join("bin").join(javac_name))
+        .arg("-d")
+        .arg(temp.path())
+        .arg(temp.path().join("EdgeFixture.java"))
+        .output()?;
+    assert!(
+        out.status.success(),
+        "javac failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let config = ConfigurationBuilder::default()
+        .class_path(ClassPath::from(&[temp.path()]))
+        .build()?;
+    let vm = VM::new(config).await?;
+    let vm_ptr = vm.java_vm_ptr();
+    let cs = |s: &str| CString::new(s).expect("cstring");
+
+    // `JValue` Debug formatting on narrow variant (no UB union read).
+    let narrow_val = JValue { z: JNI_TRUE };
+    assert!(format!("{narrow_val:?}").contains("JValue"));
+
+    // SAFETY: `vm_ptr` is alive across the entire test.
+    unsafe {
+        let invoke = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+
+        let fixture_cls = (fns.find_class)(env, cs("EdgeFixture").as_ptr());
+        let str_cls = (fns.find_class)(env, cs("java/lang/String").as_ptr());
+        let int_wrapper_cls = (fns.find_class)(env, cs("java/lang/Integer").as_ptr());
+        assert!(!fixture_cls.is_null() && !str_cls.is_null() && !int_wrapper_cls.is_null());
+
+        // 1. Mismatched primitive array: byte[] passed to Long/Int array accessors must not overflow.
+        let byte_arr = (fns.new_byte_array)(env, 4);
+        assert!((fns.get_long_array_elements)(env, byte_arr, null_mut()).is_null());
+        let mut i_buf = [0x1122_3344i32; 2];
+        (fns.get_int_array_region)(env, byte_arr, 0, 2, i_buf.as_mut_ptr());
+        assert_eq!(i_buf, [0x1122_3344, 0x1122_3344]);
+        (fns.set_int_array_region)(env, byte_arr, 0, 2, i_buf.as_ptr());
+        (fns.exception_clear)(env);
+
+        // Helper asserting a pending exception is an instance of `expected_cls_name`, then clearing it.
+        let assert_exc_is = |expected_cls_name: &str| {
+            assert_eq!(
+                (fns.exception_check)(env),
+                JNI_TRUE,
+                "expected pending exception {expected_cls_name}"
+            );
+            let exc = (fns.exception_occurred)(env);
+            assert!(!exc.is_null());
+            (fns.exception_clear)(env);
+            let exp_cls = (fns.find_class)(env, cs(expected_cls_name).as_ptr());
+            assert!(!exp_cls.is_null());
+            assert_eq!(
+                (fns.is_instance_of)(env, exc, exp_cls),
+                JNI_TRUE,
+                "expected exception instance of {expected_cls_name}"
+            );
+            (fns.delete_local_ref)(env, exp_cls);
+            (fns.delete_local_ref)(env, exc);
+        };
+
+        // 2. OOM handling: PushLocalFrame(i32::MAX) and NewLongArray(i32::MAX) throw OutOfMemoryError.
+        assert_eq!((fns.push_local_frame)(env, i32::MAX), JNI_ERR);
+        assert_exc_is("java/lang/OutOfMemoryError");
+        assert!((fns.new_long_array)(env, i32::MAX).is_null());
+        assert_exc_is("java/lang/OutOfMemoryError");
+
+        // 3. Generational local ref handles: popped local ref stays Invalid even after slot reuse.
+        assert_eq!((fns.push_local_frame)(env, 4), JNI_OK);
+        let stale_ref = (fns.new_string_utf)(env, cs("frame1").as_ptr());
+        assert_eq!(
+            (fns.get_object_ref_type)(env, stale_ref),
+            JObjectRefType::Local
+        );
+        let _ = (fns.pop_local_frame)(env, null_mut());
+        assert_eq!(
+            (fns.get_object_ref_type)(env, stale_ref),
+            JObjectRefType::Invalid
+        );
+        assert_eq!((fns.push_local_frame)(env, 4), JNI_OK);
+        let fresh_ref = (fns.new_string_utf)(env, cs("frame2").as_ptr());
+        assert_ne!(
+            stale_ref, fresh_ref,
+            "reused slot must get a new generation"
+        );
+        assert_eq!(
+            (fns.get_object_ref_type)(env, stale_ref),
+            JObjectRefType::Invalid
+        );
+        assert_eq!(
+            (fns.get_object_ref_type)(env, fresh_ref),
+            JObjectRefType::Local
+        );
+        let _ = (fns.pop_local_frame)(env, null_mut());
+
+        // 4. Bit-63-set pointer round-trip in NewDirectByteBuffer / GetDirectBufferAddress.
+        #[cfg(target_pointer_width = "64")]
+        {
+            let high_addr: usize = 0x8000_0000_1234_5678;
+            let high_ptr = std::ptr::with_exposed_provenance_mut::<c_void>(high_addr);
+            let dbb = (fns.new_direct_byte_buffer)(env, high_ptr, 0);
+            assert!(!dbb.is_null());
+            assert_eq!((fns.get_direct_buffer_address)(env, dbb).addr(), high_addr);
+        }
+
+        // 5. NewObjectArray: incompatible initialElement -> ArrayStoreException; primitive class -> IAE.
+        let int_ctor = (fns.get_method_id)(
+            env,
+            int_wrapper_cls,
+            cs("<init>").as_ptr(),
+            cs("(I)V").as_ptr(),
+        );
+        let int_obj = (fns.new_object)(env, int_wrapper_cls, int_ctor, 7 as jint);
+        assert!((fns.new_object_array)(env, 2, str_cls, int_obj).is_null());
+        assert_eq!((fns.exception_check)(env), JNI_TRUE);
+        let ase_exc = (fns.exception_occurred)(env);
+        let ase_cls = (fns.find_class)(env, cs("java/lang/ArrayStoreException").as_ptr());
+        assert_eq!((fns.is_instance_of)(env, ase_exc, ase_cls), JNI_TRUE);
+        (fns.exception_clear)(env);
+
+        let type_fid = (fns.get_static_field_id)(
+            env,
+            int_wrapper_cls,
+            cs("TYPE").as_ptr(),
+            cs("Ljava/lang/Class;").as_ptr(),
+        );
+        let prim_int_cls = (fns.get_static_object_field)(env, int_wrapper_cls, type_fid);
+        assert!((fns.new_object_array)(env, 2, prim_int_cls, null_mut()).is_null());
+        assert_exc_is("java/lang/IllegalArgumentException");
+
+        // 6. ToReflectedMethod / ToReflectedField reject NULL jclass with NPE.
+        let ann_mid = (fns.get_method_id)(
+            env,
+            fixture_cls,
+            cs("annotatedThrowing").as_ptr(),
+            cs("(I)Ljava/lang/String;").as_ptr(),
+        );
+        assert!(!ann_mid.is_null());
+        assert!((fns.to_reflected_method)(env, null_mut(), ann_mid, JNI_FALSE).is_null());
+        assert_exc_is("java/lang/NullPointerException");
+
+        let count_fid = (fns.get_static_field_id)(
+            env,
+            fixture_cls,
+            cs("lazyInitCount").as_ptr(),
+            cs("I").as_ptr(),
+        );
+        assert!((fns.to_reflected_field)(env, null_mut(), count_fid, JNI_TRUE).is_null());
+        assert_exc_is("java/lang/NullPointerException");
+
+        // 7. ToReflectedMethod preserves checked exceptions and runtime-visible annotations.
+        let reflected_m = (fns.to_reflected_method)(env, fixture_cls, ann_mid, JNI_FALSE);
+        assert!(!reflected_m.is_null());
+        let method_cls = (fns.find_class)(env, cs("java/lang/reflect/Method").as_ptr());
+        let get_ex_mid = (fns.get_method_id)(
+            env,
+            method_cls,
+            cs("getExceptionTypes").as_ptr(),
+            cs("()[Ljava/lang/Class;").as_ptr(),
+        );
+        let ex_arr = (fns.call_object_method)(env, reflected_m, get_ex_mid);
+        assert_eq!((fns.get_array_length)(env, ex_arr), 1);
+        let dep_cls = (fns.find_class)(env, cs("java/lang/Deprecated").as_ptr());
+        let is_ann_mid = (fns.get_method_id)(
+            env,
+            method_cls,
+            cs("isAnnotationPresent").as_ptr(),
+            cs("(Ljava/lang/Class;)Z").as_ptr(),
+        );
+        assert_eq!(
+            (fns.call_boolean_method)(env, reflected_m, is_ann_mid, dep_cls),
+            JNI_TRUE
+        );
+
+        // 8. FromReflectedField triggers <clinit> on first GetStaticIntField access.
+        let get_field_mid = (fns.get_static_method_id)(
+            env,
+            fixture_cls,
+            cs("getLazyValueField").as_ptr(),
+            cs("()Ljava/lang/reflect/Field;").as_ptr(),
+        );
+        let lazy_field_obj = (fns.call_static_object_method)(env, fixture_cls, get_field_mid);
+        let field_cls = (fns.find_class)(env, cs("java/lang/reflect/Field").as_ptr());
+        let get_decl_mid = (fns.get_method_id)(
+            env,
+            field_cls,
+            cs("getDeclaringClass").as_ptr(),
+            cs("()Ljava/lang/Class;").as_ptr(),
+        );
+        let lazy_cls = (fns.call_object_method)(env, lazy_field_obj, get_decl_mid);
+        let lazy_fid = (fns.from_reflected_field)(env, lazy_field_obj);
+        assert!(!lazy_fid.is_null());
+        // Class must still be uninitialized until GetStaticIntField accesses it.
+        assert_eq!((fns.get_static_int_field)(env, fixture_cls, count_fid), 0);
+        let val = (fns.get_static_int_field)(env, lazy_cls, lazy_fid);
+        assert_eq!(val, 777);
+        assert_eq!((fns.get_static_int_field)(env, fixture_cls, count_fid), 1);
+
+        // 9. GetStaticMethodID rejects <clinit>; Call*MethodA with NULL args throws NPE.
+        assert!(
+            (fns.get_static_method_id)(env, lazy_cls, cs("<clinit>").as_ptr(), cs("()V").as_ptr())
+                .is_null()
+        );
+        assert_exc_is("java/lang/NoSuchMethodError");
+
+        let fixture_obj = (fns.alloc_object)(env, fixture_cls);
+        assert!((fns.call_object_method_a)(env, fixture_obj, ann_mid, null_mut()).is_null());
+        assert_exc_is("java/lang/NullPointerException");
+
+        // 10. AllocObject on abstract class throws InstantiationException WITHOUT running <clinit>.
+        let get_abs_mid = (fns.get_static_method_id)(
+            env,
+            fixture_cls,
+            cs("getAbstractClassUninit").as_ptr(),
+            cs("()Ljava/lang/Class;").as_ptr(),
+        );
+        let abs_cls = (fns.call_static_object_method)(env, fixture_cls, get_abs_mid);
+        assert!(!abs_cls.is_null());
+        let abs_count_fid = (fns.get_static_field_id)(
+            env,
+            fixture_cls,
+            cs("abstractClinitCount").as_ptr(),
+            cs("I").as_ptr(),
+        );
+        assert_eq!(
+            (fns.get_static_int_field)(env, fixture_cls, abs_count_fid),
+            0
+        );
+        assert!((fns.alloc_object)(env, abs_cls).is_null());
+        assert_eq!((fns.exception_check)(env), JNI_TRUE);
+        let ie_exc = (fns.exception_occurred)(env);
+        let ie_cls = (fns.find_class)(env, cs("java/lang/InstantiationException").as_ptr());
+        assert_eq!((fns.is_instance_of)(env, ie_exc, ie_cls), JNI_TRUE);
+        (fns.exception_clear)(env);
+        assert_eq!(
+            (fns.get_static_int_field)(env, fixture_cls, abs_count_fid),
+            0,
+            "AllocObject on abstract class must NOT run <clinit>"
+        );
+
+        // 11. NewString(env, NULL, 5) throws NullPointerException.
+        assert!((fns.new_string)(env, null_mut(), 5).is_null());
+        assert_exc_is("java/lang/NullPointerException");
+
+        assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+    }
+
+    Ok(())
+}
+
+/// Regression test: `FatalError` writes diagnostic message to stderr and exits with code 1.
+#[test]
+fn jni_fatal_error_exits_subprocess_with_diagnostic() {
+    if std::env::var_os("RISTRETTO_TEST_FATAL_ERROR_CHILD").is_some() {
+        let mut init_args = JavaVmInitArgs {
+            version: JNI_VERSION_1_8,
+            n_options: 0,
+            options: null_mut(),
+            ignore_unrecognized: JNI_FALSE,
+        };
+        let mut vm_ptr: *mut JavaVM = null_mut();
+        let mut env_raw: *mut c_void = null_mut();
+        // SAFETY: Spawning child VM solely to invoke `FatalError`.
+        unsafe {
+            assert_eq!(
+                create_java_vm(
+                    &raw mut vm_ptr,
+                    &raw mut env_raw,
+                    (&raw mut init_args).cast::<c_void>()
+                ),
+                JNI_OK
+            );
+            let env = env_raw.cast::<JNIEnv>();
+            let fns = &*(*env);
+            let msg = CString::new("test-fatal-boom").expect("cstring");
+            (fns.fatal_error)(env, msg.as_ptr());
+        }
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = Command::new(exe)
+        .env("RISTRETTO_TEST_FATAL_ERROR_CHILD", "1")
+        .args([
+            "--exact",
+            "jni_fatal_error_exits_subprocess_with_diagnostic",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn FatalError child");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("FATAL ERROR in native method: test-fatal-boom"),
+        "expected FatalError message on stderr, got:\n{stderr}"
+    );
+}
+
+/// Regression tests covering:
+/// 1. Concurrent `DestroyJavaVM` (single-shot guard, zero `JavaVmBox` UAF).
+/// 2. Primordial thread `DetachCurrentThread` followed by `DestroyJavaVM` (no `InternalError`,
+///    clean shutdown).
+/// 3. `AttachCurrentThread` with non-`ThreadGroup` `group` returns `JNI_EINVAL`.
+/// 4. Strict `-X` option parsing rejects `-Xbatchfoo` when `ignore_unrecognized == JNI_FALSE`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-scenario Invocation API lifecycle and option validation test"
+)]
+fn concurrent_destroy_java_vm_primordial_detach_and_option_validation() {
+    let _vms_guard = CREATED_VMS_CHECK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // 1. Permissive `-X` prefix matching must NOT accept `-Xbatchfoo`.
+    {
+        let bad_x = CString::new("-Xbatchfoo").expect("cstring");
+        let mut opt = JavaVmOption {
+            option_string: bad_x.as_ptr().cast_mut(),
+            extra_info: null_mut(),
+        };
+        let mut args = JavaVmInitArgs {
+            version: JNI_VERSION_1_8,
+            n_options: 1,
+            options: &raw mut opt,
+            ignore_unrecognized: JNI_FALSE,
+        };
+        let mut vm_p: *mut JavaVM = null_mut();
+        let mut env_p: *mut c_void = null_mut();
+        // SAFETY: Testing option validation with stack-allocated args.
+        let rc = unsafe {
+            create_java_vm(
+                &raw mut vm_p,
+                &raw mut env_p,
+                (&raw mut args).cast::<c_void>(),
+            )
+        };
+        assert_eq!(
+            rc, JNI_EINVAL,
+            "-Xbatchfoo must be rejected when ignore_unrecognized=false"
+        );
+    }
+
+    // 2. Create VM, verify non-ThreadGroup `AttachCurrentThread` returns `JNI_EINVAL`, detach
+    //    primordial thread `1`, and race two concurrent `DestroyJavaVM` calls.
+    let mut init_args = JavaVmInitArgs {
+        version: JNI_VERSION_1_8,
+        n_options: 0,
+        options: null_mut(),
+        ignore_unrecognized: JNI_FALSE,
+    };
+    let mut vm_ptr: *mut JavaVM = null_mut();
+    let mut env_raw: *mut c_void = null_mut();
+    // SAFETY: Standard Invocation API VM creation.
+    let rc = unsafe {
+        create_java_vm(
+            &raw mut vm_ptr,
+            &raw mut env_raw,
+            (&raw mut init_args).cast::<c_void>(),
+        )
+    };
+    assert_eq!(rc, JNI_OK);
+
+    // Create a global ref to a `String` (NOT a `ThreadGroup`) and pass as `JavaVmAttachArgs.group`.
+    // SAFETY: `vm_ptr` and `env_raw` are valid live pointers from `create_java_vm`.
+    let bad_group_addr = unsafe {
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+        let s = (fns.new_string_utf)(env, c"not-a-thread-group".as_ptr());
+        let g = (fns.new_global_ref)(env, s);
+        (fns.delete_local_ref)(env, s);
+        g.expose_provenance()
+    };
+
+    let vm_addr = vm_ptr.expose_provenance();
+    std::thread::spawn(move || {
+        let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+        let bad_grp = std::ptr::with_exposed_provenance_mut::<c_void>(bad_group_addr);
+        // SAFETY: `vp` is live until this thread finishes.
+        unsafe {
+            let inv = &*(*vp);
+            let mut e: *mut c_void = null_mut();
+            let mut aargs = JavaVmAttachArgs {
+                version: JNI_VERSION_1_8,
+                name: null_mut(),
+                group: bad_grp,
+            };
+            assert_eq!(
+                (inv.attach_current_thread)(vp, &raw mut e, (&raw mut aargs).cast::<c_void>()),
+                JNI_EINVAL,
+                "AttachCurrentThread with non-ThreadGroup group must fail with JNI_EINVAL"
+            );
+            assert!(e.is_null());
+        }
+    })
+    .join()
+    .expect("bad group thread join");
+
+    // Clean up global ref, then detach the primordial thread (`id == 1`) BEFORE DestroyJavaVM.
+    // SAFETY: `vm_ptr` and `env_raw` are valid.
+    unsafe {
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+        (fns.delete_global_ref)(
+            env,
+            std::ptr::with_exposed_provenance_mut::<c_void>(bad_group_addr),
+        );
+        let inv = &*(*vm_ptr);
+        assert_eq!((inv.detach_current_thread)(vm_ptr), JNI_OK);
+    }
+
+    // Race two threads calling `DestroyJavaVM(vm_ptr)` simultaneously:
+    // exactly one MUST succeed (`JNI_OK`), the other MUST return `JNI_ERR`, with zero UAF.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+        b1.wait();
+        // SAFETY: Racing `DestroyJavaVM` against `t2`.
+        unsafe { ((*(*vp)).destroy_java_vm)(vp) }
+    });
+    let t2 = std::thread::spawn(move || {
+        let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+        b2.wait();
+        // SAFETY: Racing `DestroyJavaVM` against `t1`.
+        unsafe { ((*(*vp)).destroy_java_vm)(vp) }
+    });
+    let r1 = t1.join().expect("destroy racer 1");
+    let r2 = t2.join().expect("destroy racer 2");
+    let ok_count = usize::from(r1 == JNI_OK) + usize::from(r2 == JNI_OK);
+    let err_count = usize::from(r1 == JNI_ERR) + usize::from(r2 == JNI_ERR);
+    assert_eq!(
+        (ok_count, err_count),
+        (1, 1),
+        "concurrent DestroyJavaVM must yield exactly one JNI_OK and one JNI_ERR, got ({r1}, {r2})"
+    );
+    assert!(!snapshot_created_java_vms().contains(&vm_ptr));
+}
+
+/// Native helper verifying `DestroyJavaVM` inside an active native frame (`native_call_depth > 0`)
+/// returns `JNI_ERR` without tearing down the VM, and testing re-entrant `PopLocalFrame` underflow
+/// protection so outer native local references survive an inner native method's mismatched pop.
+unsafe extern "system" fn native_destroy_in_frame_and_pop_underflow(
+    env: *mut JNIEnv,
+    _cls: *mut c_void,
+) -> jint {
+    // SAFETY: `env` is a live `JNIEnv*` passed by Ristretto's JNI dispatch.
+    unsafe {
+        let fns = &*(*env);
+        let mut vm: *mut JavaVM = null_mut();
+        assert_eq!((fns.get_java_vm)(env, &raw mut vm), JNI_OK);
+        assert!(!vm.is_null());
+        // Calling DestroyJavaVM while `native_call_depth > 0` MUST fail with JNI_ERR.
+        assert_eq!(((*(*vm)).destroy_java_vm)(vm), JNI_ERR);
+        // Mismatched `PopLocalFrame` inside inner native call MUST NOT pop the native boundary
+        // frame or wipe outer caller's local refs.
+        let _ = (fns.pop_local_frame)(env, null_mut());
+        42
+    }
+}
+
+/// Comprehensive regression test verifying every JNI type-safety and `-Xcheck:jni` fix:
+/// - `resolve_jclass` rejects non-`Class` objects (`IllegalArgumentException`) + `CheckJNI` warning
+/// - `Throw` / `ThrowNew` reject non-`Throwable` and abstract `Throwable` + `CheckJNI` warnings
+/// - Static field type confusion (`SetStaticObjectField` on `int` field), `is_static` mismatch,
+///   and subclass static field NOT shadowing superclass instance field in `GetFieldID`
+/// - `StringBuilder` rejected as `jstring` + `CheckJNI` warning
+/// - `ReleaseStringCritical` on `new String(s1)` sharing backing array emits ZERO `CheckJNI` warnings
+/// - `NewObject` with wrong class constructor throws `NoSuchMethodError` + `CheckJNI` warning
+/// - `FindClass("Lint;")`, `"Lvoid;"`, `"L[I;"` and `DefineClass` dotted name throw `NoClassDefFoundError`
+/// - `CheckJNI` pending-exception allowance (`GetVersion`, `GetJavaVM`, `GetObjectRefType`),
+///   `NULL` `jmethodID`/`jfieldID` NPE parity, exact variadic diagnostic names, `ToReflected*`
+///   `isStatic` mismatch, `GetJavaVM(NULL)`, `GetStringUTFRegion(..., 0, NULL)`, array kind checks,
+///   re-entrant `PopLocalFrame` underflow protection, and cross-thread local ref rejection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "comprehensive type-safety and CheckJNI hardening regression test in a single VM"
+)]
+async fn jni_type_validation_and_check_jni_hardening() -> Result<()> {
+    let probe_vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    let java_home = probe_vm.java_home().clone();
+    drop(probe_vm);
+
+    let temp = tempfile::tempdir()?;
+    let java_src = "
+public class TypeSafetyFixture {
+    public static int staticInt = 10;
+    public int instInt = 20;
+    public String instStr = null;
+
+    public static class Base {
+        public int shadowed = 111;
+    }
+    public static class Sub extends Base {
+        public static int shadowed = 222;
+    }
+    public static abstract class AbstractEx extends Exception {
+        public static int clinitCount = 0;
+        static { clinitCount++; }
+        public AbstractEx(String m) { super(m); }
+    }
+    public static native int innerNative();
+    public static int invokeInner() { return innerNative(); }
+    public static String cloneSharingBacking(String s) { return new String(s); }
+    public static Class<?> getAbstractExClassUninit() throws Exception {
+        return Class.forName(
+            AbstractEx.class.getName(),
+            false,
+            TypeSafetyFixture.class.getClassLoader()
+        );
+    }
+}
+";
+    let java_path = temp.path().join("TypeSafetyFixture.java");
+    std::fs::write(&java_path, java_src)?;
+    let javac = if cfg!(target_os = "windows") {
+        java_home.join("bin").join("javac.exe")
+    } else {
+        java_home.join("bin").join("javac")
+    };
+    let status = Command::new(&javac)
+        .arg("-d")
+        .arg(temp.path())
+        .arg(&java_path)
+        .status()?;
+    assert!(status.success(), "javac failed compiling TypeSafetyFixture");
+
+    let stderr_buf = SharedBuffer::default();
+    let config = ConfigurationBuilder::default()
+        .class_path(ClassPath::from(&[temp.path().to_string_lossy().as_ref()]))
+        .check_jni(true)
+        .stderr(Arc::new(AsyncMutex::new(stderr_buf.clone())))
+        .build()?;
+    let vm = VM::new(config).await?;
+    let vm_ptr = vm.java_vm_ptr();
+    let cs = |s: &str| CString::new(s).expect("cstring");
+
+    // SAFETY: `vm_ptr` is valid for the lifetime of `vm`.
+    unsafe {
+        let invoke = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (invoke.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+
+        let assert_exc_is = |expected_cls_name: &str| {
+            assert_eq!(
+                (fns.exception_check)(env),
+                JNI_TRUE,
+                "expected pending exception {expected_cls_name}"
+            );
+            let exc = (fns.exception_occurred)(env);
+            assert!(!exc.is_null());
+            (fns.exception_clear)(env);
+            let exp_cls = (fns.find_class)(env, cs(expected_cls_name).as_ptr());
+            assert!(!exp_cls.is_null());
+            assert_eq!(
+                (fns.is_instance_of)(env, exc, exp_cls),
+                JNI_TRUE,
+                "expected exception instance of {expected_cls_name}"
+            );
+            (fns.delete_local_ref)(env, exp_cls);
+            (fns.delete_local_ref)(env, exc);
+        };
+
+        let fix_cls = (fns.find_class)(env, cs("TypeSafetyFixture").as_ptr());
+        assert!(!fix_cls.is_null());
+        let str_cls = (fns.find_class)(env, cs("java/lang/String").as_ptr());
+        let obj_cls = (fns.find_class)(env, cs("java/lang/Object").as_ptr());
+        let builder_cls = (fns.find_class)(env, cs("java/lang/StringBuilder").as_ptr());
+        let sub_cls = (fns.find_class)(env, cs("TypeSafetyFixture$Sub").as_ptr());
+
+        // 1. `ReleaseStringCritical` on `new String(s1)` (shared backing array) MUST NOT emit
+        //    a false-positive CheckJNI mismatch warning!
+        let clone_mid = (fns.get_static_method_id)(
+            env,
+            fix_cls,
+            cs("cloneSharingBacking").as_ptr(),
+            cs("(Ljava/lang/String;)Ljava/lang/String;").as_ptr(),
+        );
+        let utf16_units: [u16; 3] = [0x03B1, 0x03B2, 0x03B3]; // UTF-16 coder == 1 (pinned direct!)
+        let s1 = (fns.new_string)(env, utf16_units.as_ptr(), 3);
+        let s2 = (fns.call_static_object_method)(env, fix_cls, clone_mid, s1);
+        let p1 = (fns.get_string_critical)(env, s1, null_mut());
+        let p2 = (fns.get_string_critical)(env, s2, null_mut());
+        assert!(!p1.is_null() && !p2.is_null());
+        (fns.release_string_critical)(env, s2, p2);
+        (fns.release_string_critical)(env, s1, p1);
+        let shared_crit_diag = stderr_buf.contents();
+        assert!(
+            !shared_crit_diag.contains("mismatched jstring"),
+            "shared backing array in ReleaseStringCritical must not false-positive:\n{shared_crit_diag}"
+        );
+
+        // 2. Pending exceptions ARE allowed on GetVersion, GetJavaVM, GetObjectRefType under CheckJNI.
+        let runtime_ex = (fns.find_class)(env, cs("java/lang/RuntimeException").as_ptr());
+        assert_eq!(
+            (fns.throw_new)(env, runtime_ex, cs("pending").as_ptr()),
+            JNI_OK
+        );
+        let before_allowed = stderr_buf.contents();
+        assert!((fns.get_version)(env) >= JNI_VERSION_1_8);
+        let mut vm_out: *mut JavaVM = null_mut();
+        assert_eq!((fns.get_java_vm)(env, &raw mut vm_out), JNI_OK);
+        assert_eq!(vm_out, vm_ptr);
+        assert_eq!((fns.get_object_ref_type)(env, s1), JObjectRefType::Local);
+        let after_allowed = stderr_buf.contents();
+        assert_eq!(
+            before_allowed, after_allowed,
+            "GetVersion/GetJavaVM/GetObjectRefType must allow pending exceptions without CheckJNI warnings"
+        );
+        (fns.exception_clear)(env);
+
+        // 3. `resolve_jclass` rejects non-Class object (`s1` passed where `jclass` is required).
+        assert!((fns.get_superclass)(env, s1).is_null());
+        assert_exc_is("java/lang/IllegalArgumentException");
+
+        // 4. `Throw` and `ThrowNew` reject non-Throwable and abstract Throwable (without <clinit>).
+        assert_eq!((fns.throw)(env, s1), JNI_ERR);
+        assert_exc_is("java/lang/IllegalArgumentException");
+        assert_eq!(
+            (fns.throw_new)(env, str_cls, cs("not throwable").as_ptr()),
+            JNI_ERR
+        );
+        assert_exc_is("java/lang/IllegalArgumentException");
+
+        let get_abs_mid = (fns.get_static_method_id)(
+            env,
+            fix_cls,
+            cs("getAbstractExClassUninit").as_ptr(),
+            cs("()Ljava/lang/Class;").as_ptr(),
+        );
+        let abs_ex_cls = (fns.call_static_object_method)(env, fix_cls, get_abs_mid);
+        assert_eq!(
+            (fns.throw_new)(env, abs_ex_cls, cs("abstract").as_ptr()),
+            JNI_ERR
+        );
+        assert_exc_is("java/lang/InstantiationException");
+
+        // 5. Static field type confusion, `is_static` mismatch, and subclass static NOT shadowing base instance.
+        let static_int_fid =
+            (fns.get_static_field_id)(env, fix_cls, cs("staticInt").as_ptr(), cs("I").as_ptr());
+        let inst_int_fid =
+            (fns.get_field_id)(env, fix_cls, cs("instInt").as_ptr(), cs("I").as_ptr());
+        let fix_ctor = (fns.get_method_id)(env, fix_cls, cs("<init>").as_ptr(), cs("()V").as_ptr());
+        let fix_obj = (fns.new_object)(env, fix_cls, fix_ctor);
+
+        // Writing an Object into a static `int` field MUST fail with IllegalAccessError (not corrupt storage).
+        (fns.set_static_object_field)(env, fix_cls, static_int_fid, s1);
+        assert_exc_is("java/lang/IllegalAccessError");
+        assert_eq!((fns.get_static_int_field)(env, fix_cls, static_int_fid), 10);
+
+        // Passing static jfieldID to GetIntField / instance jfieldID to GetStaticIntField -> ICCE.
+        assert_eq!((fns.get_int_field)(env, fix_obj, static_int_fid), 0);
+        assert_exc_is("java/lang/IncompatibleClassChangeError");
+        assert_eq!((fns.get_static_int_field)(env, fix_cls, inst_int_fid), 0);
+        assert_exc_is("java/lang/IncompatibleClassChangeError");
+
+        // Subclass static field `Sub.shadowed` must NOT shadow `Base.shadowed` in GetFieldID.
+        let sub_inst_fid =
+            (fns.get_field_id)(env, sub_cls, cs("shadowed").as_ptr(), cs("I").as_ptr());
+        assert!(!sub_inst_fid.is_null());
+        let sub_static_fid =
+            (fns.get_static_field_id)(env, sub_cls, cs("shadowed").as_ptr(), cs("I").as_ptr());
+        assert!(!sub_static_fid.is_null());
+        let sub_ctor = (fns.get_method_id)(env, sub_cls, cs("<init>").as_ptr(), cs("()V").as_ptr());
+        let sub_obj = (fns.new_object)(env, sub_cls, sub_ctor);
+        assert_eq!((fns.get_int_field)(env, sub_obj, sub_inst_fid), 111);
+        assert_eq!(
+            (fns.get_static_int_field)(env, sub_cls, sub_static_fid),
+            222
+        );
+
+        // 6. StringBuilder rejected as `jstring`.
+        let builder_ctor =
+            (fns.get_method_id)(env, builder_cls, cs("<init>").as_ptr(), cs("()V").as_ptr());
+        let builder_obj = (fns.new_object)(env, builder_cls, builder_ctor);
+        assert_eq!((fns.get_string_length)(env, builder_obj), 0);
+        assert!((fns.get_string_chars)(env, builder_obj, null_mut()).is_null());
+        assert!((fns.get_string_critical)(env, builder_obj, null_mut()).is_null());
+
+        // 7. NewObject with constructor from wrong class throws NoSuchMethodError + CheckJNI warning.
+        let obj_ctor = (fns.get_method_id)(env, obj_cls, cs("<init>").as_ptr(), cs("()V").as_ptr());
+        assert!((fns.new_object)(env, fix_cls, obj_ctor).is_null());
+        assert_exc_is("java/lang/NoSuchMethodError");
+
+        // 8. FindClass rejects `"Lint;"`, `"Lvoid;"`, `"L[I;"`; DefineClass rejects dotted names.
+        for bad in ["Lint;", "Lvoid;", "L[I;"] {
+            assert!((fns.find_class)(env, cs(bad).as_ptr()).is_null());
+            assert_exc_is("java/lang/NoClassDefFoundError");
+        }
+        let dummy_bytes = [0u8; 4];
+        assert!(
+            (fns.define_class)(
+                env,
+                cs("com.example.Dotted").as_ptr(),
+                null_mut(),
+                dummy_bytes.as_ptr().cast::<i8>(),
+                4
+            )
+            .is_null()
+        );
+        assert_exc_is("java/lang/NoClassDefFoundError");
+
+        // 9. NULL jmethodID / jfieldID under CheckJNI still sets NullPointerException (parity).
+        assert_eq!((fns.call_int_method)(env, fix_obj, null_mut()), 0);
+        assert_exc_is("java/lang/NullPointerException");
+        assert_eq!((fns.get_int_field)(env, fix_obj, null_mut()), 0);
+        assert_exc_is("java/lang/NullPointerException");
+
+        // 10. Additional CheckJNI validations: ToReflected* isStatic mismatch, GetJavaVM(NULL),
+        //     GetStringUTFRegion(..., 0, NULL), GetArrayLength(non-array), GetPrimitiveArrayCritical(Object[]).
+        let _ = (fns.to_reflected_method)(env, fix_cls, fix_ctor, JNI_TRUE);
+        let _ = (fns.to_reflected_field)(env, fix_cls, static_int_fid, JNI_FALSE);
+        assert_eq!((fns.get_java_vm)(env, null_mut()), JNI_ERR);
+        (fns.get_string_utf_region)(env, s1, 0, 0, null_mut());
+        let _ = (fns.get_array_length)(env, s1);
+        let obj_arr = (fns.new_object_array)(env, 2, str_cls, null_mut());
+        assert!((fns.get_primitive_array_critical)(env, obj_arr, null_mut()).is_null());
+
+        // 11. Re-entrant native call: DestroyJavaVM inside active frame fails with JNI_ERR,
+        //     and mismatched PopLocalFrame inside inner native call warns AND preserves outer local refs!
+        let m_name = cs("innerNative");
+        let m_sig = cs("()I");
+        let reg = JniNativeMethod {
+            name: m_name.as_ptr().cast_mut(),
+            signature: m_sig.as_ptr().cast_mut(),
+            fn_ptr: (native_destroy_in_frame_and_pop_underflow as *const c_void).cast_mut(),
+        };
+        assert_eq!(
+            (fns.register_natives)(env, fix_cls, &raw const reg, 1),
+            JNI_OK
+        );
+        let invoke_inner_mid = (fns.get_static_method_id)(
+            env,
+            fix_cls,
+            cs("invokeInner").as_ptr(),
+            cs("()I").as_ptr(),
+        );
+        let outer_local = (fns.new_string_utf)(env, cs("outer-must-survive").as_ptr());
+        assert_eq!(
+            (fns.call_static_int_method)(env, fix_cls, invoke_inner_mid),
+            42
+        );
+        assert_eq!(
+            (fns.get_object_ref_type)(env, outer_local),
+            JObjectRefType::Local,
+            "mismatched PopLocalFrame in re-entrant native call must NOT wipe outer local refs"
+        );
+
+        // 12. Cross-thread local ref handle does not collide with another thread's LocalRefTable.
+        let outer_local_addr = outer_local.expose_provenance();
+        let vm_addr = vm_ptr.expose_provenance();
+        std::thread::spawn(move || {
+            let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+            let leaked = std::ptr::with_exposed_provenance_mut::<c_void>(outer_local_addr);
+            let inv = &*(*vp);
+            let mut e: *mut c_void = null_mut();
+            assert_eq!(
+                (inv.attach_current_thread)(vp, &raw mut e, null_mut()),
+                JNI_OK
+            );
+            let t_env = e.cast::<JNIEnv>();
+            let t_fns = &*(*t_env);
+            let _own_local = (t_fns.new_string_utf)(t_env, c"thread2-local".as_ptr());
+            assert_eq!(
+                (t_fns.get_object_ref_type)(t_env, leaked),
+                JObjectRefType::Invalid,
+                "local ref from Thread A must be Invalid on Thread B"
+            );
+            assert_eq!((inv.detach_current_thread)(vp), JNI_OK);
+        })
+        .join()
+        .expect("cross-thread local ref check");
+
+        assert_eq!((invoke.detach_current_thread)(vm_ptr), JNI_OK);
+    }
+
+    let diag = stderr_buf.contents();
+    for expected in [
+        "Non-Class object passed as jclass to GetSuperclass",
+        "Non-Throwable object passed to Throw",
+        "Non-Throwable jclass passed to ThrowNew",
+        "Non-String object passed as jstring to GetStringLength",
+        "Constructor jmethodID does not belong to jclass in NewObject",
+        "Invalid jmethodID passed to CallIntMethod\n",
+        "Static/instance mismatch for isStatic argument in ToReflectedMethod",
+        "Static/instance mismatch for isStatic argument in ToReflectedField",
+        "NULL vm output pointer passed to GetJavaVM",
+        "NULL buffer passed to GetStringUTFRegion",
+        "Non-array object passed to GetArrayLength",
+        "Non-primitive array passed to GetPrimitiveArrayCritical",
+        "PopLocalFrame called without matching PushLocalFrame",
+    ] {
+        assert!(
+            diag.contains(expected),
+            "expected CheckJNI warning `{expected}` in stderr:\n{diag}"
+        );
+    }
+
+    Ok(())
+}
+
+/// Concurrent primitive array read/write stress test exercising atomic `Get/SetIntArrayRegion`
+/// and `Get/ReleaseIntArrayElements` across multiple native threads without data races.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jni_concurrent_primitive_array_atomic_access_stress() -> Result<()> {
+    let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    let vm_ptr = vm.java_vm_ptr();
+
+    // SAFETY: `vm_ptr` is valid for the lifetime of `vm`.
+    let arr_global_addr = unsafe {
+        let inv = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (inv.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+        let arr = (fns.new_int_array)(env, 64);
+        let g = (fns.new_global_ref)(env, arr);
+        (fns.delete_local_ref)(env, arr);
+        assert_eq!((inv.detach_current_thread)(vm_ptr), JNI_OK);
+        g.expose_provenance()
+    };
+
+    let vm_addr = vm_ptr.expose_provenance();
+    let handles: Vec<_> = (0..4usize)
+        .map(|worker| {
+            std::thread::spawn(move || {
+                let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+                let arr_g = std::ptr::with_exposed_provenance_mut::<c_void>(arr_global_addr);
+                // SAFETY: `vp` and `arr_g` remain live until all worker threads join.
+                unsafe {
+                    let inv = &*(*vp);
+                    let mut env_raw: *mut c_void = null_mut();
+                    assert_eq!(
+                        (inv.attach_current_thread)(vp, &raw mut env_raw, null_mut()),
+                        JNI_OK
+                    );
+                    let env = env_raw.cast::<JNIEnv>();
+                    let fns = &*(*env);
+                    let start = jsize::try_from(worker * 16).expect("start");
+                    let mut buf = [0i32; 16];
+                    for round in 1..=50i32 {
+                        for (i, slot) in buf.iter_mut().enumerate() {
+                            *slot = round * 100 + i32::try_from(worker * 16 + i).expect("idx");
+                        }
+                        (fns.set_int_array_region)(env, arr_g, start, 16, buf.as_ptr());
+                        let mut read_back = [0i32; 16];
+                        (fns.get_int_array_region)(env, arr_g, start, 16, read_back.as_mut_ptr());
+                        assert_eq!(read_back, buf);
+
+                        let copy_ptr = (fns.get_int_array_elements)(env, arr_g, null_mut());
+                        assert!(!copy_ptr.is_null());
+                        (fns.release_int_array_elements)(env, arr_g, copy_ptr, JNI_ABORT);
+                    }
+                    assert_eq!((inv.detach_current_thread)(vp), JNI_OK);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("atomic array stress worker join");
+    }
+
+    // Verify final contents across all 64 slots and release global ref.
+    // SAFETY: `vm_ptr` and `arr_global_addr` are still live.
+    unsafe {
+        let inv = &*(*vm_ptr);
+        let mut env_raw: *mut c_void = null_mut();
+        assert_eq!(
+            (inv.attach_current_thread)(vm_ptr, &raw mut env_raw, null_mut()),
+            JNI_OK
+        );
+        let env = env_raw.cast::<JNIEnv>();
+        let fns = &*(*env);
+        let arr_g = std::ptr::with_exposed_provenance_mut::<c_void>(arr_global_addr);
+        let mut final_vals = [0i32; 64];
+        (fns.get_int_array_region)(env, arr_g, 0, 64, final_vals.as_mut_ptr());
+        for (idx, &val) in final_vals.iter().enumerate() {
+            assert_eq!(val, 5000 + i32::try_from(idx).expect("idx"));
+        }
+        (fns.delete_global_ref)(env, arr_g);
+        assert_eq!((inv.detach_current_thread)(vm_ptr), JNI_OK);
     }
 
     Ok(())

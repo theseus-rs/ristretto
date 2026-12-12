@@ -104,8 +104,9 @@ Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tes
    `skip_compile`, `native_libs`, `tool`, `tool_args`, `tool_stdin`, `timeout_secs`),
    and scoped `[[case.xfail]]` entries. Supported `jvm_args` include `--finalization=enabled|disabled`
    (JEP 421), assertion flags (`-ea`, `-da`, `-esa`, `-dsa`, `-enableassertions`, `-disableassertions`,
-   `-enablesystemassertions`, `-disablesystemassertions`), `-D` properties, and JPMS flags
-   (`--add-opens`, `--add-exports`, `--add-reads`, `--add-modules`, `--limit-modules`). No
+   `-enablesystemassertions`, `-disablesystemassertions`), `-D` properties, JPMS flags
+   (`--add-opens`, `--add-exports`, `--add-reads`, `--add-modules`, `--limit-modules`), and JEP 472
+   native access flags (`--enable-native-access`, `--illegal-native-access`). No
    per-directory `runtime.properties` files are used.
 2. **Strict 1:1 directory per requirement ID**: Every implemented `[[case]]` maps deterministically
    from its `id` (stripping `id_prefix`, normalizing `.`/`-` to `_`, lowercasing, prefixing `s` if

@@ -447,8 +447,8 @@ async fn update_cached_class_module(
             {
                 return Ok(());
             }
-            let package = ClassLoader::package_from_class_name(class.name());
-            let canonical = if package.is_empty() && class.is_primitive() {
+            let (is_primitive_or_prim_array, package) = module_package_for_class(class);
+            let canonical = if package.is_empty() && is_primitive_or_prim_array {
                 vm.module_system().get_module_for_package("java/lang")
             } else {
                 vm.module_system().get_module_for_package(package)

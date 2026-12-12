@@ -6,15 +6,18 @@
     reason = "C-ABI JNI array functions copy between flat Immix array storage and C pointers"
 )]
 
-use super::{env_ref, resolve_jclass, run_async, set_error_as_exception, throw_java_error};
+use super::{
+    env_ref, ffi_guard, resolve_jclass, run_async, set_error_as_exception, throw_java_error,
+};
 use crate::JavaError;
-use crate::jni::state::{ActiveArrayBuffer, JniEnvBox, PrimitiveArrayKind};
+use crate::jni::state::{ActiveArrayBuffer, JniEnvBox, PrimitiveArrayKind, RawOwnedSlice};
 use crate::jni::types::{
     JNI_ABORT, JNI_COMMIT, JNI_FALSE, JNI_TRUE, JNIEnv, jarray, jboolean, jbooleanArray, jbyte,
     jbyteArray, jchar, jcharArray, jclass, jdouble, jdoubleArray, jfloat, jfloatArray, jint,
     jintArray, jlong, jlongArray, jobject, jobjectArray, jshort, jshortArray, jsize,
 };
-use ristretto_classloader::{FlatReference, GcObject, Reference, Value};
+use ristretto_classfile::BaseType;
+use ristretto_classloader::{FlatReference, GcObject, Value};
 use ristretto_types::{Assignable, method_resolution};
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -35,7 +38,7 @@ fn array_element_count(gc_obj: &GcObject) -> Option<usize> {
     }
 }
 
-fn primitive_array_kind(gc_obj: &GcObject) -> Option<PrimitiveArrayKind> {
+pub(crate) fn primitive_array_kind(gc_obj: &GcObject) -> Option<PrimitiveArrayKind> {
     match gc_obj.as_reference().ok()? {
         FlatReference::BooleanArray(_) => Some(PrimitiveArrayKind::Boolean),
         FlatReference::ByteArray(_) => Some(PrimitiveArrayKind::Byte),
@@ -51,16 +54,18 @@ fn primitive_array_kind(gc_obj: &GcObject) -> Option<PrimitiveArrayKind> {
 
 /// `GetArrayLength(JNIEnv *env, jarray array)`.
 pub(crate) unsafe extern "system" fn get_array_length(env: *mut JNIEnv, array: jarray) -> jsize {
-    // SAFETY: `env` is a JNIEnv* passed by native code.
-    let Some(env) = (unsafe { env_ref(env) }) else {
-        return 0;
-    };
-    let Some(gc_obj) = env.resolve_object(array) else {
-        return 0;
-    };
-    array_element_count(&gc_obj)
-        .and_then(|n| jsize::try_from(n).ok())
-        .unwrap_or(0)
+    ffi_guard(0, || {
+        // SAFETY: `env` is a JNIEnv* passed by native code.
+        let Some(env) = (unsafe { env_ref(env) }) else {
+            return 0;
+        };
+        let Some(gc_obj) = env.resolve_object(array) else {
+            return 0;
+        };
+        array_element_count(&gc_obj)
+            .and_then(|n| jsize::try_from(n).ok())
+            .unwrap_or(0)
+    })
 }
 
 /// `NewObjectArray(JNIEnv *env, jsize len, jclass elementClass, jobject initialElement)`.
@@ -70,42 +75,72 @@ pub(crate) unsafe extern "system" fn new_object_array(
     element_class: jclass,
     initial_element: jobject,
 ) -> jobjectArray {
-    // SAFETY: `env` is a JNIEnv* passed by native code.
-    let Some(env) = (unsafe { env_ref(env) }) else {
-        return null_mut();
-    };
-    if len < 0 {
-        throw_java_error(env, JavaError::NegativeArraySizeException(len.to_string()));
-        return null_mut();
-    }
-    let Some(elem_cls) = resolve_jclass(env, element_class, false) else {
-        return null_mut();
-    };
-    let count = usize::try_from(len).unwrap_or(0);
-    let init_val = env.resolve_value(initial_element);
-    let array_class_name = if elem_cls.is_array() {
-        format!("[{}", elem_cls.name())
-    } else {
-        format!("[L{};", elem_cls.name())
-    };
-    let Some(vm) = env.vm() else {
-        return null_mut();
-    };
-    let gc = vm.garbage_collector().clone();
-    let thread = Arc::clone(&env.thread);
-    let result = run_async(env, async move {
-        let array_class = thread.class(&array_class_name).await?;
-        let elements = vec![init_val; count];
-        let reference = Reference::try_from((array_class, elements))?;
-        Ok::<Value, crate::Error>(Value::try_new_object_async(&gc, reference).await?)
-    });
-    match result {
-        Ok(val) => env.new_local_ref(&val),
-        Err(error) => {
-            set_error_as_exception(env, error);
-            null_mut()
+    ffi_guard(null_mut(), || {
+        // SAFETY: `env` is a JNIEnv* passed by native code.
+        let Some(env) = (unsafe { env_ref(env) }) else {
+            return null_mut();
+        };
+        if len < 0 {
+            throw_java_error(env, JavaError::NegativeArraySizeException(len.to_string()));
+            return null_mut();
         }
-    }
+        let Some(elem_cls) = resolve_jclass(env, element_class, false) else {
+            return null_mut();
+        };
+        if elem_cls.is_primitive() {
+            throw_java_error(
+                env,
+                JavaError::IllegalArgumentException(format!(
+                    "NewObjectArray element class cannot be primitive: {}",
+                    elem_cls.name()
+                )),
+            );
+            return null_mut();
+        }
+        if elem_cls.name().bytes().take_while(|&b| b == b'[').count() >= 255 {
+            throw_java_error(
+                env,
+                JavaError::IllegalArgumentException(
+                    "Array dimensions exceed maximum of 255".to_string(),
+                ),
+            );
+            return null_mut();
+        }
+        let count = usize::try_from(len).unwrap_or(0);
+        let init_val = env.resolve_value(initial_element);
+        let Some(vm) = env.vm() else {
+            return null_mut();
+        };
+        let gc = vm.garbage_collector().clone();
+        let thread = Arc::clone(&env.thread);
+        let result = run_async(env, async move {
+            if count > 0 && !init_val.is_null() {
+                let val_cls = method_resolution::receiver_class(&*thread, &init_val).await?;
+                if !elem_cls.is_assignable_from(&*thread, &val_cls).await? {
+                    return Err(JavaError::ArrayStoreException(val_cls.name().to_string()).into());
+                }
+            }
+            let array_class = thread.array_class(&elem_cls, 1).await?;
+            let array_val = Value::try_new_reference_array_async(&gc, &array_class, count).await?;
+            if !init_val.is_null()
+                && count > 0
+                && let Value::Object(Some(arr_gc)) = &array_val
+                && let Ok(FlatReference::Array(arr)) = arr_gc.as_reference()
+            {
+                for idx in 0..count {
+                    arr.set(idx, init_val.clone())?;
+                }
+            }
+            Ok::<Value, crate::Error>(array_val)
+        });
+        match result {
+            Ok(val) => env.new_local_ref(&val),
+            Err(error) => {
+                set_error_as_exception(env, error);
+                null_mut()
+            }
+        }
+    })
 }
 
 /// `GetObjectArrayElement(JNIEnv *env, jobjectArray array, jsize index)`.
@@ -114,38 +149,40 @@ pub(crate) unsafe extern "system" fn get_object_array_element(
     array: jobjectArray,
     index: jsize,
 ) -> jobject {
-    // SAFETY: `env` is a JNIEnv* passed by native code.
-    let Some(env) = (unsafe { env_ref(env) }) else {
-        return null_mut();
-    };
-    let Some(gc_obj) = env.resolve_object(array) else {
-        throw_java_error(env, JavaError::NullPointerException(None));
-        return null_mut();
-    };
-    let Ok(FlatReference::Array(arr)) = gc_obj.as_reference() else {
-        return null_mut();
-    };
-    let Ok(idx) = usize::try_from(index) else {
-        throw_java_error(
-            env,
-            JavaError::ArrayIndexOutOfBoundsException {
-                index,
-                length: arr.len(),
-            },
-        );
-        return null_mut();
-    };
-    let Some(val) = arr.get(idx) else {
-        throw_java_error(
-            env,
-            JavaError::ArrayIndexOutOfBoundsException {
-                index,
-                length: arr.len(),
-            },
-        );
-        return null_mut();
-    };
-    env.new_local_ref(&val)
+    ffi_guard(null_mut(), || {
+        // SAFETY: `env` is a JNIEnv* passed by native code.
+        let Some(env) = (unsafe { env_ref(env) }) else {
+            return null_mut();
+        };
+        let Some(gc_obj) = env.resolve_object(array) else {
+            throw_java_error(env, JavaError::NullPointerException(None));
+            return null_mut();
+        };
+        let Ok(FlatReference::Array(arr)) = gc_obj.as_reference() else {
+            return null_mut();
+        };
+        let Ok(idx) = usize::try_from(index) else {
+            throw_java_error(
+                env,
+                JavaError::ArrayIndexOutOfBoundsException {
+                    index,
+                    length: arr.len(),
+                },
+            );
+            return null_mut();
+        };
+        let Some(val) = arr.get(idx) else {
+            throw_java_error(
+                env,
+                JavaError::ArrayIndexOutOfBoundsException {
+                    index,
+                    length: arr.len(),
+                },
+            );
+            return null_mut();
+        };
+        env.new_local_ref(&val)
+    })
 }
 
 /// `SetObjectArrayElement(JNIEnv *env, jobjectArray array, jsize index, jobject val)`.
@@ -155,64 +192,67 @@ pub(crate) unsafe extern "system" fn set_object_array_element(
     index: jsize,
     val: jobject,
 ) {
-    // SAFETY: `env` is a JNIEnv* passed by native code.
-    let Some(env) = (unsafe { env_ref(env) }) else {
-        return;
-    };
-    let Some(gc_obj) = env.resolve_object(array) else {
-        throw_java_error(env, JavaError::NullPointerException(None));
-        return;
-    };
-    let Ok(FlatReference::Array(arr)) = gc_obj.as_reference() else {
-        return;
-    };
-    let Ok(idx) = usize::try_from(index) else {
-        throw_java_error(
-            env,
-            JavaError::ArrayIndexOutOfBoundsException {
-                index,
-                length: arr.len(),
-            },
-        );
-        return;
-    };
-    if idx >= arr.len() {
-        throw_java_error(
-            env,
-            JavaError::ArrayIndexOutOfBoundsException {
-                index,
-                length: arr.len(),
-            },
-        );
-        return;
-    }
-    let value = env.resolve_value(val);
-    if !value.is_null() {
-        // Validate component assignability -> `ArrayStoreException` per JNI spec.
-        let component_name = arr.class.array_component_type().to_string();
-        let thread = Arc::clone(&env.thread);
-        let val_clone = value.clone();
-        let check = run_async(env, async move {
-            let component_cls = thread.class(&component_name).await?;
-            let val_cls = method_resolution::receiver_class(&*thread, &val_clone).await?;
-            let ok = component_cls.is_assignable_from(&*thread, &val_cls).await?;
-            Ok::<(bool, String), crate::Error>((ok, val_cls.name().to_string()))
-        });
-        match check {
-            Ok((true, _)) => {}
-            Ok((false, actual)) => {
-                throw_java_error(env, JavaError::ArrayStoreException(actual));
-                return;
-            }
-            Err(error) => {
-                set_error_as_exception(env, error);
-                return;
+    ffi_guard((), || {
+        // SAFETY: `env` is a JNIEnv* passed by native code.
+        let Some(env) = (unsafe { env_ref(env) }) else {
+            return;
+        };
+        let Some(gc_obj) = env.resolve_object(array) else {
+            throw_java_error(env, JavaError::NullPointerException(None));
+            return;
+        };
+        let Ok(FlatReference::Array(arr)) = gc_obj.as_reference() else {
+            return;
+        };
+        let Ok(idx) = usize::try_from(index) else {
+            throw_java_error(
+                env,
+                JavaError::ArrayIndexOutOfBoundsException {
+                    index,
+                    length: arr.len(),
+                },
+            );
+            return;
+        };
+        if idx >= arr.len() {
+            throw_java_error(
+                env,
+                JavaError::ArrayIndexOutOfBoundsException {
+                    index,
+                    length: arr.len(),
+                },
+            );
+            return;
+        }
+        let value = env.resolve_value(val);
+        if !value.is_null() {
+            // Validate component assignability via the array's defining loader (without running
+            // `<clinit>` on the component class) -> `ArrayStoreException` per JNI spec.
+            let arr_class = Arc::clone(&arr.class);
+            let thread = Arc::clone(&env.thread);
+            let val_clone = value.clone();
+            let check = run_async(env, async move {
+                let component_cls = thread.array_component_class(&arr_class).await?;
+                let val_cls = method_resolution::receiver_class(&*thread, &val_clone).await?;
+                let ok = component_cls.is_assignable_from(&*thread, &val_cls).await?;
+                Ok::<(bool, String), crate::Error>((ok, val_cls.name().to_string()))
+            });
+            match check {
+                Ok((true, _)) => {}
+                Ok((false, actual)) => {
+                    throw_java_error(env, JavaError::ArrayStoreException(actual));
+                    return;
+                }
+                Err(error) => {
+                    set_error_as_exception(env, error);
+                    return;
+                }
             }
         }
-    }
-    if let Err(error) = arr.set(idx, value) {
-        set_error_as_exception(env, error.into());
-    }
+        if let Err(error) = arr.set(idx, value) {
+            set_error_as_exception(env, error.into());
+        }
+    });
 }
 
 fn new_primitive_array(env: &JniEnvBox, len: jsize, kind: PrimitiveArrayKind) -> jarray {
@@ -225,18 +265,18 @@ fn new_primitive_array(env: &JniEnvBox, len: jsize, kind: PrimitiveArrayKind) ->
         return null_mut();
     };
     let gc = vm.garbage_collector().clone();
-    let reference = match kind {
-        PrimitiveArrayKind::Boolean => Reference::BooleanArray(vec![0i8; count]),
-        PrimitiveArrayKind::Byte => Reference::ByteArray(vec![0i8; count]),
-        PrimitiveArrayKind::Char => Reference::CharArray(vec![0u16; count]),
-        PrimitiveArrayKind::Short => Reference::ShortArray(vec![0i16; count]),
-        PrimitiveArrayKind::Int => Reference::IntArray(vec![0i32; count]),
-        PrimitiveArrayKind::Long => Reference::LongArray(vec![0i64; count]),
-        PrimitiveArrayKind::Float => Reference::FloatArray(vec![0.0f32; count]),
-        PrimitiveArrayKind::Double => Reference::DoubleArray(vec![0.0f64; count]),
+    let base_type = match kind {
+        PrimitiveArrayKind::Boolean => BaseType::Boolean,
+        PrimitiveArrayKind::Byte => BaseType::Byte,
+        PrimitiveArrayKind::Char => BaseType::Char,
+        PrimitiveArrayKind::Short => BaseType::Short,
+        PrimitiveArrayKind::Int => BaseType::Int,
+        PrimitiveArrayKind::Long => BaseType::Long,
+        PrimitiveArrayKind::Float => BaseType::Float,
+        PrimitiveArrayKind::Double => BaseType::Double,
     };
     match run_async(env, async move {
-        Value::try_new_object_async(&gc, reference).await
+        Value::try_new_primitive_array_async(&gc, &base_type, count).await
     }) {
         Ok(val) => env.new_local_ref(&val),
         Err(error) => {
@@ -257,23 +297,32 @@ fn get_array_elements_copy(
     let Some(gc_obj) = env.resolve_object(array) else {
         return null_mut();
     };
-    let Ok(bytes_view) = gc_obj.as_bytes_mut() else {
+    if primitive_array_kind(&gc_obj) != Some(expected_kind) {
+        return null_mut();
+    }
+    let Ok((_, byte_len)) = gc_obj.primitive_array_raw_bytes() else {
         return null_mut();
     };
-    let byte_len = bytes_view.len();
     let word_len = byte_len.div_ceil(8).max(1);
-    let mut storage = vec![0u64; word_len].into_boxed_slice();
+    let mut vec_buf: Vec<u64> = Vec::new();
+    if vec_buf.try_reserve_exact(word_len).is_err() {
+        throw_java_error(
+            env,
+            JavaError::OutOfMemoryError("Failed to allocate JNI array elements copy".to_string()),
+        );
+        return null_mut();
+    }
+    vec_buf.resize(word_len, 0u64);
+    let storage = RawOwnedSlice::from_boxed_slice(vec_buf.into_boxed_slice());
+    let ptr = storage.as_mut_ptr().cast::<c_void>();
     if byte_len > 0 {
-        // SAFETY: `storage` holds at least `byte_len` writable bytes and does not overlap Immix.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes_view.as_ptr(),
-                storage.as_mut_ptr().cast::<u8>(),
-                byte_len,
-            );
+        // SAFETY: `storage` holds at least `byte_len` writable bytes disjoint from Immix, and
+        // `atomic_read_primitive_bytes` uses element-width `Ordering::Relaxed` atomics (no `&[u8]`
+        // aliasing or data-race UB with concurrent Java/JNI mutators).
+        if unsafe { gc_obj.atomic_read_primitive_bytes(0, ptr.cast::<u8>(), byte_len) }.is_err() {
+            return null_mut();
         }
     }
-    let ptr = storage.as_mut_ptr().cast::<c_void>();
     let addr = ptr.expose_provenance();
     env.runtime.active_arrays.lock().insert(
         addr,
@@ -294,7 +343,12 @@ fn get_array_elements_copy(
 }
 
 /// Releases or commits a buffer returned by `Get<Type>ArrayElements`.
-fn release_array_elements_copy(env: &JniEnvBox, elems: *mut c_void, mode: jint) {
+fn release_array_elements_copy(
+    env: &JniEnvBox,
+    expected_kind: PrimitiveArrayKind,
+    elems: *mut c_void,
+    mode: jint,
+) {
     if elems.is_null() {
         return;
     }
@@ -302,6 +356,13 @@ fn release_array_elements_copy(env: &JniEnvBox, elems: *mut c_void, mode: jint) 
     let mut map = env.runtime.active_arrays.lock();
     let should_commit = mode == 0 || mode == JNI_COMMIT;
     let should_free = mode == 0 || mode == JNI_ABORT;
+    let matches_copy = matches!(
+        map.get(&addr),
+        Some(ActiveArrayBuffer::Copy { kind, .. }) if *kind == expected_kind
+    );
+    if !matches_copy {
+        return;
+    }
     if should_commit
         && let Some(ActiveArrayBuffer::Copy {
             array,
@@ -309,23 +370,22 @@ fn release_array_elements_copy(env: &JniEnvBox, elems: *mut c_void, mode: jint) 
             storage,
             byte_len,
         }) = map.get(&addr)
-        && let Ok(mut dst) = array.as_bytes_mut()
+        && let Ok((_, dst_len)) = array.primitive_array_raw_bytes()
     {
-        let copy_len = (*byte_len).min(dst.len());
+        let copy_len = (*byte_len).min(dst_len);
         if copy_len > 0 {
             let src_ptr = storage.as_ptr().cast::<u8>();
-            // SAFETY: `src_ptr` holds `copy_len` readable bytes from `storage`, disjoint from `dst`.
-            let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, copy_len) };
-            if let Some(dst_slice) = dst.get_mut(..copy_len) {
-                if *kind == PrimitiveArrayKind::Boolean {
-                    // Normalize JNI boolean bytes to 0 or 1.
-                    for (d, &s) in dst_slice.iter_mut().zip(src_slice.iter()) {
-                        *d = u8::from(s != 0);
-                    }
-                } else {
-                    dst_slice.copy_from_slice(src_slice);
-                }
-            }
+            // SAFETY: `src_ptr` is valid for `copy_len` readable bytes disjoint from Immix, and
+            // `atomic_write_primitive_bytes` uses element-width `Ordering::Relaxed` atomics with
+            // boolean normalization when `kind == Boolean`.
+            let _ = unsafe {
+                array.atomic_write_primitive_bytes(
+                    0,
+                    src_ptr,
+                    copy_len,
+                    *kind == PrimitiveArrayKind::Boolean,
+                )
+            };
         }
     }
     if should_free {
@@ -345,11 +405,14 @@ fn get_array_region_bytes(
         throw_java_error(env, JavaError::NullPointerException(None));
         return;
     };
+    if primitive_array_kind(&gc_obj) != Some(kind) {
+        return;
+    }
     let elem_size = kind.element_size();
-    let Ok(bytes) = gc_obj.as_bytes_mut() else {
+    let Ok((_, total_bytes)) = gc_obj.primitive_array_raw_bytes() else {
         return;
     };
-    let total_elems = bytes.len() / elem_size;
+    let total_elems = total_bytes / elem_size;
     let Ok(start_u) = usize::try_from(start) else {
         throw_java_error(
             env,
@@ -385,12 +448,9 @@ fn get_array_region_bytes(
     }
     let byte_start = start_u * elem_size;
     let byte_len = (end_u - start_u) * elem_size;
-    if let Some(src_slice) = bytes.get(byte_start..byte_start + byte_len) {
-        // SAFETY: Caller supplies a writable buffer of at least `byte_len` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src_slice.as_ptr(), buf, byte_len);
-        }
-    }
+    // SAFETY: Caller supplies a writable buffer of at least `byte_len` bytes disjoint from Immix;
+    // `atomic_read_primitive_bytes` avoids `&[u8]` aliasing and non-atomic data races.
+    let _ = unsafe { gc_obj.atomic_read_primitive_bytes(byte_start, buf, byte_len) };
 }
 
 fn set_array_region_bytes(
@@ -405,11 +465,14 @@ fn set_array_region_bytes(
         throw_java_error(env, JavaError::NullPointerException(None));
         return;
     };
+    if primitive_array_kind(&gc_obj) != Some(kind) {
+        return;
+    }
     let elem_size = kind.element_size();
-    let Ok(mut bytes) = gc_obj.as_bytes_mut() else {
+    let Ok((_, dst_total_bytes)) = gc_obj.primitive_array_raw_bytes() else {
         return;
     };
-    let total_elems = bytes.len() / elem_size;
+    let total_elems = dst_total_bytes / elem_size;
     let Ok(start_u) = usize::try_from(start) else {
         throw_java_error(
             env,
@@ -445,17 +508,17 @@ fn set_array_region_bytes(
     }
     let byte_start = start_u * elem_size;
     let byte_len = (end_u - start_u) * elem_size;
-    // SAFETY: Caller supplies a readable buffer of at least `byte_len` bytes.
-    let src = unsafe { std::slice::from_raw_parts(buf, byte_len) };
-    if let Some(dst_slice) = bytes.get_mut(byte_start..byte_start + byte_len) {
-        if kind == PrimitiveArrayKind::Boolean {
-            for (d, &s) in dst_slice.iter_mut().zip(src.iter()) {
-                *d = u8::from(s != 0);
-            }
-        } else {
-            dst_slice.copy_from_slice(src);
-        }
-    }
+    // SAFETY: Caller supplies `byte_len` readable bytes at `buf` disjoint from Immix;
+    // `atomic_write_primitive_bytes` uses element-width `Ordering::Relaxed` atomics with boolean
+    // normalization when `kind == Boolean`.
+    let _ = unsafe {
+        gc_obj.atomic_write_primitive_bytes(
+            byte_start,
+            buf,
+            byte_len,
+            kind == PrimitiveArrayKind::Boolean,
+        )
+    };
 }
 
 macro_rules! define_primitive_array_ops {
@@ -470,11 +533,13 @@ macro_rules! define_primitive_array_ops {
         $set_region_fn:ident
     ) => {
         pub(crate) unsafe extern "system" fn $new_fn(env: *mut JNIEnv, len: jsize) -> $arr_ty {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return null_mut();
-            };
-            new_primitive_array(env, len, PrimitiveArrayKind::$kind)
+            ffi_guard(null_mut(), || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return null_mut();
+                };
+                new_primitive_array(env, len, PrimitiveArrayKind::$kind)
+            })
         }
 
         pub(crate) unsafe extern "system" fn $get_elems_fn(
@@ -482,12 +547,14 @@ macro_rules! define_primitive_array_ops {
             array: $arr_ty,
             is_copy: *mut jboolean,
         ) -> *mut $elem_ty {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return null_mut();
-            };
-            get_array_elements_copy(env, array, PrimitiveArrayKind::$kind, is_copy)
-                .cast::<$elem_ty>()
+            ffi_guard(null_mut(), || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return null_mut();
+                };
+                get_array_elements_copy(env, array, PrimitiveArrayKind::$kind, is_copy)
+                    .cast::<$elem_ty>()
+            })
         }
 
         pub(crate) unsafe extern "system" fn $rel_elems_fn(
@@ -496,11 +563,18 @@ macro_rules! define_primitive_array_ops {
             elems: *mut $elem_ty,
             mode: jint,
         ) {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return;
-            };
-            release_array_elements_copy(env, elems.cast::<c_void>(), mode);
+            ffi_guard((), || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return;
+                };
+                release_array_elements_copy(
+                    env,
+                    PrimitiveArrayKind::$kind,
+                    elems.cast::<c_void>(),
+                    mode,
+                );
+            });
         }
 
         pub(crate) unsafe extern "system" fn $get_region_fn(
@@ -510,18 +584,20 @@ macro_rules! define_primitive_array_ops {
             len: jsize,
             buf: *mut $elem_ty,
         ) {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return;
-            };
-            get_array_region_bytes(
-                env,
-                array,
-                PrimitiveArrayKind::$kind,
-                start,
-                len,
-                buf.cast::<u8>(),
-            );
+            ffi_guard((), || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return;
+                };
+                get_array_region_bytes(
+                    env,
+                    array,
+                    PrimitiveArrayKind::$kind,
+                    start,
+                    len,
+                    buf.cast::<u8>(),
+                );
+            });
         }
 
         pub(crate) unsafe extern "system" fn $set_region_fn(
@@ -531,18 +607,20 @@ macro_rules! define_primitive_array_ops {
             len: jsize,
             buf: *const $elem_ty,
         ) {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return;
-            };
-            set_array_region_bytes(
-                env,
-                array,
-                PrimitiveArrayKind::$kind,
-                start,
-                len,
-                buf.cast::<u8>(),
-            );
+            ffi_guard((), || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return;
+                };
+                set_array_region_bytes(
+                    env,
+                    array,
+                    PrimitiveArrayKind::$kind,
+                    start,
+                    len,
+                    buf.cast::<u8>(),
+                );
+            });
         }
     };
 }
@@ -637,45 +715,47 @@ pub(crate) unsafe extern "system" fn get_primitive_array_critical(
     array: jarray,
     is_copy: *mut jboolean,
 ) -> *mut c_void {
-    // SAFETY: `env` is a JNIEnv* passed by native code.
-    let Some(env) = (unsafe { env_ref(env) }) else {
-        return null_mut();
-    };
-    let Some(gc_obj) = env.resolve_object(array) else {
-        return null_mut();
-    };
-    if primitive_array_kind(&gc_obj).is_none() {
-        return null_mut();
-    }
-    let ptr = {
-        let Ok(mut bytes) = gc_obj.as_bytes_mut() else {
+    ffi_guard(null_mut(), || {
+        // SAFETY: `env` is a JNIEnv* passed by native code.
+        let Some(env) = (unsafe { env_ref(env) }) else {
             return null_mut();
         };
-        bytes.as_mut_ptr().cast::<c_void>()
-    };
-    let addr = ptr.expose_provenance();
-    env.critical_depth.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut map = env.runtime.active_arrays.lock();
-        if let Some(ActiveArrayBuffer::Pinned { pin_count, .. }) = map.get_mut(&addr) {
-            *pin_count += 1;
-        } else {
-            map.insert(
-                addr,
-                ActiveArrayBuffer::Pinned {
-                    _array: gc_obj,
-                    pin_count: 1,
-                },
-            );
+        let Some(gc_obj) = env.resolve_object(array) else {
+            return null_mut();
+        };
+        let Some(kind) = primitive_array_kind(&gc_obj) else {
+            return null_mut();
+        };
+        // Obtain raw payload pointer directly without creating an aliasing `&mut [u8]` reference.
+        let Ok((raw_ptr, _)) = gc_obj.primitive_array_raw_bytes() else {
+            return null_mut();
+        };
+        let ptr = raw_ptr.cast::<c_void>();
+        let addr = ptr.expose_provenance();
+        env.critical_depth.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut map = env.runtime.active_arrays.lock();
+            if let Some(ActiveArrayBuffer::Pinned { pin_count, .. }) = map.get_mut(&addr) {
+                *pin_count += 1;
+            } else {
+                map.insert(
+                    addr,
+                    ActiveArrayBuffer::Pinned {
+                        array: gc_obj,
+                        kind,
+                        pin_count: 1,
+                    },
+                );
+            }
         }
-    }
-    if !is_copy.is_null() {
-        // SAFETY: Caller supplied writable `isCopy` pointer.
-        unsafe {
-            *is_copy = JNI_FALSE;
+        if !is_copy.is_null() {
+            // SAFETY: Caller supplied writable `isCopy` pointer.
+            unsafe {
+                *is_copy = JNI_FALSE;
+            }
         }
-    }
-    ptr
+        ptr
+    })
 }
 
 /// `ReleasePrimitiveArrayCritical(JNIEnv *env, jarray array, void *carray, jint mode)`.
@@ -685,31 +765,94 @@ pub(crate) unsafe extern "system" fn release_primitive_array_critical(
     carray: *mut c_void,
     mode: jint,
 ) {
-    // SAFETY: `env` is a JNIEnv* passed by native code.
-    let Some(env) = (unsafe { env_ref(env) }) else {
-        return;
-    };
-    if mode != JNI_COMMIT {
-        let _ = env
-            .critical_depth
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
-                Some(d.saturating_sub(1))
-            });
-    }
-    if carray.is_null() || mode == JNI_COMMIT {
-        return;
-    }
-    let addr = carray.addr();
-    let mut map = env.runtime.active_arrays.lock();
-    let remove = match map.get_mut(&addr) {
-        Some(ActiveArrayBuffer::Pinned { pin_count, .. }) => {
-            *pin_count = pin_count.saturating_sub(1);
-            *pin_count == 0
+    ffi_guard((), || {
+        // SAFETY: `env` is a JNIEnv* passed by native code.
+        let Some(env) = (unsafe { env_ref(env) }) else {
+            return;
+        };
+        if carray.is_null() || mode == JNI_COMMIT {
+            return;
         }
-        Some(ActiveArrayBuffer::Copy { .. }) => true,
-        None => false,
-    };
-    if remove {
-        map.remove(&addr);
+        let addr = carray.addr();
+        let mut map = env.runtime.active_arrays.lock();
+        let (was_critical, remove) = match map.get_mut(&addr) {
+            Some(ActiveArrayBuffer::Pinned { pin_count, .. }) => {
+                *pin_count = pin_count.saturating_sub(1);
+                (true, *pin_count == 0)
+            }
+            Some(ActiveArrayBuffer::Copy { .. }) | None => (false, false),
+        };
+        if remove {
+            map.remove(&addr);
+        }
+        drop(map);
+        if was_critical {
+            let _ = env
+                .critical_depth
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
+                    Some(d.saturating_sub(1))
+                });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, VM};
+    use ristretto_types::JavaObject as _;
+
+    #[tokio::test]
+    async fn object_array_dimension_limit_and_store_type_errors() -> crate::Result<()> {
+        let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+
+        let str_cls = thread.class("java/lang/String").await?;
+        let str_cls_obj = str_cls.to_object(&*thread).await?;
+        // Build a 255-dim array class iteratively so each `to_object` call has recursion depth 1.
+        let mut deep_cls = thread.class("java/lang/Object").await?;
+        for _ in 0..255 {
+            deep_cls = thread.array_class(&deep_cls, 1).await?;
+            let _ = deep_cls.to_object(&*thread).await?;
+        }
+        let deep_cls_obj = deep_cls.to_object(&*thread).await?;
+        let int_obj = thread
+            .object("java/lang/Integer", "I", &[Value::Int(7)])
+            .await?;
+
+        let guard = runtime.enter_native_call(thread);
+        let env_box = guard.env_box();
+        let env = guard.env_ptr();
+        let str_cls_ref = env_box.new_local_ref(&str_cls_obj);
+        let deep_cls_ref = env_box.new_local_ref(&deep_cls_obj);
+        let int_ref = env_box.new_local_ref(&int_obj);
+
+        // SAFETY: `env` and local refs are valid within this guard.
+        unsafe {
+            // 255-dim element class rejects creating a 256-dim array.
+            assert!(new_object_array(env, 1, deep_cls_ref, null_mut()).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+
+            // Incompatible initial element throws ArrayStoreException.
+            assert!(new_object_array(env, 1, str_cls_ref, int_ref).is_null());
+            assert!(env_box.take_pending_exception().is_some());
+
+            // Valid array followed by incompatible SetObjectArrayElement throws ArrayStoreException.
+            let arr = new_object_array(env, 1, str_cls_ref, null_mut());
+            assert!(!arr.is_null());
+            set_object_array_element(env, arr, 0, int_ref);
+            assert!(env_box.take_pending_exception().is_some());
+
+            // GetPrimitiveArrayCritical on non-primitive object array returns null.
+            assert!(get_primitive_array_critical(env, arr, null_mut()).is_null());
+
+            // ReleasePrimitiveArrayCritical on unknown pointer is a safe no-op.
+            let mut dummy: u8 = 0;
+            release_primitive_array_critical(env, arr, (&raw mut dummy).cast(), 0);
+        }
+
+        drop(guard);
+        Ok(())
     }
 }

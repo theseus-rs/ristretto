@@ -752,6 +752,9 @@ impl Thread {
         let Some(java_classloader) = java_classloader else {
             return Err(ristretto_classloader::Error::ClassNotFound(class_name_str).into());
         };
+        if java_classloader.is_null() {
+            return Err(ristretto_classloader::Error::ClassNotFound(class_name_str).into());
+        }
 
         let vm = self.vm()?;
         let registry = ristretto_types::ClassRegistry::for_vm(&*vm)?;

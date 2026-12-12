@@ -137,6 +137,198 @@ unsafe fn atomic_copy_prim_bytes_relaxed(
 }
 
 impl GcObject {
+    /// Atomically reads `byte_len` bytes starting at `byte_offset` from a flat primitive array
+    /// into `dst` using element-width `Ordering::Relaxed` hardware atomics.
+    ///
+    /// Avoids creating a Rust `&[u8]` reference over concurrently mutable Immix memory and avoids
+    /// non-atomic data races / word tearing with Java bytecode accesses.
+    ///
+    /// # Safety
+    /// - `dst` must be valid for `byte_len` writable bytes and disjoint from this object's payload.
+    ///
+    /// # Errors
+    /// Returns `InvalidValueType` if this is not a primitive array or the byte range is misaligned
+    /// or out of bounds.
+    pub unsafe fn atomic_read_primitive_bytes(
+        &self,
+        byte_offset: usize,
+        dst: *mut u8,
+        byte_len: usize,
+    ) -> Result<()> {
+        let Some(elem_size) = primitive_array_element_size(self.type_id()) else {
+            return Err(InvalidValueType("Expected primitive array".to_owned()));
+        };
+        let total_bytes = self.array_length().saturating_mul(elem_size);
+        let Some(end) = byte_offset.checked_add(byte_len) else {
+            return Err(InvalidValueType(
+                "primitive array range overflow".to_owned(),
+            ));
+        };
+        if end > total_bytes
+            || !byte_offset.is_multiple_of(elem_size)
+            || !byte_len.is_multiple_of(elem_size)
+        {
+            return Err(InvalidValueType(
+                "primitive array range out of bounds or misaligned".to_owned(),
+            ));
+        }
+        if byte_len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `byte_offset` and `byte_len` are verified in-bounds multiples of `elem_size`,
+        // Immix payloads are 8-byte aligned, and caller guarantees `dst` is writable for `byte_len`.
+        let src = unsafe { ObjectHeader::payload_ptr(self.header).add(byte_offset) };
+        let count = byte_len / elem_size;
+        match elem_size {
+            8 => {
+                let src_a = src.cast::<AtomicU64>();
+                let dst_p = dst.cast::<u64>();
+                for i in 0..count {
+                    // SAFETY: `i < count`, `src_a.add(i)` is 8-byte aligned and in bounds.
+                    let val = unsafe { (&*src_a.add(i)).load(Ordering::Relaxed) };
+                    // SAFETY: `dst` has `byte_len` writable bytes; unaligned write handles any C alignment.
+                    unsafe {
+                        dst_p.add(i).write_unaligned(val);
+                    }
+                }
+            }
+            4 => {
+                let src_a = src.cast::<AtomicU32>();
+                let dst_p = dst.cast::<u32>();
+                for i in 0..count {
+                    // SAFETY: `i < count`, `src_a.add(i)` is 4-byte aligned and in bounds.
+                    let val = unsafe { (&*src_a.add(i)).load(Ordering::Relaxed) };
+                    // SAFETY: `dst` has `byte_len` writable bytes; unaligned write handles any C alignment.
+                    unsafe {
+                        dst_p.add(i).write_unaligned(val);
+                    }
+                }
+            }
+            2 => {
+                let src_a = src.cast::<AtomicU16>();
+                let dst_p = dst.cast::<u16>();
+                for i in 0..count {
+                    // SAFETY: `i < count`, `src_a.add(i)` is 2-byte aligned and in bounds.
+                    let val = unsafe { (&*src_a.add(i)).load(Ordering::Relaxed) };
+                    // SAFETY: `dst` has `byte_len` writable bytes; unaligned write handles any C alignment.
+                    unsafe {
+                        dst_p.add(i).write_unaligned(val);
+                    }
+                }
+            }
+            _ => {
+                let src_a = src.cast::<AtomicU8>();
+                for i in 0..count {
+                    // SAFETY: `i < count`, `src_a.add(i)` is in bounds.
+                    let val = unsafe { (&*src_a.add(i)).load(Ordering::Relaxed) };
+                    // SAFETY: `dst` has `byte_len` writable bytes.
+                    unsafe {
+                        dst.add(i).write(val);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically writes `byte_len` bytes from `src` into a flat primitive array starting at
+    /// `byte_offset` using element-width `Ordering::Relaxed` hardware atomics.
+    ///
+    /// When `normalize_boolean` is `true` and this object is a `boolean[]`, non-zero bytes are
+    /// normalized to `1` per JNI `SetBooleanArrayRegion`/`ReleaseBooleanArrayElements` semantics.
+    ///
+    /// # Safety
+    /// - `src` must be valid for `byte_len` readable bytes and disjoint from this object's payload.
+    ///
+    /// # Errors
+    /// Returns `InvalidValueType` if this is not a primitive array or the byte range is misaligned
+    /// or out of bounds.
+    pub unsafe fn atomic_write_primitive_bytes(
+        &self,
+        byte_offset: usize,
+        src: *const u8,
+        byte_len: usize,
+        normalize_boolean: bool,
+    ) -> Result<()> {
+        let type_id = self.type_id();
+        let Some(elem_size) = primitive_array_element_size(type_id) else {
+            return Err(InvalidValueType("Expected primitive array".to_owned()));
+        };
+        let total_bytes = self.array_length().saturating_mul(elem_size);
+        let Some(end) = byte_offset.checked_add(byte_len) else {
+            return Err(InvalidValueType(
+                "primitive array range overflow".to_owned(),
+            ));
+        };
+        if end > total_bytes
+            || !byte_offset.is_multiple_of(elem_size)
+            || !byte_len.is_multiple_of(elem_size)
+        {
+            return Err(InvalidValueType(
+                "primitive array range out of bounds or misaligned".to_owned(),
+            ));
+        }
+        if byte_len == 0 {
+            return Ok(());
+        }
+        // SAFETY: `byte_offset` and `byte_len` are verified in-bounds multiples of `elem_size`,
+        // Immix payloads are 8-byte aligned, and caller guarantees `src` is readable for `byte_len`.
+        let dst = unsafe { ObjectHeader::payload_ptr(self.header).add(byte_offset) };
+        let count = byte_len / elem_size;
+        match elem_size {
+            8 => {
+                let dst_a = dst.cast::<AtomicU64>();
+                let src_p = src.cast::<u64>();
+                for i in 0..count {
+                    // SAFETY: `src` has `byte_len` readable bytes; unaligned read handles any C alignment.
+                    let val = unsafe { src_p.add(i).read_unaligned() };
+                    // SAFETY: `i < count`, `dst_a.add(i)` is 8-byte aligned and in bounds.
+                    unsafe {
+                        (&*dst_a.add(i)).store(val, Ordering::Relaxed);
+                    }
+                }
+            }
+            4 => {
+                let dst_a = dst.cast::<AtomicU32>();
+                let src_p = src.cast::<u32>();
+                for i in 0..count {
+                    // SAFETY: `src` has `byte_len` readable bytes; unaligned read handles any C alignment.
+                    let val = unsafe { src_p.add(i).read_unaligned() };
+                    // SAFETY: `i < count`, `dst_a.add(i)` is 4-byte aligned and in bounds.
+                    unsafe {
+                        (&*dst_a.add(i)).store(val, Ordering::Relaxed);
+                    }
+                }
+            }
+            2 => {
+                let dst_a = dst.cast::<AtomicU16>();
+                let src_p = src.cast::<u16>();
+                for i in 0..count {
+                    // SAFETY: `src` has `byte_len` readable bytes; unaligned read handles any C alignment.
+                    let val = unsafe { src_p.add(i).read_unaligned() };
+                    // SAFETY: `i < count`, `dst_a.add(i)` is 2-byte aligned and in bounds.
+                    unsafe {
+                        (&*dst_a.add(i)).store(val, Ordering::Relaxed);
+                    }
+                }
+            }
+            _ => {
+                let dst_a = dst.cast::<AtomicU8>();
+                let norm = normalize_boolean && type_id == TYPE_ID_BOOLEAN_ARRAY;
+                for i in 0..count {
+                    // SAFETY: `src` has `byte_len` readable bytes.
+                    let raw = unsafe { src.add(i).read() };
+                    let val = if norm { u8::from(raw != 0) } else { raw };
+                    // SAFETY: `i < count`, `dst_a.add(i)` is in bounds.
+                    unsafe {
+                        (&*dst_a.add(i)).store(val, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Performs a lock-free `System.arraycopy` directly on flat Immix array memory.
     ///
     /// # Errors
@@ -737,5 +929,73 @@ impl GcObject {
                 _ => Err(InvalidValueType("Expected array".to_owned())),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Class;
+    use ristretto_classfile::{BaseType, ClassAccessFlags, ClassFile, ConstantPool};
+    use ristretto_gc::GarbageCollector;
+
+    #[test]
+    fn test_atomic_read_write_primitive_bytes_errors_and_zero_len() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let arr = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 2)?;
+        let mut buf = [0u8; 8];
+
+        // Zero-length read and write succeed immediately.
+        // SAFETY: zero-length transfer touches no memory.
+        unsafe {
+            arr.atomic_read_primitive_bytes(0, buf.as_mut_ptr(), 0)?;
+        }
+        // SAFETY: zero-length transfer touches no memory.
+        unsafe {
+            arr.atomic_write_primitive_bytes(0, buf.as_ptr(), 0, false)?;
+        }
+
+        // Overflowing range fails.
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { arr.atomic_read_primitive_bytes(usize::MAX, buf.as_mut_ptr(), 4) };
+        assert!(res.is_err());
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { arr.atomic_write_primitive_bytes(usize::MAX, buf.as_ptr(), 4, false) };
+        assert!(res.is_err());
+
+        // Misaligned offset/length and out-of-bounds end fail.
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { arr.atomic_read_primitive_bytes(1, buf.as_mut_ptr(), 4) };
+        assert!(res.is_err());
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { arr.atomic_read_primitive_bytes(4, buf.as_mut_ptr(), 8) };
+        assert!(res.is_err());
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { arr.atomic_write_primitive_bytes(1, buf.as_ptr(), 4, false) };
+        assert!(res.is_err());
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { arr.atomic_write_primitive_bytes(4, buf.as_ptr(), 8, false) };
+        assert!(res.is_err());
+
+        // Non-primitive object instance fails.
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("DummyObj")?;
+        let class = Class::from(
+            None,
+            ClassFile {
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC,
+                this_class,
+                ..Default::default()
+            },
+        )?;
+        let instance = GcObject::try_new_instance(&gc, &class)?;
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { instance.atomic_read_primitive_bytes(0, buf.as_mut_ptr(), 4) };
+        assert!(res.is_err());
+        // SAFETY: rejected before accessing `buf`.
+        let res = unsafe { instance.atomic_write_primitive_bytes(0, buf.as_ptr(), 4, false) };
+        assert!(res.is_err());
+        Ok(())
     }
 }

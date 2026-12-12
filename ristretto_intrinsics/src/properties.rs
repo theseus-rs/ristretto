@@ -117,43 +117,114 @@ pub(crate) fn merged_system_properties<V: VM>(vm: &V) -> Result<AHashMap<String,
     merged
         .entry("sun.boot.library.path".to_string())
         .or_insert_with(|| boot_library_path.to_string_lossy().to_string());
-    let default_illegal_native_access = illegal_native_access_mode(vm);
-    merged
-        .entry("jdk.module.illegal.native.access".to_string())
-        .or_insert(default_illegal_native_access);
-
     for (key, value) in vm.system_properties() {
         merged.insert(key.clone(), value.clone());
     }
+    apply_native_access_properties(vm, &mut merged);
 
     Ok(merged)
 }
 
-/// Resolves the effective JEP 472 `--illegal-native-access` mode (`allow`, `warn`, `deny`)
-/// from explicit VM runtime arguments or the JDK release default (`warn` on Java 25+, `allow`
-/// on earlier releases).
-pub(crate) fn illegal_native_access_mode<V: VM>(vm: &V) -> String {
-    let runtime_args = vm.runtime_arguments();
-    let mut resolved: Option<String> = None;
+/// Returns whether a JVM launcher flag consumes the immediately following token as its value.
+fn takes_separate_option_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-cp"
+            | "-classpath"
+            | "--class-path"
+            | "-p"
+            | "--module-path"
+            | "--upgrade-module-path"
+            | "--add-modules"
+            | "--limit-modules"
+            | "--add-exports"
+            | "--add-opens"
+            | "--add-reads"
+            | "--patch-module"
+            | "-m"
+            | "--module"
+            | "-jar"
+            | "--describe-module"
+            | "--source"
+            | "--finalization"
+            | "--sun-misc-unsafe-memory-access"
+    )
+}
+
+/// Parses JEP 472 `--illegal-native-access` (last flag wins) and `--enable-native-access`
+/// runtime arguments in a single option-aware pass so option values (e.g., `-cp <path>`) are
+/// never misinterpreted as native-access flags.
+pub(crate) fn parse_native_access_runtime_args(
+    runtime_args: &[String],
+) -> (Option<String>, Vec<String>) {
+    let mut illegal_mode: Option<String> = None;
+    let mut enable_specs: Vec<String> = Vec::new();
     let mut idx = 0;
     while let Some(arg) = runtime_args.get(idx) {
         if let Some(mode) = arg.strip_prefix("--illegal-native-access=") {
-            resolved = Some(mode.to_string());
-        } else if arg == "--illegal-native-access"
-            && let Some(mode) = runtime_args.get(idx + 1)
-        {
-            resolved = Some(mode.clone());
+            if !mode.is_empty() {
+                illegal_mode = Some(mode.to_string());
+            }
+        } else if arg == "--illegal-native-access" {
+            if let Some(mode) = runtime_args.get(idx + 1) {
+                if !mode.is_empty() {
+                    illegal_mode = Some(mode.clone());
+                }
+                idx += 1;
+            }
+        } else if let Some(spec) = arg.strip_prefix("--enable-native-access=") {
+            if !spec.is_empty() {
+                enable_specs.push(spec.to_string());
+            }
+        } else if arg == "--enable-native-access" {
+            if let Some(spec) = runtime_args.get(idx + 1) {
+                if !spec.is_empty() {
+                    enable_specs.push(spec.clone());
+                }
+                idx += 1;
+            }
+        } else if takes_separate_option_value(arg) {
             idx += 1;
         }
         idx += 1;
     }
-    if let Some(mode) = resolved {
-        return mode;
-    }
-    if vm.java_major_version() >= 25 {
-        "warn".to_string()
+    (illegal_mode, enable_specs)
+}
+
+/// Propagates `--illegal-native-access` and `--enable-native-access` runtime arguments into JDK
+/// `jdk.module.*` system properties.
+///
+/// Matches `HotSpot` JEP 472 semantics:
+/// - On Java 24+, `jdk.module.illegal.native.access` is always set from `--illegal-native-access`
+///   (defaulting to `"warn"`), ignoring any `-Djdk.module.illegal.native.access` bypass.
+/// - On Java < 24, `jdk.module.illegal.native.access` is set only when `--illegal-native-access`
+///   was explicitly passed (so JDK 17/21 does not leak an unconsumed property).
+pub(crate) fn apply_native_access_properties<V: VM>(
+    vm: &V,
+    properties: &mut AHashMap<String, String>,
+) {
+    let (explicit_mode, enable_specs) = parse_native_access_runtime_args(vm.runtime_arguments());
+    if let Some(mode) = explicit_mode {
+        properties.insert("jdk.module.illegal.native.access".to_string(), mode);
+    } else if vm.java_major_version() >= 24 {
+        properties.insert(
+            "jdk.module.illegal.native.access".to_string(),
+            "warn".to_string(),
+        );
     } else {
-        "allow".to_string()
+        properties.remove("jdk.module.illegal.native.access");
+    }
+
+    let mut enable_idx: usize = 0;
+    for spec in enable_specs {
+        while properties.contains_key(&format!("jdk.module.enable.native.access.{enable_idx}")) {
+            enable_idx += 1;
+        }
+        properties.insert(
+            format!("jdk.module.enable.native.access.{enable_idx}"),
+            spec,
+        );
+        enable_idx += 1;
     }
 }
 
@@ -213,7 +284,6 @@ pub(crate) fn default_java_library_path<V: VM>(vm: &V) -> String {
             entries.push("/lib64".to_string());
             entries.push("/lib".to_string());
             entries.push("/usr/lib".to_string());
-            entries.push(".".to_string());
             let _ = vm;
             entries.join(":")
         }
@@ -641,6 +711,48 @@ mod tests {
             vm.java_home().join("jre").to_string_lossy(),
             properties.get("java.home").expect("java.home").as_ref()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_native_access_runtime_args_skips_option_values() {
+        let args = vec![
+            "-cp".to_string(),
+            "--enable-native-access=FAKE".to_string(),
+            "--module-path".to_string(),
+            "--illegal-native-access=allow".to_string(),
+            "--illegal-native-access=deny".to_string(),
+            "--enable-native-access=ALL-UNNAMED".to_string(),
+            "--enable-native-access".to_string(),
+            "my.mod".to_string(),
+        ];
+        let (illegal, enables) = parse_native_access_runtime_args(&args);
+        assert_eq!(illegal.as_deref(), Some("deny"));
+        assert_eq!(enables, vec!["ALL-UNNAMED", "my.mod"]);
+    }
+
+    #[tokio::test]
+    async fn test_apply_native_access_properties_jep472_hardening() -> Result<()> {
+        // Java 25: `-Djdk.module.illegal.native.access=allow` MUST NOT override default `"warn"`.
+        let (vm25, _t25) = crate::test::thread().await?;
+        let mut props25 = AHashMap::new();
+        props25.insert(
+            "jdk.module.illegal.native.access".to_string(),
+            "allow".to_string(),
+        );
+        apply_native_access_properties(vm25.as_ref(), &mut props25);
+        assert_eq!(
+            props25
+                .get("jdk.module.illegal.native.access")
+                .map(String::as_str),
+            Some("warn")
+        );
+
+        // Java 17: must NOT leak `jdk.module.illegal.native.access` when flag was not passed.
+        let (vm17, _t17) = crate::test::java17_thread().await?;
+        let mut props17 = AHashMap::new();
+        apply_native_access_properties(vm17.as_ref(), &mut props17);
+        assert!(!props17.contains_key("jdk.module.illegal.native.access"));
         Ok(())
     }
 }

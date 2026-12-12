@@ -7,7 +7,8 @@
 )]
 
 use super::{
-    cstr_to_string, env_ref, resolve_jclass, run_async, set_error_as_exception, throw_java_error,
+    cstr_to_string, env_ref, ffi_guard, resolve_jclass, run_async, set_error_as_exception,
+    throw_java_error,
 };
 use crate::JavaError;
 use crate::jni::state::JniEnvBox;
@@ -15,9 +16,9 @@ use crate::jni::types::{
     JNIEnv, JValue, JniCInt, jboolean, jbyte, jchar, jclass, jdouble, jfloat, jint, jlong,
     jmethodID, jobject, jshort,
 };
-use ristretto_classfile::{BaseType, CONSTRUCTOR_NAME, FieldType};
+use ristretto_classfile::{BaseType, CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType};
 use ristretto_classloader::{Class, Method, ResolvedMethod, Value};
-use ristretto_types::method_resolution;
+use ristretto_types::{Thread as _, method_resolution};
 use std::ffi::{VaList, c_char, c_double, c_longlong, c_void};
 use std::ptr::null_mut;
 use std::sync::Arc;
@@ -93,6 +94,9 @@ pub(crate) unsafe fn unpack_va_args(
 
 /// Unpacks JNI arguments from a `const jvalue *` array according to `param_types`.
 ///
+/// Returns `None` (setting a pending `NullPointerException`) if `args` is `NULL` when
+/// `param_types` is non-empty.
+///
 /// # Safety
 /// If `param_types` is non-empty, `args` must point to at least `param_types.len()` readable
 /// `JValue` elements.
@@ -100,9 +104,18 @@ pub(crate) unsafe fn unpack_jvalue_args(
     env: &JniEnvBox,
     param_types: &[FieldType],
     args: *const JValue,
-) -> Vec<Value> {
-    if param_types.is_empty() || args.is_null() {
-        return Vec::new();
+) -> Option<Vec<Value>> {
+    if param_types.is_empty() {
+        return Some(Vec::new());
+    }
+    if args.is_null() {
+        throw_java_error(
+            env,
+            JavaError::NullPointerException(Some(
+                "Null jvalue* argument array for parameterized JNI call".to_string(),
+            )),
+        );
+        return None;
     }
     // SAFETY: Caller guarantees `args` has at least `param_types.len()` initialized entries.
     let slice = unsafe { std::slice::from_raw_parts(args, param_types.len()) };
@@ -124,7 +137,7 @@ pub(crate) unsafe fn unpack_jvalue_args(
         };
         values.push(value);
     }
-    values
+    Some(values)
 }
 
 /// Resolves an instance or static method ID on `clazz`.
@@ -135,58 +148,75 @@ fn lookup_method_id(
     sig: *const c_char,
     want_static: bool,
 ) -> jmethodID {
-    // SAFETY: `env` is a JNIEnv* passed by native code.
-    let Some(env) = (unsafe { env_ref(env) }) else {
-        return null_mut();
-    };
-    let Some(class) = resolve_jclass(env, clazz, true) else {
-        return null_mut();
-    };
-    // SAFETY: `name` and `sig` are NUL-terminated MUTF-8 C strings.
-    let (Some(method_name), Some(method_sig)) = (unsafe { cstr_to_string(name) }, unsafe {
-        cstr_to_string(sig)
-    }) else {
-        throw_java_error(env, JavaError::NoSuchMethodError("null".to_string()));
-        return null_mut();
-    };
+    ffi_guard(null_mut(), || {
+        // SAFETY: `env` is a JNIEnv* passed by native code.
+        let Some(env) = (unsafe { env_ref(env) }) else {
+            return null_mut();
+        };
+        let Some(class) = resolve_jclass(env, clazz, true) else {
+            return null_mut();
+        };
+        // SAFETY: `name` and `sig` are NUL-terminated MUTF-8 C strings.
+        let (Some(method_name), Some(method_sig)) = (unsafe { cstr_to_string(name) }, unsafe {
+            cstr_to_string(sig)
+        }) else {
+            throw_java_error(env, JavaError::NoSuchMethodError("null".to_string()));
+            return null_mut();
+        };
 
-    // Constructors are looked up only on `clazz` itself (never inherited).
-    if method_name == CONSTRUCTOR_NAME {
-        if want_static {
+        // `<clinit>` cannot be looked up via `GetMethodID` / `GetStaticMethodID`.
+        if method_name == CLASS_INITIALIZER_NAME {
             throw_java_error(
                 env,
                 JavaError::NoSuchMethodError(format!("{}.{method_name}{method_sig}", class.name())),
             );
             return null_mut();
         }
-        if let Some(ctor) = class.object_initializer(&method_sig) {
-            return env.runtime.ids.intern_method(class, ctor);
-        }
-        throw_java_error(
-            env,
-            JavaError::NoSuchMethodError(format!("{}.{method_name}{method_sig}", class.name())),
-        );
-        return null_mut();
-    }
 
-    let resolved = if class.is_interface() {
-        class.resolve_interface_method(&method_name, &method_sig)
-    } else {
-        class.resolve_method(&method_name, &method_sig)
-    };
-    match resolved {
-        Ok(resolved) if resolved.method.is_static() == want_static => env
-            .runtime
-            .ids
-            .intern_method(resolved.declaring_class, resolved.method),
-        _ => {
+        // Constructors are looked up only on `clazz` itself (never inherited).
+        if method_name == CONSTRUCTOR_NAME {
+            if want_static {
+                throw_java_error(
+                    env,
+                    JavaError::NoSuchMethodError(format!(
+                        "{}.{method_name}{method_sig}",
+                        class.name()
+                    )),
+                );
+                return null_mut();
+            }
+            if let Some(ctor) = class.object_initializer(&method_sig) {
+                return env.runtime.ids.intern_method(class, ctor);
+            }
             throw_java_error(
                 env,
                 JavaError::NoSuchMethodError(format!("{}.{method_name}{method_sig}", class.name())),
             );
-            null_mut()
+            return null_mut();
         }
-    }
+
+        let resolved = if class.is_interface() {
+            class.resolve_interface_method(&method_name, &method_sig)
+        } else {
+            class.resolve_method(&method_name, &method_sig)
+        };
+        match resolved {
+            Ok(resolved) if resolved.method.is_static() == want_static => env
+                .runtime
+                .ids
+                .intern_method(resolved.declaring_class, resolved.method),
+            _ => {
+                throw_java_error(
+                    env,
+                    JavaError::NoSuchMethodError(format!(
+                        "{}.{method_name}{method_sig}",
+                        class.name()
+                    )),
+                );
+                null_mut()
+            }
+        }
+    })
 }
 
 /// `GetMethodID(JNIEnv *env, jclass clazz, const char *name, const char *sig)`.
@@ -216,6 +246,10 @@ enum CallMode {
     Static,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles Virtual, Nonvirtual, and Static dispatch with static/instance and <clinit> checks"
+)]
 fn invoke_method_core(
     env: &JniEnvBox,
     mode: CallMode,
@@ -236,8 +270,48 @@ fn invoke_method_core(
     let method = Arc::clone(&entry.method);
 
     let (target_class, target_method, params) = match mode {
-        CallMode::Static => (declaring_class, method, args),
+        CallMode::Static => {
+            if !entry.is_static {
+                throw_java_error(
+                    env,
+                    JavaError::IncompatibleClassChangeError(format!(
+                        "Expected static method: {}.{}{}",
+                        declaring_class.name(),
+                        method.name(),
+                        method.descriptor()
+                    )),
+                );
+                return None;
+            }
+            // Ensure declaring class is initialized (e.g. `jmethodID` from `FromReflectedMethod`).
+            if !declaring_class.is_initialized().unwrap_or(false) {
+                let thread = Arc::clone(&env.thread);
+                let cls_clone = Arc::clone(&declaring_class);
+                if let Err(error) =
+                    run_async(
+                        env,
+                        async move { thread.resolve_class(&cls_clone, true).await },
+                    )
+                {
+                    set_error_as_exception(env, error);
+                    return None;
+                }
+            }
+            (declaring_class, method, args)
+        }
         CallMode::Nonvirtual => {
+            if entry.is_static {
+                throw_java_error(
+                    env,
+                    JavaError::IncompatibleClassChangeError(format!(
+                        "Expected instance method: {}.{}{}",
+                        declaring_class.name(),
+                        method.name(),
+                        method.descriptor()
+                    )),
+                );
+                return None;
+            }
             let receiver = env.resolve_value(obj_or_cls);
             if receiver.is_null() {
                 throw_java_error(
@@ -246,9 +320,11 @@ fn invoke_method_core(
                 );
                 return None;
             }
-            let dispatch_class = nonvirtual_cls
-                .and_then(|cls| resolve_jclass(env, cls, false))
-                .unwrap_or_else(|| Arc::clone(&declaring_class));
+            let dispatch_class = if let Some(cls) = nonvirtual_cls {
+                resolve_jclass(env, cls, false)?
+            } else {
+                Arc::clone(&declaring_class)
+            };
             // For non-virtual calls, select the method on `dispatch_class` (or declaring class).
             let (cls, meth): (Arc<Class>, Arc<Method>) =
                 if method.name() == CONSTRUCTOR_NAME || method.is_private() {
@@ -260,7 +336,10 @@ fn invoke_method_core(
                     };
                     match dispatch_class.select_concrete_method(&resolved) {
                         Ok(selected) => (selected.declaring_class, selected.method),
-                        Err(_) => (declaring_class, method),
+                        Err(error) => {
+                            set_error_as_exception(env, error.into());
+                            return None;
+                        }
                     }
                 };
             let mut full = Vec::with_capacity(1 + args.len());
@@ -269,6 +348,18 @@ fn invoke_method_core(
             (cls, meth, full)
         }
         CallMode::Virtual => {
+            if entry.is_static {
+                throw_java_error(
+                    env,
+                    JavaError::IncompatibleClassChangeError(format!(
+                        "Expected instance method: {}.{}{}",
+                        declaring_class.name(),
+                        method.name(),
+                        method.descriptor()
+                    )),
+                );
+                return None;
+            }
             let receiver = env.resolve_value(obj_or_cls);
             if receiver.is_null() {
                 throw_java_error(
@@ -385,22 +476,25 @@ macro_rules! define_virtual_call_family {
             method_id: jmethodID,
             mut args: VaList<'_>,
         ) -> $ret {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return $default;
-            };
-            // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
-            let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
-                throw_java_error(
-                    env,
-                    JavaError::NullPointerException(Some("jmethodID is null".to_string())),
-                );
-                return $default;
-            };
-            // SAFETY: Variadic arguments match `entry.method.parameters()`.
-            let unpacked = unsafe { unpack_va_args(env, entry.method.parameters(), &mut args) };
-            let ret = invoke_method_core(env, CallMode::Virtual, obj, None, method_id, unpacked);
-            $extract(env, ret)
+            ffi_guard($default, || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return $default;
+                };
+                // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
+                let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
+                    throw_java_error(
+                        env,
+                        JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    );
+                    return $default;
+                };
+                // SAFETY: Variadic arguments match `entry.method.parameters()`.
+                let unpacked = unsafe { unpack_va_args(env, entry.method.parameters(), &mut args) };
+                let ret =
+                    invoke_method_core(env, CallMode::Virtual, obj, None, method_id, unpacked);
+                $extract(env, ret)
+            })
         }
 
         pub(crate) unsafe extern "system" fn $name_a(
@@ -409,22 +503,28 @@ macro_rules! define_virtual_call_family {
             method_id: jmethodID,
             args: *const JValue,
         ) -> $ret {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return $default;
-            };
-            // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
-            let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
-                throw_java_error(
-                    env,
-                    JavaError::NullPointerException(Some("jmethodID is null".to_string())),
-                );
-                return $default;
-            };
-            // SAFETY: `args` points to `jvalue` array matching `entry.method.parameters()`.
-            let unpacked = unsafe { unpack_jvalue_args(env, entry.method.parameters(), args) };
-            let ret = invoke_method_core(env, CallMode::Virtual, obj, None, method_id, unpacked);
-            $extract(env, ret)
+            ffi_guard($default, || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return $default;
+                };
+                // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
+                let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
+                    throw_java_error(
+                        env,
+                        JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    );
+                    return $default;
+                };
+                // SAFETY: `args` points to `jvalue` array matching `entry.method.parameters()`.
+                let unpacked = unsafe { unpack_jvalue_args(env, entry.method.parameters(), args) };
+                let Some(unpacked) = unpacked else {
+                    return $default;
+                };
+                let ret =
+                    invoke_method_core(env, CallMode::Virtual, obj, None, method_id, unpacked);
+                $extract(env, ret)
+            })
         }
     };
 }
@@ -449,29 +549,31 @@ macro_rules! define_nonvirtual_call_family {
             method_id: jmethodID,
             mut args: VaList<'_>,
         ) -> $ret {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return $default;
-            };
-            // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
-            let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
-                throw_java_error(
+            ffi_guard($default, || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return $default;
+                };
+                // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
+                let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
+                    throw_java_error(
+                        env,
+                        JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    );
+                    return $default;
+                };
+                // SAFETY: Variadic arguments match `entry.method.parameters()`.
+                let unpacked = unsafe { unpack_va_args(env, entry.method.parameters(), &mut args) };
+                let ret = invoke_method_core(
                     env,
-                    JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    CallMode::Nonvirtual,
+                    obj,
+                    Some(clazz),
+                    method_id,
+                    unpacked,
                 );
-                return $default;
-            };
-            // SAFETY: Variadic arguments match `entry.method.parameters()`.
-            let unpacked = unsafe { unpack_va_args(env, entry.method.parameters(), &mut args) };
-            let ret = invoke_method_core(
-                env,
-                CallMode::Nonvirtual,
-                obj,
-                Some(clazz),
-                method_id,
-                unpacked,
-            );
-            $extract(env, ret)
+                $extract(env, ret)
+            })
         }
 
         pub(crate) unsafe extern "system" fn $name_a(
@@ -481,29 +583,34 @@ macro_rules! define_nonvirtual_call_family {
             method_id: jmethodID,
             args: *const JValue,
         ) -> $ret {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return $default;
-            };
-            // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
-            let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
-                throw_java_error(
+            ffi_guard($default, || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return $default;
+                };
+                // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
+                let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
+                    throw_java_error(
+                        env,
+                        JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    );
+                    return $default;
+                };
+                // SAFETY: `args` points to `jvalue` array matching `entry.method.parameters()`.
+                let unpacked = unsafe { unpack_jvalue_args(env, entry.method.parameters(), args) };
+                let Some(unpacked) = unpacked else {
+                    return $default;
+                };
+                let ret = invoke_method_core(
                     env,
-                    JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    CallMode::Nonvirtual,
+                    obj,
+                    Some(clazz),
+                    method_id,
+                    unpacked,
                 );
-                return $default;
-            };
-            // SAFETY: `args` points to `jvalue` array matching `entry.method.parameters()`.
-            let unpacked = unsafe { unpack_jvalue_args(env, entry.method.parameters(), args) };
-            let ret = invoke_method_core(
-                env,
-                CallMode::Nonvirtual,
-                obj,
-                Some(clazz),
-                method_id,
-                unpacked,
-            );
-            $extract(env, ret)
+                $extract(env, ret)
+            })
         }
     };
 }
@@ -526,22 +633,25 @@ macro_rules! define_static_call_family {
             method_id: jmethodID,
             mut args: VaList<'_>,
         ) -> $ret {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return $default;
-            };
-            // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
-            let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
-                throw_java_error(
-                    env,
-                    JavaError::NullPointerException(Some("jmethodID is null".to_string())),
-                );
-                return $default;
-            };
-            // SAFETY: Variadic arguments match `entry.method.parameters()`.
-            let unpacked = unsafe { unpack_va_args(env, entry.method.parameters(), &mut args) };
-            let ret = invoke_method_core(env, CallMode::Static, clazz, None, method_id, unpacked);
-            $extract(env, ret)
+            ffi_guard($default, || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return $default;
+                };
+                // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
+                let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
+                    throw_java_error(
+                        env,
+                        JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    );
+                    return $default;
+                };
+                // SAFETY: Variadic arguments match `entry.method.parameters()`.
+                let unpacked = unsafe { unpack_va_args(env, entry.method.parameters(), &mut args) };
+                let ret =
+                    invoke_method_core(env, CallMode::Static, clazz, None, method_id, unpacked);
+                $extract(env, ret)
+            })
         }
 
         pub(crate) unsafe extern "system" fn $name_a(
@@ -550,22 +660,28 @@ macro_rules! define_static_call_family {
             method_id: jmethodID,
             args: *const JValue,
         ) -> $ret {
-            // SAFETY: `env` is a JNIEnv* passed by native code.
-            let Some(env) = (unsafe { env_ref(env) }) else {
-                return $default;
-            };
-            // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
-            let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
-                throw_java_error(
-                    env,
-                    JavaError::NullPointerException(Some("jmethodID is null".to_string())),
-                );
-                return $default;
-            };
-            // SAFETY: `args` points to `jvalue` array matching `entry.method.parameters()`.
-            let unpacked = unsafe { unpack_jvalue_args(env, entry.method.parameters(), args) };
-            let ret = invoke_method_core(env, CallMode::Static, clazz, None, method_id, unpacked);
-            $extract(env, ret)
+            ffi_guard($default, || {
+                // SAFETY: `env` is a JNIEnv* passed by native code.
+                let Some(env) = (unsafe { env_ref(env) }) else {
+                    return $default;
+                };
+                // SAFETY: `method_id` was issued by this VM's `IdRegistry`.
+                let Some(entry) = (unsafe { env.runtime.ids.resolve_method(method_id) }) else {
+                    throw_java_error(
+                        env,
+                        JavaError::NullPointerException(Some("jmethodID is null".to_string())),
+                    );
+                    return $default;
+                };
+                // SAFETY: `args` points to `jvalue` array matching `entry.method.parameters()`.
+                let unpacked = unsafe { unpack_jvalue_args(env, entry.method.parameters(), args) };
+                let Some(unpacked) = unpacked else {
+                    return $default;
+                };
+                let ret =
+                    invoke_method_core(env, CallMode::Static, clazz, None, method_id, unpacked);
+                $extract(env, ret)
+            })
         }
     };
 }
@@ -812,3 +928,151 @@ define_static_call_family!(
     Default::default(),
     extract_return_void
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConfigurationBuilder, VM};
+    use ristretto_types::JavaObject;
+    use std::ptr::null;
+
+    #[test]
+    fn method_calls_handle_null_env_safely() {
+        // SAFETY: Null `JNIEnv*` is rejected by `env_ref` before any dereference.
+        unsafe {
+            call_void_method(null_mut(), null_mut(), null_mut());
+            call_void_method_a(null_mut(), null_mut(), null_mut(), null());
+            call_nonvirtual_void_method(null_mut(), null_mut(), null_mut(), null_mut());
+            call_nonvirtual_void_method_a(null_mut(), null_mut(), null_mut(), null_mut(), null());
+            call_static_void_method(null_mut(), null_mut(), null_mut());
+            call_static_void_method_a(null_mut(), null_mut(), null_mut(), null());
+            assert!(call_object_method(null_mut(), null_mut(), null_mut()).is_null());
+            assert_eq!(
+                call_int_method_a(null_mut(), null_mut(), null_mut(), null()),
+                0
+            );
+            assert!(
+                call_nonvirtual_object_method(null_mut(), null_mut(), null_mut(), null_mut())
+                    .is_null()
+            );
+            assert_eq!(
+                call_static_int_method(null_mut(), null_mut(), null_mut()),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn method_call_mismatch_null_id_and_null_args_paths() -> crate::Result<()> {
+        let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+        let str_cls = thread.class("java/lang/String").await?;
+        let str_cls_obj = str_cls.to_object(&*thread).await?;
+        let str_val = "hello".to_object(&*thread).await?;
+
+        let inst_method = str_cls
+            .method("length", "()I")
+            .ok_or_else(|| crate::Error::InternalError("missing String.length()I".to_string()))?;
+        let inst_param_method = str_cls
+            .method("charAt", "(I)C")
+            .ok_or_else(|| crate::Error::InternalError("missing String.charAt(I)C".to_string()))?;
+        let static_method = str_cls
+            .method("valueOf", "(I)Ljava/lang/String;")
+            .ok_or_else(|| crate::Error::InternalError("missing String.valueOf".to_string()))?;
+
+        let inst_mid = runtime.ids.intern_method(Arc::clone(&str_cls), inst_method);
+        let inst_param_mid = runtime
+            .ids
+            .intern_method(Arc::clone(&str_cls), inst_param_method);
+        let static_mid = runtime
+            .ids
+            .intern_method(Arc::clone(&str_cls), static_method);
+
+        let guard = runtime.enter_native_call(thread);
+        let env_box = guard.env_box();
+        let env = guard.env_ptr();
+        let str_cls_ref = env_box.new_local_ref(&str_cls_obj);
+        let str_ref = env_box.new_local_ref(&str_val);
+
+        // Null `jmethodID` on nonvirtual/static variadic calls throws NPE.
+        // SAFETY: `env`, `str_ref`, `str_cls_ref` are valid within this native call guard.
+        unsafe {
+            call_nonvirtual_void_method(env, str_ref, str_cls_ref, null_mut());
+        }
+        assert!(env_box.take_pending_exception().is_some());
+        // SAFETY: `env` and `str_cls_ref` are valid within this native call guard.
+        unsafe {
+            call_static_void_method(env, str_cls_ref, null_mut());
+        }
+        assert!(env_box.take_pending_exception().is_some());
+
+        // Null `JValue*` args for parameterized methods returns default + throws NPE.
+        // SAFETY: `env`, `str_ref`, `str_cls_ref`, `inst_param_mid` are valid.
+        let ch = unsafe {
+            call_nonvirtual_char_method_a(env, str_ref, str_cls_ref, inst_param_mid, null())
+        };
+        assert_eq!(ch, 0);
+        assert!(env_box.take_pending_exception().is_some());
+        // SAFETY: `env`, `str_cls_ref`, `static_mid` are valid.
+        let res = unsafe { call_static_object_method_a(env, str_cls_ref, static_mid, null()) };
+        assert!(res.is_null());
+        assert!(env_box.take_pending_exception().is_some());
+
+        // Static call with instance method -> IncompatibleClassChangeError.
+        assert!(
+            invoke_method_core(
+                env_box,
+                CallMode::Static,
+                str_cls_ref,
+                None,
+                inst_mid,
+                vec![]
+            )
+            .is_none()
+        );
+        assert!(env_box.take_pending_exception().is_some());
+
+        // Nonvirtual call with static method -> IncompatibleClassChangeError.
+        assert!(
+            invoke_method_core(
+                env_box,
+                CallMode::Nonvirtual,
+                str_ref,
+                Some(str_cls_ref),
+                static_mid,
+                vec![]
+            )
+            .is_none()
+        );
+        assert!(env_box.take_pending_exception().is_some());
+
+        // Virtual call with static method -> IncompatibleClassChangeError.
+        assert!(
+            invoke_method_core(
+                env_box,
+                CallMode::Virtual,
+                str_ref,
+                None,
+                static_mid,
+                vec![]
+            )
+            .is_none()
+        );
+        assert!(env_box.take_pending_exception().is_some());
+
+        // Nonvirtual call with `nonvirtual_cls = None` uses declaring class.
+        let len_val = invoke_method_core(
+            env_box,
+            CallMode::Nonvirtual,
+            str_ref,
+            None,
+            inst_mid,
+            vec![],
+        );
+        assert_eq!(len_val, Some(Value::Int(5)));
+
+        drop(guard);
+        Ok(())
+    }
+}

@@ -14,7 +14,9 @@ public class Test {
         boolean sawNative = false;
         for (int i = 0; i < trace.length; i++) {
             StackTraceElement el = trace[i];
-            if ("checkSynchronizedAndStack".equals(el.getMethodName()) && el.isNativeMethod()) {
+            if ("checkSynchronizedAndStack".equals(el.getMethodName())
+                && el.isNativeMethod()
+                && "Test.java".equals(el.getFileName())) {
                 sawNative = true;
                 break;
             }
