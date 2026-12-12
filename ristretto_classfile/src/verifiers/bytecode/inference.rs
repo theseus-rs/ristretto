@@ -34,7 +34,7 @@ use crate::method::Method;
 use crate::method_access_flags::MethodAccessFlags;
 use crate::verifiers::bytecode::config::VerifierConfig;
 use crate::verifiers::bytecode::control_flow::{
-    CodeInfo, Worklist, compute_successors, validate_exception_table,
+    CodeInfo, Worklist, compute_successors, validate_exception_table, visit_explicit_successors,
 };
 use crate::verifiers::bytecode::diagnostics::VerificationTrace;
 use crate::verifiers::bytecode::frame::Frame;
@@ -44,6 +44,76 @@ use crate::verifiers::bytecode::type_system::VerificationType;
 use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
 use crate::{CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType, JavaStr, JavaString};
+use ahash::AHashMap;
+
+#[cfg(test)]
+thread_local! {
+    static FRAME_TABLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The implicit method entry frame and explicit stack map frames in bytecode order.
+type StackMapFrames = (Frame, Vec<(u16, Frame)>);
+
+/// Dense instruction-index target bitmap; stays empty for straight-line code.
+struct ControlFlowTargets {
+    is_target: Vec<bool>,
+    count: usize,
+}
+
+impl ControlFlowTargets {
+    const fn new() -> Self {
+        Self {
+            is_target: Vec::new(),
+            count: 0,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    const fn len(&self) -> usize {
+        self.count
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        self.is_target.get(index).copied().unwrap_or(false)
+    }
+
+    fn mark(&mut self, index: usize, code_len: usize) {
+        if self.is_target.is_empty() {
+            self.is_target.resize(code_len, false);
+        }
+        if let Some(slot) = self.is_target.get_mut(index)
+            && !*slot
+        {
+            *slot = true;
+            self.count += 1;
+        }
+    }
+}
+
+fn is_subroutine_instruction(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::Jsr(_) | Instruction::Jsr_w(_) | Instruction::Ret(_) | Instruction::Ret_w(_)
+    )
+}
+
+/// Only method entry and control-flow targets need saved frames. Reachability
+/// is tracked separately so dead code can still be reported at its first byte.
+struct InferenceState {
+    entries: AHashMap<usize, Frame>,
+    reached: Vec<bool>,
+    worklist: Worklist,
+    iterations: usize,
+}
+
+fn unreachable_code(offset: u16) -> VerifyError {
+    VerifyError::VerifyError(format!(
+        "Cannot infer stack map for unreachable code at offset {offset}"
+    ))
+}
 
 /// Type inference verifier using iterative dataflow analysis.
 ///
@@ -68,14 +138,16 @@ pub struct InferenceVerifier<'a, C: VerificationContext> {
     max_locals: u16,
     /// Code information for control flow analysis.
     code_info: CodeInfo,
+    /// Parsed method parameter types.
+    parameters: Vec<FieldType>,
     /// The method's return type.
     return_type: Option<FieldType>,
     /// Class file major version.
     major_version: u16,
     /// The current class name.
-    current_class: JavaString,
+    current_class: &'a JavaStr,
     /// The method name.
-    method_name: JavaString,
+    method_name: &'a JavaStr,
     /// Verification trace (for verbose mode).
     trace: VerificationTrace,
 }
@@ -143,22 +215,20 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
         let current_class = class_file
             .constant_pool
             .try_get_class(class_file.this_class)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?
-            .to_owned();
+            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
 
         let method_name = class_file
             .constant_pool
             .try_get_utf8(method.name_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?
-            .to_owned();
+            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
 
-        // Parse method descriptor for return type
+        // Parse method descriptor once for parameters and return type
         let descriptor = class_file
             .constant_pool
             .try_get_utf8(method.descriptor_index)
             .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
 
-        let (_, return_type) = FieldType::parse_method_descriptor(descriptor)
+        let (parameters, return_type) = FieldType::parse_method_descriptor(descriptor)
             .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
 
         // Get major version
@@ -176,6 +246,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
             max_stack,
             max_locals,
             code_info,
+            parameters,
             return_type,
             major_version,
             current_class,
@@ -190,8 +261,8 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
     ///
     /// Returns an error if verification fails.
     pub fn verify(&mut self) -> Result<()> {
+        validate_exception_table(self.exception_table, &self.code_info)?;
         if self.has_subroutines() {
-            validate_exception_table(self.exception_table, &self.code_info)?;
             if self.major_version >= JAVA_7.major()
                 || !self
                     .config
@@ -205,122 +276,226 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
             return self.verify_subroutines();
         }
 
-        self.infer_frames()?;
+        let initial = self.create_initial_frame()?;
+        let targets = self.control_flow_targets()?;
+        self.infer_frames(initial, &targets)?;
         Ok(())
     }
 
-    /// Runs type-inference dataflow analysis and returns the initial frame and
-    /// the inferred entry frame for each instruction index.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if verification fails or the method uses legacy
-    /// `jsr`/`ret` subroutines.
-    pub(crate) fn infer_frames(&mut self) -> Result<(Frame, Vec<Option<Frame>>)> {
-        // Validate exception table
-        validate_exception_table(self.exception_table, &self.code_info)?;
-
-        if self.has_subroutines() {
-            return Err(VerifyError::VerifyError(
-                "Legacy subroutines (jsr/ret) are not supported in StackMapTable".to_string(),
-            ));
+    /// Infer frames after the generator validates the Code metadata, including
+    /// exception ranges and handler targets. Omit the table for straight-line code.
+    pub(super) fn infer_stack_map_frames(&mut self) -> Result<Option<StackMapFrames>> {
+        let targets = self.collect_targets(true)?;
+        let initial = self.create_initial_frame()?;
+        if targets.is_empty() && !self.code.is_empty() {
+            self.verify_straight_line(initial)?;
+            return Ok(None);
         }
 
-        // Create initial frame
-        let initial_frame = self.create_initial_frame()?;
+        let mut inferred = self.infer_frames(initial.clone(), &targets)?;
+        let mut entries = Vec::with_capacity(targets.len());
+        for (index, (&offset, reached)) in self
+            .code_info
+            .offsets()
+            .iter()
+            .zip(inferred.reached)
+            .enumerate()
+        {
+            if !reached {
+                return Err(unreachable_code(offset));
+            }
+            if targets.contains(index) {
+                let frame = inferred.entries.remove(&index).ok_or_else(|| {
+                    VerifyError::VerifyError(format!(
+                        "Missing inferred stack map frame at offset {offset}"
+                    ))
+                })?;
+                entries.push((offset, frame));
+            }
+        }
+        Ok(Some((initial, entries)))
+    }
 
-        // Initialize frames array (dense vector for performance)
-        let mut frames: Vec<Option<Frame>> = vec![None; self.code_info.instruction_count()];
-        let initial = frames
-            .get_mut(0)
-            .ok_or_else(|| VerifyError::VerifyError("Missing initial instruction".to_string()))?;
-        *initial = Some(initial_frame.clone());
+    /// No branch or handler can revisit an instruction, so move one frame through the method.
+    fn verify_straight_line(&mut self, mut frame: Frame) -> Result<()> {
+        for (index, (&offset, instruction)) in
+            self.code_info.offsets().iter().zip(self.code).enumerate()
+        {
+            self.trace.log_anchor(offset, &frame);
+            let next = self.execute_instruction_body(offset, instruction, frame)?;
+            let next_offset = self.next_offset(index);
+            let falls_through = visit_explicit_successors(
+                offset,
+                instruction,
+                next_offset,
+                &self.code_info,
+                |_| Ok(()),
+            )?;
+            if !falls_through && let Some(unreachable) = self.code_info.offset_at(index + 1) {
+                return Err(unreachable_code(unreachable));
+            }
+            frame = next;
+        }
+        Ok(())
+    }
 
-        // Worklist-based dataflow analysis
-        let mut worklist = Worklist::new(self.code_info.instruction_count());
-        worklist.add(0);
+    /// Find targets before the walk so a fallthrough into a later backedge target
+    /// preserves the incoming state even before that backedge is encountered.
+    fn control_flow_targets(&self) -> Result<ControlFlowTargets> {
+        self.collect_targets(false)
+    }
 
-        let mut iterations = 0;
+    fn collect_targets(&self, reject_subroutines: bool) -> Result<ControlFlowTargets> {
+        let mut targets = ControlFlowTargets::new();
+        let code_len = self.code.len();
+        for (&offset, instruction) in self.code_info.offsets().iter().zip(self.code) {
+            if reject_subroutines && is_subroutine_instruction(instruction) {
+                return Err(VerifyError::VerifyError(
+                    "Legacy subroutines (jsr/ret) are not supported in StackMapTable".to_string(),
+                ));
+            }
+            for relative in instruction.branch_offsets() {
+                let target = self.code_info.branch_target(offset, relative)?;
+                let index = self
+                    .code_info
+                    .index_at(target)
+                    .ok_or_else(|| VerifyError::InvalidInstructionOffset(u32::from(target)))?;
+                targets.mark(index, code_len);
+            }
+        }
+        for handler in self.exception_table {
+            let index = self.code_info.index_at(handler.handler_pc).ok_or_else(|| {
+                VerifyError::InvalidInstructionOffset(u32::from(handler.handler_pc))
+            })?;
+            targets.mark(index, code_len);
+        }
+        Ok(targets)
+    }
+
+    /// Stream through each block, queuing a target only when its entry state changes.
+    fn infer_frames(
+        &mut self,
+        initial_frame: Frame,
+        targets: &ControlFlowTargets,
+    ) -> Result<InferenceState> {
+        if self.code.is_empty() {
+            return Err(VerifyError::VerifyError(
+                "Missing initial instruction".to_string(),
+            ));
+        }
+        #[cfg(test)]
+        FRAME_TABLE_BUILDS.update(|count| count + 1);
+        let mut entries = AHashMap::with_capacity(targets.len() + 1);
+        entries.insert(0, initial_frame);
+        let mut state = InferenceState {
+            entries,
+            reached: vec![false; self.code.len()],
+            worklist: Worklist::new(self.code.len()),
+            iterations: 0,
+        };
+        state.worklist.add(0);
+        while let Some(start) = state.worklist.pop() {
+            self.infer_block(start, targets, &mut state)?;
+        }
+        Ok(state)
+    }
+
+    /// Walk fallthrough instructions until another saved entry or a terminating transfer.
+    fn infer_block(
+        &mut self,
+        start: usize,
+        targets: &ControlFlowTargets,
+        state: &mut InferenceState,
+    ) -> Result<()> {
         let max_iterations = self
             .config
             .max_inference_iterations
-            .saturating_mul(self.code.len().max(1));
+            .saturating_mul(self.code.len());
 
-        while let Some(index) = worklist.pop() {
-            iterations += 1;
-            if iterations > max_iterations {
+        // Slice first so starting a block never walks the preceding instructions.
+        let (Some(entry), Some(offsets), Some(code), Some(reached)) = (
+            state.entries.get(&start),
+            self.code_info.offsets().get(start..),
+            self.code.get(start..),
+            state.reached.get_mut(start..),
+        ) else {
+            return Err(VerifyError::VerifyError("Missing frame".to_string()));
+        };
+        let mut frame = entry.clone();
+        let instructions = offsets.iter().zip(code).zip(reached);
+        for (relative, ((&offset, instruction), visited)) in instructions.enumerate() {
+            let index = start + relative;
+            if index != start && targets.contains(index) {
+                self.merge_entry_index(index, &frame, &mut state.entries, &mut state.worklist)?;
+                break;
+            }
+            state.iterations += 1;
+            if state.iterations > max_iterations {
                 return Err(VerifyError::VerifyError(format!(
                     "Type inference exceeded maximum iterations ({max_iterations})"
                 )));
             }
 
-            let offset = self
-                .code_info
-                .offset_at(index)
-                .ok_or_else(|| VerifyError::VerifyError("Invalid worklist index".to_string()))?;
-
-            let frame = frames
-                .get(index)
-                .and_then(Clone::clone)
-                .ok_or_else(|| VerifyError::VerifyError("Missing frame".to_string()))?;
-
-            let instruction = self.code.get(index).ok_or_else(|| {
-                VerifyError::VerifyError(format!("Invalid instruction index {index}"))
-            })?;
-
-            // Log trace if enabled
-            if self.trace.is_enabled() {
-                self.trace.log_anchor(offset, &frame);
+            *visited = true;
+            self.trace.log_anchor(offset, &frame);
+            // Handlers see the state before the instruction consumes its operands.
+            self.process_exception_handlers(
+                offset,
+                &frame,
+                &mut state.entries,
+                &mut state.worklist,
+            )?;
+            let next = self.execute_instruction_body(offset, instruction, frame)?;
+            let next_offset = self.next_offset(index);
+            let falls_through = visit_explicit_successors(
+                offset,
+                instruction,
+                next_offset,
+                &self.code_info,
+                |target| self.merge_entry(target, &next, &mut state.entries, &mut state.worklist),
+            )?;
+            if !falls_through {
+                break;
             }
-
-            // Execute instruction
-            let (next_frame, successors, _falls_through) =
-                self.execute_instruction(offset, index, instruction, frame.clone())?;
-
-            // Propagate to successors
-            for successor_offset in successors {
-                let successor_index = self
-                    .code_info
-                    .index_at(successor_offset)
-                    .ok_or_else(|| VerifyError::VerifyError("Invalid successor".to_string()))?;
-
-                let successor_frame = frames.get_mut(successor_index).ok_or_else(|| {
-                    VerifyError::VerifyError(format!("Invalid successor index {successor_index}"))
-                })?;
-                if let Some(existing_frame) = successor_frame.as_mut() {
-                    // Merge with existing frame
-                    if existing_frame.merge(&next_frame, self.context)? {
-                        worklist.add(successor_index);
-                    }
-                } else {
-                    // First time reaching this instruction
-                    *successor_frame = Some(next_frame.clone());
-                    worklist.add(successor_index);
-                }
-            }
-
-            // Process exception handlers
-            self.process_exception_handlers(offset, &frame, &mut frames, &mut worklist)?;
+            frame = next;
         }
-
-        Ok((initial_frame, frames))
+        Ok(())
     }
 
-    /// Consumes the verifier and returns its validated instruction boundary table.
-    pub(crate) fn into_code_info(self) -> CodeInfo {
-        self.code_info
+    fn merge_entry(
+        &self,
+        offset: u16,
+        incoming: &Frame,
+        entries: &mut AHashMap<usize, Frame>,
+        worklist: &mut Worklist,
+    ) -> Result<()> {
+        let index = self
+            .code_info
+            .index_at(offset)
+            .ok_or_else(|| VerifyError::InvalidInstructionOffset(u32::from(offset)))?;
+        self.merge_entry_index(index, incoming, entries, worklist)
+    }
+
+    fn merge_entry_index(
+        &self,
+        index: usize,
+        incoming: &Frame,
+        entries: &mut AHashMap<usize, Frame>,
+        worklist: &mut Worklist,
+    ) -> Result<()> {
+        if let Some(existing) = entries.get_mut(&index) {
+            if existing.merge(incoming, self.context)? {
+                worklist.add(index);
+            }
+        } else {
+            entries.insert(index, incoming.clone());
+            worklist.add(index);
+        }
+        Ok(())
     }
 
     fn has_subroutines(&self) -> bool {
-        self.code.iter().any(|i| {
-            matches!(
-                i,
-                Instruction::Jsr(_)
-                    | Instruction::Jsr_w(_)
-                    | Instruction::Ret(_)
-                    | Instruction::Ret_w(_)
-            )
-        })
+        self.code.iter().any(is_subroutine_instruction)
     }
 
     /// Analyze each legacy subroutine in its calling context, keeping return addresses distinct.
@@ -495,30 +670,19 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
                 frame.this_uninitialized = true;
                 frame.set_local(local_index, VerificationType::UninitializedThis)?;
             } else {
-                let this_type =
-                    VerificationType::Object(JavaString::from(self.current_class.as_java_str()));
+                let this_type = VerificationType::Object(self.current_class.to_owned());
                 frame.set_local(local_index, this_type)?;
             }
             local_index += 1;
         }
 
-        // Parse parameters
-        let descriptor = self
-            .class_file
-            .constant_pool
-            .try_get_utf8(self.method.descriptor_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
-
-        let (parameters, _) = FieldType::parse_method_descriptor(descriptor)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
-
-        for param in parameters {
+        for param in &self.parameters {
             if local_index >= self.max_locals {
                 let message = "Arguments exceed max_locals".to_string();
                 return Err(VerifyError::VerifyError(message));
             }
 
-            let v_type = VerificationType::from_field_type(&param);
+            let v_type = VerificationType::from_field_type(param);
 
             if v_type.is_category2() {
                 frame.set_local_category2(local_index, v_type)?;
@@ -532,14 +696,22 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
         Ok(frame)
     }
 
-    /// Executes an instruction, returning the next frame and successors.
-    fn execute_instruction(
+    fn next_offset(&self, index: usize) -> u16 {
+        if index + 1 < self.code_info.instruction_count() {
+            self.code_info
+                .offset_at(index + 1)
+                .unwrap_or_else(|| self.code_info.code_length())
+        } else {
+            self.code_info.code_length()
+        }
+    }
+
+    fn execute_instruction_body(
         &self,
         offset: u16,
-        index: usize,
         instruction: &Instruction,
         frame: Frame,
-    ) -> Result<(Frame, Vec<u16>, bool)> {
+    ) -> Result<Frame> {
         super::constraints::verify_state(
             self.class_file,
             self.code,
@@ -550,27 +722,26 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
         )?;
         let mut next_frame = frame;
 
-        // Calculate next offset for fallthrough
-        let next_offset = if index + 1 < self.code_info.instruction_count() {
-            self.code_info
-                .offset_at(index + 1)
-                .unwrap_or_else(|| self.code_info.code_length())
-        } else {
-            self.code_info.code_length()
-        };
-
-        // Dispatch to handlers
         let handled = self.dispatch_standard_instruction(instruction, &mut next_frame)?
             || self.handle_reference_instruction(offset, instruction, &mut next_frame)?;
 
         handled
-            .then_some(())
-            .ok_or_else(|| VerifyError::VerifyError("Unhandled instruction".to_string()))?;
+            .then_some(next_frame)
+            .ok_or_else(|| VerifyError::VerifyError("Unhandled instruction".to_string()))
+    }
 
-        // Compute successors
+    /// Executes an instruction, returning the next frame and successors.
+    fn execute_instruction(
+        &self,
+        offset: u16,
+        index: usize,
+        instruction: &Instruction,
+        frame: Frame,
+    ) -> Result<(Frame, Vec<u16>, bool)> {
+        let next_frame = self.execute_instruction_body(offset, instruction, frame)?;
+        let next_offset = self.next_offset(index);
         let (successors, falls_through) =
             compute_successors(offset, instruction, next_offset, &self.code_info)?;
-
         Ok((next_frame, successors, falls_through))
     }
 
@@ -735,7 +906,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
             class_name,
             method_name,
             descriptor,
-            &self.current_class,
+            self.current_class,
             self.context,
         )
     }
@@ -745,7 +916,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
         &self,
         offset: u16,
         current_frame: &Frame,
-        frames: &mut [Option<Frame>],
+        frames: &mut AHashMap<usize, Frame>,
         worklist: &mut Worklist,
     ) -> Result<()> {
         for handler in self.exception_table {
@@ -784,22 +955,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
             }
             handler_frame.push(exception_type)?;
 
-            // Merge with existing frame at handler
-            let handler_index = self.code_info.index_at(handler.handler_pc).ok_or_else(|| {
-                VerifyError::VerifyError(format!("Invalid handler PC {}", handler.handler_pc))
-            })?;
-
-            let handler = frames.get_mut(handler_index).ok_or_else(|| {
-                VerifyError::VerifyError(format!("Invalid handler index {handler_index}"))
-            })?;
-            if let Some(existing) = handler.as_mut() {
-                if existing.merge(&handler_frame, self.context)? {
-                    worklist.add(handler_index);
-                }
-            } else {
-                *handler = Some(handler_frame);
-                worklist.add(handler_index);
-            }
+            self.merge_entry(handler.handler_pc, &handler_frame, frames, worklist)?;
         }
 
         Ok(())
@@ -816,7 +972,7 @@ impl<'a, C: VerificationContext> InferenceVerifier<'a, C> {
 mod tests {
     use super::*;
     use crate::Version;
-    use crate::attributes::ArrayType;
+    use crate::attributes::{ArrayType, TableSwitch};
     use crate::constant::Constant;
     use crate::constant_pool::ConstantPool;
     use crate::verifiers::bytecode::handlers::test_utils::MockContext;
@@ -949,6 +1105,169 @@ mod tests {
     }
 
     #[test]
+    fn straight_line_stack_map_does_not_allocate_a_frame_table() {
+        let class = create_mock_class_file();
+        let config = VerifierConfig::default();
+        let context = MockContext::PERMISSIVE;
+        let mut code = Vec::new();
+        for index in 0..512 {
+            code.extend([Instruction::Iconst_0, Instruction::Istore_w(index)]);
+        }
+        code.extend([
+            Instruction::Iload_w(511),
+            Instruction::Pop,
+            Instruction::Return,
+        ]);
+        let method = static_method(code, 1, 512);
+        let mut verifier = inference_verifier(&class, &method, &context, &config);
+
+        FRAME_TABLE_BUILDS.set(0);
+        assert!(verifier.infer_stack_map_frames().unwrap().is_none());
+        assert_eq!(FRAME_TABLE_BUILDS.get(), 0);
+    }
+
+    #[test]
+    fn switch_arms_merge_before_the_common_tail_runs() {
+        use Instruction::{Aconst_null, Aload_0, Goto, Iconst_0, Nop, Pop, Return, Tableswitch};
+
+        let mut class = create_mock_class_file();
+        let descriptor = class
+            .constant_pool
+            .add_utf8("(Ljava/lang/Object;)V")
+            .unwrap();
+        // Each arm contributes a different type to the same Pop. Once popped,
+        // the rest of the method has exactly the same state on both paths.
+        let mut code = vec![
+            Iconst_0,
+            Tableswitch(Box::new(TableSwitch {
+                default: 23,
+                low: 0,
+                high: 1,
+                offsets: vec![23, 27],
+            })),
+            Aload_0,
+            Goto(7),
+            Aconst_null,
+            Goto(3),
+            Pop,
+        ];
+        code.extend(std::iter::repeat_n(Nop, 128));
+        code.push(Return);
+        let method = method_with(
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            descriptor,
+            code,
+            1,
+            1,
+            vec![],
+        );
+        // A single pass suffices for this acyclic graph. Keep the budget small
+        // to expose the same regression as a switch with thousands of arms.
+        let config = VerifierConfig::default().with_max_inference_iterations(1);
+        inference_verifier(&class, &method, &MockContext::PERMISSIVE, &config)
+            .verify()
+            .unwrap();
+    }
+
+    #[test]
+    fn dense_branch_targets_keep_absolute_instruction_indices() {
+        let class = create_mock_class_file();
+        let mut code = vec![Instruction::Goto(3); 21_000];
+        code.push(Instruction::Return);
+        let method = static_method(code, 0, 0);
+        let config = VerifierConfig::default();
+        let mut verifier = inference_verifier(&class, &method, &MockContext::PERMISSIVE, &config);
+        let initial = verifier.create_initial_frame().unwrap();
+        let targets = verifier.control_flow_targets().unwrap();
+        let state = verifier.infer_frames(initial, &targets).unwrap();
+        assert_eq!(state.iterations, 21_001);
+        assert!(state.entries.contains_key(&21_000));
+        assert!(state.reached.iter().all(|&visited| visited));
+    }
+
+    #[test]
+    fn long_blocks_retain_only_entry_and_target_frames() {
+        let class = create_mock_class_file();
+        let config = VerifierConfig::default();
+        let context = MockContext::PERMISSIVE;
+        for with_handler in [false, true] {
+            let mut code = vec![Instruction::Nop; 1_000];
+            let mut handlers = Vec::new();
+            if with_handler {
+                code.extend([Instruction::Return, Instruction::Pop, Instruction::Return]);
+                handlers.push(ExceptionTableEntry {
+                    range_pc: 0..1_000,
+                    handler_pc: 1_001,
+                    catch_type: 0,
+                });
+            } else {
+                code.extend([Instruction::Goto(3), Instruction::Return]);
+            }
+            let method = method_with(
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                4,
+                code,
+                1,
+                256,
+                handlers,
+            );
+            let mut verifier = inference_verifier(&class, &method, &context, &config);
+            let initial = verifier.create_initial_frame().unwrap();
+            let targets = verifier.control_flow_targets().unwrap();
+            let mut state = verifier.infer_frames(initial, &targets).unwrap();
+            assert_eq!(state.entries.len(), 2);
+            assert!(state.reached.iter().all(|&reached| reached));
+            // A block cannot be resumed from an interior instruction.
+            let error = verifier.infer_block(500, &targets, &mut state).unwrap_err();
+            assert_eq!(error, VerifyError::VerifyError("Missing frame".to_string()));
+        }
+    }
+
+    #[test]
+    fn rejects_empty_code_and_inconsistent_branch_boundaries() {
+        let class = create_mock_class_file();
+        let config = VerifierConfig::default();
+        let context = MockContext::PERMISSIVE;
+        let empty = static_method(vec![], 0, 0);
+        let mut verifier = inference_verifier(&class, &empty, &context, &config);
+        assert!(verifier.infer_stack_map_frames().is_err());
+
+        // A precomputed offset table must still contain every explicit target.
+        let method = static_method(vec![Instruction::Goto(3), Instruction::Return], 0, 0);
+        let mut verifier = InferenceVerifier::with_code_info(
+            &class,
+            &method,
+            &context,
+            &config,
+            Some(CodeInfo::new(vec![0, 4], 5)),
+        )
+        .unwrap();
+        assert_eq!(
+            verifier.verify().unwrap_err(),
+            VerifyError::InvalidInstructionOffset(3)
+        );
+        assert_eq!(
+            verifier.infer_stack_map_frames().unwrap_err(),
+            VerifyError::InvalidInstructionOffset(3)
+        );
+
+        // A trailing conditional branch must report falling off the end before merging its target.
+        let trailing_branch = static_method(
+            vec![
+                Instruction::Iconst_0,
+                Instruction::Dup,
+                Instruction::Ifeq(-2),
+            ],
+            2,
+            0,
+        );
+        let error = inference_verifier(&class, &trailing_branch, &context, &config)
+            .verify()
+            .unwrap_err();
+        assert!(error.to_string().contains("falls off the end"), "{error}");
+    }
+
+    #[test]
     fn test_inference_simple_method() {
         let class_file = create_mock_class_file();
         let code = vec![Instruction::Return];
@@ -1066,85 +1385,6 @@ mod tests {
     }
 
     #[test]
-    fn test_inference_initial_frame_rejects_invalid_descriptor_index() {
-        let class_file = create_mock_class_file();
-        let config = VerifierConfig::default();
-        let context = MockContext::PERMISSIVE;
-
-        let code = vec![Instruction::Return];
-        let exception_table = Vec::new();
-        let bad_frame_descriptor_index = method_with(
-            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
-            999,
-            vec![Instruction::Return],
-            0,
-            0,
-            Vec::new(),
-        );
-        let bad_frame_descriptor_index_verifier = InferenceVerifier {
-            class_file: &class_file,
-            method: &bad_frame_descriptor_index,
-            context: &context,
-            config: &config,
-            code: &code,
-            exception_table: &exception_table,
-            max_stack: 0,
-            max_locals: 0,
-            code_info: CodeInfo::new(vec![0], 1),
-            return_type: None,
-            major_version: class_file.version.major(),
-            current_class: "TestClass".into(),
-            method_name: "testMethod".into(),
-            trace: VerificationTrace::new(false),
-        };
-        assert!(
-            bad_frame_descriptor_index_verifier
-                .create_initial_frame()
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_inference_initial_frame_rejects_invalid_descriptor_text() {
-        let mut class_file = create_mock_class_file();
-        let invalid_descriptor = class_file.constant_pool.add_utf8("invalid").unwrap();
-        let config = VerifierConfig::default();
-        let context = MockContext::PERMISSIVE;
-        let code = vec![Instruction::Return];
-        let exception_table = Vec::new();
-
-        let bad_frame_descriptor_text = method_with(
-            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
-            invalid_descriptor,
-            vec![Instruction::Return],
-            0,
-            0,
-            Vec::new(),
-        );
-        let bad_frame_descriptor_text_verifier = InferenceVerifier {
-            class_file: &class_file,
-            method: &bad_frame_descriptor_text,
-            context: &context,
-            config: &config,
-            code: &code,
-            exception_table: &exception_table,
-            max_stack: 0,
-            max_locals: 0,
-            code_info: CodeInfo::new(vec![0], 1),
-            return_type: None,
-            major_version: class_file.version.major(),
-            current_class: "TestClass".into(),
-            method_name: "testMethod".into(),
-            trace: VerificationTrace::new(false),
-        };
-        assert!(
-            bad_frame_descriptor_text_verifier
-                .create_initial_frame()
-                .is_err()
-        );
-    }
-
-    #[test]
     fn test_inference_exception_handler_rejects_missing_catch_type() {
         let class_file = create_mock_class_file();
         let config = VerifierConfig::default();
@@ -1164,7 +1404,7 @@ mod tests {
         );
         let invalid_catch_verifier =
             inference_verifier(&class_file, &invalid_catch, &context, &config);
-        let mut frames = vec![None];
+        let mut frames = AHashMap::default();
         let mut worklist = Worklist::new(1);
         assert!(
             invalid_catch_verifier
@@ -1226,9 +1466,14 @@ mod tests {
             0,
             Vec::new(),
         );
-        let no_local_slot_verifier =
+        let mut no_local_slot_verifier =
             inference_verifier(&class_file, &no_local_slot, &context, &config);
-        assert!(no_local_slot_verifier.create_initial_frame().is_err());
+        let error = no_local_slot_verifier.create_initial_frame().unwrap_err();
+        assert_eq!(no_local_slot_verifier.verify().unwrap_err(), error);
+        assert_eq!(
+            no_local_slot_verifier.infer_stack_map_frames().unwrap_err(),
+            error
+        );
     }
 
     #[test]
@@ -1522,7 +1767,7 @@ mod tests {
         let config = VerifierConfig::default();
         let context = MockContext::PERMISSIVE;
         let verifier = inference_verifier(&class_file, &method, &context, &config);
-        let mut frames = vec![None, None];
+        let mut frames = AHashMap::default();
         let mut worklist = Worklist::new(2);
         let mut current = Frame::new(1, 1);
         current.locals[0] = VerificationType::Object(JavaString::from("java/lang/String"));
@@ -1533,7 +1778,7 @@ mod tests {
                 "java/lang/Exception",
             )))
             .unwrap();
-        frames[1] = Some(existing);
+        frames.insert(1, existing);
         verifier
             .process_exception_handlers(0, &current, &mut frames, &mut worklist)
             .unwrap();
@@ -1565,17 +1810,17 @@ mod tests {
             let verifier = inference_verifier(&class_file, &method, &context, &config);
             let mut current = Frame::new(1, 1);
             current.locals = vec![VerificationType::Integer];
-            let mut frames = vec![None, None];
+            let mut frames = AHashMap::default();
             let mut worklist = Worklist::new(2);
             let result =
                 verifier.process_exception_handlers(0, &current, &mut frames, &mut worklist);
             if valid {
                 result.unwrap();
-                assert_eq!(frames[1].as_ref().unwrap().locals, current.locals);
+                assert_eq!(frames[&1].locals, current.locals);
                 assert!(!worklist.is_empty());
             } else {
                 assert!(result.is_err());
-                assert!(frames.iter().all(Option::is_none));
+                assert!(frames.is_empty());
                 assert!(worklist.is_empty());
             }
         }
@@ -1600,7 +1845,7 @@ mod tests {
             }],
         );
         let catch_all_verifier = inference_verifier(&class_file, &catch_all, &context, &config);
-        let mut catch_all_frames = vec![None, None];
+        let mut catch_all_frames = AHashMap::default();
         let mut catch_all_worklist = Worklist::new(2);
         catch_all_verifier
             .process_exception_handlers(
@@ -1610,9 +1855,9 @@ mod tests {
                 &mut catch_all_worklist,
             )
             .unwrap();
-        assert!(catch_all_frames[1].is_some());
+        assert!(catch_all_frames.contains_key(&1));
 
-        let mut no_match_frames = vec![None, None];
+        let mut no_match_frames = AHashMap::default();
         let mut no_match_worklist = Worklist::new(2);
         catch_all_verifier
             .process_exception_handlers(
@@ -1645,7 +1890,7 @@ mod tests {
         );
         let invalid_handler_verifier =
             inference_verifier(&class_file, &invalid_handler, &context, &config);
-        let mut invalid_frames = vec![None, None];
+        let mut invalid_frames = AHashMap::default();
         let mut invalid_worklist = Worklist::new(2);
         assert!(
             invalid_handler_verifier

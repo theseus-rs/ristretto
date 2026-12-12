@@ -19,7 +19,7 @@
 //! - `config`: Verifier configuration (verify mode, fallback strategy, etc.)
 //! - `fast_path`: StackMapTable-driven verification (primary, single-pass)
 //! - `inference`: Type-inference verification (fallback, iterative dataflow)
-//! - `stackmap`: Efficient StackMapTable decoding and caching
+//! - `stackmap`: StackMapTable decoding, caching, and generation
 //! - `cache`: Verification artifact caching
 //! - `diagnostics`: Detailed error reporting and tracing
 //! - `unified`: Main entry point combining both verification paths
@@ -43,8 +43,7 @@
 //! # Usage
 //!
 //! ```rust,ignore
-//! use ristretto_classfile::verifiers::bytecode::unified::verify_method;
-//! use ristretto_classfile::verifiers::bytecode::config::VerifierConfig;
+//! use ristretto_classfile::verifiers::bytecode::{VerifierConfig, verify_method};
 //!
 //! // Default configuration (type checking, with version 50.0 fallback)
 //! let config = VerifierConfig::default();
@@ -82,7 +81,7 @@ pub(crate) mod verifier;
 // Re-export main entry points
 pub use cache::VerificationCache;
 pub use config::{FallbackStrategy, VerifierConfig, VerifierFlags, VerifyMode};
-pub use stackmap::compute_stack_map;
+pub use stackmap::{compute_stack_map, compute_stack_maps};
 pub use unified::{
     VerificationPath, VerificationResult, verify_class, verify_class_cached, verify_method,
     verify_method_cached,
