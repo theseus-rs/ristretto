@@ -50,6 +50,17 @@ pub enum FinalizationMode {
     Disabled,
 }
 
+/// Native access enforcement mode (JEP 472 `--illegal-native-access=allow|warn|deny`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum IllegalNativeAccessMode {
+    /// Allow restricted native access without warning.
+    Allow,
+    /// Allow restricted native access with a warning (default on Java 24+).
+    Warn,
+    /// Throw `IllegalCallerException` on restricted native access.
+    Deny,
+}
+
 #[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 pub struct XOptions {
@@ -74,7 +85,7 @@ pub struct XOptions {
     #[arg(long = "Xint", hide = true)]
     pub interpreted: bool,
 
-    #[arg(long = "Xcheck-jni", hide = true)]
+    #[arg(long = "Xcheck-jni", hide = true, overrides_with = "check_jni")]
     pub check_jni: bool,
 
     #[arg(long = "Xverify", hide = true, default_value = "remote", value_enum)]
@@ -195,15 +206,18 @@ pub struct Arguments {
 
     #[arg(
         long = "enable-native-access",
+        value_parser = clap::builder::NonEmptyStringValueParser::new(),
         help = "allow code in modules (or ALL-UNNAMED) to perform restricted native operations"
     )]
     pub enable_native_access: Option<Vec<String>>,
 
     #[arg(
         long = "illegal-native-access",
-        help = "configure handling of restricted native access (allow, warn, deny; JEP 472)"
+        value_enum,
+        action = ArgAction::Append,
+        help = "configure handling of restricted native access (JEP 472)"
     )]
-    pub illegal_native_access: Option<String>,
+    pub illegal_native_access: Vec<IllegalNativeAccessMode>,
 
     #[arg(long = "version", help = "display the version of this tool")]
     pub version: bool,
@@ -644,6 +658,12 @@ pub fn print_x_help(mut output: impl Write + IsTerminal) -> io::Result<()> {
     )?;
     writeln!(
         output,
+        "    {}-Xcheck:jni{}       perform additional checks for JNI functions",
+        literal_style.render(),
+        literal_style.render_reset()
+    )?;
+    writeln!(
+        output,
         "    {}-Xcomp{}            forces compilation of methods on first invocation",
         literal_style.render(),
         literal_style.render_reset()
@@ -1059,5 +1079,56 @@ mod tests {
                 "expected invalid args {argv:?} to fail"
             );
         }
+    }
+
+    #[test]
+    fn parse_check_jni_and_native_access_flags() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Xcheck:jni",
+            "--enable-native-access=ALL-UNNAMED",
+            "--illegal-native-access=warn",
+            "--illegal-native-access=deny",
+            "Main",
+        ])?;
+        assert!(cli.x_options.check_jni);
+        assert_eq!(
+            cli.enable_native_access,
+            Some(vec!["ALL-UNNAMED".to_owned()])
+        );
+        assert_eq!(
+            cli.illegal_native_access,
+            vec![IllegalNativeAccessMode::Warn, IllegalNativeAccessMode::Deny]
+        );
+        assert_eq!(
+            cli.vm_args,
+            vec![
+                "-Xcheck:jni",
+                "--enable-native-access=ALL-UNNAMED",
+                "--illegal-native-access=warn",
+                "--illegal-native-access=deny",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_invalid_illegal_native_access_mode() {
+        assert!(
+            Arguments::try_parse_args(["java", "--illegal-native-access=bogus", "Main"]).is_err()
+        );
+        assert!(
+            Arguments::try_parse_args(["java", "--illegal-native-access", "invalid", "Main"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn repeated_check_jni_succeeds_and_empty_enable_native_access_rejected()
+    -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args(["java", "-Xcheck:jni", "-Xcheck:jni", "Main"])?;
+        assert!(cli.x_options.check_jni);
+        assert!(Arguments::try_parse_args(["java", "--enable-native-access=", "Main"]).is_err());
+        Ok(())
     }
 }

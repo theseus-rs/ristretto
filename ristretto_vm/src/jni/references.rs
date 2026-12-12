@@ -12,6 +12,7 @@ use ristretto_classloader::{GcObject, GcObjectWeak, Value};
 use ristretto_gc::ReferenceKind;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 const TAG_MASK: usize = 0b11;
 const TAG_LOCAL: usize = 0b01;
@@ -24,6 +25,24 @@ const INDEX_BITS: u32 = 30;
 const INDEX_BITS: u32 = 20;
 
 const INDEX_MASK: usize = (1usize << INDEX_BITS) - 1;
+/// Number of upper handle bits available for generation validation (`32` on 64-bit, `10` on 32-bit).
+const GEN_BITS: u32 = usize::BITS - 2 - INDEX_BITS;
+const GEN_MASK: u32 = if GEN_BITS >= 32 {
+    u32::MAX
+} else {
+    (1u32 << GEN_BITS) - 1
+};
+/// Coprime stride for seeding per-thread `LocalRefTable` generations so handles from different
+/// threads do not trivially collide at slot 0 / generation 1.
+const LOCAL_GEN_SEED_STRIDE: u32 = if GEN_BITS >= 32 { 0x0001_0003 } else { 37 };
+
+static NEXT_LOCAL_GEN_SEED: AtomicU32 = AtomicU32::new(1);
+
+#[inline]
+const fn next_gen(current: u32) -> u32 {
+    let next = current.wrapping_add(1) & GEN_MASK;
+    if next == 0 { 1 } else { next }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RefKind {
@@ -86,6 +105,9 @@ struct LocalSlot {
 struct LocalFrame {
     start: usize,
     capacity: usize,
+    /// `true` for the root frame and frames pushed by `enter_native_call` (JNI `PopLocalFrame`
+    /// must not pop native-call boundary frames).
+    is_boundary: bool,
 }
 
 /// Per-thread stack of JNI local reference frames.
@@ -93,6 +115,9 @@ struct LocalFrame {
 pub(crate) struct LocalRefTable {
     slots: Vec<LocalSlot>,
     frames: Vec<LocalFrame>,
+    /// Monotonic generation counter across all slot allocations/reuses (including after frame pop)
+    /// so stale handles from popped frames can never alias newly allocated local references.
+    next_generation: u32,
 }
 
 impl Default for LocalRefTable {
@@ -105,39 +130,102 @@ impl LocalRefTable {
     /// Default JNI local reference frame capacity per JNI spec (§4: Local References).
     pub(crate) const DEFAULT_FRAME_CAPACITY: usize = 16;
 
-    /// Creates a new local reference table with one root frame.
+    /// Creates a new local reference table with one root boundary frame and a thread-distinct
+    /// generation seed.
     #[must_use]
     pub(crate) fn new() -> Self {
+        let raw_seed = NEXT_LOCAL_GEN_SEED.fetch_add(LOCAL_GEN_SEED_STRIDE, Ordering::Relaxed);
+        let seed = raw_seed & GEN_MASK;
         Self {
             slots: Vec::with_capacity(Self::DEFAULT_FRAME_CAPACITY),
             frames: vec![LocalFrame {
                 start: 0,
                 capacity: Self::DEFAULT_FRAME_CAPACITY,
+                is_boundary: true,
             }],
+            next_generation: if seed == 0 { 1 } else { seed },
         }
     }
 
-    /// Pushes a new local reference frame with the requested capacity, returning `false` if
-    /// reserving slot storage fails (per JNI spec, callers throw `OutOfMemoryError`).
-    pub(crate) fn push_frame(&mut self, capacity: usize) -> bool {
-        let start = self.slots.len();
+    #[inline]
+    fn alloc_generation(&mut self) -> u32 {
+        let generation = self.next_generation;
+        self.next_generation = next_gen(self.next_generation);
+        generation
+    }
+
+    /// Number of active local reference frames (1 = root frame only).
+    #[must_use]
+    pub(crate) fn frame_depth(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Returns `true` if the top frame was pushed by `PushLocalFrame` (i.e. not a root or
+    /// native-call boundary frame) and may be popped by `PopLocalFrame`.
+    #[must_use]
+    pub(crate) fn can_pop_user_frame(&self) -> bool {
+        self.frames.last().is_some_and(|frame| !frame.is_boundary)
+    }
+
+    fn push_frame_inner(&mut self, capacity: usize, is_boundary: bool) -> bool {
         let cap = capacity.max(Self::DEFAULT_FRAME_CAPACITY);
+        if self
+            .slots
+            .len()
+            .checked_add(cap)
+            .is_none_or(|total| total > INDEX_MASK)
+        {
+            return false;
+        }
         if self.slots.try_reserve(cap).is_err() {
             return false;
         }
+        let start = self.slots.len();
         self.frames.push(LocalFrame {
             start,
             capacity: cap,
+            is_boundary,
         });
         true
     }
 
+    /// Pushes a new user local reference frame (`PushLocalFrame`) with the requested capacity.
+    ///
+    /// Returns `false` if reserving space for `capacity` slots would exceed handle index bounds
+    /// or fail with OOM.
+    pub(crate) fn push_frame(&mut self, capacity: usize) -> bool {
+        self.push_frame_inner(capacity, false)
+    }
+
+    /// Pushes a native-call boundary frame (used on re-entrant `enter_native_call`) that cannot
+    /// be popped by user `PopLocalFrame` calls.
+    pub(crate) fn push_native_boundary_frame(&mut self, capacity: usize) -> bool {
+        self.push_frame_inner(capacity, true)
+    }
+
     /// Ensures the current top local frame can hold at least `capacity` additional local refs.
     pub(crate) fn ensure_capacity(&mut self, capacity: usize) -> bool {
-        if let Some(top) = self.frames.last_mut() {
-            top.capacity = top.capacity.max(capacity);
+        let top_start = self.frames.last().map_or(0, |f| f.start);
+        let free_in_top = self.slots.get(top_start..).map_or(0, |slice| {
+            slice.iter().filter(|slot| slot.object.is_none()).count()
+        });
+        let additional = capacity.saturating_sub(free_in_top);
+        if self
+            .slots
+            .len()
+            .checked_add(additional)
+            .is_none_or(|total| total > INDEX_MASK)
+        {
+            return false;
         }
-        self.slots.try_reserve(capacity).is_ok()
+        if self.slots.try_reserve(additional).is_err() {
+            return false;
+        }
+        let (active, _) = self.top_frame_count();
+        if let Some(top) = self.frames.last_mut() {
+            top.capacity = top.capacity.max(active.saturating_add(capacity));
+        }
+        true
     }
 
     /// Number of active local refs in the top frame (for `-Xcheck:jni` capacity diagnostics).
@@ -164,17 +252,22 @@ impl LocalRefTable {
     pub(crate) fn add_gc(&mut self, gc_obj: GcObject) -> jobject {
         let start = self.frames.last().map_or(0, |f| f.start);
         // Reuse any tombstoned slot inside the active top frame to avoid unbounded growth in loops.
-        if let Some(slice) = self.slots.get_mut(start..) {
-            for (offset, slot) in slice.iter_mut().enumerate() {
-                if slot.object.is_none() {
-                    slot.generation = slot.generation.wrapping_add(1).max(1);
-                    slot.object = Some(gc_obj);
-                    return encode_handle(RefKind::Local, start + offset, slot.generation);
-                }
-            }
+        let free_offset = self
+            .slots
+            .get(start..)
+            .and_then(|slice| slice.iter().position(|slot| slot.object.is_none()));
+        let generation = self.alloc_generation();
+        if let Some(offset) = free_offset
+            && let Some(slot) = self.slots.get_mut(start + offset)
+        {
+            slot.generation = generation;
+            slot.object = Some(gc_obj);
+            return encode_handle(RefKind::Local, start + offset, generation);
         }
         let index = self.slots.len();
-        let generation = 1u32;
+        if index > INDEX_MASK || self.slots.try_reserve(1).is_err() {
+            return null_mut();
+        }
         self.slots.push(LocalSlot {
             object: Some(gc_obj),
             generation,
@@ -224,27 +317,40 @@ impl LocalRefTable {
             && slot.object.is_some()
         {
             slot.object = None;
-            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.generation = next_gen(slot.generation);
             return true;
         }
         false
     }
 
-    /// Pops the top local reference frame, dropping all local references allocated in it.
+    /// Pops the top user local reference frame (`PopLocalFrame`), dropping all local references
+    /// allocated in it.
     ///
     /// If `preserved` is `Some(gc_obj)`, re-registers it as a fresh local ref in the parent frame
-    /// and returns that handle. Never pops the root frame (only clears its contents).
+    /// and returns that handle. Never pops or clears a native-call boundary / root frame.
     pub(crate) fn pop_frame(&mut self, preserved: Option<GcObject>) -> jobject {
-        if self.frames.len() > 1 {
-            if let Some(frame) = self.frames.pop() {
-                self.slots.truncate(frame.start);
-            }
-        } else {
-            self.slots.clear();
+        if self.frames.last().is_some_and(|frame| !frame.is_boundary)
+            && let Some(frame) = self.frames.pop()
+        {
+            self.slots.truncate(frame.start);
         }
         match preserved {
             Some(gc_obj) => self.add_gc(gc_obj),
             None => null_mut(),
+        }
+    }
+
+    /// Unwinds any unpopped user frames and pops the topmost native-call boundary frame (used when
+    /// a re-entrant `NativeCallEnvGuard` exits).
+    pub(crate) fn pop_native_boundary_frame(&mut self) {
+        while self.frames.len() > 1 {
+            let Some(frame) = self.frames.pop() else {
+                break;
+            };
+            self.slots.truncate(frame.start);
+            if frame.is_boundary {
+                break;
+            }
         }
     }
 
@@ -280,11 +386,14 @@ impl GlobalRefTable {
         if let Some(index) = inner.free.pop()
             && let Some(slot) = inner.slots.get_mut(index)
         {
-            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.generation = next_gen(slot.generation);
             slot.object = Some(gc_obj);
             return encode_handle(RefKind::Global, index, slot.generation);
         }
         let index = inner.slots.len();
+        if index > INDEX_MASK || inner.slots.try_reserve(1).is_err() {
+            return null_mut();
+        }
         let generation = 1u32;
         inner.slots.push(GlobalSlot {
             object: Some(gc_obj),
@@ -338,7 +447,7 @@ impl GlobalRefTable {
             && slot.object.is_some()
         {
             slot.object = None;
-            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.generation = next_gen(slot.generation);
             inner.free.push(decoded.index);
             return true;
         }
@@ -379,11 +488,14 @@ impl WeakGlobalRefTable {
         if let Some(index) = inner.free.pop()
             && let Some(slot) = inner.slots.get_mut(index)
         {
-            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.generation = next_gen(slot.generation);
             slot.weak = Some(weak);
             return encode_handle(RefKind::WeakGlobal, index, slot.generation);
         }
         let index = inner.slots.len();
+        if index > INDEX_MASK || inner.slots.try_reserve(1).is_err() {
+            return null_mut();
+        }
         let generation = 1u32;
         inner.slots.push(WeakGlobalSlot {
             weak: Some(weak),
@@ -441,7 +553,7 @@ impl WeakGlobalRefTable {
             if let Some(weak) = slot.weak.take() {
                 weak.clear();
             }
-            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.generation = next_gen(slot.generation);
             inner.free.push(decoded.index);
             return true;
         }
@@ -635,10 +747,41 @@ mod tests {
         // and `pop_frame` on root frame is a safe no-op.
         assert!(local.ensure_capacity(64));
         assert!(local.top_frame_count().1 >= 64);
+        assert!(!local.can_pop_user_frame());
         assert!(local.pop_frame(None).is_null());
         assert!(local.push_frame(8));
         assert!(!local.push_frame(usize::MAX / 2));
+        assert!(local.can_pop_user_frame());
         assert!(local.pop_frame(None).is_null());
+        assert!(!local.can_pop_user_frame());
         assert!(fuzz_reference_handles(&[0, 1, 2, 3, 4, 5, 6, 7, 0xFF]));
+
+        // Generation counter wraps within `1..=GEN_MASK` (crucial on 32-bit where GEN_BITS == 10).
+        assert_eq!(next_gen(GEN_MASK), 1);
+        assert_eq!(next_gen(0), 1);
+        assert_eq!(next_gen(1), 2);
+        let encoded_max = encode_handle(RefKind::Local, 0, GEN_MASK);
+        let decoded_max = decode_handle(encoded_max).expect("decoded max gen");
+        assert_eq!(decoded_max.generation, GEN_MASK);
+
+        // Distinct `LocalRefTable` instances start at different generation seeds so handles
+        // cannot trivially collide across threads.
+        let t1 = LocalRefTable::new();
+        let t2 = LocalRefTable::new();
+        assert_ne!(t1.next_generation, t2.next_generation);
+
+        // Native boundary frames cannot be popped by user `pop_frame`, and `pop_native_boundary_frame`
+        // unwinds leaked user frames cleanly down to the outer boundary.
+        let mut bounded = LocalRefTable::new();
+        assert!(bounded.push_native_boundary_frame(16));
+        assert_eq!(bounded.frame_depth(), 2);
+        assert!(!bounded.can_pop_user_frame());
+        assert!(bounded.pop_frame(None).is_null());
+        assert_eq!(bounded.frame_depth(), 2);
+        assert!(bounded.push_frame(8));
+        assert!(bounded.can_pop_user_frame());
+        assert_eq!(bounded.frame_depth(), 3);
+        bounded.pop_native_boundary_frame();
+        assert_eq!(bounded.frame_depth(), 1);
     }
 }

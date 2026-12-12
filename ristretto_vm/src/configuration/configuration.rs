@@ -234,12 +234,36 @@ impl Configuration {
                 if spec.split(',').any(|target| !target.is_empty()) {
                     return true;
                 }
-            } else if arg == "--enable-native-access"
-                && let Some(spec) = self.runtime_arguments.get(idx + 1)
-            {
-                if spec.split(',').any(|target| !target.is_empty()) {
-                    return true;
+            } else if arg == "--enable-native-access" {
+                if let Some(spec) = self.runtime_arguments.get(idx + 1) {
+                    if spec.split(',').any(|target| !target.is_empty()) {
+                        return true;
+                    }
+                    idx += 1;
                 }
+            } else if matches!(
+                arg.as_str(),
+                "-cp"
+                    | "-classpath"
+                    | "--class-path"
+                    | "-p"
+                    | "--module-path"
+                    | "--upgrade-module-path"
+                    | "--add-modules"
+                    | "--limit-modules"
+                    | "--add-exports"
+                    | "--add-opens"
+                    | "--add-reads"
+                    | "--patch-module"
+                    | "-m"
+                    | "--module"
+                    | "-jar"
+                    | "--describe-module"
+                    | "--source"
+                    | "--finalization"
+                    | "--illegal-native-access"
+                    | "--sun-misc-unsafe-memory-access"
+            ) {
                 idx += 1;
             }
             idx += 1;
@@ -460,6 +484,7 @@ impl Debug for Configuration {
                 "allow_native_memory_access",
                 &self.allow_native_memory_access,
             )
+            .field("check_jni", &self.check_jni)
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
             .field("max_heap_size", &self.max_heap_size)

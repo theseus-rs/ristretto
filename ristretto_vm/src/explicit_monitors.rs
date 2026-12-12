@@ -263,6 +263,61 @@ impl Thread {
         Ok(())
     }
 
+    /// Acquires a monitor for native/JNI `MonitorEnter` without attempting virtual-thread
+    /// preemption across a C stack frame, while recording ownership in `explicit_monitors` so
+    /// GC rooting, JVMTI `GetOwnedMonitorInfo`, contention metrics, and `DetachCurrentThread`
+    /// cleanup stay fully synchronized with Java `synchronized` blocks.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) async fn enter_monitor_pinned(&self, reference: &GcObject) -> Result<()> {
+        let id = get_monitor_id(reference)
+            .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
+        // Scope `Arc<VM>` so it is dropped BEFORE any `.await`; otherwise a daemon native thread
+        // blocked on a contended monitor would pin `Arc<VM>` forever and prevent `VM::drop`.
+        let (monitor, track_time) = {
+            let vm = self.vm()?;
+            let monitor = vm.monitor_registry().monitor(id);
+            let track_time = ristretto_types::VM::metrics(&*vm)
+                .thread_contention_monitoring_enabled
+                .load(Ordering::Relaxed);
+            (monitor, track_time)
+        };
+        let object = reference.rooted_clone();
+        let serial = self
+            .explicit_monitors
+            .next_serial
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
+        let logical_id = self.logical_thread_id();
+        if !monitor.try_acquire(logical_id)? {
+            let _status = BlockedStatus::new(
+                self.carrier_object().await,
+                &self.metrics,
+                track_time,
+                id,
+                Value::Object(Some(object.rooted_clone())),
+            );
+            monitor.acquire(logical_id).await?;
+        }
+        self.explicit_monitors.held.lock().push(HeldMonitor {
+            serial,
+            monitor_id: id,
+            frame_depth: 0,
+            monitor: Some(monitor),
+            thread_id: logical_id,
+            object,
+        });
+        Ok(())
+    }
+
+    /// Releases all remaining explicit monitors held by this thread (used during
+    /// `DetachCurrentThread` per JNI spec).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn release_all_explicit_monitors(&self) {
+        self.explicit_monitors.cancel_since(0);
+    }
+
     pub(crate) fn exit_monitor(&self, reference: &GcObject) -> Result<()> {
         let vm = self.vm()?;
         let id = get_monitor_id(reference)

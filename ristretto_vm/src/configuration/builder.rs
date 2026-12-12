@@ -634,6 +634,7 @@ impl Debug for ConfigurationBuilder {
                 "allow_native_memory_access",
                 &self.allow_native_memory_access,
             )
+            .field("check_jni", &self.check_jni)
             .field("verify_mode", &self.verify_mode)
             .field("max_java_stack_size", &self.max_java_stack_size)
             .field("max_heap_size", &self.max_heap_size)

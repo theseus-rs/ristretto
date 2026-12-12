@@ -18,7 +18,7 @@ public class Test {
     private static native float[] testFloatArray(float[] in);
     private static native double[] testDoubleArray(double[] in);
 
-    private static native void testReleaseModes(int[] commitArr, int[] abortArr, int[] commitThenAbortArr);
+    private static native boolean testReleaseModes(int[] commitArr, int[] abortArr, int[] commitThenAbortArr);
     private static native void testPrimitiveCritical(int[] arr);
     private static native void testBadRegionBounds(int[] arr, int start, int len);
 
@@ -73,9 +73,9 @@ public class Test {
         int[] commitArr = new int[] { 1, 2, 3 };
         int[] abortArr = new int[] { 10, 20, 30 };
         int[] commitThenAbortArr = new int[] { 100, 200, 300 };
-        testReleaseModes(commitArr, abortArr, commitThenAbortArr);
+        boolean abortIsCopy = testReleaseModes(commitArr, abortArr, commitThenAbortArr);
         System.out.println("MODE_0:" + Arrays.toString(commitArr));
-        System.out.println("MODE_ABORT_CHECK:" + (abortArr[0] == 10 || abortArr[0] == 999));
+        System.out.println("MODE_ABORT_CHECK:" + (abortIsCopy ? (abortArr[0] == 10) : (abortArr[0] == 999)));
         System.out.println("MODE_COMMIT_THEN_ABORT:" + Arrays.toString(commitThenAbortArr));
 
         int[] crit = new int[] { 5, 6, 7, 8 };

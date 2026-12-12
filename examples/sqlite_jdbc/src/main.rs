@@ -181,6 +181,7 @@ mod native_app {
             source_file.as_os_str().to_owned(),
         ];
         compiler.compile(&javac_args).await?;
+        compiler.shutdown().await?;
 
         let mut cp_entries = vec![classes_dir.path().to_path_buf()];
         cp_entries.extend(jar_paths);
@@ -234,8 +235,9 @@ mod tests {
     #[ignore = "requires network access"]
     async fn test_sqlite_jdbc_in_memory_crud() {
         let stdout = Arc::new(Mutex::new(Cursor::new(Vec::<u8>::new())));
+        let cache_dir = tempfile::tempdir().expect("temp cache dir");
         let options = Options {
-            cache_dir: Options::default_cache_dir(),
+            cache_dir: cache_dir.path().to_path_buf(),
             local_m2: false,
             offline: false,
             interpreted: false,

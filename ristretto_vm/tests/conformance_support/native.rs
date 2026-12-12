@@ -133,10 +133,16 @@ fn compile_windows(
         .arg(format!("/Fo:{}", obj_path.display()))
         .arg(format!("/Fe:{}", output_path.display()))
         .current_dir(output_dir);
-    if let Ok(output) = process::run(&mut cl, timeout)
-        && output.success()
-    {
-        return Ok(());
+    let mut failures: Vec<String> = Vec::new();
+    if let Ok(output) = process::run(&mut cl, timeout) {
+        if output.success() {
+            return Ok(());
+        }
+        failures.push(format!(
+            "cl failed (stdout: {}, stderr: {})",
+            output.stdout.trim(),
+            output.stderr.trim()
+        ));
     }
 
     for cc in ["clang", "gcc"] {
@@ -150,13 +156,24 @@ fn compile_windows(
         }
         cmd.arg("-o").arg(output_path).arg(source_file);
         if let Ok(output) = process::run(&mut cmd, timeout) {
-            output.require_success()?;
-            return Ok(());
+            if output.success() {
+                return Ok(());
+            }
+            failures.push(format!(
+                "{cc} failed (stdout: {}, stderr: {})",
+                output.stdout.trim(),
+                output.stderr.trim()
+            ));
         }
     }
 
+    let detail = if failures.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", failures.join("; "))
+    };
     Err(InternalError(format!(
-        "failed to compile native library {} with cl, clang, or gcc",
+        "failed to compile native library {} with cl, clang, or gcc{detail}",
         source_file.display()
     )))
 }

@@ -46,3 +46,13 @@ isolated = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "GetModule (JNI 9+) returns java.base for core/array classes and the unnamed module for classpath classes."
+
+[[case]]
+id = "JNI.OBJ.CLASSLOADER_ISOLATION_AND_FIND_CLASS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_cl_iso.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Native libraries are isolated per defining ClassLoader, FindClass and ThrowNew honor the caller's custom ClassLoader, FindClass rejects dotted/primitive/invalid names, and DefineClass rejects duplicate definitions with LinkageError."

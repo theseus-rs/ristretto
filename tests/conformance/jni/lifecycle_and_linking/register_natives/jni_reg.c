@@ -20,7 +20,14 @@ JNIEXPORT void JNICALL Java_Test_bindAll(JNIEnv *env, jclass cls) {
     methods[1].name = "checkSynchronizedAndStack";
     methods[1].signature = "(LTest;)Z";
     methods[1].fnPtr = (void *)&my_sync_and_stack;
-    (*env)->RegisterNatives(env, cls, methods, 2);
+    if ((*env)->RegisterNatives(env, cls, methods, 2) != JNI_OK) {
+        if (!(*env)->ExceptionCheck(env)) {
+            jclass ex = (*env)->FindClass(env, "java/lang/RuntimeException");
+            if (ex != NULL) {
+                (*env)->ThrowNew(env, ex, "RegisterNatives failed");
+            }
+        }
+    }
 }
 
 JNIEXPORT void JNICALL Java_Test_unbindAll(JNIEnv *env, jclass cls) {

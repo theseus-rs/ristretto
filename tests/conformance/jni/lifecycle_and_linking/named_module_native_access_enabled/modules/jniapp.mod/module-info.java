@@ -1,0 +1,2 @@
+module jniapp.mod {
+}

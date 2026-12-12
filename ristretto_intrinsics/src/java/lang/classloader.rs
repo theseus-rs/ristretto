@@ -169,6 +169,43 @@ fn class_byte_range(offset: i32, length: i32, size: i32) -> Result<std::ops::Ran
     Ok(usize::try_from(offset)?..usize::try_from(end)?)
 }
 
+/// Defines a class from raw classfile bytes through the full JVMS §5.3.5 derivation, validation,
+/// and loader-registration pipeline (used by JNI `DefineClass`).
+///
+/// # Errors
+/// Returns standard JVM linkage/format/version/circularity errors if class definition fails.
+pub async fn define_class_from_bytes<T: Thread + 'static>(
+    thread: &Arc<T>,
+    expected_name: Option<String>,
+    class_loader: &Value,
+    bytes: &[u8],
+) -> Result<Value> {
+    // JNI `DefineClass` requires internal `/`-separated names; HotSpot rejects dotted binary names
+    // with `NoClassDefFoundError`.
+    if let Some(name) = &expected_name
+        && name.contains('.')
+    {
+        return Err(NoClassDefFoundError(format!("IllegalName: {name}")).into());
+    }
+    let length = i32::try_from(bytes.len())
+        .map_err(|_| ClassFormatError("Class buffer exceeds i32::MAX bytes".to_string()))?;
+    let defining_loader = defining_class_loader(thread, class_loader).await?;
+    let class_mirror = class_object_from_bytes(
+        thread,
+        expected_name,
+        None,
+        bytes,
+        0,
+        length,
+        defining_loader,
+        Value::Object(None),
+        false,
+    )
+    .await?;
+    set_defining_class_loader(&class_mirror, class_loader)?;
+    Ok(class_mirror)
+}
+
 /// Create a `java.lang.Class` object from a byte array.
 /// This method is used by the `defineClass0`, `defineClass1`, and `defineClass2` native methods.
 /// The `defineClass0` method is used by Java 8 and earlier versions.

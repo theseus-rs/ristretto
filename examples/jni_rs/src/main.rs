@@ -52,7 +52,11 @@ mod native_app {
             .ok_or("unable to resolve executable directory")?;
 
         let mut searched = Vec::new();
-        for ancestor in exe_dir.ancestors().take(5) {
+        for ancestor in exe_dir.ancestors().take(4) {
+            // Do not escape out of the Cargo target directory into the workspace or parent tree.
+            if ancestor.join("Cargo.toml").is_file() || ancestor.join(".git").exists() {
+                break;
+            }
             for direct in [
                 ancestor.join(&filename),
                 ancestor.join("deps").join(&filename),
@@ -115,6 +119,7 @@ mod native_app {
             source_file.as_os_str().to_owned(),
         ];
         compiler.compile(&javac_args).await?;
+        compiler.shutdown().await?;
 
         let native_lib_path = find_jni_native_library()?;
 

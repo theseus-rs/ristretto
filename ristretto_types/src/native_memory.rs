@@ -677,8 +677,8 @@ pub struct NativeMemory {
     freed: RwLock<FreedRanges>,
     allow_foreign_host_access: AtomicBool,
     /// Host pointer ranges explicitly authorized by trusted native bridges (such as JNI
-    /// `NewDirectByteBuffer`), stored as `[start, end)` intervals.
-    foreign_ranges: RwLock<Vec<(usize, usize)>>,
+    /// `NewDirectByteBuffer`), stored as sorted, merged `[start, end)` intervals (`start -> end`).
+    foreign_ranges: RwLock<BTreeMap<usize, usize>>,
     scoped_accesses: Mutex<Vec<Weak<ScopedAccess>>>,
 }
 
@@ -707,7 +707,7 @@ impl NativeMemory {
             memory: RwLock::new(BTreeMap::new()),
             freed: RwLock::new(FreedRanges::default()),
             allow_foreign_host_access: AtomicBool::new(allow_foreign_host_access),
-            foreign_ranges: RwLock::new(Vec::new()),
+            foreign_ranges: RwLock::new(BTreeMap::new()),
             scoped_accesses: Mutex::new(Vec::new()),
         }
     }
@@ -725,19 +725,34 @@ impl NativeMemory {
     }
 
     /// Authorizes a specific external host memory range `[address, address + len)` (for example,
-    /// a buffer wrapped by JNI `NewDirectByteBuffer`).
+    /// a buffer wrapped by JNI `NewDirectByteBuffer`), merging strictly overlapping intervals while
+    /// preserving boundaries between distinct adjacent allocations.
     pub fn register_foreign_range(&self, address: usize, len: usize) {
         if len == 0 {
             return;
         }
-        let Some(end) = address.checked_add(len) else {
+        let Some(mut end) = address.checked_add(len) else {
             return;
         };
+        let mut start = address;
         let mut ranges = self.foreign_ranges.write();
-        if ranges.iter().any(|&(s, e)| address >= s && end <= e) {
-            return;
+        // Fast path: already contained in or strictly overlapping a preceding interval.
+        if let Some((&prev_start, &prev_end)) = ranges.range(..=start).next_back()
+            && prev_end > start
+        {
+            if prev_end >= end {
+                return;
+            }
+            start = prev_start;
         }
-        ranges.push((address, end));
+        // Merge only strictly overlapping subsequent intervals (preserve adjacent boundaries).
+        let overlapping: Vec<(usize, usize)> =
+            ranges.range(start..end).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in overlapping {
+            ranges.remove(&s);
+            end = end.max(e);
+        }
+        ranges.insert(start, end);
     }
 
     /// Returns `true` if `[address, address + len)` is contained within an explicitly authorized
@@ -748,7 +763,10 @@ impl NativeMemory {
             return false;
         };
         let ranges = self.foreign_ranges.read();
-        ranges.iter().any(|&(s, e)| address >= s && end <= e)
+        ranges
+            .range(..=address)
+            .next_back()
+            .is_some_and(|(_, &range_end)| end <= range_end)
     }
 
     /// Register each non-null session used by a scoped Java access, including both ends of a copy.
@@ -2017,5 +2035,37 @@ mod tests {
             mem.read_bytes_with_status(huge, 8),
             NativeAccessResult::Unmanaged
         );
+    }
+
+    #[test]
+    fn test_foreign_range_coalescing_and_lookup() {
+        let mem = NativeMemory::new();
+        // Register two disjoint ranges: [0x1000, 0x1100) and [0x1200, 0x1300).
+        mem.register_foreign_range(0x1000, 0x100);
+        mem.register_foreign_range(0x1200, 0x100);
+        assert_eq!(mem.foreign_ranges.read().len(), 2);
+
+        // Adjacent range [0x1100, 0x1200) must NOT coalesce across distinct allocation boundaries.
+        mem.register_foreign_range(0x1100, 0x100);
+        assert_eq!(mem.foreign_ranges.read().len(), 3);
+        assert!(mem.is_registered_foreign_range(0x1000, 0x100));
+        assert!(mem.is_registered_foreign_range(0x1100, 0x100));
+        assert!(mem.is_registered_foreign_range(0x1200, 0x100));
+        assert!(!mem.is_registered_foreign_range(0x10f8, 0x10)); // spans boundary
+        assert!(!mem.is_registered_foreign_range(0x11f8, 0x10)); // spans boundary
+
+        // Strictly overlapping range [0x1080, 0x1250) merges all three into [0x1000, 0x1300).
+        mem.register_foreign_range(0x1080, 0x1d0);
+        assert_eq!(mem.foreign_ranges.read().len(), 1);
+        assert_eq!(mem.foreign_ranges.read().get(&0x1000), Some(&0x1300));
+
+        assert!(mem.is_registered_foreign_range(0x1000, 1));
+        assert!(mem.is_registered_foreign_range(0x1000, 0x300));
+        assert!(mem.is_registered_foreign_range(0x12ff, 1));
+        assert!(!mem.is_registered_foreign_range(0x0fff, 1));
+        assert!(!mem.is_registered_foreign_range(0x1000, 0x301));
+        assert!(!mem.is_registered_foreign_range(0x1300, 1));
+        assert!(mem.is_registered_foreign_range(0x1000, 0));
+        assert!(!mem.is_registered_foreign_range(0x1301, 0));
     }
 }

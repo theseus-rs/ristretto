@@ -643,24 +643,59 @@ impl Thread {
             #[cfg(not(target_family = "wasm"))]
             {
                 let Some(thread) = self.thread.upgrade() else {
+                    let _ = monitor_guard.release();
                     return Err(InternalError("Call stack is not available".to_string()));
                 };
-                let arguments = parameters
-                    .as_values(caller.as_ref().map(CallerFrame::state))?
-                    .into_owned();
+                let vm = match self.vm() {
+                    Ok(vm) => vm,
+                    Err(error) => {
+                        let _ = monitor_guard.release();
+                        return Err(error);
+                    }
+                };
+                let frame_slots = match Frame::stack_slots_for(&method) {
+                    Ok(slots) => slots,
+                    Err(error) => {
+                        let _ = monitor_guard.release();
+                        return Err(error);
+                    }
+                };
+                let capacity_check = self
+                    .stack
+                    .read()
+                    .check_capacity(frame_slots, &class, &method);
+                if let Err(error) = capacity_check {
+                    let _ = monitor_guard.release();
+                    return Err(error);
+                }
+                let arguments = match parameters.as_values(caller.as_ref().map(CallerFrame::state))
+                {
+                    Ok(values) => values.into_owned(),
+                    Err(error) => {
+                        let _ = monitor_guard.release();
+                        return Err(error);
+                    }
+                };
                 if let CallParameters::Stack(count) = parameters {
                     let caller = caller.as_mut().ok_or_else(|| {
                         InternalError("Missing caller for stack arguments".to_owned())
                     })?;
                     drop(caller.state_mut().stack.drain_values(count)?);
                 }
+                let debug_active = !self.debug_exempt && vm.is_debug_active();
                 {
                     let mut stack = self.stack.write();
-                    stack.check_capacity(Frame::stack_slots_for(&method)?, &class, &method)?;
                     let frame = stack.take_frame(&self.thread, &class, &method);
                     stack.push_native(frame, has_return_type, monitor_guard)?;
                 }
-                let vm = self.vm()?;
+                if debug_active && vm.jvmti_manager().has_method_events() {
+                    vm.jvmti_manager()
+                        .fire_event(&crate::jvmti::JvmtiEventData::MethodEntry {
+                            thread_id: self.id,
+                            class: Arc::clone(&class),
+                            method: Arc::clone(&method),
+                        });
+                }
                 let result = {
                     let _restored = caller.as_mut().and_then(CallerFrame::restore);
                     crate::jni::dispatch::invoke_jni_native_method(
@@ -669,7 +704,16 @@ impl Thread {
                     .await
                 };
                 drop(arguments);
-                let (_, monitor_result) = self.pop_frame_releasing_monitor()?;
+                let debug_exit = !self.debug_exempt && vm.is_debug_active();
+                let (_, monitor_result) = if debug_exit {
+                    let (was_exc, ret_val) = match &result {
+                        Ok(val) => (false, val.clone()),
+                        Err(_) => (true, None),
+                    };
+                    self.pop_frame_releasing_monitor_debug(&vm, was_exc, ret_val)?
+                } else {
+                    self.pop_frame_releasing_monitor()?
+                };
                 let result = match monitor_result {
                     Ok(()) => result,
                     Err(error) => Err(error),
@@ -812,12 +856,13 @@ impl Thread {
         let monitor_result = monitor.release();
         let jvmti = vm.jvmti_manager();
         if !self.debug_exempt && jvmti.has_method_events() {
+            let popped_by_exc = was_popped_by_exception || monitor_result.is_err();
             jvmti.fire_event(&crate::jvmti::JvmtiEventData::MethodExit {
                 thread_id: self.id,
                 class: class.clone(),
                 method: method.clone(),
-                was_popped_by_exception,
-                return_value,
+                was_popped_by_exception: popped_by_exc,
+                return_value: if popped_by_exc { None } else { return_value },
             });
             if jvmti
                 .try_thread_state(self.id)
@@ -827,7 +872,7 @@ impl Thread {
                     thread_id: self.id,
                     class,
                     method,
-                    was_popped_by_exception,
+                    was_popped_by_exception: popped_by_exc,
                 });
             }
         }
@@ -1246,6 +1291,8 @@ impl Thread {
     ) {
         let execution_type = if is_rust {
             "rust"
+        } else if method.is_native() {
+            "jni"
         } else if is_jit {
             "jit"
         } else {

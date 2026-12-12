@@ -365,6 +365,7 @@ jobs:
           cargo test --profile release-tests --all-features -p ristretto_classloader --test runtime -- --ignored --test-threads=1
           cargo test --profile release-tests --all-features -p runtime_class_loader -- --ignored --test-threads=1
           cargo test --profile release-tests --all-features -p resolver -- --ignored --test-threads=1
+          cargo test --profile release-tests --all-features -p sqlite_jdbc -- --ignored --test-threads=1
           cargo test --profile release-tests --all-features -p spring_boot -- --ignored --test-threads=1
 
   compatibility:
@@ -610,6 +611,9 @@ jobs:
             --exclude ristretto_serialver \
             --exclude ristretto_test_util \
             --exclude embedded_jvm \
+            --exclude jni_native \
+            --exclude jni_rs \
+            --exclude sqlite_jdbc \
             --exclude spring_boot \
             --exclude ristretto_vm
 
@@ -642,6 +646,9 @@ jobs:
             --exclude ristretto_serialver \
             --exclude ristretto_test_util \
             --exclude embedded_jvm \
+            --exclude jni_native \
+            --exclude jni_rs \
+            --exclude sqlite_jdbc \
             --exclude spring_boot \
             --exclude ristretto_jit \
             --exclude ristretto_vm

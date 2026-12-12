@@ -61,3 +61,37 @@ isolated = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "Under JEP 472 --illegal-native-access=deny with --enable-native-access=ALL-UNNAMED on Java 25, loading and invoking a JNI library from an unnamed module succeeds."
+
+[[case]]
+id = "JNI.LINK.ONLOAD_EDGE_CASES"
+spec = ["jni_invocation", "jni_functions"]
+java = "$all"
+native_libs = ["jni_no_onload.c", "jni_ver_1_1.c", "jni_onload_thread.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Libraries without JNI_OnLoad default to JNI 1.1, JNI_OnLoad returning JNI_VERSION_1_1 succeeds (matching HotSpot), and JNI_OnLoad runs on the exact calling Java thread."
+
+[[case]]
+id = "JNI.LINK.NAMED_MODULE_NATIVE_ACCESS_DENY"
+spec = ["jep472"]
+java = "$jdk25"
+main_module = "jniapp.mod/app.Main"
+native_libs = ["jni_mod_access.c"]
+jvm_args = ["--illegal-native-access=deny"]
+isolated = true
+timeout_secs = 30
+evidence = ["modules/jniapp.mod/app/Main.java#main"]
+expect = "Under JEP 472 --illegal-native-access=deny on Java 25, a named application module on --module-path without --enable-native-access throws IllegalCallerException when loading a JNI library."
+
+[[case]]
+id = "JNI.LINK.NAMED_MODULE_NATIVE_ACCESS_ENABLED"
+spec = ["jep472"]
+java = "$jdk25"
+main_module = "jniapp.mod/app.Main"
+native_libs = ["jni_mod_access.c"]
+jvm_args = ["--illegal-native-access=deny", "--enable-native-access=jniapp.mod"]
+isolated = true
+timeout_secs = 30
+evidence = ["modules/jniapp.mod/app/Main.java#main"]
+expect = "Under JEP 472 --illegal-native-access=deny with --enable-native-access=jniapp.mod on Java 25, a named application module on --module-path loads and invokes a JNI library."

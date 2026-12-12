@@ -116,20 +116,41 @@ impl JniArg {
     }
 }
 
+/// Extracts the defining `ClassLoader` identity (`0` for bootstrap/null loader, object identity
+/// for a specific Java `ClassLoader` instance) for `class` so JNI symbol lookup honors `ClassLoader`
+/// isolation per JNI Specification §2 & §5 without failing open to wildcard lookup on mirror error.
+async fn defining_loader_id(thread: &Arc<Thread>, class: &Arc<Class>) -> Result<u64> {
+    let mirror = match class.object() {
+        Ok(Some(mirror)) => mirror,
+        _ => class.to_object(thread.as_ref()).await?,
+    };
+    let obj = mirror.as_object_ref()?;
+    match obj.value("classLoader")? {
+        Value::Object(Some(loader_gc)) => Ok(loader_gc.identity().to_i64().cast_unsigned()),
+        // Bootstrap loader (`null`).
+        _ => Ok(0),
+    }
+}
+
 /// Resolves a JNI native method function pointer (first checking `RegisterNatives`, then loaded
-/// dynamic and static native libraries using short and overloaded long JNI symbol names).
-pub(crate) fn resolve_jni_symbol(vm: &VM, class: &Arc<Class>, method: &Method) -> Option<usize> {
-    let class_ptr = Arc::as_ptr(class) as usize;
+/// dynamic and static native libraries scoped to `class`'s defining class loader using short and
+/// overloaded long JNI symbol names).
+pub(crate) fn resolve_jni_symbol(
+    vm: &VM,
+    class: &Arc<Class>,
+    method: &Method,
+    loader_id: Option<u64>,
+) -> Option<usize> {
     if let Some(fn_ptr) =
         vm.jni_runtime()
-            .find_registered_native(class_ptr, method.name(), method.descriptor())
+            .find_registered_native(class, method.name(), method.descriptor())
     {
         return Some(fn_ptr);
     }
 
     let libs = libraries(vm).ok()?;
     let candidates = candidate_symbol_names(class.name(), method.name(), method.descriptor());
-    let address = libs.find_any(&candidates)?;
+    let address = libs.find_any_for_loader(loader_id, &candidates)?;
     usize::try_from(address).ok()
 }
 
@@ -145,7 +166,8 @@ pub(crate) async fn invoke_jni_native_method(
     method: &Arc<Method>,
     parameters: &[Value],
 ) -> Result<Option<Value>> {
-    let Some(target_addr) = resolve_jni_symbol(vm, class, method) else {
+    let loader_id = Some(defining_loader_id(thread, class).await?);
+    let Some(target_addr) = resolve_jni_symbol(vm, class, method, loader_id) else {
         return Err(UnsatisfiedLinkError(
             [
                 "'",

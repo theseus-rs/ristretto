@@ -11,7 +11,7 @@ use crate::{Result, VM};
 use libc::{c_char, c_int, c_uchar, c_void};
 use libloading::Library;
 use parking_lot::{Condvar, Mutex};
-use ristretto_types::{JvmtiAgentKind, JvmtiAgentSpec};
+use ristretto_types::{JvmtiAgentKind, JvmtiAgentSpec, Thread as _};
 use std::ffi::{CStr, CString};
 use std::fmt::{self, Debug, Formatter};
 use std::path::PathBuf;
@@ -122,10 +122,11 @@ pub(crate) fn dispose_native_jvmti_env(env_addr: usize) {
         reason = "reclaiming C-ABI NativeJvmtiEnvBox allocated by create_native_jvmti_env"
     )]
     // SAFETY: `env_addr` came from `Box::into_raw` in `create_native_jvmti_env` and is freed once
-    // during VM shutdown.
+    // during VM shutdown or failed `Agent_OnLoad` rollback. Dispose the environment BEFORE
+    // asserting unique ownership via `Box::from_raw`.
     unsafe {
-        let env_box = Box::from_raw(env_ptr);
-        env_box.env.dispose();
+        (&*env_ptr).env.dispose();
+        drop(Box::from_raw(env_ptr));
     }
 }
 
@@ -294,6 +295,7 @@ impl LoadedNativeAgent {
         })?;
 
         let java_vm_ptr = vm.java_vm_ptr().cast::<c_void>();
+        let env_scope = vm.jni_runtime().begin_jvmti_agent_load_scope();
 
         let options_cstr = spec
             .options()
@@ -327,17 +329,17 @@ impl LoadedNativeAgent {
 
         let java_vm_addr = java_vm_ptr.expose_provenance();
         if status != 0 {
-            let agent = Self {
-                path: path.clone(),
-                library,
-                java_vm_ptr: java_vm_addr,
-            };
-            agent.unload();
+            // Per JVMTI spec, `Agent_OnUnload` MUST NOT be invoked when `Agent_OnLoad` fails.
+            // Dispose only the `jvmtiEnv`s allocated by this failed `Agent_OnLoad` BEFORE dropping
+            // `library` (`dlclose`), avoiding both UAF in `Agent_OnUnload` and dangling callbacks.
+            env_scope.rollback(vm.jni_runtime());
+            drop(library);
             return Err(ConfigurationError(format!(
                 "Native agent '{}' Agent_OnLoad failed with status {status}",
                 path.display()
             )));
         }
+        env_scope.commit();
 
         Ok(Self {
             path,
@@ -738,23 +740,57 @@ fn with_callback_jni_env(
         callback(null_mut(), null_mut());
         return;
     };
+    let runtime = vm.jni_runtime().clone();
     let thread = thread_id
         .and_then(|id| vm.try_thread_sync(id))
-        .or_else(|| vm.try_primordial_thread_sync());
+        .or_else(|| {
+            let id = thread_id?;
+            let vm_clone = Arc::clone(&vm);
+            ristretto_intrinsics::native_library::block_on_upcall(
+                runtime.tokio_handle.as_ref(),
+                async move { vm_clone.thread(id).await },
+            )
+        })
+        .or_else(|| vm.try_primordial_thread_sync())
+        .or_else(|| {
+            let vm_clone = Arc::clone(&vm);
+            ristretto_intrinsics::native_library::block_on_upcall(
+                runtime.tokio_handle.as_ref(),
+                async move { vm_clone.primordial_thread().await.ok() },
+            )
+        });
     let Some(thread) = thread else {
         callback(null_mut(), null_mut());
         return;
     };
-    let guard = vm.jni_runtime().enter_native_call(thread.clone());
+    let guard = runtime.enter_native_call(thread.clone());
     let jni_env_ptr = guard.env_ptr().cast::<c_void>();
     let jthread_ptr = if let Some(obj) = thread_object {
         guard.env_box().new_local_ref(obj).cast::<c_void>()
     } else if let Some(obj) = thread.try_java_object_sync() {
         guard.env_box().new_local_ref(&obj).cast::<c_void>()
     } else {
-        null_mut()
+        let mut obj = None;
+        thread.detach_gc_scope(&mut || {
+            let thread_clone = Arc::clone(&thread);
+            obj = Some(ristretto_intrinsics::native_library::block_on_upcall(
+                runtime.tokio_handle.as_ref(),
+                async move { thread_clone.java_object().await },
+            ));
+        });
+        obj.as_ref().map_or(null_mut(), |v| {
+            guard.env_box().new_local_ref(v).cast::<c_void>()
+        })
     };
-    callback(jni_env_ptr, jthread_ptr);
+    let mut callback = Some(callback);
+    thread.detach_gc_scope(&mut || {
+        if let Some(cb) = callback.take() {
+            cb(jni_env_ptr, jthread_ptr);
+        }
+    });
+    // Clear any pending exception left by the JVMTI callback so dropping a reused frame restores
+    // any outer JNI call's saved exception cleanly instead of leaking the callback's exception.
+    let _ = guard.env_box().take_pending_exception();
     drop(guard);
 }
 
@@ -1258,5 +1294,33 @@ mod tests {
             assert_eq!(monitor.exit(), JvmtiError::NotMonitorOwner);
             assert!(notified, "notifying thread entered during the wait");
         });
+    }
+
+    #[tokio::test]
+    async fn callback_jni_env_resolves_fallback_thread_and_dead_vm() -> crate::Result<()> {
+        use super::with_callback_jni_env;
+        use crate::{ConfigurationBuilder, VM};
+        use std::sync::{Arc, Weak};
+
+        // Dead VM passes null JNIEnv* and null jthread.
+        let mut called_dead = false;
+        with_callback_jni_env(&Weak::new(), None, None, |env, jthread| {
+            assert!(env.is_null());
+            assert!(jthread.is_null());
+            called_dead = true;
+        });
+        assert!(called_dead);
+
+        // Live VM with unknown thread ID falls back through `vm.thread(id).await` to primordial thread.
+        let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+        let _primordial = vm.primordial_thread().await?;
+        let mut called_live = false;
+        with_callback_jni_env(&Arc::downgrade(&vm), Some(999_999), None, |env, jthread| {
+            assert!(!env.is_null());
+            assert!(!jthread.is_null());
+            called_live = true;
+        });
+        assert!(called_live);
+        Ok(())
     }
 }

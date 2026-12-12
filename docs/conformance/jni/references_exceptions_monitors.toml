@@ -57,3 +57,13 @@ isolated = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "IsVirtualThread (JNI 21+) distinguishes virtual threads from platform threads, non-Thread objects, and null."
+
+[[case]]
+id = "JNI.RT.CONCURRENT_NATIVE_THREADS"
+spec = ["jni_invocation", "jni_functions"]
+java = "$all"
+native_libs = ["jni_mt.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Concurrent native OS threads safely attach with ThreadGroup and null contextClassLoader (matching HotSpot), use GlobalRef/WeakGlobalRef/FindClass/GetPrimitiveArrayCritical, and DetachCurrentThread releases held monitors and marks threads terminated."

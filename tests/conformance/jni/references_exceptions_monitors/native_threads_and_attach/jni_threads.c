@@ -33,6 +33,11 @@ static void run_job(ThreadJob *job) {
     jmethodID mid = (*env)->GetStaticMethodID(
         env, job->test_cls, "describeCurrentThread", "()Ljava/lang/String;"
     );
+    if (mid == NULL) {
+        strcpy(job->result, "MID_NULL");
+        (*job->vm)->DetachCurrentThread(job->vm);
+        return;
+    }
     jstring desc = (jstring)(*env)->CallStaticObjectMethod(env, job->test_cls, mid);
     if (desc != NULL) {
         const char *utf = (*env)->GetStringUTFChars(env, desc, NULL);
@@ -71,19 +76,25 @@ JNIEXPORT jstring JNICALL Java_Test_runOnNativeOsThread(
     job.test_cls = (jclass)(*env)->NewGlobalRef(env, cls);
     job.as_daemon = asDaemon;
     const char *nameUtf = (*env)->GetStringUTFChars(env, threadName, NULL);
-    strncpy(job.name, nameUtf, sizeof(job.name) - 1);
-    (*env)->ReleaseStringUTFChars(env, threadName, nameUtf);
+    if (nameUtf != NULL) {
+        strncpy(job.name, nameUtf, sizeof(job.name) - 1);
+        (*env)->ReleaseStringUTFChars(env, threadName, nameUtf);
+    }
 
 #ifdef _WIN32
     HANDLE th = CreateThread(NULL, 0, win_thread_main, &job, 0, NULL);
     if (th != NULL) {
         WaitForSingleObject(th, INFINITE);
         CloseHandle(th);
+    } else {
+        strcpy(job.result, "THREAD_CREATE_FAILED");
     }
 #else
     pthread_t th;
     if (pthread_create(&th, NULL, posix_thread_main, &job) == 0) {
         pthread_join(th, NULL);
+    } else {
+        strcpy(job.result, "THREAD_CREATE_FAILED");
     }
 #endif
 

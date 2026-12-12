@@ -67,7 +67,7 @@ pub mod fuzz {
     /// Computes the Modified UTF-8 byte length for a slice of UTF-16 code units.
     #[must_use]
     pub fn mutf8_byte_len(units: &[u16]) -> usize {
-        super::env::strings::mutf8_byte_len(units)
+        usize::try_from(super::env::strings::mutf8_byte_len(units)).unwrap_or(usize::MAX)
     }
 
     /// Escapes a JNI identifier component according to the JNI Specification.

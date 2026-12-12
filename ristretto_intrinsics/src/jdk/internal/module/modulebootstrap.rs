@@ -2,7 +2,8 @@ use ristretto_classfile::JAVA_17;
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classfile::attributes::RequiresFlags;
 use ristretto_classloader::module::{
-    Exports, ModuleDescriptor, Opens, Provides, Requires, ResolvedConfiguration, ResolvedModule,
+    Exports, ModuleDescriptor, ModuleSource, Opens, Provides, Requires, ResolvedConfiguration,
+    ResolvedModule,
 };
 use ristretto_classloader::{Class, Object, Reference, Value};
 use ristretto_macros::intrinsic_method;
@@ -151,26 +152,70 @@ async fn create_populated_layer<T: Thread + 'static>(
     // Update primitive class modules to point to java.base
     update_primitive_class_modules(thread, &module_map).await;
     update_loaded_class_modules(thread, &module_map).await;
-    apply_enable_native_access(thread, &module_class, &module_map);
+    apply_enable_native_access(thread, resolved_config, &module_class, &module_map);
 
     debug!("Boot layer created with {} modules", resolved_config.len());
 
     Ok(layer_value)
 }
 
+/// `OpenJDK` 24/25 `jdk.internal.module.ModuleLoaderMap.nativeAccessModules()` allowlist.
+fn is_default_native_access_system_module(name: &str, java_major: u16) -> bool {
+    if java_major < 24 {
+        // On JDK 17-23, `java.base` and the incubating FFM module `jdk.incubator.foreign`
+        // perform restricted native operations during internal initialization.
+        return matches!(name, "java.base" | "jdk.incubator.foreign");
+    }
+    matches!(
+        name,
+        "java.base"
+            | "java.desktop"
+            | "java.instrument"
+            | "java.management"
+            | "java.prefs"
+            | "java.rmi"
+            | "java.security.jgss"
+            | "java.smartcardio"
+            | "jdk.accessibility"
+            | "jdk.attach"
+            | "jdk.compiler"
+            | "jdk.crypto.cryptoki"
+            | "jdk.crypto.mscapi"
+            | "jdk.hotspot.agent"
+            | "jdk.internal.le"
+            | "jdk.internal.vm.ci"
+            | "jdk.jdi"
+            | "jdk.jfr"
+            | "jdk.jpackage"
+            | "jdk.management"
+            | "jdk.management.agent"
+            | "jdk.net"
+            | "jdk.sctp"
+            | "jdk.security.auth"
+    )
+}
+
 /// Applies `--enable-native-access` / `jdk.module.enable.native.access.*` and boot-module
 /// native access grants on `java.lang.Module` (JDK 17+).
 fn apply_enable_native_access<T: Thread + 'static>(
     thread: &Arc<T>,
+    resolved_config: &ResolvedConfiguration,
     module_class: &Arc<Class>,
     module_map: &HashMap<String, Value>,
 ) {
     let Ok(vm) = thread.vm() else {
         return;
     };
-    // Boot-loaded modules (`loader == null`) have native access enabled by default in OpenJDK.
-    for module_value in module_map.values() {
-        if let Ok(mut module_obj) = module_value.as_object_mut() {
+    let java_major = vm.java_major_version();
+    // Grant default native access ONLY to OpenJDK's allowlisted `ModuleSource::System` modules
+    // (never `ModuleSource::Upgrade`, which contains user-supplied `--upgrade-module-path` JARs,
+    // and never non-native JDK modules such as `java.logging` / `java.sql` / `java.xml`).
+    for rm in resolved_config.modules() {
+        if matches!(rm.reference().source(), ModuleSource::System)
+            && is_default_native_access_system_module(rm.name(), java_major)
+            && let Some(module_value) = module_map.get(rm.name())
+            && let Ok(mut module_obj) = module_value.as_object_mut()
+        {
             let _ = module_obj.set_value("enableNativeAccess", Value::from(true));
         }
     }
@@ -183,22 +228,12 @@ fn apply_enable_native_access<T: Thread + 'static>(
             }
         }
     }
-    let runtime_args = vm.runtime_arguments();
-    let mut idx = 0;
-    while let Some(arg) = runtime_args.get(idx) {
-        if let Some(spec) = arg.strip_prefix("--enable-native-access=") {
-            for name in spec.split(',').filter(|s| !s.is_empty()) {
-                targets.push(name.to_string());
-            }
-        } else if arg == "--enable-native-access"
-            && let Some(spec) = runtime_args.get(idx + 1)
-        {
-            for name in spec.split(',').filter(|s| !s.is_empty()) {
-                targets.push(name.to_string());
-            }
-            idx += 1;
+    let (_, enable_specs) =
+        crate::properties::parse_native_access_runtime_args(vm.runtime_arguments());
+    for spec in enable_specs {
+        for name in spec.split(',').filter(|s| !s.is_empty()) {
+            targets.push(name.to_string());
         }
-        idx += 1;
     }
 
     if !targets.is_empty() {
@@ -1979,5 +2014,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_default_native_access_system_module_allowlist() {
+        assert!(is_default_native_access_system_module("java.base", 25));
+        assert!(is_default_native_access_system_module("java.desktop", 25));
+        assert!(is_default_native_access_system_module("jdk.net", 25));
+        assert!(!is_default_native_access_system_module("java.logging", 25));
+        assert!(!is_default_native_access_system_module("java.sql", 25));
+        assert!(!is_default_native_access_system_module("java.xml", 25));
+        assert!(!is_default_native_access_system_module("java.net.http", 25));
+        assert!(!is_default_native_access_system_module(
+            "jdk.httpserver",
+            25
+        ));
+
+        assert!(is_default_native_access_system_module("java.base", 21));
+        assert!(is_default_native_access_system_module(
+            "jdk.incubator.foreign",
+            17
+        ));
+        assert!(!is_default_native_access_system_module(
+            "jdk.incubator.foreign",
+            25
+        ));
+        assert!(!is_default_native_access_system_module("java.desktop", 21));
+        assert!(!is_default_native_access_system_module("jdk.net", 21));
     }
 }

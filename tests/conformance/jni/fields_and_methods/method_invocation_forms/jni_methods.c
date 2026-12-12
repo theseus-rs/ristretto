@@ -124,7 +124,7 @@ JNIEXPORT jstring JNICALL Java_Test_testVirtualForms(JNIEnv *env, jclass cls, jo
     (*env)->CallVoidMethod(env, target, mV, (jint)1);
 
     /* V form */
-    (void)call_obj_v(env, target, mObj, (jint)2);
+    jstring rObjV = (jstring)call_obj_v(env, target, mObj, (jint)2);
     rZ = (jboolean)(rZ && call_z_v(env, target, mZ, JNI_TRUE));
     rB = (jbyte)(rB + call_b_v(env, target, mB, (jint)5));
     rC = call_c_v(env, target, mC, (jint)rC);
@@ -136,7 +136,7 @@ JNIEXPORT jstring JNICALL Java_Test_testVirtualForms(JNIEnv *env, jclass cls, jo
     call_v_v(env, target, mV, (jint)2);
 
     /* A form */
-    a.i = 3; (void)(*env)->CallObjectMethodA(env, target, mObj, &a);
+    a.i = 3; jstring rObjA = (jstring)(*env)->CallObjectMethodA(env, target, mObj, &a);
     a.z = JNI_TRUE; rZ = (jboolean)(rZ && (*env)->CallBooleanMethodA(env, target, mZ, &a));
     a.b = 5; rB = (jbyte)(rB + (*env)->CallByteMethodA(env, target, mB, &a));
     a.c = rC; rC = (*env)->CallCharMethodA(env, target, mC, &a);
@@ -147,10 +147,15 @@ JNIEXPORT jstring JNICALL Java_Test_testVirtualForms(JNIEnv *env, jclass cls, jo
     a.d = 2.0; rD += (*env)->CallDoubleMethodA(env, target, mD, &a);
     a.i = 3; (*env)->CallVoidMethodA(env, target, mV, &a);
 
-    const char *sObj = (*env)->GetStringUTFChars(env, rObj, NULL);
-    snprintf(buf, sizeof(buf), "%s,%d,%d,%c,%d,%d,%lld,%.1f,%.1f",
-        sObj, (int)rZ, (int)rB, (char)rC, (int)rS, (int)rI, (long long)rJ, (double)rF, (double)rD);
-    (*env)->ReleaseStringUTFChars(env, rObj, sObj);
+    const char *sObj = rObj != NULL ? (*env)->GetStringUTFChars(env, rObj, NULL) : NULL;
+    const char *sObjV = rObjV != NULL ? (*env)->GetStringUTFChars(env, rObjV, NULL) : NULL;
+    const char *sObjA = rObjA != NULL ? (*env)->GetStringUTFChars(env, rObjA, NULL) : NULL;
+    snprintf(buf, sizeof(buf), "%s/%s/%s,%d,%d,%c,%d,%d,%lld,%.1f,%.1f",
+        sObj ? sObj : "null", sObjV ? sObjV : "null", sObjA ? sObjA : "null",
+        (int)rZ, (int)rB, (char)rC, (int)rS, (int)rI, (long long)rJ, (double)rF, (double)rD);
+    if (sObj != NULL) (*env)->ReleaseStringUTFChars(env, rObj, sObj);
+    if (sObjV != NULL) (*env)->ReleaseStringUTFChars(env, rObjV, sObjV);
+    if (sObjA != NULL) (*env)->ReleaseStringUTFChars(env, rObjA, sObjA);
     return (*env)->NewStringUTF(env, buf);
 }
 
@@ -180,7 +185,7 @@ JNIEXPORT jstring JNICALL Java_Test_testNonvirtualForms(JNIEnv *env, jclass cls,
     jdouble rD = (*env)->CallNonvirtualDoubleMethod(env, target, baseCls, mD, 2.0);
     (*env)->CallNonvirtualVoidMethod(env, target, baseCls, mV, (jint)1);
 
-    (void)call_nv_obj_v(env, target, baseCls, mObj, (jint)2);
+    jstring rObjV = (jstring)call_nv_obj_v(env, target, baseCls, mObj, (jint)2);
     rZ = (jboolean)(rZ && call_nv_z_v(env, target, baseCls, mZ, JNI_FALSE));
     rB = (jbyte)(rB + call_nv_b_v(env, target, baseCls, mB, (jint)5));
     rC = call_nv_c_v(env, target, baseCls, mC, (jint)rC);
@@ -191,7 +196,7 @@ JNIEXPORT jstring JNICALL Java_Test_testNonvirtualForms(JNIEnv *env, jclass cls,
     rD += call_nv_d_v(env, target, baseCls, mD, 2.0);
     call_nv_v_v(env, target, baseCls, mV, (jint)2);
 
-    a.i = 3; (void)(*env)->CallNonvirtualObjectMethodA(env, target, baseCls, mObj, &a);
+    a.i = 3; jstring rObjA = (jstring)(*env)->CallNonvirtualObjectMethodA(env, target, baseCls, mObj, &a);
     a.z = JNI_FALSE; rZ = (jboolean)(rZ && (*env)->CallNonvirtualBooleanMethodA(env, target, baseCls, mZ, &a));
     a.b = 5; rB = (jbyte)(rB + (*env)->CallNonvirtualByteMethodA(env, target, baseCls, mB, &a));
     a.c = rC; rC = (*env)->CallNonvirtualCharMethodA(env, target, baseCls, mC, &a);
@@ -202,10 +207,15 @@ JNIEXPORT jstring JNICALL Java_Test_testNonvirtualForms(JNIEnv *env, jclass cls,
     a.d = 2.0; rD += (*env)->CallNonvirtualDoubleMethodA(env, target, baseCls, mD, &a);
     a.i = 3; (*env)->CallNonvirtualVoidMethodA(env, target, baseCls, mV, &a);
 
-    const char *sObj = (*env)->GetStringUTFChars(env, rObj, NULL);
-    snprintf(buf, sizeof(buf), "%s,%d,%d,%c,%d,%d,%lld,%.1f,%.1f",
-        sObj, (int)rZ, (int)rB, (char)rC, (int)rS, (int)rI, (long long)rJ, (double)rF, (double)rD);
-    (*env)->ReleaseStringUTFChars(env, rObj, sObj);
+    const char *sObj = rObj != NULL ? (*env)->GetStringUTFChars(env, rObj, NULL) : NULL;
+    const char *sObjV = rObjV != NULL ? (*env)->GetStringUTFChars(env, rObjV, NULL) : NULL;
+    const char *sObjA = rObjA != NULL ? (*env)->GetStringUTFChars(env, rObjA, NULL) : NULL;
+    snprintf(buf, sizeof(buf), "%s/%s/%s,%d,%d,%c,%d,%d,%lld,%.1f,%.1f",
+        sObj ? sObj : "null", sObjV ? sObjV : "null", sObjA ? sObjA : "null",
+        (int)rZ, (int)rB, (char)rC, (int)rS, (int)rI, (long long)rJ, (double)rF, (double)rD);
+    if (sObj != NULL) (*env)->ReleaseStringUTFChars(env, rObj, sObj);
+    if (sObjV != NULL) (*env)->ReleaseStringUTFChars(env, rObjV, sObjV);
+    if (sObjA != NULL) (*env)->ReleaseStringUTFChars(env, rObjA, sObjA);
     return (*env)->NewStringUTF(env, buf);
 }
 
@@ -235,7 +245,7 @@ JNIEXPORT jstring JNICALL Java_Test_testStaticForms(JNIEnv *env, jclass cls, jcl
     jdouble rD = (*env)->CallStaticDoubleMethod(env, subCls, sD, 2.5);
     (*env)->CallStaticVoidMethod(env, subCls, sV, (jint)4);
 
-    (void)call_st_obj_v(env, subCls, sObj, (jint)6);
+    jstring rObjV = (jstring)call_st_obj_v(env, subCls, sObj, (jint)6);
     rZ = (jboolean)(rZ && call_st_z_v(env, subCls, sZ, JNI_FALSE));
     rB = (jbyte)(rB + call_st_b_v(env, subCls, sB, (jint)10));
     rC = call_st_c_v(env, subCls, sC, (jint)rC);
@@ -246,7 +256,7 @@ JNIEXPORT jstring JNICALL Java_Test_testStaticForms(JNIEnv *env, jclass cls, jcl
     rD += call_st_d_v(env, subCls, sD, 2.5);
     call_st_v_v(env, subCls, sV, (jint)5);
 
-    a.i = 7; (void)(*env)->CallStaticObjectMethodA(env, subCls, sObj, &a);
+    a.i = 7; jstring rObjA = (jstring)(*env)->CallStaticObjectMethodA(env, subCls, sObj, &a);
     a.z = JNI_FALSE; rZ = (jboolean)(rZ && (*env)->CallStaticBooleanMethodA(env, subCls, sZ, &a));
     a.b = 10; rB = (jbyte)(rB + (*env)->CallStaticByteMethodA(env, subCls, sB, &a));
     a.c = rC; rC = (*env)->CallStaticCharMethodA(env, subCls, sC, &a);
@@ -257,10 +267,15 @@ JNIEXPORT jstring JNICALL Java_Test_testStaticForms(JNIEnv *env, jclass cls, jcl
     a.d = 2.5; rD += (*env)->CallStaticDoubleMethodA(env, subCls, sD, &a);
     a.i = 6; (*env)->CallStaticVoidMethodA(env, subCls, sV, &a);
 
-    const char *str = (*env)->GetStringUTFChars(env, rObj, NULL);
-    snprintf(buf, sizeof(buf), "%s,%d,%d,%c,%d,%d,%lld,%.1f,%.1f",
-        str, (int)rZ, (int)rB, (char)rC, (int)rS, (int)rI, (long long)rJ, (double)rF, (double)rD);
-    (*env)->ReleaseStringUTFChars(env, rObj, str);
+    const char *str = rObj != NULL ? (*env)->GetStringUTFChars(env, rObj, NULL) : NULL;
+    const char *strV = rObjV != NULL ? (*env)->GetStringUTFChars(env, rObjV, NULL) : NULL;
+    const char *strA = rObjA != NULL ? (*env)->GetStringUTFChars(env, rObjA, NULL) : NULL;
+    snprintf(buf, sizeof(buf), "%s/%s/%s,%d,%d,%c,%d,%d,%lld,%.1f,%.1f",
+        str ? str : "null", strV ? strV : "null", strA ? strA : "null",
+        (int)rZ, (int)rB, (char)rC, (int)rS, (int)rI, (long long)rJ, (double)rF, (double)rD);
+    if (str != NULL) (*env)->ReleaseStringUTFChars(env, rObj, str);
+    if (strV != NULL) (*env)->ReleaseStringUTFChars(env, rObjV, strV);
+    if (strA != NULL) (*env)->ReleaseStringUTFChars(env, rObjA, strA);
     return (*env)->NewStringUTF(env, buf);
 }
 
