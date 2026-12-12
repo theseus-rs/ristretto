@@ -152,13 +152,15 @@ impl Deref for StaticFieldReadGuard<'_> {
     }
 }
 
-/// Write guard returned by [`StaticFieldStorage::write`]; mirrors writes to `raw` on drop.
+/// Write guard returned by [`StaticFieldStorage::write`]; mirrors writes to `raw` on drop
+/// while retaining the previous reference root until after `raw` has been updated.
 #[derive(Debug)]
 pub struct StaticFieldWriteGuard<'a> {
     raw: &'a AtomicU64,
     kind: FlatFieldKind,
     weak_refs: bool,
     guard: RwLockWriteGuard<'a, StaticFieldCell>,
+    _old_root: Value,
 }
 
 impl Deref for StaticFieldWriteGuard<'_> {
@@ -180,8 +182,11 @@ impl DerefMut for StaticFieldWriteGuard<'_> {
 impl Drop for StaticFieldWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
+        // Publish the updated value to `self.raw` with `SeqCst` BEFORE `self.old_root` drops
+        // (unrooting the prior `GcObject` with SATB barrier), preventing any concurrent
+        // lock-free JIT `getstatic` from observing a dangling or unmarked pointer.
         self.raw
-            .store(encode_static_raw(&self.guard.strong), Ordering::Release);
+            .store(encode_static_raw(&self.guard.strong), Ordering::SeqCst);
         if self.weak_refs && self.kind == FlatFieldKind::Reference {
             if let Some(old_weak) = self.guard.weak.take() {
                 old_weak.shade_for_satb();
@@ -229,6 +234,381 @@ impl StaticFieldStorage {
         }
     }
 
+    /// Reads the current static field value with the specified memory [`Ordering`].
+    ///
+    /// Primitive static fields load directly from `self.raw` without locking. Reference static
+    /// fields emit a `SeqCst` fence prior to reading when `Ordering::SeqCst` is requested so
+    /// Dekker / Store-Buffering holds across `static volatile` fields.
+    ///
+    /// # Errors
+    /// Returns a lock poison error if the backing reference lock was poisoned.
+    #[inline]
+    pub fn load_ordered(&self, ordering: Ordering) -> Result<Value> {
+        let load_ord = match ordering {
+            Ordering::SeqCst => Ordering::SeqCst,
+            Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+            _ => Ordering::Relaxed,
+        };
+        if self.kind != FlatFieldKind::Reference {
+            let bits = self.raw.load(load_ord);
+            return Ok(decode_static_primitive(self.kind, bits));
+        }
+        if matches!(load_ord, Ordering::SeqCst) {
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+        if self.weak_refs {
+            let weak = self
+                .value
+                .read()
+                .map_err(|error| PoisonedLock(error.to_string()))?
+                .weak
+                .clone();
+            return Ok(Value::Object(weak.and_then(|w| w.upgrade())));
+        }
+        let guard = self
+            .value
+            .read()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        Ok(guard.strong.clone())
+    }
+
+    /// Writes `value` into this static field with the specified memory [`Ordering`].
+    ///
+    /// Primitive static fields store directly to `self.raw` without locking. Reference static
+    /// fields update `self.raw` with `Ordering::SeqCst` while holding the backing write lock and
+    /// keep the overwritten `GcObject` rooted until AFTER `self.raw` has been published, then drop
+    /// it outside the lock so `GcObject::drop` runs the GC SATB pre-write barrier before unrooting.
+    ///
+    /// # Errors
+    /// Returns a lock poison error if the backing reference lock was poisoned.
+    #[inline]
+    pub fn store_ordered(&self, value: Value, ordering: Ordering) -> Result<()> {
+        let store_ord = match ordering {
+            Ordering::SeqCst => Ordering::SeqCst,
+            Ordering::Release | Ordering::AcqRel => Ordering::Release,
+            _ => Ordering::Relaxed,
+        };
+        if self.kind != FlatFieldKind::Reference {
+            self.raw.store(encode_static_raw(&value), store_ord);
+            return Ok(());
+        }
+        let new_raw = encode_static_raw(&value);
+        if self.weak_refs {
+            let new_weak = match &value {
+                Value::Object(Some(obj)) => Some(obj.downgrade()),
+                _ => None,
+            };
+            {
+                let mut guard = self
+                    .value
+                    .write()
+                    .map_err(|error| PoisonedLock(error.to_string()))?;
+                if let Some(old_weak) = guard.weak.take() {
+                    old_weak.shade_for_satb();
+                }
+                guard.weak = new_weak;
+                guard.strong = Value::Object(None);
+                self.raw.store(new_raw, Ordering::SeqCst);
+            }
+            drop(value);
+            return Ok(());
+        }
+        let old = {
+            let mut guard = self
+                .value
+                .write()
+                .map_err(|error| PoisonedLock(error.to_string()))?;
+            let old = std::mem::replace(&mut guard.strong, value);
+            // Publish `new_raw` with `SeqCst` BEFORE releasing the lock and BEFORE dropping `old`
+            // so lock-free JIT `getstatic` readers never observe an unrooted pointer and Dekker
+            // StoreLoad ordering holds for `static volatile` references.
+            self.raw.store(new_raw, Ordering::SeqCst);
+            old
+        };
+        drop(old);
+        Ok(())
+    }
+
+    /// Performs an atomic compare-and-exchange on this static field with `Ordering::SeqCst`.
+    ///
+    /// Primitive static fields execute lock-free hardware CAS directly on `self.raw` so `Unsafe`
+    /// and `VarHandle` CAS synchronize seamlessly with lock-free JIT `putstatic`/`getstatic`.
+    /// Reference static fields update `self.raw` with `Ordering::SeqCst` before releasing the lock
+    /// and return the overwritten rooted `Value` as the witness.
+    ///
+    /// # Errors
+    /// Returns an error if `replacement` has an incompatible type or the reference lock is poisoned.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines,
+        reason = "handles lock-free hardware CAS across all 8 primitive static kinds plus references"
+    )]
+    pub fn compare_exchange(&self, expected: &Value, replacement: Value) -> Result<(Value, bool)> {
+        if self.kind != FlatFieldKind::Reference {
+            let (exp_bits, rep_bits) = match self.kind {
+                FlatFieldKind::Boolean => {
+                    let new_val = i32::from((replacement.as_i32()? & 1) != 0);
+                    let Value::Int(exp_i32) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    if exp_i32 != 0 && exp_i32 != 1 {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    }
+                    (i64::from(exp_i32) as u64, i64::from(new_val) as u64)
+                }
+                FlatFieldKind::Byte => {
+                    let new_val = replacement.as_i32()? as i8;
+                    let Value::Int(exp_i32) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    let Ok(exp_val) = i8::try_from(exp_i32) else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    (i64::from(exp_val) as u64, i64::from(new_val) as u64)
+                }
+                FlatFieldKind::Char => {
+                    let new_val = replacement.as_i32()? as u16;
+                    let Value::Int(exp_i32) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    let Ok(exp_val) = u16::try_from(exp_i32) else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    (u64::from(exp_val), u64::from(new_val))
+                }
+                FlatFieldKind::Short => {
+                    let new_val = replacement.as_i32()? as i16;
+                    let Value::Int(exp_i32) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    let Ok(exp_val) = i16::try_from(exp_i32) else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    (i64::from(exp_val) as u64, i64::from(new_val) as u64)
+                }
+                FlatFieldKind::Int => {
+                    let new_val = replacement.as_i32()?;
+                    let Value::Int(exp_val) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    (i64::from(exp_val) as u64, i64::from(new_val) as u64)
+                }
+                FlatFieldKind::Float => {
+                    let new_bits = u64::from(replacement.as_f32()?.to_bits());
+                    let Value::Float(exp_val) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    (u64::from(exp_val.to_bits()), new_bits)
+                }
+                FlatFieldKind::Long => {
+                    let new_val = replacement.as_i64()?;
+                    let Value::Long(exp_val) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    (exp_val as u64, new_val as u64)
+                }
+                FlatFieldKind::Double => {
+                    let new_bits = replacement.as_f64()?.to_bits();
+                    let Value::Double(exp_val) = *expected else {
+                        let cur =
+                            decode_static_primitive(self.kind, self.raw.load(Ordering::SeqCst));
+                        return Ok((cur, false));
+                    };
+                    (exp_val.to_bits(), new_bits)
+                }
+                FlatFieldKind::Reference => {
+                    return Err(crate::Error::InvalidValueType(
+                        "Unexpected reference kind in primitive static CAS".to_owned(),
+                    ));
+                }
+            };
+            return match self.raw.compare_exchange(
+                exp_bits,
+                rep_bits,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(old) => Ok((decode_static_primitive(self.kind, old), true)),
+                Err(old) => Ok((decode_static_primitive(self.kind, old), false)),
+            };
+        }
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.weak_refs {
+            loop {
+                let weak_snapshot = self
+                    .value
+                    .read()
+                    .map_err(|error| PoisonedLock(error.to_string()))?
+                    .weak
+                    .clone();
+                let prev_hdr = weak_snapshot
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw);
+                let upgraded = weak_snapshot.as_ref().and_then(GcObjectWeak::upgrade);
+                let mut guard = self
+                    .value
+                    .write()
+                    .map_err(|error| PoisonedLock(error.to_string()))?;
+                let cur_hdr = guard
+                    .weak
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), GcObjectWeak::target_header_raw);
+                if cur_hdr != prev_hdr {
+                    drop(guard);
+                    continue;
+                }
+                let current = Value::Object(upgraded);
+                let matches = match (&current, expected) {
+                    (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
+                    (Value::Object(None), Value::Object(None)) => true,
+                    _ => false,
+                };
+                if !matches {
+                    drop(guard);
+                    return Ok((current, false));
+                }
+                let new_raw = encode_static_raw(&replacement);
+                if let Some(old_weak) = guard.weak.take() {
+                    old_weak.shade_for_satb();
+                }
+                guard.weak = match &replacement {
+                    Value::Object(Some(obj)) => Some(obj.downgrade()),
+                    _ => None,
+                };
+                guard.strong = Value::Object(None);
+                self.raw.store(new_raw, Ordering::SeqCst);
+                drop(guard);
+                drop(replacement);
+                return Ok((current, true));
+            }
+        }
+        let mut guard = self
+            .value
+            .write()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        let matches = match (&guard.strong, expected) {
+            (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
+            (Value::Object(None), Value::Object(None)) => true,
+            _ => false,
+        };
+        if !matches {
+            let current = guard.strong.clone();
+            drop(guard);
+            return Ok((current, false));
+        }
+        let new_raw = encode_static_raw(&replacement);
+        let old = std::mem::replace(&mut guard.strong, replacement);
+        self.raw.store(new_raw, Ordering::SeqCst);
+        drop(guard);
+        Ok((old, true))
+    }
+
+    /// Lock-free hardware atomic CAS on a static `boolean`/`byte`/`char`/`short`/`int`/`float`
+    /// field with bitmask `mask` (for `Unsafe.compareAndExchange{Byte,Short,Int}`).
+    ///
+    /// # Errors
+    /// Returns an error if this static field is not an integer/float/subword kind.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "subword atomic CAS bit reinterpretation on 64-bit static cell"
+    )]
+    pub fn compare_exchange_int_masked(&self, expected: i32, new: i32, mask: i32) -> Result<i32> {
+        if !matches!(
+            self.kind,
+            FlatFieldKind::Boolean
+                | FlatFieldKind::Byte
+                | FlatFieldKind::Char
+                | FlatFieldKind::Short
+                | FlatFieldKind::Int
+                | FlatFieldKind::Float
+        ) {
+            return Err(crate::Error::InvalidValueType(format!(
+                "Invalid integer atomic static field kind {:?}",
+                self.kind
+            )));
+        }
+        let mut cur = self.raw.load(Ordering::SeqCst);
+        loop {
+            let cur_i32 = cur as i32;
+            if (cur_i32 & mask) != (expected & mask) {
+                return Ok(cur_i32);
+            }
+            let next_i32 = (cur_i32 & !mask) | (new & mask);
+            let next_bits = match self.kind {
+                FlatFieldKind::Boolean => u64::from((next_i32 & 1) != 0),
+                FlatFieldKind::Byte => i64::from(next_i32 as i8) as u64,
+                FlatFieldKind::Char => u64::from(next_i32 as u16),
+                FlatFieldKind::Short => i64::from(next_i32 as i16) as u64,
+                FlatFieldKind::Int => i64::from(next_i32) as u64,
+                FlatFieldKind::Float => u64::from(next_i32 as u32),
+                _ => {
+                    return Err(crate::Error::InvalidValueType(format!(
+                        "Invalid integer atomic static field kind {:?}",
+                        self.kind
+                    )));
+                }
+            };
+            match self
+                .raw
+                .compare_exchange_weak(cur, next_bits, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Ok(cur_i32),
+                Err(obs) => cur = obs,
+            }
+        }
+    }
+
+    /// Lock-free hardware atomic CAS on a static `long` or `double` field (for
+    /// `Unsafe.compareAndExchangeLong`).
+    ///
+    /// # Errors
+    /// Returns an error if this static field is not `Long` or `Double`.
+    #[expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        reason = "two's-complement bit preservation for 64-bit static CAS"
+    )]
+    pub fn compare_exchange_long(&self, expected: i64, new: i64) -> Result<i64> {
+        if !matches!(self.kind, FlatFieldKind::Long | FlatFieldKind::Double) {
+            return Err(crate::Error::InvalidValueType(format!(
+                "Expected long/double static field, found {:?}",
+                self.kind
+            )));
+        }
+        match self.raw.compare_exchange(
+            expected as u64,
+            new as u64,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(old) | Err(old) => Ok(old as i64),
+        }
+    }
+
     /// Reads the current static field value (lock-free for primitives).
     ///
     /// # Errors
@@ -265,7 +645,8 @@ impl StaticFieldStorage {
         }
     }
 
-    /// Acquires exclusive mutable access to the static field, syncing the raw mirror on drop.
+    /// Acquires exclusive mutable access to the static field, syncing the raw mirror on drop
+    /// while retaining the previous reference root until after `raw` is updated.
     ///
     /// # Errors
     /// Returns a lock poison error if the backing lock was poisoned.
@@ -293,12 +674,14 @@ impl StaticFieldStorage {
                     drop(guard);
                     continue;
                 }
+                let old_root = Value::Object(upgraded.clone());
                 guard.strong = Value::Object(upgraded);
                 let write_guard = StaticFieldWriteGuard {
                     raw: &self.raw,
                     kind: self.kind,
                     weak_refs: self.weak_refs,
                     guard,
+                    _old_root: old_root,
                 };
                 return if poisoned {
                     Err(std::sync::PoisonError::new(write_guard))
@@ -309,28 +692,36 @@ impl StaticFieldStorage {
         }
         match self.value.write() {
             Ok(mut guard) => {
-                if self.kind != FlatFieldKind::Reference {
+                let old_root = if self.kind == FlatFieldKind::Reference {
+                    guard.strong.clone()
+                } else {
                     guard.strong =
                         decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
-                }
+                    Value::Unused
+                };
                 Ok(StaticFieldWriteGuard {
                     raw: &self.raw,
                     kind: self.kind,
                     weak_refs: self.weak_refs,
                     guard,
+                    _old_root: old_root,
                 })
             }
             Err(e) => {
                 let mut guard = e.into_inner();
-                if self.kind != FlatFieldKind::Reference {
+                let old_root = if self.kind == FlatFieldKind::Reference {
+                    guard.strong.clone()
+                } else {
                     guard.strong =
                         decode_static_primitive(self.kind, self.raw.load(Ordering::Acquire));
-                }
+                    Value::Unused
+                };
                 Err(std::sync::PoisonError::new(StaticFieldWriteGuard {
                     raw: &self.raw,
                     kind: self.kind,
                     weak_refs: self.weak_refs,
                     guard,
+                    _old_root: old_root,
                 }))
             }
         }
@@ -939,7 +1330,7 @@ mod tests {
             *weak_cell
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?,
-            Value::Object(Some(obj1))
+            Value::Object(Some(obj1.clone()))
         );
         {
             let mut guard = weak_cell
@@ -951,6 +1342,25 @@ mod tests {
             *weak_cell
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?,
+            Value::Object(Some(obj2.clone()))
+        );
+        weak_cell.store_ordered(Value::Object(Some(obj1.clone())), Ordering::SeqCst)?;
+        assert_eq!(
+            weak_cell.load_ordered(Ordering::SeqCst)?,
+            Value::Object(Some(obj1.clone()))
+        );
+        let (prev, swapped) =
+            weak_cell.compare_exchange(&Value::Object(None), Value::Object(Some(obj2.clone())))?;
+        assert!(!swapped);
+        assert_eq!(prev, Value::Object(Some(obj1.clone())));
+        let (prev, swapped) = weak_cell.compare_exchange(
+            &Value::Object(Some(obj1.clone())),
+            Value::Object(Some(obj2.clone())),
+        )?;
+        assert!(swapped);
+        assert_eq!(prev, Value::Object(Some(obj1)));
+        assert_eq!(
+            weak_cell.load_ordered(Ordering::Acquire)?,
             Value::Object(Some(obj2))
         );
         weak_cell.clear_reference();
@@ -970,6 +1380,292 @@ mod tests {
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?,
             Value::Int(5)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_static_field_storage_ordered_and_write_guard() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let prim_cases = [
+            (FlatFieldKind::Boolean, Value::Int(0), Value::Int(1)),
+            (FlatFieldKind::Byte, Value::Int(1), Value::Int(-5)),
+            (FlatFieldKind::Char, Value::Int(65), Value::Int(90)),
+            (FlatFieldKind::Short, Value::Int(10), Value::Int(-200)),
+            (FlatFieldKind::Int, Value::Int(42), Value::Int(99)),
+            (FlatFieldKind::Float, Value::Float(1.25), Value::Float(2.5)),
+            (FlatFieldKind::Long, Value::Long(7), Value::Long(-1234)),
+            (
+                FlatFieldKind::Double,
+                Value::Double(1.5),
+                Value::Double(-3.25),
+            ),
+        ];
+
+        for (kind, initial, updated) in prim_cases {
+            let cell = StaticFieldStorage::new(kind, initial.clone());
+            assert_eq!(cell.kind(), kind);
+            assert_eq!(cell.load_ordered(Ordering::Relaxed)?, initial);
+            assert_eq!(cell.load_ordered(Ordering::Acquire)?, initial);
+            assert_eq!(cell.load_ordered(Ordering::AcqRel)?, initial);
+            assert_eq!(cell.load_ordered(Ordering::SeqCst)?, initial);
+
+            cell.store_ordered(updated.clone(), Ordering::Relaxed)?;
+            assert_eq!(cell.load_ordered(Ordering::Acquire)?, updated);
+            cell.store_ordered(initial.clone(), Ordering::Release)?;
+            assert_eq!(cell.load_ordered(Ordering::SeqCst)?, initial);
+            cell.store_ordered(updated.clone(), Ordering::AcqRel)?;
+            assert_eq!(cell.load_ordered(Ordering::Relaxed)?, updated);
+            cell.store_ordered(initial.clone(), Ordering::SeqCst)?;
+
+            {
+                let mut guard = cell
+                    .write()
+                    .map_err(|error| PoisonedLock(error.to_string()))?;
+                assert_eq!(*guard, initial);
+                *guard = updated.clone();
+            }
+            assert_eq!(
+                *cell
+                    .read()
+                    .map_err(|error| PoisonedLock(error.to_string()))?,
+                updated
+            );
+        }
+
+        let obj1 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let obj2 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let ref_cell = StaticFieldStorage::new(FlatFieldKind::Reference, Value::Object(None));
+        assert_eq!(
+            ref_cell.load_ordered(Ordering::SeqCst)?,
+            Value::Object(None)
+        );
+        assert_eq!(
+            ref_cell.load_ordered(Ordering::Relaxed)?,
+            Value::Object(None)
+        );
+        ref_cell.store_ordered(Value::Object(Some(obj1.clone())), Ordering::SeqCst)?;
+        assert_eq!(
+            ref_cell.load_ordered(Ordering::Acquire)?,
+            Value::Object(Some(obj1))
+        );
+        {
+            let mut guard = ref_cell
+                .write()
+                .map_err(|error| PoisonedLock(error.to_string()))?;
+            *guard = Value::Object(Some(obj2.clone()));
+        }
+        assert_eq!(
+            ref_cell.load_ordered(Ordering::SeqCst)?,
+            Value::Object(Some(obj2))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_static_field_storage_compare_exchange_primitives() -> Result<()> {
+        let cases: [(FlatFieldKind, Value, Value, Value); 8] = [
+            (
+                FlatFieldKind::Boolean,
+                Value::Int(0),
+                Value::Int(1),
+                Value::Int(0),
+            ),
+            (
+                FlatFieldKind::Byte,
+                Value::Int(10),
+                Value::Int(-12),
+                Value::Int(99),
+            ),
+            (
+                FlatFieldKind::Char,
+                Value::Int(65),
+                Value::Int(66),
+                Value::Int(67),
+            ),
+            (
+                FlatFieldKind::Short,
+                Value::Int(100),
+                Value::Int(-200),
+                Value::Int(300),
+            ),
+            (
+                FlatFieldKind::Int,
+                Value::Int(1000),
+                Value::Int(2000),
+                Value::Int(3000),
+            ),
+            (
+                FlatFieldKind::Float,
+                Value::Float(1.0),
+                Value::Float(2.0),
+                Value::Float(3.0),
+            ),
+            (
+                FlatFieldKind::Long,
+                Value::Long(10),
+                Value::Long(20),
+                Value::Long(30),
+            ),
+            (
+                FlatFieldKind::Double,
+                Value::Double(1.5),
+                Value::Double(2.5),
+                Value::Double(3.5),
+            ),
+        ];
+
+        for (kind, initial, replacement, wrong_val) in cases {
+            let cell = StaticFieldStorage::new(kind, initial.clone());
+            // Wrong Value variant fails without mutating.
+            let (witness, ok) = cell.compare_exchange(&Value::Object(None), replacement.clone())?;
+            assert!(!ok);
+            assert_eq!(witness, initial);
+            // Matching CAS succeeds.
+            let (witness, ok) = cell.compare_exchange(&initial, replacement.clone())?;
+            assert!(ok);
+            assert_eq!(witness, initial);
+            assert_eq!(cell.load_ordered(Ordering::SeqCst)?, replacement);
+            // Mismatched value fails and returns current witness.
+            let (witness, ok) = cell.compare_exchange(&wrong_val, initial)?;
+            assert!(!ok);
+            assert_eq!(witness, replacement);
+        }
+
+        // Out-of-range expected values for subword kinds return (current, false).
+        let subword_oob = [
+            (FlatFieldKind::Boolean, Value::Int(1), Value::Int(2)),
+            (FlatFieldKind::Byte, Value::Int(1), Value::Int(200)),
+            (FlatFieldKind::Char, Value::Int(1), Value::Int(-1)),
+            (FlatFieldKind::Short, Value::Int(1), Value::Int(40_000)),
+        ];
+        for (kind, initial, oob_expected) in subword_oob {
+            let cell = StaticFieldStorage::new(kind, initial.clone());
+            let (witness, ok) = cell.compare_exchange(&oob_expected, Value::Int(0))?;
+            assert!(!ok);
+            assert_eq!(witness, initial);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_static_field_storage_compare_exchange_reference() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let obj1 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let obj2 = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)?;
+        let ref_cell = StaticFieldStorage::new(FlatFieldKind::Reference, Value::Object(None));
+
+        let (witness, ok) =
+            ref_cell.compare_exchange(&Value::Object(None), Value::Object(Some(obj1.clone())))?;
+        assert!(ok);
+        assert_eq!(witness, Value::Object(None));
+
+        let (witness, ok) =
+            ref_cell.compare_exchange(&Value::Object(None), Value::Object(Some(obj2.clone())))?;
+        assert!(!ok);
+        assert_eq!(witness, Value::Object(Some(obj1.clone())));
+
+        let (witness, ok) =
+            ref_cell.compare_exchange(&Value::Object(Some(obj2.clone())), Value::Object(None))?;
+        assert!(!ok);
+        assert_eq!(witness, Value::Object(Some(obj1.clone())));
+
+        let (witness, ok) = ref_cell.compare_exchange(
+            &Value::Object(Some(obj1.clone())),
+            Value::Object(Some(obj2.clone())),
+        )?;
+        assert!(ok);
+        assert_eq!(witness, Value::Object(Some(obj1)));
+
+        let (witness, ok) =
+            ref_cell.compare_exchange(&Value::Object(Some(obj2.clone())), Value::Object(None))?;
+        assert!(ok);
+        assert_eq!(witness, Value::Object(Some(obj2)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_static_field_storage_compare_exchange_masked_and_long() -> Result<()> {
+        // Masked subword/int/float CAS across all valid kinds and error on invalid kinds.
+        let masked_cases = [
+            (FlatFieldKind::Boolean, Value::Int(0), 0, 1, 1, 1),
+            (
+                FlatFieldKind::Byte,
+                Value::Int(0x12),
+                0x12,
+                0x34,
+                0xFF,
+                0x34,
+            ),
+            (
+                FlatFieldKind::Char,
+                Value::Int(0x0012),
+                0x0012,
+                0x0034,
+                0xFFFF,
+                0x0034,
+            ),
+            (
+                FlatFieldKind::Short,
+                Value::Int(0x0102),
+                0x0102,
+                0x0304,
+                0xFFFF,
+                0x0304,
+            ),
+            (
+                FlatFieldKind::Int,
+                Value::Int(0x1122_3344),
+                0x1122_3344,
+                0x5566_7788,
+                -1,
+                0x5566_7788,
+            ),
+            (
+                FlatFieldKind::Float,
+                Value::Float(1.0),
+                1.0f32.to_bits().cast_signed(),
+                2.0f32.to_bits().cast_signed(),
+                -1,
+                2.0f32.to_bits().cast_signed(),
+            ),
+        ];
+        for (kind, initial, exp, new_val, mask, expected_after) in masked_cases {
+            let cell = StaticFieldStorage::new(kind, initial);
+            assert_eq!(cell.compare_exchange_int_masked(exp, new_val, mask)?, exp);
+            // Second attempt with old expected mismatches and returns updated value.
+            assert_eq!(
+                cell.compare_exchange_int_masked(exp, new_val, mask)?,
+                expected_after
+            );
+        }
+        assert!(
+            StaticFieldStorage::new(FlatFieldKind::Long, Value::Long(0))
+                .compare_exchange_int_masked(0, 1, -1)
+                .is_err()
+        );
+        assert!(
+            StaticFieldStorage::new(FlatFieldKind::Reference, Value::Object(None))
+                .compare_exchange_int_masked(0, 1, -1)
+                .is_err()
+        );
+
+        // Long / Double CAS and error on invalid kind.
+        let long_cell = StaticFieldStorage::new(FlatFieldKind::Long, Value::Long(10));
+        assert_eq!(long_cell.compare_exchange_long(10, 20)?, 10);
+        assert_eq!(long_cell.compare_exchange_long(10, 30)?, 20);
+        let dbl_bits_a = 1.5f64.to_bits().cast_signed();
+        let dbl_bits_b = 2.5f64.to_bits().cast_signed();
+        let dbl_cell = StaticFieldStorage::new(FlatFieldKind::Double, Value::Double(1.5));
+        assert_eq!(
+            dbl_cell.compare_exchange_long(dbl_bits_a, dbl_bits_b)?,
+            dbl_bits_a
+        );
+        assert_eq!(dbl_cell.compare_exchange_long(dbl_bits_a, 0)?, dbl_bits_b);
+        assert!(
+            StaticFieldStorage::new(FlatFieldKind::Int, Value::Int(0))
+                .compare_exchange_long(0, 1)
+                .is_err()
         );
         Ok(())
     }

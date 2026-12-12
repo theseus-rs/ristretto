@@ -1,6 +1,6 @@
 //! Lock-free array copy, byte-level CAS, and ordered array element operations on `GcObject`.
 
-use super::wrappers::write_ref_elem_with_foreign;
+use super::wrappers::write_ref_elem_with_foreign_ordered;
 use super::{FlatReference, GcObject, primitive_array_element_size};
 use crate::Error::InvalidValueType;
 use crate::{Result, Value};
@@ -136,6 +136,19 @@ unsafe fn atomic_copy_prim_bytes_relaxed(
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "masked stripe index 0..64 is statically in-bounds"
+)]
+fn primitive_array_stripe_lock(header: *mut ObjectHeader) -> std::sync::MutexGuard<'static, ()> {
+    static STRIPED: std::sync::OnceLock<[std::sync::Mutex<()>; 64]> = std::sync::OnceLock::new();
+    let locks = STRIPED.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
+    let stripe = ((header as usize) >> 4) & 63;
+    locks[stripe]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl GcObject {
     /// Performs a lock-free `System.arraycopy` directly on flat Immix array memory.
     ///
@@ -260,10 +273,6 @@ impl GcObject {
     /// # Errors
     /// Returns an error if `start` is outside the primitive array byte bounds.
     #[expect(
-        clippy::indexing_slicing,
-        reason = "fixed-width N branches and masked stripe index 0..64 are statically in-bounds"
-    )]
-    #[expect(
         clippy::too_many_lines,
         reason = "handles atomic CAS for 1/2/4/8-byte aligned and striped fallback widths inline"
     )]
@@ -273,8 +282,6 @@ impl GcObject {
         expected: [u8; N],
         replacement: [u8; N],
     ) -> Result<Option<[u8; N]>> {
-        static STRIPED: std::sync::OnceLock<[std::sync::Mutex<()>; 64]> =
-            std::sync::OnceLock::new();
         let Some(elem_size) = primitive_array_element_size(self.type_id()) else {
             return Ok(None);
         };
@@ -369,27 +376,182 @@ impl GcObject {
                 _ => {}
             }
         }
-        let locks = STRIPED.get_or_init(|| std::array::from_fn(|_| std::sync::Mutex::new(())));
-        let stripe = ((self.header as usize) >> 4) & 63;
-        let _guard = locks[stripe]
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = primitive_array_stripe_lock(self.header);
         let count = N.min(byte_len - start);
         let mut old = [0u8; N];
         for (i, slot) in old.iter_mut().enumerate().take(count) {
             // SAFETY: `start + i < byte_len` inside live rooted primitive array payload; atomic
             // byte load avoids data-race UB with concurrent primitive array reads/writes.
-            *slot = unsafe { (&*base.add(start + i).cast::<AtomicU8>()).load(Ordering::Acquire) };
+            *slot = unsafe { (&*base.add(start + i).cast::<AtomicU8>()).load(Ordering::SeqCst) };
         }
         if old == expected {
             for (i, &byte) in replacement.iter().enumerate().take(count) {
                 // SAFETY: `start + i < byte_len` inside live rooted primitive array payload.
                 unsafe {
-                    (&*base.add(start + i).cast::<AtomicU8>()).store(byte, Ordering::Release);
+                    (&*base.add(start + i).cast::<AtomicU8>()).store(byte, Ordering::SeqCst);
                 }
             }
         }
         Ok(Some(old))
+    }
+
+    /// Returns the total payload byte length if this object is a flat primitive array, or `None`
+    /// for instances and reference arrays.
+    #[inline]
+    #[must_use]
+    pub fn primitive_array_byte_len(&self) -> Option<usize> {
+        let elem_size = primitive_array_element_size(self.type_id())?;
+        Some(self.array_length().saturating_mul(elem_size))
+    }
+
+    /// Atomically reads `N` bytes starting at byte offset `start` of a flat primitive array using
+    /// `ordering` (naturally aligned 1/2/4/8-byte accesses use lock-free hardware atomics;
+    /// unaligned or short-tail accesses zero-fill trailing bytes and serialize via a striped lock
+    /// when `atomic_unaligned` is true).
+    ///
+    /// Returns `Ok(None)` if this object is not a primitive array.
+    ///
+    /// # Errors
+    /// Returns an error if `start` is outside the primitive array byte bounds.
+    pub fn read_primitive_bytes_ordered<const N: usize>(
+        &self,
+        start: usize,
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<Option<[u8; N]>> {
+        let Some(byte_len) = self.primitive_array_byte_len() else {
+            return Ok(None);
+        };
+        if start >= byte_len {
+            return Err(InvalidValueType(
+                "Unsafe primitive array read outside bounds".to_owned(),
+            ));
+        }
+        let load_ord = match ordering {
+            Ordering::SeqCst => Ordering::SeqCst,
+            Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+            _ => Ordering::Relaxed,
+        };
+        let base = ObjectHeader::payload_ptr(self.header);
+        if start.saturating_add(N) <= byte_len && N.is_power_of_two() && start.is_multiple_of(N) {
+            // SAFETY: `start + N <= byte_len` and naturally aligned inside 16-byte-aligned payload.
+            let ptr = unsafe { base.add(start) };
+            let mut out = [0u8; N];
+            match N {
+                1 => {
+                    // SAFETY: 1-byte aligned inside live rooted primitive array payload.
+                    out[0] = unsafe { (&*ptr.cast::<AtomicU8>()).load(load_ord) };
+                    return Ok(Some(out));
+                }
+                2 => {
+                    // SAFETY: 2-byte aligned inside live rooted primitive array payload.
+                    let val = unsafe { (&*ptr.cast::<AtomicU16>()).load(load_ord) };
+                    out[..2].copy_from_slice(&val.to_ne_bytes());
+                    return Ok(Some(out));
+                }
+                4 => {
+                    // SAFETY: 4-byte aligned inside live rooted primitive array payload.
+                    let val = unsafe { (&*ptr.cast::<AtomicU32>()).load(load_ord) };
+                    out[..4].copy_from_slice(&val.to_ne_bytes());
+                    return Ok(Some(out));
+                }
+                8 => {
+                    // SAFETY: 8-byte aligned inside live rooted primitive array payload.
+                    let val = unsafe { (&*ptr.cast::<AtomicU64>()).load(load_ord) };
+                    out[..8].copy_from_slice(&val.to_ne_bytes());
+                    return Ok(Some(out));
+                }
+                _ => {}
+            }
+        }
+        let _guard = atomic_unaligned.then(|| primitive_array_stripe_lock(self.header));
+        let count = N.min(byte_len - start);
+        let mut out = [0u8; N];
+        for (i, slot) in out.iter_mut().enumerate().take(count) {
+            // SAFETY: `start + i < byte_len` inside live rooted primitive array payload.
+            *slot = unsafe { (&*base.add(start + i).cast::<AtomicU8>()).load(load_ord) };
+        }
+        Ok(Some(out))
+    }
+
+    /// Atomically writes `N` bytes starting at byte offset `start` of a flat primitive array using
+    /// `ordering` (naturally aligned 1/2/4/8-byte accesses use lock-free hardware atomics;
+    /// unaligned accesses serialize via a striped lock when `atomic_unaligned` is true).
+    ///
+    /// Returns `Ok(None)` if this object is not a primitive array.
+    ///
+    /// # Errors
+    /// Returns an error if `[start, start + N)` exceeds the primitive array byte bounds.
+    pub fn write_primitive_bytes_ordered<const N: usize>(
+        &self,
+        start: usize,
+        bytes: [u8; N],
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<Option<()>> {
+        let Some(byte_len) = self.primitive_array_byte_len() else {
+            return Ok(None);
+        };
+        if start.checked_add(N).is_none_or(|end| end > byte_len) {
+            return Err(InvalidValueType(
+                "Unsafe primitive array write outside bounds".to_owned(),
+            ));
+        }
+        let store_ord = match ordering {
+            Ordering::SeqCst => Ordering::SeqCst,
+            Ordering::Release | Ordering::AcqRel => Ordering::Release,
+            _ => Ordering::Relaxed,
+        };
+        let base = ObjectHeader::payload_ptr(self.header);
+        if N.is_power_of_two() && start.is_multiple_of(N) {
+            // SAFETY: `start + N <= byte_len` and naturally aligned inside 16-byte-aligned payload.
+            let ptr = unsafe { base.add(start) };
+            match N {
+                1 => {
+                    // SAFETY: 1-byte aligned inside live rooted primitive array payload.
+                    unsafe {
+                        (&*ptr.cast::<AtomicU8>()).store(bytes[0], store_ord);
+                    }
+                    return Ok(Some(()));
+                }
+                2 => {
+                    let val = u16::from_ne_bytes([bytes[0], bytes[1]]);
+                    // SAFETY: 2-byte aligned inside live rooted primitive array payload.
+                    unsafe {
+                        (&*ptr.cast::<AtomicU16>()).store(val, store_ord);
+                    }
+                    return Ok(Some(()));
+                }
+                4 => {
+                    let val = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    // SAFETY: 4-byte aligned inside live rooted primitive array payload.
+                    unsafe {
+                        (&*ptr.cast::<AtomicU32>()).store(val, store_ord);
+                    }
+                    return Ok(Some(()));
+                }
+                8 => {
+                    let val = u64::from_ne_bytes([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                        bytes[7],
+                    ]);
+                    // SAFETY: 8-byte aligned inside live rooted primitive array payload.
+                    unsafe {
+                        (&*ptr.cast::<AtomicU64>()).store(val, store_ord);
+                    }
+                    return Ok(Some(()));
+                }
+                _ => {}
+            }
+        }
+        let _guard = atomic_unaligned.then(|| primitive_array_stripe_lock(self.header));
+        for (i, &byte) in bytes.iter().enumerate() {
+            // SAFETY: `start + i < byte_len` inside live rooted primitive array payload.
+            unsafe {
+                (&*base.add(start + i).cast::<AtomicU8>()).store(byte, store_ord);
+            }
+        }
+        Ok(Some(()))
     }
 
     /// Returns the element count if this object is a primitive or reference array, or `None` for
@@ -573,10 +735,13 @@ impl GcObject {
                 };
                 // SAFETY: `index < len` inside live rooted reference array.
                 unsafe {
-                    write_ref_elem_with_foreign(&self.collector, self.header, index, opt.as_ref());
-                }
-                if matches!(ordering, Ordering::SeqCst) {
-                    std::sync::atomic::fence(Ordering::SeqCst);
+                    write_ref_elem_with_foreign_ordered(
+                        &self.collector,
+                        self.header,
+                        index,
+                        opt.as_ref(),
+                        ordering,
+                    );
                 }
                 Ok(())
             }
@@ -737,5 +902,100 @@ impl GcObject {
                 _ => Err(InvalidValueType("Expected array".to_owned())),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::BaseType;
+    use ristretto_gc::GarbageCollector;
+
+    #[test]
+    fn test_primitive_bytes_ordered_aligned_unaligned_and_bounds() -> Result<()> {
+        let gc = GarbageCollector::new();
+        let arr = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 16)?;
+        assert_eq!(arr.primitive_array_byte_len(), Some(16));
+
+        for (write_ord, read_ord) in [
+            (Ordering::Relaxed, Ordering::Relaxed),
+            (Ordering::Release, Ordering::Acquire),
+            (Ordering::AcqRel, Ordering::AcqRel),
+            (Ordering::SeqCst, Ordering::SeqCst),
+        ] {
+            // Aligned 1, 2, 4, 8 byte writes and reads.
+            arr.write_primitive_bytes_ordered(0, [0x11], write_ord, false)?;
+            assert_eq!(
+                arr.read_primitive_bytes_ordered::<1>(0, read_ord, false)?,
+                Some([0x11])
+            );
+
+            arr.write_primitive_bytes_ordered(2, [0x22, 0x33], write_ord, false)?;
+            assert_eq!(
+                arr.read_primitive_bytes_ordered::<2>(2, read_ord, false)?,
+                Some([0x22, 0x33])
+            );
+
+            arr.write_primitive_bytes_ordered(4, [0x44, 0x55, 0x66, 0x77], write_ord, false)?;
+            assert_eq!(
+                arr.read_primitive_bytes_ordered::<4>(4, read_ord, false)?,
+                Some([0x44, 0x55, 0x66, 0x77])
+            );
+
+            let eight = [1, 2, 3, 4, 5, 6, 7, 8];
+            arr.write_primitive_bytes_ordered(8, eight, write_ord, false)?;
+            assert_eq!(
+                arr.read_primitive_bytes_ordered::<8>(8, read_ord, false)?,
+                Some(eight)
+            );
+        }
+
+        // Unaligned 2/4/8 byte access with both `atomic_unaligned` settings + non-pow2 width 3.
+        for atomic_unaligned in [false, true] {
+            arr.write_primitive_bytes_ordered(1, [0xA1, 0xA2], Ordering::SeqCst, atomic_unaligned)?;
+            assert_eq!(
+                arr.read_primitive_bytes_ordered::<2>(1, Ordering::SeqCst, atomic_unaligned)?,
+                Some([0xA1, 0xA2])
+            );
+            arr.write_primitive_bytes_ordered(
+                3,
+                [0xB1, 0xB2, 0xB3],
+                Ordering::Release,
+                atomic_unaligned,
+            )?;
+            assert_eq!(
+                arr.read_primitive_bytes_ordered::<3>(3, Ordering::Acquire, atomic_unaligned)?,
+                Some([0xB1, 0xB2, 0xB3])
+            );
+        }
+
+        // Short-tail read zero-fills trailing bytes beyond array end.
+        arr.write_primitive_bytes_ordered(14, [0xEE, 0xFF], Ordering::Relaxed, false)?;
+        assert_eq!(
+            arr.read_primitive_bytes_ordered::<4>(14, Ordering::Relaxed, true)?,
+            Some([0xEE, 0xFF, 0, 0])
+        );
+
+        // Unaligned CAS exercises striped lock path.
+        arr.write_primitive_bytes_ordered(1, [1, 2, 3, 4], Ordering::SeqCst, true)?;
+        assert_eq!(
+            arr.compare_exchange_bytes(1, [1, 2, 3, 4], [5, 6, 7, 8])?,
+            Some([1, 2, 3, 4])
+        );
+        assert_eq!(
+            arr.read_primitive_bytes_ordered::<4>(1, Ordering::SeqCst, true)?,
+            Some([5, 6, 7, 8])
+        );
+
+        // Bounds errors.
+        assert!(
+            arr.read_primitive_bytes_ordered::<1>(16, Ordering::Relaxed, false)
+                .is_err()
+        );
+        assert!(
+            arr.write_primitive_bytes_ordered(12, [0u8; 8], Ordering::Relaxed, false)
+                .is_err()
+        );
+        Ok(())
     }
 }

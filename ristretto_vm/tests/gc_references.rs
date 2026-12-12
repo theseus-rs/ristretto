@@ -224,6 +224,18 @@ async fn check_allocation_pressure(output: PathBuf) -> Result<()> {
     );
     check_string_pressure(&vm).await?;
     check_runtime_object_pressure(&vm).await?;
+    // Single oversized allocation exceeding max_heap_bytes (32 MiB > 16 MiB) must still clear
+    // all softly-reachable SoftReferences before throwing OutOfMemoryError.
+    assert_eq!(
+        vm.invoke(
+            "Test",
+            "oversizedOomClearsSoftReference(I)Z",
+            &[Value::Int(32 * 1024 * 1024)],
+        )
+        .await?,
+        Some(Value::from(true)),
+        "single oversized allocation exceeding -Xmx must clear SoftReferences before OOM"
+    );
     Ok(())
 }
 

@@ -796,7 +796,7 @@ pub async fn put_ordered_int<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
-    jdk::internal::misc::r#unsafe::put_int_volatile(thread, parameters).await
+    jdk::internal::misc::r#unsafe::put_int_release(thread, parameters).await
 }
 
 #[intrinsic_method(
@@ -807,7 +807,7 @@ pub async fn put_ordered_long<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
-    jdk::internal::misc::r#unsafe::put_long_volatile(thread, parameters).await
+    jdk::internal::misc::r#unsafe::put_long_release(thread, parameters).await
 }
 
 #[intrinsic_method(
@@ -818,7 +818,7 @@ pub async fn put_ordered_object<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
-    jdk::internal::misc::r#unsafe::put_reference_volatile(thread, parameters).await
+    jdk::internal::misc::r#unsafe::put_reference_release(thread, parameters).await
 }
 
 #[intrinsic_method("sun/misc/Unsafe.putShort(JS)V", LessThanOrEqual(JAVA_8))]

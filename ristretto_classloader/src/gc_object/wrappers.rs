@@ -1,6 +1,6 @@
 //! Zero-lock slice, reference-array, and weak-handle wrapper views over flat Immix objects.
 
-use super::{GcObject, flat_read_ref_elem, flat_write_ref_elem};
+use super::{GcObject, flat_read_ref_elem_ordered, flat_write_ref_elem_ordered};
 use crate::Error::InvalidValueType;
 use crate::{Class, Result, Value};
 use ristretto_gc::{GarbageCollector, HEADER_SIZE, HeapRef, ObjectHeader};
@@ -37,6 +37,13 @@ impl GcObjectWeak {
     #[must_use]
     pub fn is_cleared(&self) -> bool {
         self.inner.is_cleared()
+    }
+
+    /// Returns true if `self` and `other` refer to the same heap object (or both have been
+    /// cleared), without resurrecting either referent.
+    #[must_use]
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.inner.same_target(&other.inner)
     }
 
     /// Upgrades to a rooted [`GcObject`] if the target is still live.
@@ -197,11 +204,12 @@ impl Debug for FlatObjectArray<'_> {
 }
 
 #[inline]
-pub(super) unsafe fn write_ref_elem_with_foreign(
+pub(super) unsafe fn write_ref_elem_with_foreign_ordered(
     gc: &Arc<GarbageCollector>,
     owner: *mut ObjectHeader,
     index: usize,
     value: Option<&GcObject>,
+    ordering: Ordering,
 ) {
     let byte_offset = HEADER_SIZE + index * size_of::<HeapRef>();
     if let Some(child) = value
@@ -209,7 +217,7 @@ pub(super) unsafe fn write_ref_elem_with_foreign(
     {
         // SAFETY: caller guarantees `index` is in bounds of `owner`.
         unsafe {
-            flat_write_ref_elem(gc, owner, index, HeapRef::NULL);
+            flat_write_ref_elem_ordered(gc, owner, index, HeapRef::NULL, ordering);
         }
         gc.set_foreign_slot(owner, byte_offset, Arc::new(child.rooted_clone()));
         return;
@@ -217,7 +225,7 @@ pub(super) unsafe fn write_ref_elem_with_foreign(
     let href = value.map_or(HeapRef::NULL, GcObject::heap_ref);
     // SAFETY: caller guarantees `index` is in bounds of `owner`.
     unsafe {
-        flat_write_ref_elem(gc, owner, index, href);
+        flat_write_ref_elem_ordered(gc, owner, index, href, ordering);
     }
     if gc.has_foreign_slots() {
         gc.clear_foreign_slot(owner, byte_offset);
@@ -225,13 +233,27 @@ pub(super) unsafe fn write_ref_elem_with_foreign(
 }
 
 #[inline]
-unsafe fn read_ref_elem_with_foreign(
+pub(super) unsafe fn write_ref_elem_with_foreign(
     gc: &Arc<GarbageCollector>,
     owner: *mut ObjectHeader,
     index: usize,
+    value: Option<&GcObject>,
+) {
+    // SAFETY: caller guarantees `index` is in bounds of `owner`.
+    unsafe {
+        write_ref_elem_with_foreign_ordered(gc, owner, index, value, Ordering::Release);
+    }
+}
+
+#[inline]
+unsafe fn read_ref_elem_with_foreign_ordered(
+    gc: &Arc<GarbageCollector>,
+    owner: *mut ObjectHeader,
+    index: usize,
+    ordering: Ordering,
 ) -> Option<GcObject> {
     // SAFETY: caller guarantees `index` is in bounds of `owner`.
-    let href = unsafe { flat_read_ref_elem(owner, index) };
+    let href = unsafe { flat_read_ref_elem_ordered(owner, index, ordering) };
     if href.is_null() && gc.has_foreign_slots() {
         let byte_offset = HEADER_SIZE + index * size_of::<HeapRef>();
         if let Some(any) = gc.get_foreign_slot(owner, byte_offset)
@@ -241,6 +263,16 @@ unsafe fn read_ref_elem_with_foreign(
         }
     }
     GcObject::from_heap_ref_rooted(gc, href)
+}
+
+#[inline]
+unsafe fn read_ref_elem_with_foreign(
+    gc: &Arc<GarbageCollector>,
+    owner: *mut ObjectHeader,
+    index: usize,
+) -> Option<GcObject> {
+    // SAFETY: caller guarantees `index` is in bounds of `owner`.
+    unsafe { read_ref_elem_with_foreign_ordered(gc, owner, index, Ordering::Acquire) }
 }
 
 impl FlatObjectArray<'_> {
@@ -262,12 +294,19 @@ impl FlatObjectArray<'_> {
     #[inline]
     #[must_use]
     pub fn get(&self, index: usize) -> Option<Value> {
+        self.get_ordered(index, Ordering::Acquire)
+    }
+
+    /// Reads element `index` as a rooted [`Value`] with at least `ordering` memory ordering.
+    #[inline]
+    #[must_use]
+    pub fn get_ordered(&self, index: usize, ordering: Ordering) -> Option<Value> {
         if index >= self.len {
             return None;
         }
         // SAFETY: `index < self.len` inside live rooted array.
         Some(Value::Object(unsafe {
-            read_ref_elem_with_foreign(&self.gc, self.header, index)
+            read_ref_elem_with_foreign_ordered(&self.gc, self.header, index, ordering)
         }))
     }
 
@@ -277,6 +316,16 @@ impl FlatObjectArray<'_> {
     /// Returns an error if `index` is out of bounds or `value` is not an object reference.
     #[inline]
     pub fn set(&self, index: usize, value: Value) -> Result<()> {
+        self.set_ordered(index, value, Ordering::Release)
+    }
+
+    /// Writes element `index` with SATB + generational card barrier and at least `ordering`
+    /// memory ordering.
+    ///
+    /// # Errors
+    /// Returns an error if `index` is out of bounds or `value` is not an object reference.
+    #[inline]
+    pub fn set_ordered(&self, index: usize, value: Value, ordering: Ordering) -> Result<()> {
         if index >= self.len {
             return Err(InvalidValueType(format!(
                 "Reference array index {index} out of bounds for length {}",
@@ -290,7 +339,13 @@ impl FlatObjectArray<'_> {
         };
         // SAFETY: `index < self.len` inside live rooted array.
         unsafe {
-            write_ref_elem_with_foreign(&self.gc, self.header, index, opt.as_ref());
+            write_ref_elem_with_foreign_ordered(
+                &self.gc,
+                self.header,
+                index,
+                opt.as_ref(),
+                ordering,
+            );
         }
         Ok(())
     }

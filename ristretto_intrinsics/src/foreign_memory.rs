@@ -25,6 +25,7 @@
 
 use ristretto_types::Error::InternalError;
 use ristretto_types::{NativeAccessResult, NativeMemory, Result};
+use std::sync::atomic::Ordering;
 
 /// Minimum host address treated as a valid foreign pointer (above the OS null guard page and
 /// above small sentinel offsets used by legacy `Unsafe` callers).
@@ -95,23 +96,135 @@ fn authorize_foreign_host_address(
     }
 }
 
-/// Reads an `i8` from VM-managed native memory or an authorized foreign host pointer.
-pub(crate) fn read_i8(native_mem: &NativeMemory, address: i64) -> Result<Option<i8>> {
-    match native_mem.read_with_status(address, 1, |bytes| {
-        bytes.first().copied().map(u8::cast_signed)
+#[cfg(not(target_family = "wasm"))]
+fn read_foreign_ordered<const N: usize>(addr: usize, ordering: Ordering) -> [u8; N] {
+    use portable_atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+
+    let load_ord = match ordering {
+        Ordering::SeqCst => Ordering::SeqCst,
+        Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+        _ => Ordering::Relaxed,
+    };
+    let mut out = [0u8; N];
+    match N {
+        1 => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u8>(addr);
+            // SAFETY: `addr` is an authorized foreign pointer; `AtomicU8` has alignment 1.
+            let atomic = unsafe { AtomicU8::from_ptr(ptr) };
+            out[0] = atomic.load(load_ord);
+            out
+        }
+        2 if addr.is_multiple_of(2) => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u16>(addr);
+            // SAFETY: `addr` is 2-byte aligned and points to authorized foreign memory.
+            let atomic = unsafe { AtomicU16::from_ptr(ptr) };
+            out[..2].copy_from_slice(&atomic.load(load_ord).to_ne_bytes());
+            out
+        }
+        4 if addr.is_multiple_of(4) => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u32>(addr);
+            // SAFETY: `addr` is 4-byte aligned and points to authorized foreign memory.
+            let atomic = unsafe { AtomicU32::from_ptr(ptr) };
+            out[..4].copy_from_slice(&atomic.load(load_ord).to_ne_bytes());
+            out
+        }
+        8 if addr.is_multiple_of(8) => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u64>(addr);
+            // SAFETY: `addr` is 8-byte aligned and points to authorized foreign memory.
+            let atomic = unsafe { AtomicU64::from_ptr(ptr) };
+            out[..8].copy_from_slice(&atomic.load(load_ord).to_ne_bytes());
+            out
+        }
+        _ => {
+            let _guard = (load_ord != Ordering::Relaxed).then(|| UNALIGNED_CAS_LOCK.lock());
+            let ptr = std::ptr::with_exposed_provenance::<[u8; N]>(addr);
+            // SAFETY: Foreign host access is authorized and unaligned read avoids UB.
+            let val = unsafe { std::ptr::read_unaligned(ptr) };
+            if load_ord != Ordering::Relaxed {
+                std::sync::atomic::fence(load_ord);
+            }
+            val
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_foreign_ordered<const N: usize>(addr: usize, bytes: [u8; N], ordering: Ordering) {
+    use portable_atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+
+    let store_ord = match ordering {
+        Ordering::SeqCst => Ordering::SeqCst,
+        Ordering::Release | Ordering::AcqRel => Ordering::Release,
+        _ => Ordering::Relaxed,
+    };
+    match N {
+        1 => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u8>(addr);
+            // SAFETY: `addr` is an authorized foreign pointer; `AtomicU8` has alignment 1.
+            let atomic = unsafe { AtomicU8::from_ptr(ptr) };
+            atomic.store(bytes[0], store_ord);
+        }
+        2 if addr.is_multiple_of(2) => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u16>(addr);
+            // SAFETY: `addr` is 2-byte aligned and points to authorized foreign memory.
+            let atomic = unsafe { AtomicU16::from_ptr(ptr) };
+            atomic.store(u16::from_ne_bytes([bytes[0], bytes[1]]), store_ord);
+        }
+        4 if addr.is_multiple_of(4) => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u32>(addr);
+            // SAFETY: `addr` is 4-byte aligned and points to authorized foreign memory.
+            let atomic = unsafe { AtomicU32::from_ptr(ptr) };
+            atomic.store(
+                u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                store_ord,
+            );
+        }
+        8 if addr.is_multiple_of(8) => {
+            let ptr = std::ptr::with_exposed_provenance_mut::<u64>(addr);
+            // SAFETY: `addr` is 8-byte aligned and points to authorized foreign memory.
+            let atomic = unsafe { AtomicU64::from_ptr(ptr) };
+            atomic.store(
+                u64::from_ne_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]),
+                store_ord,
+            );
+        }
+        _ => {
+            let _guard = (store_ord != Ordering::Relaxed).then(|| UNALIGNED_CAS_LOCK.lock());
+            if store_ord != Ordering::Relaxed {
+                std::sync::atomic::fence(store_ord);
+            }
+            let ptr = std::ptr::with_exposed_provenance_mut::<[u8; N]>(addr);
+            // SAFETY: Foreign host access is authorized and unaligned write avoids UB.
+            unsafe {
+                std::ptr::write_unaligned(ptr, bytes);
+            }
+            if matches!(store_ord, Ordering::SeqCst) {
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn read_fixed_ordered<const N: usize>(
+    native_mem: &NativeMemory,
+    address: i64,
+    ordering: Ordering,
+) -> Result<Option<[u8; N]>> {
+    match native_mem.read_with_ordering(address, N, ordering, |bytes| {
+        <[u8; N]>::try_from(bytes).ok()
     }) {
         NativeAccessResult::Managed(value) => Ok(value),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 1)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 1)),
+        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, N)),
+        NativeAccessResult::Freed => Err(freed_memory_error(address, N)),
         NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 1)? else {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, N)? else {
                 return Ok(None);
             };
             #[cfg(not(target_family = "wasm"))]
             {
-                let ptr = std::ptr::with_exposed_provenance::<i8>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned read avoids UB.
-                Ok(Some(unsafe { std::ptr::read_unaligned(ptr) }))
+                Ok(Some(read_foreign_ordered::<N>(addr, ordering)))
             }
             #[cfg(target_family = "wasm")]
             {
@@ -120,301 +233,227 @@ pub(crate) fn read_i8(native_mem: &NativeMemory, address: i64) -> Result<Option<
             }
         }
     }
+}
+
+fn write_fixed_ordered<const N: usize>(
+    native_mem: &NativeMemory,
+    address: i64,
+    bytes: [u8; N],
+    ordering: Ordering,
+) -> Result<()> {
+    match native_mem.write_bytes_with_ordering(address, &bytes, ordering) {
+        NativeAccessResult::Managed(()) => Ok(()),
+        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, N)),
+        NativeAccessResult::Freed => Err(freed_memory_error(address, N)),
+        NativeAccessResult::Unmanaged => {
+            let Some(addr) = authorize_foreign_host_address(native_mem, address, N)? else {
+                return Ok(());
+            };
+            #[cfg(not(target_family = "wasm"))]
+            {
+                write_foreign_ordered::<N>(addr, bytes, ordering);
+            }
+            #[cfg(target_family = "wasm")]
+            let _ = addr;
+            Ok(())
+        }
+    }
+}
+
+/// Reads an `i8` from VM-managed native memory or an authorized foreign host pointer with
+/// `ordering`.
+pub(crate) fn read_i8_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    ordering: Ordering,
+) -> Result<Option<i8>> {
+    Ok(read_fixed_ordered::<1>(native_mem, address, ordering)?.map(i8::from_ne_bytes))
+}
+
+/// Reads an `i8` from VM-managed native memory or an authorized foreign host pointer.
+pub(crate) fn read_i8(native_mem: &NativeMemory, address: i64) -> Result<Option<i8>> {
+    read_i8_ordered(native_mem, address, Ordering::Relaxed)
+}
+
+/// Reads an `i16` (native endian) from VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn read_i16_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    ordering: Ordering,
+) -> Result<Option<i16>> {
+    Ok(read_fixed_ordered::<2>(native_mem, address, ordering)?.map(i16::from_ne_bytes))
 }
 
 /// Reads an `i16` (native endian) from VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn read_i16(native_mem: &NativeMemory, address: i64) -> Result<Option<i16>> {
-    match native_mem.read_with_status(address, 2, |bytes| {
-        <[u8; 2]>::try_from(bytes).map(i16::from_ne_bytes).ok()
-    }) {
-        NativeAccessResult::Managed(value) => Ok(value),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 2)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 2)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 2)? else {
-                return Ok(None);
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance::<i16>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned read avoids UB.
-                Ok(Some(unsafe { std::ptr::read_unaligned(ptr) }))
-            }
-            #[cfg(target_family = "wasm")]
-            {
-                let _ = addr;
-                Ok(None)
-            }
-        }
-    }
+    read_i16_ordered(native_mem, address, Ordering::Relaxed)
+}
+
+/// Reads an `i32` (native endian) from VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn read_i32_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    ordering: Ordering,
+) -> Result<Option<i32>> {
+    Ok(read_fixed_ordered::<4>(native_mem, address, ordering)?.map(i32::from_ne_bytes))
 }
 
 /// Reads an `i32` (native endian) from VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn read_i32(native_mem: &NativeMemory, address: i64) -> Result<Option<i32>> {
-    match native_mem.read_with_status(address, 4, |bytes| {
-        <[u8; 4]>::try_from(bytes).map(i32::from_ne_bytes).ok()
-    }) {
-        NativeAccessResult::Managed(value) => Ok(value),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
-                return Ok(None);
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance::<i32>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned read avoids UB.
-                Ok(Some(unsafe { std::ptr::read_unaligned(ptr) }))
-            }
-            #[cfg(target_family = "wasm")]
-            {
-                let _ = addr;
-                Ok(None)
-            }
-        }
-    }
+    read_i32_ordered(native_mem, address, Ordering::Relaxed)
+}
+
+/// Reads an `i64` (native endian) from VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn read_i64_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    ordering: Ordering,
+) -> Result<Option<i64>> {
+    Ok(read_fixed_ordered::<8>(native_mem, address, ordering)?.map(i64::from_ne_bytes))
 }
 
 /// Reads an `i64` (native endian) from VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn read_i64(native_mem: &NativeMemory, address: i64) -> Result<Option<i64>> {
-    match native_mem.read_with_status(address, 8, |bytes| {
-        <[u8; 8]>::try_from(bytes).map(i64::from_ne_bytes).ok()
-    }) {
-        NativeAccessResult::Managed(value) => Ok(value),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
-                return Ok(None);
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance::<i64>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned read avoids UB.
-                Ok(Some(unsafe { std::ptr::read_unaligned(ptr) }))
-            }
-            #[cfg(target_family = "wasm")]
-            {
-                let _ = addr;
-                Ok(None)
-            }
-        }
-    }
+    read_i64_ordered(native_mem, address, Ordering::Relaxed)
+}
+
+/// Reads an `f32` (native endian) from VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn read_f32_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    ordering: Ordering,
+) -> Result<Option<f32>> {
+    Ok(read_fixed_ordered::<4>(native_mem, address, ordering)?.map(f32::from_ne_bytes))
 }
 
 /// Reads an `f32` (native endian) from VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn read_f32(native_mem: &NativeMemory, address: i64) -> Result<Option<f32>> {
-    match native_mem.read_with_status(address, 4, |bytes| {
-        <[u8; 4]>::try_from(bytes).map(f32::from_ne_bytes).ok()
-    }) {
-        NativeAccessResult::Managed(value) => Ok(value),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
-                return Ok(None);
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance::<f32>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned read avoids UB.
-                Ok(Some(unsafe { std::ptr::read_unaligned(ptr) }))
-            }
-            #[cfg(target_family = "wasm")]
-            {
-                let _ = addr;
-                Ok(None)
-            }
-        }
-    }
+    read_f32_ordered(native_mem, address, Ordering::Relaxed)
+}
+
+/// Reads an `f64` (native endian) from VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn read_f64_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    ordering: Ordering,
+) -> Result<Option<f64>> {
+    Ok(read_fixed_ordered::<8>(native_mem, address, ordering)?.map(f64::from_ne_bytes))
 }
 
 /// Reads an `f64` (native endian) from VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn read_f64(native_mem: &NativeMemory, address: i64) -> Result<Option<f64>> {
-    match native_mem.read_with_status(address, 8, |bytes| {
-        <[u8; 8]>::try_from(bytes).map(f64::from_ne_bytes).ok()
-    }) {
-        NativeAccessResult::Managed(value) => Ok(value),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
-                return Ok(None);
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance::<f64>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned read avoids UB.
-                Ok(Some(unsafe { std::ptr::read_unaligned(ptr) }))
-            }
-            #[cfg(target_family = "wasm")]
-            {
-                let _ = addr;
-                Ok(None)
-            }
-        }
-    }
+    read_f64_ordered(native_mem, address, Ordering::Relaxed)
+}
+
+/// Writes an `i8` to VM-managed native memory or an authorized foreign host pointer with
+/// `ordering`.
+pub(crate) fn write_i8_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    value: i8,
+    ordering: Ordering,
+) -> Result<()> {
+    write_fixed_ordered(native_mem, address, value.to_ne_bytes(), ordering)
 }
 
 /// Writes an `i8` to VM-managed native memory or an authorized foreign host pointer.
 pub(crate) fn write_i8(native_mem: &NativeMemory, address: i64, value: i8) -> Result<()> {
-    match native_mem.write_bytes_with_status(address, &[value.cast_unsigned()]) {
-        NativeAccessResult::Managed(()) => Ok(()),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 1)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 1)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 1)? else {
-                return Ok(());
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance_mut::<i8>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned write avoids UB.
-                unsafe {
-                    std::ptr::write_unaligned(ptr, value);
-                }
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = addr;
-            Ok(())
-        }
-    }
+    write_i8_ordered(native_mem, address, value, Ordering::Relaxed)
+}
+
+/// Writes an `i16` (native endian) to VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn write_i16_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    value: i16,
+    ordering: Ordering,
+) -> Result<()> {
+    write_fixed_ordered(native_mem, address, value.to_ne_bytes(), ordering)
 }
 
 /// Writes an `i16` (native endian) to VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn write_i16(native_mem: &NativeMemory, address: i64, value: i16) -> Result<()> {
-    match native_mem.write_bytes_with_status(address, &value.to_ne_bytes()) {
-        NativeAccessResult::Managed(()) => Ok(()),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 2)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 2)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 2)? else {
-                return Ok(());
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance_mut::<i16>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned write avoids UB.
-                unsafe {
-                    std::ptr::write_unaligned(ptr, value);
-                }
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = addr;
-            Ok(())
-        }
-    }
+    write_i16_ordered(native_mem, address, value, Ordering::Relaxed)
+}
+
+/// Writes an `i32` (native endian) to VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn write_i32_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    value: i32,
+    ordering: Ordering,
+) -> Result<()> {
+    write_fixed_ordered(native_mem, address, value.to_ne_bytes(), ordering)
 }
 
 /// Writes an `i32` (native endian) to VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn write_i32(native_mem: &NativeMemory, address: i64, value: i32) -> Result<()> {
-    match native_mem.write_bytes_with_status(address, &value.to_ne_bytes()) {
-        NativeAccessResult::Managed(()) => Ok(()),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
-                return Ok(());
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance_mut::<i32>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned write avoids UB.
-                unsafe {
-                    std::ptr::write_unaligned(ptr, value);
-                }
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = addr;
-            Ok(())
-        }
-    }
+    write_i32_ordered(native_mem, address, value, Ordering::Relaxed)
+}
+
+/// Writes an `i64` (native endian) to VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn write_i64_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    value: i64,
+    ordering: Ordering,
+) -> Result<()> {
+    write_fixed_ordered(native_mem, address, value.to_ne_bytes(), ordering)
 }
 
 /// Writes an `i64` (native endian) to VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn write_i64(native_mem: &NativeMemory, address: i64, value: i64) -> Result<()> {
-    match native_mem.write_bytes_with_status(address, &value.to_ne_bytes()) {
-        NativeAccessResult::Managed(()) => Ok(()),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
-                return Ok(());
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance_mut::<i64>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned write avoids UB.
-                unsafe {
-                    std::ptr::write_unaligned(ptr, value);
-                }
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = addr;
-            Ok(())
-        }
-    }
+    write_i64_ordered(native_mem, address, value, Ordering::Relaxed)
+}
+
+/// Writes an `f32` (native endian) to VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn write_f32_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    value: f32,
+    ordering: Ordering,
+) -> Result<()> {
+    write_fixed_ordered(native_mem, address, value.to_ne_bytes(), ordering)
 }
 
 /// Writes an `f32` (native endian) to VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn write_f32(native_mem: &NativeMemory, address: i64, value: f32) -> Result<()> {
-    match native_mem.write_bytes_with_status(address, &value.to_ne_bytes()) {
-        NativeAccessResult::Managed(()) => Ok(()),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 4)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 4)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 4)? else {
-                return Ok(());
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance_mut::<f32>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned write avoids UB.
-                unsafe {
-                    std::ptr::write_unaligned(ptr, value);
-                }
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = addr;
-            Ok(())
-        }
-    }
+    write_f32_ordered(native_mem, address, value, Ordering::Relaxed)
+}
+
+/// Writes an `f64` (native endian) to VM-managed native memory or an authorized foreign host
+/// pointer with `ordering`.
+pub(crate) fn write_f64_ordered(
+    native_mem: &NativeMemory,
+    address: i64,
+    value: f64,
+    ordering: Ordering,
+) -> Result<()> {
+    write_fixed_ordered(native_mem, address, value.to_ne_bytes(), ordering)
 }
 
 /// Writes an `f64` (native endian) to VM-managed native memory or an authorized foreign host
 /// pointer.
 pub(crate) fn write_f64(native_mem: &NativeMemory, address: i64, value: f64) -> Result<()> {
-    match native_mem.write_bytes_with_status(address, &value.to_ne_bytes()) {
-        NativeAccessResult::Managed(()) => Ok(()),
-        NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, 8)),
-        NativeAccessResult::Freed => Err(freed_memory_error(address, 8)),
-        NativeAccessResult::Unmanaged => {
-            let Some(addr) = authorize_foreign_host_address(native_mem, address, 8)? else {
-                return Ok(());
-            };
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let ptr = std::ptr::with_exposed_provenance_mut::<f64>(addr);
-                // SAFETY: Foreign host access is authorized and unaligned write avoids UB.
-                unsafe {
-                    std::ptr::write_unaligned(ptr, value);
-                }
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = addr;
-            Ok(())
-        }
-    }
+    write_f64_ordered(native_mem, address, value, Ordering::Relaxed)
 }
 
 /// Reads `len` bytes from VM-managed native memory or an authorized foreign host pointer.
@@ -805,5 +844,94 @@ mod tests {
         assert!(write_bytes(&native_mem, addr, &[1, 2, 3, 4]).is_err());
         assert!(set_bytes(&native_mem, addr, 4, 0xFF).is_err());
         assert!(compare_exchange(&native_mem, addr, [0; 4], [1; 4]).is_err());
+    }
+
+    #[test]
+    fn test_ordered_read_write_all_widths_alignments_and_sentinel() {
+        #[repr(align(8))]
+        struct Aligned([u8; 64]);
+
+        let memory = NativeMemory::with_foreign_host_access(true);
+        let mut foreign = Aligned([0; 64]);
+        let foreign_base =
+            i64::try_from(foreign.0.as_mut_ptr().expose_provenance()).expect("host address");
+        let managed_base = memory.allocate(64).expect("managed allocation");
+
+        for base in [foreign_base, managed_base] {
+            for offset in [8i64, 9i64] {
+                let addr = base + offset;
+                for (w_ord, r_ord) in [
+                    (Ordering::Relaxed, Ordering::Relaxed),
+                    (Ordering::Release, Ordering::Acquire),
+                    (Ordering::AcqRel, Ordering::AcqRel),
+                    (Ordering::SeqCst, Ordering::SeqCst),
+                ] {
+                    write_i8_ordered(&memory, addr, -42, w_ord).expect("write_i8_ordered");
+                    assert_eq!(
+                        read_i8_ordered(&memory, addr, r_ord).expect("read_i8_ordered"),
+                        Some(-42)
+                    );
+
+                    write_i16_ordered(&memory, addr, -1234, w_ord).expect("write_i16_ordered");
+                    assert_eq!(
+                        read_i16_ordered(&memory, addr, r_ord).expect("read_i16_ordered"),
+                        Some(-1234)
+                    );
+
+                    write_i32_ordered(&memory, addr, 0x1234_5678, w_ord)
+                        .expect("write_i32_ordered");
+                    assert_eq!(
+                        read_i32_ordered(&memory, addr, r_ord).expect("read_i32_ordered"),
+                        Some(0x1234_5678)
+                    );
+
+                    write_i64_ordered(&memory, addr, 0x0102_0304_0506_0708, w_ord)
+                        .expect("write_i64_ordered");
+                    assert_eq!(
+                        read_i64_ordered(&memory, addr, r_ord).expect("read_i64_ordered"),
+                        Some(0x0102_0304_0506_0708)
+                    );
+
+                    write_f32_ordered(&memory, addr, 3.25, w_ord).expect("write_f32_ordered");
+                    assert_eq!(
+                        read_f32_ordered(&memory, addr, r_ord)
+                            .expect("read_f32_ordered")
+                            .map(f32::to_bits),
+                        Some(3.25f32.to_bits())
+                    );
+
+                    write_f64_ordered(&memory, addr, -6.5, w_ord).expect("write_f64_ordered");
+                    assert_eq!(
+                        read_f64_ordered(&memory, addr, r_ord)
+                            .expect("read_f64_ordered")
+                            .map(f64::to_bits),
+                        Some((-6.5f64).to_bits())
+                    );
+                }
+
+                // Exercise non-ordered convenience wrappers too.
+                write_i8(&memory, addr, 17).expect("write_i8");
+                assert_eq!(read_i8(&memory, addr).expect("read_i8"), Some(17));
+                write_i16(&memory, addr, 321).expect("write_i16");
+                assert_eq!(read_i16(&memory, addr).expect("read_i16"), Some(321));
+                write_f32(&memory, addr, 1.5).expect("write_f32");
+                assert_eq!(
+                    read_f32(&memory, addr).expect("read_f32").map(f32::to_bits),
+                    Some(1.5f32.to_bits())
+                );
+            }
+        }
+
+        // Small sentinel addresses (< FOREIGN_HOST_MIN_ADDRESS) are no-ops / None.
+        assert_eq!(
+            read_i8_ordered(&memory, 16, Ordering::SeqCst).expect("sentinel read_i8"),
+            None
+        );
+        write_i8_ordered(&memory, 16, 1, Ordering::SeqCst).expect("sentinel write_i8");
+        assert_eq!(
+            read_i64_ordered(&memory, 16, Ordering::SeqCst).expect("sentinel read_i64"),
+            None
+        );
+        write_i64_ordered(&memory, 16, 1, Ordering::SeqCst).expect("sentinel write_i64");
     }
 }

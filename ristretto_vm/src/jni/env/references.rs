@@ -7,7 +7,7 @@
 
 use super::{env_ref, throw_java_error};
 use crate::JavaError;
-use crate::jni::references::classify_ref;
+use crate::jni::references::{RefIdentity, classify_ref};
 use crate::jni::types::{
     JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNIEnv, JObjectRefType, jboolean, jint, jobject, jweak,
 };
@@ -88,7 +88,8 @@ pub(crate) unsafe extern "system" fn delete_local_ref(env: *mut JNIEnv, obj: job
 
 /// `IsSameObject(JNIEnv *env, jobject obj1, jobject obj2)`.
 ///
-/// Per JNI spec, a cleared weak global reference compares equal to `NULL`.
+/// Per JNI spec, a cleared weak global reference compares equal to `NULL`, and comparing a `jweak`
+/// must not resurrect a weakly-reachable referent during concurrent GC marking.
 pub(crate) unsafe extern "system" fn is_same_object(
     env: *mut JNIEnv,
     obj1: jobject,
@@ -98,12 +99,17 @@ pub(crate) unsafe extern "system" fn is_same_object(
     let Some(env) = (unsafe { env_ref(env) }) else {
         return JNI_FALSE;
     };
-    let o1 = env.resolve_object(obj1);
-    let o2 = env.resolve_object(obj2);
-    let same = match (o1, o2) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.ptr_eq(&b),
-        _ => false,
+    let same = match (env.resolve_identity(obj1), env.resolve_identity(obj2)) {
+        (RefIdentity::Null, RefIdentity::Null) => true,
+        (RefIdentity::Strong(a), RefIdentity::Strong(b)) => a.ptr_eq(&b),
+        (RefIdentity::Weak(w), RefIdentity::Null) | (RefIdentity::Null, RefIdentity::Weak(w)) => {
+            w.is_cleared()
+        }
+        (RefIdentity::Weak(w), RefIdentity::Strong(s))
+        | (RefIdentity::Strong(s), RefIdentity::Weak(w)) => w.refers_to(&s),
+        (RefIdentity::Weak(w1), RefIdentity::Weak(w2)) => w1.same_target(&w2),
+        (RefIdentity::Strong(_), RefIdentity::Null)
+        | (RefIdentity::Null, RefIdentity::Strong(_)) => false,
     };
     if same { JNI_TRUE } else { JNI_FALSE }
 }

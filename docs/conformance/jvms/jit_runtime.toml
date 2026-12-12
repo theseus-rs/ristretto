@@ -50,3 +50,10 @@ spec = ["jvms6"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Hot calls to System.arraycopy overlapping shifts and ArrayStoreException, Arrays, String, and Integer/Long bit intrinsics match reference semantics."
+
+[[case]]
+id = "JVMS.JIT.CATCH_RESOLUTION_ERROR_PROPAGATION"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Exception handler catch-class resolution failures (e.g. IllegalAccessError) propagate out of hot JIT frames past subsequent catch handlers instead of being swallowed as non-matches."

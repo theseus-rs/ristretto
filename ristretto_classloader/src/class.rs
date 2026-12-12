@@ -123,7 +123,7 @@ pub enum InitializationAction {
 /// - Static fields: initialized via `<clinit>` during class initialization
 /// - Instance fields: initialized via `<init>` during object construction
 /// - `Unsafe.allocateInstance()`: allocates and zeroes memory but does NOT call constructors
-#[expect(clippy::struct_field_names)]
+#[expect(clippy::struct_excessive_bools, clippy::struct_field_names)]
 #[derive(Debug)]
 pub struct Class {
     class_loader: Option<Weak<ClassLoader>>,
@@ -170,6 +170,9 @@ pub struct Class {
     /// These are initialized during object construction (`<init>`).
     /// Zero values are set during allocation; actual initialization happens in constructors.
     object_fields: Vec<Arc<Field>>,
+    /// True if this class declares at least one non-static `final` field (requires a JLS §17.5
+    /// freeze fence on normal return from `<init>`).
+    has_final_instance_fields: bool,
     /// Methods declared in this class, stored in class file order to match JVM behavior.
     /// Using `IndexMap` to preserve insertion order, which is required for reflection APIs
     /// like `getDeclaredMethods()` to return methods in a consistent order.
@@ -354,6 +357,10 @@ impl Class {
             _ => {}
         }
 
+        let has_final_instance_fields = object_fields
+            .iter()
+            .any(|f| f.access_flags().contains(FieldAccessFlags::FINAL));
+
         Ok(Arc::new(Self {
             class_loader,
             unloadable,
@@ -378,6 +385,7 @@ impl Class {
             static_fields,
             static_values,
             object_fields,
+            has_final_instance_fields,
             methods,
             object: RwLock::new(None),
             protection_domain: RwLock::new(None),

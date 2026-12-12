@@ -43,7 +43,6 @@ use crate::method_ref_cache::{InvokeKind, MethodRefError, MethodRefErrorKind, Re
 use crate::module_system::{ALL_UNNAMED, AccessCheckResult, ModuleSystem};
 use ristretto_classfile::{ClassAccessFlags, Constant, FieldType, JavaStr, MethodAccessFlags};
 use ristretto_classloader::{Class, Method, ResolvedMethod};
-use ristretto_types::Assignable;
 use std::sync::Arc;
 
 /// Resolves a method reference from the constant pool with JPMS access checking and caching.
@@ -389,12 +388,7 @@ pub(crate) async fn resolve_symbolic_class(
         }
         Err(crate::Error::Throwable(cause)) => {
             let class = cause.as_object_ref()?.class().clone();
-            if !thread
-                .class("java/lang/ClassNotFoundException")
-                .await?
-                .is_assignable_from(thread, &class)
-                .await?
-            {
+            if !is_class_not_found_exception(&class)? {
                 return Err(crate::Error::Throwable(cause));
             }
             cause
@@ -416,6 +410,17 @@ pub(crate) async fn resolve_symbolic_class(
         )
         .await?;
     Err(crate::Error::Throwable(error))
+}
+
+fn is_class_not_found_exception(class: &Arc<Class>) -> Result<bool> {
+    let mut current = Some(class.clone());
+    while let Some(candidate) = current {
+        if candidate.name() == "java/lang/ClassNotFoundException" {
+            return Ok(true);
+        }
+        current = candidate.parent()?;
+    }
+    Ok(false)
 }
 
 pub(super) fn is_magic_accessor(class: &Arc<Class>) -> bool {

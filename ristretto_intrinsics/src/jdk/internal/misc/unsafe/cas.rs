@@ -1,11 +1,8 @@
-use super::{
-    REFERENCE_SIZE, STATIC_FIELD_OFFSET_MASK, checked_field_word, read_field_as,
-    store_instance_field_word,
-};
+use super::{REFERENCE_SIZE, STATIC_FIELD_OFFSET_MASK};
 use crate::foreign_memory;
 use crate::java::lang::class::get_class_no_init;
+use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThan, GreaterThanOrEqual};
-use ristretto_classfile::{BaseType, JAVA_11};
 use ristretto_classloader::{FlatReferenceMut, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{InternalError, InvalidOperand};
@@ -40,38 +37,9 @@ fn exchange_bytes<T: Thread + 'static, const N: usize>(
         .map_err(|err| InternalError(err.to_string()))
 }
 
-async fn exchange_field_word<T: Thread + 'static>(
-    thread: &T,
-    base: &Value,
-    offset: i64,
-    base_type: BaseType,
-    update: impl FnOnce(&Value) -> Result<Option<Value>>,
-) -> Result<Value> {
-    let index = usize::try_from(offset & !STATIC_FIELD_OFFSET_MASK)?;
-    if offset & STATIC_FIELD_OFFSET_MASK != 0 {
-        let class = get_class_no_init(thread, base).await?;
-        let (field, storage) = class.static_field_value(index)?;
-        let mut slot = storage
-            .write()
-            .map_err(|e| ristretto_types::Error::PoisonedLock(e.to_string()))?;
-        let old = read_field_as(slot.clone(), Some(base_type));
-        if let Some(value) = update(&old)? {
-            *slot = checked_field_word(&field, value)?;
-        }
-        Ok(old)
-    } else {
-        let mut object = base.as_object_mut()?;
-        let old = read_field_as(object.value_at_slot(index)?, Some(base_type));
-        if let Some(value) = update(&old)? {
-            store_instance_field_word(&mut object, index, value)?;
-        }
-        Ok(old)
-    }
-}
-
 // The JDK implements subword exchanges by aligning a byte address down to a word.
-// Field offsets in this VM are storage slots. Use hardware atomic CAS on flat instance
-// fields and static lock synchronization on static fields.
+// Field offsets in this VM are storage slots. Use hardware atomic CAS on both flat instance
+// fields and static field raw atomic cells.
 async fn exchange_int_word<T: Thread + 'static, const N: usize>(
     thread: &T,
     mut parameters: Parameters,
@@ -95,16 +63,10 @@ async fn exchange_int_word<T: Thread + 'static, const N: usize>(
     let witness = if base.is_null() {
         i32::try_from(offset)?
     } else if offset & STATIC_FIELD_OFFSET_MASK != 0 {
-        exchange_field_word(thread, &base, offset, BaseType::Int, |old| {
-            let old = old.as_i32()?;
-            if (old & mask) == (expected & mask) {
-                Ok(Some(Value::Int((old & !mask) | (new & mask))))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?
-        .as_i32()?
+        let index = usize::try_from(offset & !STATIC_FIELD_OFFSET_MASK)?;
+        let class = get_class_no_init(thread, &base).await?;
+        let (_field, storage) = class.static_field_value(index)?;
+        storage.compare_exchange_int_masked(expected, new, mask)?
     } else {
         let index = usize::try_from(offset)?;
         let object = base.as_object_ref()?;
@@ -193,15 +155,10 @@ pub async fn compare_and_exchange_long<T: Thread + 'static>(
         // Match Unsafe reads of an unallocated address.
         offset
     } else if offset & STATIC_FIELD_OFFSET_MASK != 0 {
-        exchange_field_word(&*thread, &base, offset, BaseType::Long, |old| {
-            if old.as_i64()? == expected {
-                Ok(Some(Value::Long(new)))
-            } else {
-                Ok(None)
-            }
-        })
-        .await?
-        .as_i64()?
+        let index = usize::try_from(offset & !STATIC_FIELD_OFFSET_MASK)?;
+        let class = get_class_no_init(&*thread, &base).await?;
+        let (_field, storage) = class.static_field_value(index)?;
+        storage.compare_exchange_long(expected, new)?
     } else {
         let index = usize::try_from(offset)?;
         let object = base.as_object_ref()?;
@@ -244,24 +201,12 @@ async fn exchange_reference<T: Thread + 'static>(
     if base.is_null() {
         return Err(NullPointerException(None).into());
     }
-    let matches = |old: &Value| match (old, &expected) {
-        (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
-        (Value::Object(None), Value::Object(None)) => true,
-        _ => false,
-    };
     let slot = usize::try_from(offset & !STATIC_FIELD_OFFSET_MASK)?;
     if offset & STATIC_FIELD_OFFSET_MASK != 0 {
         let class = get_class_no_init(thread, &base).await?;
         let (field, storage) = class.static_field_value(slot)?;
-        let mut storage = storage
-            .write()
-            .map_err(|e| ristretto_types::Error::PoisonedLock(e.to_string()))?;
-        let old = storage.clone();
-        let equal = matches(&old);
-        if equal {
-            *storage = field.checked_value(replacement)?;
-        }
-        return Ok((old, equal));
+        let checked = field.checked_value(replacement)?;
+        return Ok(storage.compare_exchange(&expected, checked)?);
     }
     let mut reference = base.as_reference_mut()?;
     match &mut *reference {

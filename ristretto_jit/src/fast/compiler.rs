@@ -32,7 +32,7 @@ use cranelift::codegen::ir::{AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRe
 use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::ExceptionTableEntry;
-use ristretto_classfile::{BaseType, ClassFile, Constant, ConstantPool, Method};
+use ristretto_classfile::{BaseType, ClassFile, Constant, ConstantPool, FieldAccessFlags, Method};
 use std::any::Any;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -444,6 +444,13 @@ impl PrecountState {
     }
 }
 
+fn class_has_final_instance_fields(class_file: &ClassFile<'_>) -> bool {
+    class_file.fields.iter().any(|field| {
+        field.access_flags.contains(FieldAccessFlags::FINAL)
+            && !field.access_flags.contains(FieldAccessFlags::STATIC)
+    })
+}
+
 fn call_target_info(target: CallTarget) -> (u16, bool, u32) {
     match target {
         CallTarget::Static(i) => (i, false, FAST_INVOKE_STATIC),
@@ -644,6 +651,7 @@ struct EmitCtx<'a> {
     throw_policy: ThrowPolicy<'a>,
     ic_table: &'a FastIcTable,
     method_kind_flags: i32,
+    emit_final_freeze: bool,
     return_base_type: Option<BaseType>,
     scope_id: usize,
     cursors: &'a mut IcCursors,

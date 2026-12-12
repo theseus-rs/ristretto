@@ -15,6 +15,7 @@ use ristretto_classloader::{
     Class, Field, FlatFieldKind, FlatObjectView, FlatReferenceMut, StaticFieldStorage, Value,
 };
 use ristretto_gc::{GarbageCollector, HeapRef};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 pub(crate) type FieldRefEntry = OnceLock<Arc<ResolvedFieldRef>>;
@@ -90,17 +91,6 @@ impl ResolvedFieldRef {
         matches!(self.storage, FieldStorage::Static(_))
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
-    ))]
     pub(crate) fn is_volatile(&self) -> bool {
         self.field
             .access_flags()
@@ -369,10 +359,14 @@ impl ResolvedFieldRef {
         let FieldStorage::Static(storage) = &self.storage else {
             return Err(InternalError("Expected static field storage".to_owned()));
         };
-        Ok(storage
-            .read()
-            .map_err(|error| PoisonedLock(error.to_string()))?
-            .clone())
+        let ordering = if self.is_volatile() {
+            Ordering::SeqCst
+        } else {
+            Ordering::Relaxed
+        };
+        storage
+            .load_ordered(ordering)
+            .map_err(|error| PoisonedLock(error.to_string()))
     }
 
     pub(crate) fn put_static(&self, value: Value) -> Result<()> {
@@ -381,10 +375,14 @@ impl ResolvedFieldRef {
             return Err(InternalError("Expected static field storage".to_owned()));
         };
         let value = self.field.checked_value(value)?;
-        *storage
-            .write()
-            .map_err(|error| PoisonedLock(error.to_string()))? = value;
-        Ok(())
+        let ordering = if self.is_volatile() {
+            Ordering::SeqCst
+        } else {
+            Ordering::Relaxed
+        };
+        storage
+            .store_ordered(value, ordering)
+            .map_err(|error| PoisonedLock(error.to_string()))
     }
 }
 
