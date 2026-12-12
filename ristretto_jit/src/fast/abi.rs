@@ -779,6 +779,59 @@ impl FastIcTable {
             ic.reset();
         }
     }
+
+    /// Returns `true` if any populated `CallIc`, `AllocIc`, or `TypeCheckIc` slot in this table
+    /// caches a `type_id` matched by `contains_type_id`.
+    #[must_use]
+    pub fn references_type_ids(&self, contains_type_id: impl Fn(u32) -> bool) -> bool {
+        for ic in &self.calls {
+            let count = ic.pic_len().min(PIC_ENTRIES);
+            for slot in ic.pic_type_ids.iter().take(count) {
+                let tid = slot.load(Ordering::Acquire);
+                if tid != 0 && contains_type_id(tid) {
+                    return true;
+                }
+            }
+        }
+        for ic in &self.allocs {
+            if ic.state.load(Ordering::Acquire) != AllocIc::UNRESOLVED {
+                let tid = ic.type_id.load(Ordering::Acquire);
+                if tid != 0 && contains_type_id(tid) {
+                    return true;
+                }
+            }
+        }
+        for ic in &self.type_checks {
+            let state = ic.state.load(Ordering::Acquire);
+            if state != TypeCheckIc::UNRESOLVED && state != TypeCheckIc::ANY_OBJECT {
+                let tid = ic.target_type_id.load(Ordering::Acquire);
+                if tid != 0 && contains_type_id(tid) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resets all call/indy sites and any allocation or type-check sites matching an unloaded
+    /// `type_id` so recycled `TypeTable` IDs can never alias a previously unloaded class.
+    pub fn reset_for_unloaded_types(&self, contains_type_id: impl Fn(u32) -> bool) {
+        self.reset_calls();
+        for ic in &self.allocs {
+            let tid = ic.type_id.load(Ordering::Acquire);
+            if tid != 0 && contains_type_id(tid) {
+                ic.state.store(AllocIc::UNRESOLVED, Ordering::Release);
+                ic.type_id.store(0, Ordering::Release);
+            }
+        }
+        for ic in &self.type_checks {
+            let tid = ic.target_type_id.load(Ordering::Acquire);
+            if tid != 0 && contains_type_id(tid) {
+                ic.state.store(TypeCheckIc::UNRESOLVED, Ordering::Release);
+                ic.target_type_id.store(0, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// Cold `extern "C"` runtime helper symbol names imported by `FastCompiler`.
@@ -946,6 +999,54 @@ impl FastFunction {
                 // and `args` has at least 5 elements matching the wide ABI pointer contract.
                 unsafe { f(ctx, args.as_ptr()) }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fast_ic_table_references_and_resets_unloaded_types() {
+        let table = FastIcTable::new(1, 0, 0, 1, 1, 0, Vec::new());
+        assert!(!table.references_type_ids(|_| true));
+
+        if let Some(call_ic) = table.calls.first() {
+            call_ic
+                .state
+                .store(CallIc::POLYMORPHIC_FAST, Ordering::Release);
+            call_ic.pic_count.store(1, Ordering::Release);
+            if let Some(slot) = call_ic.pic_type_ids.first() {
+                slot.store(42, Ordering::Release);
+            }
+        }
+        assert!(table.references_type_ids(|tid| tid == 42));
+        assert!(!table.references_type_ids(|tid| tid == 99));
+
+        if let Some(alloc_ic) = table.allocs.first() {
+            alloc_ic.state.store(AllocIc::READY, Ordering::Release);
+            alloc_ic.type_id.store(43, Ordering::Release);
+        }
+        assert!(table.references_type_ids(|tid| tid == 43));
+
+        if let Some(tc_ic) = table.type_checks.first() {
+            tc_ic
+                .state
+                .store(TypeCheckIc::EXACT_MATCH_ONLY, Ordering::Release);
+            tc_ic.target_type_id.store(44, Ordering::Release);
+        }
+        assert!(table.references_type_ids(|tid| tid == 44));
+
+        table.reset_for_unloaded_types(|tid| tid == 43 || tid == 44);
+        assert!(!table.references_type_ids(|tid| tid == 42 || tid == 43 || tid == 44));
+        if let Some(alloc_ic) = table.allocs.first() {
+            assert_eq!(alloc_ic.state.load(Ordering::Acquire), AllocIc::UNRESOLVED);
+            assert_eq!(alloc_ic.type_id.load(Ordering::Acquire), 0);
+        }
+        if let Some(tc_ic) = table.type_checks.first() {
+            assert_eq!(tc_ic.state.load(Ordering::Acquire), TypeCheckIc::UNRESOLVED);
+            assert_eq!(tc_ic.target_type_id.load(Ordering::Acquire), 0);
         }
     }
 }

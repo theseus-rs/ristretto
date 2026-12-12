@@ -149,7 +149,7 @@ pub fn get_table_bytes_native<T: Thread + 'static>(
         return Ok(Some(Value::Object(None)));
     };
     let signed: Vec<i8> = bytes.into_iter().map(u8::cast_signed).collect();
-    let arr = Value::new_object(vm.garbage_collector(), Reference::from(signed));
+    let arr = Value::try_new_object(vm.garbage_collector(), Reference::from(signed))?;
     Ok(Some(arr))
 }
 

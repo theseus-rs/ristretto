@@ -171,11 +171,22 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     return Ok::<_, crate::Error>(InvokeSlowOutcome::NoopInit);
                 }
 
+                let recv_unloadable = has_recv
+                    && parameters
+                        .first()
+                        .and_then(|v| match v {
+                            Value::Object(Some(obj)) => obj.object_class().ok(),
+                            _ => None,
+                        })
+                        .is_some_and(|c| c.is_unloadable());
+                let cache_target_in_ic = caller_class.is_unloadable()
+                    || (!target_class.is_unloadable() && !recv_unloadable);
+
                 let direct_jit_eligible = !vm.is_debug_active()
                     && !thread.has_mounted_continuation()
                     && intrinsic.is_none()
                     && !resolved.is_polymorphic
-                    && !resolved.has_call_site_type()
+                    && resolved.call_site_type.is_none()
                     && !target_method.is_native();
 
                 // Reuse an already-compiled fast callee immediately without re-entering the
@@ -193,6 +204,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
                         callee_fn,
                         recv_tid,
+                        cache_in_ic: cache_target_in_ic,
                     });
                 }
 
@@ -200,7 +212,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 // native, `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by
                 // `run_async_gc_safe`) has already mirrored the full active Fast-JIT / inlined
                 // frame chain onto `thread.stack`.
-                let call_site_type = resolved.call_site_type();
+                let call_site_type = resolved.call_site_type_value();
                 let result = thread
                     .execute_from_fast_jit(
                         &target_class,
@@ -214,7 +226,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 {
                     refresh_vector_type_ids(&vm, &gc).await;
                 }
-                let promoted_callee = if direct_jit_eligible {
+                let promoted_callee = if direct_jit_eligible && cache_target_in_ic {
                     vm.compiler()
                         .and_then(|c| c.lookup_fast_compiled(&target_method))
                 } else {
@@ -229,7 +241,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     ret_type,
                     promoted_callee,
                     recv_tid,
-                    mark_slow_only: matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
+                    mark_slow_only: cache_target_in_ic
+                        && matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
                         && permanently_slow,
                 })
             });
@@ -242,28 +255,31 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 Ok(InvokeSlowOutcome::FastDirect {
                     callee_fn,
                     recv_tid,
+                    cache_in_ic,
                 }) => {
                     // Populate CallIc atomically under its epoch-checked writer lock so concurrent
                     // resolvers never publish torn `(pic_type_ids[i], pic_fn_ptrs[i])` pairs and a
                     // concurrent class redefinition (`FastIcTable::reset_calls`) never gets
                     // overwritten with a stale target.
-                    let ic_target =
-                        if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
-                            Some(CallIcTarget::DirectFast {
-                                fn_ptr: callee_fn.entry_point_addr(),
-                                owner: callee_fn.clone(),
-                            })
-                        } else if recv_tid != 0 {
-                            Some(CallIcTarget::PolymorphicFast {
-                                expected_type_id: recv_tid,
-                                fn_ptr: callee_fn.entry_point_addr(),
-                                owner: callee_fn.clone(),
-                            })
-                        } else {
-                            None
-                        };
-                    if let Some(target) = ic_target {
-                        let _ = ic_table.try_populate_call(ic, call_epoch, target);
+                    if cache_in_ic {
+                        let ic_target =
+                            if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special) {
+                                Some(CallIcTarget::DirectFast {
+                                    fn_ptr: callee_fn.entry_point_addr(),
+                                    owner: callee_fn.clone(),
+                                })
+                            } else if recv_tid != 0 {
+                                Some(CallIcTarget::PolymorphicFast {
+                                    expected_type_id: recv_tid,
+                                    fn_ptr: callee_fn.entry_point_addr(),
+                                    owner: callee_fn.clone(),
+                                })
+                            } else {
+                                None
+                            };
+                        if let Some(target) = ic_target {
+                            let _ = ic_table.try_populate_call(ic, call_epoch, target);
+                        }
                     }
                     // Immediately invoke the compiled callee directly on this thread!
                     let ret = with_fast_jit_stack(|| {
@@ -317,6 +333,7 @@ enum InvokeSlowOutcome {
     FastDirect {
         callee_fn: Arc<FastFunction>,
         recv_tid: u32,
+        cache_in_ic: bool,
     },
     Executed {
         result: Option<Value>,

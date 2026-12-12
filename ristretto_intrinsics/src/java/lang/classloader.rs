@@ -63,6 +63,7 @@ fn validate_class_file_version<V: VM>(vm: &V, class_file: &ClassFile<'_>) -> Res
 /// Class-definition flag from `OpenJDK`'s `MethodHandleNatives.Constants`.
 const NESTMATE_CLASS: i32 = 0x0000_0001;
 const HIDDEN_CLASS: i32 = 0x0000_0002;
+const STRONG_LOADER_LINK: i32 = 0x0000_0004;
 
 /// Set the defining class loader and module on a class mirror created by defineClass.
 ///
@@ -174,8 +175,7 @@ fn class_byte_range(offset: i32, length: i32, size: i32) -> Result<std::ops::Ran
 /// The `defineClass0` method is used by Java 8 and earlier versions.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "class definition validates bounds, runs instrumentation transformers, checks format/duplicates, and links hierarchy in one cohesive JVMS §5.3.5 flow"
+    reason = "wrapper forwarding JVMS §5.3.5 class-definition parameters"
 )]
 pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
     thread: &Arc<T>,
@@ -187,6 +187,38 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
     defining_class_loader: Option<Weak<ClassLoader>>,
     protection_domain: Value,
     is_hidden: bool,
+) -> Result<Value> {
+    class_object_from_bytes_with_options(
+        thread,
+        expected_name,
+        source_file,
+        bytes,
+        offset,
+        length,
+        defining_class_loader,
+        protection_domain,
+        is_hidden,
+        false,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "class definition validates bounds, runs instrumentation transformers, checks format/duplicates, and links hierarchy in one cohesive JVMS §5.3.5 flow"
+)]
+async fn class_object_from_bytes_with_options<T: Thread + 'static>(
+    thread: &Arc<T>,
+    expected_name: Option<String>,
+    source_file: Option<GcObject>,
+    bytes: &[u8],
+    offset: i32,
+    length: i32,
+    defining_class_loader: Option<Weak<ClassLoader>>,
+    protection_domain: Value,
+    is_hidden: bool,
+    strong_loader_link: bool,
 ) -> Result<Value> {
     let range = class_byte_range(offset, length, i32::try_from(bytes.len())?)?;
     let bytes = bounds::range(bytes, range, "ClassLoader.defineClass bytes")?;
@@ -329,7 +361,12 @@ pub(crate) async fn class_object_from_bytes<T: Thread + 'static>(
 
     let class = if is_hidden {
         let suffix = vm.next_hidden_class_suffix()?;
-        let class = Class::from_hidden(defining_class_loader, class_file, suffix)?;
+        let class = Class::from_hidden_with_options(
+            defining_class_loader,
+            class_file,
+            suffix,
+            strong_loader_link,
+        )?;
         class.apply_jfr_preparation(&jfr_prep);
         class
     } else {
@@ -540,7 +577,7 @@ pub async fn define_class_0_1<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let class_data = parameters.pop()?;
     let flags = parameters.pop_int()?;
-    let _initialize = parameters.pop_bool()?;
+    let initialize = parameters.pop_bool()?;
     let protection_domain = parameters.pop()?;
     let length = parameters.pop_int()?;
     let offset = parameters.pop_int()?;
@@ -567,7 +604,8 @@ pub async fn define_class_0_1<T: Thread + 'static>(
     // Runtime package identity includes the defining loader in the Rust class metadata.
     let defining_class_loader = lookup_class.class_loader()?.as_ref().map(Arc::downgrade);
     let is_hidden = flags & HIDDEN_CLASS != 0;
-    let class = class_object_from_bytes(
+    let strong_loader_link = flags & STRONG_LOADER_LINK != 0;
+    let class = class_object_from_bytes_with_options(
         &thread,
         if is_hidden { None } else { expected_name },
         None,
@@ -577,6 +615,7 @@ pub async fn define_class_0_1<T: Thread + 'static>(
         defining_class_loader,
         effective_protection_domain,
         is_hidden,
+        strong_loader_link,
     )
     .await?;
     // JVMS 5.3.5 and MethodHandles.Lookup#defineHiddenClass require a generated
@@ -604,6 +643,9 @@ pub async fn define_class_0_1<T: Thread + 'static>(
     if !class_data.is_null() {
         let mut class_object = class.as_object_mut()?;
         class_object.set_value("classData", class_data)?;
+    }
+    if initialize {
+        thread.resolve_class(&defined_class, true).await?;
     }
     Ok(Some(class))
 }
@@ -906,14 +948,18 @@ pub async fn retrieve_directives<T: Thread + 'static>(
 
     let string_array_class = thread.class("[Ljava/lang/String;").await?;
     let gc = vm.garbage_collector();
-    let classes_array = Value::new_object(
+    let classes_array = Value::try_new_object_async(
         gc,
         Reference::try_from((string_array_class.clone(), classes))?,
-    );
-    let class_enabled_array = Value::new_object(gc, Reference::from(class_enabled));
+    )
+    .await?;
+    let class_enabled_array =
+        Value::try_new_object_async(gc, Reference::from(class_enabled)).await?;
     let packages_array =
-        Value::new_object(gc, Reference::try_from((string_array_class, packages))?);
-    let package_enabled_array = Value::new_object(gc, Reference::from(package_enabled));
+        Value::try_new_object_async(gc, Reference::try_from((string_array_class, packages))?)
+            .await?;
+    let package_enabled_array =
+        Value::try_new_object_async(gc, Reference::from(package_enabled)).await?;
 
     let directives_class = thread.class("java/lang/AssertionStatusDirectives").await?;
     let mut directives = Object::new(directives_class)?;
@@ -922,7 +968,7 @@ pub async fn retrieve_directives<T: Thread + 'static>(
     directives.set_value("packages", packages_array)?;
     directives.set_value("packageEnabled", package_enabled_array)?;
     directives.set_value("deflt", Value::from(config.user_default()))?;
-    Ok(Some(Value::from_object(gc, directives)))
+    Ok(Some(Value::try_from_object_async(gc, directives).await?))
 }
 
 #[cfg(test)]

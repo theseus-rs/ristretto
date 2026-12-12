@@ -1,4 +1,5 @@
 use super::GarbageCollector;
+use crate::header::ObjectHeader;
 use std::sync::Arc;
 
 /// Progress of one resumable object scan.
@@ -43,26 +44,44 @@ pub trait HeapOwner: Send + Sync {
     fn release_heap_roots(&self);
 }
 
-/// VM-supplied callback participating in GC root scanning, conditional Full-GC tracing
-/// (such as JLS §12.7 class-loader reachability), and pre-sweep metadata unloading.
-pub trait GcReachabilityHook: Send + Sync {
-    /// Reports managed object headers that must be treated as roots during a **Young**
-    /// collection (class unloading only occurs during Full collections).
-    fn visit_young_roots(&self, visitor: &mut dyn FnMut(*mut crate::header::ObjectHeader));
+/// VM hook integrating class, class-loader, and weak hidden-class unloading with GC cycles.
+///
+/// Implementations must never acquire locks that mutators hold across allocations, safepoints,
+/// or `reference_processing_lock()` (such as `GcWeak`/`FlatWeak::upgrade`), ensuring deadlock-free
+/// zero-STW concurrent execution.
+pub trait ClassUnloadingHook: Send + Sync {
+    /// Visits all off-heap references owned by unloadable classes/loaders during a Young GC
+    /// so minor collections never prematurely reclaim young objects referenced from old
+    /// unloadable class metadata.
+    fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader));
 
-    /// Conditionally marks managed objects owned by entities whose sentinel header (e.g., a
-    /// custom `ClassLoader`) is already marked in the current **Full** collection cycle.
+    /// Traces outgoing heap edges of any tracked unloadable loader or class whose managed
+    /// header is currently live (`is_live(hdr) == true`) and has not yet been traced in
+    /// `cycle_id`.
     ///
-    /// Returns `true` if any previously unmarked header was supplied to `mark`.
-    fn trace_full_conditional(
+    /// Returns `true` if at least one new header was passed to `visit`, allowing the collector
+    /// to iterate to a sound JLS §12.7 reachability fixpoint.
+    fn trace_marked_full(
         &self,
-        is_marked: &dyn Fn(*mut crate::header::ObjectHeader) -> bool,
-        mark: &mut dyn FnMut(*mut crate::header::ObjectHeader),
+        cycle_id: u64,
+        is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+        visit: &mut dyn FnMut(*mut ObjectHeader),
     ) -> bool;
 
-    /// Detaches and unloads VM metadata for entities whose sentinel header is not live at the
-    /// end of a **Full** collection's reference-processing phase (immediately before sweep).
-    fn on_full_unload(&self, is_live: &dyn Fn(*mut crate::header::ObjectHeader) -> bool);
+    /// Invoked during Full GC `RefProcess` strictly after mark barriers have closed and the
+    /// live set for `cycle_id` is final (before `Sweeping` deallocates dead headers).
+    ///
+    /// Implementations identify definitively unreachable unloadable loaders and classes here
+    /// and queue them for post-sweep reclamation.
+    fn on_full_mark_complete(&self, _cycle_id: u64, _is_live: &dyn Fn(*mut ObjectHeader) -> bool) {}
+
+    /// Invoked during Full GC `Finishing` strictly after all Immix blocks and LOS spans have
+    /// been swept (before `CycleStage::Idle` is published).
+    ///
+    /// Implementations prune unloaded loaders/classes from VM and JIT caches, prune cleared
+    /// weak pools (e.g., `StringPool`), and recycle `TypeTable` IDs via
+    /// [`GarbageCollector::unregister_type`].
+    fn on_full_sweep_complete(&self, collector: &GarbageCollector);
 }
 
 /// Visit outgoing managed references. Implementations must not allocate Java objects.

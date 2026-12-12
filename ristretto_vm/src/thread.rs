@@ -817,16 +817,43 @@ impl Thread {
         });
         if let Some(context) = &thread.gc_context {
             let weak_thread = Arc::downgrade(&thread);
+            #[cfg(all(
+                not(target_family = "wasm"),
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            ))]
+            let weak_slot = Arc::downgrade(context.slot());
             let scanner: ristretto_gc::handshake::FrameRootScanner = Box::new(move |visitor| {
                 if let Some(thread) = weak_thread.upgrade() {
                     let stack = thread.stack.read();
                     for entry in &stack.entries {
-                        if let Some(loader_hdr) = entry.frame.class().defining_loader_header_raw() {
-                            visitor(loader_hdr);
-                        }
+                        Self::visit_unloadable_frame_class(entry.frame.class(), visitor);
                         if let Some(state) = &entry.state {
                             state.visit_roots(visitor);
                         }
+                    }
+                }
+                #[cfg(all(
+                    not(target_family = "wasm"),
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                ))]
+                if let Some(slot) = weak_slot.upgrade() {
+                    let top = slot.shadow_frame_top.load(Ordering::Acquire);
+                    if !top.is_null() {
+                        crate::fast_jit::visit_fast_shadow_frame_class_mirrors(top, visitor);
                     }
                 }
             });
@@ -835,6 +862,29 @@ impl Thread {
             }
         }
         thread
+    }
+
+    /// Visits the defining `Class` mirror (and non-weak-hidden custom `ClassLoader`) of an
+    /// active unloadable frame so executing methods cannot have their class unloaded mid-frame.
+    fn visit_unloadable_frame_class(
+        frame_class: &Class,
+        visitor: &mut dyn FnMut(*mut ristretto_gc::ObjectHeader),
+    ) {
+        if !frame_class.is_unloadable() {
+            return;
+        }
+        let mirror = frame_class.mirror_header_raw();
+        if !mirror.is_null() {
+            visitor(mirror);
+        }
+        if !frame_class.is_weak_hidden()
+            && let Ok(Some(loader)) = frame_class.class_loader()
+        {
+            let lhdr = loader.object_header_raw();
+            if !lhdr.is_null() {
+                visitor(lhdr);
+            }
+        }
     }
 
     /// Get the identifier of the carrier thread.

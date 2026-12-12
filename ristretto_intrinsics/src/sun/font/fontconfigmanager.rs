@@ -267,10 +267,10 @@ async fn make_fc_font_object<T: Thread + 'static>(
     fc_font_object.set_value("styleStr", font.style_name.to_object(thread).await?)?;
     fc_font_object.set_value("fullName", font.full_name.to_object(thread).await?)?;
     fc_font_object.set_value("fontFile", font.font_file.to_object(thread).await?)?;
-    Ok(Value::new_object(
-        vm.garbage_collector(),
-        Reference::Object(fc_font_object),
-    ))
+    Ok(
+        Value::try_new_object_async(vm.garbage_collector(), Reference::Object(fc_font_object))
+            .await?,
+    )
 }
 
 async fn populate_font_config<T: Thread + 'static>(
@@ -309,13 +309,14 @@ async fn write_font_config<T: Thread + 'static>(
         for (slot, dir) in cache_dirs.iter_mut().zip(dirs) {
             *slot = dir.to_string_lossy().as_ref().to_object(&thread).await?;
         }
-        let cache_dirs_value = Value::new_object(
+        let cache_dirs_value = Value::try_new_object_async(
             vm.garbage_collector(),
             Reference::Array(ristretto_classloader::ObjectArray {
                 class: string_array_class,
                 elements: cache_dirs,
             }),
-        );
+        )
+        .await?;
         let mut fc_info = fc_info_obj.as_object_mut()?;
         fc_info.set_value("fcVersion", Value::Int(FONTCONFIG_VERSION))?;
         fc_info.set_value("cacheDirs", cache_dirs_value)?;
@@ -374,13 +375,16 @@ async fn write_font_config<T: Thread + 'static>(
             for fallback in ranked.iter().skip(1) {
                 elems.push(make_fc_font_object(&thread, &fc_font_class, fallback).await?);
             }
-            Some(Value::new_object(
-                vm.garbage_collector(),
-                Reference::Array(ristretto_classloader::ObjectArray {
-                    class: fc_font_array_class.clone(),
-                    elements: elems,
-                }),
-            ))
+            Some(
+                Value::try_new_object_async(
+                    vm.garbage_collector(),
+                    Reference::Array(ristretto_classloader::ObjectArray {
+                        class: fc_font_array_class.clone(),
+                        elements: elems,
+                    }),
+                )
+                .await?,
+            )
         } else {
             None
         };

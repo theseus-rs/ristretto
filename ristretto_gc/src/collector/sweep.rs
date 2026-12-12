@@ -574,6 +574,17 @@ impl GarbageCollector {
             }
         }
 
+        if kind == CollectionKind::Full && self.has_class_unloading_hooks.load(Ordering::Acquire) {
+            let hooks: Vec<std::sync::Arc<dyn super::ClassUnloadingHook>> = self
+                .class_unloading_hooks
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for hook in hooks {
+                hook.on_full_sweep_complete(self);
+            }
+        }
+
         if self.config.verify_heap {
             self.verify_heap_post_sweep(kind, cur_cycle);
         }

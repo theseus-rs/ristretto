@@ -44,7 +44,9 @@ pub async fn fill_spans<T: Thread + 'static>(
         let si_class = si.as_object_ref()?.class().clone();
         let next_resolved = si_class.resolve_method("nextSpan", "([I)Z")?;
         let next_span = si_class.select_concrete_method(&next_resolved)?;
-        let box_val = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32; 4]));
+        let box_val =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(vec![0i32; 4]))
+                .await?;
         loop {
             let Some(res) = thread
                 .execute(

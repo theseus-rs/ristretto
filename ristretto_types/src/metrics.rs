@@ -172,12 +172,17 @@ impl VmMetrics {
         };
         let mut current = self.loaded_class_bytes.load(Ordering::Acquire);
         loop {
+            let unloaded = self.unloaded_class_bytes.load(Ordering::Acquire);
+            let active = current.saturating_sub(unloaded);
+            let Some(active_next) = active.checked_add(total_bytes) else {
+                return false;
+            };
+            if active_next > limit {
+                return false;
+            }
             let Some(next) = current.checked_add(total_bytes) else {
                 return false;
             };
-            if next > limit {
-                return false;
-            }
             match self.loaded_class_bytes.compare_exchange_weak(
                 current,
                 next,
@@ -194,6 +199,13 @@ impl VmMetrics {
         self.class_load_time_ns
             .fetch_add(elapsed_ns, Ordering::Relaxed);
         true
+    }
+
+    /// Records an unloaded class and credits its estimated metadata bytes back to metaspace.
+    pub fn record_class_unloaded(&self, total_bytes: u64) {
+        self.unloaded_classes.fetch_add(1, Ordering::Relaxed);
+        self.unloaded_class_bytes
+            .fetch_add(total_bytes, Ordering::Relaxed);
     }
 
     /// Records class bytecode verification duration.

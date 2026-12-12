@@ -49,6 +49,69 @@ const _: () = assert!(FastShadowFrame::PREV_OFFSET as usize == offset_of!(Shadow
 const _: () = assert!(FastShadowFrame::COUNT_OFFSET as usize == offset_of!(ShadowFrame, count));
 const _: () = assert!(FastShadowFrame::SLOTS_OFFSET as usize == offset_of!(ShadowFrame, slots));
 
+/// Visits `java.lang.Class` mirror headers (and custom `ClassLoader` object headers) for all
+/// unloadable classes currently executing in native Fast-JIT or inlined frames starting at
+/// `shadow_frame_top`, ensuring active static methods keep their defining class and loader alive
+/// during GC marking (JLS §12.7).
+pub(crate) fn visit_fast_shadow_frame_class_mirrors(
+    shadow_frame_top: *const ShadowFrame,
+    visitor: &mut dyn FnMut(*mut ObjectHeader),
+) {
+    let mut cur = shadow_frame_top.cast::<u8>();
+    let cap = (ristretto_jit::fast::MAX_FAST_CALL_DEPTH as usize) + 256;
+    let mut visited = 0usize;
+    while !cur.is_null() && visited < cap {
+        visited += 1;
+        // SAFETY: `cur` is a live stack-allocated `FastShadowFrame` on a stopped/handshaking
+        // mutator thread.
+        let sf = unsafe { &*cur.cast::<FastShadowFrame>() };
+        if sf.class_ptr != 0 {
+            // SAFETY: `sf.class_ptr` points to a `CompiledClassOwner` retained by `FastIcTable`.
+            let owner = unsafe { &*(sf.class_ptr as *const CompiledClassOwner) };
+            visit_unloadable_frame_class(&owner.class, visitor);
+        }
+        if sf.inline_frame_id != 0 && sf.ic_table_ptr != 0 {
+            // SAFETY: `sf.ic_table_ptr` points to the active function's pinned `FastIcTable`.
+            let ic_table =
+                unsafe { &*(sf.ic_table_ptr as *const ristretto_jit::fast::FastIcTable) };
+            let mut id = sf.inline_frame_id;
+            let mut depth = 0usize;
+            while id != 0 && depth < 16 {
+                let Some(entry) = ic_table.inline_frames.get((id - 1) as usize) else {
+                    break;
+                };
+                if entry.class_ptr != 0 {
+                    // SAFETY: `entry.class_ptr` is retained in `ic_table.owners`.
+                    let owner = unsafe { &*(entry.class_ptr as *const CompiledClassOwner) };
+                    visit_unloadable_frame_class(&owner.class, visitor);
+                }
+                id = entry.parent;
+                depth += 1;
+            }
+        }
+        cur = sf.prev;
+    }
+}
+
+#[inline]
+fn visit_unloadable_frame_class(class: &Class, visitor: &mut dyn FnMut(*mut ObjectHeader)) {
+    if !class.is_unloadable() {
+        return;
+    }
+    let mirror = class.mirror_header_raw();
+    if !mirror.is_null() {
+        visitor(mirror);
+    }
+    if !class.is_weak_hidden()
+        && let Ok(Some(loader)) = class.class_loader()
+    {
+        let lhdr = loader.object_header_raw();
+        if !lhdr.is_null() {
+            visitor(lhdr);
+        }
+    }
+}
+
 /// Returns the flat Immix heap geometry constants for [`ristretto_jit::fast::FastCompiler`].
 #[must_use]
 pub(crate) const fn flat_heap_abi(arena_always_contiguous: bool) -> FlatHeapAbi {
@@ -792,5 +855,85 @@ fn decode_field_bits(gc: &Arc<GarbageCollector>, ft: &FieldType, bits: i64) -> V
         FieldType::Object(_) | FieldType::Array(_) => Value::Object(
             GcObject::from_heap_ref_rooted(gc, HeapRef(bits as usize as *mut ObjectHeader)),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+    use ristretto_classloader::{ClassLoader, ClassPath};
+    use ristretto_jit::fast::InlineFrameEntry;
+
+    #[tokio::test]
+    async fn test_visit_fast_jit_shadow_frames_visits_unloadable_owners_and_inlines() -> Result<()>
+    {
+        let gc = GarbageCollector::new();
+        let custom_loader = ClassLoader::new_custom("jit_unload", ClassPath::new(Vec::new()));
+        let loader_obj = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        custom_loader.set_object(Some(loader_obj)).await;
+
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("JitUnloadable")?;
+        let cf = ClassFile {
+            constant_pool: pool,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class,
+            ..Default::default()
+        };
+        let class = Class::from(Some(Arc::downgrade(&custom_loader)), cf.clone())?;
+        let mirror = Value::Object(Some(GcObject::try_new_primitive_array(
+            &gc,
+            &BaseType::Byte,
+            4,
+        )?));
+        class.set_object(Some(mirror))?;
+
+        let owner = Arc::new(CompiledClassOwner {
+            class: Arc::clone(&class),
+            class_file: Arc::new(cf),
+        });
+        let owner_ptr = Arc::as_ptr(&owner) as usize;
+
+        // Include one valid inline frame (id=1 -> parent=99 which exercises the out-of-range break).
+        let ic_table = Arc::new(ristretto_jit::fast::FastIcTable::new(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            vec![InlineFrameEntry {
+                parent: 99,
+                caller_bci: 0,
+                class_ptr: owner_ptr,
+                method_ptr: 0,
+            }],
+        ));
+        let shadow = FastShadowFrame {
+            prev: std::ptr::null(),
+            count: 0,
+            slots: std::ptr::null_mut(),
+            class_ptr: owner_ptr,
+            method_ptr: 0,
+            ic_table_ptr: Arc::as_ptr(&ic_table) as usize,
+            current_bci: 0,
+            inline_frame_id: 1,
+        };
+
+        let mut visited = Vec::new();
+        visit_fast_shadow_frame_class_mirrors(
+            std::ptr::from_ref(&shadow).cast::<ShadowFrame>(),
+            &mut |hdr| {
+                visited.push(hdr);
+            },
+        );
+        // Visits both mirror and loader header from outer frame AND inline frame.
+        assert!(visited.len() >= 4);
+        Ok(())
     }
 }

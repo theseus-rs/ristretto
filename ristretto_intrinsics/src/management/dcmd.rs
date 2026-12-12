@@ -166,7 +166,9 @@ pub(crate) async fn get_diagnostic_commands<T: Thread + 'static>(
     }
     let array_class = thread.class("[Ljava/lang/String;").await?;
     let reference = Reference::try_from((array_class, elements))?;
-    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
+    Ok(Some(
+        Value::try_new_object_async(vm.garbage_collector(), reference).await?,
+    ))
 }
 
 /// Returns `DiagnosticCommandInfo[]` for the requested command names.
@@ -295,7 +297,9 @@ pub(crate) async fn get_diagnostic_command_info<T: Thread + 'static>(
 
     let array_class = thread.class(&array_sig).await?;
     let reference = Reference::try_from((array_class, infos))?;
-    Ok(Some(Value::new_object(vm.garbage_collector(), reference)))
+    Ok(Some(
+        Value::try_new_object_async(vm.garbage_collector(), reference).await?,
+    ))
 }
 
 fn format_help_for(spec: &CmdSpec) -> String {

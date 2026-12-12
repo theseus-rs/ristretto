@@ -332,12 +332,75 @@ impl FlatWeak {
                 .store(std::ptr::null_mut(), Ordering::Release);
         }
     }
+
+    /// Executes an off-heap SATB write barrier before overwriting a slot that held this weak edge.
+    ///
+    /// Must not be called while holding any lock acquired by a
+    /// [`ClassUnloadingHook`](crate::ClassUnloadingHook).
+    pub fn write_barrier_overwrite(&self) {
+        let Some(gc) = self.collector.upgrade() else {
+            return;
+        };
+        if !gc.satb_is_active() {
+            return;
+        }
+        let _guard = gc.reference_processing_lock();
+        if self.slot.cleared.load(Ordering::Acquire) {
+            return;
+        }
+        let target = self.slot.target.load(Ordering::Acquire);
+        if !target.is_null() {
+            gc.write_barrier_off_heap(target, std::ptr::null_mut());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::collector::GarbageCollector;
+
+    #[test]
+    fn test_flat_weak_write_barrier_overwrite() {
+        let gc = GarbageCollector::new();
+        let tid = gc.register_type(crate::TypeDescriptor {
+            kind: crate::FlatObjectKind::Instance,
+            instance_size: 32,
+            ref_offsets: Box::new([]),
+            reference_kind: None,
+            referent_offset: 0,
+            klass_token: 0,
+            klass_owner: None,
+        });
+        let (header, root) = gc.alloc_flat_zeroed_rooted(32, tid, 0, 0).expect("alloc");
+        // SAFETY: `header` is live and rooted in `gc`.
+        let weak = unsafe { FlatWeak::new(Arc::downgrade(&gc), header, ReferenceKind::Weak) };
+
+        // SATB inactive path.
+        weak.write_barrier_overwrite();
+
+        // SATB active path.
+        // SAFETY: `satb_active_flag_ptr` points to the live collector's `AtomicU8`.
+        unsafe {
+            (&*gc.satb_active_flag_ptr()).store(1, Ordering::Release);
+        }
+        weak.write_barrier_overwrite();
+
+        // Cleared path under active SATB.
+        weak.clear();
+        weak.write_barrier_overwrite();
+        // SAFETY: `satb_active_flag_ptr` points to the live collector's `AtomicU8`.
+        unsafe {
+            (&*gc.satb_active_flag_ptr()).store(0, Ordering::Release);
+        }
+
+        gc.unroot_flat_header(root, header);
+        gc.stop().expect("stop");
+        drop(gc);
+
+        // Dropped collector path.
+        weak.write_barrier_overwrite();
+    }
 
     #[test]
     fn test_flat_weak_target_header_raw_and_shade_for_satb() {

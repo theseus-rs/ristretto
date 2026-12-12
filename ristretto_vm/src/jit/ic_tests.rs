@@ -128,7 +128,7 @@ async fn pic_states_and_invalidation_under_live_vm() -> crate::Result<()> {
     let fast_fn = compiler
         .fast_cache
         .get(&cache_key(&call_method))
-        .and_then(|e| e.clone())
+        .and_then(|e| e.function.clone())
         .expect("caller compiled to FastFunction");
     let call_ic = fast_fn.ic_table().calls.first().expect("call IC slot 0");
     assert_eq!(call_ic.state_value(), CallIc::POLYMORPHIC_FAST);
@@ -584,7 +584,7 @@ async fn invokedynamic_direct_constant_mutable_callsite_and_error_replay() -> cr
     let const_fn = compiler
         .fast_cache
         .get(&cache_key(&call_const))
-        .and_then(|e| e.clone())
+        .and_then(|e| e.function.clone())
         .expect("callConst compiled");
     assert_eq!(
         const_fn
@@ -613,7 +613,7 @@ async fn invokedynamic_direct_constant_mutable_callsite_and_error_replay() -> cr
     let mut_fn = compiler
         .fast_cache
         .get(&cache_key(&call_mut))
-        .and_then(|e| e.clone())
+        .and_then(|e| e.function.clone())
         .expect("callMut compiled");
     assert_eq!(
         mut_fn
@@ -662,7 +662,7 @@ async fn invokedynamic_direct_constant_mutable_callsite_and_error_replay() -> cr
     let val_fn = compiler
         .fast_cache
         .get(&cache_key(&call_const_val))
-        .and_then(|e| e.clone())
+        .and_then(|e| e.function.clone())
         .expect("callConstVal compiled");
     assert_eq!(
         val_fn
@@ -678,5 +678,186 @@ async fn invokedynamic_direct_constant_mutable_callsite_and_error_replay() -> cr
         .await?
         .expect("string result");
     assert_eq!(second.as_string()?, "constant-singleton");
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "white-box test builds synthetic classes and exercises active/retired IC eviction on class unload"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_classes_unloaded_evicts_retires_and_resets_fast_jit_caches() -> crate::Result<()> {
+    use ahash::AHashSet;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+    use ristretto_classloader::{Object, Value};
+    use ristretto_jit::fast::CallIc;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+
+    let make_class = |name: &str, super_name: &str, ret_val: i8| -> crate::Result<Arc<Class>> {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class(name)?;
+        let super_class = pool.add_class(super_name)?;
+        let code_name = pool.add_utf8("Code")?;
+        let val_name = pool.add_utf8("val")?;
+        let val_desc = pool.add_utf8("()I")?;
+        let method = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: val_name,
+            descriptor_index: val_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Bipush(ret_val), Instruction::Ireturn],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        };
+        Ok(Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: pool,
+                this_class,
+                super_class,
+                methods: vec![method],
+                ..Default::default()
+            },
+        )?)
+    };
+
+    let base = make_class("UnloadIcBase", "java/lang/Object", 0)?;
+    thread.register_class(base.clone()).await?;
+    let sub1 = make_class("UnloadIcSub1", "UnloadIcBase", 11)?;
+    sub1.set_parent(Some(base.clone()))?;
+    thread.register_class(sub1.clone()).await?;
+    let sub2 = make_class("UnloadIcSub2", "UnloadIcBase", 22)?;
+    sub2.set_parent(Some(base.clone()))?;
+    thread.register_class(sub2.clone()).await?;
+
+    let mut cpool = ConstantPool::default();
+    let this_class = cpool.add_class("UnloadIcCaller")?;
+    let super_class = cpool.add_class("java/lang/Object")?;
+    let base_cp = cpool.add_class("UnloadIcBase")?;
+    let val_ref = cpool.add_method_ref(base_cp, "val", "()I")?;
+    let code_name = cpool.add_utf8("Code")?;
+    let call_name = cpool.add_utf8("call")?;
+    let call_desc = cpool.add_utf8("(LUnloadIcBase;)I")?;
+    let caller = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cpool,
+            this_class,
+            super_class,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: call_name,
+                descriptor_index: call_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokevirtual(val_ref),
+                        Instruction::Ireturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    thread.register_class(caller.clone()).await?;
+    let call_method = caller.try_get_method("call", "(LUnloadIcBase;)I")?;
+
+    let obj1 = Value::from_object(gc, Object::new(sub1.clone())?);
+    let obj2 = Value::from_object(gc, Object::new(sub2.clone())?);
+    let sub1_tid = sub1.gc_type_id(gc)?;
+    let sub2_tid = sub2.gc_type_id(gc)?;
+    let compiler = vm.compiler().expect("JIT compiler enabled");
+
+    // 1. Stack-sensitive method populates negative `FastCacheEntry { function: None }`.
+    let class_cls = thread.class("java/lang/Class").await?;
+    let for_name = class_cls.try_get_method("forName", "(Ljava/lang/String;)Ljava/lang/Class;")?;
+    assert!(
+        compiler
+            .compile_fast(&vm, &thread, &class_cls, &for_name)
+            .await
+            .is_none()
+    );
+
+    // 2. Populate CallIc with `sub1` and `sub2`, then unload `sub1_tid` -> retires from fast_cache.
+    assert_eq!(
+        thread
+            .execute(&caller, &call_method, std::slice::from_ref(&obj1))
+            .await?,
+        Some(Value::Int(11))
+    );
+    assert_eq!(
+        thread
+            .execute(&caller, &call_method, std::slice::from_ref(&obj2))
+            .await?,
+        Some(Value::Int(22))
+    );
+    let fn_retired = compiler
+        .fast_cache
+        .get(&cache_key(&call_method))
+        .and_then(|e| e.function.clone())
+        .expect("caller compiled");
+    assert!(
+        fn_retired
+            .ic_table()
+            .references_type_ids(|tid| tid == sub1_tid)
+    );
+    compiler.on_classes_unloaded(&AHashSet::new(), &AHashSet::from([sub1_tid]));
+    assert!(!compiler.fast_cache.contains_key(&cache_key(&call_method)));
+
+    // 3. Re-execute to recompile with `sub2_tid`, push a second retired copy referencing `sub2_tid`,
+    //    and unload `sub2_tid` -> resets IC on surviving retired entry AND retires active entry.
+    assert_eq!(
+        thread
+            .execute(&caller, &call_method, std::slice::from_ref(&obj2))
+            .await?,
+        Some(Value::Int(22))
+    );
+    let fn_active = compiler
+        .fast_cache
+        .get(&cache_key(&call_method))
+        .and_then(|e| e.function.clone())
+        .expect("caller recompiled");
+    compiler
+        .retired_fast_functions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((Arc::as_ptr(&caller) as usize, Vec::new(), fn_active.clone()));
+    compiler.on_classes_unloaded(&AHashSet::new(), &AHashSet::from([sub2_tid]));
+    assert_eq!(
+        fn_active
+            .ic_table()
+            .calls
+            .first()
+            .expect("call IC")
+            .state_value(),
+        CallIc::UNRESOLVED
+    );
+
+    // 4. Recompile once more, then unload `caller` itself -> evicts active AND drops retired entries.
+    assert_eq!(
+        thread
+            .execute(&caller, &call_method, std::slice::from_ref(&obj1))
+            .await?,
+        Some(Value::Int(11))
+    );
+    compiler.on_classes_unloaded(
+        &AHashSet::from([Arc::as_ptr(&caller) as usize]),
+        &AHashSet::from([sub1_tid]),
+    );
+    assert!(!compiler.fast_cache.contains_key(&cache_key(&call_method)));
     Ok(())
 }

@@ -26,7 +26,8 @@ async fn wrap_byte_array<T: Thread + 'static>(
 ) -> Result<(Value, Value)> {
     let vm = thread.vm()?;
     let signed: Vec<i8> = bytes.into_iter().map(u8::cast_signed).collect();
-    let arr_val = Value::new_object(vm.garbage_collector(), Reference::from(signed));
+    let arr_val =
+        Value::try_new_object_async(vm.garbage_collector(), Reference::from(signed)).await?;
     let buffer = thread
         .try_invoke(
             "java.nio.ByteBuffer",

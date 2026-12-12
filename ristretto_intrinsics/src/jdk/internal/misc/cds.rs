@@ -110,7 +110,7 @@ async fn collect_loaded_class_names<V: VM>(vm: &V) -> Result<BTreeSet<String>> {
     }
 
     // 2. Custom class loaders
-    for loader in registry.all_loaders().await {
+    for loader in registry.all_loaders() {
         for class in loader.loaded_classes().await {
             if !class.is_primitive() && !class.is_hidden() && !class.is_array() {
                 names.insert(class.name().to_string());

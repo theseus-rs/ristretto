@@ -51,6 +51,13 @@ impl GcObjectWeak {
         self.inner.clear();
     }
 
+    /// Fires an off-heap SATB barrier before an unrooted metadata slot holding this handle is
+    /// overwritten. Must not be called while holding any lock acquired during GC class-unloading
+    /// tracing.
+    pub fn write_barrier_overwrite(&self) {
+        self.inner.write_barrier_overwrite();
+    }
+
     /// Returns the raw target `ObjectHeader` pointer if not cleared (for GC tracing hooks).
     #[must_use]
     pub fn target_header_raw(&self) -> *mut ObjectHeader {
@@ -63,60 +70,125 @@ impl GcObjectWeak {
     }
 }
 
-/// A JVM [`Value`] stored either strongly or weakly depending on loader unloadability.
+/// Heap value stored in off-heap class or class-loader metadata.
 ///
-/// Built-in loaders and their classes store strong references; unloadable custom class loaders
-/// store [`GcObjectWeak`] handles kept alive conditionally by GC reachability hooks per JLS §12.7.
+/// Built-in/permanent classes store [`Self::Strong`] (`GlobalRootSlot` rooted for VM lifetime).
+/// Unloadable classes (defined by custom `ClassLoader`s or weak hidden classes) store
+/// [`Self::Unrooted`] for non-null managed objects so metadata tables do not pin dead classes or
+/// loaders; liveness is instead propagated during GC marking through the class-unloading hook.
 #[derive(Clone, Debug)]
-pub enum ClassValueSlot {
-    /// Strongly rooted value (built-in class metadata, primitive, or `null`).
+pub enum ClassHeapValue {
+    /// Strongly rooted value (or primitive / `null` value with no GC root).
     Strong(Value),
-    /// Non-rooting weak edge to a flat Immix heap object.
-    Weak(GcObjectWeak),
+    /// Unrooted managed object reference guarded by a weak witness for safe upgrade and liveness.
+    Unrooted {
+        /// Raw object header pointer for lock-free GC marking traversal.
+        header: HeapRef,
+        /// Weak witness cleared when the target is reclaimed, providing SATB-safe upgrades.
+        weak: GcObjectWeak,
+    },
 }
 
-impl ClassValueSlot {
-    /// Constructs a slot from `value`, using a weak edge when `weak` is `true` and `value`
-    /// holds a non-null heap object.
+impl ClassHeapValue {
+    /// Stores `value` strongly (no GC hook needed; built-in permanent classes).
+    #[inline]
     #[must_use]
-    pub fn from_value(value: Value, weak: bool) -> Self {
-        if weak && let Value::Object(Some(obj)) = value {
-            return Self::Weak(obj.downgrade());
-        }
+    pub const fn strong(value: Value) -> Self {
         Self::Strong(value)
     }
 
-    /// Materializes a rooted [`Value`], returning `None` if a weak reference was cleared by GC.
+    /// Stores `value` without a permanent GC root when `value` is a non-null managed object.
+    ///
+    /// Executes an incremental SATB shade barrier on the target object if concurrent marking is
+    /// active, and must be called outside any lock acquired by a GC class-unloading hook.
+    #[inline]
+    #[must_use]
+    pub fn unrooted(value: Value) -> Self {
+        match value {
+            Value::Object(Some(obj)) => {
+                if let Some(gc) = obj.collector().upgrade() {
+                    gc.shade_flat_header(obj.header_ptr());
+                }
+                Self::Unrooted {
+                    header: obj.heap_ref(),
+                    weak: obj.downgrade(),
+                }
+            }
+            other => Self::Strong(other),
+        }
+    }
+
+    /// Selects [`Self::unrooted`] when `unrooted` is `true`, otherwise [`Self::strong`].
+    #[inline]
+    #[must_use]
+    pub fn from_value(unrooted: bool, value: Value) -> Self {
+        if unrooted {
+            Self::unrooted(value)
+        } else {
+            Self::strong(value)
+        }
+    }
+
+    /// Materializes a rooted [`Value`], returning `None` if an unrooted target has been collected.
+    ///
+    /// Must be called outside any lock acquired by a GC class-unloading hook.
+    #[inline]
     #[must_use]
     pub fn to_value(&self) -> Option<Value> {
         match self {
             Self::Strong(value) => Some(value.clone()),
-            Self::Weak(weak) => weak.upgrade().map(|obj| Value::Object(Some(obj))),
+            Self::Unrooted { weak, .. } => weak.upgrade().map(|obj| Value::Object(Some(obj))),
         }
     }
 
-    /// Returns the raw `ObjectHeader` pointer for a live weak edge, or null for strong/cleared slots.
+    /// Returns the raw [`ObjectHeader`] pointer if this entry holds a non-null, uncleared object.
+    #[inline]
     #[must_use]
-    pub fn weak_header_raw(&self) -> *mut ObjectHeader {
+    pub fn raw_header(&self) -> *mut ObjectHeader {
+        match self {
+            Self::Strong(Value::Object(Some(obj))) => obj.header_ptr(),
+            Self::Strong(_) => std::ptr::null_mut(),
+            Self::Unrooted { header, weak } => {
+                if weak.is_cleared() {
+                    std::ptr::null_mut()
+                } else {
+                    header.0
+                }
+            }
+        }
+    }
+
+    /// Returns the raw [`ObjectHeader`] pointer if this entry holds an unrooted, uncleared object,
+    /// or null for strong/cleared entries.
+    #[inline]
+    #[must_use]
+    pub fn unrooted_header_raw(&self) -> *mut ObjectHeader {
         match self {
             Self::Strong(_) => std::ptr::null_mut(),
-            Self::Weak(weak) => weak.target_header_raw(),
+            Self::Unrooted { header, weak } => {
+                if weak.is_cleared() {
+                    std::ptr::null_mut()
+                } else {
+                    header.0
+                }
+            }
         }
     }
 
-    /// Returns true if this slot holds a cleared weak reference.
+    /// Returns `true` if this entry holds an unrooted reference that has been cleared by GC.
+    #[inline]
     #[must_use]
     pub fn is_cleared(&self) -> bool {
-        match self {
-            Self::Strong(_) => false,
-            Self::Weak(weak) => weak.is_cleared(),
-        }
+        matches!(self, Self::Unrooted { weak, .. } if weak.is_cleared())
     }
 
-    /// Emits a SATB pre-write shade when replacing a weak slot during concurrent marking.
-    pub fn shade_for_satb(&self) {
-        if let Self::Weak(weak) = self {
-            weak.shade_for_satb();
+    /// Fires an off-heap SATB barrier when overwriting an unrooted entry.
+    ///
+    /// Must be called outside any lock acquired by a GC class-unloading hook.
+    #[inline]
+    pub fn fire_overwrite_barrier(&self) {
+        if let Self::Unrooted { weak, .. } = self {
+            weak.write_barrier_overwrite();
         }
     }
 }
