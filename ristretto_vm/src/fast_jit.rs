@@ -14,6 +14,7 @@
 )]
 
 mod alloc;
+mod deopt;
 mod exceptions;
 mod fields;
 mod indy;
@@ -204,6 +205,7 @@ pub(crate) fn fast_helper_symbols() -> Vec<(&'static str, *const u8)> {
             symbols::CALL_SYNC_INTRINSIC,
             intrinsics::jit_fast_call_sync_intrinsic as *const u8,
         ),
+        (symbols::DEOPT_TRAP, deopt::jit_fast_deopt_trap as *const u8),
     ]
 }
 
@@ -554,6 +556,151 @@ pub(crate) async fn execute_fast(
     Ok(return_val)
 }
 
+/// Executes an OSR-compiled [`FastFunction`] (`FastCompiler::compile_osr`) starting directly at
+/// a hot loop header using the thread's live JVM local variable buffer (`raw_locals`), keeping
+/// all live managed references rooted via `rooted_refs`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level OSR entry marshalling TLAB sync, rooted locals, and exception unwind"
+)]
+pub(crate) async fn execute_fast_osr(
+    function: &Arc<FastFunction>,
+    raw_locals: &[u64],
+    rooted_refs: &[GcObject],
+    gc: &Arc<GarbageCollector>,
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+) -> Result<Option<Value>> {
+    let Some(gc_ctx) = thread.gc_context() else {
+        return Err(InternalError(
+            "fast JIT OSR execution requires an attached ExecutionContext".to_owned(),
+        ));
+    };
+
+    let object_array_type_id = match vm.cached_object_array_type_id() {
+        0 => {
+            if let Ok(obj_arr_class) = thread.class("[Ljava/lang/Object;").await
+                && let Ok(tid) = obj_arr_class.gc_type_id(gc)
+            {
+                vm.set_cached_object_array_type_id(tid);
+                tid
+            } else {
+                0
+            }
+        }
+        tid => tid,
+    };
+
+    refresh_vector_type_ids(vm, gc).await;
+    let vector_tids = std::ptr::from_ref(vm.vector_type_ids());
+
+    let (arena_base, arena_end) = gc.arena_address_range();
+    let arena_len = arena_end.saturating_sub(arena_base);
+    let card_table_bias = gc.arena_card_table_bias();
+    let satb_active = gc.satb_active_flag_ptr().cast::<u8>();
+    let safepoint_flag = gc_ctx.safepoint_flag_ptr().cast::<u8>();
+
+    let (cursor, limit, alloc_mark_word) = gc_ctx.jit_tlab_sync_in();
+    let prev_shadow_frame_top = gc_ctx.shadow_frame_top();
+    let mut vm_ctx = FastVmContext {
+        gc,
+        gc_ctx,
+        vm,
+        thread,
+        entry_shadow_frame_top: prev_shadow_frame_top.cast(),
+        pending_exception_root: None,
+        pending_host_error: None,
+    };
+    let mut jit_ctx = FastJitContext {
+        tlab_cursor: cursor,
+        tlab_limit: limit,
+        tlab_span_start: cursor,
+        alloc_mark_word,
+        local_alloc_objects: 0,
+        safepoint_flag,
+        satb_active,
+        card_table_bias,
+        arena_base,
+        arena_len,
+        shadow_frame_top: prev_shadow_frame_top.cast(),
+        pending_exception: 0,
+        vm_ctx: (&raw mut vm_ctx).cast::<u8>(),
+        object_array_type_id,
+        call_depth: 0,
+        vector_tids,
+        thin_lock_obj: 0,
+        thin_lock_depth: 0,
+        thin_lock_pad: 0,
+    };
+
+    let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
+
+    let raw_ret = {
+        struct SyncOutGuard<'a, 'b> {
+            jit_ctx: &'a mut FastJitContext,
+            gc_ctx: &'b ExecutionContext,
+            prev_shadow_frame_top: *const ShadowFrame,
+        }
+        impl Drop for SyncOutGuard<'_, '_> {
+            fn drop(&mut self) {
+                if self.jit_ctx.thin_lock_obj != 0 {
+                    // SAFETY: `vm_ctx` lives on `execute_fast_osr`'s stack until after `SyncOutGuard` drops.
+                    let vm_ctx = unsafe { &*self.jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
+                    monitor::inflate_current_thread_thin_lock(self.jit_ctx, vm_ctx);
+                }
+                self.gc_ctx.jit_tlab_sync_out(
+                    self.jit_ctx.tlab_cursor,
+                    self.jit_ctx.tlab_span_start,
+                    self.jit_ctx.local_alloc_objects,
+                    self.prev_shadow_frame_top,
+                );
+            }
+        }
+        let guard = SyncOutGuard {
+            jit_ctx: &mut jit_ctx,
+            gc_ctx,
+            prev_shadow_frame_top,
+        };
+        let ctx_ptr: *mut FastJitContext = guard.jit_ctx;
+        let locals_ptr = raw_locals.as_ptr();
+        with_fast_jit_stack(|| {
+            // SAFETY: `ctx_ptr` is initialized, `rooted_refs` keep all live object locals rooted
+            // across entry, and `guard` flushes TLAB state back into `gc_ctx` on return.
+            unsafe { function.call_osr(ctx_ptr, locals_ptr) }
+        })
+    };
+    let _ = rooted_refs;
+
+    let return_val = if jit_ctx.pending_exception == 0 {
+        decode_return_value(gc, function.return_kind(), raw_ret)
+    } else {
+        None
+    };
+
+    if jit_ctx.pending_exception != 0 {
+        if let Some(host_err) = vm_ctx.pending_host_error.take() {
+            thread.cancel_explicit_monitors_since(entry_monitor_checkpoint);
+            return Err(host_err);
+        }
+        if let Some(exc_obj) = vm_ctx.pending_exception_root.take() {
+            return Err(crate::Error::Throwable(Value::Object(Some(exc_obj))));
+        }
+        let ptr_addr = jit_ctx.pending_exception as usize;
+        let ptr = ptr_addr as *mut ObjectHeader;
+        if ptr_addr >= align_of::<ObjectHeader>()
+            && ptr_addr.is_multiple_of(align_of::<ObjectHeader>())
+            && let Some(exc_obj) = GcObject::from_heap_ref_rooted(gc, HeapRef(ptr))
+        {
+            return Err(crate::Error::Throwable(Value::Object(Some(exc_obj))));
+        }
+        return Err(InternalError(
+            "fast JIT OSR threw an unrooted exception".to_owned(),
+        ));
+    }
+
+    Ok(return_val)
+}
+
 fn encode_value(val: &Value, kind: FastValueKind) -> Result<u64> {
     match (kind, val) {
         (FastValueKind::Int, Value::Int(v)) => Ok(i64::from(*v) as u64),
@@ -660,6 +807,31 @@ where
     F: Future<Output = Result<T>> + Send,
     T: Send,
 {
+    run_async_gc_safe_inner(jit_ctx, vm_ctx, future, false)
+}
+
+fn run_async_gc_safe_deopt<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    future: F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    run_async_gc_safe_inner(jit_ctx, vm_ctx, future, true)
+}
+
+fn run_async_gc_safe_inner<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    future: F,
+    exclude_top_frame: bool,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+{
     monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
     let exit_state = vm_ctx
         .thread
@@ -672,7 +844,11 @@ where
     {
         return Err(crate::Error::Exit(state.exit_code().unwrap_or(0)));
     }
-    let _stack_sync = FastStackSyncGuard::enter(jit_ctx, vm_ctx);
+    let _stack_sync = if exclude_top_frame {
+        FastStackSyncGuard::enter_excluding_top(jit_ctx, vm_ctx)
+    } else {
+        FastStackSyncGuard::enter(jit_ctx, vm_ctx)
+    };
     tlab_sync_out(jit_ctx, vm_ctx);
     let gc_ctx = vm_ctx.gc_ctx;
     let out = gc_ctx.detach_while(|| {
@@ -823,7 +999,7 @@ extern "C" fn jit_fast_card_mark_slow(ctx: *mut FastJitContext, owner: i64, slot
     );
 }
 
-fn flat_kind_to_fast(kind: FlatFieldKind) -> FastFieldKind {
+pub(crate) fn flat_kind_to_fast(kind: FlatFieldKind) -> FastFieldKind {
     match kind {
         FlatFieldKind::Boolean => FastFieldKind::Boolean,
         FlatFieldKind::Byte => FastFieldKind::Byte,

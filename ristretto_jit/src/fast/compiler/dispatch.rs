@@ -55,6 +55,32 @@ pub(super) fn emit_bytecode_loop(
     instructions: &[Instruction],
 ) -> Result<()> {
     let cfg = BytecodeCfg::analyze(instructions, blocks, emit.exception_table)?;
+    if emit.scope_id == 0 && !emit.has_monitors && emit.ea_plan.scalar_allocs.is_empty() {
+        let cha_bcis: ahash::AHashSet<usize> = emit
+            .inline_plan
+            .iter()
+            .filter_map(|(&(sid, bci), entry)| {
+                (sid == 0
+                    && matches!(
+                        entry,
+                        super::InlinePlanEntry::Unconditional {
+                            kind: super::InlineCalleeKind::ChaSpeculative,
+                            ..
+                        }
+                    ))
+                .then_some(bci)
+            })
+            .collect();
+        if !cha_bcis.is_empty() {
+            emit.deopt_local_types = cfg.compute_local_types_for_bcis(
+                instructions,
+                emit.exception_table,
+                emit.max_locals,
+                &emit.param_slots,
+                &cha_bcis,
+            );
+        }
+    }
     let entry_facts = emit.barrier_elision.snapshot_immutable();
     let mut block_exit_facts: AHashMap<usize, ImmutableFacts> = AHashMap::default();
     let mut edge_non_null: AHashMap<usize, Value> = AHashMap::default();
@@ -237,7 +263,7 @@ pub(super) fn emit_bytecode_loop(
             working_blocks.insert(target_pc, real_block);
         }
 
-        if instruction.changes_control_flow() {
+        if instruction.changes_control_flow() || emit.take_terminated() {
             block_is_terminated = true;
         }
     }
@@ -844,8 +870,41 @@ fn emit_instruction(
         Instruction::If_acmpne(a) => if_acmpne(builder, blocks, stack, bci, *a)?,
         Instruction::Goto(a) => goto(builder, blocks, stack, bci, *a)?,
         Instruction::Goto_w(a) => goto_w(builder, blocks, stack, bci, *a)?,
-        Instruction::Ifnull(a) => ifnull(builder, blocks, stack, bci, *a)?,
-        Instruction::Ifnonnull(a) => ifnonnull(builder, blocks, stack, bci, *a)?,
+        Instruction::Ifnull(a) => {
+            if emit
+                .ea_plan
+                .scalar_non_null_branches
+                .contains(&(emit.scope_id, bci))
+            {
+                let _ = stack.pop_object(builder)?;
+                // Scalar-replaced object is provably non-null; `ifnull` is never taken.
+                let next_pc = bci + instruction.byte_len(bci);
+                if let Some(&fallthrough_block) = blocks.get(&next_pc) {
+                    let args = stack.as_block_arguments();
+                    builder.ins().jump(fallthrough_block, &args);
+                }
+            } else {
+                ifnull(builder, blocks, stack, bci, *a)?;
+            }
+        }
+        Instruction::Ifnonnull(a) => {
+            if emit
+                .ea_plan
+                .scalar_non_null_branches
+                .contains(&(emit.scope_id, bci))
+            {
+                let _ = stack.pop_object(builder)?;
+                // Scalar-replaced object is provably non-null; `ifnonnull` is always taken.
+                let target_pc = usize::try_from(i64::try_from(bci)? + i64::from(*a))?;
+                let target_block = *blocks
+                    .get(&target_pc)
+                    .ok_or(InvalidBlockAddress(target_pc))?;
+                let args = stack.as_block_arguments();
+                builder.ins().jump(target_block, &args);
+            } else {
+                ifnonnull(builder, blocks, stack, bci, *a)?;
+            }
+        }
         Instruction::Tableswitch(ts) => tableswitch(builder, blocks, stack, bci, ts)?,
         Instruction::Lookupswitch(ls) => lookupswitch(builder, blocks, stack, bci, ls)?,
 
@@ -951,53 +1010,65 @@ fn emit_instruction(
             emit_invokedynamic(emit, builder, locals, stack, bci, *cp_idx)?;
         }
 
-        // Monitors
+        // Monitors (with Escape-Analysis Lock Elision on provably thread-local `NoEscape` objects)
         Instruction::Monitorenter => {
             let obj = stack.pop_object(builder)?;
-            let refs = stack_live_refs(stack);
-            emit.emit_null_check(builder, locals, &refs, obj, bci)?;
-            let ctx_ptr = emit.ctx_ptr;
-            let heap = emit.heap;
-            let helper = emit.helpers.monitorenter;
-            let shadow = emit.shadow;
-            emit_inline_thin_monitorenter(
-                builder,
-                ctx_ptr,
-                heap,
-                obj,
-                bci,
-                helper,
-                |b| shadow.spill(b, locals, &refs, &[obj], bci),
-                |b, done| {
-                    emit.emit_pending_exception_check(b, bci);
-                    b.ins().jump(done, &[]);
-                },
-            )?;
-            emit.barrier_elision.on_safepoint_or_call();
+            if !emit
+                .ea_plan
+                .no_escape_lock_sites
+                .contains(&(emit.scope_id, bci))
+            {
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+                let ctx_ptr = emit.ctx_ptr;
+                let heap = emit.heap;
+                let helper = emit.helpers.monitorenter;
+                let shadow = emit.shadow;
+                emit_inline_thin_monitorenter(
+                    builder,
+                    ctx_ptr,
+                    heap,
+                    obj,
+                    bci,
+                    helper,
+                    |b| shadow.spill(b, locals, &refs, &[obj], bci),
+                    |b, done| {
+                        emit.emit_pending_exception_check(b, bci);
+                        b.ins().jump(done, &[]);
+                    },
+                )?;
+                emit.barrier_elision.on_safepoint_or_call();
+            }
             emit.barrier_elision.record_non_null(obj);
         }
         Instruction::Monitorexit => {
             let obj = stack.pop_object(builder)?;
-            let refs = stack_live_refs(stack);
-            emit.emit_null_check(builder, locals, &refs, obj, bci)?;
-            let ctx_ptr = emit.ctx_ptr;
-            let heap = emit.heap;
-            let helper = emit.helpers.monitorexit;
-            let shadow = emit.shadow;
-            emit_inline_thin_monitorexit(
-                builder,
-                ctx_ptr,
-                heap,
-                obj,
-                bci,
-                helper,
-                |b| shadow.spill(b, locals, &refs, &[obj], bci),
-                |b, done| {
-                    emit.emit_pending_exception_check(b, bci);
-                    b.ins().jump(done, &[]);
-                },
-            )?;
-            emit.barrier_elision.on_safepoint_or_call();
+            if !emit
+                .ea_plan
+                .no_escape_lock_sites
+                .contains(&(emit.scope_id, bci))
+            {
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, obj, bci)?;
+                let ctx_ptr = emit.ctx_ptr;
+                let heap = emit.heap;
+                let helper = emit.helpers.monitorexit;
+                let shadow = emit.shadow;
+                emit_inline_thin_monitorexit(
+                    builder,
+                    ctx_ptr,
+                    heap,
+                    obj,
+                    bci,
+                    helper,
+                    |b| shadow.spill(b, locals, &refs, &[obj], bci),
+                    |b, done| {
+                        emit.emit_pending_exception_check(b, bci);
+                        b.ins().jump(done, &[]);
+                    },
+                )?;
+                emit.barrier_elision.on_safepoint_or_call();
+            }
             emit.barrier_elision.record_non_null(obj);
         }
 

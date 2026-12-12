@@ -1424,6 +1424,7 @@ impl InlineProvider for BarrierTestInliner {
         };
         Some(ResolvedInstanceField {
             byte_offset,
+            field_kind: ristretto_jit::fast::FastFieldKind::Reference,
             is_volatile: false,
             is_final: false,
             in_arena: true,

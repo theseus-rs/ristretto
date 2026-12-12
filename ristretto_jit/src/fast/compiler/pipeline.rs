@@ -4,10 +4,11 @@ use super::dispatch::{
     decode_raw_to_stack_type, emit_bytecode_loop, field_type_to_stack_type,
     field_type_to_value_kind,
 };
+use super::ea;
 use super::{
-    ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineProvider, LeafShadowMeta,
-    MAX_INLINE_DEPTH, MAX_TOTAL_INLINE_INSTRUCTIONS, NoInline, PendingExceptionDispatch,
-    PrecountState, ShadowState, ThrowPolicy, call_target_info, classify_intrinsic,
+    ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineCalleeKind, InlinePlanEntry,
+    InlineProvider, LeafShadowMeta, NoInline, PendingExceptionDispatch, PrecountState, ShadowState,
+    TailCallTarget, ThrowPolicy, VirtualObject, call_target_info, classify_intrinsic,
     emit_inline_thin_monitorenter, emit_inline_thin_monitorexit, inline_instruction_budget,
     method_inline_key,
 };
@@ -15,8 +16,8 @@ use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod, Unsupp
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
-    FastFunction, FastIcTable, FastJitContext, FastShadowFrame, FastValueKind, FlatHeapAbi,
-    InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
+    DeoptSite, FastFieldKind, FastFunction, FastIcTable, FastJitContext, FastShadowFrame,
+    FastValueKind, FlatHeapAbi, InlineFrameEntry, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
 };
 use crate::fast::arena::{ArenaStats, HelperDecls, SharedJitArena};
 use crate::instruction::{CallTarget, call_signature, resolve_field_descriptor};
@@ -30,16 +31,258 @@ use cranelift::codegen::isa::TargetIsa;
 use cranelift::codegen::settings::Flags;
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::{Attribute, Instruction};
-use ristretto_classfile::{ClassFile, Constant, FieldType, Method, MethodAccessFlags};
+use ristretto_classfile::{
+    BaseType, ClassAccessFlags, ClassFile, Constant, FieldType, Method, MethodAccessFlags,
+};
 use std::any::Any;
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
+
+fn extract_inline_code(
+    method: &Method,
+) -> Option<(
+    &[Instruction],
+    &[ristretto_classfile::attributes::ExceptionTableEntry],
+)> {
+    method.attributes.iter().find_map(|attr| {
+        if let Attribute::Code {
+            code,
+            exception_table,
+            ..
+        } = attr
+        {
+            Some((code.as_slice(), exception_table.as_slice()))
+        } else {
+            None
+        }
+    })
+}
+
+fn return_matches_instruction(ret_type: Option<&FieldType>, next: &Instruction) -> bool {
+    match ret_type {
+        None => matches!(next, Instruction::Return),
+        Some(FieldType::Base(
+            BaseType::Boolean | BaseType::Byte | BaseType::Char | BaseType::Short | BaseType::Int,
+        )) => matches!(next, Instruction::Ireturn),
+        Some(FieldType::Base(BaseType::Long)) => matches!(next, Instruction::Lreturn),
+        Some(FieldType::Base(BaseType::Float)) => matches!(next, Instruction::Freturn),
+        Some(FieldType::Base(BaseType::Double)) => matches!(next, Instruction::Dreturn),
+        Some(FieldType::Object(_) | FieldType::Array(_)) => matches!(next, Instruction::Areturn),
+    }
+}
+
+/// Returns `true` if `target` is a provably non-overridable direct recursive call to `method`
+/// within `class_file` (static, private, final method, or method on a final class).
+fn is_direct_self_call(class_file: &ClassFile<'_>, method: &Method, target: CallTarget) -> bool {
+    let pool = &class_file.constant_pool;
+    let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
+    let is_private = method.access_flags.contains(MethodAccessFlags::PRIVATE);
+    let is_final_dispatch = is_private
+        || method.access_flags.contains(MethodAccessFlags::FINAL)
+        || class_file.access_flags.contains(ClassAccessFlags::FINAL);
+    let cp_idx = match target {
+        CallTarget::Static(i) if is_static => i,
+        CallTarget::Special(i) if !is_static && is_private => i,
+        CallTarget::Virtual(i) if !is_static && is_final_dispatch => i,
+        _ => return false,
+    };
+    let Some(Constant::MethodRef {
+        class_index,
+        name_and_type_index,
+    }) = pool.get(cp_idx)
+    else {
+        return false;
+    };
+    if *class_index != class_file.this_class {
+        let Ok(this_name) = class_file.class_name() else {
+            return false;
+        };
+        let Ok(ref_name) = pool.try_get_class(*class_index) else {
+            return false;
+        };
+        if this_name.as_bytes() != ref_name.as_bytes() {
+            return false;
+        }
+    }
+    let Ok((name_idx, desc_idx)) = pool.try_get_name_and_type(*name_and_type_index) else {
+        return false;
+    };
+    let Ok(m_name) = pool.try_get_utf8(method.name_index) else {
+        return false;
+    };
+    let Ok(ref_name) = pool.try_get_utf8(*name_idx) else {
+        return false;
+    };
+    if m_name.as_bytes() != ref_name.as_bytes() {
+        return false;
+    }
+    let Ok(m_desc) = pool.try_get_utf8(method.descriptor_index) else {
+        return false;
+    };
+    let Ok(ref_desc) = pool.try_get_utf8(*desc_idx) else {
+        return false;
+    };
+    m_desc.as_bytes() == ref_desc.as_bytes()
+}
+
+fn precount_speculative_call(
+    state: &mut PrecountState,
+    isa: &dyn TargetIsa,
+    inliner: &dyn InlineProvider,
+    active_methods: &mut AHashMap<(usize, usize), usize>,
+    scope_id: usize,
+    bci: usize,
+    parent_inline_frame_id: u32,
+    depth: usize,
+    child_budget: usize,
+    declaring_class_ptr: usize,
+    kind_code: u32,
+    cp_idx: u16,
+) -> Result<Option<usize>> {
+    let mut guarded_targets: Vec<(u32, usize, u32)> = Vec::new();
+    let mut spec_max_shadow: Option<usize> = None;
+    let mut spec_err: Option<crate::Error> = None;
+    let mut attempt_spec = |expected_tid: u32,
+                            callee_cf: &ClassFile<'_>,
+                            callee_method: &Method,
+                            callee_class_ptr: usize,
+                            callee_method_ptr: usize,
+                            owner: Option<Arc<dyn Any + Send + Sync>>| {
+        if spec_err.is_some()
+            || expected_tid == 0
+            || guarded_targets.len() >= 2
+            || guarded_targets.iter().any(|&(t, _, _)| t == expected_tid)
+        {
+            return;
+        }
+        let callee_key = method_inline_key(callee_class_ptr, callee_method);
+        let is_sync_static = callee_method
+            .access_flags
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+            && callee_method
+                .access_flags
+                .contains(MethodAccessFlags::STATIC);
+        if active_methods.get(&callee_key).copied().unwrap_or(0) > 0
+            || is_sync_static
+            || !FastCompiler::can_compile(callee_cf, callee_method)
+        {
+            return;
+        }
+        let Some((callee_code, callee_exc_table)) = extract_inline_code(callee_method) else {
+            return;
+        };
+        if !callee_exc_table.is_empty()
+            || callee_code.len() > inline_instruction_budget(depth)
+            || state.total_inlined_instructions + callee_code.len()
+                > state.max_total_inline_instructions
+            || callee_code
+                .iter()
+                .any(|i| matches!(i, Instruction::Monitorenter | Instruction::Monitorexit))
+        {
+            return;
+        }
+        let has_return = callee_code.iter().any(|i| {
+            matches!(
+                i,
+                Instruction::Return
+                    | Instruction::Ireturn
+                    | Instruction::Lreturn
+                    | Instruction::Freturn
+                    | Instruction::Dreturn
+                    | Instruction::Areturn
+            )
+        });
+        if !has_return {
+            return;
+        }
+        let child_scope_id = state.next_scope_id;
+        state.next_scope_id += 1;
+        let saved_inline_frames = state.inline_frames.len();
+        let child_inline_frame_id = (saved_inline_frames + 1) as u32;
+        state.inline_frames.push(InlineFrameEntry {
+            parent: parent_inline_frame_id,
+            caller_bci: bci as u32,
+            class_ptr: callee_class_ptr,
+            method_ptr: callee_method_ptr,
+        });
+        let saved_inlined_insns = state.total_inlined_instructions;
+        state.total_inlined_instructions += callee_code.len();
+        *active_methods.entry(callee_key).or_insert(0) += 1;
+        let res = precount_method(
+            state,
+            isa,
+            inliner,
+            active_methods,
+            child_scope_id,
+            child_inline_frame_id,
+            depth + 1,
+            child_budget,
+            callee_cf,
+            callee_method,
+            callee_class_ptr,
+            false,
+        );
+        if let Some(cnt) = active_methods.get_mut(&callee_key) {
+            *cnt -= 1;
+            if *cnt == 0 {
+                active_methods.remove(&callee_key);
+            }
+        }
+        let extra_sync_roots = if callee_method
+            .access_flags
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+        {
+            2usize
+        } else {
+            0usize
+        };
+        match res {
+            Ok(child_shadow) if child_shadow.saturating_add(extra_sync_roots) <= child_budget => {
+                guarded_targets.push((expected_tid, child_scope_id, child_inline_frame_id));
+                if let Some(o) = owner {
+                    state.retained_owners.push(o);
+                }
+                let total_s = child_shadow.saturating_add(extra_sync_roots);
+                spec_max_shadow = Some(spec_max_shadow.map_or(total_s, |prev| prev.max(total_s)));
+            }
+            Ok(_) => {
+                state.inline_frames.truncate(saved_inline_frames);
+                state.total_inlined_instructions = saved_inlined_insns;
+            }
+            Err(err) => {
+                state.inline_frames.truncate(saved_inline_frames);
+                state.total_inlined_instructions = saved_inlined_insns;
+                spec_err = Some(err);
+            }
+        }
+    };
+    let _ = inliner.with_speculative_callees(
+        declaring_class_ptr,
+        scope_id,
+        bci,
+        kind_code,
+        cp_idx,
+        &mut attempt_spec,
+    );
+    if let Some(err) = spec_err {
+        return Err(err);
+    }
+    if !guarded_targets.is_empty() {
+        state.inline_plan.insert(
+            (scope_id, bci),
+            InlinePlanEntry::Guarded {
+                targets: guarded_targets,
+            },
+        );
+    }
+    Ok(spec_max_shadow)
+}
 
 fn precount_method(
     state: &mut PrecountState,
     isa: &dyn TargetIsa,
     inliner: &dyn InlineProvider,
-    active_methods: &mut AHashSet<(usize, usize)>,
+    active_methods: &mut AHashMap<(usize, usize), usize>,
     scope_id: usize,
     parent_inline_frame_id: u32,
     depth: usize,
@@ -47,20 +290,24 @@ fn precount_method(
     class_file: &ClassFile<'_>,
     method: &Method,
     declaring_class_ptr: usize,
+    allow_tce: bool,
 ) -> Result<usize> {
-    let Some((max_stack, max_locals, instructions)) = method.attributes.iter().find_map(|attr| {
-        if let Attribute::Code {
-            max_stack,
-            max_locals,
-            code,
-            ..
-        } = attr
-        {
-            Some((*max_stack, *max_locals, code))
-        } else {
-            None
-        }
-    }) else {
+    let Some((max_stack, max_locals, instructions, exception_table)) =
+        method.attributes.iter().find_map(|attr| {
+            if let Attribute::Code {
+                max_stack,
+                max_locals,
+                code,
+                exception_table,
+                ..
+            } = attr
+            {
+                Some((*max_stack, *max_locals, code, exception_table))
+            } else {
+                None
+            }
+        })
+    else {
         return Err(InternalError("No Code attribute found".to_owned()));
     };
 
@@ -74,17 +321,33 @@ fn precount_method(
         Some("<clinit>") => 1 << 29,
         _ => 0,
     };
-    if method
+    let is_sync = method
         .access_flags
-        .contains(MethodAccessFlags::SYNCHRONIZED)
-    {
+        .contains(MethodAccessFlags::SYNCHRONIZED);
+    if is_sync {
         state.has_monitors = true;
     }
+    let root_ret_type = if allow_tce
+        && scope_id == 0
+        && !is_sync
+        && exception_table.is_empty()
+        && !instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::Monitorenter | Instruction::Monitorexit))
+    {
+        constant_pool
+            .try_get_utf8(method.descriptor_index)
+            .ok()
+            .and_then(|d| FieldType::parse_method_descriptor(d).ok())
+            .map(|(_, ret)| ret)
+    } else {
+        None
+    };
     let base_self_roots = usize::from(max_locals) + usize::from(max_stack);
     let mut self_max_call_args = 0usize;
     let mut max_child_shadow = 0usize;
 
-    for (bci, ins) in Instruction::with_offsets(instructions) {
+    for (ins_idx, (bci, ins)) in Instruction::with_offsets(instructions).enumerate() {
         if ins.branch_offsets().any(|offset| offset <= 0) {
             state.has_loops = true;
         }
@@ -211,6 +474,22 @@ fn precount_method(
                     .is_none()
                 {
                     let (cp_idx, has_recv, kind_code) = call_target_info(target);
+                    let is_tail_self_call = root_ret_type.as_ref().is_some_and(|ret| {
+                        instructions
+                            .get(ins_idx + 1)
+                            .is_some_and(|next| return_matches_instruction(ret.as_ref(), next))
+                            && is_direct_self_call(class_file, method, target)
+                    });
+                    if is_tail_self_call {
+                        state.tail_self_call_bcis.insert(bci);
+                        state.has_loops = true;
+                        state.call_count += 1;
+                        let (ps, _) = call_signature(constant_pool, target)?;
+                        let nargs = ps.len() + usize::from(has_recv);
+                        self_max_call_args = self_max_call_args.max(nargs);
+                        state.max_call_args = state.max_call_args.max(nargs);
+                        continue;
+                    }
                     let is_vector_inline = crate::fast::simd::supports_simd_128(isa)
                         && crate::fast::simd::classify_vector_inline_op(
                             constant_pool,
@@ -219,7 +498,7 @@ fn precount_method(
                         )
                         .is_some();
                     let inlined_shadow = if !is_vector_inline
-                        && depth < MAX_INLINE_DEPTH
+                        && depth < state.max_inline_depth
                         && let Some(child_budget) = remaining_shadow_budget
                             .checked_sub(base_self_roots + self_max_call_args)
                         && child_budget > 0
@@ -229,6 +508,7 @@ fn precount_method(
                                            callee_method: &Method,
                                            callee_class_ptr: usize,
                                            callee_method_ptr: usize,
+                                           callee_kind: InlineCalleeKind,
                                            owner: Option<Arc<dyn Any + Send + Sync>>| {
                             let callee_key = method_inline_key(callee_class_ptr, callee_method);
                             let is_sync_static = callee_method
@@ -237,7 +517,17 @@ fn precount_method(
                                 && callee_method
                                     .access_flags
                                     .contains(MethodAccessFlags::STATIC);
-                            if active_methods.contains(&callee_key)
+                            let active_count = active_methods.get(&callee_key).copied().unwrap_or(0);
+                            // Allow bounded 1-level direct self-recursion inlining (matching
+                            // HotSpot C2's `MaxRecursiveInlineLevel = 1`) for small non-sync
+                            // methods at depth 0.
+                            let self_rec_allowed = active_count == 1
+                                && depth == 0
+                                && callee_kind == InlineCalleeKind::Direct
+                                && !callee_method
+                                    .access_flags
+                                    .contains(MethodAccessFlags::SYNCHRONIZED);
+                            if (active_count > 0 && !self_rec_allowed)
                                 || is_sync_static
                                 || !FastCompiler::can_compile(callee_cf, callee_method)
                             {
@@ -259,10 +549,15 @@ fn precount_method(
                             else {
                                 return;
                             };
+                            let size_limit = if self_rec_allowed {
+                                48
+                            } else {
+                                inline_instruction_budget(depth)
+                            };
                             if !callee_exc_table.is_empty()
-                                || callee_code.len() > inline_instruction_budget(depth)
+                                || callee_code.len() > size_limit
                                 || state.total_inlined_instructions + callee_code.len()
-                                    > MAX_TOTAL_INLINE_INSTRUCTIONS
+                                    > state.max_total_inline_instructions
                                 || callee_code.iter().any(|i| {
                                     matches!(
                                         i,
@@ -298,7 +593,7 @@ fn precount_method(
                             });
                             let saved_inlined_insns = state.total_inlined_instructions;
                             state.total_inlined_instructions += callee_code.len();
-                            active_methods.insert(callee_key);
+                            *active_methods.entry(callee_key).or_insert(0) += 1;
                             let res = precount_method(
                                 state,
                                 isa,
@@ -311,8 +606,14 @@ fn precount_method(
                                 callee_cf,
                                 callee_method,
                                 callee_class_ptr,
+                                false,
                             );
-                            active_methods.remove(&callee_key);
+                            if let Some(cnt) = active_methods.get_mut(&callee_key) {
+                                *cnt -= 1;
+                                if *cnt == 0 {
+                                    active_methods.remove(&callee_key);
+                                }
+                            }
                             let extra_sync_roots = if callee_method
                                 .access_flags
                                 .contains(MethodAccessFlags::SYNCHRONIZED)
@@ -328,7 +629,11 @@ fn precount_method(
                                 {
                                     state.inline_plan.insert(
                                         (scope_id, bci),
-                                        (child_scope_id, child_inline_frame_id),
+                                        InlinePlanEntry::Unconditional {
+                                            child_scope_id,
+                                            child_inline_frame_id,
+                                            kind: callee_kind,
+                                        },
                                     );
                                     if let Some(o) = owner {
                                         state.retained_owners.push(o);
@@ -347,13 +652,38 @@ fn precount_method(
                                 }
                             }
                         };
-                        let _ = inliner.with_inline_callee(
+                        let found_uncond = inliner.with_inline_callee(
                             declaring_class_ptr,
                             kind_code,
                             cp_idx,
                             &mut attempt,
                         );
-                        attempt_res?
+                        let uncond_shadow = attempt_res?;
+                        if found_uncond && uncond_shadow.is_some() {
+                            uncond_shadow
+                        } else if !found_uncond
+                            && matches!(
+                                target,
+                                CallTarget::Virtual(_) | CallTarget::Interface(_, _)
+                            )
+                        {
+                            precount_speculative_call(
+                                state,
+                                isa,
+                                inliner,
+                                active_methods,
+                                scope_id,
+                                bci,
+                                parent_inline_frame_id,
+                                depth,
+                                child_budget,
+                                declaring_class_ptr,
+                                kind_code,
+                                cp_idx,
+                            )?
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -566,11 +896,70 @@ impl FastCompiler {
             method_ptr,
             heap,
             inliner,
+            None,
         )?;
         let compiled_code = compiled
             .module_ctx
             .compiled_code()
             .ok_or_else(|| InternalError("missing compiled code buffer".to_owned()))?;
+        let code = arena.publish_compiled_function(
+            &compiled.signature,
+            &compiled.module_ctx.func,
+            compiled.alignment,
+            compiled_code.code_buffer(),
+            compiled_code.buffer.relocs(),
+        )?;
+
+        let tier = if inliner.is_tier2() { 2 } else { 1 };
+        Ok(FastFunction::new(
+            code,
+            compiled.code_bytes,
+            compiled.arg_kinds,
+            compiled.return_kind,
+            compiled.ic_table,
+            arena,
+        )
+        .with_tier(tier))
+    }
+
+    /// Compiles an On-Stack Replacement (OSR) loop-header entry point for `method` starting at
+    /// bytecode offset `osr_bci` (which must have an empty JVM operand stack).
+    ///
+    /// The compiled function takes `(ctx: *mut FastJitContext, locals_ptr: *const u64) -> u64`,
+    /// loads all live JVM local slots from `locals_ptr` according to `local_kinds`, jumps directly
+    /// into `osr_bci`, and returns the method's final return value (or records any pending exception).
+    ///
+    /// # Errors
+    /// Returns an error if `osr_bci` is not a valid empty-stack block header, `method` is
+    /// synchronized/unsupported, or Cranelift compilation fails.
+    pub fn compile_osr(
+        &self,
+        class_file: &ClassFile<'_>,
+        method: &Method,
+        declaring_class_ptr: usize,
+        method_ptr: usize,
+        osr_bci: usize,
+        local_kinds: &[FastValueKind],
+        heap: FlatHeapAbi,
+        helper_symbols: &[(&str, *const u8)],
+        inliner: &dyn InlineProvider,
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let compiled = compile_to_ir_and_code(
+            self.target_isa.as_ref(),
+            arena.helper_decls(),
+            class_file,
+            method,
+            declaring_class_ptr,
+            method_ptr,
+            heap,
+            inliner,
+            Some((osr_bci, local_kinds)),
+        )?;
+        let compiled_code = compiled
+            .module_ctx
+            .compiled_code()
+            .ok_or_else(|| InternalError("missing compiled OSR code buffer".to_owned()))?;
         let code = arena.publish_compiled_function(
             &compiled.signature,
             &compiled.module_ctx.func,
@@ -734,23 +1123,34 @@ fn compile_to_ir_and_code(
     method_ptr: usize,
     heap: FlatHeapAbi,
     inliner: &dyn InlineProvider,
+    osr_entry: Option<(usize, &[FastValueKind])>,
 ) -> Result<CompiledFastIr> {
     if !FastCompiler::can_compile(class_file, method) {
         return Err(UnsupportedMethod(
             "method not eligible for fast JIT".to_owned(),
         ));
     }
+    if osr_entry.is_some()
+        && method
+            .access_flags
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+    {
+        return Err(UnsupportedMethod(
+            "OSR not supported on synchronized methods".to_owned(),
+        ));
+    }
 
-    let Some((max_stack, instructions, exception_table)) =
+    let Some((max_stack, max_locals, instructions, exception_table)) =
         method.attributes.iter().find_map(|attr| {
             if let Attribute::Code {
                 max_stack,
+                max_locals,
                 code,
                 exception_table,
                 ..
             } = attr
             {
-                Some((*max_stack, code, exception_table))
+                Some((*max_stack, *max_locals, code, exception_table))
             } else {
                 None
             }
@@ -783,9 +1183,9 @@ fn compile_to_ir_and_code(
     };
 
     // Pass 1: recursively plan eligible inline sites and pre-count pinned IC slots + shadow budget.
-    let mut precount = PrecountState::new();
-    let mut active_methods = AHashSet::default();
-    active_methods.insert(method_inline_key(declaring_class_ptr, method));
+    let mut precount = PrecountState::new(inliner.is_tier2());
+    let mut active_methods = AHashMap::default();
+    active_methods.insert(method_inline_key(declaring_class_ptr, method), 1);
     let incoming_ref_count = arg_kinds
         .iter()
         .filter(|&&k| k == FastValueKind::Object)
@@ -802,12 +1202,30 @@ fn compile_to_ir_and_code(
         class_file,
         method,
         declaring_class_ptr,
+        osr_entry.is_none(),
     )?;
+
+    // Pass 2: intraprocedural escape analysis (Lock Elision + Scalar Replacement) over the planned
+    // inline tree (skipped for OSR entries where pre-loop objects already reside on the heap).
+    let ea_plan = if osr_entry.is_none() {
+        ea::analyze_escape(
+            target_isa,
+            inliner,
+            &precount.inline_plan,
+            class_file,
+            method,
+            declaring_class_ptr,
+        )
+    } else {
+        ea::EaPlan::default()
+    };
+
+    let base_shadow = raw_shadow_capacity.saturating_add(ea_plan.extra_shadow_ref_roots);
     let shadow_capacity = if is_synchronized {
         let sync_min = incoming_ref_count.max(2);
-        raw_shadow_capacity.saturating_add(1).max(sync_min)
+        base_shadow.saturating_add(1).max(sync_min)
     } else {
-        raw_shadow_capacity
+        base_shadow
     };
     if shadow_capacity > crate::FRAME_ROOT_CAPACITY {
         return Err(UnsupportedMethod(
@@ -829,6 +1247,11 @@ fn compile_to_ir_and_code(
     for owner in precount.retained_owners {
         ic_table.retain_owner(owner);
     }
+    for info in ea_plan.scalar_allocs.values() {
+        if let Some(o) = &info.owner {
+            ic_table.retain_owner(Arc::clone(o));
+        }
+    }
     let max_call_args = precount.max_call_args;
     let inline_plan = precount.inline_plan;
 
@@ -836,8 +1259,9 @@ fn compile_to_ir_and_code(
     let call_conv = target_isa.default_call_conv();
 
     // Build function signature:
-    // arity <= 4: (ctx: ptr, a0: i64, ..., a_{k-1}: i64) -> i64
-    // arity >= 5: (ctx: ptr, args_ptr: ptr) -> i64
+    // Normal: arity <= 4: (ctx: ptr, a0: i64, ..., a_{k-1}: i64) -> i64
+    //         arity >= 5: (ctx: ptr, args_ptr: ptr) -> i64
+    // OSR:    (ctx: ptr, locals_ptr: ptr) -> i64
     let make_fast_sig = |arity: usize| -> Signature {
         let mut sig = Signature::new(call_conv);
         sig.params.push(AbiParam::new(ptr_type));
@@ -852,7 +1276,15 @@ fn compile_to_ir_and_code(
         sig
     };
 
-    let signature = make_fast_sig(arg_kinds.len());
+    let signature = if osr_entry.is_some() {
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.params.push(AbiParam::new(ptr_type));
+        sig.returns.push(AbiParam::new(types::I64));
+        sig
+    } else {
+        make_fast_sig(arg_kinds.len())
+    };
     let class_name = class_file.class_name()?.to_str_lossy();
     let method_name = constant_pool
         .try_get_utf8(method.name_index)?
@@ -900,35 +1332,72 @@ fn compile_to_ir_and_code(
         .first()
         .ok_or_else(|| InternalError("missing FastJitContext parameter".to_owned()))?;
 
-    // Declare and initialize Java local variables from incoming fast ABI parameters.
+    // Declare and initialize Java local variables from incoming fast ABI parameters (or OSR locals).
     let mut locals = LocalVariables::new();
-    let mut local_idx = 0usize;
-    let param_stack_types: Vec<StackType> = std::iter::once(StackType::Reference)
-        .take(usize::from(!is_static))
-        .chain(param_types.iter().map(field_type_to_stack_type))
-        .collect();
-    let mut raw_entry_args = Vec::with_capacity(param_stack_types.len());
-    for (arg_i, &kind) in param_stack_types.iter().enumerate() {
-        let raw_u64 = if arg_kinds.len() <= MAX_REG_ARGS {
-            *entry_params
-                .get(arg_i + 1)
-                .ok_or_else(|| InternalError("missing register argument".to_owned()))?
-        } else {
-            let args_ptr = *entry_params
-                .get(1)
-                .ok_or_else(|| InternalError("missing args_ptr".to_owned()))?;
-            builder.ins().load(
+    let mut raw_entry_args = Vec::new();
+    let mut param_slots: Vec<(usize, StackType)> = Vec::new();
+    if let Some((osr_bci, osr_local_kinds)) = osr_entry {
+        if !blocks.contains_key(&osr_bci)
+            || !block_stack_params.get(&osr_bci).is_some_and(Vec::is_empty)
+        {
+            return Err(UnsupportedMethod(
+                "OSR entry target must be an empty-stack block header".to_owned(),
+            ));
+        }
+        let locals_ptr = *entry_params
+            .get(1)
+            .ok_or_else(|| InternalError("missing OSR locals_ptr parameter".to_owned()))?;
+        for (slot_idx, &kind) in osr_local_kinds.iter().enumerate() {
+            let stack_ty = match kind {
+                FastValueKind::Void => continue,
+                FastValueKind::Int => StackType::Primitive(types::I32),
+                FastValueKind::Long => StackType::Primitive(types::I64),
+                FastValueKind::Float => StackType::Primitive(types::F32),
+                FastValueKind::Double => StackType::Primitive(types::F64),
+                FastValueKind::Object => StackType::Reference,
+            };
+            let raw_u64 = builder.ins().load(
                 types::I64,
                 MemFlagsData::trusted(),
-                args_ptr,
-                (arg_i * 8) as i32,
-            )
-        };
-        raw_entry_args.push(raw_u64);
-        let var = locals.declare(&mut builder, local_idx, kind);
-        let typed = decode_raw_to_stack_type(&mut builder, kind, raw_u64);
-        builder.def_var(var, typed);
-        local_idx += if kind.is_category_two() { 2 } else { 1 };
+                locals_ptr,
+                (slot_idx * 8) as i32,
+            );
+            let var = locals.declare(&mut builder, slot_idx, stack_ty);
+            let typed = decode_raw_to_stack_type(&mut builder, stack_ty, raw_u64);
+            builder.def_var(var, typed);
+            param_slots.push((slot_idx, stack_ty));
+        }
+    } else {
+        let mut local_idx = 0usize;
+        let param_stack_types: Vec<StackType> = std::iter::once(StackType::Reference)
+            .take(usize::from(!is_static))
+            .chain(param_types.iter().map(field_type_to_stack_type))
+            .collect();
+        raw_entry_args.reserve(param_stack_types.len());
+        param_slots.reserve(param_stack_types.len());
+        for (arg_i, &kind) in param_stack_types.iter().enumerate() {
+            let raw_u64 = if arg_kinds.len() <= MAX_REG_ARGS {
+                *entry_params
+                    .get(arg_i + 1)
+                    .ok_or_else(|| InternalError("missing register argument".to_owned()))?
+            } else {
+                let args_ptr = *entry_params
+                    .get(1)
+                    .ok_or_else(|| InternalError("missing args_ptr".to_owned()))?;
+                builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    args_ptr,
+                    (arg_i * 8) as i32,
+                )
+            };
+            raw_entry_args.push(raw_u64);
+            let var = locals.declare(&mut builder, local_idx, kind);
+            let typed = decode_raw_to_stack_type(&mut builder, kind, raw_u64);
+            builder.def_var(var, typed);
+            param_slots.push((local_idx, kind));
+            local_idx += if kind.is_category_two() { 2 } else { 1 };
+        }
     }
     for ins in instructions {
         if let Some((index, ft)) = ins.local_type()? {
@@ -936,9 +1405,40 @@ fn compile_to_ir_and_code(
         }
     }
 
+    // Declare zero-initialized Cranelift SSA variables for all Escape-Analysis scalar-replaced
+    // objects so every field variable is defined across the entire CFG and every reference field
+    // is tracked in `ShadowState::virtual_ref_vars` for GC safepoints.
+    let mut virtual_objs: AHashMap<ea::AllocKey, VirtualObject> = AHashMap::default();
+    let mut virtual_ref_vars: Vec<Variable> = Vec::new();
+    for (&alloc_key, info) in &ea_plan.scalar_allocs {
+        let mut fields = AHashMap::default();
+        for f in &info.fields {
+            let (ty, zero) = match f.kind {
+                FastFieldKind::Boolean
+                | FastFieldKind::Byte
+                | FastFieldKind::Char
+                | FastFieldKind::Short
+                | FastFieldKind::Int => (types::I32, builder.ins().iconst(types::I32, 0)),
+                FastFieldKind::Long | FastFieldKind::Reference => {
+                    (types::I64, builder.ins().iconst(types::I64, 0))
+                }
+                FastFieldKind::Float => (types::F32, builder.ins().f32const(0.0)),
+                FastFieldKind::Double => (types::F64, builder.ins().f64const(0.0)),
+            };
+            let var = builder.declare_var(ty);
+            builder.def_var(var, zero);
+            if f.kind == FastFieldKind::Reference {
+                virtual_ref_vars.push(var);
+            }
+            fields.insert(f.byte_offset, (var, f.kind));
+        }
+        virtual_objs.insert(alloc_key, VirtualObject { fields });
+    }
+
     let depth_cost = frame_depth_cost(shadow_capacity, max_call_args);
     let has_calls = precount.call_count > 0 || precount.indy_count > 0;
-    let is_leaf_frame = depth_cost == 1
+    let is_leaf_frame = osr_entry.is_none()
+        && depth_cost == 1
         && !is_synchronized
         && exception_table.is_empty()
         && !precount.has_loops
@@ -994,6 +1494,7 @@ fn compile_to_ir_and_code(
         roots_slot,
         capacity: shadow_capacity,
         inherited_roots: Vec::new(),
+        virtual_ref_vars,
         inline_frame_id: 0,
         leaf_meta,
     };
@@ -1159,6 +1660,25 @@ fn compile_to_ir_and_code(
     let Some(&block_zero) = blocks.get(&0) else {
         return Err(InvalidBlockAddress(0));
     };
+    let tail_call = (osr_entry.is_none() && !precount.tail_self_call_bcis.is_empty()).then(|| {
+        let depth_var = builder.declare_var(types::I32);
+        let zero_d = builder.ins().iconst(types::I32, 0);
+        builder.def_var(depth_var, zero_d);
+        TailCallTarget {
+            loop_block: block_zero,
+            param_slots: param_slots.clone(),
+            depth_var,
+            tail_bcis: precount.tail_self_call_bcis,
+        }
+    });
+    let entry_jump_target = if let Some((osr_bci, _)) = osr_entry {
+        let Some(&osr_block) = blocks.get(&osr_bci) else {
+            return Err(InvalidBlockAddress(osr_bci));
+        };
+        osr_block
+    } else {
+        block_zero
+    };
     let sync_monitor_obj = if is_synchronized {
         let spill_entry_refs = |b: &mut FunctionBuilder<'_>| -> Result<()> {
             if let Some(rs) = shadow.ensure_roots_slot(b) {
@@ -1235,7 +1755,8 @@ fn compile_to_ir_and_code(
         shadow.inherited_roots.push(monitor_obj);
         Some(monitor_obj)
     } else {
-        let emitted_simd_preamble = class_name == "jdk/internal/vm/vector/VectorSupport"
+        let emitted_simd_preamble = osr_entry.is_none()
+            && class_name == "jdk/internal/vm/vector/VectorSupport"
             && crate::fast::simd::supports_simd_128(target_isa)
             && crate::fast::simd::emit_vector_support_preamble(
                 &mut builder,
@@ -1249,7 +1770,7 @@ fn compile_to_ir_and_code(
                 epilogue_block,
             );
         if !emitted_simd_preamble {
-            builder.ins().jump(block_zero, &[]);
+            builder.ins().jump(entry_jump_target, &[]);
         }
         None
     };
@@ -1260,6 +1781,8 @@ fn compile_to_ir_and_code(
 
     let mut pending_dispatches: Vec<PendingExceptionDispatch> = Vec::new();
     let mut cursors = IcCursors::default();
+    let mut call_site_locations: Vec<(usize, u32)> = Vec::with_capacity(precount.call_count);
+    let mut deopt_sites: Vec<DeoptSite> = Vec::new();
 
     let method_kind_flags: i32 = match method_name.as_ref() {
         "<init>" => 1 << 30,
@@ -1284,6 +1807,7 @@ fn compile_to_ir_and_code(
             class_ptr,
             method_ptr: method_ptr_val,
             declaring_class_ptr,
+            declaring_method_ptr: method_ptr,
             ic_table_ptr,
             safepoint_flag_ptr,
             satb_active_ptr,
@@ -1291,6 +1815,12 @@ fn compile_to_ir_and_code(
             arena_base,
             arena_len,
             has_calls,
+            has_monitors: precount.has_monitors,
+            max_locals: usize::from(max_locals),
+            param_slots,
+            deopt_local_types: AHashMap::default(),
+            tail_call,
+            block_terminated_override: false,
             rce_elided_bcis: AHashSet::default(),
             epilogue_block,
             return_block: epilogue_block,
@@ -1304,8 +1834,13 @@ fn compile_to_ir_and_code(
             return_base_type,
             scope_id: 0,
             cursors: &mut cursors,
+            call_site_locations: &mut call_site_locations,
+            deopt_sites: &mut deopt_sites,
+            deopt_chain: &[],
             inliner,
             inline_plan: &inline_plan,
+            ea_plan: &ea_plan,
+            virtual_objs: &virtual_objs,
             barrier_elision: initial_elision,
         };
         emit_bytecode_loop(
@@ -1317,6 +1852,10 @@ fn compile_to_ir_and_code(
             &mut stack,
             instructions,
         )?;
+    }
+    ic_table.set_call_site_locations(call_site_locations);
+    if !deopt_sites.is_empty() {
+        ic_table.set_deopt_sites(deopt_sites);
     }
 
     // Emit all exception dispatch blocks for covered throwing instructions.
@@ -1621,6 +2160,7 @@ mod windows_abi_tests {
                 0x2000,
                 TEST_HEAP,
                 &NoInline,
+                None,
             )?;
             assert_compiled_windows_relocs(triple, &compiled);
         }
@@ -1674,6 +2214,7 @@ mod windows_abi_tests {
                 0x2000,
                 TEST_HEAP,
                 &NoInline,
+                None,
             )?;
             assert_compiled_windows_relocs(triple, &compiled);
         }
@@ -1737,6 +2278,7 @@ mod windows_abi_tests {
                 0x2000,
                 TEST_HEAP,
                 &NoInline,
+                None,
             )?;
             assert_compiled_windows_relocs(triple, &compiled);
         }
@@ -1780,6 +2322,7 @@ mod windows_abi_tests {
                 0x2000,
                 TEST_HEAP,
                 &NoInline,
+                None,
             )?;
             assert_compiled_windows_relocs(triple, &compiled);
         }

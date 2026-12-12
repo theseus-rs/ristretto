@@ -205,6 +205,31 @@ impl OperandStack {
             .collect()
     }
 
+    /// Snapshots the operand stack from bottom to top with each slot's exact `FastValueKind`.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn snapshot_typed(
+        &self,
+        function_builder: &FunctionBuilder<'_>,
+    ) -> Vec<(crate::fast::abi::FastValueKind, Value)> {
+        use crate::fast::abi::FastValueKind;
+        self.stack
+            .iter()
+            .map(|&value| {
+                let kind = if self.references.contains(&value) {
+                    FastValueKind::Object
+                } else {
+                    match function_builder.func.dfg.value_type(value) {
+                        types::I64 => FastValueKind::Long,
+                        types::F32 => FastValueKind::Float,
+                        types::F64 => FastValueKind::Double,
+                        _ => FastValueKind::Int,
+                    }
+                };
+                (kind, value)
+            })
+            .collect()
+    }
+
     /// Sets the stack to the given values.
     pub fn reset(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<()> {
         let Some(current_block) = function_builder.current_block() else {

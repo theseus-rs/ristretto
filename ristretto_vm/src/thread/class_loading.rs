@@ -685,6 +685,9 @@ impl Thread {
         self.check_supertype_package_access(&class).await?;
         class.enforce_overriding_loading_constraints()?;
         class.finalize_field_layout()?;
+        if let Some(compiler) = vm.compiler() {
+            compiler.on_class_linked(&class);
+        }
         if class.declares_finalizer() {
             let mut ancestor = class.parent()?;
             while let Some(super_cls) = ancestor {
@@ -1168,6 +1171,9 @@ impl Thread {
     pub(crate) async fn register_class(&self, class: Arc<Class>) -> Result<()> {
         debug!("register class: {class}");
         let vm = self.vm()?;
+        if let Some(compiler) = vm.compiler() {
+            compiler.on_class_linked(&class);
+        }
         vm.charge_metaspace_for_class(&class, 0)?;
         if let Some(loader) = class.class_loader()? {
             loader.register(class).await?;

@@ -4,17 +4,19 @@ use super::dispatch::{
     emit_bytecode_loop, encode_stack_value_to_u64, field_type_to_stack_type,
     field_type_to_value_kind, pop_value_by_kind, push_value_by_kind, stack_live_refs,
 };
+use super::ea;
 use super::{
-    BarrierElisionState, EmitCtx, FastHelpers, IcCursors, InlineProvider, KnownIntrinsic,
-    PendingExceptionDispatch, ShadowState, ThrowPolicy, call_target_info, classify_intrinsic,
+    ActiveDeoptParent, BarrierElisionState, EmitCtx, FastHelpers, IcCursors, InlineCalleeKind,
+    InlinePlanEntry, InlineProvider, KnownIntrinsic, PendingExceptionDispatch, ShadowState,
+    ThrowPolicy, VirtualObject, call_target_info, classify_intrinsic,
     emit_inline_thin_monitorenter, emit_inline_thin_monitorexit,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
-    CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, FastIcTable, FastJitContext, FastValueKind,
-    FlatHeapAbi, IndyIc, MAX_REG_ARGS, PIC_ENTRIES,
+    CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, DeoptReason, DeoptSite, FastIcTable,
+    FastJitContext, FastValueKind, FlatHeapAbi, IndyIc, MAX_REG_ARGS, PIC_ENTRIES,
 };
 use crate::instruction::{CallTarget, call_signature};
 use crate::local_type::LocalType;
@@ -212,8 +214,14 @@ pub(super) fn emit_invoke(
             }
             KnownIntrinsic::ObjectInit => {
                 let recv = stack.pop_object(builder)?;
-                let refs = stack_live_refs(stack);
-                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                if !emit
+                    .ea_plan
+                    .scalar_non_null_calls
+                    .contains(&(emit.scope_id, bci))
+                {
+                    let refs = stack_live_refs(stack);
+                    emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                }
                 emit.barrier_elision.record_non_null(recv);
                 return Ok(());
             }
@@ -224,9 +232,104 @@ pub(super) fn emit_invoke(
     let (cp_idx, has_recv, kind_code) = call_target_info(target);
     let (param_types, ret_type) = call_signature(emit.constant_pool, target)?;
 
-    if let Some(&(child_scope_id, child_inline_frame_id)) =
-        emit.inline_plan.get(&(emit.scope_id, bci))
+    // 2a. Tail Self-Recursion Elimination (TCE): lower provably direct tail self-calls into a
+    // direct jump back to `block_zero` with a bounded depth guard (`StackOverflowError`-safe) and
+    // cooperative GC safepoint poll.
+    if emit
+        .tail_call
+        .as_ref()
+        .is_some_and(|tc| tc.tail_bcis.contains(&bci))
     {
+        let total_args = param_types.len() + usize::from(has_recv);
+        if stack.len() == total_args {
+            let (loop_block, param_slots, depth_var) = {
+                let tc = emit
+                    .tail_call
+                    .as_ref()
+                    .ok_or_else(|| InternalError("missing tail call target".to_owned()))?;
+                (tc.loop_block, tc.param_slots.clone(), tc.depth_var)
+            };
+            let mut typed_args: Vec<(StackType, Value)> = Vec::with_capacity(total_args);
+            let mut ref_args: Vec<Value> = Vec::new();
+            for ft in param_types.iter().rev() {
+                let vk = field_type_to_value_kind(ft);
+                let st = field_type_to_stack_type(ft);
+                let val = pop_value_by_kind(builder, stack, vk)?;
+                if vk == FastValueKind::Object {
+                    ref_args.push(val);
+                }
+                typed_args.push((st, val));
+            }
+            let recv_val = if has_recv {
+                let r = stack.pop_object(builder)?;
+                ref_args.push(r);
+                typed_args.push((StackType::Reference, r));
+                Some(r)
+            } else {
+                None
+            };
+            typed_args.reverse();
+            if let Some(recv) = recv_val {
+                emit.emit_null_check(builder, locals, &[], recv, bci)?;
+            }
+            for (&(slot, slot_ty), &(_, val)) in param_slots.iter().zip(typed_args.iter()) {
+                locals.set_by_stack_type(builder, slot, slot_ty, val)?;
+            }
+            let prev_d = builder.use_var(depth_var);
+            let next_d = builder.ins().iadd_imm_s(prev_d, 1);
+            builder.def_var(depth_var, next_d);
+            let overflowed =
+                builder
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, next_d, 4096);
+            let overflow_blk = builder.create_block();
+            let poll_blk = builder.create_block();
+            builder.set_cold_block(overflow_blk);
+            builder
+                .ins()
+                .brif(overflowed, overflow_blk, &[], poll_blk, &[]);
+
+            builder.switch_to_block(overflow_blk);
+            emit.shadow.spill_inherited_and_extra(builder, &[], bci);
+            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            builder
+                .ins()
+                .call(emit.helpers.throw_stack_overflow, &[emit.ctx_ptr, bci_v]);
+            let zero_ret = builder.ins().iconst(types::I64, 0);
+            builder
+                .ins()
+                .jump(emit.epilogue_block, &[BlockArg::Value(zero_ret)]);
+
+            builder.switch_to_block(poll_blk);
+            let sp_flag_ptr = emit.safepoint_flag_ptr.unwrap_or_else(|| {
+                let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+                builder.ins().load(
+                    ptr_type,
+                    MemFlagsData::trusted().with_readonly(true),
+                    emit.ctx_ptr,
+                    FastJitContext::SAFEPOINT_FLAG_OFFSET,
+                )
+            });
+            let flag = builder
+                .ins()
+                .atomic_load(types::I8, MemFlagsData::trusted(), sp_flag_ptr);
+            let cold_poll = builder.create_block();
+            builder.set_cold_block(cold_poll);
+            builder.ins().brif(flag, cold_poll, &[], loop_block, &[]);
+
+            builder.switch_to_block(cold_poll);
+            emit.shadow.spill_inherited_and_extra(builder, &ref_args, 0);
+            builder
+                .ins()
+                .call(emit.helpers.safepoint_poll, &[emit.ctx_ptr]);
+            builder.ins().jump(loop_block, &[]);
+
+            emit.block_terminated_override = true;
+            return Ok(());
+        }
+    }
+
+    if let Some(plan_entry) = emit.inline_plan.get(&(emit.scope_id, bci)).cloned() {
         let mut typed_args: Vec<(StackType, Value)> =
             Vec::with_capacity(param_types.len() + usize::from(has_recv));
         for ft in param_types.iter().rev() {
@@ -246,7 +349,13 @@ pub(super) fn emit_invoke(
 
         let remaining_refs = stack_live_refs(stack);
         if let Some(recv) = recv_val {
-            emit.emit_null_check(builder, locals, &remaining_refs, recv, bci)?;
+            if !emit
+                .ea_plan
+                .scalar_non_null_calls
+                .contains(&(emit.scope_id, bci))
+            {
+                emit.emit_null_check(builder, locals, &remaining_refs, recv, bci)?;
+            }
             emit.barrier_elision.record_non_null(recv);
         }
 
@@ -267,44 +376,6 @@ pub(super) fn emit_invoke(
         let inline_done_block = builder.create_block();
         builder.append_block_param(inline_done_block, types::I64);
 
-        let ic = emit.next_call_ic(builder, CallIc::INLINED)?;
-        let state = builder
-            .ins()
-            .atomic_load(types::I32, MemFlagsData::trusted(), ic);
-        let valid = builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::INLINED));
-        let inline_body = builder.create_block();
-        let invalidated = builder.create_block();
-        builder.set_cold_block(invalidated);
-        builder
-            .ins()
-            .brif(valid, inline_body, &[], invalidated, &[]);
-
-        // An active caller keeps its own bytecode and constant pool. A new invocation from
-        // that frame must resolve the current callee, even if it was inlined before redefinition.
-        builder.switch_to_block(invalidated);
-        let kinds = has_recv
-            .then_some(FastValueKind::Object)
-            .into_iter()
-            .chain(param_types.iter().map(field_type_to_value_kind));
-        let mut raw_args = Vec::with_capacity(typed_args.len());
-        let mut ref_args = Vec::new();
-        for ((_, value), kind) in typed_args.iter().zip(kinds) {
-            raw_args.push(encode_stack_value_to_u64(builder, kind, *value));
-            if kind == FastValueKind::Object {
-                ref_args.push(*value);
-            }
-        }
-        emit.shadow
-            .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
-        let result = emit_slow_invoke(emit, builder, bci, target, ic, &raw_args);
-        builder
-            .ins()
-            .jump(inline_done_block, &[BlockArg::Value(result)]);
-        builder.switch_to_block(inline_body);
-
-        let mut local_lazy_dispatch: Option<Block> = None;
         let caller_has_handler = matches!(emit.throw_policy, ThrowPolicy::Local) && {
             let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
             emit.exception_table
@@ -312,89 +383,402 @@ pub(super) fn emit_invoke(
                 .any(|e| e.range_pc.contains(&pc_u16))
         };
 
-        let inliner = emit.inliner;
-        let inline_plan = emit.inline_plan;
-        let caller_class_ptr = emit.declaring_class_ptr;
-        let mut child_elision = Some(emit.barrier_elision.seed_for_inline(&typed_args));
-        let mut emitted_return = false;
-        let mut inline_err: Option<crate::Error> = None;
-        let found = {
-            let mut run_inline =
-                |callee_cf: &ClassFile<'_>,
-                 callee_method: &Method,
-                 callee_class_ptr: usize,
-                 callee_method_ptr: usize,
-                 _owner: Option<Arc<dyn Any + Send + Sync>>| {
-                    let child_policy = match &mut emit.throw_policy {
-                        ThrowPolicy::LazyDispatch(parent_slot) => {
-                            ThrowPolicy::LazyDispatch(parent_slot)
-                        }
-                        ThrowPolicy::Local if caller_has_handler => {
-                            ThrowPolicy::LazyDispatch(&mut local_lazy_dispatch)
-                        }
-                        ThrowPolicy::Local | ThrowPolicy::DirectEpilogue => {
-                            ThrowPolicy::DirectEpilogue
-                        }
-                    };
-                    match emit_inlined_callee(
-                        emit.isa,
-                        emit.heap,
-                        emit.helpers,
-                        emit.shadow,
-                        emit.ctx_ptr,
-                        emit.ic_table_ptr,
-                        emit.safepoint_flag_ptr,
-                        emit.satb_active_ptr,
-                        emit.card_table_bias,
-                        emit.arena_base,
-                        emit.arena_len,
-                        emit.has_calls,
-                        emit.epilogue_block,
-                        inline_done_block,
-                        emit.call_args_slot,
-                        emit.direct_sigs,
-                        emit.pending_dispatches,
-                        child_policy,
-                        emit.ic_table,
-                        child_scope_id,
-                        child_inline_frame_id,
-                        emit.cursors,
-                        inliner,
-                        inline_plan,
-                        child_elision.take().unwrap_or_default(),
-                        builder,
-                        callee_cf,
-                        callee_method,
-                        callee_class_ptr,
-                        callee_method_ptr,
-                        &typed_args,
-                        std::mem::take(&mut caller_live_roots),
-                    ) {
-                        Ok(did_return) => emitted_return = did_return,
-                        Err(err) => inline_err = Some(err),
-                    }
-                };
-            inliner.with_inline_callee(caller_class_ptr, kind_code, cp_idx, &mut run_inline)
+        let encode_fallback_args = |b: &mut FunctionBuilder<'_>| -> (Vec<Value>, Vec<Value>) {
+            let kinds = has_recv
+                .then_some(FastValueKind::Object)
+                .into_iter()
+                .chain(param_types.iter().map(field_type_to_value_kind));
+            let mut raw_args = Vec::with_capacity(typed_args.len());
+            let mut ref_args = Vec::new();
+            for ((_, value), kind) in typed_args.iter().zip(kinds) {
+                raw_args.push(encode_stack_value_to_u64(b, kind, *value));
+                if kind == FastValueKind::Object {
+                    ref_args.push(*value);
+                }
+            }
+            (raw_args, ref_args)
         };
 
-        if let Some(err) = inline_err {
-            return Err(err);
-        }
-        if !found {
-            return Err(InternalError(
-                "planned inline callee unavailable during codegen".to_owned(),
-            ));
-        }
-        if let Some(dispatch_block) = local_lazy_dispatch {
-            emit.pending_dispatches.push(PendingExceptionDispatch {
-                dispatch_block,
-                bci,
-            });
-        }
-        if !emitted_return {
-            return Err(UnsupportedMethod(
-                "inlined callee has no reachable return".to_owned(),
-            ));
+        match plan_entry {
+            InlinePlanEntry::Unconditional {
+                child_scope_id,
+                child_inline_frame_id,
+                kind,
+            } => {
+                let already_cha_verified =
+                    recv_val.is_some_and(|r| emit.barrier_elision.is_cha_verified(r));
+                let skip_ic_guard = kind == InlineCalleeKind::Direct
+                    || already_cha_verified
+                    || emit
+                        .ea_plan
+                        .scalar_exact_cha_sites
+                        .contains(&(emit.scope_id, bci));
+                if !skip_ic_guard {
+                    let inline_body = builder.create_block();
+                    let invalidated = builder.create_block();
+                    builder.set_cold_block(invalidated);
+
+                    if emit.scope_id == 0
+                        && !emit.has_monitors
+                        && emit.ea_plan.scalar_allocs.is_empty()
+                        && let Some(slot_kinds) = emit.deopt_local_types.get(&bci).cloned()
+                    {
+                        // One-way CHA deopt guard: reads the per-function `cha_valid` flag once
+                        // per unique receiver SSA value and exits directly to `epilogue_block` via
+                        // `DEOPT_TRAP` if invalidated — zero cold-call merges into the hot path!
+                        let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
+                        let cha_ptr = builder
+                            .ins()
+                            .iconst(ptr_type, emit.ic_table.cha_valid_ptr() as usize as i64);
+                        let valid =
+                            builder
+                                .ins()
+                                .atomic_load(types::I32, MemFlagsData::trusted(), cha_ptr);
+                        builder
+                            .ins()
+                            .brif(valid, inline_body, &[], invalidated, &[]);
+
+                        builder.switch_to_block(invalidated);
+                        let live_refs: AHashSet<usize> = emit.shadow.liveness.at(bci)?.collect();
+                        let zero_i64 = builder.ins().iconst(types::I64, 0);
+                        let mut encoded_locals = Vec::with_capacity(slot_kinds.len());
+                        for (slot, slot_kind) in slot_kinds {
+                            let encoded = if slot_kind == FastValueKind::Object
+                                && !live_refs.contains(&usize::from(slot))
+                            {
+                                zero_i64
+                            } else if let Some(val) =
+                                locals.get_by_kind(builder, usize::from(slot), slot_kind)
+                            {
+                                encode_stack_value_to_u64(builder, slot_kind, val)
+                            } else {
+                                zero_i64
+                            };
+                            encoded_locals.push((slot, slot_kind, encoded));
+                        }
+                        let mut encoded_stack: Vec<(FastValueKind, Value)> = stack
+                            .snapshot_typed(builder)
+                            .into_iter()
+                            .map(|(sk, sv)| (sk, encode_stack_value_to_u64(builder, sk, sv)))
+                            .collect();
+                        let arg_kinds = has_recv
+                            .then_some(FastValueKind::Object)
+                            .into_iter()
+                            .chain(param_types.iter().map(field_type_to_value_kind));
+                        for ((_, val), ak) in typed_args.iter().zip(arg_kinds) {
+                            encoded_stack.push((ak, encode_stack_value_to_u64(builder, ak, *val)));
+                        }
+                        let (_, ref_args) = encode_fallback_args(builder);
+                        emit.shadow
+                            .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
+                        emit.emit_deopt_trap(
+                            builder,
+                            emit.declaring_class_ptr,
+                            emit.declaring_method_ptr,
+                            &encoded_locals,
+                            &encoded_stack,
+                            bci,
+                            DeoptReason::ClassHierarchyInvalidated,
+                        );
+                    } else {
+                        let ic = emit.next_call_ic(builder, CallIc::INLINED, bci)?;
+                        let state =
+                            builder
+                                .ins()
+                                .atomic_load(types::I32, MemFlagsData::trusted(), ic);
+                        let valid = builder.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            state,
+                            i64::from(CallIc::INLINED),
+                        );
+                        builder
+                            .ins()
+                            .brif(valid, inline_body, &[], invalidated, &[]);
+
+                        builder.switch_to_block(invalidated);
+                        let (raw_args, ref_args) = encode_fallback_args(builder);
+                        emit.shadow
+                            .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
+                        let result = emit_slow_invoke(emit, builder, bci, target, ic, &raw_args);
+                        builder
+                            .ins()
+                            .jump(inline_done_block, &[BlockArg::Value(result)]);
+                    }
+                    builder.switch_to_block(inline_body);
+                    // Once `cha_valid` passes for an already-allocated non-null receiver SSA
+                    // value, its immutable runtime class cannot be any future subclass.
+                    if let Some(recv) = recv_val {
+                        emit.barrier_elision.record_cha_verified(recv);
+                    }
+                }
+
+                let mut local_lazy_dispatch: Option<Block> = None;
+                let inliner = emit.inliner;
+                let inline_plan = emit.inline_plan;
+                let ea_plan = emit.ea_plan;
+                let virtual_objs = emit.virtual_objs;
+                let caller_class_ptr = emit.declaring_class_ptr;
+                let elide_sync_lock = emit
+                    .ea_plan
+                    .no_escape_lock_sites
+                    .contains(&(emit.scope_id, bci));
+                let mut child_elision = Some(emit.barrier_elision.seed_for_inline(&typed_args));
+                let mut emitted_return = false;
+                let mut inline_err: Option<crate::Error> = None;
+                let found = {
+                    let mut run_inline =
+                        |callee_cf: &ClassFile<'_>,
+                         callee_method: &Method,
+                         callee_class_ptr: usize,
+                         callee_method_ptr: usize,
+                         _callee_kind: InlineCalleeKind,
+                         _owner: Option<Arc<dyn Any + Send + Sync>>| {
+                            let child_policy = match &mut emit.throw_policy {
+                                ThrowPolicy::LazyDispatch(parent_slot) => {
+                                    ThrowPolicy::LazyDispatch(parent_slot)
+                                }
+                                ThrowPolicy::Local if caller_has_handler => {
+                                    ThrowPolicy::LazyDispatch(&mut local_lazy_dispatch)
+                                }
+                                ThrowPolicy::Local | ThrowPolicy::DirectEpilogue => {
+                                    ThrowPolicy::DirectEpilogue
+                                }
+                            };
+                            match emit_inlined_callee(
+                                emit.isa,
+                                emit.heap,
+                                emit.helpers,
+                                emit.shadow,
+                                emit.ctx_ptr,
+                                emit.ic_table_ptr,
+                                emit.safepoint_flag_ptr,
+                                emit.satb_active_ptr,
+                                emit.card_table_bias,
+                                emit.arena_base,
+                                emit.arena_len,
+                                emit.has_calls,
+                                emit.epilogue_block,
+                                inline_done_block,
+                                emit.call_args_slot,
+                                emit.direct_sigs,
+                                emit.pending_dispatches,
+                                child_policy,
+                                emit.ic_table,
+                                child_scope_id,
+                                child_inline_frame_id,
+                                emit.cursors,
+                                emit.call_site_locations,
+                                emit.deopt_sites,
+                                emit.deopt_chain,
+                                inliner,
+                                inline_plan,
+                                ea_plan,
+                                virtual_objs,
+                                child_elision.take().unwrap_or_default(),
+                                elide_sync_lock,
+                                builder,
+                                callee_cf,
+                                callee_method,
+                                callee_class_ptr,
+                                callee_method_ptr,
+                                &typed_args,
+                                std::mem::take(&mut caller_live_roots),
+                            ) {
+                                Ok(did_return) => emitted_return = did_return,
+                                Err(err) => inline_err = Some(err),
+                            }
+                        };
+                    inliner.with_inline_callee(caller_class_ptr, kind_code, cp_idx, &mut run_inline)
+                };
+
+                if let Some(err) = inline_err {
+                    return Err(err);
+                }
+                if !found {
+                    return Err(InternalError(
+                        "planned inline callee unavailable during codegen".to_owned(),
+                    ));
+                }
+                if let Some(dispatch_block) = local_lazy_dispatch {
+                    emit.pending_dispatches.push(PendingExceptionDispatch {
+                        dispatch_block,
+                        bci,
+                    });
+                }
+                if !emitted_return {
+                    return Err(UnsupportedMethod(
+                        "inlined callee has no reachable return".to_owned(),
+                    ));
+                }
+            }
+            InlinePlanEntry::Guarded { targets } => {
+                // Profile-guided monomorphic (1) or bimorphic (2) guarded virtual/interface inline!
+                let recv =
+                    recv_val.ok_or_else(|| InternalError("missing guarded receiver".to_owned()))?;
+                let actual_tid = if let Some(known) = emit.barrier_elision.known_type_id(recv) {
+                    builder.ins().iconst(types::I32, i64::from(known))
+                } else {
+                    builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        recv,
+                        emit.heap.type_id_offset as i32,
+                    )
+                };
+
+                let mut body_blocks = Vec::with_capacity(targets.len());
+                for _ in &targets {
+                    body_blocks.push(builder.create_block());
+                }
+                let miss_block = builder.create_block();
+                builder.set_cold_block(miss_block);
+
+                for (idx, &(expected_tid, _, _)) in targets.iter().enumerate() {
+                    let is_match =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, actual_tid, i64::from(expected_tid));
+                    let next_check = if idx + 1 < targets.len() {
+                        builder.create_block()
+                    } else {
+                        miss_block
+                    };
+                    builder
+                        .ins()
+                        .brif(is_match, body_blocks[idx], &[], next_check, &[]);
+                    if idx + 1 < targets.len() {
+                        builder.switch_to_block(next_check);
+                    }
+                }
+
+                // Cold miss fallback: dispatch via CallIc slow path (exact dynamic dispatch even if
+                // a new 3rd subclass appears at runtime!).
+                builder.switch_to_block(miss_block);
+                let ic = emit.next_call_ic(builder, CallIc::UNRESOLVED, bci)?;
+                let (raw_args, ref_args) = encode_fallback_args(builder);
+                emit.shadow
+                    .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
+                let miss_ret = emit_slow_invoke(emit, builder, bci, target, ic, &raw_args);
+                builder
+                    .ins()
+                    .jump(inline_done_block, &[BlockArg::Value(miss_ret)]);
+
+                let mut local_lazy_dispatch: Option<Block> = None;
+                let inliner = emit.inliner;
+                let inline_plan = emit.inline_plan;
+                let ea_plan = emit.ea_plan;
+                let virtual_objs = emit.virtual_objs;
+                let caller_class_ptr = emit.declaring_class_ptr;
+                let caller_scope_id = emit.scope_id;
+                let mut emitted_count = 0usize;
+                let mut inline_err: Option<crate::Error> = None;
+
+                {
+                    let mut run_spec =
+                        |expected_tid: u32,
+                         callee_cf: &ClassFile<'_>,
+                         callee_method: &Method,
+                         callee_class_ptr: usize,
+                         callee_method_ptr: usize,
+                         _owner: Option<Arc<dyn Any + Send + Sync>>| {
+                            if inline_err.is_some() {
+                                return;
+                            }
+                            let Some(pos) = targets.iter().position(|&(t, _, _)| t == expected_tid)
+                            else {
+                                return;
+                            };
+                            let (_, child_scope_id, child_inline_frame_id) = targets[pos];
+                            builder.switch_to_block(body_blocks[pos]);
+                            let mut child_elision =
+                                emit.barrier_elision.seed_for_inline(&typed_args);
+                            child_elision.record_type_id(recv, expected_tid);
+                            let child_policy = match &mut emit.throw_policy {
+                                ThrowPolicy::LazyDispatch(parent_slot) => {
+                                    ThrowPolicy::LazyDispatch(parent_slot)
+                                }
+                                ThrowPolicy::Local if caller_has_handler => {
+                                    ThrowPolicy::LazyDispatch(&mut local_lazy_dispatch)
+                                }
+                                ThrowPolicy::Local | ThrowPolicy::DirectEpilogue => {
+                                    ThrowPolicy::DirectEpilogue
+                                }
+                            };
+                            match emit_inlined_callee(
+                                emit.isa,
+                                emit.heap,
+                                emit.helpers,
+                                emit.shadow,
+                                emit.ctx_ptr,
+                                emit.ic_table_ptr,
+                                emit.safepoint_flag_ptr,
+                                emit.satb_active_ptr,
+                                emit.card_table_bias,
+                                emit.arena_base,
+                                emit.arena_len,
+                                emit.has_calls,
+                                emit.epilogue_block,
+                                inline_done_block,
+                                emit.call_args_slot,
+                                emit.direct_sigs,
+                                emit.pending_dispatches,
+                                child_policy,
+                                emit.ic_table,
+                                child_scope_id,
+                                child_inline_frame_id,
+                                emit.cursors,
+                                emit.call_site_locations,
+                                emit.deopt_sites,
+                                emit.deopt_chain,
+                                inliner,
+                                inline_plan,
+                                ea_plan,
+                                virtual_objs,
+                                child_elision,
+                                false,
+                                builder,
+                                callee_cf,
+                                callee_method,
+                                callee_class_ptr,
+                                callee_method_ptr,
+                                &typed_args,
+                                caller_live_roots.clone(),
+                            ) {
+                                Ok(true) => emitted_count += 1,
+                                Ok(false) => {
+                                    inline_err = Some(UnsupportedMethod(
+                                        "speculatively inlined callee has no reachable return"
+                                            .to_owned(),
+                                    ));
+                                }
+                                Err(err) => inline_err = Some(err),
+                            }
+                        };
+                    let _ = inliner.with_speculative_callees(
+                        caller_class_ptr,
+                        caller_scope_id,
+                        bci,
+                        kind_code,
+                        cp_idx,
+                        &mut run_spec,
+                    );
+                }
+
+                if let Some(err) = inline_err {
+                    return Err(err);
+                }
+                if emitted_count != targets.len() {
+                    return Err(InternalError(
+                        "planned speculative inline callee unavailable during codegen".to_owned(),
+                    ));
+                }
+                if let Some(dispatch_block) = local_lazy_dispatch {
+                    emit.pending_dispatches.push(PendingExceptionDispatch {
+                        dispatch_block,
+                        bci,
+                    });
+                }
+            }
         }
 
         builder.switch_to_block(inline_done_block);
@@ -434,7 +818,7 @@ pub(super) fn emit_invoke(
     };
 
     let refs = stack_live_refs(stack);
-    let ic_ptr = emit.next_call_ic(builder, CallIc::UNRESOLVED)?;
+    let ic_ptr = emit.next_call_ic(builder, CallIc::UNRESOLVED, bci)?;
 
     let done_block = builder.create_block();
     builder.append_block_param(done_block, types::I64);
@@ -476,10 +860,37 @@ pub(super) fn emit_invoke(
     match target {
         CallTarget::Virtual(_) | CallTarget::Interface(_, _) => {
             let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
+            let direct_block = builder.create_block();
             let poly_block = builder.create_block();
             let mega_block = builder.create_block();
             let fast_call_block = builder.create_block();
             builder.append_block_param(fast_call_block, types::I64);
+
+            // Fast path 1: single-target devirtualized call (`final`, `private`, or CHA unique
+            // virtual/interface target) — 1 branch, zero PIC/type_id lookup.
+            let is_direct =
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
+            let check_poly = builder.create_block();
+            builder
+                .ins()
+                .brif(is_direct, direct_block, &[], check_poly, &[]);
+
+            builder.switch_to_block(direct_block);
+            emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+            let fn_addr = builder
+                .ins()
+                .iadd_imm_s(ic_ptr, i64::from(CallIc::FN_PTR_OFFSET));
+            let fn_ptr = builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+            builder
+                .ins()
+                .jump(fast_call_block, &[BlockArg::Value(fn_ptr)]);
+
+            // Fast path 2: 1..4-entry polymorphic inline cache (PIC).
+            builder.switch_to_block(check_poly);
             let is_poly =
                 builder
                     .ins()
@@ -489,44 +900,15 @@ pub(super) fn emit_invoke(
                 .ins()
                 .brif(is_poly, poly_block, &[], check_mega, &[]);
 
+            // Fast path 3: open-addressed megamorphic dispatch table.
             builder.switch_to_block(check_mega);
             let is_mega =
                 builder
                     .ins()
                     .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::MEGAMORPHIC));
-            if matches!(target, CallTarget::Virtual(_)) {
-                let check_direct = builder.create_block();
-                builder
-                    .ins()
-                    .brif(is_mega, mega_block, &[], check_direct, &[]);
-
-                builder.switch_to_block(check_direct);
-                let direct_block = builder.create_block();
-                let is_direct =
-                    builder
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
-                builder
-                    .ins()
-                    .brif(is_direct, direct_block, &[], slow_block, &[]);
-
-                builder.switch_to_block(direct_block);
-                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
-                let fn_addr = builder
-                    .ins()
-                    .iadd_imm_s(ic_ptr, i64::from(CallIc::FN_PTR_OFFSET));
-                let fn_ptr =
-                    builder
-                        .ins()
-                        .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
-                builder
-                    .ins()
-                    .jump(fast_call_block, &[BlockArg::Value(fn_ptr)]);
-            } else {
-                builder
-                    .ins()
-                    .brif(is_mega, mega_block, &[], slow_block, &[]);
-            }
+            builder
+                .ins()
+                .brif(is_mega, mega_block, &[], slow_block, &[]);
 
             // Single-load immutable PIC dispatch (zero seqlock, zero per-slot atomics).
             builder.switch_to_block(poly_block);
@@ -1081,9 +1463,15 @@ fn emit_inlined_callee<'a>(
     child_scope_id: usize,
     child_inline_frame_id: u32,
     cursors: &'a mut IcCursors,
+    call_site_locations: &'a mut Vec<(usize, u32)>,
+    deopt_sites: &'a mut Vec<DeoptSite>,
+    deopt_chain: &'a [ActiveDeoptParent],
     inliner: &'a dyn InlineProvider,
-    inline_plan: &'a AHashMap<(usize, usize), (usize, u32)>,
+    inline_plan: &'a AHashMap<(usize, usize), InlinePlanEntry>,
+    ea_plan: &'a ea::EaPlan,
+    virtual_objs: &'a AHashMap<ea::AllocKey, VirtualObject>,
     barrier_elision: BarrierElisionState,
+    elide_sync_lock: bool,
     builder: &mut FunctionBuilder<'_>,
     callee_cf: &'a ClassFile<'a>,
     callee_method: &Method,
@@ -1147,9 +1535,10 @@ fn emit_inlined_callee<'a>(
     let callee_ref_indices = callee_locals.reference_indices();
     let callee_liveness =
         ReferenceLiveness::new(instructions, exception_table, callee_ref_indices)?;
-    let is_sync_instance = callee_method
-        .access_flags
-        .contains(MethodAccessFlags::SYNCHRONIZED)
+    let is_sync_instance = !elide_sync_lock
+        && callee_method
+            .access_flags
+            .contains(MethodAccessFlags::SYNCHRONIZED)
         && !callee_method
             .access_flags
             .contains(MethodAccessFlags::STATIC);
@@ -1172,6 +1561,7 @@ fn emit_inlined_callee<'a>(
         roots_slot: std::cell::Cell::new(parent_shadow.roots_slot.get()),
         capacity: parent_shadow.capacity,
         inherited_roots: caller_live_roots,
+        virtual_ref_vars: parent_shadow.virtual_ref_vars.clone(),
         inline_frame_id: child_inline_frame_id,
         leaf_meta: parent_shadow.leaf_meta,
     };
@@ -1273,6 +1663,7 @@ fn emit_inlined_callee<'a>(
             class_ptr: callee_class_ptr_val,
             method_ptr: callee_method_ptr_val,
             declaring_class_ptr: callee_class_ptr,
+            declaring_method_ptr: callee_method_ptr,
             ic_table_ptr,
             safepoint_flag_ptr,
             satb_active_ptr,
@@ -1280,6 +1671,12 @@ fn emit_inlined_callee<'a>(
             arena_base,
             arena_len,
             has_calls,
+            has_monitors: sync_monitor_obj.is_some(),
+            max_locals: 0,
+            param_slots: Vec::new(),
+            deopt_local_types: AHashMap::default(),
+            tail_call: None,
+            block_terminated_override: false,
             rce_elided_bcis: AHashSet::default(),
             epilogue_block,
             return_block: body_return_block,
@@ -1293,8 +1690,13 @@ fn emit_inlined_callee<'a>(
             return_base_type: callee_return_base_type,
             scope_id: child_scope_id,
             cursors,
+            call_site_locations,
+            deopt_sites,
+            deopt_chain,
             inliner,
             inline_plan,
+            ea_plan,
+            virtual_objs,
             barrier_elision,
         };
 

@@ -14,15 +14,17 @@ mod array_alloc;
 mod calls;
 mod cfg_analysis;
 mod dispatch;
+mod ea;
 mod fields;
 mod pipeline;
 
 use crate::Error::InternalError;
 use crate::Result;
 use crate::fast::abi::{
-    AllocIc, CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
-    FAST_INVOKE_VIRTUAL, FastIcTable, FastJitContext, FastShadowFrame, FieldIc, FlatHeapAbi,
-    IndyIc, InlineFrameEntry, MAX_REG_ARGS, StaticIc, TypeCheckIc, header_bits,
+    AllocIc, CallIc, DeoptFrameDesc, DeoptReason, DeoptSite, FAST_INVOKE_INTERFACE,
+    FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastIcTable,
+    FastJitContext, FastShadowFrame, FastValueKind, FieldIc, FlatHeapAbi, IndyIc, InlineFrameEntry,
+    MAX_REG_ARGS, StaticIc, TypeCheckIc, header_bits,
 };
 use crate::fast::arena::{ArenaStats, SharedJitArena};
 use crate::instruction::CallTarget;
@@ -81,15 +83,73 @@ const fn inline_instruction_budget(depth: usize) -> usize {
     }
 }
 
+/// Unconditional inline-site classification.
+///
+/// `Direct` is guaranteed forever by static/final/special semantics; `ChaSpeculative` relies on a
+/// Class Hierarchy Analysis single-implementation assumption guarded by `CallIc::INLINED`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InlineCalleeKind {
+    Direct,
+    ChaSpeculative,
+}
+
 /// Callback signature passed to [`InlineProvider::with_inline_callee`].
 ///
-/// Arguments are `(class_file, method, declaring_class_ptr, method_ptr, lifetime_owner)`.
-pub type InlineCalleeCallback<'a> =
-    dyn FnMut(&ClassFile<'_>, &Method, usize, usize, Option<Arc<dyn Any + Send + Sync>>) + 'a;
+/// Arguments are `(class_file, method, declaring_class_ptr, method_ptr, callee_kind, lifetime_owner)`.
+pub type InlineCalleeCallback<'a> = dyn FnMut(
+        &ClassFile<'_>,
+        &Method,
+        usize,
+        usize,
+        InlineCalleeKind,
+        Option<Arc<dyn Any + Send + Sync>>,
+    ) + 'a;
+
+/// Callback signature passed to [`InlineProvider::with_speculative_callees`] for profile-guided
+/// monomorphic/bimorphic virtual and interface inlining.
+///
+/// Arguments are `(expected_type_id, class_file, method, declaring_class_ptr, method_ptr, lifetime_owner)`.
+pub type SpeculativeCalleeCallback<'a> =
+    dyn FnMut(u32, &ClassFile<'_>, &Method, usize, usize, Option<Arc<dyn Any + Send + Sync>>) + 'a;
+
+/// Single field layout entry for a compile-time resolved concrete class (used by Escape Analysis
+/// Scalar Replacement).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResolvedFieldLayout {
+    pub byte_offset: u32,
+    pub kind: FastFieldKind,
+    pub is_volatile: bool,
+}
+
+/// Compile-time concrete class allocation metadata supplied by [`InlineProvider::resolve_alloc_info`].
+#[derive(Clone)]
+pub struct ResolvedAllocInfo {
+    pub type_id: u32,
+    pub alloc_size: u32,
+    pub is_initialized: bool,
+    pub is_finalizable: bool,
+    pub is_reference_subclass: bool,
+    pub fields: Vec<ResolvedFieldLayout>,
+    pub owner: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for ResolvedAllocInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedAllocInfo")
+            .field("type_id", &self.type_id)
+            .field("alloc_size", &self.alloc_size)
+            .field("is_initialized", &self.is_initialized)
+            .field("is_finalizable", &self.is_finalizable)
+            .field("is_reference_subclass", &self.is_reference_subclass)
+            .field("fields", &self.fields.len())
+            .finish_non_exhaustive()
+    }
+}
 
 /// Compile-time resolved instance field metadata supplied by [`InlineProvider`].
 pub struct ResolvedInstanceField {
     pub byte_offset: u32,
+    pub field_kind: FastFieldKind,
     pub is_volatile: bool,
     pub is_final: bool,
     pub in_arena: bool,
@@ -175,6 +235,38 @@ pub trait InlineProvider {
     /// Immix class at `(caller_class_ptr, cp_index)` for straight-line TLAB payload zeroing.
     fn resolve_alloc_size(&self, _caller_class_ptr: usize, _cp_index: u16) -> Option<u32> {
         None
+    }
+
+    /// Resolves full concrete allocation metadata (GC `type_id`, granule-aligned size,
+    /// initialization status, finalizer status, and flat field layout) for compile-time fast TLAB
+    /// allocation, receiver type propagation, and Escape Analysis scalar replacement.
+    fn resolve_alloc_info(
+        &self,
+        _caller_class_ptr: usize,
+        _cp_index: u16,
+    ) -> Option<ResolvedAllocInfo> {
+        None
+    }
+
+    /// Supplies up to 2 profile-guided speculative concrete targets `(expected_type_id, ...)` for a
+    /// polymorphic `invokevirtual` or `invokeinterface` site (from Stage-3 `RegProfile` and Tier-1
+    /// `CallIcPic`), invoking `f` once per candidate target and returning the count supplied.
+    fn with_speculative_callees(
+        &self,
+        _caller_class_ptr: usize,
+        _caller_scope_id: usize,
+        _bci: usize,
+        _invoke_kind: u32,
+        _cp_index: u16,
+        _f: &mut SpeculativeCalleeCallback<'_>,
+    ) -> usize {
+        0
+    }
+
+    /// Returns `true` when this compilation is a Tier-2 profile-guided speculative compile
+    /// (enabling expanded inline budgets and speculative deoptimization traps).
+    fn is_tier2(&self) -> bool {
+        false
     }
 }
 
@@ -278,6 +370,7 @@ pub(crate) struct FastHelpers {
     pub(crate) athrow: FuncRef,
     pub(crate) exception_matches: FuncRef,
     pub(crate) take_exception: FuncRef,
+    pub(crate) deopt_trap: FuncRef,
     pub(crate) frem: FuncRef,
     pub(crate) drem: FuncRef,
     pub(crate) sin: FuncRef,
@@ -429,6 +522,9 @@ struct ShadowState {
     roots_slot: Cell<Option<StackSlot>>,
     capacity: usize,
     inherited_roots: Vec<Value>,
+    /// Cranelift SSA variables holding `FastFieldKind::Reference` fields of scalar-replaced
+    /// virtual objects, spilled into `FastShadowFrame` at every GC safepoint / slow call.
+    virtual_ref_vars: Vec<Variable>,
     inline_frame_id: u32,
     leaf_meta: Option<LeafShadowMeta>,
 }
@@ -517,6 +613,16 @@ impl ShadowState {
             if idx >= self.capacity {
                 break;
             }
+            builder
+                .ins()
+                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
+            idx += 1;
+        }
+        for &vref in &self.virtual_ref_vars {
+            if idx >= self.capacity {
+                break;
+            }
+            let val = builder.use_var(vref);
             builder
                 .ins()
                 .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
@@ -646,6 +752,16 @@ impl ShadowState {
                 .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
             idx += 1;
         }
+        for &vref in &self.virtual_ref_vars {
+            if idx >= self.capacity {
+                break;
+            }
+            let val = builder.use_var(vref);
+            builder
+                .ins()
+                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
+            idx += 1;
+        }
         let count_val = builder.ins().iconst(types::I64, idx as i64);
         builder.ins().stack_store(
             types::I64,
@@ -668,6 +784,44 @@ struct IcCursors {
     indy: usize,
 }
 
+/// Planned inline expansion entry for a call site `(scope_id, bci)`.
+#[derive(Clone, Debug)]
+pub(super) enum InlinePlanEntry {
+    /// Unconditional inlining (`Direct` static/special/final/private or `ChaSpeculative` unique).
+    Unconditional {
+        child_scope_id: usize,
+        child_inline_frame_id: u32,
+        kind: InlineCalleeKind,
+    },
+    /// Profile-guided monomorphic (1 entry) or bimorphic (2 entries) guarded virtual/interface
+    /// inlining: each entry is `(expected_type_id, child_scope_id, child_inline_frame_id)`.
+    Guarded { targets: Vec<(u32, usize, u32)> },
+}
+
+/// Runtime SSA state for a scalar-replaced `NoEscape` object allocation.
+pub(super) struct VirtualObject {
+    pub(super) fields: AHashMap<u32, (Variable, FastFieldKind)>,
+}
+
+/// Active frame snapshot recorded in `EmitCtx::deopt_chain` so an uncommon trap inside any
+/// depth of inlined code can serialize the exact outer->inner Java frame chain to `DEOPT_TRAP`.
+pub(super) struct ActiveDeoptParent {
+    pub(super) class_ptr: usize,
+    pub(super) method_ptr: usize,
+    pub(super) caller_bci: u32,
+    pub(super) locals: Vec<(u16, FastValueKind, Value)>,
+    pub(super) stack: Vec<(FastValueKind, Value)>,
+    pub(super) has_return_type: bool,
+}
+
+/// Tail self-recursion target descriptor enabling direct loop-backedge lowering for tail self-calls.
+pub(super) struct TailCallTarget {
+    pub(super) loop_block: Block,
+    pub(super) param_slots: Vec<(usize, crate::control_flow_graph::StackType)>,
+    pub(super) depth_var: Variable,
+    pub(super) tail_bcis: AHashSet<usize>,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent bytecode capability flags computed during precount for leaf-frame and prologue elision"
@@ -684,18 +838,21 @@ struct PrecountState {
     max_call_args: usize,
     next_scope_id: usize,
     total_inlined_instructions: usize,
+    max_inline_depth: usize,
+    max_total_inline_instructions: usize,
     has_loops: bool,
     has_allocs: bool,
     has_ref_stores: bool,
     has_monitors: bool,
     has_unfolded_ic_slow: bool,
-    inline_plan: AHashMap<(usize, usize), (usize, u32)>,
+    inline_plan: AHashMap<(usize, usize), InlinePlanEntry>,
     inline_frames: Vec<InlineFrameEntry>,
     retained_owners: Vec<Arc<dyn Any + Send + Sync>>,
+    tail_self_call_bcis: AHashSet<usize>,
 }
 
 impl PrecountState {
-    fn new() -> Self {
+    fn new(is_tier2: bool) -> Self {
         Self {
             alloc_count: 0,
             field_count: 0,
@@ -708,6 +865,16 @@ impl PrecountState {
             max_call_args: 0,
             next_scope_id: 1,
             total_inlined_instructions: 0,
+            max_inline_depth: if is_tier2 {
+                MAX_INLINE_DEPTH + 1
+            } else {
+                MAX_INLINE_DEPTH
+            },
+            max_total_inline_instructions: if is_tier2 {
+                900
+            } else {
+                MAX_TOTAL_INLINE_INSTRUCTIONS
+            },
             has_loops: false,
             has_allocs: false,
             has_ref_stores: false,
@@ -716,6 +883,7 @@ impl PrecountState {
             inline_plan: AHashMap::default(),
             inline_frames: Vec::new(),
             retained_owners: Vec::new(),
+            tail_self_call_bcis: AHashSet::default(),
         }
     }
 }
@@ -757,19 +925,16 @@ enum ThrowPolicy<'a> {
 
 /// Immutable SSA facts propagated down the bytecode CFG dominator tree.
 #[derive(Clone, Default)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "matches BarrierElisionState field names for dominator-tree snapshots"
-)]
 pub(super) struct ImmutableFacts {
     pub(super) known_non_null: AHashSet<Value>,
     pub(super) known_nulls: AHashSet<Value>,
     pub(super) known_array_length: AHashMap<Value, Value>,
     pub(super) known_type_id: AHashMap<Value, u32>,
+    pub(super) cha_verified_receivers: AHashSet<Value>,
 }
 
 /// Intra-procedural state for V8-style write-barrier elision and dominator-tree SSA fact
-/// propagation (`known_non_null`, `known_array_length`, `known_type_id`).
+/// propagation (`known_non_null`, `known_array_length`, `known_type_id`, `cha_verified_receivers`).
 #[derive(Default)]
 pub(super) struct BarrierElisionState {
     fresh_young: AHashSet<Value>,
@@ -780,6 +945,7 @@ pub(super) struct BarrierElisionState {
     known_nulls: AHashSet<Value>,
     known_array_length: AHashMap<Value, Value>,
     known_type_id: AHashMap<Value, u32>,
+    cha_verified_receivers: AHashSet<Value>,
 }
 
 impl BarrierElisionState {
@@ -789,6 +955,7 @@ impl BarrierElisionState {
             known_nulls: self.known_nulls.clone(),
             known_array_length: self.known_array_length.clone(),
             known_type_id: self.known_type_id.clone(),
+            cha_verified_receivers: self.cha_verified_receivers.clone(),
         }
     }
 
@@ -801,6 +968,8 @@ impl BarrierElisionState {
         self.known_nulls.clone_from(&dom.known_nulls);
         self.known_array_length.clone_from(&dom.known_array_length);
         self.known_type_id.clone_from(&dom.known_type_id);
+        self.cha_verified_receivers
+            .clone_from(&dom.cha_verified_receivers);
     }
 
     #[cfg(test)]
@@ -812,6 +981,7 @@ impl BarrierElisionState {
         self.known_non_null.clear();
         self.known_array_length.clear();
         self.known_type_id.clear();
+        self.cha_verified_receivers.clear();
     }
 
     pub(super) fn on_safepoint_or_call(&mut self) {
@@ -853,6 +1023,14 @@ impl BarrierElisionState {
 
     pub(super) fn known_type_id(&self, obj: Value) -> Option<u32> {
         self.known_type_id.get(&obj).copied()
+    }
+
+    pub(super) fn record_cha_verified(&mut self, obj: Value) {
+        self.cha_verified_receivers.insert(obj);
+    }
+
+    pub(super) fn is_cha_verified(&self, obj: Value) -> bool {
+        self.cha_verified_receivers.contains(&obj)
     }
 
     fn can_elide_satb_and_record_write(
@@ -924,6 +1102,9 @@ impl BarrierElisionState {
             if let Some(&tid) = self.known_type_id.get(&val) {
                 child.known_type_id.insert(val, tid);
             }
+            if self.cha_verified_receivers.contains(&val) {
+                child.cha_verified_receivers.insert(val);
+            }
             for &(obj, off) in &self.dirty_slots {
                 if obj == val {
                     child.dirty_slots.insert((obj, off));
@@ -934,6 +1115,10 @@ impl BarrierElisionState {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent per-function codegen flags carried through IR lowering"
+)]
 struct EmitCtx<'a> {
     isa: &'a dyn TargetIsa,
     heap: FlatHeapAbi,
@@ -945,6 +1130,7 @@ struct EmitCtx<'a> {
     class_ptr: Value,
     method_ptr: Value,
     declaring_class_ptr: usize,
+    declaring_method_ptr: usize,
     ic_table_ptr: Value,
     safepoint_flag_ptr: Option<Value>,
     satb_active_ptr: Option<Value>,
@@ -952,6 +1138,12 @@ struct EmitCtx<'a> {
     arena_base: Option<Value>,
     arena_len: Option<Value>,
     has_calls: bool,
+    has_monitors: bool,
+    max_locals: usize,
+    param_slots: Vec<(usize, crate::control_flow_graph::StackType)>,
+    deopt_local_types: AHashMap<usize, Vec<(u16, FastValueKind)>>,
+    tail_call: Option<TailCallTarget>,
+    block_terminated_override: bool,
     rce_elided_bcis: AHashSet<usize>,
     epilogue_block: Block,
     return_block: Block,
@@ -965,8 +1157,13 @@ struct EmitCtx<'a> {
     return_base_type: Option<BaseType>,
     scope_id: usize,
     cursors: &'a mut IcCursors,
+    call_site_locations: &'a mut Vec<(usize, u32)>,
+    deopt_sites: &'a mut Vec<DeoptSite>,
+    deopt_chain: &'a [ActiveDeoptParent],
     inliner: &'a dyn InlineProvider,
-    inline_plan: &'a AHashMap<(usize, usize), (usize, u32)>,
+    inline_plan: &'a AHashMap<(usize, usize), InlinePlanEntry>,
+    ea_plan: &'a ea::EaPlan,
+    virtual_objs: &'a AHashMap<ea::AllocKey, VirtualObject>,
     barrier_elision: BarrierElisionState,
 }
 
@@ -1047,6 +1244,7 @@ impl EmitCtx<'_> {
         &mut self,
         builder: &mut FunctionBuilder<'_>,
         initial_state: u32,
+        bci: usize,
     ) -> Result<Value> {
         let ptr = self
             .ic_table
@@ -1054,10 +1252,104 @@ impl EmitCtx<'_> {
             .get(self.cursors.call)
             .ok_or_else(|| InternalError("call IC index overflow".to_owned()))?;
         ptr.state.store(initial_state, Ordering::Relaxed);
+        self.call_site_locations.push((self.scope_id, bci as u32));
         self.cursors.call += 1;
         Ok(builder
             .ins()
             .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+    }
+
+    /// Consumes and resets `block_terminated_override` (set by tail self-call lowering).
+    #[inline]
+    pub(super) fn take_terminated(&mut self) -> bool {
+        std::mem::take(&mut self.block_terminated_override)
+    }
+
+    /// Emits a cold Register-VM deoptimization trap (`DEOPT_TRAP`) serializing the active
+    /// outer->inner frame chain (locals + operand stack) and transferring control to
+    /// `epilogue_block` with the result returned by the Stage-3 Register VM.
+    pub(super) fn emit_deopt_trap(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        cur_class_ptr: usize,
+        cur_method_ptr: usize,
+        cur_locals: &[(u16, FastValueKind, Value)],
+        cur_stack: &[(FastValueKind, Value)],
+        bci: usize,
+        reason: DeoptReason,
+    ) {
+        let mut frames = Vec::with_capacity(self.deopt_chain.len() + 1);
+        let mut flat_vals: Vec<Value> = Vec::new();
+        for parent in self.deopt_chain {
+            let mut local_descs = Vec::with_capacity(parent.locals.len());
+            for &(idx, kind, v) in &parent.locals {
+                local_descs.push((idx, kind));
+                flat_vals.push(v);
+            }
+            let mut stack_descs = Vec::with_capacity(parent.stack.len());
+            for &(kind, v) in &parent.stack {
+                stack_descs.push(kind);
+                flat_vals.push(v);
+            }
+            frames.push(DeoptFrameDesc {
+                class_ptr: parent.class_ptr,
+                method_ptr: parent.method_ptr,
+                bci: parent.caller_bci,
+                locals: local_descs.into_boxed_slice(),
+                stack: stack_descs.into_boxed_slice(),
+                has_return_type: parent.has_return_type,
+            });
+        }
+        let mut cur_local_descs = Vec::with_capacity(cur_locals.len());
+        for &(idx, kind, v) in cur_locals {
+            cur_local_descs.push((idx, kind));
+            flat_vals.push(v);
+        }
+        let mut cur_stack_descs = Vec::with_capacity(cur_stack.len());
+        for &(kind, v) in cur_stack {
+            cur_stack_descs.push(kind);
+            flat_vals.push(v);
+        }
+        frames.push(DeoptFrameDesc {
+            class_ptr: cur_class_ptr,
+            method_ptr: cur_method_ptr,
+            bci: bci as u32,
+            locals: cur_local_descs.into_boxed_slice(),
+            stack: cur_stack_descs.into_boxed_slice(),
+            has_return_type: false,
+        });
+        let site_id = self.deopt_sites.len() as i64;
+        self.deopt_sites.push(DeoptSite {
+            frames: frames.into_boxed_slice(),
+            reason,
+        });
+
+        let ptr_type = builder.func.dfg.value_type(self.ctx_ptr);
+        let vals_ptr = if flat_vals.is_empty() {
+            builder.ins().iconst(ptr_type, 0)
+        } else {
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (flat_vals.len() * 8) as u32,
+                3,
+            ));
+            for (i, &val) in flat_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .stack_store(types::I64, val, slot, (i * 8) as i32);
+            }
+            builder.ins().stack_addr(ptr_type, slot, 0)
+        };
+        let site_v = builder.ins().iconst(types::I32, site_id);
+        let nvals_v = builder.ins().iconst(types::I32, flat_vals.len() as i64);
+        let call = builder.ins().call(
+            self.helpers.deopt_trap,
+            &[self.ctx_ptr, site_v, self.ic_table_ptr, vals_ptr, nvals_v],
+        );
+        let ret = builder.inst_results(call)[0];
+        builder
+            .ins()
+            .jump(self.epilogue_block, &[BlockArg::Value(ret)]);
     }
 
     fn next_indy_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {

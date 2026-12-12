@@ -1,3 +1,15 @@
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+use super::DeoptFrameInput;
 use super::debug::DebugStepOutcome;
 use super::{
     ActiveFrame, DispatchResult, ExecutionBoundary, InterpreterExit, MonitorGuard,
@@ -979,6 +991,20 @@ impl Thread {
                         BatchExit::Complete(ExecutionResult::Return(None))
                     }
                     crate::reg_vm::RegBatchOutcome::Exit(exit) => exit,
+                    #[cfg(all(
+                        not(target_family = "wasm"),
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    ))]
+                    crate::reg_vm::RegBatchOutcome::Osr { osr_bci } => {
+                        return Ok(InterpreterExit::Osr { osr_bci });
+                    }
                     crate::reg_vm::RegBatchOutcome::UseStackInterpreter => {
                         let entry = stack.entries.last_mut().ok_or_else(|| {
                             InternalError("Interpreter stack unexpectedly empty".to_owned())
@@ -1198,6 +1224,50 @@ impl Thread {
                 Ok(InterpreterExit::Boundary(BatchExit::Complete(ExecutionResult::Continue))) => {
                     continue;
                 }
+                #[cfg(all(
+                    not(target_family = "wasm"),
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                ))]
+                Ok(InterpreterExit::Osr { osr_bci }) => {
+                    if let Some(osr_outcome) = self.try_execute_osr(osr_bci).await {
+                        match osr_outcome {
+                            Ok(value) => {
+                                let (has_return_type, monitor_result) =
+                                    self.pop_frame_releasing_monitor()?;
+                                if let Err(error) = monitor_result {
+                                    Box::pin(self.propagate_error(base_depth, error, false))
+                                        .await?;
+                                    continue;
+                                }
+                                if self.stack.read().entries.len() == base_depth {
+                                    return Ok(value);
+                                }
+                                let mut caller = self.active_frame()?;
+                                let result = caller.frame.complete_call(
+                                    &mut caller.state,
+                                    value,
+                                    has_return_type,
+                                );
+                                drop(caller);
+                                if let Err(error) = result {
+                                    Box::pin(self.propagate_error(base_depth, error, false))
+                                        .await?;
+                                }
+                            }
+                            Err(error) => {
+                                Box::pin(self.propagate_error(base_depth, error, true)).await?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 Ok(InterpreterExit::Boundary(boundary)) => boundary,
                 Err(error) => {
                     Box::pin(self.propagate_error(base_depth, error, true)).await?;
@@ -1286,6 +1356,226 @@ impl Thread {
                 }
             }
         }
+    }
+
+    /// Reconstructs outer→inner Java frames from a Tier-2 fast-JIT deoptimization trap and
+    /// executes them to completion in the Stage-3 Register VM.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) async fn execute_deopt_frames(
+        &self,
+        frames: Vec<DeoptFrameInput>,
+        hide_top_jit_entry: bool,
+    ) -> Result<Option<Value>> {
+        use crate::local_variables::FrameValue;
+
+        struct RestoreHiddenJitGuard<'a> {
+            thread: &'a Thread,
+            entry: Option<StackEntry>,
+        }
+        impl Drop for RestoreHiddenJitGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(entry) = self.entry.take() {
+                    let mut stack = self.thread.stack.write();
+                    stack.used_slots = stack.used_slots.saturating_add(entry.slots);
+                    stack.entries.push(entry);
+                }
+            }
+        }
+
+        let gc = self.vm()?.garbage_collector().clone();
+        let monitor_checkpoint = self.explicit_monitors.checkpoint();
+        let (hidden_entry, base_depth) = {
+            let mut stack = self.stack.write();
+            let hidden = if hide_top_jit_entry
+                && stack
+                    .entries
+                    .last()
+                    .is_some_and(|e| e.is_jit && e.state.is_none())
+            {
+                stack.pop()
+            } else {
+                None
+            };
+            let base = stack.entries.len();
+            (hidden, base)
+        };
+        let _restore_hidden = RestoreHiddenJitGuard {
+            thread: self,
+            entry: hidden_entry,
+        };
+        let mut boundary = ExecutionBoundary {
+            thread: self,
+            depth: base_depth,
+            monitor_checkpoint,
+            completed: false,
+        };
+        {
+            let mut stack = self.stack.write();
+            for input in &frames {
+                let mut state = stack.take_state();
+                if self.gc_context.is_some() {
+                    let _ = state.unpin_for_sync(&gc);
+                }
+                let max_locals = input.method.max_locals();
+                let mut frame_locals = vec![FrameValue::Unused; max_locals];
+                for (slot, val) in &input.locals {
+                    if let Some(dst) = frame_locals.get_mut(usize::from(*slot)) {
+                        *dst = FrameValue::from_value(val);
+                    }
+                }
+                state.locals.overwrite_from_frame_slice(&frame_locals);
+                state.stack.reset(input.method.max_stack());
+                let frame_stack: Vec<FrameValue> =
+                    input.stack.iter().map(FrameValue::from_value).collect();
+                state.stack.overwrite_from_frame_slice(&frame_stack);
+                let frame = stack.take_frame(&self.thread, &input.class, &input.method);
+                frame.set_program_counter(input.bci);
+                stack.push(
+                    frame,
+                    state,
+                    input.has_return_type,
+                    MonitorGuard::default(),
+                    None,
+                    None,
+                )?;
+            }
+        }
+        // Drop rooted `Value` inputs strictly after `FrameRootScanner` can see the pushed frames.
+        drop(frames);
+        let result = Box::pin(self.run_interpreter(base_depth)).await;
+        if result.is_ok() {
+            boundary.completed = true;
+        }
+        result
+    }
+
+    /// Attempts Hot-Loop On-Stack Replacement (OSR) for the current top Register-VM frame at empty-
+    /// stack loop header `osr_bci`. Returns `None` if OSR is unavailable/unsupported so the
+    /// Register VM continues seamlessly.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[expect(
+        clippy::cast_sign_loss,
+        reason = "raw 64-bit OSR local cells preserve exact JVM bit patterns"
+    )]
+    async fn try_execute_osr(&self, osr_bci: usize) -> Option<Result<Option<Value>>> {
+        use crate::local_variables::FrameValue;
+        use ristretto_jit::fast::FastValueKind;
+
+        let vm = self.vm().ok()?;
+        if vm.is_debug_active() || self.has_mounted_continuation() || self.gc_context.is_none() {
+            return None;
+        }
+        let compiler = vm.compiler()?;
+        if compiler.is_interpreted() {
+            return None;
+        }
+        let thread_arc = self.thread.upgrade()?;
+        let gc = vm.garbage_collector().clone();
+
+        let (class, method, raw_locals, local_kinds, rooted_refs) = {
+            let stack = self.stack.read();
+            let entry = stack.entries.last()?;
+            let state = entry.state.as_ref()?;
+            if !state.stack.as_frame_slice().is_empty() || entry.monitor.is_held() {
+                return None;
+            }
+            let slice = state.locals.as_frame_slice();
+            let mut raw = Vec::with_capacity(slice.len());
+            let mut kinds = Vec::with_capacity(slice.len());
+            let mut roots = Vec::new();
+            for &fv in slice {
+                match fv {
+                    FrameValue::Unused => {
+                        raw.push(0);
+                        kinds.push(FastValueKind::Void);
+                    }
+                    FrameValue::Int(v) => {
+                        raw.push(i64::from(v) as u64);
+                        kinds.push(FastValueKind::Int);
+                    }
+                    FrameValue::Long(v) => {
+                        raw.push(v as u64);
+                        kinds.push(FastValueKind::Long);
+                    }
+                    FrameValue::Float(v) => {
+                        raw.push(u64::from(v.to_bits()));
+                        kinds.push(FastValueKind::Float);
+                    }
+                    FrameValue::Double(v) => {
+                        raw.push(v.to_bits());
+                        kinds.push(FastValueKind::Double);
+                    }
+                    FrameValue::Object(href) => {
+                        if href.is_null() {
+                            raw.push(0);
+                        } else {
+                            let obj =
+                                ristretto_classloader::GcObject::from_heap_ref_rooted(&gc, href)?;
+                            raw.push(obj.header_ptr() as usize as u64);
+                            roots.push(obj);
+                        }
+                        kinds.push(FastValueKind::Object);
+                    }
+                }
+            }
+            (
+                entry.frame.class().clone(),
+                entry.frame.method().clone(),
+                raw,
+                kinds,
+                roots,
+            )
+        };
+
+        let osr_fn = compiler
+            .compile_osr(&vm, self, &class, &method, osr_bci, &local_kinds)
+            .await?;
+
+        // Transition the top frame into a standard `is_jit` frame (releasing stale pre-OSR locals)
+        // now that `rooted_refs` roots all live OSR entry objects and `FastShadowFrame` takes over.
+        {
+            let mut stack = self.stack.write();
+            let recycled = if let Some(entry) = stack.entries.last_mut() {
+                entry.is_jit = true;
+                entry.state.take().map(|state| (entry.frame.clone(), state))
+            } else {
+                None
+            };
+            if let Some((frame, state)) = recycled {
+                stack.recycle(frame, Some(state));
+            }
+        }
+
+        let result = crate::fast_jit::execute_fast_osr(
+            &osr_fn,
+            &raw_locals,
+            &rooted_refs,
+            &gc,
+            &vm,
+            &thread_arc,
+        )
+        .await;
+        Some(result)
     }
 
     pub(super) async fn propagate_error(
