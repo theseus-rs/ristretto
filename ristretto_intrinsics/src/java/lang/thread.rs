@@ -979,6 +979,7 @@ pub async fn start_0<T: Thread + 'static>(
                 if let Some(id) = monitor_id
                     && let Some(spawn_vm) = spawn_vm.upgrade()
                 {
+                    reference.inflate_monitor_async().await;
                     let monitor = spawn_vm.monitor_registry().monitor(id);
                     let thread_id = spawn_thread.id();
                     if monitor.acquire(thread_id).await.is_ok() {
@@ -1050,6 +1051,7 @@ pub async fn start_0<T: Thread + 'static>(
                     if let Value::Object(Some(reference)) = &thread_object {
                         let monitor_id = crate::get_monitor_id(reference);
                         if let Some(id) = monitor_id {
+                            reference.inflate_monitor_async().await;
                             let monitor = spawn_vm.monitor_registry().monitor(id);
                             let thread_id = spawn_thread.id();
                             if monitor.acquire(thread_id).await.is_ok() {

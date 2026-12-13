@@ -472,6 +472,7 @@ pub async fn monitor_enter<T: Thread + 'static>(
     };
     let monitor_id = crate::get_monitor_id(&reference);
     if let Some(id) = monitor_id {
+        reference.inflate_monitor_async().await;
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
         monitor.acquire(thread.logical_thread_id()).await?;
@@ -950,8 +951,11 @@ pub fn try_monitor_enter<T: Thread + 'static>(
         return Ok(Some(Value::from(false)));
     };
     let vm = thread.vm()?;
-    let monitor = vm.monitor_registry().monitor(id);
-    let acquired = monitor.try_acquire(thread.logical_thread_id())?;
+    let acquired = reference.try_inflate_monitor_sync()
+        && vm
+            .monitor_registry()
+            .monitor(id)
+            .try_acquire(thread.logical_thread_id())?;
     Ok(Some(Value::from(acquired)))
 }
 
@@ -1214,10 +1218,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_monitor_enter() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = monitor_enter(thread, Parameters::default()).await;
+    async fn test_monitor_enter() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
+        let result = monitor_enter(thread.clone(), Parameters::default()).await;
         assert!(result.is_err());
+
+        let object = thread.object("java/lang/Object", "", &[]).await?;
+        monitor_enter(thread.clone(), Parameters::new(vec![object.clone()])).await?;
+        monitor_exit(thread, Parameters::new(vec![object]))?;
+        Ok(())
     }
 
     #[tokio::test]

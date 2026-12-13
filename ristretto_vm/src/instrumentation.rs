@@ -2,16 +2,15 @@
 //! load-time `ClassFileTransformer` execution, atomic class redefinition & retransformation,
 //! and native method prefix resolution.
 
-use super::{RuntimeVerificationContext, Thread};
+use super::Thread;
 use crate::Error::InternalError;
 use crate::JavaError::{
     ClassFormatError, NoClassDefFoundError, UnmodifiableClassException,
-    UnsupportedOperationException, VerifyError,
+    UnsupportedOperationException,
 };
 use crate::configuration::VerifyMode;
 use crate::java_object::JavaObject;
 use crate::{Result, VM};
-use ristretto_classfile::verifiers::bytecode::{VerifierConfig, verify_class};
 use ristretto_classfile::{ClassFile, JAVA_8, JAVA_9, JAVA_21, JavaStr};
 use ristretto_classloader::manifest::{
     AGENT_CLASS, BOOT_CLASS_PATH, CAN_REDEFINE_CLASSES, CAN_RETRANSFORM_CLASSES,
@@ -22,7 +21,7 @@ use ristretto_classloader::{
 };
 use ristretto_gc::ObjectId;
 use ristretto_types::{AgentCapabilities, ClassTransformRequest, InstrumentationManager};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -459,41 +458,11 @@ impl Thread {
         if vm.configuration().verify_mode() == VerifyMode::None {
             return Ok(());
         }
-        let mut resolved = HashMap::new();
-        Self::insert_hierarchy(&mut resolved, class);
-        let mut attempted: HashSet<String> = HashSet::new();
-        attempted.insert(class.name().to_string());
-
-        for _ in 0..32 {
-            let context = RuntimeVerificationContext {
-                class,
-                resolved: &resolved,
-                attempted: &attempted,
-                missing: std::cell::RefCell::new(Vec::new()),
-            };
-            let Err(err) = verify_class(new_class_file, &context, &VerifierConfig::default())
-                .map_err(|error| error.to_string())
-            else {
-                return Ok(());
-            };
-            let missing = context.missing.into_inner();
-            if missing.is_empty() {
-                return Err(VerifyError(err).into());
-            }
-            let mut loaded_any = false;
-            for name in missing {
-                let name_str = name.to_str_lossy().into_owned();
-                if !attempted.insert(name_str) {
-                    continue;
-                }
-                if let Ok(loaded) = self.load_referenced_class(class, &name).await {
-                    Self::insert_hierarchy(&mut resolved, &loaded);
-                    loaded_any = true;
-                }
-            }
-            if !loaded_any {
-                return Err(VerifyError(err).into());
-            }
+        if let Err(failure) = self
+            .verify_class_file_with_demand_loading(class, new_class_file)
+            .await
+        {
+            return Err(Self::verification_failure_to_error(class.name(), &failure));
         }
         Ok(())
     }

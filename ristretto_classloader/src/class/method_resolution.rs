@@ -2,7 +2,8 @@
 
 use crate::{Class, Method, Value};
 use ristretto_classfile::{
-    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, JAVA_25, MethodAccessFlags,
+    CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassAccessFlags, FieldType, JAVA_25,
+    MethodAccessFlags,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -237,11 +238,17 @@ impl Class {
             }
         }
         if let Some(target) = overrides.pop() {
+            resolved
+                .declaring_class
+                .constrain_method_signature(&target.declaring_class, &target.method)?;
             return Ok(target);
         }
         if let Some(target) =
             interface_method(self, resolved.method.name(), resolved.method.descriptor())?
         {
+            resolved
+                .declaring_class
+                .constrain_method_signature(&target.declaring_class, &target.method)?;
             return Ok(target);
         }
         Err(MethodResolutionError::AbstractMethod(
@@ -439,6 +446,54 @@ impl Class {
         Ok(())
     }
 
+    /// Impose a JVMS §5.3.4 / §5.4.3.2 loading constraint on a field's reference element type
+    /// between `self`'s defining loader and `other`'s defining loader.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::LoadingConstraint`] if the two defining class loaders disagree
+    /// on the definition of the referenced class or interface type.
+    pub fn constrain_field_type(&self, other: &Self, field_type: &FieldType) -> crate::Result<()> {
+        let (Some(source), Some(target)) = (self.class_loader()?, other.class_loader()?) else {
+            return Ok(());
+        };
+        if Arc::ptr_eq(&source, &target) {
+            return Ok(());
+        }
+        let mut component = field_type;
+        while let FieldType::Array(inner) = component {
+            component = inner;
+        }
+        if let FieldType::Object(name) = component {
+            source.constrain(&target, name)?;
+        }
+        Ok(())
+    }
+
+    /// Impose JVMS §5.3.4 loading constraints on every reference parameter and return element type
+    /// of `method` between `self`'s defining loader and `other`'s defining loader.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::LoadingConstraint`] if the two defining class loaders disagree
+    /// on the definition of any referenced class or interface type in the descriptor.
+    pub fn constrain_method_signature(&self, other: &Self, method: &Method) -> crate::Result<()> {
+        let (Some(source), Some(target)) = (self.class_loader()?, other.class_loader()?) else {
+            return Ok(());
+        };
+        if Arc::ptr_eq(&source, &target) {
+            return Ok(());
+        }
+        for ty in method.parameters().iter().chain(method.return_type()) {
+            let mut component = ty;
+            while let FieldType::Array(inner) = component {
+                component = inner;
+            }
+            if let FieldType::Object(name) = component {
+                source.constrain(&target, name)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Impose JVMS §5.4.2 / §5.3.4 loading constraints for methods declared in this class or
     /// interface that override superclass or superinterface methods across distinct defining
     /// loaders, and for inherited superclass or default implementations of superinterface methods.
@@ -631,10 +686,10 @@ fn constrain_method_loaders(
     }
     for ty in method.parameters().iter().chain(method.return_type()) {
         let mut component = ty;
-        while let ristretto_classfile::FieldType::Array(inner) = component {
+        while let FieldType::Array(inner) = component {
             component = inner;
         }
-        if let ristretto_classfile::FieldType::Object(name) = component {
+        if let FieldType::Object(name) = component {
             source.constrain(&target, name)?;
         }
     }
@@ -1592,6 +1647,121 @@ mod tests {
         ));
         // Valid delegation (same Arc<Class>) succeeds.
         lazy_child.record_initiated(&lazy_tok_a)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn loading_constraints_enforced_for_fields_overrides_and_selection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ristretto_classfile::{BaseType, FieldType};
+
+        let loader_a = ClassLoader::new("loader_a", ClassPath::new(Vec::new()));
+        let loader_b = ClassLoader::new("loader_b", ClassPath::new(Vec::new()));
+        let loader_c = ClassLoader::new("loader_c", ClassPath::new(Vec::new()));
+
+        let token_a = class("Token", None, Some(&loader_a), &[])?;
+        let token_b = class("Token", None, Some(&loader_b), &[])?;
+        loader_a.register(token_a).await?;
+        loader_b.register(token_b).await?;
+
+        // 1. Field loading constraint (JVMS §5.4.3.2)
+        let holder = class("Holder", None, Some(&loader_a), &[])?;
+        let bad_caller = class("BadCaller", None, Some(&loader_b), &[])?;
+        let good_caller = class("GoodCaller", None, Some(&loader_a), &[])?;
+        let token_field = FieldType::Object(ristretto_classfile::JavaString::from("Token"));
+        assert!(
+            good_caller
+                .constrain_field_type(&holder, &token_field)
+                .is_ok()
+        );
+        assert!(
+            bad_caller
+                .constrain_field_type(&holder, &FieldType::Base(BaseType::Int))
+                .is_ok()
+        );
+        assert!(matches!(
+            bad_caller.constrain_field_type(&holder, &token_field),
+            Err(crate::Error::LoadingConstraint(_))
+        ));
+
+        // 2. Class preparation method overriding constraint (JVMS §5.4.2 clause 1)
+        let base = class_with_descriptors(
+            "Base",
+            None,
+            Some(&loader_a),
+            false,
+            &[("accept", "(LToken;)V", MethodAccessFlags::PUBLIC)],
+        )?;
+        let bad_sub = class_with_descriptors(
+            "BadSub",
+            Some(&base),
+            Some(&loader_b),
+            false,
+            &[("accept", "(LToken;)V", MethodAccessFlags::PUBLIC)],
+        )?;
+        assert!(matches!(
+            bad_sub.enforce_overriding_loading_constraints(),
+            Err(MethodResolutionError::ClassLoaderError(
+                crate::Error::LoadingConstraint(_)
+            ))
+        ));
+
+        // 3. Dispatch selection constraint (JVMS §5.4.6)
+        let resolved_base = base.resolve_method("accept", "(LToken;)V")?;
+        assert!(matches!(
+            bad_sub.select_method(&resolved_base),
+            Err(MethodResolutionError::ClassLoaderError(
+                crate::Error::LoadingConstraint(_)
+            ))
+        ));
+
+        // 4. Inherited superclass implementing a superinterface method (JVMS §5.4.2 clause 2 & §5.4.6)
+        let super_impl = class_with_descriptors(
+            "SuperImpl",
+            None,
+            Some(&loader_a),
+            false,
+            &[("produce", "()LToken;", MethodAccessFlags::PUBLIC)],
+        )?;
+        let iface = class_with_descriptors(
+            "IProducer",
+            None,
+            Some(&loader_b),
+            true,
+            &[(
+                "produce",
+                "()LToken;",
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+            )],
+        )?;
+        let bridge =
+            class_with_descriptors("BridgeSub", Some(&super_impl), Some(&loader_c), false, &[])?;
+        bridge.set_interfaces(vec![iface.clone()])?;
+        assert!(matches!(
+            bridge.enforce_overriding_loading_constraints(),
+            Err(MethodResolutionError::ClassLoaderError(
+                crate::Error::LoadingConstraint(_)
+            ))
+        ));
+        let resolved_iface = iface.resolve_method("produce", "()LToken;")?;
+        assert!(matches!(
+            bridge.select_method(&resolved_iface),
+            Err(MethodResolutionError::ClassLoaderError(
+                crate::Error::LoadingConstraint(_)
+            ))
+        ));
+
+        // 5. Compatible loaders pass preparation and selection cleanly
+        let good_sub = class_with_descriptors(
+            "GoodSub",
+            Some(&base),
+            Some(&loader_a),
+            false,
+            &[("accept", "(LToken;)V", MethodAccessFlags::PUBLIC)],
+        )?;
+        good_sub.enforce_overriding_loading_constraints()?;
+        let selected = good_sub.select_method(&resolved_base)?;
+        assert!(Arc::ptr_eq(&selected.declaring_class, &good_sub));
         Ok(())
     }
 }

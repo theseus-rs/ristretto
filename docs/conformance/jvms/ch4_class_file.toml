@@ -2747,3 +2747,17 @@ spec = ["s4_7_16"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "A RuntimeVisibleAnnotations type_index pointing to a mismatched constant pool tag loads cleanly during defineClass and throws AnnotationFormatError lazily on Class.getAnnotations()."
+
+[[case]]
+id = "JVMS.4.10.1.2.VERIFICATION_ERROR_CLASSES"
+spec = ["s4_10_1_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Bytecode verification preserves exact error classes: NoClassDefFoundError for missing demand-loaded assignability classes, ClassFormatError for malformed StackMapTable structures, VerifyError for type mismatches and invalid instruction constant-pool operands, while interface assignability targets do not load missing source classes."
+
+[[case]]
+id = "JVMS.4.10.1.6.INIT_EXCEPTION_HANDLER"
+spec = ["s4_10_1_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Constructor (<init>) exception handlers and flagThisUninit verification enforce JVMS 4.10.1.6 across version 50 inference and version 52 StackMapTable verification, rejecting uninitialized returns, double initialization, StackMapTable handlers covering super.<init>(), and flagThisUninit derived from operand stack entries."

@@ -546,6 +546,22 @@ pub(super) fn verify_code_metadata(
     info: &super::bytecode::control_flow::CodeInfo,
     check_stack_maps: bool,
 ) -> Result<()> {
+    verify_code_metadata_with_mode(
+        class,
+        attribute,
+        info,
+        check_stack_maps,
+        super::attributes::AttributeVerificationMode::Strict,
+    )
+}
+
+pub(super) fn verify_code_metadata_with_mode(
+    class: &ClassFile<'_>,
+    attribute: &Attribute,
+    info: &super::bytecode::control_flow::CodeInfo,
+    check_stack_maps: bool,
+    mode: super::attributes::AttributeVerificationMode,
+) -> Result<()> {
     let pool = &class.constant_pool;
     let Attribute::Code {
         code,
@@ -575,6 +591,15 @@ pub(super) fn verify_code_metadata(
         // on every version. Both paths still need the other structural checks.
         if (!check_stack_maps || class.version.major() == JAVA_6.major())
             && matches!(nested, Attribute::StackMapTable { .. })
+        {
+            continue;
+        }
+        if mode == super::attributes::AttributeVerificationMode::Runtime
+            && matches!(
+                nested,
+                Attribute::RuntimeVisibleTypeAnnotations { .. }
+                    | Attribute::RuntimeInvisibleTypeAnnotations { .. }
+            )
         {
             continue;
         }
@@ -623,30 +648,39 @@ pub(super) fn verify_code_metadata(
                 }
             }
             Attribute::StackMapTable { frames, .. } => {
-                for frame in frames {
-                    let (locals, stack): (&[_], &[_]) = match frame {
-                        FullFrame { locals, stack, .. } => (locals, stack),
-                        AppendFrame { locals, .. } => (locals, &[]),
-                        SameLocals1StackItemFrame { stack, .. }
-                        | SameLocals1StackItemFrameExtended { stack, .. } => (&[], stack),
-                        _ => (&[], &[]),
-                    };
-                    for ty in locals.iter().chain(stack) {
-                        if let crate::attributes::VerificationType::Uninitialized { offset } = ty
-                            && !matches!(
-                                info.index_at(*offset).and_then(|index| code.get(index)),
-                                Some(crate::attributes::Instruction::New(_))
-                            )
-                        {
-                            return Err(invalid("Stack map uninitialized type must refer to new"));
-                        }
-                    }
-                }
+                verify_stack_map_uninitialized_offsets(frames, code, info)?;
             }
             _ => {}
         }
     }
 
+    Ok(())
+}
+
+fn verify_stack_map_uninitialized_offsets(
+    frames: &[crate::attributes::StackFrame],
+    code: &[crate::attributes::Instruction],
+    info: &super::bytecode::control_flow::CodeInfo,
+) -> Result<()> {
+    for frame in frames {
+        let (locals, stack): (&[_], &[_]) = match frame {
+            FullFrame { locals, stack, .. } => (locals, stack),
+            AppendFrame { locals, .. } => (locals, &[]),
+            SameLocals1StackItemFrame { stack, .. }
+            | SameLocals1StackItemFrameExtended { stack, .. } => (&[], stack),
+            _ => (&[], &[]),
+        };
+        for ty in locals.iter().chain(stack) {
+            if let crate::attributes::VerificationType::Uninitialized { offset } = ty
+                && !matches!(
+                    info.index_at(*offset).and_then(|index| code.get(index)),
+                    Some(crate::attributes::Instruction::New(_))
+                )
+            {
+                return Err(invalid("Stack map uninitialized type must refer to new"));
+            }
+        }
+    }
     Ok(())
 }
 

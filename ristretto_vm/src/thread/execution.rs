@@ -249,6 +249,7 @@ impl Thread {
         } else {
             return Ok(MonitorGuard::default());
         };
+        owner.inflate_monitor_async().await;
         let Some(id) = get_monitor_id(&owner) else {
             return Ok(MonitorGuard::default());
         };

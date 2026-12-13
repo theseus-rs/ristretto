@@ -254,6 +254,9 @@ impl Thread {
         gc: &Arc<GarbageCollector>,
         href: HeapRef,
     ) -> Result<bool> {
+        if !flat_fast::try_inflate_monitor_sync(href) {
+            return Ok(false);
+        }
         let id = flat_fast::object_handle_i64(gc, href);
         if id == 0 {
             return Err(InternalError("object has no monitor identity".to_owned()));
@@ -418,32 +421,15 @@ impl Thread {
                 frame_depth: 0,
                 monitor: Some(monitor.clone()),
                 thread_id: logical_id,
-                object: reference.rooted_clone(),
+                object: HeldMonitorObject::Rooted(reference.rooted_clone()),
             });
         }
-        self.explicit_monitors.held.lock().extend(entries);
+        self.explicit_monitors.state.lock().held.extend(entries);
         Ok(())
     }
 
     pub(crate) async fn enter_monitor(&self, reference: &GcObject) -> Result<()> {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let mut spin = 0u32;
-            while !reference.try_inflate_monitor_sync() {
-                if spin < 8 {
-                    spin += 1;
-                    tokio::task::yield_now().await;
-                } else {
-                    tokio::time::sleep(std::time::Duration::from_micros(50)).await;
-                }
-            }
-        }
-        #[cfg(target_family = "wasm")]
-        {
-            while !reference.try_inflate_monitor_sync() {
-                tokio::task::yield_now().await;
-            }
-        }
+        reference.inflate_monitor_async().await;
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
@@ -491,6 +477,7 @@ impl Thread {
     /// cleanup stay fully synchronized with Java `synchronized` blocks.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn enter_monitor_pinned(&self, reference: &GcObject) -> Result<()> {
+        reference.inflate_monitor_async().await;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
         // Scope `Arc<VM>` so it is dropped BEFORE any `.await`; otherwise a daemon native thread

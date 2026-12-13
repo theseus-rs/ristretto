@@ -18,7 +18,8 @@ use ristretto_classloader::gc_object::{
     flat_write_byte_elem_raw, flat_write_field_raw, flat_write_prim_elem_raw,
 };
 use ristretto_classloader::{
-    AtomicPrimitiveElement, Class, FastArrayAccess, FastRefStore, FlatFieldKind, RawFieldValue,
+    AtomicPrimitiveElement, Class, FastArrayAccess, FastRefStore, FlatFieldKind, GcObject,
+    RawFieldValue,
 };
 use ristretto_gc::{GarbageCollector, HeapRef};
 use std::sync::{Arc, OnceLock};
@@ -96,6 +97,14 @@ pub(crate) fn header_type_id(href: HeapRef) -> u32 {
 pub(crate) fn object_handle_i64(gc: &GarbageCollector, href: HeapRef) -> i64 {
     // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
     unsafe { gc.register_flat_handle(href.0) }
+}
+
+/// Attempts to ensure a live non-null flat [`HeapRef`]'s monitor header state is inflated.
+#[inline]
+#[must_use]
+pub(crate) fn try_inflate_monitor_sync(href: HeapRef) -> bool {
+    // SAFETY: `href` is a live non-null flat object owned by the active interpreter stack.
+    unsafe { GcObject::try_inflate_header_sync(href.0) }
 }
 
 /// Borrows the pinned [`Class`] for a live non-null flat [`HeapRef`] with zero atomic ops.

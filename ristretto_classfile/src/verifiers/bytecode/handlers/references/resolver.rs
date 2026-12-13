@@ -40,31 +40,31 @@ impl<'a> ConstantPoolResolver<'a> {
             .class_file
             .constant_pool
             .try_get_field_ref(index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let class_name = self
             .class_file
             .constant_pool
             .try_get_class(*class_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let (name_index, descriptor_index) = self
             .class_file
             .constant_pool
             .try_get_name_and_type(*name_and_type_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let name = self
             .class_file
             .constant_pool
             .try_get_utf8(*name_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let descriptor = self
             .class_file
             .constant_pool
             .try_get_utf8(*descriptor_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         Ok((class_name, name, descriptor))
     }
@@ -100,31 +100,31 @@ impl<'a> ConstantPoolResolver<'a> {
                     .constant_pool
                     .try_get_interface_method_ref(index)
             })
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let class_name = self
             .class_file
             .constant_pool
             .try_get_class(*class_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let (name_index, descriptor_index) = self
             .class_file
             .constant_pool
             .try_get_name_and_type(*name_and_type_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let name = self
             .class_file
             .constant_pool
             .try_get_utf8(*name_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let descriptor = self
             .class_file
             .constant_pool
             .try_get_utf8(*descriptor_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         Ok((class_name, name, descriptor))
     }
@@ -142,7 +142,7 @@ impl<'a> ConstantPoolResolver<'a> {
         self.class_file
             .constant_pool
             .try_get_class(index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))
     }
 
     /// Resolves an `InvokeDynamic` reference.
@@ -162,19 +162,19 @@ impl<'a> ConstantPoolResolver<'a> {
             .class_file
             .constant_pool
             .try_get_invoke_dynamic(index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let (_, descriptor_index) = self
             .class_file
             .constant_pool
             .try_get_name_and_type(*name_and_type_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         let descriptor = self
             .class_file
             .constant_pool
             .try_get_utf8(*descriptor_index)
-            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+            .map_err(|e| VerifyError::VerifyError(e.to_string()))?;
 
         Ok(descriptor)
     }

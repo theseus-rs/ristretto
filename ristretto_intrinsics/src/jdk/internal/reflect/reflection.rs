@@ -3,7 +3,7 @@ use crate::jdk::internal::loader::bootloader::ensure_boot_module_reference;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::attributes::Attribute;
-use ristretto_classloader::{Class, Value};
+use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Frame;
 use ristretto_types::JavaObject;
@@ -27,43 +27,11 @@ pub async fn are_nest_mates<T: Thread + 'static>(
 
     let member_class = class::get_class_no_init(&thread, &member_class).await?;
     let current_class = class::get_class_no_init(&thread, &current_class).await?;
-    if Arc::ptr_eq(&member_class, &current_class) {
-        return Ok(Some(Value::from(true)));
-    }
-
-    let member_nest_host = get_nest_host(&thread, member_class).await?;
-    let current_nest_host = get_nest_host(&thread, current_class).await?;
-    let are_nest_mates = Arc::ptr_eq(&member_nest_host, &current_nest_host);
+    let are_nest_mates =
+        ristretto_types::method_resolution::are_nestmates(&*thread, &member_class, &current_class)
+            .await
+            .unwrap_or(false);
     Ok(Some(Value::from(are_nest_mates)))
-}
-
-/// Returns the nest host class if it exists, otherwise returns the class.
-async fn get_nest_host<T: Thread + 'static>(
-    thread: &Arc<T>,
-    class: Arc<Class>,
-) -> Result<Arc<Class>> {
-    if let Some(host) = class.dynamic_nest_host() {
-        return Ok(host.clone());
-    }
-    if class.is_hidden() {
-        return Ok(class);
-    }
-    let class_file = class.class_file();
-    for attribute in &class_file.attributes {
-        let Attribute::NestHost {
-            name_index: _name_index,
-            host_class_index,
-        } = attribute
-        else {
-            continue;
-        };
-
-        let constant_pool = &class_file.constant_pool;
-        let host_class = constant_pool.try_get_class(*host_class_index)?;
-        let host_class = thread.load_referenced_class(&class, host_class).await?;
-        return Ok(host_class);
-    }
-    Ok(class)
 }
 
 #[intrinsic_method(
