@@ -210,6 +210,7 @@ pub(crate) struct HelperDecls {
     exception_matches: HelperDecl,
     take_exception: HelperDecl,
     call_sync_intrinsic: HelperDecl,
+    deopt_trap: HelperDecl,
     frem: HelperDecl,
     drem: HelperDecl,
     sin: HelperDecl,
@@ -396,6 +397,12 @@ impl HelperDecls {
                 &[ptr, ptr, ptr],
                 &[types::I64],
             )?,
+            // (ctx, site_id: i32, ic_table_ptr: ptr, vals_ptr: ptr, nvals: i32) -> i64
+            deopt_trap: decl(
+                symbols::DEOPT_TRAP,
+                &[ptr, types::I32, ptr, ptr, types::I32],
+                &[types::I64],
+            )?,
             // (a: f32, b: f32) -> f32
             frem: decl(symbols::FREM, &[types::F32, types::F32], &[types::F32])?,
             // (a: f64, b: f64) -> f64
@@ -451,6 +458,7 @@ impl HelperDecls {
             athrow: self.athrow.import_into(func),
             exception_matches: self.exception_matches.import_into(func),
             take_exception: self.take_exception.import_into(func),
+            deopt_trap: self.deopt_trap.import_into(func),
             frem: self.frem.import_into(func),
             drem: self.drem.import_into(func),
             sin: self.sin.import_into(func),

@@ -34,6 +34,20 @@ use std::sync::atomic::Ordering;
 /// checking cooperative safepoints and returning control to the async trampoline.
 pub(crate) const REG_VM_BATCH_TICKS: usize = 4096;
 
+/// Backward-branch count triggering Hot-Loop On-Stack Replacement (OSR) into the native fast JIT.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+const OSR_BACKEDGE_THRESHOLD: u32 = 4096;
+
 /// Outcome of a synchronous Register-VM batch executed inside `run_sync_interpreter`.
 pub(crate) enum RegBatchOutcome {
     /// Method could not use Register-VM (e.g. `jsr`/`ret` or non-canonical resume cursor);
@@ -44,6 +58,20 @@ pub(crate) enum RegBatchOutcome {
     /// Hit a cold boundary (`Async`, `Fault`, `Yield`, or `Complete(Call)` for JIT/sync/native)
     /// after materializing all active nested Register-VM frames onto `JavaStack.entries`.
     Exit(BatchExit),
+    /// Root frame reached a hot empty-stack loop header eligible for native JIT On-Stack
+    /// Replacement (OSR) at bytecode offset `osr_bci` after materializing onto `JavaStack.entries`.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    Osr { osr_bci: usize },
 }
 
 #[inline]
@@ -475,6 +503,57 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 .ok_or_else(|| InternalError(format!("Missing JVM instruction at {jvm_idx}")))?;
             materialize_to_java_stack(thread, vm, stack, pc, 0)?;
             return Ok(RegBatchOutcome::Exit(BatchExit::Async(ins)));
+        }};
+    }
+
+    macro_rules! handle_backedge {
+        ($profile:expr, $prog:expr) => {{
+            let prog: &RegProgram = $prog;
+            if $profile && !is_interpreted {
+                let prev_be = prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
+                #[cfg(all(
+                    not(target_family = "wasm"),
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                ))]
+                if !ACCOUNT
+                    && prev_be.wrapping_add(1) == OSR_BACKEDGE_THRESHOLD
+                    && stack.reg_window.frames.len() == 1
+                    && prog.sync_slots_at(pc).is_empty()
+                    && !cur_frame!()
+                        .method
+                        .access_flags()
+                        .contains(MethodAccessFlags::SYNCHRONIZED)
+                    && stack.entries.last().is_some_and(|e| !e.has_held_monitor())
+                    && let Some(osr_bci) =
+                        cur_frame!().method.instruction_offset(prog.jvm_idx_at(pc))
+                {
+                    materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                    return Ok(RegBatchOutcome::Osr { osr_bci });
+                }
+                let _ = prev_be;
+            }
+            ticks_remaining = ticks_remaining.saturating_sub(1);
+            if ticks_remaining == 0 {
+                materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
+            }
+            if thread.has_thread_control_event()
+                || thread
+                    .gc_context()
+                    .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
+            {
+                materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
+                    ExecutionResult::Continue,
+                )));
+            }
         }};
     }
 
@@ -952,24 +1031,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 let backward = next_pc <= pc;
                 pc = next_pc;
                 if backward {
-                    if !is_interpreted {
-                        cur_prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ticks_remaining = ticks_remaining.saturating_sub(1);
-                    if ticks_remaining == 0 {
-                        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                        return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                    }
-                    if thread.has_thread_control_event()
-                        || thread
-                            .gc_context()
-                            .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                    {
-                        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                        return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                            ExecutionResult::Continue,
-                        )));
-                    }
+                    handle_backedge!(true, cur_prog);
                 }
             }
             RegOp::IincGoto { reg, delta, target } => {
@@ -979,24 +1041,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                 let backward = next_pc <= pc;
                 pc = next_pc;
                 if backward {
-                    if !is_interpreted {
-                        cur_prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ticks_remaining = ticks_remaining.saturating_sub(1);
-                    if ticks_remaining == 0 {
-                        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                        return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                    }
-                    if thread.has_thread_control_event()
-                        || thread
-                            .gc_context()
-                            .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                    {
-                        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                        return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                            ExecutionResult::Continue,
-                        )));
-                    }
+                    handle_backedge!(true, cur_prog);
                 }
             }
             RegOp::IfEq { src, target }
@@ -1019,24 +1064,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     let backward = next_pc <= pc;
                     pc = next_pc;
                     if backward {
-                        if !is_interpreted {
-                            cur_prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ticks_remaining = ticks_remaining.saturating_sub(1);
-                        if ticks_remaining == 0 {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                        }
-                        if thread.has_thread_control_event()
-                            || thread
-                                .gc_context()
-                                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                        {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                                ExecutionResult::Continue,
-                            )));
-                        }
+                        handle_backedge!(true, cur_prog);
                     }
                 } else {
                     pc += 1;
@@ -1054,21 +1082,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     let backward = next_pc <= pc;
                     pc = next_pc;
                     if backward {
-                        ticks_remaining = ticks_remaining.saturating_sub(1);
-                        if ticks_remaining == 0 {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                        }
-                        if thread.has_thread_control_event()
-                            || thread
-                                .gc_context()
-                                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                        {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                                ExecutionResult::Continue,
-                            )));
-                        }
+                        handle_backedge!(true, cur_prog);
                     }
                 } else {
                     pc += 1;
@@ -1095,24 +1109,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     let backward = next_pc <= pc;
                     pc = next_pc;
                     if backward {
-                        if !is_interpreted {
-                            cur_prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ticks_remaining = ticks_remaining.saturating_sub(1);
-                        if ticks_remaining == 0 {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                        }
-                        if thread.has_thread_control_event()
-                            || thread
-                                .gc_context()
-                                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                        {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                                ExecutionResult::Continue,
-                            )));
-                        }
+                        handle_backedge!(true, cur_prog);
                     }
                 } else {
                     pc += 1;
@@ -1138,24 +1135,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     let backward = next_pc <= pc;
                     pc = next_pc;
                     if backward {
-                        if !is_interpreted {
-                            cur_prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ticks_remaining = ticks_remaining.saturating_sub(1);
-                        if ticks_remaining == 0 {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                        }
-                        if thread.has_thread_control_event()
-                            || thread
-                                .gc_context()
-                                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                        {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                                ExecutionResult::Continue,
-                            )));
-                        }
+                        handle_backedge!(true, cur_prog);
                     }
                 } else {
                     pc += 1;
@@ -1174,21 +1154,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     let backward = next_pc <= pc;
                     pc = next_pc;
                     if backward {
-                        ticks_remaining = ticks_remaining.saturating_sub(1);
-                        if ticks_remaining == 0 {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                        }
-                        if thread.has_thread_control_event()
-                            || thread
-                                .gc_context()
-                                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                        {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                                ExecutionResult::Continue,
-                            )));
-                        }
+                        handle_backedge!(true, cur_prog);
                     }
                 } else {
                     pc += 1;
@@ -1239,24 +1205,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     let backward = next_pc <= pc;
                     pc = next_pc;
                     if backward {
-                        if !is_interpreted {
-                            cur_prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
-                        }
-                        ticks_remaining = ticks_remaining.saturating_sub(1);
-                        if ticks_remaining == 0 {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
-                        }
-                        if thread.has_thread_control_event()
-                            || thread
-                                .gc_context()
-                                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
-                        {
-                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                            return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
-                                ExecutionResult::Continue,
-                            )));
-                        }
+                        handle_backedge!(true, cur_prog);
                     }
                 } else {
                     pc += 1;
