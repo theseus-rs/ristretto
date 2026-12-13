@@ -227,6 +227,7 @@ impl ResolvedMethodRef {
 
     /// Borrow an already-selected special target with zero refcounting or VM upgrades.
     #[inline]
+    #[must_use]
     pub(crate) fn special_target_fast(&self) -> Option<&SpecialTarget> {
         self.special_target.get()
     }

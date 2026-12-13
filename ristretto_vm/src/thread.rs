@@ -295,18 +295,19 @@ struct InterpretedTarget {
 
 #[derive(Debug)]
 pub(crate) struct JavaStack {
-    entries: Vec<StackEntry>,
+    pub(crate) entries: Vec<StackEntry>,
     free_frames: Vec<Arc<Frame>>,
     cached_frames: [Option<Arc<Frame>>; CACHED_FRAME_SLOTS],
     cached_frame_count: usize,
     free_states: Vec<FrameState>,
     pooled_slots: usize,
-    used_slots: usize,
+    pub(crate) used_slots: usize,
     max_slots: usize,
     overflow_reserve_depth: usize,
     native_reentry_depth: usize,
     interpreted_targets: [Option<InterpretedTarget>; 64],
     class_refs: ClassRefTable,
+    pub(crate) reg_window: crate::reg_vm::RegWindow,
 }
 
 impl JavaStack {
@@ -325,6 +326,7 @@ impl JavaStack {
             native_reentry_depth: 0,
             interpreted_targets: std::array::from_fn(|_| None),
             class_refs: ClassRefTable::new(),
+            reg_window: crate::reg_vm::RegWindow::default(),
         }
     }
 
@@ -682,7 +684,12 @@ impl JavaStack {
         self.checked_used_slots(slots, class, method).map(drop)
     }
 
-    fn checked_used_slots(&self, slots: usize, class: &Class, method: &Method) -> Result<usize> {
+    pub(crate) fn checked_used_slots(
+        &self,
+        slots: usize,
+        class: &Class,
+        method: &Method,
+    ) -> Result<usize> {
         let reserve = if self.overflow_reserve_depth == 0 {
             0
         } else {
@@ -832,7 +839,27 @@ impl JavaStack {
         Arc::new(Frame::new(thread, class, method))
     }
 
-    fn take_frame(
+    pub(crate) fn push_materialized_reg_frame(
+        &mut self,
+        frame: Arc<Frame>,
+        state: FrameState,
+        slots: usize,
+        has_return_type: bool,
+    ) {
+        // `used_slots` was already charged when this nested frame was pushed in-loop by `reg_vm`.
+        self.entries.push(StackEntry {
+            frame,
+            state: Some(state),
+            slots,
+            has_return_type,
+            is_jit: false,
+            monitor: MonitorGuard::default(),
+            _scoped_access: None,
+            pop_frame_args: None,
+        });
+    }
+
+    pub(crate) fn take_frame(
         &mut self,
         thread: &Weak<Thread>,
         class: &Arc<Class>,
@@ -848,7 +875,7 @@ impl JavaStack {
         )
     }
 
-    fn take_state(&mut self) -> FrameState {
+    pub(crate) fn take_state(&mut self) -> FrameState {
         let state = self.free_states.pop().unwrap_or_default();
         self.pooled_slots -= state.capacity();
         state
@@ -1120,20 +1147,15 @@ pub struct Thread {
 
 impl Thread {
     /// Returns this thread's registered GC execution context, if enabled.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
-    ))]
     #[inline]
     pub(crate) fn gc_context(&self) -> Option<&ristretto_gc::ExecutionContext> {
         self.gc_context.as_ref()
+    }
+
+    /// Returns a weak self-reference to this thread.
+    #[inline]
+    pub(crate) fn weak_self(&self) -> &Weak<Self> {
+        &self.thread
     }
 
     /// Synchronizes active direct-JIT and inlined `FastShadowFrame`s onto this thread's Java call
@@ -1278,6 +1300,7 @@ impl Thread {
                         }
                     }
                     thread.explicit_monitors.visit_roots(visitor);
+                    stack.reg_window.visit_roots(visitor);
                 }
                 #[cfg(all(
                     not(target_family = "wasm"),

@@ -179,6 +179,40 @@ impl OperandStack {
         self.slots.capacity()
     }
 
+    /// Borrow the raw `FrameValue` stack slice for zero-copy Register-VM entry.
+    #[inline]
+    pub(crate) fn as_frame_slice(&self) -> &[FrameValue] {
+        self.slots.get(..self.sp).unwrap_or(&[])
+    }
+
+    /// Overwrite the operand stack directly from Register-VM sync-point values.
+    #[inline]
+    pub(crate) fn overwrite_from_frame_slice(&mut self, values: &[FrameValue]) {
+        if self.slots.len() < values.len() {
+            self.slots.resize(values.len(), FrameValue::Unused);
+        }
+        if let Some(dst) = self.slots.get_mut(..values.len()) {
+            dst.copy_from_slice(values);
+        }
+        self.sp = values.len();
+        if let Some(pinned) = &mut self.pinned {
+            pinned.clear();
+            if let Some(gc) = &self.gc {
+                for &slot in values {
+                    let obj = match slot {
+                        FrameValue::Object(href) if !href.is_null() => {
+                            GcObject::from_heap_ref_rooted(gc, href)
+                        }
+                        _ => None,
+                    };
+                    pinned.push(obj);
+                }
+            } else {
+                pinned.resize(values.len(), None);
+            }
+        }
+    }
+
     #[inline]
     fn pinned_ref(&self, index: usize) -> Option<&GcObject> {
         self.pinned
