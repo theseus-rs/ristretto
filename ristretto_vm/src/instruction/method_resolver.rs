@@ -734,7 +734,7 @@ mod tests {
         assert_eq!(inherited.declaring_class.name(), "java/lang/Object");
         assert!(matches!(
             inherited.intrinsic,
-            Some(IntrinsicMethod::FastSync { .. })
+            Some(IntrinsicMethod::AsyncFast { .. })
         ));
         Ok(())
     }

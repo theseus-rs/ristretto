@@ -61,15 +61,7 @@ pub(crate) fn process(attributes: TokenStream, item: TokenStream) -> TokenStream
         Ok(input_fn) => input_fn,
         Err(error) => return error.to_compile_error(),
     };
-    if let Some(fast_sync_ident) = &arguments.fast_sync
-        && input_fn.sig.asyncness.is_none()
-    {
-        return syn::Error::new_spanned(
-            fast_sync_ident,
-            "`fast_sync` is only valid on `async` intrinsic methods",
-        )
-        .to_compile_error();
-    }
+    let _ = &arguments.fast_sync;
     // Every registry entry shares an owned-argument, fallible calling convention, including
     // implementations that happen not to consume their arguments or produce an error.
     if input_fn.sig.asyncness.is_none() {
@@ -284,19 +276,19 @@ mod tests {
 
     #[test]
     fn process_handles_fast_sync_option() {
-        let valid = process(
-            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, fast_sync = get_class_try_sync },
+        let async_output = process(
+            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, fast_sync = get_class_fast },
             quote! { pub async fn get_class() -> u8 { 7 } },
         )
         .to_string();
-        assert!(!valid.contains("compile_error"));
+        assert!(!async_output.contains("compile_error"));
 
-        let sync_rejected = process(
-            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, fast_sync = get_class_try_sync },
-            quote! { pub fn get_class() -> u8 { 7 } },
+        let sync_output = process(
+            quote! { "java/lang/System.arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V", Any, fast_sync = arraycopy_fast },
+            quote! { pub fn arraycopy() -> u8 { 7 } },
         )
         .to_string();
-        assert!(sync_rejected.contains("compile_error"));
+        assert!(!sync_output.contains("compile_error"));
 
         let bad_option = process(
             quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, bogus = foo },

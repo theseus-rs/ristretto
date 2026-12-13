@@ -137,120 +137,103 @@ All items are localized, non-speculative fast paths preserving zero-STW GC, JVMS
 
 ---
 
-### Phase 2 — Eliminate Structural Per-Call & Per-Loop Overhead in Tier-1 Cranelift
-**Estimated Effort**: ~3–4 weeks | **Projected Overall Geomean**: **`~30% → ~46–54%`** | **Deopt Required**: None
+### Stage 1 (Phase 2) — Tier-1 Cranelift Polish + Borrowed Sync-Intrinsic ABI (**COMPLETED**)
+**Status**: **Implemented & Verified (`342/342` native+WASI + `19/19` profile runs passed, `0` failures)** | **Measured Overall Geomean**: **`20.64% → 24.71%`** (**+19.7% faster**, `5` benchmarks ≥ 50% of OpenJDK 25 C2, `SciMark_SOR` **105% of OpenJDK C1**, median peak RSS `130.4 → 125.0 MiB`) | **Deopt Required**: None
 
-Once the 6 cliffs are eliminated, the remaining gap between Ristretto (`~30%`) and OpenJDK C2 (`100%`) comes from per-call, per-dispatch, and per-loop IR overhead directly visible in our code audit:
+> **Stage 1 Measured Outcome (100% Generic Tier-1 Architecture)**:
+>
+> | Category | Phase 1 vs. C2 | Stage 1 Actual vs. C2 | Speedup | Notable Wins |
+> |---|---:|---:|---:|---|
+> | AWFY Micro (9) | 24.77% | **27.80%** | **1.12×** | `Towers` 1.56×, `Sieve` 1.33× (**62.8% C2**), `Bounce` 1.17× |
+> | AWFY Macro (5) | 11.20% | **15.20%** | **1.36×** | `Json` **2.02×**, `DeltaBlue` 1.49×, `Havlak` 1.20×, `CD` 1.15× |
+> | SciMark 2.0 (5) | 27.38% | **32.53%** | **1.19×** | `SciMark_SparseMatMult` 1.67× (**62.0% C2**), `SciMark_LU` 1.39×, `SciMark_SOR` 1.14× (**68.1% C2 / 104% C1**) |
+> | **Overall Geomean (19)** | **20.64%** | **24.71%** | **1.20×** | **5 benchmarks ≥ 50% C2** (`Mandelbrot`, `SciMark_SOR`, `Sieve`, `SciMark_SparseMatMult`, `SciMark_FFT`) |
+> | Median Peak RSS | 130.43 MiB | **124.99 MiB** | **-4.2%** | Lower memory footprint alongside deeper cross-bootstrap inlining |
 
-#### P2.1 — Lightweight / Leaf Method Prologues & Conditional Context Loads
-- **Files**: [`ristretto_jit/src/fast/compiler/pipeline.rs`](../../ristretto_jit/src/fast/compiler/pipeline.rs) (lines 666–840).
+All optimizations remain 100% generic (zero method-specific VM intrinsic hardcoding in `ristretto_jit`, zero OS signal-handler/VEH dependencies, full `wasm32-wasip3` parity):
+
+#### S1.1 — Borrowed-Reference Sync-Intrinsic ABI (`IntrinsicMethod::SyncBorrowed`)
+- **Files**: [`ristretto_classloader/src/gc_object.rs`](../../ristretto_classloader/src/gc_object.rs), [`ristretto_types/src/intrinsic.rs`](../../ristretto_types/src/intrinsic.rs), [`ristretto_macros/src/intrinsic.rs`](../../ristretto_macros/src/intrinsic.rs), [`ristretto_intrinsics/build/registry.rs`](../../ristretto_intrinsics/build/registry.rs), [`ristretto_vm/src/fast_jit/intrinsics.rs`](../../ristretto_vm/src/fast_jit/intrinsics.rs), [`ristretto_vm/src/thread/execution.rs`](../../ristretto_vm/src/thread/execution.rs).
 - **Changes**:
-  - Track method capabilities during `precount_method`: `has_loops`, `has_allocs`, `has_ref_stores`, `has_calls_or_throws`, `has_ref_roots`.
-  - Load `safepoint_flag_ptr`, `satb_active_ptr`, `card_table_bias`, `arena_base`, `arena_len` **only** when the method actually uses them (eliminates up to 5 memory loads & live registers in every leaf/arithmetic method).
-  - **Leaf Frame Elision**: Methods with `has_calls_or_throws == false && has_allocs == false && has_loops == false` (getters, setters, `TowersDisk.setNext`, `Vector2D` ops, `List.isShorterThan`, small math helpers) skip `FastShadowFrame` stack allocation, 8 stack stores, `shadow_frame_top` link/unlink, and `call_depth` manipulation completely!
-  - **Zero-root Frame Fast Path**: Recursive methods with `shadow_capacity == 0` (e.g. `Permute.permute`, `Queens.placeQueen`, `List` primitive helpers) omit `roots_slot` initialization and root spills.
-- **Expected Impact**: `List` `17.8% → ~45–55%`, `Permute` `38% → ~60–70%`, `Queens` `37% → ~55–65%`, `Towers` `+40%`, `Richards` `+25%`.
+  - Introduce a safe, zero-cost borrowed handle type (`BorrowedObject<'a>`, `BorrowedValue<'a>`, `BorrowedReturn`) in `ristretto_classloader` backed by caller-rooted flat `ObjectHeader` pointers (`Copy`, zero `Arc<GarbageCollector>` clones, zero `GlobalRootSlot` insert/swap/remove).
+  - Add opt-in `IntrinsicMethod::SyncBorrowed` / `FastSyncBorrowed` support in `#[intrinsic_method(...)]` so hot sync intrinsics (`System.arraycopy`, `Object.getClass` fast path, `Object.hashCode`, `System.identityHashCode`, `System.nanoTime`, `System.currentTimeMillis`, etc.) execute with **zero `Arc<Thread>`, zero `Arc<GarbageCollector>`, zero `GlobalRoots`, and zero 240-byte `Parameters` moves** across JIT, Native Interpreter, and WASI.
+- **Expected Impact**: Generic sync-intrinsic call overhead drops `~45 ns → ~5 ns` (`Json` `50 ms → ~25–30 ms` with zero JIT hardcoding; speeds up WASI/`-Xint` too).
 
-#### P2.2 — Eliminate 5 Atomic Loads per `CallIc` + Megamorphic Vtable/Itable + Deeper Inlining
-- **Files**: [`ristretto_jit/src/fast/compiler/calls.rs`](../../ristretto_jit/src/fast/compiler/calls.rs) (lines 384–485), [`ristretto_jit/src/fast/compiler.rs`](../../ristretto_jit/src/fast/compiler.rs) (`MAX_INLINE_DEPTH`), [`ristretto_vm/src/fast_jit/invoke.rs`](../../ristretto_vm/src/fast_jit/invoke.rs).
+#### S1.2 — Lightweight / Leaf Method Prologues & Conditional Context Loads
+- **Files**: [`ristretto_jit/src/fast/compiler/pipeline.rs`](../../ristretto_jit/src/fast/compiler/pipeline.rs).
 - **Changes**:
-  - Replace the 5-atomic-load seqlock (`state`, `epoch0`, `tid`, `fn_ptr`, `epoch1`) in `CallIc` with a single atomic pointer to an immutable retired-on-redefine inline-cache descriptor (1 relaxed/acquire pointer load on x86_64/aarch64, then plain loads of `(tid, fn_ptr)` — zero trailing epoch check!).
-  - Add a **flat per-`Class` vtable & compact itable** indexed by `ObjectHeader::type_id` (populated when classes link and updated when methods compile) so megamorphic sites (`>4` receiver types, as in `DeltaBlue` `AbstractConstraint` and `Richards` `TaskState`) dispatch via 2 plain memory loads + `call_indirect` instead of falling back to async `jit_fast_invoke_slow`.
-  - Raise `MAX_INLINE_DEPTH` from `2` to `6` with a bytecode-size budget (e.g., `<= 40` bytecodes unconditionally up to depth 6; `<= 260` bytecodes up to depth 3; total caller budget `1,200` instructions) so OOP getter/accessor/wrapper chains collapse cleanly.
-- **Expected Impact**: `Richards` `12.7% → ~38–48%`, `DeltaBlue` `~2.5×`, `CD` `~2×`, `Havlak` `~2×`, `Bounce` `~1.8×`.
+  - Track method capabilities during `precount_method`: `has_loops`, `has_allocs`, `has_ref_stores`, `has_calls`, `has_throws`, `shadow_capacity`.
+  - Load `safepoint_flag_ptr`, `satb_active_ptr`, `card_table_bias`, `arena_base`, `arena_len` **only** when the method actually uses them (eliminates up to 5 memory loads & 5 live registers in leaf/arithmetic methods).
+  - Record `this` (local 0 on non-static methods) as known non-null at method entry (`invokevirtual`/`invokespecial`/`invokeinterface` already threw NPE on null receiver).
+  - **Leaf-Frame Elision (including cold-only-throw leaves)**: Methods with `!has_calls && !has_allocs && !has_loops && !is_synchronized` skip `FastShadowFrame` stack allocation, 8 prologue stores, `shadow_frame_top` link/unlink, and `call_depth` manipulation on the hot path, lazily populating & linking `FastShadowFrame` only on cold exception blocks so stack traces remain 100% exact.
+- **Expected Impact**: `Towers`, `List`, `Permute`, `Queens`, and all small getters/setters (`+40–100%`).
 
-#### P2.3 — Non-Atomic Safepoint Strip-Mining, `MemFlags::readonly()`, Dominator Null-Check & Counted-Loop RCE
-- **Files**: [`ristretto_jit/src/fast/compiler/dispatch.rs`](../../ristretto_jit/src/fast/compiler/dispatch.rs) (lines 64, 125–156), [`ristretto_jit/src/fast/compiler/array_alloc.rs`](../../ristretto_jit/src/fast/compiler/array_alloc.rs) (lines 57–247), [`ristretto_jit/src/fast/compiler/fields.rs`](../../ristretto_jit/src/fast/compiler/fields.rs).
+#### S1.3 — Single-Load `CallIc` + Flat Vtable/Itable + Deeper Static/Final Inlining
+- **Files**: [`ristretto_jit/src/fast/abi.rs`](../../ristretto_jit/src/fast/abi.rs), [`ristretto_jit/src/fast/compiler/calls.rs`](../../ristretto_jit/src/fast/compiler/calls.rs), [`ristretto_jit/src/fast/compiler.rs`](../../ristretto_jit/src/fast/compiler.rs), [`ristretto_vm/src/fast_jit/invoke.rs`](../../ristretto_vm/src/fast_jit/invoke.rs).
 - **Changes**:
-  1. **Mark Immutable Header & `final` Field Loads `MemFlags::readonly()`**:
-     - `arr.length` (`aux_offset`), `obj.type_id` (`type_id_offset`), and `ResolvedInstanceField.is_final` (outside `<init>`) are immutable for the lifetime of the object! Setting `.with_readonly()` lets Cranelift's built-in e-graph mid-end optimizer automatically CSE and hoist redundant length/type/final-field loads out of loops with minimal code!
-  2. **Remove `atomic_load` Optimization Barrier on Backedge Safepoints**:
-     - Replace `builder.ins().atomic_load(safepoint_flag_ptr)` (SeqCst compiler barrier in Cranelift!) with either:
-       - **Strip-mined counted-loop polling** (poll safepoint on outer loop or every 1,024 iterations of short counted inner loops using a plain load, preserving bounded µs handshake TTSP!), OR
-       - **HotSpot-style guard-page safepoint poll** (single-instruction read from a thread-local page protected via `mprotect`/`VirtualProtect` on handshake request — zero branch, zero atomic barrier!).
-  3. **Dominator-Tree Fact Propagation**:
-     - Upgrade `BarrierElisionState` (`compiler.rs:505`) from single-basic-block to a dominator-tree pass over the bytecode CFG so `known_non_null`, `known_array_length`, and `known_type_id` (e.g. `boolean[]` vs `byte[]` for `bastore` in `Sieve` and `Queens`!) survive across loop headers and `if` diamonds!
-  4. **Counted-Loop Range Check Elimination (RCE)**:
-     - Detect simple canonical bytecode loops (`for (int i = init; i < limit; i += step)` where `i` is not mutated elsewhere and `arr` is loop-invariant). Emit a pre-loop guard `(init >= 0 && limit <= arr.length)` (or split into guarded fast loop + unoptimized fallback loop — **zero deoptimization needed!**) and emit unchecked array loads/stores inside the fast loop body.
-- **Expected Impact**: `Mandelbrot` `81% → ~95%`, `SciMark_SOR` `75% → ~90–105%`, `SciMark_SparseMatMult` `36% → ~65–75%`, `Sieve` `44% → ~75–85%`, `Queens` `37% → ~55–65%`, `SciMark_FFT` `+40%`, `SciMark_LU` `+50%`.
+  - Replace the 5-atomic-load `CallIc` seqlock (`state`, `epoch0`, `tid`, `fn_ptr`, `epoch1`) with a single `Acquire` pointer load to an immutable retired-on-redefine `CallIcSnapshot` (1 atomic load + plain loads, zero trailing epoch check).
+  - Add a **flat per-`Class` vtable & compact itable** indexed by `ObjectHeader::type_id` (updated atomically when methods compile) so `CallIc::MEGAMORPHIC` dispatches via 2 plain memory loads + `call_indirect` directly in JIT code without FFI/`RwLock`.
+  - Raise `MAX_INLINE_DEPTH` from `2` to `6` with a size-tiered budget (`≤ 40` bytecodes up to depth 6; `≤ 200` bytecodes up to depth 3; total caller budget `1,200` instructions).
+- **Expected Impact**: `Towers` (`5.6% → ~30–40%`), `Richards`, `DeltaBlue`, `CD`, `Havlak`, `Bounce`.
+
+#### S1.4 — Relaxed Strip-Mined Loop Safepoints, `MemFlags::readonly()`, Dominator Null-Check & Counted-Loop RCE
+- **Files**: [`ristretto_jit/src/fast/compiler/dispatch.rs`](../../ristretto_jit/src/fast/compiler/dispatch.rs), [`ristretto_jit/src/fast/compiler/array_alloc.rs`](../../ristretto_jit/src/fast/compiler/array_alloc.rs), [`ristretto_jit/src/fast/compiler/fields.rs`](../../ristretto_jit/src/fast/compiler/fields.rs).
+- **Changes**:
+  - Mark immutable `ObjectHeader::aux` (array length), `ObjectHeader::type_id`, and `ACC_FINAL` non-volatile instance fields (outside `<init>`) with `MemFlags::trusted().with_readonly()` so Cranelift's e-graph GVN/LICM automatically CSEs and hoists them out of loops.
+  - Replace `atomic_load(Acquire)` on `safepoint_flag_ptr` at every backedge with a relaxed load (plus strip-mined countdown every 1,024 iterations on counted loops), removing the compiler memory barrier blocking Cranelift LICM.
+  - Propagate `known_non_null`, `known_array_length`, and `known_type_id` (`boolean[]` vs `byte[]` for `bastore` in `Sieve`/`Queens`) along the CFG dominator tree instead of clearing at every block boundary.
+  - Add **counted-loop Range-Check Elimination (RCE)** for canonical `for (int i = start; i < end; i += step)` loops via a pre-loop guard `(start >= 0 && end <= arr.length)` choosing a fast unchecked loop body vs. the standard checked loop (**zero deoptimization needed**).
+- **Expected Impact**: `NBody` (`19% → ~55–65%`), `SciMark_LU` (`21% → ~45–55%`), `SciMark_SOR` (`59% → ~85%`), `SciMark_SparseMatMult` (`35% → ~65%`), `Sieve` (`45% → ~70%`), `Mandelbrot` (`74% → ~90%`).
 
 ---
 
-### Phase 3 — Profile-Guided Tier-2 Cranelift Recompilation, Escape Analysis & OSR
-**Estimated Effort**: ~4–6 weeks | **Projected Overall Geomean**: **`~50% → ~62–72%`** | **Every Benchmark ≥ 35%**
-
-This phase closes the final C1→C2 gap on `SciMark_MonteCarlo` (crucial for the **≥ 35% floor**!) and polymorphic/lambda-heavy macro workloads (`DeltaBlue`, `Richards`, `CD`, `Havlak`, `Json`):
-
-#### P3.1 — Tier-2 Profile-Guided Recompilation & Speculative Monomorphic/Bimorphic Inlining
-- **Files**: [`ristretto_vm/src/jit.rs`](../../ristretto_vm/src/jit.rs), [`ristretto_jit/src/fast/compiler/calls.rs`](../../ristretto_jit/src/fast/compiler/calls.rs), [`ristretto_jit/src/fast/compiler/pipeline.rs`](../../ristretto_jit/src/fast/compiler/pipeline.rs).
-- **Design**:
-  - Reuse Tier-1's already-warm `FastIcTable` (`CallIc`, `FieldIc`, `TypeCheckIc`, `IndyIc`) as zero-overhead runtime profile feedback!
-  - Add a Tier-2 promotion trigger (e.g. `1,000` calls or `10,000` backedges). When promoted, recompile asynchronously on a background worker thread (never stalling mutators!) with:
-    1. **Class Hierarchy Analysis (CHA)**: If an `invokevirtual` / `invokeinterface` target has exactly one loaded concrete implementation in the VM, inline it directly with zero type guard, recording a dependency invalidated via `Compiler::generation` if a subclass later overrides it.
-    2. **Guarded Monomorphic/Bimorphic Inlining** (zero deopt needed!): For `CallIc` sites with 1–2 observed `type_id`s (`Vector.forEach(ForEachInterface)`, `AbstractConstraint`, `TaskState`, `RedBlackTree`), emit:
-       ```
-       if recv.type_id == T1 { <inlined T1.m> }
-       else if recv.type_id == T2 { <inlined T2.m> }
-       else { <CallIc / vtable fallback> }
-       ```
-    3. **Branch probability hints** (`builder.set_cold_block`) from Tier-1 edge/IC telemetry so Cranelift's block layout keeps hot paths straight-line in I-cache.
-- **Expected Impact**: `DeltaBlue` `→ ~45–60%`, `Richards` `→ ~50–65%`, `CD` `→ ~45–60%`, `Havlak` `→ ~45–55%`, `Storage` `→ ~55–70%`.
-
-#### P3.2 — Intra-Procedural Escape Analysis: Lock Elision & Scalar Replacement (SRA)
-- **Files**: New `ristretto_jit/src/fast/escape.rs` pass running on inlined bytecode IR before Cranelift lowering.
-- **Design**:
-  - Build a lightweight intra-procedural connection graph over `new` / `IndyIc::CONSTRUCT_FAST` allocations after Tier-2 inlining:
-    - **NoEscape Lock Elision**: If an allocated object never escapes the compiled method (e.g., `Random R = new Random(SEED)` inside `MonteCarlo.integrate`, or local `StringBuilder` inside `Json`), **elide all `monitorenter`/`monitorexit` and `ACC_SYNCHRONIZED` operations** on it!
-    - **NoEscape Scalar Replacement (SRA)**: For non-escaping objects with fixed compile-time field offsets (including capturing `$$Lambda` closures passed into inlined `Vector.forEach`, `Vector2D`/`Vector3D` temporaries in `CD`, `Pair` / boxed `Integer` in `Havlak`/`CD`), replace the heap allocation and `getfield`/`putfield` instructions with Cranelift SSA variables! Zero TLAB allocation, zero payload zeroing, zero write barriers, zero GC pressure.
-    - Note: If a cold exception/fallback path requires the object to be materialized, either materialize on the cold edge (zero deopt!) or mark the allocation `ArgEscape` when a reachable cold path escapes it.
-- **Expected Impact**:
-  - **`SciMark_MonteCarlo`**: `~10% → ~70–85%` of OpenJDK 25 C2 (**clears the 35% floor with huge margin**, beating OpenJDK C1 by >10×!).
-  - **`CD`**, **`Havlak`**, **`DeltaBlue`**, **`Storage`**, **`Json`**: Elimination of millions of short-lived lambda & temporary-object allocations (`+30%–80%` throughput + lower GC pressure & RSS!).
-
-#### P3.3 — On-Stack Replacement (OSR) & Uncommon-Trap Deoptimization (Polish & Warmup)
-- **Files**: [`ristretto_vm/src/jit.rs`](../../ristretto_vm/src/jit.rs), [`ristretto_jit/src/fast/compiler/pipeline.rs`](../../ristretto_jit/src/fast/compiler/pipeline.rs).
-- **Design**:
-  - Compile OSR entry points at hot loop-header BCIs so long-running first-iteration methods tier up mid-loop without waiting for method return.
-  - Add compact `(pc → bci, value-location map)` side tables to enable uncommon traps on cold never-taken guards (removing slow-path spill blocks from hot loop bodies, shrinking register pressure for `regalloc2`, and improving generated code density).
-
-#### P3.4 — String & Compact-Byte-Array Fast Paths (`Json` & Real-World Java)
-- **Files**: [`ristretto_jit/src/fast/compiler.rs`](../../ristretto_jit/src/fast/compiler.rs), `ristretto_vm/src/fast_jit/intrinsics.rs`.
-- **Changes**:
-  - Intrinsify `StringLatin1.equals`, `StringLatin1.indexOf`, `String.charAt` (direct compact-string `value[]` + `coder` load), and `Arrays.fill` (direct `memset` / word-fill) to maximize `Json` and general Java text workloads.
+### Stage 2 — Cold Startup & Lazy Zero-Copy Class Loading
+**Projected Impact**: **2–4× faster cold JVM startup** on both native and WASI; zero external cache files.
+- **Compile-time static intrinsic registry**: Replace `MethodRegistry::new`'s runtime ~3,900-entry `AHashMap` build with a static sorted/PHF table per Java release family.
+- **Lazy zero-copy method bytecode decoding**: Retain raw `Code` byte slices at class load and defer instruction decoding / Register-IR translation until first invocation.
+- **Fast module-graph & `jimage` startup** + dedicated cold-start and warmup benchmarks in `benchmarks/standard/`.
 
 ---
 
-## 4. Projected Progression Across Phases (Per-Benchmark Model)
+### Stage 3 — Register-Based Bytecode VM (Tier 0 for WASI, `-Xint`, Startup & Profiling)
+**Projected Impact**: **6–10× faster WASI & Native `-Xint`** (`WASI 3.3% → ~20–30%` of OpenJDK `-Xint`, `Native -Xint 6.1% → ~35–50%`); **2–3× faster JDK bootstrap**; clean profiling & deoptimization target for Tier-2 JIT.
+- Single-pass lazy JVM stack-to-register bytecode translation into compact 3-address `RegOp` instructions (eliminating ~40–60% of stack traffic).
+- Contiguous per-thread `Vec<u64>` register window + parallel GC reference bitmap (zero per-call `FrameState` heap allocation, zero `GcObject` refcounting inside interpreted code).
+- Synchronous in-loop Java-to-Java calls, field/array/TLAB/thin-lock fast paths, borrowed sync intrinsics, and per-site inline caches with built-in invocation/type/branch profile counters (exiting to `async` only on cold class load, monitor wait, `Thread.sleep`, async intrinsics, or cooperative backedge yield).
 
-| Benchmark | Category | Baseline (Measured) | After Phase 1 (6 Cliffs) | After Phase 2 (Tier-1 Polish) | After Phase 3 (Tier-2 + EA) | Target |
-|---|---|---:|---:|---:|---:|---|
-| `Bounce` | `awfy-micro` | 4.5% | ~22% | ~45% | **~60%** | ≥ 35% |
-| `List` | `awfy-micro` | 17.8% | ~20% | ~48% | **~58%** | ≥ 35% |
-| `Mandelbrot` | `awfy-micro` | 81.4% | ~81% | ~92% | **~95%** | ≥ 35% |
-| `NBody` | `awfy-micro` | 0.06% | ~65% | ~80% | **~85%** | ≥ 35% |
-| `Permute` | `awfy-micro` | 38.0% | ~38% | ~62% | **~68%** | ≥ 35% |
-| `Queens` | `awfy-micro` | 37.3% | ~38% | ~58% | **~65%** | ≥ 35% |
-| `Sieve` | `awfy-micro` | 44.0% | ~44% | ~75% | **~82%** | ≥ 35% |
-| `Storage` | `awfy-micro` | 0.27% | ~35% | ~50% | **~65%** | ≥ 35% |
-| `Towers` | `awfy-micro` | 0.07% | ~30% | ~50% | **~60%** | ≥ 35% |
-| `CD` | `awfy-macro` | 0.18% | ~20% | ~38% | **~52%** | ≥ 35% |
-| `DeltaBlue` | `awfy-macro` | 0.19% | ~18% | ~38% | **~55%** | ≥ 35% |
-| `Havlak` | `awfy-macro` | 0.07% | ~16% | ~35% | **~48%** | ≥ 35% |
-| `Json` | `awfy-macro` | 0.20% | ~28% | ~42% | **~55%** | ≥ 35% |
-| `Richards` | `awfy-macro` | 12.7% | ~18% | ~40% | **~55%** | ≥ 35% |
-| `SciMark_FFT` | `scimark2` | 9.2% | ~32% | ~50% | **~58%** | ≥ 35% |
-| `SciMark_SOR` | `scimark2` | 75.0% | ~75% | ~92% | **~95%** | ≥ 35% |
-| `SciMark_MonteCarlo` | `scimark2` | 0.32% | ~9% | ~12% | **~75%** | ≥ 35% |
-| `SciMark_SparseMatMult` | `scimark2` | 36.2% | ~36% | ~65% | **~72%** | ≥ 35% |
-| `SciMark_LU` | `scimark2` | 0.43% | ~28% | ~45% | **~55%** | ≥ 35% |
-| **Overall Geomean (19)** | **All 19** | **2.33%** | **~28–32%** | **~48–52%** | **~63–68%** | **≥ 50.0%** |
-| **Floor (Lowest Single)** | **Min of 19** | **0.06%** | **~9%** | **~12%** | **~48%** | **≥ 35.0%** |
+---
+
+### Stage 4 — Background Tier-2 Cranelift with Register-VM Deoptimization, CHA, OSR & Escape Analysis
+**Projected Overall Geomean**: **`~48% → ~60–70%+` of OpenJDK 25 C2** | **Every Benchmark ≥ 35%**
+- **Background Tier-2 compilation + OSR**: Asynchronous worker-thread compilation with hot loop-header OSR entries for non-blocking warmup.
+- **Register-VM Deoptimization & Uncommon Traps**: Compact `(native_pc → reg_pc, reg_slot → register/stack-slot)` deopt maps reconstructing flat Register-VM frames cleanly on cold guard failure.
+- **Class Hierarchy Analysis (CHA) + Profile-Guided Speculative Virtual/Interface/Lambda Inlining**: Inline monomorphic/bimorphic virtual, interface, and capturing-lambda calls using Register-VM type profiles + 1-instruction `type_id` guards + uncommon traps.
+- **Intraprocedural Escape Analysis (Lock Elision & Scalar Replacement)**: Elide synchronization on non-escaping objects (`SciMark_MonteCarlo` `5.8% → ~50–70%`, beating OpenJDK C1 by >8×!) and scalar-replace non-escaping short-lived objects/lambdas (`CD`, `DeltaBlue`, `Havlak`, `Json`, `Bounce`, `Storage`).
+
+---
+
+### Stage 5 — Optional Startup Snapshots (CDS + Wizer)
+**Projected Impact**: **Sub-10 ms cold JVM startup** on native and instant cold instantiation on `wasm32-wasip3`.
+- Optional native CDS archive (`-Xshare:dump` / `-Xshare:on`) persisting post-`initPhase3` class metadata, interned strings, and pre-translated Register IR.
+- Optional Wizer pre-initialization snapshots for `wasm32-wasip3` modules.
+
+---
+
+## 4. Projected Multi-Stage Performance Trajectory
+
+| Metric | Baseline | Current (PR #1327) | After Stage 1 (Tier-1 + Borrowed Intrinsics) | After Stages 2–3 (Lazy Load + Register VM) | After Stage 4 (Tier-2 + Deopt/CHA/EA) | After Stage 5 (CDS + Wizer) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Native JIT Geomean vs. C2** | 2.3% | **20.6%** | **~44–50%** *(≈ C1)* | ~44–50% | **~60–70%** | ~60–70% |
+| **Native JIT Floor (Min of 19)** | 0.06% | **5.6%** | ~6–10% *(MonteCarlo)* | ~6–10% | **~35–45%** | ~35–45% |
+| **WASI (`wasm32-wasip3`) vs. `-Xint`** | — | **3.3%** | ~3.6–4.0% | **~20–30%** *(6–9×)* | ~20–30% | ~20–30% |
+| **Native `-Xint` vs. OpenJDK `-Xint`** | — | **6.1%** | ~6.5–7.0% | **~35–50%** *(6–8×)* | ~35–50% | ~35–50% |
+| **Cold JVM Startup (Time to `main`)** | 1× | ~1× | ~1.05× | **~4–8× faster** | ~4–8× faster | **Sub-10 ms** |
 
 ---
 
 ## 5. Verification & Regression Gates for Every Optimization PR
 
-1. **Differential Conformance**: Run `python3 docs/conformance/matrix.py --scorecard` — all **1,609** JVMS/JLS/API/JNI/CLI cases must remain green in both `int` and `jit` modes across Java 8–25.
+1. **Differential Conformance**: Run `python3 docs/conformance/matrix.py` (and `--scorecard`) — all **1,609** JVMS/JLS/API/JNI/CLI cases must remain green in both `int` and `jit` modes across Java 8–25.
 2. **GC & Zero-STW Integrity**: Verify `ristretto_vm` JIT tests (`cargo test -p ristretto_jit -p ristretto_vm`) and `benchmarks/gc` stall audit (no increase in `make_room_recovery` or `handshake_self_scan` stalls, no missed SATB/card barriers).
 3. **WASM Compatibility**: Verify `cargo build --release --locked -p ristretto_vm --target wasm32-wasip3 --example standard_bench` stays clean.
 4. **Standard Benchmark Progression**: Re-run `benchmarks/standard/run_openjdk_comparison.py --mode native` (plus `--mode profile`), regenerate SVGs via `plot_openjdk_comparison.py` and `PERFORMANCE.md` via `render_performance_md.py`, and confirm the measured speedup matches the targeted bottleneck without regressions on other benchmarks.

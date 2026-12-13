@@ -257,14 +257,6 @@ fn scan_function(
         let path = quote!(crate::#(#module::)*#name);
         let fast_sync = match &args.fast_sync {
             Some(try_name) => {
-                if function.sig.asyncness.is_none() {
-                    return Err(format!(
-                        "{}::{}: `fast_sync` is only valid on `async` intrinsic methods",
-                        file.display(),
-                        function.sig.ident
-                    )
-                    .into());
-                }
                 let try_path = quote!(crate::#(#module::)*#try_name);
                 Some(syn::parse2(try_path)?)
             }
@@ -504,14 +496,18 @@ fn emit(entries: &[Entry]) -> Result<TokenStream> {
         } = entry;
         let function_name = quote!(#function).to_string();
         let method = match (fast_sync, *is_async) {
-            (Some(try_sync), true) => quote!(IntrinsicMethod::FastSync {
-                try_sync: #try_sync::<T>,
+            (Some(try_fast), true) => quote!(IntrinsicMethod::AsyncFast {
+                try_fast: #try_fast::<T>,
                 async_fallback: |thread, parameters| Box::pin(#function::<T>(thread, parameters)),
+            }),
+            (Some(try_fast), false) => quote!(IntrinsicMethod::SyncFast {
+                try_fast: #try_fast::<T>,
+                fallback: #function::<T>,
             }),
             (None, true) => quote!(IntrinsicMethod::Async(|thread, parameters| Box::pin(
                 #function::<T>(thread, parameters)
             ))),
-            _ => quote!(IntrinsicMethod::Sync(#function::<T>)),
+            (None, false) => quote!(IntrinsicMethod::Sync(#function::<T>)),
         };
         registrations.push(quote! {
             #[cfg(all(#(#conditions),*))]

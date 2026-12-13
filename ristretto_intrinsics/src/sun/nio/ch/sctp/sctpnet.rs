@@ -1775,16 +1775,36 @@ async fn java8_socket_operations_report_sctp_unavailable() -> Result<()> {
             })
             .collect();
         let parameters = Parameters::new(arguments);
+        let gc = thread.vm()?.garbage_collector().clone();
         let result = match method {
             IntrinsicMethod::Sync(call) => call(thread.clone(), parameters),
-            IntrinsicMethod::FastSync {
-                try_sync,
+            IntrinsicMethod::SyncFast { try_fast, fallback } => {
+                let borrowed: Vec<ristretto_classloader::BorrowedValue<'_>> = parameters
+                    .as_slice()
+                    .iter()
+                    .map(ristretto_classloader::BorrowedValue::from_value)
+                    .collect();
+                match try_fast(&thread, &borrowed) {
+                    Ok(Some(value)) => Ok(value.into_opt_value(&gc)),
+                    Ok(None) => fallback(thread.clone(), parameters),
+                    Err(error) => Err(error),
+                }
+            }
+            IntrinsicMethod::AsyncFast {
+                try_fast,
                 async_fallback,
-            } => match try_sync(&thread, &parameters) {
-                Ok(Some(value)) => Ok(value),
-                Ok(None) => async_fallback(thread.clone(), parameters).await,
-                Err(error) => Err(error),
-            },
+            } => {
+                let borrowed: Vec<ristretto_classloader::BorrowedValue<'_>> = parameters
+                    .as_slice()
+                    .iter()
+                    .map(ristretto_classloader::BorrowedValue::from_value)
+                    .collect();
+                match try_fast(&thread, &borrowed) {
+                    Ok(Some(value)) => Ok(value.into_opt_value(&gc)),
+                    Ok(None) => async_fallback(thread.clone(), parameters).await,
+                    Err(error) => Err(error),
+                }
+            }
             IntrinsicMethod::Async(call) => call(thread.clone(), parameters).await,
         };
         assert!(

@@ -4,7 +4,7 @@ use crate::java::lang::object::hash_code;
 use crate::properties;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17};
-use ristretto_classloader::{Class, FlatReference, GcObject, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, FlatReference, GcObject, Value};
 #[cfg(test)]
 use ristretto_gc::Gc;
 #[cfg(test)]
@@ -299,9 +299,97 @@ fn is_element_assignable_to_component(dst_class: &Arc<Class>, elem: &GcObject) -
     Ok(false)
 }
 
+/// Zero-refcount fast path for `System.arraycopy`.
+///
+/// Covers null checks, matching primitive arrays, and guaranteed-compatible reference arrays
+/// (identical array type or destination `[Ljava/lang/Object;`). Narrowing reference array copies
+/// and non-array `ArrayStoreException` diagnostics delegate to `arraycopy`.
+///
+/// # Errors
+/// Returns `NullPointerException`, `ArrayStoreException`, or `ArrayIndexOutOfBoundsException`
+/// per the Java SE specification.
+pub fn arraycopy_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(source_opt),
+        BorrowedValue::Int(source_position_i32),
+        BorrowedValue::Object(destination_opt),
+        BorrowedValue::Int(destination_position_i32),
+        BorrowedValue::Int(length_i32),
+    ] = *args
+    else {
+        return Ok(None);
+    };
+
+    let Some(source) = source_opt else {
+        return Err(
+            NullPointerException(Some("arraycopy: source array is null".to_string())).into(),
+        );
+    };
+    let Some(destination) = destination_opt else {
+        return Err(
+            NullPointerException(Some("arraycopy: destination array is null".to_string())).into(),
+        );
+    };
+
+    let src_type = source.type_id();
+    let dst_type = destination.type_id();
+    if src_type <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+        && dst_type <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+    {
+        if src_type != dst_type {
+            return Err(ArrayStoreException(
+                "arraycopy: primitive array component types must match".to_string(),
+            )
+            .into());
+        }
+        let (source_position, destination_position, length) = check_arraycopy_bounds(
+            source_position_i32,
+            source.array_length(),
+            destination_position_i32,
+            destination.array_length(),
+            length_i32,
+        )?;
+        if length > 0 {
+            source
+                .arraycopy_to(source_position, destination, destination_position, length)
+                .map_err(|err| InternalError(err.to_string()))?;
+        }
+        return Ok(Some(BorrowedReturn::Void));
+    }
+
+    if src_type > ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+        && dst_type > ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+        && source.is_reference_array()
+        && destination.is_reference_array()
+        && (source.ptr_eq(destination)
+            || src_type == dst_type
+            || destination.is_object_array_class())
+    {
+        let (source_position, destination_position, length) = check_arraycopy_bounds(
+            source_position_i32,
+            source.array_length(),
+            destination_position_i32,
+            destination.array_length(),
+            length_i32,
+        )?;
+        if length > 0 {
+            source
+                .arraycopy_to(source_position, destination, destination_position, length)
+                .map_err(|err| InternalError(err.to_string()))?;
+        }
+        return Ok(Some(BorrowedReturn::Void));
+    }
+
+    Ok(None)
+}
+
 #[intrinsic_method(
     "java/lang/System.arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V",
-    Any
+    Any,
+    fast_sync = arraycopy_fast
 )]
 #[expect(clippy::too_many_lines)]
 pub fn arraycopy<T: Thread + 'static>(
@@ -464,7 +552,30 @@ pub fn arraycopy<T: Thread + 'static>(
     Ok(None)
 }
 
-#[intrinsic_method("java/lang/System.currentTimeMillis()J", Any)]
+/// Zero-refcount fast path for `java/lang/System.currentTimeMillis()J`.
+///
+/// # Errors
+/// Returns an error if the system clock precedes `UNIX_EPOCH`.
+pub fn current_time_millis_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    if !args.is_empty() {
+        return Ok(None);
+    }
+    let now = SystemTime::now();
+    let duration = now
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| InternalError(error.to_string()))?;
+    let time = i64::try_from(duration.as_millis())?;
+    Ok(Some(BorrowedReturn::Long(time)))
+}
+
+#[intrinsic_method(
+    "java/lang/System.currentTimeMillis()J",
+    Any,
+    fast_sync = current_time_millis_fast
+)]
 pub fn current_time_millis<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
@@ -477,7 +588,26 @@ pub fn current_time_millis<T: Thread + 'static>(
     Ok(Some(Value::Long(time)))
 }
 
-#[intrinsic_method("java/lang/System.identityHashCode(Ljava/lang/Object;)I", Any)]
+/// Zero-refcount fast path for `java/lang/System.identityHashCode(Ljava/lang/Object;)I`.
+///
+/// # Errors
+/// Never returns an error; delegates malformed argument lists to `identity_hash_code`.
+pub fn identity_hash_code_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    match args {
+        [BorrowedValue::Object(None)] => Ok(Some(BorrowedReturn::Int(0))),
+        [BorrowedValue::Object(Some(_))] => crate::java::lang::object::hash_code_fast(thread, args),
+        _ => Ok(None),
+    }
+}
+
+#[intrinsic_method(
+    "java/lang/System.identityHashCode(Ljava/lang/Object;)I",
+    Any,
+    fast_sync = identity_hash_code_fast
+)]
 pub fn identity_hash_code<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -558,7 +688,24 @@ pub async fn map_library_name<T: Thread + 'static>(
     Ok(Some(library_name))
 }
 
-#[intrinsic_method("java/lang/System.nanoTime()J", Any)]
+/// Zero-refcount fast path for `java/lang/System.nanoTime()J`.
+///
+/// # Errors
+/// Returns an error if the monotonic clock is unavailable.
+pub fn nano_time_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    if !args.is_empty() {
+        return Ok(None);
+    }
+    let time = ristretto_gc::clock::monotonic_time_ns()
+        .ok_or_else(|| InternalError("monotonic clock unavailable".to_owned()))?;
+    // Java nanoTime has an arbitrary epoch and signed wrapping subtraction.
+    Ok(Some(BorrowedReturn::Long(time.cast_signed())))
+}
+
+#[intrinsic_method("java/lang/System.nanoTime()J", Any, fast_sync = nano_time_fast)]
 pub fn nano_time<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
