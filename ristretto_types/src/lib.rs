@@ -54,7 +54,7 @@ pub use instrumentation::{
 };
 pub use intrinsic::{
     AsyncIntrinsicMethod, FastIntrinsicMethod, IntrinsicMetadata, IntrinsicMethod,
-    IntrinsicRegistry, SyncIntrinsicMethod, intrinsic_version_bit,
+    IntrinsicRegistry, StaticIntrinsicRegistry, SyncIntrinsicMethod, intrinsic_version_bit,
 };
 pub use java_error::JavaError;
 pub use java_object::{JavaObject, build_protection_domain_for_class};

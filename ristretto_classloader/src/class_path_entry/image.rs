@@ -69,35 +69,13 @@ impl Image {
 
         let image = ristretto_jimage::Image::from_file(PathBuf::from(path).as_path())
             .map_err(|error| ArchiveError(error.to_string()))?;
-        let mut packages = AHashMap::with_capacity_and_hasher(1_000, RandomState::new());
-        let mut modules = Vec::with_capacity(100);
-        let mut module_indices: AHashMap<String, u16> =
-            AHashMap::with_capacity_and_hasher(100, RandomState::new());
-
-        let entries = image
-            .list_entries()
+        let (modules, pkg_entries) = image
+            .package_modules()
             .map_err(|error| ArchiveError(error.to_string()))?;
-        for entry in &entries {
-            let Some((module, package, _class_name)) = parse_jimage_class_entry(entry.full_name())
-            else {
-                continue;
-            };
-
-            if packages.contains_key(package) {
-                continue;
-            }
-
-            let module_index = if let Some(&index) = module_indices.get(module) {
-                index
-            } else {
-                let index = u16::try_from(modules.len())
-                    .map_err(|_| ArchiveError("Too many modules in image".to_string()))?;
-                let module_string = module.to_string();
-                modules.push(module_string.clone());
-                module_indices.insert(module_string, index);
-                index
-            };
-            packages.insert(Box::from(package), module_index);
+        let mut packages =
+            AHashMap::with_capacity_and_hasher(pkg_entries.len(), RandomState::new());
+        for (package, module_index) in pkg_entries {
+            packages.entry(Box::from(package)).or_insert(module_index);
         }
 
         let cached = CachedImage {
@@ -115,6 +93,16 @@ impl Image {
             modules: cached.modules,
             classes: cached.classes,
         })
+    }
+
+    /// Returns a shared handle to the underlying `ristretto_jimage::Image` for `path`, reusing
+    /// the process-wide `IMAGE_CACHE` entry when available so module discovery and class loading
+    /// never open or copy the `lib/modules` index prefix more than once.
+    pub(crate) fn shared_jimage(path: &std::path::Path) -> Result<Arc<ristretto_jimage::Image>> {
+        if let Some(cached) = IMAGE_CACHE.read().get(path.as_os_str()) {
+            return Ok(Arc::clone(&cached.image));
+        }
+        Ok(Self::new(path)?.image)
     }
 
     /// Get the name of the image.

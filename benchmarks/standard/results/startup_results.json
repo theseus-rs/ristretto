@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-11T07:44:53.603211+00:00",
+  "os": "Windows-11-AMD64",
+  "repeats": 5,
+  "runtimes": [
+    "openjdk-c2",
+    "openjdk-c1",
+    "openjdk-int",
+    "ristretto-jit",
+    "ristretto-int",
+    "ristretto-wasi"
+  ],
+  "benchmarks": [
+    {
+      "name": "HelloWorld",
+      "description": "Minimal cold JVM boot + System.out.println"
+    },
+    {
+      "name": "ClassLoadBurst",
+      "description": "Cold loading of ~120 java.base classes with sparse method invocation"
+    },
+    {
+      "name": "StartupToFirstIter",
+      "description": "Cold JVM boot + first iteration (sieve, HashMap, StringBuilder, sort)"
+    }
+  ],
+  "groups": {
+    "HelloWorld": {
+      "openjdk-c2": {
+        "samples_ms": [
+          30.49,
+          29.87,
+          30.29,
+          30.07,
+          29.84
+        ],
+        "median_ms": 30.07,
+        "min_ms": 29.84,
+        "max_ms": 30.49
+      },
+      "openjdk-c1": {
+        "samples_ms": [
+          28.78,
+          29.48,
+          29.14,
+          29.29,
+          29.38
+        ],
+        "median_ms": 29.29,
+        "min_ms": 28.78,
+        "max_ms": 29.48
+      },
+      "openjdk-int": {
+        "samples_ms": [
+          29.64,
+          28.97,
+          29.24,
+          29.58,
+          30.2
+        ],
+        "median_ms": 29.58,
+        "min_ms": 28.97,
+        "max_ms": 30.2
+      },
+      "ristretto-jit": {
+        "samples_ms": [
+          165.25,
+          167.5,
+          164.22,
+          168.56,
+          166.16
+        ],
+        "median_ms": 166.16,
+        "min_ms": 164.22,
+        "max_ms": 168.56
+      },
+      "ristretto-int": {
+        "samples_ms": [
+          91.75,
+          90.17,
+          91.56,
+          91.1,
+          90.61
+        ],
+        "median_ms": 91.1,
+        "min_ms": 90.17,
+        "max_ms": 91.75
+      },
+      "ristretto-wasi": {
+        "samples_ms": [
+          182.13,
+          185.55,
+          183.61,
+          185.78,
+          182.88
+        ],
+        "median_ms": 183.61,
+        "min_ms": 182.13,
+        "max_ms": 185.78
+      }
+    },
+    "ClassLoadBurst": {
+      "openjdk-c2": {
+        "samples_ms": [
+          57.3,
+          52.78,
+          53.09,
+          52.89,
+          52.11
+        ],
+        "median_ms": 52.89,
+        "min_ms": 52.11,
+        "max_ms": 57.3
+      },
+      "openjdk-c1": {
+        "samples_ms": [
+          52.59,
+          51.62,
+          51.4,
+          51.02,
+          51.6
+        ],
+        "median_ms": 51.6,
+        "min_ms": 51.02,
+        "max_ms": 52.59
+      },
+      "openjdk-int": {
+        "samples_ms": [
+          70.03,
+          70.97,
+          68.61,
+          69.45,
+          70.26
+        ],
+        "median_ms": 70.03,
+        "min_ms": 68.61,
+        "max_ms": 70.97
+      },
+      "ristretto-jit": {
+        "samples_ms": [
+          1543.06,
+          1542.53,
+          1553.02,
+          1538.68,
+          1539.11
+        ],
+        "median_ms": 1542.53,
+        "min_ms": 1538.68,
+        "max_ms": 1553.02
+      },
+      "ristretto-int": {
+        "samples_ms": [
+          472.62,
+          458.0,
+          462.5,
+          459.12,
+          466.87
+        ],
+        "median_ms": 462.5,
+        "min_ms": 458.0,
+        "max_ms": 472.62
+      },
+      "ristretto-wasi": {
+        "samples_ms": [
+          1050.12,
+          1044.98,
+          1042.94,
+          1048.32,
+          1052.34
+        ],
+        "median_ms": 1048.32,
+        "min_ms": 1042.94,
+        "max_ms": 1052.34
+      }
+    },
+    "StartupToFirstIter": {
+      "openjdk-c2": {
+        "samples_ms": [
+          31.11,
+          31.23,
+          31.16,
+          31.99,
+          31.43
+        ],
+        "median_ms": 31.23,
+        "min_ms": 31.11,
+        "max_ms": 31.99
+      },
+      "openjdk-c1": {
+        "samples_ms": [
+          31.41,
+          31.62,
+          31.94,
+          31.3,
+          31.03
+        ],
+        "median_ms": 31.41,
+        "min_ms": 31.03,
+        "max_ms": 31.94
+      },
+      "openjdk-int": {
+        "samples_ms": [
+          30.56,
+          30.14,
+          30.22,
+          30.85,
+          30.58
+        ],
+        "median_ms": 30.56,
+        "min_ms": 30.14,
+        "max_ms": 30.85
+      },
+      "ristretto-jit": {
+        "samples_ms": [
+          320.84,
+          330.01,
+          327.01,
+          329.25,
+          323.37
+        ],
+        "median_ms": 327.01,
+        "min_ms": 320.84,
+        "max_ms": 330.01
+      },
+      "ristretto-int": {
+        "samples_ms": [
+          108.41,
+          105.92,
+          105.92,
+          107.24,
+          105.2
+        ],
+        "median_ms": 105.92,
+        "min_ms": 105.2,
+        "max_ms": 108.41
+      },
+      "ristretto-wasi": {
+        "samples_ms": [
+          207.62,
+          210.02,
+          206.41,
+          203.16,
+          212.09
+        ],
+        "median_ms": 207.62,
+        "min_ms": 203.16,
+        "max_ms": 212.09
+      }
+    }
+  }
+}
