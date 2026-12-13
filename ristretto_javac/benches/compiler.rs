@@ -10,7 +10,7 @@
 use criterion::{BenchmarkId, Criterion, SamplingMode, criterion_group, criterion_main};
 use ristretto_classfile::ClassFile;
 use ristretto_classloader::runtime;
-use ristretto_javac::Compiler;
+use ristretto_javac::{Compiler, CompilerBackend};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
@@ -22,6 +22,11 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 // Use the file-compilation example, isolated from checked-in .class files and CLASSPATH.
 const HELLO_WORLD: &str = include_str!("../../examples/compiler/HelloWorld.java");
+
+#[cfg(feature = "openjdk")]
+const MODES: &[(&str, bool)] = &[("int", true), ("jit", false)];
+#[cfg(not(feature = "openjdk"))]
+const MODES: &[(&str, bool)] = &[("ristretto", false)];
 
 struct Fixture {
     _directory: TempDir,
@@ -85,7 +90,14 @@ impl Fixture {
 }
 
 async fn new_compiler(interpreted: bool) -> Result<Compiler> {
-    Ok(Compiler::builder().interpreted(interpreted).build().await?)
+    let builder = Compiler::builder();
+    #[cfg(feature = "openjdk")]
+    let builder = builder
+        .backend(CompilerBackend::OpenJdk)
+        .interpreted(interpreted);
+    #[cfg(not(feature = "openjdk"))]
+    let _ = interpreted;
+    Ok(builder.build().await?)
 }
 
 fn benchmarks(criterion: &mut Criterion) {
@@ -98,7 +110,7 @@ fn bench_initialization(criterion: &mut Criterion, executor: &tokio::runtime::Ru
         .sampling_mode(SamplingMode::Flat)
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1));
-    for (mode, interpreted) in [("int", true), ("jit", false)] {
+    for &(mode, interpreted) in MODES {
         group.bench_with_input(mode, &interpreted, |bencher, &interpreted| {
             bencher.iter(|| {
                 executor.block_on(async {
@@ -112,6 +124,20 @@ fn bench_initialization(criterion: &mut Criterion, executor: &tokio::runtime::Ru
                 });
             });
         });
+    }
+}
+
+fn assert_compiler_backend(compiler: &Compiler, mode: &str, interpreted: bool) {
+    match compiler.backend() {
+        #[cfg(feature = "openjdk")]
+        CompilerBackend::OpenJdk => {
+            assert_eq!(mode, if interpreted { "int" } else { "jit" });
+        }
+        #[cfg(feature = "ristretto")]
+        CompilerBackend::Ristretto => {
+            let _ = interpreted;
+            assert_eq!(mode, "ristretto");
+        }
     }
 }
 
@@ -140,7 +166,7 @@ fn bench_compiler(criterion: &mut Criterion) -> Result {
     let mut group = criterion.benchmark_group("compiler");
     group.sampling_mode(SamplingMode::Flat);
 
-    for (mode, interpreted) in [("int", true), ("jit", false)] {
+    for &(mode, interpreted) in MODES {
         let fixture = Fixture::new()?;
 
         group.bench_with_input(
@@ -174,6 +200,8 @@ fn bench_compiler(criterion: &mut Criterion) -> Result {
             let compiler = executor
                 .block_on(new_compiler(interpreted))
                 .expect("compiler initialization must succeed");
+            // Also checked by cargo test --bench compiler, outside the timed iterations.
+            assert_compiler_backend(&compiler, mode, interpreted);
             fixture
                 .remove_output()
                 .expect("remove previous compiler output");

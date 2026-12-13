@@ -8,6 +8,11 @@ export type JavaVersion = (typeof JAVA_VERSIONS)[number];
 export const isJavaVersion = (value: unknown): value is JavaVersion =>
   JAVA_VERSIONS.some((version) => version === value);
 
+export const JAVA_COMPILERS = ['ristretto', 'openjdk'] as const;
+export type JavaCompiler = (typeof JAVA_COMPILERS)[number];
+export const isJavaCompiler = (value: unknown): value is JavaCompiler =>
+  JAVA_COMPILERS.some((compiler) => compiler === value);
+
 export const LANGUAGES = ['java', 'kotlin', 'groovy', 'scala', 'clojure'] as const;
 export type Language = (typeof LANGUAGES)[number];
 export type ScalaVersion = '2.13' | '3';
@@ -57,6 +62,7 @@ export type Request = {
   id: number;
   action: 'compile' | 'check' | 'run' | 'jshell';
   language?: Language;
+  compiler?: JavaCompiler;
   scalaVersion?: ScalaVersion;
   className: string;
   source: string;
@@ -114,6 +120,52 @@ export type Event =
   | { id: number; type: 'completions'; anchor: number; suggestions: string[] }
   // A reported error has already been handled by Java; only update the failure state.
   | { id: number; type: 'error'; message: string; reported?: boolean; fatal?: boolean };
+
+export type WorkerControlMessage = { type: 'worker-ready' };
+
+export type WorkerLike = {
+  onmessage: ((event: MessageEvent) => void) | null;
+  postMessage(message: unknown): void;
+};
+
+export function isWorkerReadyMessage(data: unknown): data is WorkerControlMessage {
+  return (
+    typeof data === 'object' &&
+    data !== null &&
+    'type' in data &&
+    (data as { type?: unknown }).type === 'worker-ready'
+  );
+}
+
+/**
+ * Wait for a module worker's `worker-ready` signal before posting its initial payload so
+ * browsers that load blob-backed module workers asynchronously cannot drop the first message.
+ */
+export function sendWhenWorkerReady(
+  worker: WorkerLike,
+  payload: unknown,
+  onEvent: (event: MessageEvent<Event>) => void,
+  shouldSend: () => boolean = () => true,
+  onError?: (error: unknown) => void,
+) {
+  let sent = false;
+  worker.onmessage = (message: MessageEvent<Event | WorkerControlMessage>) => {
+    if (isWorkerReadyMessage(message.data)) {
+      if (sent) return;
+      sent = true;
+      worker.onmessage = onEvent;
+      if (shouldSend()) {
+        try {
+          worker.postMessage(payload);
+        } catch (error) {
+          onError?.(error);
+        }
+      }
+      return;
+    }
+    onEvent(message as MessageEvent<Event>);
+  };
+}
 
 /** Decide whether a warm Java worker can safely be reused after a terminal event. */
 export function shouldKeepWorker(

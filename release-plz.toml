@@ -12,6 +12,7 @@ changelog_update = true
 changelog_include = [
     "ristretto_classfile",
     "ristretto_classloader",
+    "ristretto_compiler",
     "ristretto_gc",
     "ristretto_intrinsics",
     "ristretto_jar",

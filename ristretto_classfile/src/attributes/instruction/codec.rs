@@ -13,7 +13,7 @@ impl Instruction {
     /// # Errors
     /// Returns an error if an instruction cannot be encoded.
     pub fn encode(code: &[Self]) -> Result<Vec<u8>> {
-        let mut bytes = Cursor::new(Vec::new());
+        let mut bytes = Cursor::new(Vec::with_capacity(code.len().saturating_mul(2)));
         for instruction in code {
             instruction.to_bytes(&mut bytes)?;
         }

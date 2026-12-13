@@ -22,6 +22,22 @@
   --error: #a74f3c;
   --error-bg: #f8ece6;
   --shadow: #233c2810;
+  --ansi-black: #24292f;
+  --ansi-red: #cf222e;
+  --ansi-green: #116329;
+  --ansi-yellow: #9a6700;
+  --ansi-blue: #0969da;
+  --ansi-magenta: #8250df;
+  --ansi-cyan: #1b7c83;
+  --ansi-white: #6e7781;
+  --ansi-bright-black: #57606a;
+  --ansi-bright-red: #a40e26;
+  --ansi-bright-green: #1a7f37;
+  --ansi-bright-yellow: #bf8700;
+  --ansi-bright-blue: #218bff;
+  --ansi-bright-magenta: #a475f9;
+  --ansi-bright-cyan: #3192aa;
+  --ansi-bright-white: #8c959f;
 }
 :root[data-theme='dark'] {
   color-scheme: dark;
@@ -47,6 +63,22 @@
   --error: #f29f91;
   --error-bg: #422d2b;
   --shadow: #00000030;
+  --ansi-black: #484f58;
+  --ansi-red: #ff7b72;
+  --ansi-green: #3fb950;
+  --ansi-yellow: #d29922;
+  --ansi-blue: #58a6ff;
+  --ansi-magenta: #bc8cff;
+  --ansi-cyan: #39c5cf;
+  --ansi-white: #b1bac4;
+  --ansi-bright-black: #6e7681;
+  --ansi-bright-red: #ffa198;
+  --ansi-bright-green: #56d364;
+  --ansi-bright-yellow: #e3b341;
+  --ansi-bright-blue: #79c0ff;
+  --ansi-bright-magenta: #d2a8ff;
+  --ansi-bright-cyan: #56d4dd;
+  --ansi-bright-white: #f0f6fc;
 }
 :root {
   font-family:
@@ -428,8 +460,129 @@ main {
 #output .stderr {
   color: var(--error);
 }
+#output .stderr[data-ansi='true'] {
+  color: var(--text);
+}
 #output .notice {
   color: var(--subtle);
+}
+#output .ansi-bold {
+  font-weight: 700;
+}
+#output .ansi-dim {
+  opacity: 0.65;
+}
+#output .ansi-italic {
+  font-style: italic;
+}
+#output .ansi-underline {
+  text-decoration: underline;
+}
+#output .ansi-strikethrough {
+  text-decoration: line-through;
+}
+#output .ansi-underline.ansi-strikethrough {
+  text-decoration: underline line-through;
+}
+#output .ansi-inverse {
+  color: var(--surface);
+  background-color: var(--text);
+}
+#output .ansi-fg-black {
+  color: var(--ansi-black);
+}
+#output .ansi-fg-red {
+  color: var(--ansi-red);
+}
+#output .ansi-fg-green {
+  color: var(--ansi-green);
+}
+#output .ansi-fg-yellow {
+  color: var(--ansi-yellow);
+}
+#output .ansi-fg-blue {
+  color: var(--ansi-blue);
+}
+#output .ansi-fg-magenta {
+  color: var(--ansi-magenta);
+}
+#output .ansi-fg-cyan {
+  color: var(--ansi-cyan);
+}
+#output .ansi-fg-white {
+  color: var(--ansi-white);
+}
+#output .ansi-fg-bright-black {
+  color: var(--ansi-bright-black);
+}
+#output .ansi-fg-bright-red {
+  color: var(--ansi-bright-red);
+}
+#output .ansi-fg-bright-green {
+  color: var(--ansi-bright-green);
+}
+#output .ansi-fg-bright-yellow {
+  color: var(--ansi-bright-yellow);
+}
+#output .ansi-fg-bright-blue {
+  color: var(--ansi-bright-blue);
+}
+#output .ansi-fg-bright-magenta {
+  color: var(--ansi-bright-magenta);
+}
+#output .ansi-fg-bright-cyan {
+  color: var(--ansi-bright-cyan);
+}
+#output .ansi-fg-bright-white {
+  color: var(--ansi-bright-white);
+}
+#output .ansi-bg-black {
+  background-color: var(--ansi-black);
+}
+#output .ansi-bg-red {
+  background-color: var(--ansi-red);
+}
+#output .ansi-bg-green {
+  background-color: var(--ansi-green);
+}
+#output .ansi-bg-yellow {
+  background-color: var(--ansi-yellow);
+}
+#output .ansi-bg-blue {
+  background-color: var(--ansi-blue);
+}
+#output .ansi-bg-magenta {
+  background-color: var(--ansi-magenta);
+}
+#output .ansi-bg-cyan {
+  background-color: var(--ansi-cyan);
+}
+#output .ansi-bg-white {
+  background-color: var(--ansi-white);
+}
+#output .ansi-bg-bright-black {
+  background-color: var(--ansi-bright-black);
+}
+#output .ansi-bg-bright-red {
+  background-color: var(--ansi-bright-red);
+}
+#output .ansi-bg-bright-green {
+  background-color: var(--ansi-bright-green);
+}
+#output .ansi-bg-bright-yellow {
+  background-color: var(--ansi-bright-yellow);
+}
+#output .ansi-bg-bright-blue {
+  background-color: var(--ansi-bright-blue);
+}
+#output .ansi-bg-bright-magenta {
+  background-color: var(--ansi-bright-magenta);
+}
+#output .ansi-bg-bright-cyan {
+  background-color: var(--ansi-bright-cyan);
+}
+#output .ansi-bg-bright-white {
+  background-color: var(--ansi-bright-white);
 }
 #empty-output {
   position: absolute;

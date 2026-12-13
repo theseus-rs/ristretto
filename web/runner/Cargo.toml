@@ -14,8 +14,9 @@ workspace = true
 
 [dependencies]
 ristretto_classfile = { path = "../../ristretto_classfile" }
+ristretto_compiler = { path = "../../ristretto_compiler" }
 ristretto_jar = { path = "../../ristretto_jar", default-features = false }
-ristretto_javac = { path = "../../ristretto_javac", default-features = false }
+ristretto_javac = { path = "../../ristretto_javac", default-features = false, features = ["openjdk"] }
 ristretto_javap = { path = "../../ristretto_javap" }
 ristretto_jdeps = { path = "../../ristretto_jdeps", default-features = false }
 ristretto_vm = { path = "../../ristretto_vm", default-features = false }

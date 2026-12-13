@@ -343,7 +343,7 @@ impl<'a, C: VerificationContext> FastPathVerifier<'a, C> {
                 frame.this_uninitialized = true;
                 frame.set_local(local_index, VerificationType::UninitializedThis)?;
             } else {
-                let this_type = VerificationType::Object(JavaString::from(current_class));
+                let this_type = VerificationType::object(current_class);
                 frame.set_local(local_index, this_type)?;
             }
             local_index += 1;

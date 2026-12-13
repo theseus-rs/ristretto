@@ -125,55 +125,38 @@ impl ByteSource {
         }
     }
 
-    /// Reads bytes from the underlying byte source starting at `start` until a null byte (0)
-    /// is encountered. This is useful for reading null-terminated strings.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the read operation fails or if no null byte is found.
-    pub(crate) fn get_bytes_to_null(&'_ self, start_index: usize) -> Result<Cow<'_, [u8]>> {
-        match self {
-            Self::Bytes(bytes) => {
-                let Some(bytes_slice) = bytes.get(start_index..) else {
-                    return Err(InvalidIndex(start_index));
-                };
-                let Some(length) = memchr::memchr(0, bytes_slice) else {
-                    return Err(InvalidIndex(start_index));
-                };
-                let end_index = start_index + length;
-                let Some(bytes) = bytes.get(start_index..end_index) else {
-                    return Err(InvalidIndex(start_index));
-                };
-                Ok(Cow::Borrowed(bytes))
-            }
-            Self::File(file) => read_file_to_null(file, start_index),
-            Self::CachedFile { file, prefix, .. } => {
-                if let Some(bytes_slice) = prefix.get(start_index..)
-                    && let Some(length) = memchr::memchr(0, bytes_slice)
-                {
-                    let end_index = start_index + length;
-                    let Some(bytes) = prefix.get(start_index..end_index) else {
-                        return Err(InvalidIndex(start_index));
-                    };
-                    return Ok(Cow::Borrowed(bytes));
-                }
-                read_file_to_null(file, start_index)
-            }
-            #[cfg(not(target_family = "wasm"))]
-            Self::MemoryMap(mmap) => {
-                let Some(bytes_slice) = mmap.get(start_index..) else {
-                    return Err(InvalidIndex(start_index));
-                };
-                let Some(length) = memchr::memchr(0, bytes_slice) else {
-                    return Err(InvalidIndex(start_index));
-                };
-                let end_index = start_index + length;
-                let Some(bytes) = mmap.get(start_index..end_index) else {
-                    return Err(InvalidIndex(start_index));
-                };
-                Ok(Cow::Borrowed(bytes))
-            }
+    #[cfg(test)]
+    fn get_bytes_to_null(&self, start: usize) -> Result<Cow<'_, [u8]>> {
+        self.get_bytes_to_null_in(start..self.len()?)
+    }
+
+    /// The string and its null terminator must both be inside the requested range.
+    pub(crate) fn get_bytes_to_null_in(&self, range: Range<usize>) -> Result<Cow<'_, [u8]>> {
+        let start = range.start;
+        if start >= range.end {
+            return Err(InvalidIndex(start));
         }
+        let bytes = match self {
+            Self::Bytes(bytes) => bytes.get(range.clone()),
+            Self::File(file) => return read_file_to_null(file, range),
+            Self::CachedFile { prefix, .. } => prefix.get(start..range.end.min(prefix.len())),
+            #[cfg(not(target_family = "wasm"))]
+            Self::MemoryMap(mmap) => mmap.get(range.clone()),
+        };
+        if let Some(bytes) = bytes
+            && let Some(length) = memchr::memchr(0, bytes)
+        {
+            return bytes
+                .get(..length)
+                .map(Cow::Borrowed)
+                .ok_or(InvalidIndex(start));
+        }
+        if let Self::CachedFile { file, prefix, .. } = self
+            && range.end > prefix.len()
+        {
+            return read_file_to_null(file, range);
+        }
+        Err(InvalidIndex(start))
     }
 
     /// Returns the length of the underlying byte source.
@@ -207,9 +190,14 @@ fn lock_file(file: &Mutex<File>) -> Result<MutexGuard<'_, File>> {
     }
 }
 
-fn read_file_to_null(file: &Mutex<File>, start_index: usize) -> Result<Cow<'static, [u8]>> {
-    let file = &mut lock_file(file)?;
+fn read_file_to_null(file: &Mutex<File>, range: Range<usize>) -> Result<Cow<'static, [u8]>> {
+    let start_index = range.start;
+    if start_index >= range.end {
+        return Err(InvalidIndex(start_index));
+    }
+    let mut file = lock_file(file)?;
     file.seek(SeekFrom::Start(start_index as u64))?;
+    let mut file = file.by_ref().take(range.len() as u64);
     let mut buffer = Vec::new();
     let mut read_buffer = [0u8; 64];
 
@@ -355,6 +343,14 @@ mod tests {
                 let string = source.get_bytes_to_null(start)?;
                 assert_eq!(string.as_ref(), expected);
                 assert_eq!(matches!(string, Cow::Borrowed(_)), end < prefix_len);
+                assert!(matches!(
+                    source.get_bytes_to_null_in(start..end),
+                    Err(InvalidIndex(index)) if index == start
+                ));
+                assert_eq!(
+                    source.get_bytes_to_null_in(start..end + 1)?.as_ref(),
+                    expected
+                );
             }
             assert!(matches!(
                 source.get_bytes_to_null(20),
@@ -497,7 +493,7 @@ mod tests {
             Err(crate::Error::IoError(_))
         ));
         assert!(matches!(
-            byte_source.get_bytes_to_null(0),
+            byte_source.get_bytes_to_null_in(0..1),
             Err(crate::Error::IoError(_))
         ));
         Ok(())
@@ -544,6 +540,66 @@ mod tests {
         assert!(matches!(
             byte_source.get_bytes_to_null(0),
             Err(InvalidIndex(0))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_bytes_to_null_in_rejects_empty_and_inverted_ranges() -> Result<()> {
+        let data = b"Hello\0world!";
+        let mut temp_file = make_named_tempfile()?;
+        temp_file.write_all(data)?;
+        temp_file.flush()?;
+
+        let sources = vec![
+            ByteSource::Bytes(data.to_vec()),
+            ByteSource::File(Mutex::new(File::open(temp_file.path())?)),
+            ByteSource::File(Mutex::new(File::open(temp_file.path())?)).cache_prefix(0)?,
+            ByteSource::File(Mutex::new(File::open(temp_file.path())?)).cache_prefix(3)?,
+            ByteSource::File(Mutex::new(File::open(temp_file.path())?)).cache_prefix(data.len())?,
+            #[cfg(not(target_family = "wasm"))]
+            ByteSource::from(temp_file.path())?,
+        ];
+
+        for source in &sources {
+            for (start, end) in [(0, 0), (3, 3), (6, 3), (6, 4), (100, 50)] {
+                assert!(matches!(
+                    source.get_bytes_to_null_in(Range { start, end }),
+                    Err(InvalidIndex(index)) if index == start
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_get_bytes_to_null_in_rejects_empty_and_inverted_ranges_before_locking() -> Result<()> {
+        let mut temp_file = make_named_tempfile()?;
+        temp_file.write_all(b"Hello\0world!")?;
+        temp_file.flush()?;
+
+        let file = Mutex::new(File::open(temp_file.path())?);
+        let result = std::panic::catch_unwind(|| poison_file_lock(&file));
+        assert!(result.is_err());
+
+        assert!(matches!(
+            read_file_to_null(&file, Range { start: 3, end: 3 }),
+            Err(InvalidIndex(3))
+        ));
+        assert!(matches!(
+            read_file_to_null(&file, Range { start: 6, end: 3 }),
+            Err(InvalidIndex(6))
+        ));
+
+        let byte_source = ByteSource::File(file);
+        assert!(matches!(
+            byte_source.get_bytes_to_null_in(Range { start: 3, end: 3 }),
+            Err(InvalidIndex(3))
+        ));
+        assert!(matches!(
+            byte_source.get_bytes_to_null_in(Range { start: 6, end: 3 }),
+            Err(InvalidIndex(6))
         ));
         Ok(())
     }

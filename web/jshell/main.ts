@@ -14,6 +14,7 @@ import {
   type Event,
   type JavaVersion,
   type Request,
+  sendWhenWorkerReady,
 } from '../shared/protocol';
 import '../shared/style.css';
 import './style.css';
@@ -360,12 +361,25 @@ async function request(source: string, operation: Request['operation'] = 'input'
     ]);
     if (generation !== currentGeneration || requestId !== id) return;
     worker = new Worker(url, { type: 'module' });
-    worker.onmessage = ({ data }: MessageEvent<Event>) => receive(data);
+    const currentWorker = worker;
     worker.onerror = (event) => {
-      if (generation === currentGeneration)
+      if (generation === currentGeneration && worker === currentWorker)
         abandon(event.message || 'The Java runtime stopped unexpectedly.');
     };
-    worker.postMessage({ request: payload, assets });
+    worker.onmessageerror = () => {
+      if (generation === currentGeneration && worker === currentWorker)
+        abandon('The Java runtime stopped unexpectedly.');
+    };
+    sendWhenWorkerReady(
+      currentWorker,
+      { request: payload, assets },
+      ({ data }: MessageEvent<Event>) => receive(data),
+      () => generation === currentGeneration && requestId === id && worker === currentWorker,
+      (error) => {
+        if (generation === currentGeneration && worker === currentWorker)
+          abandon(error instanceof Error ? error.message : String(error));
+      },
+    );
   } catch (error) {
     if (generation === currentGeneration && requestId === id)
       abandon(error instanceof Error ? error.message : String(error));

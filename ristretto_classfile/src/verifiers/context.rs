@@ -55,6 +55,13 @@ pub trait VerificationContext {
     /// Returns an error when the member is inaccessible or resolution fails.
     fn verify_member_access(&self, access: &MemberAccess<'_>) -> error::Result<()>;
 
+    /// Return `false` if [`Self::verify_member_access`] is a no-op (for example, a compiler
+    /// generating `StackMapTable` frames for freshly type-checked bytecode), allowing the
+    /// verifier to skip building receiver descriptors on every member instruction.
+    fn checks_member_access(&self) -> bool {
+        true
+    }
+
     /// Identity of the class-loading environment and its current hierarchy revision.
     /// Return `None` (the default) to disable reuse of verification results. A token
     /// must change whenever any resolution or access-check result can change.

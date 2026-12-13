@@ -91,7 +91,25 @@ test('reports compilation and runtime errors and recovers after stopping a progr
     timeout: 755_000,
   });
   await expect(page.getByLabel('Console output')).toContainText('Main.java:1:');
+  await expect(page.getByLabel('Console output')).not.toContainText('\x1b[');
+  await expect(page.locator('#output .stderr[data-ansi="true"]')).toBeVisible();
+  await expect(page.locator('#output .ansi-fg-red.ansi-bold').first()).toContainText('error[');
+  await expect(page.locator('#output .ansi-fg-blue.ansi-bold').first()).toContainText('-->');
   await expect(page.locator('#elapsed')).toHaveText(/^Compile: \d+\.\d{2}s$/);
+
+  await source(
+    page,
+    'public class Main { public static void main(String[] args) { System.out.print("\\u001B[1;32mok\\u001B[0m "); System.err.print("\\u001B[33mwarn\\u001B[0m"); } }',
+  );
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.locator('#status')).toContainText('Finished successfully', {
+    timeout: 755_000,
+  });
+  await expect(page.getByLabel('Console output')).toHaveText('ok warn');
+  await expect(page.locator('#output .stdout .ansi-fg-green.ansi-bold')).toHaveText('ok');
+  await expect(page.locator('#output .stderr[data-ansi="true"] .ansi-fg-yellow')).toHaveText(
+    'warn',
+  );
   await source(
     page,
     'public class Main { public static void main(String[] args) { throw new IllegalStateException("test failure"); } }',

@@ -11,13 +11,13 @@
 //!
 //! - [JVMS §6.5 - Instructions](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5)
 
-use crate::{JAVA_5, JavaString};
+use crate::JAVA_5;
 
 use crate::attributes::Instruction;
 use crate::class_file::ClassFile;
 use crate::constant::Constant;
 use crate::verifiers::bytecode::frame::Frame;
-use crate::verifiers::bytecode::type_system::VerificationType;
+use crate::verifiers::bytecode::type_system::{ClassName, VerificationType};
 use crate::verifiers::error::{Result, VerifyError};
 
 /// Handles `nop` - no operation.
@@ -135,6 +135,36 @@ pub fn handle_ldc(frame: &mut Frame, class_file: &ClassFile<'_>, index: u16) -> 
     frame.push(ty)
 }
 
+pub(crate) fn validate_ldc(class_file: &ClassFile<'_>, index: u16) -> Result<()> {
+    let Some(constant) = class_file.constant_pool.get(index) else {
+        return Err(VerifyError::InvalidConstantPoolIndex(index));
+    };
+
+    match constant {
+        Constant::Integer(_)
+        | Constant::Float(_)
+        | Constant::String(_)
+        | Constant::MethodHandle { .. }
+        | Constant::MethodType { .. } => Ok(()),
+        Constant::Class(_) if class_file.version.major() >= JAVA_5.major() => Ok(()),
+        Constant::Dynamic {
+            name_and_type_index,
+            ..
+        } => {
+            let parsed = dynamic_parsed_field(class_file, *name_and_type_index)?;
+            if parsed.is_category2() {
+                return Err(VerifyError::VerifyError(
+                    "ldc cannot load a category 2 dynamic constant".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(VerifyError::VerifyError(format!(
+            "ldc: unsupported constant type at index {index}"
+        ))),
+    }
+}
+
 pub(crate) fn ldc_type(class_file: &ClassFile<'_>, index: u16) -> Result<VerificationType> {
     let Some(constant) = class_file.constant_pool.get(index) else {
         return Err(VerifyError::InvalidConstantPoolIndex(index));
@@ -147,23 +177,19 @@ pub(crate) fn ldc_type(class_file: &ClassFile<'_>, index: u16) -> Result<Verific
         Constant::Class(_) if class_file.version.major() >= JAVA_5.major() => {
             Ok(VerificationType::java_lang_class())
         }
-        Constant::MethodHandle { .. } => Ok(VerificationType::Object(JavaString::from(
-            "java/lang/invoke/MethodHandle",
-        ))),
-        Constant::MethodType { .. } => Ok(VerificationType::Object(JavaString::from(
-            "java/lang/invoke/MethodType",
-        ))),
+        Constant::MethodHandle { .. } => Ok(VerificationType::Object(ClassName::method_handle())),
+        Constant::MethodType { .. } => Ok(VerificationType::Object(ClassName::method_type())),
         Constant::Dynamic {
             name_and_type_index,
             ..
         } => {
-            let ty = dynamic_type(class_file, *name_and_type_index)?;
-            if ty.is_category2() {
+            let parsed = dynamic_parsed_field(class_file, *name_and_type_index)?;
+            if parsed.is_category2() {
                 return Err(VerifyError::VerifyError(
                     "ldc cannot load a category 2 dynamic constant".to_string(),
                 ));
             }
-            Ok(ty)
+            VerificationType::from_parsed_field(parsed)
         }
         _ => Err(VerifyError::VerifyError(format!(
             "ldc: unsupported constant type at index {index}"
@@ -185,6 +211,31 @@ pub fn handle_ldc2_w(frame: &mut Frame, class_file: &ClassFile<'_>, index: u16) 
     frame.push_category2(ty)
 }
 
+pub(crate) fn validate_ldc2_w(class_file: &ClassFile<'_>, index: u16) -> Result<()> {
+    let Some(constant) = class_file.constant_pool.get(index) else {
+        return Err(VerifyError::InvalidConstantPoolIndex(index));
+    };
+
+    match constant {
+        Constant::Long(_) | Constant::Double(_) => Ok(()),
+        Constant::Dynamic {
+            name_and_type_index,
+            ..
+        } => {
+            let parsed = dynamic_parsed_field(class_file, *name_and_type_index)?;
+            if !parsed.is_category2() {
+                return Err(VerifyError::VerifyError(
+                    "ldc2_w requires a category 2 dynamic constant".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(VerifyError::VerifyError(format!(
+            "ldc2_w: expected long or double constant at index {index}"
+        ))),
+    }
+}
+
 pub(crate) fn ldc2_w_type(class_file: &ClassFile<'_>, index: u16) -> Result<VerificationType> {
     let Some(constant) = class_file.constant_pool.get(index) else {
         return Err(VerifyError::InvalidConstantPoolIndex(index));
@@ -197,13 +248,13 @@ pub(crate) fn ldc2_w_type(class_file: &ClassFile<'_>, index: u16) -> Result<Veri
             name_and_type_index,
             ..
         } => {
-            let ty = dynamic_type(class_file, *name_and_type_index)?;
-            if !ty.is_category2() {
+            let parsed = dynamic_parsed_field(class_file, *name_and_type_index)?;
+            if !parsed.is_category2() {
                 return Err(VerifyError::VerifyError(
                     "ldc2_w requires a category 2 dynamic constant".to_string(),
                 ));
             }
-            Ok(ty)
+            VerificationType::from_parsed_field(parsed)
         }
         _ => Err(VerifyError::VerifyError(format!(
             "ldc2_w: expected long or double constant at index {index}"
@@ -211,11 +262,15 @@ pub(crate) fn ldc2_w_type(class_file: &ClassFile<'_>, index: u16) -> Result<Veri
     }
 }
 
-fn dynamic_type(class_file: &ClassFile<'_>, index: u16) -> Result<VerificationType> {
+fn dynamic_parsed_field<'a>(
+    class_file: &'a ClassFile<'a>,
+    index: u16,
+) -> Result<crate::field_type::ParsedField<'a>> {
     let (_, descriptor) = class_file.constant_pool.try_get_name_and_type(index)?;
     let descriptor = class_file.constant_pool.try_get_utf8(*descriptor)?;
-    let ty = crate::FieldType::parse_java_str(descriptor)?;
-    Ok(VerificationType::from_field_type(&ty))
+    Ok(crate::FieldType::parse_field_descriptor_borrowed(
+        descriptor,
+    )?)
 }
 
 /// Handles `monitorenter` - enter monitor.
@@ -596,13 +651,13 @@ mod tests {
         handle_ldc(&mut frame, &class_file, method_handle).unwrap();
         assert_eq!(
             frame.pop().unwrap(),
-            VerificationType::Object(JavaString::from("java/lang/invoke/MethodHandle"))
+            VerificationType::object("java/lang/invoke/MethodHandle")
         );
 
         handle_ldc(&mut frame, &class_file, method_type).unwrap();
         assert_eq!(
             frame.pop().unwrap(),
-            VerificationType::Object(JavaString::from("java/lang/invoke/MethodType"))
+            VerificationType::object("java/lang/invoke/MethodType")
         );
 
         handle_ldc(&mut frame, &class_file, dynamic).unwrap();

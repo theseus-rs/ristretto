@@ -20,11 +20,277 @@
 //!
 //! - [JVMS §4.10.1.2 - Verification Type System](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.10.1.2)
 
+use std::borrow::Borrow;
 use std::fmt::Display;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
 
+use crate::field_type::{ParsedBase, ParsedField};
 use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
-use crate::{BaseType, FieldType, JavaString};
+use crate::{BaseType, FieldType, JavaStr, JavaString};
+
+fn static_java_str(
+    cell: &'static OnceLock<&'static JavaStr>,
+    literal: &'static str,
+) -> &'static JavaStr {
+    cell.get_or_init(|| {
+        #[expect(
+            clippy::expect_used,
+            reason = "compile-time ASCII JVM internal class name is always valid MUTF-8"
+        )]
+        JavaStr::try_from_str(literal).expect("valid ASCII MUTF-8 class name")
+    })
+}
+
+/// Cheaply-cloneable JVM internal class name stored in [`VerificationType::Object`].
+///
+/// Well-known JVM types (`java/lang/Object`, `java/lang/String`, `java/lang/Throwable`, etc.)
+/// use zero-cost `'static` slices; other class names share an `Arc<JavaString>` so `aload`,
+/// `dup`, `Frame::clone`, and `Frame::merge` perform zero heap allocations.
+#[derive(Clone, Debug)]
+pub enum ClassName {
+    /// Static reference to a well-known JVM class name (zero allocation, zero refcount).
+    Static(&'static JavaStr),
+    /// Reference-counted owned class name (cheap `Arc::clone`, pointer-fast equality).
+    Shared(Arc<JavaString>),
+}
+
+impl ClassName {
+    /// Well-known `"java/lang/Object"`.
+    #[inline]
+    #[must_use]
+    pub fn object() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/lang/Object"))
+    }
+
+    /// Well-known `"java/lang/String"`.
+    #[inline]
+    #[must_use]
+    pub fn string() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/lang/String"))
+    }
+
+    /// Well-known `"java/lang/Class"`.
+    #[inline]
+    #[must_use]
+    pub fn class() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/lang/Class"))
+    }
+
+    /// Well-known `"java/lang/Throwable"`.
+    #[inline]
+    #[must_use]
+    pub fn throwable() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/lang/Throwable"))
+    }
+
+    /// Well-known `"java/lang/Cloneable"`.
+    #[inline]
+    #[must_use]
+    pub fn cloneable() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/lang/Cloneable"))
+    }
+
+    /// Well-known `"java/io/Serializable"`.
+    #[inline]
+    #[must_use]
+    pub fn serializable() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/io/Serializable"))
+    }
+
+    /// Well-known `"java/lang/invoke/MethodHandle"`.
+    #[inline]
+    #[must_use]
+    pub fn method_handle() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/lang/invoke/MethodHandle"))
+    }
+
+    /// Well-known `"java/lang/invoke/MethodType"`.
+    #[inline]
+    #[must_use]
+    pub fn method_type() -> Self {
+        static CELL: OnceLock<&'static JavaStr> = OnceLock::new();
+        Self::Static(static_java_str(&CELL, "java/lang/invoke/MethodType"))
+    }
+
+    /// Check if `bytes` matches a well-known static class name without allocating.
+    #[inline]
+    fn match_static(bytes: &[u8]) -> Option<Self> {
+        if bytes.first().copied() != Some(b'j') {
+            return None;
+        }
+        match bytes {
+            b"java/lang/Object" => Some(Self::object()),
+            b"java/lang/String" => Some(Self::string()),
+            b"java/lang/Class" => Some(Self::class()),
+            b"java/lang/Throwable" => Some(Self::throwable()),
+            b"java/lang/Cloneable" => Some(Self::cloneable()),
+            b"java/io/Serializable" => Some(Self::serializable()),
+            b"java/lang/invoke/MethodHandle" => Some(Self::method_handle()),
+            b"java/lang/invoke/MethodType" => Some(Self::method_type()),
+            _ => None,
+        }
+    }
+
+    /// Construct from a borrowed [`JavaStr`], returning a zero-alloc static variant for
+    /// well-known JVM classes or reusing an entry from `cache`.
+    #[inline]
+    pub(crate) fn intern_or_static<'a>(
+        cache: &mut ahash::AHashMap<&'a JavaStr, Self>,
+        name: &'a JavaStr,
+    ) -> Self {
+        if let Some(static_name) = Self::match_static(name.as_bytes()) {
+            return static_name;
+        }
+        if let Some(existing) = cache.get(name) {
+            return existing.clone();
+        }
+        let shared = Self::Shared(Arc::new(name.to_owned()));
+        cache.insert(name, shared.clone());
+        shared
+    }
+
+    /// Construct from a borrowed [`JavaStr`], returning a zero-alloc static variant for
+    /// well-known JVM classes.
+    #[inline]
+    #[must_use]
+    pub fn from_java_str(name: &JavaStr) -> Self {
+        Self::match_static(name.as_bytes())
+            .unwrap_or_else(|| Self::Shared(Arc::new(name.to_owned())))
+    }
+
+    /// Construct from an owned [`JavaString`], reusing static singletons for well-known classes.
+    #[inline]
+    #[must_use]
+    pub fn from_java_string(name: JavaString) -> Self {
+        Self::match_static(name.as_bytes()).unwrap_or_else(|| Self::Shared(Arc::new(name)))
+    }
+
+    /// Borrow as a [`JavaStr`].
+    #[inline]
+    #[must_use]
+    pub fn as_java_str(&self) -> &JavaStr {
+        match self {
+            Self::Static(s) => s,
+            Self::Shared(s) => s.as_java_str(),
+        }
+    }
+}
+
+impl Deref for ClassName {
+    type Target = JavaStr;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_java_str()
+    }
+}
+
+impl AsRef<JavaStr> for ClassName {
+    #[inline]
+    fn as_ref(&self) -> &JavaStr {
+        self.as_java_str()
+    }
+}
+
+impl Borrow<JavaStr> for ClassName {
+    #[inline]
+    fn borrow(&self) -> &JavaStr {
+        self.as_java_str()
+    }
+}
+
+impl PartialEq for ClassName {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Static(a), Self::Static(b)) if std::ptr::eq(*a, *b) => true,
+            (Self::Shared(a), Self::Shared(b)) if Arc::ptr_eq(a, b) => true,
+            _ => self.as_java_str() == other.as_java_str(),
+        }
+    }
+}
+
+impl Eq for ClassName {}
+
+impl Hash for ClassName {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_java_str().hash(state);
+    }
+}
+
+impl Display for ClassName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self.as_java_str(), f)
+    }
+}
+
+impl PartialEq<str> for ClassName {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_java_str() == other
+    }
+}
+
+impl PartialEq<&str> for ClassName {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_java_str() == *other
+    }
+}
+
+impl PartialEq<JavaStr> for ClassName {
+    #[inline]
+    fn eq(&self, other: &JavaStr) -> bool {
+        self.as_java_str() == other
+    }
+}
+
+impl PartialEq<&JavaStr> for ClassName {
+    #[inline]
+    fn eq(&self, other: &&JavaStr) -> bool {
+        self.as_java_str() == *other
+    }
+}
+
+impl PartialEq<JavaString> for ClassName {
+    #[inline]
+    fn eq(&self, other: &JavaString) -> bool {
+        self.as_java_str() == other.as_java_str()
+    }
+}
+
+impl From<JavaString> for ClassName {
+    #[inline]
+    fn from(value: JavaString) -> Self {
+        Self::from_java_string(value)
+    }
+}
+
+impl From<&JavaStr> for ClassName {
+    #[inline]
+    fn from(value: &JavaStr) -> Self {
+        Self::from_java_str(value)
+    }
+}
+
+impl From<&str> for ClassName {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self::match_static(value.as_bytes())
+            .unwrap_or_else(|| Self::Shared(Arc::new(JavaString::from(value))))
+    }
+}
 
 /// Represents the verification types used in the JVM bytecode verification process.
 ///
@@ -113,58 +379,96 @@ pub enum VerificationType {
     ///
     /// Contains the internal class name (e.g., "java/lang/String").
     /// For arrays represented as Object, the name is the array descriptor.
-    Object(JavaString),
+    Object(ClassName),
 
-    /// Array reference type with explicit component type.
+    /// Array reference type with explicit component type (reference-counted for cheap cloning).
     ///
     /// This provides proper array type checking including:
     /// - Covariance: `String[]` is a subtype of `Object[]`
     /// - Common interfaces: All arrays implement `Cloneable` and `Serializable`
     /// - Primitive arrays: `int[]`, `byte[]`, etc.
-    Array(Box<Self>),
+    Array(Arc<Self>),
 }
 
 impl VerificationType {
+    /// Creates an object verification type from any name convertible to [`ClassName`].
+    #[inline]
+    #[must_use]
+    pub fn object(name: impl Into<ClassName>) -> Self {
+        Self::Object(name.into())
+    }
+
+    /// Creates a 1-D primitive array verification type using a pre-allocated singleton `Arc`.
+    #[inline]
+    #[must_use]
+    pub fn primitive_array(component: Self) -> Self {
+        static BOOL_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        static BYTE_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        static CHAR_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        static SHORT_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        static INT_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        static FLOAT_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        static LONG_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        static DOUBLE_ARR: OnceLock<Arc<VerificationType>> = OnceLock::new();
+        match component {
+            Self::Boolean => {
+                Self::Array(Arc::clone(BOOL_ARR.get_or_init(|| Arc::new(Self::Boolean))))
+            }
+            Self::Byte => Self::Array(Arc::clone(BYTE_ARR.get_or_init(|| Arc::new(Self::Byte)))),
+            Self::Char => Self::Array(Arc::clone(CHAR_ARR.get_or_init(|| Arc::new(Self::Char)))),
+            Self::Short => Self::Array(Arc::clone(SHORT_ARR.get_or_init(|| Arc::new(Self::Short)))),
+            Self::Integer => {
+                Self::Array(Arc::clone(INT_ARR.get_or_init(|| Arc::new(Self::Integer))))
+            }
+            Self::Float => Self::Array(Arc::clone(FLOAT_ARR.get_or_init(|| Arc::new(Self::Float)))),
+            Self::Long => Self::Array(Arc::clone(LONG_ARR.get_or_init(|| Arc::new(Self::Long)))),
+            Self::Double => Self::Array(Arc::clone(
+                DOUBLE_ARR.get_or_init(|| Arc::new(Self::Double)),
+            )),
+            other => Self::Array(Arc::new(other)),
+        }
+    }
+
     /// Creates the `java/lang/Object` type.
     #[inline]
     #[must_use]
     pub fn java_lang_object() -> Self {
-        Self::Object(JavaString::from("java/lang/Object"))
+        Self::Object(ClassName::object())
     }
 
     /// Creates the `java/lang/String` type.
     #[inline]
     #[must_use]
     pub fn java_lang_string() -> Self {
-        Self::Object(JavaString::from("java/lang/String"))
+        Self::Object(ClassName::string())
     }
 
     /// Creates the `java/lang/Class` type.
     #[inline]
     #[must_use]
     pub fn java_lang_class() -> Self {
-        Self::Object(JavaString::from("java/lang/Class"))
+        Self::Object(ClassName::class())
     }
 
     /// Creates the `java/lang/Throwable` type.
     #[inline]
     #[must_use]
     pub fn java_lang_throwable() -> Self {
-        Self::Object(JavaString::from("java/lang/Throwable"))
+        Self::Object(ClassName::throwable())
     }
 
     /// Creates the `java/lang/Cloneable` type.
     #[inline]
     #[must_use]
     pub fn java_lang_cloneable() -> Self {
-        Self::Object(JavaString::from("java/lang/Cloneable"))
+        Self::Object(ClassName::cloneable())
     }
 
     /// Creates the `java/io/Serializable` type.
     #[inline]
     #[must_use]
     pub fn java_io_serializable() -> Self {
-        Self::Object(JavaString::from("java/io/Serializable"))
+        Self::Object(ClassName::serializable())
     }
 
     /// Returns `true` if this is a category 1 type (takes one slot).
@@ -277,7 +581,59 @@ impl VerificationType {
     /// Creates an array type with this type as the component.
     #[must_use]
     pub fn make_array(self) -> Self {
-        Self::Array(Box::new(self))
+        Self::primitive_array(self)
+    }
+
+    /// Converts a borrowed [`ParsedField`] directly to a [`VerificationType`] using `intern`
+    /// for object class names (avoiding intermediate [`FieldType`] allocations).
+    pub(crate) fn from_parsed_field_with<'a>(
+        field: ParsedField<'a>,
+        intern: &mut impl FnMut(&'a JavaStr) -> ClassName,
+    ) -> Result<Self> {
+        let mut vtype = match field.base {
+            ParsedBase::Primitive(base) => {
+                if field.dimensions > 0 {
+                    match base {
+                        BaseType::Boolean => Self::Boolean,
+                        BaseType::Byte => Self::Byte,
+                        BaseType::Char => Self::Char,
+                        BaseType::Short => Self::Short,
+                        BaseType::Int => Self::Integer,
+                        BaseType::Float => Self::Float,
+                        BaseType::Long => Self::Long,
+                        BaseType::Double => Self::Double,
+                    }
+                } else {
+                    match base {
+                        BaseType::Boolean
+                        | BaseType::Byte
+                        | BaseType::Short
+                        | BaseType::Char
+                        | BaseType::Int => Self::Integer,
+                        BaseType::Float => Self::Float,
+                        BaseType::Long => Self::Long,
+                        BaseType::Double => Self::Double,
+                    }
+                }
+            }
+            ParsedBase::Object(bytes) => {
+                let class_str = JavaStr::from_mutf8(bytes)
+                    .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+                Self::Object(intern(class_str))
+            }
+        };
+        if field.dimensions > 0 {
+            vtype = Self::primitive_array(vtype);
+            for _ in 1..field.dimensions {
+                vtype = Self::Array(Arc::new(vtype));
+            }
+        }
+        Ok(vtype)
+    }
+
+    /// Converts a borrowed [`ParsedField`] directly to a [`VerificationType`].
+    pub(crate) fn from_parsed_field(field: ParsedField<'_>) -> Result<Self> {
+        Self::from_parsed_field_with(field, &mut ClassName::from_java_str)
     }
 
     /// Converts a `FieldType` to a `VerificationType`.
@@ -306,14 +662,14 @@ impl VerificationType {
                 BaseType::Long => Self::Long,
                 BaseType::Double => Self::Double,
             },
-            FieldType::Object(class_name) => Self::Object(class_name.clone()),
-            FieldType::Array(component) => Self::Array(Box::new(match component.as_ref() {
+            FieldType::Object(class_name) => Self::Object(ClassName::from_java_str(class_name)),
+            FieldType::Array(component) => Self::primitive_array(match component.as_ref() {
                 FieldType::Base(BaseType::Boolean) => Self::Boolean,
                 FieldType::Base(BaseType::Byte) => Self::Byte,
                 FieldType::Base(BaseType::Char) => Self::Char,
                 FieldType::Base(BaseType::Short) => Self::Short,
                 other => Self::from_field_type(other),
-            })),
+            }),
         }
     }
 
@@ -373,6 +729,107 @@ impl VerificationType {
         }
     }
 
+    /// Zero-allocation assignability check against a target class internal name (non-array).
+    ///
+    /// Equivalent to `self.is_assignable_to(&VerificationType::object(target_class), context)`
+    /// without allocating a temporary [`VerificationType::Object`].
+    ///
+    /// # Arguments
+    ///
+    /// * `target_class` - The internal name of the target class (e.g., `java/lang/Object`)
+    /// * `context` - The verification context for class hierarchy checks
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the class hierarchy cannot be resolved.
+    pub fn is_assignable_to_class<C: VerificationContext>(
+        &self,
+        target_class: &JavaStr,
+        context: &C,
+    ) -> Result<bool> {
+        match self {
+            Self::Null => Ok(true),
+            Self::Object(source) => {
+                if source.as_java_str() == target_class {
+                    return Ok(true);
+                }
+                context.is_assignable(target_class, source.as_java_str())
+            }
+            Self::Array(_) => Ok(target_class == "java/lang/Object"
+                || target_class == "java/lang/Cloneable"
+                || target_class == "java/io/Serializable"),
+            _ => Ok(false),
+        }
+    }
+
+    /// Zero-allocation assignability check against a borrowed [`ParsedField`] descriptor.
+    ///
+    /// Equivalent to `self.is_assignable_to(&VerificationType::from_parsed_field(target)?, context)`
+    /// without allocating any `JavaString` or `Arc` for object/array parameter or field descriptors.
+    pub(crate) fn is_assignable_to_parsed_field<C: VerificationContext>(
+        &self,
+        target: ParsedField<'_>,
+        context: &C,
+    ) -> Result<bool> {
+        if target.dimensions == 0 {
+            return match target.base {
+                ParsedBase::Primitive(base) => Ok(match base {
+                    BaseType::Boolean
+                    | BaseType::Byte
+                    | BaseType::Short
+                    | BaseType::Char
+                    | BaseType::Int => *self == Self::Integer,
+                    BaseType::Float => *self == Self::Float,
+                    BaseType::Long => *self == Self::Long,
+                    BaseType::Double => *self == Self::Double,
+                }),
+                ParsedBase::Object(bytes) => {
+                    let target_class = JavaStr::from_mutf8(bytes)
+                        .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+                    self.is_assignable_to_class(target_class, context)
+                }
+            };
+        }
+        // Target is an array of `target.dimensions >= 1` dimensions.
+        match self {
+            Self::Null => Ok(true),
+            Self::Array(source_comp) => {
+                let mut cur = source_comp.as_ref();
+                for _ in 1..target.dimensions {
+                    match cur {
+                        Self::Array(inner) => cur = inner.as_ref(),
+                        Self::Null => return Ok(true),
+                        _ => return Ok(false),
+                    }
+                }
+                match target.base {
+                    ParsedBase::Primitive(base) => {
+                        let expected = match base {
+                            BaseType::Boolean => Self::Boolean,
+                            BaseType::Byte => Self::Byte,
+                            BaseType::Char => Self::Char,
+                            BaseType::Short => Self::Short,
+                            BaseType::Int => Self::Integer,
+                            BaseType::Float => Self::Float,
+                            BaseType::Long => Self::Long,
+                            BaseType::Double => Self::Double,
+                        };
+                        Ok(*cur == expected)
+                    }
+                    ParsedBase::Object(bytes) => {
+                        if cur.is_primitive() {
+                            return Ok(false);
+                        }
+                        let target_class = JavaStr::from_mutf8(bytes)
+                            .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+                        cur.is_assignable_to_class(target_class, context)
+                    }
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Checks if this type is assignable to the target type.
     ///
     /// Implements the type assignability rules from [JVMS §4.10.1.2](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.10.1.2).
@@ -416,7 +873,9 @@ impl VerificationType {
             (Self::Null, target) => Ok(target.is_initialized_reference()),
 
             // Object-to-Object assignability
-            (Self::Object(source), Self::Object(target)) => context.is_assignable(target, source),
+            (Self::Object(source), Self::Object(target)) => {
+                context.is_assignable(target.as_java_str(), source.as_java_str())
+            }
 
             // Array-to-Object assignability
             (Self::Array(_), Self::Object(target)) => {
@@ -490,8 +949,8 @@ impl VerificationType {
 
             // Object-to-Object merge: find common superclass
             (Self::Object(c1), Self::Object(c2)) => {
-                let common = context.common_superclass(c1, c2)?;
-                Ok(Self::Object(common))
+                let common = context.common_superclass(c1.as_java_str(), c2.as_java_str())?;
+                Ok(Self::Object(ClassName::from_java_string(common)))
             }
 
             // Array-to-Object merge
@@ -519,7 +978,7 @@ impl VerificationType {
                 } else {
                     // Reference arrays: merge component types
                     let merged_comp = comp1.merge(comp2, context)?;
-                    Ok(Self::Array(Box::new(merged_comp)))
+                    Ok(Self::Array(Arc::new(merged_comp)))
                 }
             }
 
@@ -639,7 +1098,7 @@ mod tests {
     fn test_is_reference() {
         assert!(VerificationType::Null.is_reference());
         assert!(VerificationType::java_lang_object().is_reference());
-        assert!(VerificationType::Array(Box::new(VerificationType::Integer)).is_reference());
+        assert!(VerificationType::Array(Arc::new(VerificationType::Integer)).is_reference());
         assert!(VerificationType::UninitializedThis.is_reference());
         assert!(VerificationType::Uninitialized(0).is_reference());
         assert!(!VerificationType::Integer.is_reference());
@@ -673,7 +1132,7 @@ mod tests {
             VerificationType::from_field_type(&FieldType::Object(JavaString::from(
                 "java/lang/String"
             ))),
-            VerificationType::Object(JavaString::from("java/lang/String"))
+            VerificationType::object("java/lang/String")
         );
     }
 
@@ -713,7 +1172,7 @@ mod tests {
         assert!(
             VerificationType::Null
                 .is_assignable_to(
-                    &VerificationType::Array(Box::new(VerificationType::Integer)),
+                    &VerificationType::Array(Arc::new(VerificationType::Integer)),
                     &ctx
                 )
                 .unwrap()
@@ -728,7 +1187,7 @@ mod tests {
     #[test]
     fn test_array_to_object_assignability() {
         let ctx = MockContext;
-        let int_array = VerificationType::Array(Box::new(VerificationType::Integer));
+        let int_array = VerificationType::Array(Arc::new(VerificationType::Integer));
 
         assert!(
             int_array
@@ -806,11 +1265,11 @@ mod tests {
             "uninitialized(7)"
         );
         assert_eq!(
-            VerificationType::Object(JavaString::from("java/lang/String")).to_string(),
+            VerificationType::object("java/lang/String").to_string(),
             "java/lang/String"
         );
         assert_eq!(
-            VerificationType::Array(Box::new(VerificationType::Integer)).to_string(),
+            VerificationType::Array(Arc::new(VerificationType::Integer)).to_string(),
             "int[]"
         );
     }
@@ -819,15 +1278,15 @@ mod tests {
     fn test_constructors_predicates_and_descriptors() {
         assert_eq!(
             VerificationType::java_lang_string(),
-            VerificationType::Object(JavaString::from("java/lang/String"))
+            VerificationType::object("java/lang/String")
         );
         assert_eq!(
             VerificationType::java_lang_class(),
-            VerificationType::Object(JavaString::from("java/lang/Class"))
+            VerificationType::object("java/lang/Class")
         );
         assert_eq!(
             VerificationType::java_lang_throwable(),
-            VerificationType::Object(JavaString::from("java/lang/Throwable"))
+            VerificationType::object("java/lang/Throwable")
         );
 
         assert!(VerificationType::Null.is_initialized_reference());
@@ -892,7 +1351,7 @@ mod tests {
             VerificationType::from_field_type(&FieldType::Array(Box::new(FieldType::Base(
                 BaseType::Int
             )))),
-            VerificationType::Array(Box::new(VerificationType::Integer))
+            VerificationType::Array(Arc::new(VerificationType::Integer))
         );
 
         for (code, expected) in [
@@ -1008,12 +1467,12 @@ mod tests {
                 .merge(&VerificationType::java_lang_object(), &ctx)
                 .unwrap()
         );
-        let error_object = VerificationType::Object(JavaString::from("error"));
-        let other_object = VerificationType::Object(JavaString::from("other"));
+        let error_object = VerificationType::object("error");
+        let other_object = VerificationType::object("other");
         assert!(error_object.merge(&other_object, &ctx).is_err());
         let handler_ctx = test_utils::MockContext::PERMISSIVE;
-        let handler_error_object = VerificationType::Object(JavaString::from("error"));
-        let handler_other_object = VerificationType::Object(JavaString::from("other"));
+        let handler_error_object = VerificationType::object("error");
+        let handler_other_object = VerificationType::object("other");
         assert!(
             handler_error_object
                 .merge(&handler_other_object, &handler_ctx)
@@ -1031,10 +1490,10 @@ mod tests {
     fn test_merge_array_cases() {
         let ctx = MockContext;
         let handler_ctx = test_utils::MockContext::PERMISSIVE;
-        let error_object = VerificationType::Object(JavaString::from("error"));
-        let other_object = VerificationType::Object(JavaString::from("other"));
-        let handler_error_object = VerificationType::Object(JavaString::from("error"));
-        let handler_other_object = VerificationType::Object(JavaString::from("other"));
+        let error_object = VerificationType::object("error");
+        let other_object = VerificationType::object("other");
+        let handler_error_object = VerificationType::object("error");
+        let handler_other_object = VerificationType::object("other");
 
         assert_eq!(
             VerificationType::java_lang_cloneable(),

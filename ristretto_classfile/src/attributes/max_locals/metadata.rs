@@ -25,7 +25,8 @@ pub(super) fn max_locals(
                 Attribute::LocalVariableTable { variables, .. } => {
                     for variable in variables {
                         let descriptor = constant_pool.try_get_utf8(variable.descriptor_index)?;
-                        let width = FieldType::parse_java_str(descriptor)?.slot_count();
+                        let width =
+                            FieldType::parse_field_descriptor_borrowed(descriptor)?.slot_count();
                         let count = u16::try_from(u32::from(variable.index) + u32::from(width))?;
                         maximum = maximum.max(count);
                     }

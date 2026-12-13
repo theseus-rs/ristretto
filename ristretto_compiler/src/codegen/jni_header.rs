@@ -1,0 +1,333 @@
+//! JNI C/C++ header generation (`javac -h <dir>`), mirroring `OpenJDK` `JNIWriter`.
+
+use crate::FileId;
+use crate::ast::PrimitiveKind;
+use crate::error::{Error, Result};
+use crate::intern::Symbol;
+use crate::sema::const_eval::ConstValue;
+use crate::sema::env::{ClassSymbol, MethodSymbol, SymbolTable};
+use crate::types::Type;
+use crate::types::hierarchy::is_erased_subtype;
+use ahash::{AHashMap, AHashSet};
+use std::fmt::Write as _;
+use std::path::Path;
+
+const ACC_NATIVE: u16 = 0x0100;
+
+/// Emit JNI `.h` header files into `out_dir` for every source class in `symbols` that declares at
+/// least one `native` method or `@java.lang.annotation.Native` compile-time constant field.
+///
+/// # Errors
+///
+/// Returns [`Error::CompilationFailed`] on a header name collision or [`Error::Io`]
+/// if creating `out_dir` or writing a header file fails.
+pub fn emit_jni_headers(out_dir: &Path, symbols: &SymbolTable) -> Result<()> {
+    emit_jni_headers_filtered(out_dir, symbols, None)
+}
+
+pub(crate) fn emit_jni_headers_filtered(
+    out_dir: &Path,
+    symbols: &SymbolTable,
+    skip_ids: Option<&AHashSet<FileId>>,
+) -> Result<()> {
+    // All modules share one header directory. Resolve collisions before writing any file.
+    let mut headers = std::collections::BTreeMap::new();
+    let root = symbols.module_scopes.is_empty().then_some(symbols);
+    for table in root.into_iter().chain(symbols.module_scopes.values()) {
+        for cls in &table.class_arena {
+            if !cls.is_source
+                || skip_ids.is_some_and(|ids| ids.contains(&cls.file_id))
+                || !needs_jni_header(cls)
+            {
+                continue;
+            }
+            let stem = jni_header_stem(cls.internal_name.as_str());
+            if let Some((previous, _)) = headers.insert(stem, (cls, table)) {
+                let first = previous.internal_name.replace('/', ".");
+                let second = cls.internal_name.replace('/', ".");
+                let stem = jni_header_stem(cls.internal_name.as_str());
+                return Err(Error::CompilationFailed {
+                    error_count: 1,
+                    rendered: format!(
+                        "error: native header file collision between {first} and {second} (both generate {stem}.h)\n1 error\n"
+                    ),
+                });
+            }
+        }
+    }
+    if headers.is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(out_dir).map_err(|e| Error::io(Some(out_dir.to_path_buf()), e))?;
+    for (stem, (cls, table)) in headers {
+        let dst = out_dir.join(format!("{stem}.h"));
+        let content = render_jni_header(cls, table);
+        std::fs::write(&dst, content).map_err(|e| Error::io(Some(dst), e))?;
+    }
+    Ok(())
+}
+
+fn needs_jni_header(cls: &ClassSymbol) -> bool {
+    let has_native_method = cls
+        .methods
+        .iter()
+        .any(|m| (m.access_flags & ACC_NATIVE) != 0);
+    if has_native_method {
+        return true;
+    }
+    cls.fields.iter().any(|f| {
+        f.is_static() && f.is_final() && f.has_native_annotation && f.const_value.is_some()
+    })
+}
+
+fn jni_header_stem(internal_name: &str) -> String {
+    internal_name.replace(['/', '$'], "_")
+}
+
+fn push_jni_cpp_ident(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                let _ = write!(out, "_0{:04x}", *unit);
+            }
+        }
+    }
+}
+
+fn jni_cpp_class_name(cls: &ClassSymbol, symbols: &SymbolTable) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur_name = cls.internal_name;
+    let mut cur_enc = cls.enclosing_class;
+    loop {
+        if let Some(enc_sym) = cur_enc
+            && let Some(suffix) = cur_name
+                .as_str()
+                .strip_prefix(enc_sym.as_str())
+                .and_then(|rest| rest.strip_prefix('$'))
+            && let Some(enc_cls) = symbols.get_class_sym(enc_sym)
+        {
+            parts.push(suffix);
+            cur_name = enc_cls.internal_name;
+            cur_enc = enc_cls.enclosing_class;
+        } else {
+            for seg in cur_name.as_str().rsplit('/') {
+                parts.push(seg);
+            }
+            break;
+        }
+    }
+    let mut out = String::with_capacity(cls.internal_name.len() + 8);
+    for (idx, part) in parts.iter().rev().enumerate() {
+        if idx > 0 {
+            out.push('_');
+        }
+        push_jni_cpp_ident(&mut out, part);
+    }
+    out
+}
+
+fn render_jni_header(cls: &ClassSymbol, symbols: &SymbolTable) -> String {
+    let class_internal = cls.internal_name.as_str();
+    let cname_cpp = jni_cpp_class_name(cls, symbols);
+    let guard_name = format!("_Included_{cname_cpp}");
+
+    let mut out = String::with_capacity(512);
+    out.push_str("/* DO NOT EDIT THIS FILE - it is machine generated */\n");
+    out.push_str("#include <jni.h>\n");
+    let _ = writeln!(out, "/* Header for class {cname_cpp} */\n");
+    let _ = writeln!(out, "#ifndef {guard_name}");
+    let _ = writeln!(out, "#define {guard_name}");
+    out.push_str("#ifdef __cplusplus\n");
+    out.push_str("extern \"C\" {\n");
+    out.push_str("#endif\n");
+
+    // JNIWriter visits superclasses first so a hiding constant replaces the earlier macro.
+    let mut parents = Vec::new();
+    let mut seen = AHashSet::default();
+    seen.insert(cls.internal_name);
+    let mut parent = cls.super_class.as_ref().map(Type::internal_symbol);
+    while let Some(name) = parent
+        && seen.insert(name)
+        && let Some(base) = symbols.get_class_sym(name)
+    {
+        parent = base.super_class.as_ref().map(Type::internal_symbol);
+        parents.push(base);
+    }
+    for f in parents
+        .iter()
+        .rev()
+        .flat_map(|base| &base.fields)
+        .chain(&cls.fields)
+    {
+        if f.is_static()
+            && f.is_final()
+            && let Some(cv) = &f.const_value
+            && let Some(c_lit) = format_jni_constant(cv)
+        {
+            let mut macro_name = String::with_capacity(cname_cpp.len() + 1 + f.name.len());
+            macro_name.push_str(&cname_cpp);
+            macro_name.push('_');
+            push_jni_cpp_ident(&mut macro_name, f.name.as_str());
+            let _ = writeln!(out, "#undef {macro_name}");
+            let _ = writeln!(out, "#define {macro_name} {c_lit}");
+        }
+    }
+
+    // Count native method overloads per name to decide whether to append `__<signature>`.
+    let mut native_counts: AHashMap<Symbol, usize> = AHashMap::new();
+    for m in &cls.methods {
+        if (m.access_flags & ACC_NATIVE) != 0 {
+            *native_counts.entry(m.name).or_insert(0) += 1;
+        }
+    }
+
+    for m in &cls.methods {
+        if (m.access_flags & ACC_NATIVE) == 0 {
+            continue;
+        }
+        let overloaded = native_counts.get(&m.name).copied().unwrap_or(0) > 1;
+        emit_native_method(&mut out, class_internal, &cname_cpp, m, overloaded, symbols);
+    }
+
+    out.push_str("#ifdef __cplusplus\n");
+    out.push_str("}\n");
+    out.push_str("#endif\n");
+    out.push_str("#endif\n");
+    out
+}
+
+fn emit_native_method(
+    out: &mut String,
+    class_internal: &str,
+    class_display: &str,
+    m: &MethodSymbol,
+    overloaded: bool,
+    symbols: &SymbolTable,
+) {
+    let ret_c = jni_c_type(&m.return_type, symbols);
+    let mut fn_name = format!(
+        "Java_{}_{}",
+        jni_mangle(class_internal),
+        jni_mangle(m.name.as_str())
+    );
+    if overloaded {
+        let param_desc = m
+            .descriptor
+            .as_str()
+            .strip_prefix('(')
+            .and_then(|s| s.split(')').next())
+            .unwrap_or("");
+        fn_name.push_str("__");
+        fn_name.push_str(&jni_mangle(param_desc));
+    }
+
+    let _ = writeln!(out, "/*");
+    let _ = writeln!(out, " * Class:     {class_display}");
+    let _ = writeln!(out, " * Method:    {}", m.name);
+    let _ = writeln!(out, " * Signature: {}", m.descriptor);
+    let _ = writeln!(out, " */");
+    let _ = writeln!(out, "JNIEXPORT {ret_c} JNICALL {fn_name}");
+    out.push_str("  (JNIEnv *, ");
+    out.push_str(if m.is_static() { "jclass" } else { "jobject" });
+    for p in &m.params {
+        out.push_str(", ");
+        out.push_str(jni_c_type(p, symbols));
+    }
+    out.push_str(");\n\n");
+}
+
+fn nonfinite(v: f64, suffix: &str) -> String {
+    let numerator = if v.is_nan() {
+        "0.0"
+    } else if v.is_sign_negative() {
+        "-1.0"
+    } else {
+        "1.0"
+    };
+    format!("({numerator}{suffix}/0.0{suffix})")
+}
+
+fn format_jni_constant(cv: &ConstValue) -> Option<String> {
+    match cv {
+        ConstValue::Bool(b) => Some(if *b { "1L" } else { "0L" }.to_string()),
+        ConstValue::Byte(v) => Some(format!("{v}L")),
+        ConstValue::Short(v) => Some(format!("{v}L")),
+        ConstValue::Char(v) => Some(format!("{v}L")),
+        ConstValue::Int(i32::MIN) => Some("(-2147483647L - 1)".to_string()),
+        ConstValue::Int(v) => Some(format!("{v}L")),
+        ConstValue::Long(i64::MIN) => Some("(-9223372036854775807LL - 1)".to_string()),
+        ConstValue::Long(v) => Some(format!("{v}LL")),
+        ConstValue::Float(v) if v.is_finite() => Some(format!("{v:?}f")),
+        ConstValue::Double(v) if v.is_finite() => Some(format!("{v:?}")),
+        ConstValue::Float(v) => Some(nonfinite(f64::from(*v), "f")),
+        ConstValue::Double(v) => Some(nonfinite(*v, "")),
+        ConstValue::String(_) => None,
+    }
+}
+
+fn jni_c_type(ty: &Type, symbols: &SymbolTable) -> &'static str {
+    match ty {
+        Type::Void => "void",
+        Type::Primitive(p) => match p {
+            PrimitiveKind::Boolean => "jboolean",
+            PrimitiveKind::Byte => "jbyte",
+            PrimitiveKind::Char => "jchar",
+            PrimitiveKind::Short => "jshort",
+            PrimitiveKind::Int => "jint",
+            PrimitiveKind::Long => "jlong",
+            PrimitiveKind::Float => "jfloat",
+            PrimitiveKind::Double => "jdouble",
+        },
+        Type::Array(elem) => match elem.as_ref() {
+            Type::Primitive(PrimitiveKind::Boolean) => "jbooleanArray",
+            Type::Primitive(PrimitiveKind::Byte) => "jbyteArray",
+            Type::Primitive(PrimitiveKind::Char) => "jcharArray",
+            Type::Primitive(PrimitiveKind::Short) => "jshortArray",
+            Type::Primitive(PrimitiveKind::Int) => "jintArray",
+            Type::Primitive(PrimitiveKind::Long) => "jlongArray",
+            Type::Primitive(PrimitiveKind::Float) => "jfloatArray",
+            Type::Primitive(PrimitiveKind::Double) => "jdoubleArray",
+            _ => "jobjectArray",
+        },
+        Type::Class(ct) => {
+            if ct.internal_name == Symbol::STRING {
+                "jstring"
+            } else if ct.internal_name == Symbol::CLASS {
+                "jclass"
+            } else if ct.internal_name == Symbol::THROWABLE
+                || is_erased_subtype(symbols, ct.internal_name, Symbol::THROWABLE)
+            {
+                "jthrowable"
+            } else {
+                "jobject"
+            }
+        }
+        Type::TypeVar(tv) => jni_c_type(&tv.upper_bound, symbols),
+        Type::Intersection(bounds) => bounds.first().map_or("jobject", |b| jni_c_type(b, symbols)),
+        _ => "jobject",
+    }
+}
+
+/// Apply JNI Specification §2 name mangling.
+fn jni_mangle(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '/' => out.push('_'),
+            '_' => out.push_str("_1"),
+            ';' => out.push_str("_2"),
+            '[' => out.push_str("_3"),
+            c if c.is_ascii_alphanumeric() => out.push(c),
+            other => {
+                let mut buf = [0u16; 2];
+                for unit in other.encode_utf16(&mut buf) {
+                    let _ = write!(out, "_0{:04x}", *unit);
+                }
+            }
+        }
+    }
+    out
+}

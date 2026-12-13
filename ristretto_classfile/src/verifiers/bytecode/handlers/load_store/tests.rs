@@ -6,6 +6,7 @@ use crate::attributes::Instruction;
 use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::handlers::test_utils::MockContext;
 use crate::verifiers::bytecode::type_system::VerificationType;
+use std::sync::Arc;
 
 mod array;
 
@@ -393,7 +394,7 @@ fn test_dispatch_iaload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -406,7 +407,7 @@ fn test_dispatch_laload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -419,7 +420,7 @@ fn test_dispatch_faload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -432,7 +433,7 @@ fn test_dispatch_daload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Double)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Double)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -445,7 +446,7 @@ fn test_dispatch_aaload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(
+        .push(VerificationType::Array(Arc::new(
             VerificationType::java_lang_object(),
         )))
         .unwrap();
@@ -460,7 +461,7 @@ fn test_dispatch_baload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Byte)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Byte)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -473,7 +474,7 @@ fn test_dispatch_caload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Char)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Char)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -486,7 +487,7 @@ fn test_dispatch_saload() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Short)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Short)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -499,7 +500,7 @@ fn test_dispatch_iastore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -513,7 +514,7 @@ fn test_dispatch_lastore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push_category2(VerificationType::Long).unwrap();
@@ -527,7 +528,7 @@ fn test_dispatch_fastore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Float).unwrap();
@@ -541,7 +542,7 @@ fn test_dispatch_dastore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Double)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Double)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push_category2(VerificationType::Double).unwrap();
@@ -555,7 +556,7 @@ fn test_dispatch_aastore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(
+        .push(VerificationType::Array(Arc::new(
             VerificationType::java_lang_object(),
         )))
         .unwrap();
@@ -571,7 +572,7 @@ fn test_dispatch_bastore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Byte)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Byte)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -585,7 +586,7 @@ fn test_dispatch_castore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Char)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Char)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -599,7 +600,7 @@ fn test_dispatch_sastore() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Short)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Short)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();

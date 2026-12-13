@@ -202,14 +202,18 @@ Run the application with `cargo run`.
 
 ### Java Compiler (`javac`) CLI & Rust API
 
-The `javac` compiler is available as both a CLI and a reusable Rust library (`ristretto_javac`):
+The `javac` compiler is available as both a CLI and a reusable Rust library (`ristretto_javac`),
+powered by the pure-Rust Java 1.0–25 [`ristretto_compiler`](ristretto_compiler) engine by default
+(with optional classic or annotated diagnostics and automatic OpenJDK fallback for annotation
+processors, plugins, and `--enable-preview`):
 
 ```shell
 cargo install ristretto_javac
 javac -d classes HelloWorld.java
 ```
 
-Rust applications can also embed and reuse the compiler:
+Rust applications can embed and reuse `ristretto_javac` (or depend directly on
+[`ristretto_compiler`](ristretto_compiler) for zero-JVM compilation and incremental LSP analysis):
 
 ```rust
 use ristretto_javac::{Compiler, Result};
@@ -256,8 +260,11 @@ PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
   (Java 8, 11, 17, 21, and 25).
 - Flexible class loading from directories, JARs, JMODs, JImage files, in-memory buffers, and URLs.
 - Built-in support for reading, writing, and strictly verifying Java bytecode (`ristretto_classfile`).
+- Pure-Rust Java 1.0–25 compiler and incremental LSP analysis library targeting JVM bytecode with
+  classic or annotated diagnostics (`ristretto_compiler`).
 - JDK-compatible CLIs and reusable Rust libraries:
-    - `java` runtime (`ristretto_java`), `javac` compiler (`ristretto_javac`, file or in-memory),
+    - `java` runtime (`ristretto_java`), `javac` compiler (`ristretto_javac`, backed by
+      `ristretto_compiler` with optional OpenJDK fallback, file or in-memory),
       `javadoc` API docs (`ristretto_javadoc`), `javap` disassembler (`ristretto_javap`), and
       `jshell` REPL (`ristretto_jshell`).
     - `jdb` debugger (`ristretto_jdb`) with JDWP/JVMTI support, `jfr` Flight Recorder CLI

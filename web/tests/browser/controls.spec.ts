@@ -4,8 +4,11 @@ import { JAVA_8, JAVA_21, JAVA_25 } from '../../shared/protocol';
 test('Java 25 examples use compact main methods and preserve edited drafts', async ({ page }) => {
   await page.goto('./');
   const version = page.getByLabel('Java version');
+  const compiler = page.getByLabel('Compiler');
   const editor = page.getByRole('textbox', { name: 'Java source code' });
   await expect(version).toHaveValue(String(JAVA_25));
+  await expect(compiler).toHaveValue('ristretto');
+  await expect(compiler).toBeVisible();
   for (const example of ['hello', 'collections', 'records']) {
     await page.getByLabel('Start with').selectOption(example);
     await expect(editor).toContainText('void main()');
@@ -20,12 +23,17 @@ test('Java 25 examples use compact main methods and preserve edited drafts', asy
   await editor.fill(custom);
   await version.selectOption(String(JAVA_8));
   await expect(editor).toHaveText(custom);
+  await compiler.selectOption('openjdk');
   await page.getByLabel('Language').selectOption('kotlin');
+  await expect(compiler).toBeHidden();
   await page.getByLabel('Language').selectOption('java');
+  await expect(compiler).toBeVisible();
+  await expect(compiler).toHaveValue('openjdk');
   await expect(editor).toHaveText(custom);
   await version.selectOption(String(JAVA_25));
   await page.reload();
   await expect(version).toHaveValue(String(JAVA_25));
+  await expect(compiler).toHaveValue('openjdk');
   await expect(editor).toHaveText(custom);
 });
 
@@ -56,6 +64,99 @@ test('Cmd and Ctrl Enter run once without changing the source and reuse the warm
   await editor.press('Enter');
   await expect(editor.locator('.cm-line')).toHaveCount(2);
   expect(workers).toBe(1);
+});
+
+for (const failure of ['error', 'messageerror'] as const) {
+  test(`a reused Java worker recovers from ${failure}`, async ({ page }) => {
+    await page.addInitScript((failure) => {
+      // Simulate transport failure only on the second request to the same worker.
+      const seen = new WeakSet<Worker>();
+      Worker.prototype.postMessage = function (this: Worker, { request }) {
+        if (seen.has(this)) {
+          this.dispatchEvent(new Event(failure));
+          return;
+        }
+        seen.add(this);
+        this.dispatchEvent(new MessageEvent('message', { data: { id: request.id, type: 'done' } }));
+      };
+    }, failure);
+    await page.goto('./');
+    const compile = page.getByRole('button', { name: 'Compile', exact: true });
+    const status = page.locator('#status');
+    await compile.click();
+    await expect(status).toContainText('Compiled successfully', { timeout: 120_000 });
+    await compile.click();
+    await expect(status).toContainText('Runtime error');
+    await expect(compile).toBeEnabled();
+    await compile.click();
+    await expect(status).toContainText('Compiled successfully', { timeout: 120_000 });
+  });
+}
+
+test('renders ANSI colors for compiler diagnostics and runtime output', async ({ page }) => {
+  await page.addInitScript(() => {
+    Worker.prototype.postMessage = function (this: Worker, { request }) {
+      const emit = (data: Record<string, unknown>) =>
+        this.dispatchEvent(new MessageEvent('message', { data: { id: request.id, ...data } }));
+      if (request.action === 'compile') {
+        // Split an escape sequence across chunks to verify streaming ANSI parsing in the UI.
+        emit({ type: 'phase', phase: 'compiling' });
+        emit({ type: 'output', stream: 'stderr', text: '\x1b[1;' });
+        emit({
+          type: 'output',
+          stream: 'stderr',
+          text:
+            '31merror[J0200]\x1b[0m\x1b[1m: incompatible types\x1b[0m\n' +
+            ' \x1b[1;34m-->\x1b[0m Main.java:1:1\n' +
+            '  \x1b[1;34m=\x1b[0m \x1b[1;32mhelp\x1b[0m: change type\n',
+        });
+        emit({ type: 'error', message: 'Compilation failed', reported: true });
+      } else {
+        emit({ type: 'phase', phase: 'running' });
+        emit({
+          type: 'output',
+          stream: 'stdout',
+          text: '\x1b[1;32mok\x1b[0m \x1b[38;2;10;20;30mrgb\x1b[0m ',
+        });
+        emit({ type: 'output', stream: 'stderr', text: '\x1b[33mwarn\x1b[0m' });
+        emit({ type: 'done' });
+      }
+    };
+  });
+
+  await page.goto('./');
+  await page.getByRole('button', { name: 'Compile', exact: true }).click();
+  await expect(page.locator('#status')).toHaveAttribute('data-state', 'error', {
+    timeout: 120_000,
+  });
+  await expect(page.getByLabel('Console output')).toContainText('error[J0200]: incompatible types');
+  await expect(page.getByLabel('Console output')).not.toContainText('\x1b[');
+  await expect(page.locator('#output .stderr[data-ansi="true"]')).toBeVisible();
+  await expect(page.locator('#output .ansi-fg-red.ansi-bold')).toHaveText('error[J0200]');
+  await expect(page.locator('#output .ansi-fg-blue.ansi-bold').first()).toHaveText('-->');
+  await expect(page.locator('#output .ansi-fg-green.ansi-bold')).toHaveText('help');
+
+  const red = await page
+    .locator('#output .ansi-fg-red.ansi-bold')
+    .evaluate((el) => getComputedStyle(el).color);
+  const plainText = await page
+    .locator('#output .stderr[data-ansi="true"]')
+    .evaluate((el) => getComputedStyle(el).color);
+  expect(red).not.toBe(plainText);
+
+  await page.getByRole('button', { name: 'Run', exact: true }).click();
+  await expect(page.locator('#status')).toContainText('Finished successfully', {
+    timeout: 120_000,
+  });
+  await expect(page.getByLabel('Console output')).toHaveText('ok rgb warn');
+  await expect(page.locator('#output .stdout .ansi-fg-green.ansi-bold')).toHaveText('ok');
+  await expect(page.locator('#output .stdout span', { hasText: 'rgb' })).toHaveCSS(
+    'color',
+    'rgb(10, 20, 30)',
+  );
+  await expect(page.locator('#output .stderr[data-ansi="true"] .ansi-fg-yellow')).toHaveText(
+    'warn',
+  );
 });
 
 test('supports shareable URLs, embed mode, multi-file Java compilation, and bytecode disassembly', async ({

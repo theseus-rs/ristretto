@@ -4,11 +4,12 @@ use super::super::{
     handle_multianewarray, handle_new, handle_newarray, handle_putfield, handle_putstatic,
     parse_type_descriptor,
 };
+use crate::JavaStr;
 use crate::attributes::ArrayType;
 use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::handlers::test_utils::MockContext;
 use crate::verifiers::bytecode::type_system::VerificationType;
-use crate::{JavaStr, JavaString};
+use std::sync::Arc;
 
 #[test]
 fn test_handle_new_success() {
@@ -65,7 +66,7 @@ fn test_handle_newarray_int_success() {
 
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Integer))
+        VerificationType::Array(Arc::new(VerificationType::Integer))
     );
 }
 
@@ -78,7 +79,7 @@ fn test_handle_newarray_long_success() {
 
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Long))
+        VerificationType::Array(Arc::new(VerificationType::Long))
     );
 }
 
@@ -106,9 +107,7 @@ fn test_handle_anewarray_success() {
 
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Object(JavaString::from(
-            "java/lang/String",
-        ))))
+        VerificationType::Array(Arc::new(VerificationType::object("java/lang/String",)))
     );
 }
 
@@ -178,7 +177,7 @@ fn test_handle_getstatic_object() {
     handle_getstatic(&mut frame, &JavaStr::cow_from_str("Ljava/lang/String;")).unwrap();
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Object(JavaString::from("java/lang/String"))
+        VerificationType::object("java/lang/String")
     );
 }
 
@@ -239,9 +238,7 @@ fn test_handle_getfield_null_success() {
 fn test_handle_getfield_wrong_object_type_fails() {
     let ctx = MockContext::STRICT;
     let mut frame = Frame::new(5, 10);
-    frame
-        .push(VerificationType::Object(JavaString::from("some/Other")))
-        .unwrap();
+    frame.push(VerificationType::object("some/Other")).unwrap();
 
     let result = handle_getfield(
         &mut frame,
@@ -329,7 +326,7 @@ fn test_handle_checkcast_success() {
 
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Object(JavaString::from("java/lang/String"))
+        VerificationType::object("java/lang/String")
     );
 }
 
@@ -343,7 +340,7 @@ fn test_handle_checkcast_null_success() {
     // After checkcast, the type is known to be the cast type
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Object(JavaString::from("java/lang/String"))
+        VerificationType::object("java/lang/String")
     );
 }
 
@@ -401,7 +398,7 @@ fn test_handle_instanceof_non_reference_fails() {
 fn test_handle_arraylength_success() {
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
 
     handle_arraylength(&mut frame).unwrap();
@@ -465,7 +462,7 @@ fn test_parse_type_descriptor_double() {
 fn test_parse_type_descriptor_object() {
     assert_eq!(
         parse_type_descriptor(&JavaStr::cow_from_str("Ljava/lang/String;")).unwrap(),
-        VerificationType::Object(JavaString::from("java/lang/String"))
+        VerificationType::object("java/lang/String")
     );
 }
 
@@ -473,7 +470,7 @@ fn test_parse_type_descriptor_object() {
 fn test_parse_type_descriptor_array() {
     assert_eq!(
         parse_type_descriptor(&JavaStr::cow_from_str("[I")).unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Integer))
+        VerificationType::Array(Arc::new(VerificationType::Integer))
     );
 }
 
@@ -481,7 +478,7 @@ fn test_parse_type_descriptor_array() {
 fn test_parse_type_descriptor_nested_array() {
     assert_eq!(
         parse_type_descriptor(&JavaStr::cow_from_str("[[I")).unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Array(Box::new(
+        VerificationType::Array(Arc::new(VerificationType::Array(Arc::new(
             VerificationType::Integer
         ))))
     );

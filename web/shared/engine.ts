@@ -4,6 +4,7 @@ import {
   cli as preview3Cli,
   clocks as preview3Clocks,
   filesystem as preview3Filesystem,
+  http as preview3Http,
   random as preview3Random,
 } from '@bytecodealliance/preview3-shim';
 import { instantiate, type ImportObject } from '../generated/runner.js';
@@ -267,11 +268,27 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
     'wasi:clocks/types': preview3Clocks.types,
     'wasi:filesystem/preopens': preview3Filesystem.preopens,
     'wasi:filesystem/types': preview3Filesystem.types,
+    'wasi:http/client': {
+      send(req: unknown) {
+        const payload = { tag: 'HTTP-request-denied' } as const;
+        if (req instanceof preview3Http.types.Request) {
+          (
+            req as {
+              _resolve?: (result: { tag: 'err'; val: { tag: string } }) => void;
+            }
+          )._resolve?.({ tag: 'err', val: payload });
+        }
+        throw Object.assign(new Error(payload.tag), { payload });
+      },
+    },
+    'wasi:http/types': preview3Http.types,
     'wasi:random/insecure-seed': preview3Random.insecureSeed,
     'wasi:random/random': preview3Random.random,
   };
   const preview3Versioned = Object.fromEntries(
-    Object.entries(preview3Base).map(([key, value]) => [`${key}@0.3.0`, value]),
+    ['0.3.0', '0.3.2'].flatMap((version) =>
+      Object.entries(preview3Base).map(([key, value]) => [`${key}@${version}`, value]),
+    ),
   );
   // Jco's JS uses unversioned keys; its declarations also include versioned aliases.
   const imports = {

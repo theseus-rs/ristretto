@@ -15,7 +15,7 @@ use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::type_system::VerificationType;
 use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
-use crate::{FieldType, JAVA_7};
+use crate::{BaseType, FieldType, JAVA_7};
 
 /// Handles `return` - return void from method.
 ///
@@ -54,13 +54,21 @@ pub fn handle_ireturn(frame: &mut Frame, expected_return: Option<&FieldType>) ->
     }
 
     // Verify against method's return type
-    if let Some(ret_type) = expected_return {
-        let expected = VerificationType::from_field_type(ret_type);
-        if expected != VerificationType::Integer {
-            return Err(VerifyError::VerifyError(format!(
-                "ireturn: method returns {ret_type}, not int"
-            )));
-        }
+    if let Some(ret_type) = expected_return
+        && !matches!(
+            ret_type,
+            FieldType::Base(
+                BaseType::Boolean
+                    | BaseType::Byte
+                    | BaseType::Short
+                    | BaseType::Char
+                    | BaseType::Int
+            )
+        )
+    {
+        return Err(VerifyError::VerifyError(format!(
+            "ireturn: method returns {ret_type}, not int"
+        )));
     }
 
     Ok(())
@@ -83,13 +91,12 @@ pub fn handle_lreturn(frame: &mut Frame, expected_return: Option<&FieldType>) ->
         )));
     }
 
-    if let Some(ret_type) = expected_return {
-        let expected = VerificationType::from_field_type(ret_type);
-        if expected != VerificationType::Long {
-            return Err(VerifyError::VerifyError(format!(
-                "lreturn: method returns {ret_type}, not long"
-            )));
-        }
+    if let Some(ret_type) = expected_return
+        && !matches!(ret_type, FieldType::Base(BaseType::Long))
+    {
+        return Err(VerifyError::VerifyError(format!(
+            "lreturn: method returns {ret_type}, not long"
+        )));
     }
 
     Ok(())
@@ -112,13 +119,12 @@ pub fn handle_freturn(frame: &mut Frame, expected_return: Option<&FieldType>) ->
         )));
     }
 
-    if let Some(ret_type) = expected_return {
-        let expected = VerificationType::from_field_type(ret_type);
-        if expected != VerificationType::Float {
-            return Err(VerifyError::VerifyError(format!(
-                "freturn: method returns {ret_type}, not float"
-            )));
-        }
+    if let Some(ret_type) = expected_return
+        && !matches!(ret_type, FieldType::Base(BaseType::Float))
+    {
+        return Err(VerifyError::VerifyError(format!(
+            "freturn: method returns {ret_type}, not float"
+        )));
     }
 
     Ok(())
@@ -141,13 +147,12 @@ pub fn handle_dreturn(frame: &mut Frame, expected_return: Option<&FieldType>) ->
         )));
     }
 
-    if let Some(ret_type) = expected_return {
-        let expected = VerificationType::from_field_type(ret_type);
-        if expected != VerificationType::Double {
-            return Err(VerifyError::VerifyError(format!(
-                "dreturn: method returns {ret_type}, not double"
-            )));
-        }
+    if let Some(ret_type) = expected_return
+        && !matches!(ret_type, FieldType::Base(BaseType::Double))
+    {
+        return Err(VerifyError::VerifyError(format!(
+            "dreturn: method returns {ret_type}, not double"
+        )));
     }
 
     Ok(())
@@ -335,6 +340,126 @@ pub fn dispatch_control<C: VerificationContext>(
         _ => return Ok(false),
     }
 
+    Ok(true)
+}
+
+/// Dispatches control flow instructions against a precomputed `VerificationType` return type
+/// (avoiding repeated `FieldType` -> `VerificationType` conversions).
+#[expect(
+    clippy::too_many_lines,
+    reason = "complete JVM control-flow instruction dispatch table"
+)]
+pub(crate) fn dispatch_control_vtype<C: VerificationContext>(
+    instruction: &Instruction,
+    frame: &mut Frame,
+    expected_return: Option<&VerificationType>,
+    major_version: u16,
+    context: &C,
+) -> Result<bool> {
+    if matches!(
+        instruction,
+        Instruction::Return
+            | Instruction::Ireturn
+            | Instruction::Lreturn
+            | Instruction::Freturn
+            | Instruction::Dreturn
+            | Instruction::Areturn
+    ) {
+        if frame.this_uninitialized {
+            return Err(VerifyError::VerifyError(
+                "Constructor returns before this is initialized".to_string(),
+            ));
+        }
+        if matches!(instruction, Instruction::Return) != expected_return.is_none() {
+            return Err(VerifyError::VerifyError(
+                "Return opcode does not match method descriptor".to_string(),
+            ));
+        }
+    }
+    match instruction {
+        Instruction::Goto(_) | Instruction::Goto_w(_) => {}
+        Instruction::Return => handle_return()?,
+        Instruction::Ireturn => {
+            let value = frame.pop()?;
+            if value != VerificationType::Integer {
+                return Err(VerifyError::VerifyError(format!(
+                    "ireturn: expected int, got {value}"
+                )));
+            }
+            if let Some(expected) = expected_return
+                && *expected != VerificationType::Integer
+            {
+                return Err(VerifyError::VerifyError(format!(
+                    "ireturn: method returns {expected}, not int"
+                )));
+            }
+        }
+        Instruction::Lreturn => {
+            let value = frame.pop_category2()?;
+            if value != VerificationType::Long {
+                return Err(VerifyError::VerifyError(format!(
+                    "lreturn: expected long, got {value}"
+                )));
+            }
+            if let Some(expected) = expected_return
+                && *expected != VerificationType::Long
+            {
+                return Err(VerifyError::VerifyError(format!(
+                    "lreturn: method returns {expected}, not long"
+                )));
+            }
+        }
+        Instruction::Freturn => {
+            let value = frame.pop()?;
+            if value != VerificationType::Float {
+                return Err(VerifyError::VerifyError(format!(
+                    "freturn: expected float, got {value}"
+                )));
+            }
+            if let Some(expected) = expected_return
+                && *expected != VerificationType::Float
+            {
+                return Err(VerifyError::VerifyError(format!(
+                    "freturn: method returns {expected}, not float"
+                )));
+            }
+        }
+        Instruction::Dreturn => {
+            let value = frame.pop_category2()?;
+            if value != VerificationType::Double {
+                return Err(VerifyError::VerifyError(format!(
+                    "dreturn: expected double, got {value}"
+                )));
+            }
+            if let Some(expected) = expected_return
+                && *expected != VerificationType::Double
+            {
+                return Err(VerifyError::VerifyError(format!(
+                    "dreturn: method returns {expected}, not double"
+                )));
+            }
+        }
+        Instruction::Areturn => {
+            let value = frame.pop()?;
+            if !value.is_reference() {
+                return Err(VerifyError::VerifyError(format!(
+                    "areturn: expected reference, got {value}"
+                )));
+            }
+            if let Some(expected) = expected_return
+                && !value.is_assignable_to(expected, context)?
+            {
+                return Err(VerifyError::VerifyError(format!(
+                    "areturn: {value} is not assignable to expected return type {expected}"
+                )));
+            }
+        }
+        Instruction::Tableswitch(_) => handle_tableswitch(frame)?,
+        Instruction::Lookupswitch(_) => handle_lookupswitch(frame)?,
+        Instruction::Jsr(_) | Instruction::Jsr_w(_) => reject_jsr(major_version)?,
+        Instruction::Ret(_) | Instruction::Ret_w(_) => reject_ret(major_version)?,
+        _ => return Ok(false),
+    }
     Ok(true)
 }
 

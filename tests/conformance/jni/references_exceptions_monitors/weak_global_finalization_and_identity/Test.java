@@ -13,35 +13,49 @@ public class Test {
 
     static volatile int finalized = 0;
     static volatile Object resurrected = null;
+    static volatile Object liveAnchor = null;
     static WeakReference<Object> javaWeak = null;
     static long finalizableJweak = 0;
 
     static class FinalizableObj {
         @Override
         protected void finalize() throws Throwable {
-            finalized++;
+            // Publish `resurrected` before incrementing `finalized` so the main thread
+            // observing `finalized != 0` is guaranteed by the JMM to see `resurrected != null`.
             resurrected = this;
+            finalized++;
             super.finalize();
         }
     }
 
     private static void allocateFinalizable() {
         FinalizableObj obj = new FinalizableObj();
+        liveAnchor = obj;
         javaWeak = new WeakReference<Object>(obj);
         finalizableJweak = createJweak(obj);
+        if (isJweakNull(finalizableJweak) || !canUpgradeJweak(finalizableJweak)) {
+            liveAnchor = null;
+            throw new AssertionError("live jweak must not be null");
+        }
+        liveAnchor = null;
     }
 
     private static long[] allocateNonFinalizablePair() {
         Object obj = new Object();
-        return new long[] { createJweak(obj), createJweak(obj) };
+        liveAnchor = obj;
+        long w1 = createJweak(obj);
+        long w2 = createJweak(obj);
+        if (!jweakSameAs(w1, w2) || isJweakNull(w1)) {
+            liveAnchor = null;
+            throw new AssertionError("live pair mismatch");
+        }
+        liveAnchor = null;
+        return new long[] { w1, w2 };
     }
 
     public static void main(String[] args) throws Exception {
         // 1. jweak must survive finalization (phantom-strength), outliving WeakReference.
         allocateFinalizable();
-        if (isJweakNull(finalizableJweak) || !canUpgradeJweak(finalizableJweak)) {
-            throw new AssertionError("live jweak must not be null");
-        }
         long deadline = System.currentTimeMillis() + 15000;
         while (finalized == 0 && System.currentTimeMillis() < deadline) {
             System.gc();
@@ -74,9 +88,6 @@ public class Test {
         long[] pair = allocateNonFinalizablePair();
         final long w1 = pair[0];
         final long w2 = pair[1];
-        if (!jweakSameAs(w1, w2) || isJweakNull(w1)) {
-            throw new AssertionError("live pair mismatch");
-        }
         deadline = System.currentTimeMillis() + 15000;
         while (!isJweakNull(w1) && System.currentTimeMillis() < deadline) {
             if (!jweakSameAs(w1, w2)) {

@@ -23,7 +23,7 @@ use crate::byte_source::ByteSource;
 #[cfg(feature = "cli")]
 use crate::filter::IncludeFilter;
 use crate::header::{HEADER_SIZE, Header, IMAGE_MAGIC, IMAGE_MAGIC_INVERTED};
-use crate::index::{Index, build_full_name};
+use crate::index::{Index, build_full_name, mutf8_decode};
 use crate::operations::{
     EntryInfo, ExtractReport, ImageInfo, extract_entries, is_tree_info_resource,
 };
@@ -161,6 +161,16 @@ impl Image {
         }
     }
 
+    /// Returns `true` if a resource with the exact full `name` exists in this image, without
+    /// decompressing resource payloads or constructing the full path.
+    #[must_use]
+    pub fn has_resource(&self, name: &str) -> bool {
+        match self.endian {
+            Endian::Little => Index::get_resource_offset::<LittleEndian>(self, name).is_ok(),
+            Endian::Big => Index::get_resource_offset::<BigEndian>(self, name).is_ok(),
+        }
+    }
+
     /// Retrieves a resource by name, transparently decompressing compressed resources.
     ///
     /// # Errors
@@ -185,26 +195,65 @@ impl Image {
     /// }
     /// ```
     pub fn get_resource(&'_ self, name: &str) -> Result<Resource<'_>> {
-        let resource = match self.endian {
-            Endian::Little => {
-                let resource_offset = Index::get_resource_offset::<LittleEndian>(self, name)?;
-                Resource::from_bytes::<LittleEndian>(self, resource_offset)?
-            }
-            Endian::Big => {
-                let resource_offset = Index::get_resource_offset::<BigEndian>(self, name)?;
-                Resource::from_bytes::<BigEndian>(self, resource_offset)?
-            }
-        };
-
-        let resource_name = resource.full_name();
-        if resource_name != name {
-            return Err(Error::ResourceNameMismatch {
-                expected: name.to_string(),
-                actual: resource_name,
-            });
+        match self.endian {
+            Endian::Little => self.get_resource_with_endian::<LittleEndian>(name),
+            Endian::Big => self.get_resource_with_endian::<BigEndian>(name),
         }
+    }
 
-        Ok(resource)
+    fn get_resource_with_endian<T: ByteOrder>(&'_ self, name: &str) -> Result<Resource<'_>> {
+        let (slot, lookup) = Index::lookup_resource::<T>(self, name)?;
+        let Some(lookup) = lookup else {
+            return Err(Error::InvalidIndex(slot));
+        };
+        Resource::from_lookup(self, lookup)
+    }
+
+    /// Looks up `/packages/<dotted_package>` in `O(1)` time and returns `(module_name, is_empty)`
+    /// pairs for every module that owns or has descendants under `dotted_package`.
+    ///
+    /// Returns `Ok(None)` if no `/packages/<dotted_package>` tree entry exists in the image.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource payload or string table entry cannot be read.
+    pub fn find_package_modules(
+        &self,
+        dotted_package: &str,
+    ) -> Result<Option<Vec<(String, bool)>>> {
+        match self.endian {
+            Endian::Little => self.find_package_modules_with_endian::<LittleEndian>(dotted_package),
+            Endian::Big => self.find_package_modules_with_endian::<BigEndian>(dotted_package),
+        }
+    }
+
+    fn find_package_modules_with_endian<T: ByteOrder>(
+        &self,
+        dotted_package: &str,
+    ) -> Result<Option<Vec<(String, bool)>>> {
+        let path = format!("/packages/{dotted_package}");
+        let (_, Some(lookup)) = Index::lookup_resource::<T>(self, &path)? else {
+            return Ok(None);
+        };
+        let data = Index::get_data(self, &lookup.attributes)?;
+        let (chunks, remainder) = data.as_chunks::<8>();
+        if !remainder.is_empty() {
+            return Err(Error::InvalidAttributeData);
+        }
+        let strings = self
+            .byte_source
+            .get_bytes(self.header.strings_offset()..self.header.data_offset())?;
+        let mut out = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let is_empty = T::read_u32(&chunk[0..4]) != 0;
+            let str_off = usize::try_from(T::read_u32(&chunk[4..8]))?;
+            let mod_name = string_from_table(&strings, str_off)?;
+            if mod_name.is_empty() {
+                return Err(Error::InvalidIndex(str_off));
+            }
+            out.push((mutf8_decode(mod_name).into_owned(), is_empty));
+        }
+        Ok(Some(out))
     }
 
     /// Returns the names of modules with root `module-info.class` resources.
@@ -308,7 +357,7 @@ impl Image {
             let module_index = if let Some(&idx) = module_by_offset.get(&module_offset) {
                 idx
             } else {
-                let module_str = String::from_utf8_lossy(module_bytes).into_owned();
+                let module_str = mutf8_decode(module_bytes).into_owned();
                 let idx = if let Some(pos) = modules.iter().position(|m| m == &module_str) {
                     u16::try_from(pos).map_err(|_| Error::InvalidIndex(pos))?
                 } else {
@@ -322,7 +371,7 @@ impl Image {
             };
 
             seen_parents.insert(parent_offset);
-            let pkg = String::from_utf8_lossy(parent_bytes).into_owned();
+            let pkg = mutf8_decode(parent_bytes).into_owned();
             packages.push((pkg, module_index));
         }
 
@@ -365,7 +414,7 @@ impl Image {
             if module_bytes.is_empty() {
                 continue;
             }
-            module_names.insert(String::from_utf8_lossy(module_bytes).into_owned());
+            module_names.insert(mutf8_decode(module_bytes).into_owned());
         }
         Ok(module_names)
     }
@@ -628,7 +677,7 @@ fn optional_string_from_table(strings: &[u8], offset: usize) -> Result<std::borr
         return Ok(std::borrow::Cow::Borrowed(""));
     }
     let bytes = string_from_table(strings, offset)?;
-    Ok(String::from_utf8_lossy(bytes))
+    Ok(mutf8_decode(bytes))
 }
 
 /// Determines the endian from the magic bytes.
@@ -886,8 +935,7 @@ mod tests {
     }
 
     fn image_from_byte_source(byte_source: ByteSource) -> Result<Image> {
-        let bytes = string_image_bytes(&[]);
-        let header = Header::from_bytes::<BigEndian>(&bytes[..28])?;
+        let header = Header::from_bytes::<BigEndian>(&byte_source.get_bytes(0..HEADER_SIZE)?)?;
         Ok(Image {
             endian: Endian::Big,
             byte_source,
@@ -923,6 +971,237 @@ mod tests {
             Image::from_bytes(huge_table),
             Err(Error::InvalidIndex(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn package_lookup_preserves_supplementary_names() -> Result<()> {
+        let module = "m\u{10400}";
+        let package = "p\u{10401}";
+        let path = format!("/{module}/{package}/C\u{10402}.class");
+        for endian in [Endian::Little, Endian::Big] {
+            let mut writer = crate::ImageWriter::new().endian(endian);
+            writer.add_resource(&path, b"class".to_vec())?;
+            writer.add_resource(format!("/{module}/module-info.class"), b"info".to_vec())?;
+            let image = Image::from_bytes(writer.to_bytes()?)?;
+            assert!(image.has_resource(&path));
+            assert_eq!(image.get_resource(&path)?.full_name(), path);
+            assert_eq!(
+                image.find_package_modules(package)?,
+                Some(vec![(module.to_string(), false)])
+            );
+            assert!(image.entry_names()?.contains(&path));
+            assert!(image.module_names()?.contains(module));
+            assert_eq!(
+                image.package_modules()?,
+                (vec![module.to_string()], vec![(package.to_string(), 0)])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn package_lookup_decodes_supplementary_module_in_ascii_package() -> Result<()> {
+        let mut writer = crate::ImageWriter::new();
+        writer.add_resource("/m\u{10400}/pkg/C.class", vec![42])?;
+        let image = Image::from_bytes(writer.to_bytes()?)?;
+        assert_eq!(
+            image.find_package_modules("pkg")?,
+            Some(vec![("m\u{10400}".to_string(), false)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn package_lookup_rejects_partial_record() -> Result<()> {
+        let mut writer = crate::ImageWriter::new().include_tree_resources(false);
+        writer.add_resource("/packages/p", vec![1])?;
+        let image = Image::from_bytes(writer.to_bytes()?)?;
+        assert!(image.find_package_modules("p").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn package_lookup_rejects_empty_module_name() -> Result<()> {
+        let mut writer = crate::ImageWriter::new().include_tree_resources(false);
+        writer.add_resource("/packages/p", vec![0; 8])?;
+        let image = Image::from_bytes(writer.to_bytes()?)?;
+        assert!(matches!(
+            image.find_package_modules("p"),
+            Err(Error::InvalidIndex(0))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn package_lookup_rejects_truncated_resource() -> Result<()> {
+        let mut writer = crate::ImageWriter::new().include_tree_resources(false);
+        writer.add_resource("/packages/p", vec![0; 8])?;
+        let mut bytes = writer.to_bytes()?;
+        bytes.pop();
+        let image = Image::from_bytes(bytes)?;
+        assert!(image.has_resource("/packages/p"));
+        assert!(image.get_resource("/packages/p").is_err());
+        assert!(image.find_package_modules("p").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn package_lookup_rejects_location_name_outside_string_table() -> Result<()> {
+        let mut writer = crate::ImageWriter::new().endian(Endian::Big);
+        writer.add_resource("/m/p/C.class", b"p\0".to_vec())?;
+        let mut bytes = writer.to_bytes()?;
+        let image = Image::from_bytes(bytes.clone())?;
+        let path = "/packages/p";
+        let slot = Index::get_resource_offset::<BigEndian>(&image, path)?;
+        let header = image.header();
+        let location = header.attribute_data_offset()
+            + Index::get_attribute_offset::<BigEndian>(&image, slot)?;
+        // This small location encodes one-byte module and base offsets.
+        assert_eq!(bytes[location], 1 << 3);
+        assert_eq!(bytes[location + 2], 3 << 3);
+        for overlap in [0, 1] {
+            // The payload supplies either the entire name or just its terminator.
+            bytes[location + 3] = u8::try_from(header.strings_size() - overlap)?;
+            let start = header.data_offset() - overlap;
+            bytes[start..start + 2].copy_from_slice(b"p\0");
+            let malformed = Image::from_bytes(bytes.clone())?;
+            assert!(matches!(
+                malformed.find_package_modules("p"),
+                Err(Error::InvalidIndex(_))
+            ));
+            assert!(!malformed.has_resource(path));
+            assert!(malformed.get_resource(path).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn package_lookup_rejects_module_offset_in_resource_data() -> Result<()> {
+        let mut writer = crate::ImageWriter::new()
+            .endian(Endian::Big)
+            .include_tree_resources(false);
+        writer.add_resource("/m/res", b"fake\0".to_vec())?;
+        writer.add_resource("/packages/p", vec![0; 8])?;
+        let mut bytes = writer.to_bytes()?;
+        // The first byte beyond the string table is the 'f' of the unrelated resource.
+        let size = Header::from_bytes::<BigEndian>(&bytes[..28])?.strings_size();
+        let start = bytes.len() - 4;
+        bytes[start..].copy_from_slice(&u32::try_from(size)?.to_be_bytes());
+        let image = Image::from_bytes(bytes)?;
+        assert!(image.find_package_modules("p").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_find_package_modules() -> Result<()> {
+        let mut writer = crate::ImageWriter::new();
+        writer.add_resource("/java.base/java/lang/Object.class", b"obj".to_vec())?;
+        writer.add_resource("/java.sql/java/sql/Driver.class", b"drv".to_vec())?;
+        let image = Image::from_bytes(writer.to_bytes()?)?;
+
+        let java_mods = image.find_package_modules("java")?.expect("java prefix");
+        assert!(java_mods.contains(&("java.base".to_string(), true)));
+        assert!(java_mods.contains(&("java.sql".to_string(), true)));
+
+        assert_eq!(
+            image.find_package_modules("java.lang")?,
+            Some(vec![("java.base".to_string(), false)])
+        );
+        assert_eq!(
+            image.find_package_modules("java.sql")?,
+            Some(vec![("java.sql".to_string(), false)])
+        );
+        assert_eq!(image.find_package_modules("does.not.exist")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_resource_matches_slot_decode_across_endians_and_byte_sources() -> Result<()> {
+        let cases = [
+            (
+                "/java.base/java/lang/Object.class",
+                b"object-bytes".to_vec(),
+                "java.base",
+                "java/lang",
+                "Object",
+                "class",
+            ),
+            (
+                "/java.base/module-info.class",
+                b"module-info".to_vec(),
+                "java.base",
+                "",
+                "module-info",
+                "class",
+            ),
+            (
+                "/java.base/README",
+                b"readme-text".to_vec(),
+                "java.base",
+                "",
+                "README",
+                "",
+            ),
+            (
+                "/m\u{10400}/p\u{10401}/C\u{10402}.class",
+                b"supplementary".to_vec(),
+                "m\u{10400}",
+                "p\u{10401}",
+                "C\u{10402}",
+                "class",
+            ),
+        ];
+
+        for endian in [Endian::Little, Endian::Big] {
+            let mut writer = crate::ImageWriter::new().endian(endian);
+            for (path, data, ..) in &cases {
+                writer.add_resource(*path, data.clone())?;
+            }
+            let bytes = writer.to_bytes()?;
+            let temp_file = write_bytes(&bytes)?;
+
+            let images = [
+                Image::from_bytes(bytes)?,
+                Image::from_file(temp_file.path())?,
+                Image::from_byte_source(ByteSource::File(Mutex::new(File::open(
+                    temp_file.path(),
+                )?)))?,
+            ];
+
+            for image in &images {
+                assert_eq!(image.endian(), endian);
+                for (path, data, module, parent, base, extension) in &cases {
+                    assert!(image.has_resource(path));
+                    let resource = image.get_resource(path)?;
+                    assert_eq!(resource.module(), *module);
+                    assert_eq!(resource.parent(), *parent);
+                    assert_eq!(resource.base(), *base);
+                    assert_eq!(resource.extension(), *extension);
+                    assert_eq!(resource.full_name(), *path);
+                    assert_eq!(resource.data(), data.as_slice());
+
+                    let slot = match endian {
+                        Endian::Little => Index::get_resource_offset::<LittleEndian>(image, path)?,
+                        Endian::Big => Index::get_resource_offset::<BigEndian>(image, path)?,
+                    };
+                    let by_slot = image.resource_at_slot(slot)?;
+                    assert_eq!(resource.module(), by_slot.module());
+                    assert_eq!(resource.parent(), by_slot.parent());
+                    assert_eq!(resource.base(), by_slot.base());
+                    assert_eq!(resource.extension(), by_slot.extension());
+                    assert_eq!(resource.offset(), by_slot.offset());
+                    assert_eq!(resource.compressed_size(), by_slot.compressed_size());
+                    assert_eq!(resource.uncompressed_size(), by_slot.uncompressed_size());
+                    assert_eq!(resource.data(), by_slot.data());
+                }
+                assert!(!image.has_resource("/java.base/missing.class"));
+                assert!(matches!(
+                    image.get_resource("/java.base/missing.class"),
+                    Err(Error::InvalidIndex(_))
+                ));
+            }
+        }
         Ok(())
     }
 

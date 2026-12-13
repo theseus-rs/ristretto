@@ -8,7 +8,7 @@ use crate::verifiers::context::MemberAccess;
 use crate::verifiers::error::{Result, VerifyError};
 use crate::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, ClassFile, Constant, FieldType, JAVA_7, JAVA_8,
-    JavaStr, JavaString, Method, MethodAccessFlags,
+    JavaStr, Method, MethodAccessFlags,
 };
 
 fn invalid(message: &str) -> VerifyError {
@@ -16,18 +16,8 @@ fn invalid(message: &str) -> VerifyError {
 }
 
 fn receiver<'a>(frame: &'a Frame, descriptor: &JavaStr) -> Result<&'a VerificationType> {
-    let (parameters, _) = FieldType::parse_method_descriptor(descriptor)?;
-    let slots = parameters
-        .iter()
-        .map(|p| {
-            if VerificationType::from_field_type(p).is_category2() {
-                2
-            } else {
-                1
-            }
-        })
-        .sum();
-    frame.peek_at(slots)
+    let info = FieldType::method_descriptor_info(descriptor)?;
+    frame.peek_at(usize::from(info.parameter_slots))
 }
 
 /// Validate operand constraints that apply even to unreachable instructions.
@@ -93,13 +83,13 @@ pub(crate) fn verify_static_with_code_info(
         }
         match instruction {
             Instruction::Ldc(i) => {
-                super::handlers::misc::ldc_type(class, u16::from(*i))?;
+                super::handlers::misc::validate_ldc(class, u16::from(*i))?;
             }
             Instruction::Ldc_w(i) => {
-                super::handlers::misc::ldc_type(class, *i)?;
+                super::handlers::misc::validate_ldc(class, *i)?;
             }
             Instruction::Ldc2_w(i) => {
-                super::handlers::misc::ldc2_w_type(class, *i)?;
+                super::handlers::misc::validate_ldc2_w(class, *i)?;
             }
             Instruction::Getfield(i)
             | Instruction::Getstatic(i)
@@ -218,16 +208,19 @@ fn verify_member_access<C: crate::verifiers::context::VerificationContext>(
     frame: &Frame,
     context: &C,
 ) -> Result<()> {
+    if !context.checks_member_access() {
+        return Ok(());
+    }
     let resolver = ConstantPoolResolver::new(class);
     let member = match instruction {
         Instruction::Getfield(i)
         | Instruction::Putfield(i)
         | Instruction::Getstatic(i)
-        | Instruction::Putstatic(i) => Some(resolver.resolve_field_ref(*i)?),
+        | Instruction::Putstatic(i) => Some(resolver.resolve_field_ref_borrowed(*i)?),
         Instruction::Invokevirtual(i)
         | Instruction::Invokeinterface(i, _)
         | Instruction::Invokespecial(i)
-        | Instruction::Invokestatic(i) => Some(resolver.resolve_method_ref(*i)?),
+        | Instruction::Invokestatic(i) => Some(resolver.resolve_method_ref_borrowed(*i)?),
         _ => None,
     };
     if let Some((owner, name, descriptor)) = member {
@@ -235,32 +228,26 @@ fn verify_member_access<C: crate::verifiers::context::VerificationContext>(
         let object = match instruction {
             Instruction::Getfield(_) => Some(frame.peek()?),
             Instruction::Putfield(_) => {
-                let ty = FieldType::parse_java_str(&descriptor)?;
-                Some(
-                    frame.peek_at(if VerificationType::from_field_type(&ty).is_category2() {
-                        2
-                    } else {
-                        1
-                    })?,
-                )
+                let parsed = FieldType::parse_field_descriptor_borrowed(descriptor)?;
+                Some(frame.peek_at(if parsed.is_category2() { 2 } else { 1 })?)
             }
             Instruction::Invokevirtual(_)
             | Instruction::Invokeinterface(..)
-            | Instruction::Invokespecial(_) => Some(receiver(frame, &descriptor)?),
+            | Instruction::Invokespecial(_) => Some(receiver(frame, descriptor)?),
             _ => None,
         };
         let receiver_type = object.and_then(|ty| {
             if *ty == VerificationType::UninitializedThis {
-                VerificationType::Object(current.to_owned()).to_descriptor()
+                VerificationType::object(current).to_descriptor()
             } else {
                 ty.to_descriptor()
             }
         });
         context.verify_member_access(&MemberAccess {
             current_class: current,
-            owner: &owner,
-            name: &name,
-            descriptor: &descriptor,
+            owner,
+            name,
+            descriptor,
             receiver: receiver_type.as_deref(),
             instruction,
         })?;
@@ -277,13 +264,15 @@ pub(super) fn verify_state<C: crate::verifiers::context::VerificationContext>(
     frame: &Frame,
     context: &C,
 ) -> Result<()> {
-    verify_member_access(class, instruction, frame, context)?;
+    if context.checks_member_access() {
+        verify_member_access(class, instruction, frame, context)?;
+    }
     let resolver = ConstantPoolResolver::new(class);
     match instruction {
         Instruction::Invokespecial(index) => {
-            let (owner, name, descriptor) = resolver.resolve_method_ref(*index)?;
+            let (owner, name, descriptor) = resolver.resolve_method_ref_borrowed(*index)?;
             if name == CONSTRUCTOR_NAME {
-                match receiver(frame, &descriptor)? {
+                match receiver(frame, descriptor)? {
                     VerificationType::Uninitialized(offset) => {
                         let Some(Instruction::New(class_index)) = code_info
                             .index_at(*offset)
@@ -291,7 +280,7 @@ pub(super) fn verify_state<C: crate::verifiers::context::VerificationContext>(
                         else {
                             return Err(invalid("Constructor receiver does not refer to new"));
                         };
-                        if resolver.resolve_class(*class_index)? != owner {
+                        if resolver.resolve_class_borrowed(*class_index)? != owner {
                             return Err(invalid(
                                 "Constructor owner does not match allocated class",
                             ));
@@ -299,12 +288,9 @@ pub(super) fn verify_state<C: crate::verifiers::context::VerificationContext>(
                     }
                     VerificationType::UninitializedThis => {
                         let current = class.class_name()?;
-                        let parent = if class.super_class == 0 {
-                            JavaString::new()
-                        } else {
-                            resolver.resolve_class(class.super_class)?
-                        };
-                        if owner.as_java_str() != current && owner != parent {
+                        let matches_parent = class.super_class != 0
+                            && resolver.resolve_class_borrowed(class.super_class)? == owner;
+                        if owner != current && !matches_parent {
                             return Err(invalid(
                                 "Constructor must initialize this or its direct superclass",
                             ));
@@ -314,21 +300,17 @@ pub(super) fn verify_state<C: crate::verifiers::context::VerificationContext>(
                 }
             } else {
                 let current = class.class_name()?;
-                let target = VerificationType::Object(current.to_owned());
-                if !receiver(frame, &descriptor)?.is_assignable_to(&target, context)? {
+                if !receiver(frame, descriptor)?.is_assignable_to_class(current, context)? {
                     return Err(invalid(
                         "invokespecial receiver must be assignable to the current class",
                     ));
                 }
                 let direct_interface = class.interfaces.iter().any(|index| {
                     resolver
-                        .resolve_class(*index)
+                        .resolve_class_borrowed(*index)
                         .is_ok_and(|name| name == owner)
                 });
-                if owner.as_java_str() != current
-                    && !direct_interface
-                    && !context.is_subclass(current, &owner)?
-                {
+                if owner != current && !direct_interface && !context.is_subclass(current, owner)? {
                     return Err(invalid(
                         "invokespecial owner must be the current class, a superclass, or a direct superinterface",
                     ));
@@ -336,24 +318,20 @@ pub(super) fn verify_state<C: crate::verifiers::context::VerificationContext>(
             }
         }
         Instruction::Putfield(index) => {
-            let (owner, name, descriptor) = resolver.resolve_field_ref(*index)?;
-            let ty = FieldType::parse_java_str(&descriptor)?;
-            let slots = if VerificationType::from_field_type(&ty).is_category2() {
-                2
-            } else {
-                1
-            };
+            let (owner, name, descriptor) = resolver.resolve_field_ref_borrowed(*index)?;
+            let parsed = FieldType::parse_field_descriptor_borrowed(descriptor)?;
+            let slots = if parsed.is_category2() { 2 } else { 1 };
             if *frame.peek_at(slots)? == VerificationType::UninitializedThis
-                && (owner.as_java_str() != class.class_name()?
+                && (owner != class.class_name()?
                     || !class.fields.iter().any(|field| {
                         class
                             .constant_pool
                             .try_get_utf8(field.name_index)
-                            .is_ok_and(|n| n == name.as_java_str())
+                            .is_ok_and(|n| n == name)
                             && class
                                 .constant_pool
                                 .try_get_utf8(field.descriptor_index)
-                                .is_ok_and(|d| d == descriptor.as_java_str())
+                                .is_ok_and(|d| d == descriptor)
                     }))
             {
                 return Err(invalid(
@@ -364,6 +342,23 @@ pub(super) fn verify_state<C: crate::verifiers::context::VerificationContext>(
         _ => {}
     }
     Ok(())
+}
+
+/// Returns the receiver verification type that must be invalidated in exception handlers when
+/// `instruction` is a constructor `invokespecial <init>` call.
+pub(super) fn constructor_receiver_to_invalidate<'a>(
+    class: &ClassFile<'_>,
+    instruction: &Instruction,
+    before: &'a Frame,
+) -> Result<Option<&'a VerificationType>> {
+    if let Instruction::Invokespecial(index) = instruction {
+        let (_, name, descriptor) =
+            ConstantPoolResolver::new(class).resolve_method_ref_borrowed(*index)?;
+        if name == CONSTRUCTOR_NAME {
+            return Ok(Some(receiver(before, descriptor)?));
+        }
+    }
+    Ok(None)
 }
 
 /// A failed constructor call makes aliases of its receiver unusable in a handler.
@@ -388,16 +383,12 @@ pub(super) fn invalidate_constructor_receiver(
     before: &Frame,
     handler: &mut Frame,
 ) -> Result<()> {
-    if let Some(Instruction::Invokespecial(index)) =
-        code_info.index_at(offset).and_then(|index| code.get(index))
+    if let Some(instruction) = code_info.index_at(offset).and_then(|index| code.get(index))
+        && let Some(object) = constructor_receiver_to_invalidate(class, instruction, before)?
     {
-        let (_, name, descriptor) = ConstantPoolResolver::new(class).resolve_method_ref(*index)?;
-        if name == CONSTRUCTOR_NAME {
-            let object = receiver(before, &descriptor)?;
-            for local in &mut handler.locals {
-                if local == object {
-                    *local = VerificationType::Top;
-                }
+        for local in &mut handler.locals {
+            if local == object {
+                *local = VerificationType::Top;
             }
         }
     }

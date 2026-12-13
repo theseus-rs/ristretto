@@ -74,17 +74,15 @@ pub fn dispatch_exceptions<C: VerificationContext>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::JavaString;
     use crate::verifiers::bytecode::handlers::test_utils::MockContext;
+    use std::sync::Arc;
 
     #[test]
     fn test_athrow_object_success() {
         let ctx = MockContext::PERMISSIVE;
         let mut frame = Frame::new(5, 10);
         frame
-            .push(VerificationType::Object(JavaString::from(
-                "java/lang/RuntimeException",
-            )))
+            .push(VerificationType::object("java/lang/RuntimeException"))
             .unwrap();
 
         handle_athrow(&mut frame, &ctx).unwrap();
@@ -145,7 +143,7 @@ mod tests {
         let ctx = MockContext::PERMISSIVE;
         let mut frame = Frame::new(5, 10);
         frame
-            .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+            .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
             .unwrap();
 
         let result = handle_athrow(&mut frame, &ctx);
@@ -163,7 +161,7 @@ mod tests {
         let ctx = MockContext::PERMISSIVE;
         let mut frame = Frame::new(5, 10);
         frame
-            .push(VerificationType::Array(Box::new(
+            .push(VerificationType::Array(Arc::new(
                 VerificationType::java_lang_object(),
             )))
             .unwrap();
@@ -183,7 +181,7 @@ mod tests {
         let ctx = MockContext::STRICT;
         let mut frame = Frame::new(5, 10);
         frame
-            .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+            .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
             .unwrap();
 
         let result = handle_athrow(&mut frame, &ctx);
@@ -202,9 +200,7 @@ mod tests {
         let ctx = MockContext::STRICT;
         let mut frame = Frame::new(5, 10);
         frame
-            .push(VerificationType::Object(JavaString::from(
-                "some/CustomClass",
-            )))
+            .push(VerificationType::object("some/CustomClass"))
             .unwrap();
 
         assert!(handle_athrow(&mut frame, &ctx).is_err());

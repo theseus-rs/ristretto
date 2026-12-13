@@ -13,7 +13,7 @@ use crate::verifiers::bytecode::control_flow::CodeInfo;
 use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::handlers::test_utils::MockContext;
 use crate::verifiers::bytecode::type_system::VerificationType;
-use crate::{JAVA_6, JavaStr, JavaString};
+use crate::{JAVA_6, JavaStr};
 
 #[test]
 fn test_fast_path_code_attribute_and_control_flow_edges() {
@@ -73,10 +73,7 @@ fn test_fast_path_initial_frame_edge_cases() {
         0,
     )
     .unwrap();
-    assert_eq!(
-        frame.locals[0],
-        VerificationType::Object(JavaString::from("TestClass"))
-    );
+    assert_eq!(frame.locals[0], VerificationType::object("TestClass"));
 
     let wide_descriptor = class_file.constant_pool.add_utf8("(JD)V").unwrap();
     let wide_method = method_with(
@@ -340,9 +337,9 @@ fn test_fast_path_successor_and_frame_compatibility_edges() {
     let mut merge_verifier = fast_verifier(&class_file, &trace_method, &context, &permissive);
     merge_verifier.jump_targets.insert(1);
     let mut existing = Frame::new(1, 0);
-    existing.locals[0] = VerificationType::Object(JavaString::from("A"));
+    existing.locals[0] = VerificationType::object("A");
     let mut next = Frame::new(1, 0);
-    next.locals[0] = VerificationType::Object(JavaString::from("B"));
+    next.locals[0] = VerificationType::object("B");
     let mut anchors = vec![None, Some(existing)];
     merge_verifier
         .handle_successor(1, 1, &next, &mut anchors)

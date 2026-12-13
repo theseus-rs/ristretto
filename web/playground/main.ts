@@ -31,8 +31,10 @@ import {
   JAVA_VERSIONS,
   LANGUAGES,
   executionTarget,
+  sendWhenWorkerReady,
   shouldKeepWorker,
   type BytecodeClass,
+  type JavaCompiler,
   type Language,
   type ScalaVersion,
   type SourceFile,
@@ -41,6 +43,7 @@ import {
   type Request,
 } from '../shared/protocol';
 import '../shared/style.css';
+import { AnsiStreamParser, appendAnsiSegments } from '../shared/ansi';
 import { loadRuntime } from '../shared/runtime';
 
 const runIcon =
@@ -61,7 +64,7 @@ app.innerHTML = `
   <main>
     <section class="workbench" aria-label="Programming playground">
       <div class="toolbar">
-        <div class="pickers"><div class="version-picker"><label for="programming-language">Language</label><span class="language-select"><img id="language-icon" class="language-icon" src="${languageIcons.java}" alt="" aria-hidden="true" /><select id="programming-language">${LANGUAGES.map((value) => `<option value="${value}">${languageNames[value]}</option>`).join('')}</select></span></div><div class="version-picker" id="scala-picker" hidden><label for="scala-version">Scala version</label><select id="scala-version"><option value="2.13">2.13</option><option value="3" selected>3</option></select></div><div class="version-picker" id="java-picker"><label for="java-version">Java version</label><select id="java-version">${JAVA_VERSIONS.map((version) => `<option value="${version}" ${version === 25 ? 'selected' : ''}>${version}</option>`).join('')}</select></div><div class="example-picker"><label for="example">Start with</label><select id="example">${Object.entries(
+        <div class="pickers"><div class="version-picker"><label for="programming-language">Language</label><span class="language-select"><img id="language-icon" class="language-icon" src="${languageIcons.java}" alt="" aria-hidden="true" /><select id="programming-language">${LANGUAGES.map((value) => `<option value="${value}">${languageNames[value]}</option>`).join('')}</select></span></div><div class="version-picker" id="scala-picker" hidden><label for="scala-version">Scala version</label><select id="scala-version"><option value="2.13">2.13</option><option value="3" selected>3</option></select></div><div class="version-picker" id="java-picker"><label for="java-version">Java version</label><select id="java-version">${JAVA_VERSIONS.map((version) => `<option value="${version}" ${version === 25 ? 'selected' : ''}>${version}</option>`).join('')}</select></div><div class="version-picker" id="compiler-picker"><label for="java-compiler">Compiler</label><select id="java-compiler"><option value="ristretto" selected>Ristretto</option><option value="openjdk">OpenJDK</option></select></div><div class="example-picker"><label for="example">Start with</label><select id="example">${Object.entries(
           examples.java,
         )
           .map(([key, example]) => `<option value="${key}">${example.title}</option>`)
@@ -95,6 +98,7 @@ const className = element<HTMLInputElement>('class-name');
 const extraClassName = element<HTMLInputElement>('extra-class-name');
 const examplePicker = element<HTMLSelectElement>('example');
 const versionPicker = element<HTMLSelectElement>('java-version');
+const compilerPicker = element<HTMLSelectElement>('java-compiler');
 const languagePicker = element<HTMLSelectElement>('programming-language');
 const scalaPicker = element<HTMLSelectElement>('scala-version');
 const output = element<HTMLPreElement>('output');
@@ -144,6 +148,9 @@ if (sharedInitial) {
   state.language = sharedInitial.language;
   if (sharedInitial.scalaVersion) state.scalaVersion = sharedInitial.scalaVersion;
   if (sharedInitial.javaVersion) state.javaVersion = sharedInitial.javaVersion;
+  if (sharedInitial.language === 'java') {
+    state.javaCompiler = sharedInitial.javaCompiler ?? 'ristretto';
+  }
 }
 
 let language = state.language;
@@ -151,6 +158,7 @@ let target = executionTarget(language, state.scalaVersion);
 languagePicker.value = language;
 scalaPicker.value = state.scalaVersion;
 versionPicker.value = String(state.javaVersion);
+compilerPicker.value = state.javaCompiler;
 
 function cloneFiles(files?: SourceFile[]): SourceFile[] {
   return files ? files.map((file) => ({ className: file.className, source: file.source })) : [];
@@ -298,6 +306,7 @@ function buildCurrentShareState(): SharedState {
     language,
     scalaVersion: state.scalaVersion,
     javaVersion: state.javaVersion,
+    javaCompiler: state.javaCompiler,
     className: className.value.trim() || 'Main',
     source: mainSource,
     files: language === 'java' && extraFiles.length > 0 ? cloneFiles(extraFiles) : undefined,
@@ -544,8 +553,12 @@ let timingPhase: 'loading' | 'compiling' | 'checking' | 'running' | undefined;
 let phaseStarted = 0;
 let phaseDurations: { loading?: number; compiling?: number; checking?: number; running?: number } =
   {};
-let pending: { text: string; stream: string }[] = [];
+let pending: { text: string; stream: string; parseAnsi: boolean }[] = [];
 let renderFrame = 0;
+const ansiParsers = {
+  stdout: new AnsiStreamParser(),
+  stderr: new AnsiStreamParser(),
+};
 
 function terminateWorker() {
   worker?.terminate();
@@ -553,35 +566,72 @@ function terminateWorker() {
   workerKey = undefined;
 }
 
-function flushOutput() {
+function flushOutput(finalize = false) {
   cancelAnimationFrame(renderFrame);
   renderFrame = 0;
   const nearBottom = output.scrollHeight - output.scrollTop - output.clientHeight < 80;
   for (const item of pending) {
     if (!item.text) continue;
-    emptyOutput.hidden = true;
-    const last = output.lastElementChild;
-    if (last?.className === item.stream) last.lastChild!.textContent += item.text;
-    else {
-      const span = document.createElement('span');
-      span.className = item.stream;
-      span.append(document.createTextNode(item.text));
-      output.append(span);
+    if (item.parseAnsi && (item.stream === 'stdout' || item.stream === 'stderr')) {
+      const parser = ansiParsers[item.stream];
+      const segments = parser.push(item.text);
+      if (segments.length === 0) continue;
+      emptyOutput.hidden = true;
+      const last = output.lastElementChild;
+      const container =
+        last instanceof HTMLSpanElement &&
+        last.className === item.stream &&
+        (item.stream !== 'stderr' ||
+          last.dataset.ansi === 'true' ||
+          !parser.hasAnsi ||
+          !last.textContent)
+          ? last
+          : (() => {
+              const span = document.createElement('span');
+              span.className = item.stream;
+              output.append(span);
+              return span;
+            })();
+      appendAnsiSegments(container, segments, parser.hasAnsi);
+    } else {
+      emptyOutput.hidden = true;
+      const last = output.lastElementChild;
+      if (
+        last instanceof HTMLSpanElement &&
+        last.className === item.stream &&
+        last.dataset.ansi !== 'true' &&
+        last.lastChild?.nodeType === Node.TEXT_NODE
+      ) {
+        last.lastChild.textContent += item.text;
+      } else {
+        const span = document.createElement('span');
+        span.className = item.stream;
+        span.append(document.createTextNode(item.text));
+        output.append(span);
+      }
     }
   }
   pending = [];
+  if (finalize) {
+    ansiParsers.stdout.flush();
+    ansiParsers.stderr.flush();
+  }
   if (nearBottom) output.scrollTop = output.scrollHeight;
 }
 
-function append(text: string, stream = 'stdout') {
+function append(text: string, stream = 'stdout', parseAnsi = false) {
   const last = pending.at(-1);
-  if (last?.stream === stream) last.text += text;
-  else pending.push({ text, stream });
-  if (!renderFrame) renderFrame = requestAnimationFrame(flushOutput);
+  if (last?.stream === stream && last.parseAnsi === parseAnsi) last.text += text;
+  else pending.push({ text, stream, parseAnsi });
+  if (!renderFrame) renderFrame = requestAnimationFrame(() => flushOutput());
 }
 
 function clearOutput() {
+  cancelAnimationFrame(renderFrame);
+  renderFrame = 0;
   pending = [];
+  ansiParsers.stdout.reset();
+  ansiParsers.stderr.reset();
   output.replaceChildren();
   emptyOutput.hidden = false;
 }
@@ -623,11 +673,11 @@ function finish(text: string, stateName = 'ready', keepWorker = false) {
   loading.hidden = true;
   runButton.disabled = compileButton.disabled = false;
   stopButton.disabled = true;
-  versionPicker.disabled = language !== 'java';
+  versionPicker.disabled = compilerPicker.disabled = language !== 'java';
   languagePicker.disabled = scalaPicker.disabled = examplePicker.disabled = false;
   className.disabled = extraClassName.disabled = false;
   renderFileTabs();
-  flushOutput();
+  flushOutput(true);
   setStatus(text, stateName);
 }
 
@@ -670,7 +720,7 @@ function handleWorkerMessage({ data: event }: MessageEvent<Event>) {
         `Loading ${languageNames[activeLanguage]} · ${(event.loaded / 1024 / 1024).toFixed(1)} / ${(event.total / 1024 / 1024).toFixed(1)} MiB`;
       break;
     case 'output':
-      append(event.text, event.stream);
+      append(event.text, event.stream, true);
       break;
     case 'checked':
       setTimingPhase(undefined);
@@ -695,6 +745,7 @@ function handleWorkerMessage({ data: event }: MessageEvent<Event>) {
       renderBytecodeView();
       break;
     case 'done':
+      flushOutput(true);
       if (!output.textContent && pending.length === 0)
         append('Program finished without output.\n', 'notice');
       finish(
@@ -758,7 +809,7 @@ async function start(action: Request['action']) {
   const reuseWorker = language === 'java' && worker !== undefined && workerKey === key;
 
   languagePicker.disabled = scalaPicker.disabled = examplePicker.disabled = true;
-  versionPicker.disabled = true;
+  versionPicker.disabled = compilerPicker.disabled = true;
   className.disabled = extraClassName.disabled = true;
   active = true;
   renderFileTabs();
@@ -774,7 +825,7 @@ async function start(action: Request['action']) {
     javaVersion,
     language,
     scalaVersion: state.scalaVersion,
-    ...(language === 'java' ? { includeBytecode: true } : {}),
+    ...(language === 'java' ? { compiler: state.javaCompiler, includeBytecode: true } : {}),
     ...(language === 'java' && extraFiles.length > 0
       ? {
           files: [
@@ -819,14 +870,27 @@ async function start(action: Request['action']) {
     ]);
     if (!active || requestId !== id) return;
     worker = new Worker(url, { type: 'module' });
+    const currentWorker = worker;
     workerKey = key;
-    worker.onmessage = handleWorkerMessage;
-    worker.onerror = (event) => {
-      if (id !== requestId || !worker) return;
-      append(`\n${event.message || 'The runtime stopped unexpectedly. Try again.'}\n`, 'stderr');
+    // A warm worker can serve many requests after the one that created it.
+    const workerFailed = (message?: string) => {
+      if (worker !== currentWorker) return;
+      if (!active) {
+        terminateWorker();
+        return;
+      }
+      append(`\n${message || 'The runtime stopped unexpectedly. Try again.'}\n`, 'stderr');
       finish('Runtime error · try again', 'error', false);
     };
-    worker.postMessage({ request, assets });
+    worker.addEventListener('error', (event) => workerFailed(event.message));
+    worker.addEventListener('messageerror', () => workerFailed());
+    sendWhenWorkerReady(
+      currentWorker,
+      { request, assets },
+      handleWorkerMessage,
+      () => active && requestId === id && worker === currentWorker,
+      (error) => workerFailed(error instanceof Error ? error.message : String(error)),
+    );
   } catch (error) {
     if (!active || requestId !== id) return;
     append(
@@ -842,8 +906,9 @@ function updateVersion() {
   state.javaVersion = version as JavaVersion;
   const languageIcon = element<HTMLImageElement>('language-icon');
   languageIcon.src = languageIcons[language];
-  versionPicker.disabled = active || language !== 'java';
+  versionPicker.disabled = compilerPicker.disabled = active || language !== 'java';
   element('java-picker').hidden = language !== 'java';
+  element('compiler-picker').hidden = language !== 'java';
   element('scala-picker').hidden = language !== 'scala';
   tabBytecode.hidden = language !== 'java';
   if (language !== 'java' && activeOutputTab === 'bytecode') setOutputTab('console');
@@ -942,6 +1007,11 @@ versionPicker.onchange = () => {
   if (activeFileIndex === 0) setEditorContent(mainSource);
   clearBytecode();
   updateVersion();
+  save();
+};
+compilerPicker.onchange = () => {
+  state.javaCompiler = compilerPicker.value as JavaCompiler;
+  clearBytecode();
   save();
 };
 runButton.onclick = () => void start('run');

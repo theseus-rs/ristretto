@@ -365,7 +365,7 @@ pub fn handle_aastore<C: VerificationContext>(frame: &mut Frame, _context: &C) -
     let array_type = frame.pop()?;
     let array_type = match &array_type {
         VerificationType::Object(name) if name.as_bytes().starts_with(b"[") => {
-            VerificationType::from_field_type(&FieldType::parse_java_str(name)?)
+            VerificationType::from_parsed_field(FieldType::parse_field_descriptor_borrowed(name)?)?
         }
         _ => array_type,
     };
@@ -528,8 +528,11 @@ fn verify_byte_or_boolean_array(array_type: &VerificationType, instruction: &str
 
 /// Parses the component type from an array descriptor.
 pub(super) fn parse_array_component(descriptor: &JavaStr) -> Result<VerificationType> {
-    match FieldType::parse_java_str(descriptor) {
-        Ok(FieldType::Array(component)) => Ok(VerificationType::from_field_type(&component)),
+    match FieldType::parse_field_descriptor_borrowed(descriptor) {
+        Ok(mut parsed) if parsed.dimensions > 0 => {
+            parsed.dimensions -= 1;
+            VerificationType::from_parsed_field(parsed)
+        }
         _ => Err(VerifyError::VerifyError(format!(
             "Invalid array descriptor: {descriptor}"
         ))),

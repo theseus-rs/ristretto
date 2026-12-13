@@ -41,3 +41,6 @@ scope.onmessage = async ({
     activeId = undefined;
   }
 };
+// Signal readiness after installing `onmessage`; WebKit can drop messages posted to a
+// blob-backed module worker before its top-level script finishes evaluating.
+scope.postMessage({ type: 'worker-ready' });

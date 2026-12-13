@@ -17,11 +17,14 @@
 
 mod generator;
 
-pub use generator::{compute_stack_map, compute_stack_maps};
+pub use generator::{
+    StackMapOptions, compute_stack_map, compute_stack_map_with_options, compute_stack_maps,
+    compute_stack_maps_for_methods, compute_stack_maps_for_methods_with_options,
+    compute_stack_maps_with_options,
+};
 
 use ahash::{AHashMap, RandomState};
 
-use crate::JavaString;
 use crate::attributes::{self, StackFrame};
 use crate::class_file::ClassFile;
 use crate::verifiers::bytecode::frame::Frame;
@@ -428,11 +431,11 @@ fn convert_single_type(
                 .map_err(|error| VerifyError::ClassFormatError(error.to_string()))?;
             // Stack maps encode array references as Object entries; decode their component types.
             if name.as_bytes().first() == Some(&b'[') {
-                Ok(VerificationType::from_field_type(
-                    &crate::FieldType::parse_java_str(name)?,
-                ))
+                VerificationType::from_parsed_field(
+                    crate::FieldType::parse_field_descriptor_borrowed(name)?,
+                )
             } else {
-                Ok(VerificationType::Object(JavaString::from(name)))
+                Ok(VerificationType::object(name))
             }
         }
         attributes::VerificationType::Uninitialized { offset } => {
@@ -770,10 +773,7 @@ mod tests {
 
         let first = table.get(0).unwrap();
         assert_eq!(first.frame_type, FrameType::SameLocals1StackItem);
-        assert_eq!(
-            first.stack,
-            vec![VerificationType::Object(JavaString::from("TestClass"))]
-        );
+        assert_eq!(first.stack, vec![VerificationType::object("TestClass")]);
 
         let second = table.get(1).unwrap();
         assert_eq!(second.stack, vec![VerificationType::Uninitialized(3)]);
@@ -793,10 +793,7 @@ mod tests {
 
         let frame = table.to_frame(full, 20, 4);
         assert_eq!(frame.stack, vec![VerificationType::Integer]);
-        assert_eq!(
-            frame.locals[9],
-            VerificationType::Object(JavaString::from("TestClass"))
-        );
+        assert_eq!(frame.locals[9], VerificationType::object("TestClass"));
         assert_eq!(frame.locals[10], VerificationType::Uninitialized(7));
         assert_eq!(table.frames().count(), 4);
         assert!(table.validate_offsets(|offset| offset <= 3).is_ok());

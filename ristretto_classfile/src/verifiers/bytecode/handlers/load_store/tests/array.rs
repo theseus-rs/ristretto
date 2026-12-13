@@ -8,6 +8,7 @@ use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::handlers::test_utils::MockContext;
 use crate::verifiers::bytecode::type_system::VerificationType;
 use crate::{JavaStr, JavaString};
+use std::sync::Arc;
 
 #[test]
 fn test_iaload_success() {
@@ -15,7 +16,7 @@ fn test_iaload_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -29,7 +30,7 @@ fn test_iaload_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -49,7 +50,7 @@ fn test_iaload_wrong_array_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -63,7 +64,7 @@ fn test_iastore_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -78,7 +79,7 @@ fn test_iastore_wrong_value_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Float).unwrap();
@@ -99,7 +100,7 @@ fn test_iastore_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -119,7 +120,7 @@ fn test_aaload_success() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
 
-    let string_array = VerificationType::Array(Box::new(VerificationType::java_lang_string()));
+    let string_array = VerificationType::Array(Arc::new(VerificationType::java_lang_string()));
     frame.push(string_array).unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -144,7 +145,7 @@ fn test_aaload_wrong_index_type_fails() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
 
-    let string_array = VerificationType::Array(Box::new(VerificationType::java_lang_string()));
+    let string_array = VerificationType::Array(Arc::new(VerificationType::java_lang_string()));
     frame.push(string_array).unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -164,7 +165,7 @@ fn test_aaload_primitive_array_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -203,20 +204,16 @@ fn legacy_aaload_preserves_narrow_primitive_array_components() {
         ("[[S", VerificationType::Short),
     ] {
         let mut frame = Frame::new(0, 2);
-        frame
-            .push(VerificationType::Object(JavaString::from(descriptor)))
-            .unwrap();
+        frame.push(VerificationType::object(descriptor)).unwrap();
         frame.push(VerificationType::Integer).unwrap();
         handle_aaload(&mut frame, &MockContext::STRICT).unwrap();
         assert_eq!(
             frame.stack,
-            vec![VerificationType::Array(Box::new(component))]
+            vec![VerificationType::Array(Arc::new(component))]
         );
     }
     let mut frame = Frame::new(0, 2);
-    frame
-        .push(VerificationType::Object(JavaString::from("[B")))
-        .unwrap();
+    frame.push(VerificationType::object("[B")).unwrap();
     frame.push(VerificationType::Integer).unwrap();
     assert!(handle_aaload(&mut frame, &MockContext::STRICT).is_err());
 }
@@ -225,7 +222,7 @@ fn legacy_aaload_preserves_narrow_primitive_array_components() {
 fn test_parse_array_component_nested_array() {
     assert_eq!(
         parse_array_component(&JavaStr::cow_from_str("[[I")).unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Integer))
+        VerificationType::Array(Arc::new(VerificationType::Integer))
     );
 }
 
@@ -259,7 +256,7 @@ fn test_laload_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -284,7 +281,7 @@ fn test_laload_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -304,7 +301,7 @@ fn test_laload_wrong_array_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -318,7 +315,7 @@ fn test_faload_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -332,7 +329,7 @@ fn test_faload_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -352,7 +349,7 @@ fn test_faload_wrong_array_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -366,7 +363,7 @@ fn test_daload_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Double)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Double)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -380,7 +377,7 @@ fn test_daload_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Double)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Double)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -400,7 +397,7 @@ fn test_daload_wrong_array_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -415,7 +412,7 @@ fn test_baload_success() {
 
     // byte[] retains Byte components; baload pushes an Integer value.
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Byte)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Byte)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -429,7 +426,7 @@ fn test_baload_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -449,7 +446,7 @@ fn test_baload_wrong_array_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -464,7 +461,7 @@ fn test_caload_success() {
 
     // char[] retains Char components; caload pushes an Integer value.
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Char)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Char)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -478,7 +475,7 @@ fn test_caload_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -499,7 +496,7 @@ fn test_saload_success() {
 
     // short[] retains Short components; saload pushes an Integer value.
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Short)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Short)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -513,7 +510,7 @@ fn test_saload_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
 
@@ -533,7 +530,7 @@ fn test_lastore_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push_category2(VerificationType::Long).unwrap();
@@ -548,7 +545,7 @@ fn test_lastore_wrong_value_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push_category2(VerificationType::Double).unwrap();
@@ -569,7 +566,7 @@ fn test_lastore_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Long)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Long)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push_category2(VerificationType::Long).unwrap();
@@ -590,7 +587,7 @@ fn test_fastore_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Float).unwrap();
@@ -605,7 +602,7 @@ fn test_fastore_wrong_value_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -626,7 +623,7 @@ fn test_fastore_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push(VerificationType::Float).unwrap();
@@ -647,7 +644,7 @@ fn test_dastore_success() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Double)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Double)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push_category2(VerificationType::Double).unwrap();
@@ -662,7 +659,7 @@ fn test_dastore_wrong_value_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Double)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Double)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push_category2(VerificationType::Long).unwrap();
@@ -683,7 +680,7 @@ fn test_dastore_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Double)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Double)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push_category2(VerificationType::Double).unwrap();
@@ -703,7 +700,7 @@ fn test_aastore_success() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
 
-    let string_array = VerificationType::Array(Box::new(VerificationType::java_lang_string()));
+    let string_array = VerificationType::Array(Arc::new(VerificationType::java_lang_string()));
     frame.push(string_array).unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::java_lang_string()).unwrap();
@@ -717,7 +714,7 @@ fn test_aastore_null_value_success() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
 
-    let string_array = VerificationType::Array(Box::new(VerificationType::java_lang_string()));
+    let string_array = VerificationType::Array(Arc::new(VerificationType::java_lang_string()));
     frame.push(string_array).unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Null).unwrap();
@@ -744,7 +741,7 @@ fn test_aastore_wrong_value_type_fails() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
 
-    let string_array = VerificationType::Array(Box::new(VerificationType::java_lang_string()));
+    let string_array = VerificationType::Array(Arc::new(VerificationType::java_lang_string()));
     frame.push(string_array).unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -764,7 +761,7 @@ fn test_aastore_wrong_index_type_fails() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
 
-    let string_array = VerificationType::Array(Box::new(VerificationType::java_lang_string()));
+    let string_array = VerificationType::Array(Arc::new(VerificationType::java_lang_string()));
     frame.push(string_array).unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push(VerificationType::java_lang_string()).unwrap();
@@ -785,7 +782,7 @@ fn test_aastore_primitive_array_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::java_lang_string()).unwrap();
@@ -826,7 +823,7 @@ fn test_bastore_success() {
 
     // byte[] retains Byte components; bastore consumes an Integer value.
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Byte)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Byte)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -841,7 +838,7 @@ fn test_bastore_wrong_value_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Float).unwrap();
@@ -862,7 +859,7 @@ fn test_bastore_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -884,7 +881,7 @@ fn test_castore_success() {
 
     // char[] retains Char components; castore consumes an Integer value.
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Char)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Char)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -899,7 +896,7 @@ fn test_castore_wrong_value_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Float).unwrap();
@@ -920,7 +917,7 @@ fn test_castore_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -942,7 +939,7 @@ fn test_sastore_success() {
 
     // short[] retains Short components; sastore consumes an Integer value.
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Short)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Short)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -957,7 +954,7 @@ fn test_sastore_wrong_value_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Float).unwrap();
@@ -978,7 +975,7 @@ fn test_sastore_wrong_index_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Integer)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Integer)))
         .unwrap();
     frame.push(VerificationType::Float).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -1065,12 +1062,12 @@ fn test_parse_array_component_unknown_type() {
 fn test_aaload_legacy_array_preserves_lone_surrogates() {
     let name = JavaString::from_mutf8(b"[LA\xed\xa0\x80;".to_vec()).unwrap();
     let mut frame = Frame::new(0, 2);
-    frame.push(VerificationType::Object(name)).unwrap();
+    frame.push(VerificationType::object(name)).unwrap();
     frame.push(VerificationType::Integer).unwrap();
     handle_aaload(&mut frame, &MockContext::PERMISSIVE).unwrap();
     assert_eq!(
         frame.pop().unwrap(),
-        VerificationType::Object(JavaString::from_mutf8(b"A\xed\xa0\x80".to_vec()).unwrap())
+        VerificationType::object(JavaString::from_mutf8(b"A\xed\xa0\x80".to_vec()).unwrap())
     );
 }
 
@@ -1081,9 +1078,7 @@ fn test_aaload_legacy_array_representation() {
 
     // Legacy representation: Object with name starting with '['
     frame
-        .push(VerificationType::Object(JavaString::from(
-            "[Ljava/lang/String;",
-        )))
+        .push(VerificationType::object("[Ljava/lang/String;"))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
 
@@ -1151,7 +1146,7 @@ fn test_iastore_wrong_array_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -1203,7 +1198,7 @@ fn test_bastore_wrong_array_type_fails() {
     let mut frame = Frame::new(5, 10);
 
     frame
-        .push(VerificationType::Array(Box::new(VerificationType::Float)))
+        .push(VerificationType::Array(Arc::new(VerificationType::Float)))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Integer).unwrap();
@@ -1223,9 +1218,7 @@ fn test_aastore_legacy_array_representation() {
     let ctx = MockContext::PERMISSIVE;
     let mut frame = Frame::new(5, 10);
     frame
-        .push(VerificationType::Object(JavaString::from(
-            "[Ljava/lang/Object;",
-        )))
+        .push(VerificationType::object("[Ljava/lang/Object;"))
         .unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::java_lang_string()).unwrap();
@@ -1250,7 +1243,7 @@ fn test_aastore_initialized_reference_constraints() {
     ] {
         for array in [
             VerificationType::Null,
-            VerificationType::Array(Box::new(VerificationType::java_lang_object())),
+            VerificationType::Array(Arc::new(VerificationType::java_lang_object())),
         ] {
             let mut frame = Frame::new(0, 3);
             frame.push(array).unwrap();
@@ -1262,7 +1255,7 @@ fn test_aastore_initialized_reference_constraints() {
     // An initialized Object may be stored into String[]; a mismatch is a runtime exception.
     let mut frame = Frame::new(0, 3);
     frame
-        .push(VerificationType::Array(Box::new(
+        .push(VerificationType::Array(Arc::new(
             VerificationType::java_lang_string(),
         )))
         .unwrap();
@@ -1270,9 +1263,7 @@ fn test_aastore_initialized_reference_constraints() {
     frame.push(VerificationType::java_lang_object()).unwrap();
     assert!(handle_aastore(&mut frame, &MockContext::STRICT).is_ok());
     let mut frame = Frame::new(0, 3);
-    frame
-        .push(VerificationType::Object(JavaString::from("[I")))
-        .unwrap();
+    frame.push(VerificationType::object("[I")).unwrap();
     frame.push(VerificationType::Integer).unwrap();
     frame.push(VerificationType::Null).unwrap();
     assert!(handle_aastore(&mut frame, &MockContext::PERMISSIVE).is_err());

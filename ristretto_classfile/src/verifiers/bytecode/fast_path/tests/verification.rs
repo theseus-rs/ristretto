@@ -13,7 +13,7 @@ use crate::verifiers::bytecode::handlers::test_utils::MockContext;
 use crate::verifiers::bytecode::type_system::VerificationType;
 use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::VerifyError;
-use crate::{CONSTRUCTOR_NAME, JAVA_6, JavaStr, JavaString};
+use crate::{CONSTRUCTOR_NAME, JAVA_6, JavaStr};
 
 #[test]
 fn test_fast_path_simple_method() {
@@ -146,10 +146,7 @@ fn test_fast_path_constructor_and_parameter_initial_frames() {
     assert_eq!(frame.locals[2], VerificationType::Top);
     assert_eq!(frame.locals[3], VerificationType::Double);
     assert_eq!(frame.locals[4], VerificationType::Top);
-    assert_eq!(
-        frame.locals[5],
-        VerificationType::Object(JavaString::from("TestClass"))
-    );
+    assert_eq!(frame.locals[5], VerificationType::object("TestClass"));
 
     let small = TestFastPathVerifier::create_initial_frame_static(
         &method,
@@ -264,11 +261,7 @@ fn test_fast_path_frame_compatibility_and_successor_paths() {
             .is_err()
     );
 
-    expected
-        .push(VerificationType::Object(JavaString::from(
-            "java/lang/Object",
-        )))
-        .unwrap();
+    expected.push(VerificationType::java_lang_object()).unwrap();
     assert!(
         verifier
             .validate_frame_compatibility(&computed, &expected, 0)
@@ -276,7 +269,7 @@ fn test_fast_path_frame_compatibility_and_successor_paths() {
     );
 
     let mut local_computed = Frame::new(1, 1);
-    local_computed.locals[0] = VerificationType::Object(JavaString::from("A"));
+    local_computed.locals[0] = VerificationType::object("A");
     let mut local_expected = Frame::new(1, 1);
     local_expected.locals[0] = VerificationType::Integer;
     assert!(
@@ -455,9 +448,7 @@ fn test_fast_path_reference_instruction_dispatch_type_ops() {
         .unwrap();
     assert_eq!(frame.pop().unwrap(), VerificationType::Integer);
 
-    frame
-        .push(VerificationType::Object(JavaString::from("[I")))
-        .unwrap();
+    frame.push(VerificationType::object("[I")).unwrap();
     verifier
         .handle_reference_instruction(0, &Instruction::Arraylength, &mut frame)
         .unwrap();

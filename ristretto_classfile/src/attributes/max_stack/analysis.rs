@@ -1,7 +1,7 @@
 use crate::attributes::{ExceptionTableEntry, Instruction};
 use crate::verifiers::VerifyError;
 use crate::verifiers::bytecode::control_flow::{
-    CodeInfo, compute_successors, validate_exception_table,
+    CodeInfo, compute_successors, validate_exception_table, visit_explicit_successors,
 };
 use crate::{ConstantPool, Error, Result};
 use ahash::AHashMap;
@@ -37,16 +37,68 @@ fn error(pc: usize, message: impl Into<String>) -> Error {
     .into()
 }
 
+#[inline]
+const fn is_control_flow_transfer(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::Ifeq(_)
+            | Instruction::Ifne(_)
+            | Instruction::Iflt(_)
+            | Instruction::Ifge(_)
+            | Instruction::Ifgt(_)
+            | Instruction::Ifle(_)
+            | Instruction::If_icmpeq(_)
+            | Instruction::If_icmpne(_)
+            | Instruction::If_icmplt(_)
+            | Instruction::If_icmpge(_)
+            | Instruction::If_icmpgt(_)
+            | Instruction::If_icmple(_)
+            | Instruction::If_acmpeq(_)
+            | Instruction::If_acmpne(_)
+            | Instruction::Ifnull(_)
+            | Instruction::Ifnonnull(_)
+            | Instruction::Goto(_)
+            | Instruction::Goto_w(_)
+            | Instruction::Tableswitch(_)
+            | Instruction::Lookupswitch(_)
+            | Instruction::Jsr(_)
+            | Instruction::Jsr_w(_)
+            | Instruction::Ret(_)
+            | Instruction::Ret_w(_)
+    )
+}
+
+#[inline]
+const fn is_terminating(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::Return
+            | Instruction::Ireturn
+            | Instruction::Lreturn
+            | Instruction::Freturn
+            | Instruction::Dreturn
+            | Instruction::Areturn
+            | Instruction::Athrow
+    )
+}
+
 pub(super) fn analyze(
     code: &[Instruction],
     pool: &ConstantPool<'_>,
     handlers: &[ExceptionTableEntry],
 ) -> Result<u16> {
-    let info = CodeInfo::from_code(code)?;
-    validate_exception_table(handlers, &info)?;
     if code.is_empty() {
+        validate_exception_table(handlers, &CodeInfo::new(Vec::new(), 0))?;
         return Ok(0);
     }
+
+    // Zero-allocation straight-line fast path: no exception handlers and no branches/switches/jsr/ret.
+    if handlers.is_empty() && !code.iter().any(is_control_flow_transfer) {
+        return analyze_straight_line(code, pool);
+    }
+
+    let info = CodeInfo::from_code(code)?;
+    validate_exception_table(handlers, &info)?;
 
     if code.iter().any(|instruction| {
         matches!(
@@ -63,44 +115,95 @@ pub(super) fn analyze(
     }
 }
 
+/// Zero-allocation linear stack-depth analysis for straight-line methods.
+fn analyze_straight_line(code: &[Instruction], pool: &ConstantPool<'_>) -> Result<u16> {
+    let mut pc: usize = 0;
+    let mut depth: u16 = 0;
+    let mut maximum: u16 = 0;
+    let mut reachable = true;
+    let mut last_offset: u16 = 0;
+
+    for instruction in code {
+        instruction.validate_encoding()?;
+        let offset = u16::try_from(pc)?;
+        let next_pc = pc + instruction.byte_len(pc);
+        u16::try_from(next_pc)?;
+        if reachable {
+            let (consumed, produced) = instruction.slot_counts(pool)?;
+            let remaining = depth.checked_sub(consumed).ok_or_else(|| {
+                error(
+                    pc,
+                    format!("stack underflow: need {consumed} slots, have {depth}"),
+                )
+            })?;
+            depth = remaining
+                .checked_add(produced)
+                .ok_or_else(|| error(pc, "stack depth exceeds u16::MAX"))?;
+            maximum = maximum.max(depth);
+            last_offset = offset;
+            if is_terminating(instruction) {
+                reachable = false;
+            }
+        }
+        pc = next_pc;
+    }
+
+    if reachable {
+        return Err(VerifyError::VerifyError(format!(
+            "Instruction at offset {last_offset} falls off the end of code"
+        ))
+        .into());
+    }
+    Ok(maximum)
+}
+
 // Without jsr/ret, the incoming height is the entire state of an instruction.
-// Record it at each bytecode offset, and visit each reachable instruction once.
+// Record it at each instruction index, and visit each reachable instruction once.
 fn analyze_depths(
     code: &[Instruction],
     pool: &ConstantPool<'_>,
     handlers: &[ExceptionTableEntry],
     info: &CodeInfo,
 ) -> Result<u16> {
-    let mut depths = vec![None; usize::from(info.code_length())];
-    let mut pending = Vec::new();
-    merge_depth(0, 0, &mut depths, &mut pending)?;
+    let mut depths: Vec<Option<u16>> = vec![None; code.len()];
+    let mut pending: Vec<usize> = Vec::with_capacity(code.len().min(64));
+    let resolved_handlers: Vec<(std::ops::Range<u16>, usize)> = handlers
+        .iter()
+        .map(|h| {
+            let idx = info
+                .index_at(h.handler_pc)
+                .ok_or_else(|| error(usize::from(h.handler_pc), "invalid instruction boundary"))?;
+            Ok((h.range_pc.clone(), idx))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    merge_depth_idx(0, 0, 0, &mut depths, &mut pending)?;
     let mut maximum = 0;
-    while let Some(pc) = pending.pop() {
+    let code_length = info.code_length();
+    let mut target_err: Option<Error> = None;
+
+    while let Some(idx) = pending.pop() {
         let depth = depths
-            .get(pc)
+            .get(idx)
             .copied()
             .flatten()
-            .ok_or_else(|| error(pc, "missing analysis state"))?;
+            .ok_or_else(|| error(idx, "missing analysis state"))?;
+        let offset = info
+            .offset_at(idx)
+            .ok_or_else(|| error(idx, "invalid instruction boundary"))?;
+        let pc = usize::from(offset);
         let instruction = code
-            .get(
-                info.index_at(u16::try_from(pc)?)
-                    .ok_or_else(|| error(pc, "invalid instruction boundary"))?,
-            )
+            .get(idx)
             .ok_or_else(|| error(pc, "branch target outside code"))?;
-        let offset = u16::try_from(pc)?;
         maximum = maximum.max(depth);
-        for handler in handlers {
-            if handler.range_pc.contains(&offset) {
-                merge_depth(
-                    usize::from(handler.handler_pc),
-                    1,
-                    &mut depths,
-                    &mut pending,
-                )?;
+        for (range, handler_idx) in &resolved_handlers {
+            if range.contains(&offset) {
+                let handler_pc = usize::from(info.offset_at(*handler_idx).unwrap_or(0));
+                merge_depth_idx(*handler_idx, handler_pc, 1, &mut depths, &mut pending)?;
             }
         }
 
-        let (consumed, produced) = instruction.stack_effect(pool)?;
+        let (consumed, produced) = instruction.slot_counts(pool)?;
         let remaining = depth.checked_sub(consumed).ok_or_else(|| {
             error(
                 pc,
@@ -111,27 +214,54 @@ fn analyze_depths(
             .checked_add(produced)
             .ok_or_else(|| error(pc, "stack depth exceeds u16::MAX"))?;
         maximum = maximum.max(next);
-        let (successors, _) = compute_successors(
-            offset,
-            instruction,
-            offset + u16::try_from(instruction.byte_len(pc))?,
-            info,
-        )?;
-        for successor in successors {
-            merge_depth(usize::from(successor), next, &mut depths, &mut pending)?;
+        let next_offset = info.offset_at(idx + 1).unwrap_or(code_length);
+        let falls_through =
+            visit_explicit_successors(offset, instruction, next_offset, info, |target_offset| {
+                if target_err.is_none() {
+                    let Some(target_idx) = info.index_at(target_offset) else {
+                        target_err = Some(error(
+                            usize::from(target_offset),
+                            "invalid instruction boundary",
+                        ));
+                        return Ok(());
+                    };
+                    if let Err(err) = merge_depth_idx(
+                        target_idx,
+                        usize::from(target_offset),
+                        next,
+                        &mut depths,
+                        &mut pending,
+                    ) {
+                        target_err = Some(err);
+                    }
+                }
+                Ok(())
+            })?;
+        if let Some(err) = target_err.take() {
+            return Err(err);
+        }
+        if falls_through {
+            merge_depth_idx(
+                idx + 1,
+                usize::from(next_offset),
+                next,
+                &mut depths,
+                &mut pending,
+            )?;
         }
     }
     Ok(maximum)
 }
 
-fn merge_depth(
+fn merge_depth_idx(
+    idx: usize,
     pc: usize,
     depth: u16,
     depths: &mut [Option<u16>],
     pending: &mut Vec<usize>,
 ) -> Result<()> {
     let previous = depths
-        .get_mut(pc)
+        .get_mut(idx)
         .ok_or_else(|| error(pc, "branch target outside code"))?;
     match previous {
         Some(previous) if *previous != depth => Err(error(
@@ -141,7 +271,7 @@ fn merge_depth(
         Some(_) => Ok(()),
         None => {
             *previous = Some(depth);
-            pending.push(pc);
+            pending.push(idx);
             Ok(())
         }
     }
@@ -195,7 +325,7 @@ fn analyze_legacy(
             }
         }
 
-        let (consumed, produced) = instruction.stack_effect(pool)?;
+        let (consumed, produced) = instruction.slot_counts(pool)?;
         let remaining = state.depth.checked_sub(consumed).ok_or_else(|| {
             error(
                 location.pc,

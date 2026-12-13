@@ -218,7 +218,12 @@ public class Main {
         let result = response.events.last().ok_or("missing error")?;
         assert_eq!("error", result["type"]);
         assert_ne!(result["message"].as_str().ok_or("missing message")?, "");
-        assert!(output(&response.events, "stderr")?.contains(diagnostic));
+        let stderr = output(&response.events, "stderr")?;
+        assert!(
+            stderr.contains(diagnostic),
+            "expected stderr to contain {diagnostic:?}, got:\n{stderr}\n(events: {:?})",
+            response.events
+        );
     }
 
     let response = request(
@@ -244,7 +249,17 @@ fn run_interactive(
     java_home: &Path,
     requests: &[Value],
 ) -> Result<Vec<Value>, Box<dyn Error>> {
+    interactive_in(workspace, java_home, requests, &std::env::current_dir()?)
+}
+
+fn interactive_in(
+    workspace: &Path,
+    java_home: &Path,
+    requests: &[Value],
+    cwd: &Path,
+) -> Result<Vec<Value>, Box<dyn Error>> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ristretto_playground"))
+        .current_dir(cwd)
         .arg("--interactive")
         .env("RISTRETTO_PLAYGROUND_JAVA_HOME", java_home)
         .env("RISTRETTO_PLAYGROUND_WORKSPACE", workspace)
@@ -275,6 +290,68 @@ fn run_interactive(
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<Vec<Value>, _>>()?)
+}
+
+fn compile_dependency(workspace: &Path, jdk: &Path) -> Result<(), Box<dyn Error>> {
+    fs::write(
+        workspace.join("Dep.java"),
+        "class Dep { static final int N = 17; }",
+    )?;
+    let compiled = Command::new(ristretto_test_util::jdk::tool_path(jdk, "javac"))
+        .current_dir(workspace)
+        .arg("Dep.java")
+        .output()?;
+    assert!(compiled.status.success(), "{compiled:?}");
+    fs::remove_file(workspace.join("Dep.java"))?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_compiler_uses_workspace_as_class_path() -> Result<(), Box<dyn Error>> {
+    let (jdk, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let cwd = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    compile_dependency(workspace.path(), &jdk)?;
+    let request = json!({"id": 1, "action": "compile", "javaVersion": 25, "className": "Main",
+                         "source": "class Main { int n = Dep.N; }"});
+    let events = interactive_in(
+        workspace.path(),
+        &jdk,
+        std::slice::from_ref(&request),
+        cwd.path(),
+    )?;
+    assert_eq!(
+        "done",
+        events.last().ok_or("no result")?["type"],
+        "{}",
+        output(&events, "stderr")?
+    );
+    let events = interactive_in(cwd.path(), &jdk, &[request], workspace.path())?;
+    assert_eq!("error", events.last().ok_or("no result")?["type"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_compiler_refreshes_workspace_between_requests() -> Result<(), Box<dyn Error>> {
+    let (jdk, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let workspace = tempfile::tempdir()?;
+    compile_dependency(workspace.path(), &jdk)?;
+    let requests = [1, 2].map(|id| {
+        json!({
+            "id": id, "action": "run", "javaVersion": 25, "className": "Main",
+            "source": r#"class Main { public static void main(String[] args) throws Exception {
+            System.out.print(Dep.N);
+            java.nio.file.Files.deleteIfExists(java.nio.file.Paths.get("Dep.class"));
+        }}"#
+        })
+    });
+    let events = interactive_in(workspace.path(), &jdk, &requests, workspace.path())?;
+    assert!(events.iter().any(|e| e["id"] == 1 && e["type"] == "done"));
+    assert!(!workspace.path().join("Dep.class").exists());
+    assert_eq!("17", output(&events, "stdout")?);
+    assert_eq!("error", events.last().ok_or("no result")?["type"]);
+    assert!(output(&events, "stderr")?.contains("Dep"));
+    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -739,4 +816,140 @@ async fn jshell_reload_preserves_live_snippets_and_drops() -> Result<(), Box<dyn
     assert!(variables.contains("int answer = 21"));
     assert!(!variables.contains("removed"));
     Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn java_compiler_selector_supports_ristretto_and_openjdk_backends()
+-> Result<(), Box<dyn Error>> {
+    let (java_home, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+    let directory = tempfile::tempdir()?;
+    let requests = [
+        // 1. Default compiler ("ristretto") renders annotated errors with ANSI color codes.
+        json!({
+            "id": 101,
+            "action": "compile",
+            "javaVersion": 25,
+            "className": "Main",
+            "source": "public class Main { int x = \"wrong\"; }",
+        }),
+        // 2. Explicit "ristretto" compiler compiles & runs Java 25 compact source file.
+        json!({
+            "id": 102,
+            "action": "run",
+            "javaVersion": 25,
+            "compiler": "ristretto",
+            "className": "Main",
+            "source": "void main() { IO.println(\"ristretto-ok\"); }",
+            "includeBytecode": true,
+        }),
+        // 3. Explicit "openjdk" compiler compiles & runs via OpenJDK javac in VM.
+        json!({
+            "id": 103,
+            "action": "run",
+            "javaVersion": 25,
+            "compiler": "openjdk",
+            "className": "Main",
+            "source": "public class Main { public static void main(String[] args) { System.out.print(\"openjdk-ok\"); } }",
+            "includeBytecode": true,
+        }),
+        // 4. OpenJDK compilation failure sets `reported: true` once diagnostics are streamed.
+        json!({
+            "id": 104,
+            "action": "compile",
+            "javaVersion": 25,
+            "compiler": "openjdk",
+            "className": "Main",
+            "source": "public class Main { int x = \"wrong\"; }",
+        }),
+        // 5. Empty/whitespace className is rejected consistently by Ristretto backend.
+        json!({
+            "id": 105,
+            "action": "compile",
+            "javaVersion": 25,
+            "compiler": "ristretto",
+            "className": "   ",
+            "source": "public class Main {}",
+        }),
+    ];
+
+    let events = run_interactive(directory.path(), &java_home, &requests)?;
+    verify_compiler_selector_events(&events)
+}
+
+fn verify_compiler_selector_events(events: &[Value]) -> Result<(), Box<dyn Error>> {
+    let for_id = |id: u64| {
+        events
+            .iter()
+            .filter(|event| event["id"] == id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    let err_events = for_id(101);
+    let err_terminal = err_events.last().ok_or("missing ristretto error")?;
+    assert_eq!("error", err_terminal["type"]);
+    assert_eq!(true, err_terminal["reported"]);
+    let stderr = output(&err_events, "stderr")?;
+    assert!(
+        stderr.contains("\x1b["),
+        "expected ANSI color codes in ristretto diagnostics, got:\n{stderr}"
+    );
+    let plain_stderr = strip_ansi(&stderr);
+    assert!(
+        plain_stderr.contains("--> Main.java:1:"),
+        "expected annotated error location, got:\n{plain_stderr}"
+    );
+    assert!(
+        plain_stderr.contains("error["),
+        "expected annotated error code header, got:\n{plain_stderr}"
+    );
+
+    let ristretto_run = for_id(102);
+    assert_eq!(
+        "done",
+        ristretto_run.last().ok_or("missing ristretto done")?["type"]
+    );
+    assert_eq!(
+        "ristretto-ok\n",
+        output(&ristretto_run, "stdout")?.replace("\r\n", "\n")
+    );
+    assert!(ristretto_run.iter().any(|e| e["type"] == "bytecode"));
+
+    let openjdk_run = for_id(103);
+    assert_eq!(
+        "done",
+        openjdk_run.last().ok_or("missing openjdk done")?["type"]
+    );
+    assert_eq!("openjdk-ok", output(&openjdk_run, "stdout")?);
+    assert!(openjdk_run.iter().any(|e| e["type"] == "bytecode"));
+
+    let openjdk_err = for_id(104);
+    let openjdk_err_terminal = openjdk_err.last().ok_or("missing openjdk error")?;
+    assert_eq!("error", openjdk_err_terminal["type"]);
+    assert_eq!(true, openjdk_err_terminal["reported"]);
+    assert!(output(&openjdk_err, "stderr")?.contains("Main.java:1:"));
+
+    let empty_name = for_id(105);
+    let empty_name_terminal = empty_name.last().ok_or("missing empty className error")?;
+    assert_eq!("error", empty_name_terminal["type"]);
+    assert_eq!("invalid javac arguments", empty_name_terminal["message"]);
+    Ok(())
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
