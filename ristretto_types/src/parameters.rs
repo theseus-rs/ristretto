@@ -7,7 +7,7 @@ use std::fmt::Display;
 /// Parameters for Ristretto VM methods
 #[derive(Clone, Debug, Default)]
 pub struct Parameters {
-    parameters: SmallVec<[Value; 4]>,
+    parameters: SmallVec<[Value; 6]>,
     /// Resolved caller signature for a signature-polymorphic invocation.
     pub call_site_type: Option<Value>,
 }
@@ -227,11 +227,11 @@ mod tests {
 
     #[test]
     fn inline_arguments_spill_without_reordering() -> Result<()> {
-        let mut parameters: Parameters = (0..4).map(Value::Int).collect();
+        let mut parameters: Parameters = (0..6).map(Value::Int).collect();
         assert!(!parameters.parameters.spilled());
-        parameters.push_int(4);
+        parameters.push_int(6);
         assert!(parameters.parameters.spilled());
-        for expected in (0..5).rev() {
+        for expected in (0..7).rev() {
             assert_eq!(parameters.pop_int()?, expected);
         }
         assert!(matches!(parameters.pop(), Err(ParametersUnderflow)));

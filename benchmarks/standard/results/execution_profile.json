@@ -1,0 +1,6883 @@
+{
+  "schema_version": 1,
+  "mode": "profile",
+  "environment": {
+    "timestamp_utc": "2026-12-11T04:10:02.694306+00:00",
+    "os": "Windows-11-AMD64",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.17",
+    "cpu": "Intel(R) Core(TM) i9-14900",
+    "logical_cpus": 32,
+    "memory_gib": 63.7,
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "java": "openjdk version \"25.0.5.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS)\nOpenJDK 64-Bit Server VM Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS, mixed mode, sharing)",
+    "wasmtime": null,
+    "cpus": null,
+    "workers": 2,
+    "heap_mib": 256,
+    "warmup_iters": 10,
+    "measured_iters": 10,
+    "repeats": 3,
+    "seed": 42,
+    "classes_sha256": "51fcf6485eb5b78a6b60b7597941815eebb7a0fcfd4770e6089444985e94405f"
+  },
+  "build_manifest": {
+    "awfy_commit": "d3faaf2f9a003c522d900f14acde245afc99c4f7",
+    "awfy_url": "https://github.com/smarr/are-we-fast-yet/archive/d3faaf2f9a003c522d900f14acde245afc99c4f7.zip",
+    "awfy_sha256": "4f394e9d027735d0439b9f26a85f7dad2a22dc8b55a93b5a70162a6f30323add",
+    "scimark2_url": "https://math.nist.gov/scimark2/scimark2src.zip",
+    "scimark2_sha256": "16481e1aa1fc9666ea1a566ada7a5d8f4a51e7939ed1b208b96bd96c1c13fca3",
+    "driver_sha256": "bc94e111b2e65dfbd3a50e246b295484100e25a52829b1e64be4d469df768ae8",
+    "classes_sha256": "51fcf6485eb5b78a6b60b7597941815eebb7a0fcfd4770e6089444985e94405f",
+    "source_count": 90,
+    "class_count": 104,
+    "classes_dir": "C:\\Users\\brianheineman\\development\\ristretto\\benchmarks\\standard\\build\\classes"
+  },
+  "benchmarks": [
+    {
+      "benchmark": "Bounce",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 1500,
+      "status": "ok",
+      "wall_s": 2.0835,
+      "total_methods_seen": 2514,
+      "compiled_methods": 499,
+      "total_compile_ms": 868.87,
+      "total_code_bytes": 4642272,
+      "total_interp_entries": 12577,
+      "total_compiled_entries": 15352,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 3287,
+      "rejection_reasons": {
+        "native_method": 97
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [
+        {
+          "class": "java/lang/ref/ReferenceQueue",
+          "name": "poll",
+          "descriptor": "()Ljava/lang/ref/Reference;",
+          "interpreter_entries": 427,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 278,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "register",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 278,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        }
+      ],
+      "top_hot_compiled": [
+        {
+          "class": "Bounce$$Lambda+0x0000000000000007",
+          "name": "apply",
+          "descriptor": "(I)Ljava/lang/Object;",
+          "compiled_entries": 1485,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 436300,
+          "generated_code_bytes": 647
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "next",
+          "descriptor": "()Z",
+          "compiled_entries": 595,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 2362200,
+          "generated_code_bytes": 11820
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "bci",
+          "descriptor": "()I",
+          "compiled_entries": 583,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 111600,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/util/Objects",
+          "name": "requireNonNull",
+          "descriptor": "(Ljava/lang/Object;)Ljava/lang/Object;",
+          "compiled_entries": 448,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/Enum",
+          "name": "ordinal",
+          "descriptor": "()I",
+          "compiled_entries": 365,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "size",
+          "descriptor": "()I",
+          "compiled_entries": 343,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 126300,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "entryByIndex",
+          "descriptor": "(I)Ljava/lang/classfile/constantpool/PoolEntry;",
+          "compiled_entries": 327,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1810500,
+          "generated_code_bytes": 9926
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry",
+          "name": "width",
+          "descriptor": "()I",
+          "compiled_entries": 323,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 111000,
+          "generated_code_bytes": 165
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 316,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "opcode",
+          "descriptor": "()I",
+          "compiled_entries": 292,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 144800,
+          "generated_code_bytes": 317
+        },
+        {
+          "class": "java/lang/ref/FinalReference",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V",
+          "compiled_entries": 278,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/StackMapGenerator",
+          "name": "processBlock",
+          "descriptor": "(Ljdk/internal/classfile/impl/RawBytecodeHelper;)Z",
+          "compiled_entries": 276,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 93566300,
+          "generated_code_bytes": 426395
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterType",
+          "descriptor": "(I)Ljava/lang/Class;",
+          "compiled_entries": 227,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 171500,
+          "generated_code_bytes": 482
+        },
+        {
+          "class": "java/lang/classfile/Opcode",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/String;IIILjava/lang/classfile/Opcode$Kind;)V",
+          "compiled_entries": 198,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 345700,
+          "generated_code_bytes": 1671
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry$Utf8EntryImpl",
+          "name": "writeTo",
+          "descriptor": "(Ljdk/internal/classfile/impl/BufWriterImpl;)V",
+          "compiled_entries": 173,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 654600,
+          "generated_code_bytes": 3117
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 646794,
+        "managed_bytes": 25802064,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 3
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 3,
+        "phase_begin_cycle": {
+          "count": 3,
+          "total_ns": 265000,
+          "min_ns": 69300,
+          "p50_ns": 81920,
+          "p95_ns": 114600,
+          "p99_ns": 114600,
+          "p999_ns": 114600,
+          "p9999_ns": 114600,
+          "max_ns": 114600
+        },
+        "phase_root_scan": {
+          "count": 3,
+          "total_ns": 398600,
+          "min_ns": 63300,
+          "p50_ns": 163840,
+          "p95_ns": 179300,
+          "p99_ns": 179300,
+          "p999_ns": 179300,
+          "p9999_ns": 179300,
+          "max_ns": 179300
+        },
+        "phase_marking": {
+          "count": 3,
+          "total_ns": 1358800,
+          "min_ns": 291900,
+          "p50_ns": 524288,
+          "p95_ns": 561100,
+          "p99_ns": 561100,
+          "p999_ns": 561100,
+          "p9999_ns": 561100,
+          "max_ns": 561100
+        },
+        "phase_remark": {
+          "count": 3,
+          "total_ns": 98600,
+          "min_ns": 20400,
+          "p50_ns": 28672,
+          "p95_ns": 50700,
+          "p99_ns": 50700,
+          "p999_ns": 50700,
+          "p9999_ns": 50700,
+          "max_ns": 50700
+        },
+        "phase_ref_process": {
+          "count": 3,
+          "total_ns": 32900,
+          "min_ns": 6800,
+          "p50_ns": 10240,
+          "p95_ns": 17800,
+          "p99_ns": 17800,
+          "p999_ns": 17800,
+          "p9999_ns": 17800,
+          "max_ns": 17800
+        },
+        "phase_sweeping": {
+          "count": 3,
+          "total_ns": 185000,
+          "min_ns": 22300,
+          "p50_ns": 40960,
+          "p95_ns": 128700,
+          "p99_ns": 128700,
+          "p999_ns": 128700,
+          "p9999_ns": 128700,
+          "max_ns": 128700
+        },
+        "phase_finishing": {
+          "count": 3,
+          "total_ns": 275700,
+          "min_ns": 75200,
+          "p50_ns": 98304,
+          "p95_ns": 115300,
+          "p99_ns": 115300,
+          "p999_ns": 115300,
+          "p9999_ns": 115300,
+          "max_ns": 115300
+        },
+        "young_cycle_total": {
+          "count": 3,
+          "total_ns": 2629100,
+          "min_ns": 604200,
+          "p50_ns": 1048576,
+          "p95_ns": 1075700,
+          "p99_ns": 1075700,
+          "p999_ns": 1075700,
+          "p9999_ns": 1075700,
+          "max_ns": 1075700
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 6,
+          "total_ns": 50400,
+          "min_ns": 2200,
+          "p50_ns": 3072,
+          "p95_ns": 20600,
+          "p99_ns": 20600,
+          "p999_ns": 20600,
+          "p9999_ns": 20600,
+          "max_ns": 20600
+        },
+        "handshake_ttsp": {
+          "count": 30,
+          "total_ns": 62300,
+          "min_ns": 300,
+          "p50_ns": 2048,
+          "p95_ns": 5120,
+          "p99_ns": 6900,
+          "p999_ns": 6900,
+          "p9999_ns": 6900,
+          "max_ns": 6900
+        },
+        "tlab_refill": {
+          "count": 2107,
+          "total_ns": 18871500,
+          "min_ns": 0,
+          "p50_ns": 448,
+          "p95_ns": 40960,
+          "p99_ns": 57344,
+          "p999_ns": 131072,
+          "p9999_ns": 222200,
+          "max_ns": 222200
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "List",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 1500,
+      "status": "ok",
+      "wall_s": 1.7739,
+      "total_methods_seen": 1444,
+      "compiled_methods": 99,
+      "total_compile_ms": 108.28,
+      "total_code_bytes": 578531,
+      "total_interp_entries": 1573,
+      "total_compiled_entries": 837,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 423,
+      "rejection_reasons": {
+        "native_method": 79
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 57,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1068900,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "List",
+          "name": "makeList",
+          "descriptor": "(I)LList$Element;",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 466100,
+          "generated_code_bytes": 2302
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 162700,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 461600,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "List",
+          "name": "tak",
+          "descriptor": "(LList$Element;LList$Element;LList$Element;)LList$Element;",
+          "compiled_entries": 44,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1045300,
+          "generated_code_bytes": 7934
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 36,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 123000,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 500100,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 24,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 650800,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "List$Element",
+          "name": "getNext",
+          "descriptor": "()LList$Element;",
+          "compiled_entries": 18,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 124800,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1179800,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "isLatin1",
+          "descriptor": "()Z",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "List",
+          "name": "isShorterThan",
+          "descriptor": "(LList$Element;LList$Element;)Z",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 315100,
+          "generated_code_bytes": 1346
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 945785,
+        "managed_bytes": 30578800,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 470,
+          "total_ns": 13335700,
+          "min_ns": 2300,
+          "p50_ns": 32768,
+          "p95_ns": 49152,
+          "p99_ns": 65536,
+          "p999_ns": 106800,
+          "p9999_ns": 106800,
+          "max_ns": 106800
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "Mandelbrot",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 500,
+      "status": "ok",
+      "wall_s": 0.9944,
+      "total_methods_seen": 1436,
+      "compiled_methods": 91,
+      "total_compile_ms": 105.3,
+      "total_code_bytes": 553799,
+      "total_interp_entries": 1468,
+      "total_compiled_entries": 682,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 387,
+      "rejection_reasons": {
+        "native_method": 79
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 51,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1021800,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 141100,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 458000,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 36,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 136800,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 472300,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 562300,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1146400,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "isLatin1",
+          "descriptor": "()Z",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "Mandelbrot",
+          "name": "mandelbrot",
+          "descriptor": "(I)I",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 492500,
+          "generated_code_bytes": 1528
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flush",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 677800,
+          "generated_code_bytes": 3070
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flushBuffer",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 372500,
+          "generated_code_bytes": 1567
+        },
+        {
+          "class": "java/io/BufferedWriter",
+          "name": "ensureOpen",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 358300,
+          "generated_code_bytes": 1333
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 15785,
+        "managed_bytes": 818784,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "NBody",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 250000,
+      "status": "ok",
+      "wall_s": 1.2564,
+      "total_methods_seen": 1449,
+      "compiled_methods": 105,
+      "total_compile_ms": 114.44,
+      "total_code_bytes": 608206,
+      "total_interp_entries": 1618,
+      "total_compiled_entries": 767,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 480,
+      "rejection_reasons": {
+        "native_method": 79
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 63,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 985900,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "nbody/Body",
+          "name": "<init>",
+          "descriptor": "(DDDDDDD)V",
+          "compiled_entries": 60,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 255800,
+          "generated_code_bytes": 1056
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 140200,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 505700,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 36,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 122200,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 492400,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 24,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 541700,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1139000,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "isLatin1",
+          "descriptor": "()Z",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flush",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 642300,
+          "generated_code_bytes": 3070
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flushBuffer",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 370000,
+          "generated_code_bytes": 1567
+        },
+        {
+          "class": "java/io/BufferedWriter",
+          "name": "ensureOpen",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 355900,
+          "generated_code_bytes": 1333
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 15925,
+        "managed_bytes": 828704,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "Permute",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 1000,
+      "status": "ok",
+      "wall_s": 1.322,
+      "total_methods_seen": 1438,
+      "compiled_methods": 94,
+      "total_compile_ms": 107.58,
+      "total_code_bytes": 556518,
+      "total_interp_entries": 1483,
+      "total_compiled_entries": 702,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 408,
+      "rejection_reasons": {
+        "native_method": 79
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 57,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1083100,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 147400,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 475000,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 36,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 118600,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 480600,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 24,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 614400,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1150000,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "isLatin1",
+          "descriptor": "()Z",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "Permute",
+          "name": "permute",
+          "descriptor": "(I)V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 1097800,
+          "generated_code_bytes": 5821
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flush",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 633700,
+          "generated_code_bytes": 3070
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flushBuffer",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 369500,
+          "generated_code_bytes": 1567
+        },
+        {
+          "class": "java/io/BufferedWriter",
+          "name": "ensureOpen",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 405500,
+          "generated_code_bytes": 1333
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 55785,
+        "managed_bytes": 2418800,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 26,
+          "total_ns": 191400,
+          "min_ns": 3300,
+          "p50_ns": 6144,
+          "p95_ns": 14336,
+          "p99_ns": 30600,
+          "p999_ns": 30600,
+          "p9999_ns": 30600,
+          "max_ns": 30600
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "Queens",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 1000,
+      "status": "ok",
+      "wall_s": 0.8694,
+      "total_methods_seen": 1442,
+      "compiled_methods": 99,
+      "total_compile_ms": 107.13,
+      "total_code_bytes": 562662,
+      "total_interp_entries": 1542,
+      "total_compiled_entries": 678,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 408,
+      "rejection_reasons": {
+        "native_method": 79
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 57,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1087600,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 147400,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 457900,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 36,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 125800,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 511700,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 24,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 556600,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1177200,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "isLatin1",
+          "descriptor": "()Z",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flush",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 644600,
+          "generated_code_bytes": 3070
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flushBuffer",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 373600,
+          "generated_code_bytes": 1567
+        },
+        {
+          "class": "java/io/BufferedWriter",
+          "name": "ensureOpen",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 358400,
+          "generated_code_bytes": 1333
+        },
+        {
+          "class": "java/io/PrintStream",
+          "name": "ensureOpen",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 325100,
+          "generated_code_bytes": 1333
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 815785,
+        "managed_bytes": 29618816,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 455,
+          "total_ns": 13854800,
+          "min_ns": 2000,
+          "p50_ns": 32768,
+          "p95_ns": 49152,
+          "p99_ns": 81920,
+          "p999_ns": 92300,
+          "p9999_ns": 92300,
+          "max_ns": 92300
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "Sieve",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 3000,
+      "status": "ok",
+      "wall_s": 1.1759,
+      "total_methods_seen": 1443,
+      "compiled_methods": 95,
+      "total_compile_ms": 110.06,
+      "total_code_bytes": 546838,
+      "total_interp_entries": 1503,
+      "total_compiled_entries": 703,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 412,
+      "rejection_reasons": {
+        "native_method": 80
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 57,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1020900,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 145800,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 463100,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 36,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 122500,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 477000,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 24,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 621500,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1188500,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "isLatin1",
+          "descriptor": "()Z",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "Sieve",
+          "name": "sieve",
+          "descriptor": "([ZI)I",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 293400,
+          "generated_code_bytes": 951
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flush",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 639400,
+          "generated_code_bytes": 3070
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flushBuffer",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 419000,
+          "generated_code_bytes": 1567
+        },
+        {
+          "class": "java/io/BufferedWriter",
+          "name": "ensureOpen",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 369300,
+          "generated_code_bytes": 1333
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 16840,
+        "managed_bytes": 5260032,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 9
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 9,
+        "phase_begin_cycle": {
+          "count": 9,
+          "total_ns": 747100,
+          "min_ns": 49400,
+          "p50_ns": 81920,
+          "p95_ns": 146900,
+          "p99_ns": 146900,
+          "p999_ns": 146900,
+          "p9999_ns": 146900,
+          "max_ns": 146900
+        },
+        "phase_root_scan": {
+          "count": 9,
+          "total_ns": 664200,
+          "min_ns": 43200,
+          "p50_ns": 57344,
+          "p95_ns": 157500,
+          "p99_ns": 157500,
+          "p999_ns": 157500,
+          "p9999_ns": 157500,
+          "max_ns": 157500
+        },
+        "phase_marking": {
+          "count": 9,
+          "total_ns": 1047900,
+          "min_ns": 8300,
+          "p50_ns": 10240,
+          "p95_ns": 445900,
+          "p99_ns": 445900,
+          "p999_ns": 445900,
+          "p9999_ns": 445900,
+          "max_ns": 445900
+        },
+        "phase_remark": {
+          "count": 9,
+          "total_ns": 286200,
+          "min_ns": 19200,
+          "p50_ns": 32768,
+          "p95_ns": 67700,
+          "p99_ns": 67700,
+          "p999_ns": 67700,
+          "p9999_ns": 67700,
+          "max_ns": 67700
+        },
+        "phase_ref_process": {
+          "count": 9,
+          "total_ns": 52600,
+          "min_ns": 3000,
+          "p50_ns": 5120,
+          "p95_ns": 16300,
+          "p99_ns": 16300,
+          "p999_ns": 16300,
+          "p9999_ns": 16300,
+          "max_ns": 16300
+        },
+        "phase_sweeping": {
+          "count": 9,
+          "total_ns": 292500,
+          "min_ns": 10100,
+          "p50_ns": 14336,
+          "p95_ns": 167400,
+          "p99_ns": 167400,
+          "p999_ns": 167400,
+          "p9999_ns": 167400,
+          "max_ns": 167400
+        },
+        "phase_finishing": {
+          "count": 9,
+          "total_ns": 711600,
+          "min_ns": 64400,
+          "p50_ns": 81920,
+          "p95_ns": 117800,
+          "p99_ns": 117800,
+          "p999_ns": 117800,
+          "p9999_ns": 117800,
+          "max_ns": 117800
+        },
+        "young_cycle_total": {
+          "count": 9,
+          "total_ns": 3851200,
+          "min_ns": 237600,
+          "p50_ns": 327680,
+          "p95_ns": 1039800,
+          "p99_ns": 1039800,
+          "p999_ns": 1039800,
+          "p9999_ns": 1039800,
+          "max_ns": 1039800
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 18,
+          "total_ns": 258000,
+          "min_ns": 2000,
+          "p50_ns": 20480,
+          "p95_ns": 22500,
+          "p99_ns": 22500,
+          "p999_ns": 22500,
+          "p9999_ns": 22500,
+          "max_ns": 22500
+        },
+        "handshake_ttsp": {
+          "count": 90,
+          "total_ns": 121000,
+          "min_ns": 200,
+          "p50_ns": 1280,
+          "p95_ns": 3584,
+          "p99_ns": 6200,
+          "p999_ns": 6200,
+          "p9999_ns": 6200,
+          "max_ns": 6200
+        },
+        "tlab_refill": {
+          "count": 5003,
+          "total_ns": 19884400,
+          "min_ns": 100,
+          "p50_ns": 320,
+          "p95_ns": 40960,
+          "p99_ns": 49152,
+          "p999_ns": 81920,
+          "p9999_ns": 118800,
+          "max_ns": 118800
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "Storage",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 200,
+      "status": "ok",
+      "wall_s": 1.9568,
+      "total_methods_seen": 2516,
+      "compiled_methods": 498,
+      "total_compile_ms": 850.45,
+      "total_code_bytes": 4617927,
+      "total_interp_entries": 12578,
+      "total_compiled_entries": 14051,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 3290,
+      "rejection_reasons": {
+        "native_method": 97
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [
+        {
+          "class": "java/lang/ref/ReferenceQueue",
+          "name": "poll",
+          "descriptor": "()Ljava/lang/ref/Reference;",
+          "interpreter_entries": 443,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 278,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "register",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 278,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        }
+      ],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "next",
+          "descriptor": "()Z",
+          "compiled_entries": 615,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 2167400,
+          "generated_code_bytes": 11820
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "bci",
+          "descriptor": "()I",
+          "compiled_entries": 603,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 105500,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/util/Objects",
+          "name": "requireNonNull",
+          "descriptor": "(Ljava/lang/Object;)Ljava/lang/Object;",
+          "compiled_entries": 453,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/Enum",
+          "name": "ordinal",
+          "descriptor": "()I",
+          "compiled_entries": 365,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "size",
+          "descriptor": "()I",
+          "compiled_entries": 351,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 129100,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "entryByIndex",
+          "descriptor": "(I)Ljava/lang/classfile/constantpool/PoolEntry;",
+          "compiled_entries": 335,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1859200,
+          "generated_code_bytes": 9926
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry",
+          "name": "width",
+          "descriptor": "()I",
+          "compiled_entries": 331,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 105700,
+          "generated_code_bytes": 165
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 310,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "opcode",
+          "descriptor": "()I",
+          "compiled_entries": 302,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 135900,
+          "generated_code_bytes": 317
+        },
+        {
+          "class": "jdk/internal/classfile/impl/StackMapGenerator",
+          "name": "processBlock",
+          "descriptor": "(Ljdk/internal/classfile/impl/RawBytecodeHelper;)Z",
+          "compiled_entries": 286,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 92143400,
+          "generated_code_bytes": 426395
+        },
+        {
+          "class": "java/lang/ref/FinalReference",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V",
+          "compiled_entries": 278,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterType",
+          "descriptor": "(I)Ljava/lang/Class;",
+          "compiled_entries": 243,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 180200,
+          "generated_code_bytes": 482
+        },
+        {
+          "class": "java/lang/classfile/Opcode",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/String;IIILjava/lang/classfile/Opcode$Kind;)V",
+          "compiled_entries": 198,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 402900,
+          "generated_code_bytes": 1671
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry$Utf8EntryImpl",
+          "name": "writeTo",
+          "descriptor": "(Ljdk/internal/classfile/impl/BufWriterImpl;)V",
+          "compiled_entries": 177,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 677700,
+          "generated_code_bytes": 3117
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry",
+          "name": "index",
+          "descriptor": "()I",
+          "compiled_entries": 154,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 133800,
+          "generated_code_bytes": 310
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 2059348,
+        "managed_bytes": 118252960,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 39
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 39,
+        "phase_begin_cycle": {
+          "count": 39,
+          "total_ns": 2949300,
+          "min_ns": 6100,
+          "p50_ns": 65536,
+          "p95_ns": 196608,
+          "p99_ns": 518300,
+          "p999_ns": 518300,
+          "p9999_ns": 518300,
+          "max_ns": 518300
+        },
+        "phase_root_scan": {
+          "count": 39,
+          "total_ns": 2766300,
+          "min_ns": 39900,
+          "p50_ns": 65536,
+          "p95_ns": 163840,
+          "p99_ns": 178700,
+          "p999_ns": 178700,
+          "p9999_ns": 178700,
+          "max_ns": 178700
+        },
+        "phase_marking": {
+          "count": 39,
+          "total_ns": 9420200,
+          "min_ns": 89800,
+          "p50_ns": 196608,
+          "p95_ns": 786432,
+          "p99_ns": 786700,
+          "p999_ns": 786700,
+          "p9999_ns": 786700,
+          "max_ns": 786700
+        },
+        "phase_remark": {
+          "count": 39,
+          "total_ns": 1761100,
+          "min_ns": 27900,
+          "p50_ns": 49152,
+          "p95_ns": 98304,
+          "p99_ns": 111800,
+          "p999_ns": 111800,
+          "p9999_ns": 111800,
+          "max_ns": 111800
+        },
+        "phase_ref_process": {
+          "count": 39,
+          "total_ns": 386500,
+          "min_ns": 5800,
+          "p50_ns": 10240,
+          "p95_ns": 20480,
+          "p99_ns": 35400,
+          "p999_ns": 35400,
+          "p9999_ns": 35400,
+          "max_ns": 35400
+        },
+        "phase_sweeping": {
+          "count": 39,
+          "total_ns": 1040400,
+          "min_ns": 5400,
+          "p50_ns": 16384,
+          "p95_ns": 114688,
+          "p99_ns": 197200,
+          "p999_ns": 197200,
+          "p9999_ns": 197200,
+          "max_ns": 197200
+        },
+        "phase_finishing": {
+          "count": 39,
+          "total_ns": 3144800,
+          "min_ns": 1600,
+          "p50_ns": 65536,
+          "p95_ns": 458752,
+          "p99_ns": 492400,
+          "p999_ns": 492400,
+          "p9999_ns": 492400,
+          "max_ns": 492400
+        },
+        "young_cycle_total": {
+          "count": 38,
+          "total_ns": 20767100,
+          "min_ns": 309200,
+          "p50_ns": 458752,
+          "p95_ns": 1310720,
+          "p99_ns": 1754700,
+          "p999_ns": 1754700,
+          "p9999_ns": 1754700,
+          "max_ns": 1754700
+        },
+        "full_cycle_total": {
+          "count": 1,
+          "total_ns": 831500,
+          "min_ns": 831500,
+          "p50_ns": 831500,
+          "p95_ns": 831500,
+          "p99_ns": 831500,
+          "p999_ns": 831500,
+          "p9999_ns": 831500,
+          "max_ns": 831500
+        },
+        "handshake_round": {
+          "count": 78,
+          "total_ns": 1166400,
+          "min_ns": 1500,
+          "p50_ns": 20480,
+          "p95_ns": 28672,
+          "p99_ns": 33000,
+          "p999_ns": 33000,
+          "p9999_ns": 33000,
+          "max_ns": 33000
+        },
+        "handshake_ttsp": {
+          "count": 390,
+          "total_ns": 587000,
+          "min_ns": 200,
+          "p50_ns": 1280,
+          "p95_ns": 3072,
+          "p99_ns": 7168,
+          "p999_ns": 27600,
+          "p9999_ns": 27600,
+          "max_ns": 27600
+        },
+        "tlab_refill": {
+          "count": 27532,
+          "total_ns": 76010300,
+          "min_ns": 0,
+          "p50_ns": 256,
+          "p95_ns": 28672,
+          "p99_ns": 40960,
+          "p999_ns": 65536,
+          "p9999_ns": 260800,
+          "max_ns": 260800
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 5,
+          "total_ns": 1600,
+          "min_ns": 200,
+          "p50_ns": 320,
+          "p95_ns": 400,
+          "p99_ns": 400,
+          "p999_ns": 400,
+          "p9999_ns": 400,
+          "max_ns": 400
+        }
+      }
+    },
+    {
+      "benchmark": "Towers",
+      "suite": "awfy",
+      "category": "awfy-micro",
+      "inner": 100,
+      "status": "ok",
+      "wall_s": 1.0558,
+      "total_methods_seen": 1446,
+      "compiled_methods": 101,
+      "total_compile_ms": 115.41,
+      "total_code_bytes": 596704,
+      "total_interp_entries": 1603,
+      "total_compiled_entries": 772,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 402,
+      "rejection_reasons": {
+        "native_method": 79
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 51,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1192400,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 159300,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 487700,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 36,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 132300,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 479400,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 551900,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "Towers$TowersDisk",
+          "name": "setNext",
+          "descriptor": "(LTowers$TowersDisk;)V",
+          "compiled_entries": 29,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 193400,
+          "generated_code_bytes": 623
+        },
+        {
+          "class": "Towers",
+          "name": "moveDisks",
+          "descriptor": "(III)V",
+          "compiled_entries": 26,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 3975600,
+          "generated_code_bytes": 24339
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1148600,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "isLatin1",
+          "descriptor": "()Z",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "Towers",
+          "name": "buildTowerAt",
+          "descriptor": "(II)V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 1401300,
+          "generated_code_bytes": 6899
+        },
+        {
+          "class": "java/io/BufferedOutputStream",
+          "name": "flush",
+          "descriptor": "()V",
+          "compiled_entries": 15,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 659800,
+          "generated_code_bytes": 3070
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 47785,
+        "managed_bytes": 1874800,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 16,
+          "total_ns": 161600,
+          "min_ns": 2600,
+          "p50_ns": 6144,
+          "p95_ns": 25100,
+          "p99_ns": 25100,
+          "p999_ns": 25100,
+          "p9999_ns": 25100,
+          "max_ns": 25100
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "CD",
+      "suite": "awfy",
+      "category": "awfy-macro",
+      "inner": 100,
+      "status": "ok",
+      "wall_s": 2.8673,
+      "total_methods_seen": 2597,
+      "compiled_methods": 661,
+      "total_compile_ms": 1182.35,
+      "total_code_bytes": 6222849,
+      "total_interp_entries": 15454,
+      "total_compiled_entries": 17983,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 4374,
+      "rejection_reasons": {
+        "native_method": 97
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [
+        {
+          "class": "java/lang/ref/ReferenceQueue",
+          "name": "poll",
+          "descriptor": "()Ljava/lang/ref/Reference;",
+          "interpreter_entries": 576,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 280,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "register",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 280,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        }
+      ],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "next",
+          "descriptor": "()Z",
+          "compiled_entries": 637,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 2176900,
+          "generated_code_bytes": 11820
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "bci",
+          "descriptor": "()I",
+          "compiled_entries": 623,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 129100,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/util/Objects",
+          "name": "requireNonNull",
+          "descriptor": "(Ljava/lang/Object;)Ljava/lang/Object;",
+          "compiled_entries": 542,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "size",
+          "descriptor": "()I",
+          "compiled_entries": 502,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 137000,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "entryByIndex",
+          "descriptor": "(I)Ljava/lang/classfile/constantpool/PoolEntry;",
+          "compiled_entries": 471,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1967900,
+          "generated_code_bytes": 9926
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry",
+          "name": "width",
+          "descriptor": "()I",
+          "compiled_entries": 467,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 110700,
+          "generated_code_bytes": 165
+        },
+        {
+          "class": "java/lang/Enum",
+          "name": "ordinal",
+          "descriptor": "()I",
+          "compiled_entries": 375,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterType",
+          "descriptor": "(I)Ljava/lang/Class;",
+          "compiled_entries": 359,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 171400,
+          "generated_code_bytes": 482
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 346,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "opcode",
+          "descriptor": "()I",
+          "compiled_entries": 312,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 144900,
+          "generated_code_bytes": 317
+        },
+        {
+          "class": "jdk/internal/classfile/impl/StackMapGenerator",
+          "name": "processBlock",
+          "descriptor": "(Ljdk/internal/classfile/impl/RawBytecodeHelper;)Z",
+          "compiled_entries": 296,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 99586600,
+          "generated_code_bytes": 426395
+        },
+        {
+          "class": "java/lang/ref/FinalReference",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V",
+          "compiled_entries": 280,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry$Utf8EntryImpl",
+          "name": "writeTo",
+          "descriptor": "(Ljdk/internal/classfile/impl/BufWriterImpl;)V",
+          "compiled_entries": 255,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 687200,
+          "generated_code_bytes": 3117
+        },
+        {
+          "class": "java/lang/String",
+          "name": "charAt",
+          "descriptor": "(I)C",
+          "compiled_entries": 204,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/classfile/Opcode",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/String;IIILjava/lang/classfile/Opcode$Kind;)V",
+          "compiled_entries": 198,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 355800,
+          "generated_code_bytes": 1671
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 648987,
+        "managed_bytes": 27547552,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 33
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 33,
+        "phase_begin_cycle": {
+          "count": 33,
+          "total_ns": 2316500,
+          "min_ns": 7400,
+          "p50_ns": 81920,
+          "p95_ns": 114688,
+          "p99_ns": 200400,
+          "p999_ns": 200400,
+          "p9999_ns": 200400,
+          "max_ns": 200400
+        },
+        "phase_root_scan": {
+          "count": 33,
+          "total_ns": 2858100,
+          "min_ns": 41300,
+          "p50_ns": 81920,
+          "p95_ns": 229376,
+          "p99_ns": 258200,
+          "p999_ns": 258200,
+          "p9999_ns": 258200,
+          "max_ns": 258200
+        },
+        "phase_marking": {
+          "count": 33,
+          "total_ns": 6741600,
+          "min_ns": 77200,
+          "p50_ns": 163840,
+          "p95_ns": 524288,
+          "p99_ns": 610000,
+          "p999_ns": 610000,
+          "p9999_ns": 610000,
+          "max_ns": 610000
+        },
+        "phase_remark": {
+          "count": 33,
+          "total_ns": 1905700,
+          "min_ns": 28700,
+          "p50_ns": 57344,
+          "p95_ns": 176300,
+          "p99_ns": 176300,
+          "p999_ns": 176300,
+          "p9999_ns": 176300,
+          "max_ns": 176300
+        },
+        "phase_ref_process": {
+          "count": 33,
+          "total_ns": 427900,
+          "min_ns": 7600,
+          "p50_ns": 12288,
+          "p95_ns": 29400,
+          "p99_ns": 29400,
+          "p999_ns": 29400,
+          "p9999_ns": 29400,
+          "max_ns": 29400
+        },
+        "phase_sweeping": {
+          "count": 33,
+          "total_ns": 865000,
+          "min_ns": 7500,
+          "p50_ns": 20480,
+          "p95_ns": 49152,
+          "p99_ns": 150700,
+          "p999_ns": 150700,
+          "p9999_ns": 150700,
+          "max_ns": 150700
+        },
+        "phase_finishing": {
+          "count": 33,
+          "total_ns": 2432400,
+          "min_ns": 2000,
+          "p50_ns": 81920,
+          "p95_ns": 114688,
+          "p99_ns": 253700,
+          "p999_ns": 253700,
+          "p9999_ns": 253700,
+          "max_ns": 253700
+        },
+        "young_cycle_total": {
+          "count": 32,
+          "total_ns": 16912000,
+          "min_ns": 320000,
+          "p50_ns": 524288,
+          "p95_ns": 1048576,
+          "p99_ns": 1111200,
+          "p999_ns": 1111200,
+          "p9999_ns": 1111200,
+          "max_ns": 1111200
+        },
+        "full_cycle_total": {
+          "count": 1,
+          "total_ns": 782100,
+          "min_ns": 782100,
+          "p50_ns": 782100,
+          "p95_ns": 782100,
+          "p99_ns": 782100,
+          "p999_ns": 782100,
+          "p9999_ns": 782100,
+          "max_ns": 782100
+        },
+        "handshake_round": {
+          "count": 66,
+          "total_ns": 768300,
+          "min_ns": 1400,
+          "p50_ns": 5120,
+          "p95_ns": 24576,
+          "p99_ns": 98600,
+          "p999_ns": 98600,
+          "p9999_ns": 98600,
+          "max_ns": 98600
+        },
+        "handshake_ttsp": {
+          "count": 329,
+          "total_ns": 552200,
+          "min_ns": 200,
+          "p50_ns": 1536,
+          "p95_ns": 4096,
+          "p99_ns": 7168,
+          "p999_ns": 10300,
+          "p9999_ns": 10300,
+          "max_ns": 10300
+        },
+        "tlab_refill": {
+          "count": 21535,
+          "total_ns": 20950600,
+          "min_ns": 0,
+          "p50_ns": 256,
+          "p95_ns": 640,
+          "p99_ns": 32768,
+          "p999_ns": 49152,
+          "p9999_ns": 65536,
+          "max_ns": 184200
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 3266,
+          "total_ns": 163800,
+          "min_ns": 0,
+          "p50_ns": 64,
+          "p95_ns": 128,
+          "p99_ns": 320,
+          "p999_ns": 896,
+          "p9999_ns": 2800,
+          "max_ns": 2800
+        }
+      }
+    },
+    {
+      "benchmark": "DeltaBlue",
+      "suite": "awfy",
+      "category": "awfy-macro",
+      "inner": 2000,
+      "status": "ok",
+      "wall_s": 1.9463,
+      "total_methods_seen": 2655,
+      "compiled_methods": 782,
+      "total_compile_ms": 1267.78,
+      "total_code_bytes": 6901927,
+      "total_interp_entries": 17536,
+      "total_compiled_entries": 50932,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 5162,
+      "rejection_reasons": {
+        "native_method": 97
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [
+        {
+          "class": "java/lang/ref/ReferenceQueue",
+          "name": "poll",
+          "descriptor": "()Ljava/lang/ref/Reference;",
+          "interpreter_entries": 768,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 280,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "register",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 280,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        }
+      ],
+      "top_hot_compiled": [
+        {
+          "class": "deltablue/Planner$$Lambda+0x0000000000000007",
+          "name": "apply",
+          "descriptor": "(I)Ljava/lang/Object;",
+          "compiled_entries": 30000,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 178900,
+          "generated_code_bytes": 522
+        },
+        {
+          "class": "java/util/Objects",
+          "name": "requireNonNull",
+          "descriptor": "(Ljava/lang/Object;)Ljava/lang/Object;",
+          "compiled_entries": 664,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "next",
+          "descriptor": "()Z",
+          "compiled_entries": 599,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 2290100,
+          "generated_code_bytes": 11820
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "bci",
+          "descriptor": "()I",
+          "compiled_entries": 585,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 106300,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "size",
+          "descriptor": "()I",
+          "compiled_entries": 579,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 125500,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "entryByIndex",
+          "descriptor": "(I)Ljava/lang/classfile/constantpool/PoolEntry;",
+          "compiled_entries": 539,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1836600,
+          "generated_code_bytes": 9926
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry",
+          "name": "width",
+          "descriptor": "()I",
+          "compiled_entries": 535,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 104200,
+          "generated_code_bytes": 165
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterType",
+          "descriptor": "(I)Ljava/lang/Class;",
+          "compiled_entries": 490,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 193300,
+          "generated_code_bytes": 482
+        },
+        {
+          "class": "java/lang/Enum",
+          "name": "ordinal",
+          "descriptor": "()I",
+          "compiled_entries": 390,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 370,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterCount",
+          "descriptor": "()I",
+          "compiled_entries": 316,
+          "compiled_backedges": 0,
+          "interpreter_entries": 10,
+          "compilation_ns": 166300,
+          "generated_code_bytes": 388
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry$Utf8EntryImpl",
+          "name": "writeTo",
+          "descriptor": "(Ljdk/internal/classfile/impl/BufWriterImpl;)V",
+          "compiled_entries": 294,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 634600,
+          "generated_code_bytes": 3117
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "opcode",
+          "descriptor": "()I",
+          "compiled_entries": 293,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 141200,
+          "generated_code_bytes": 317
+        },
+        {
+          "class": "java/lang/ref/FinalReference",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V",
+          "compiled_entries": 280,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/StackMapGenerator",
+          "name": "processBlock",
+          "descriptor": "(Ljdk/internal/classfile/impl/RawBytecodeHelper;)Z",
+          "compiled_entries": 277,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 96034200,
+          "generated_code_bytes": 426395
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 585146,
+        "managed_bytes": 24585536,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 2
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 2,
+        "phase_begin_cycle": {
+          "count": 2,
+          "total_ns": 195100,
+          "min_ns": 78600,
+          "p50_ns": 81920,
+          "p95_ns": 116500,
+          "p99_ns": 116500,
+          "p999_ns": 116500,
+          "p9999_ns": 116500,
+          "max_ns": 116500
+        },
+        "phase_root_scan": {
+          "count": 2,
+          "total_ns": 306100,
+          "min_ns": 149600,
+          "p50_ns": 156500,
+          "p95_ns": 156500,
+          "p99_ns": 156500,
+          "p999_ns": 156500,
+          "p9999_ns": 156500,
+          "max_ns": 156500
+        },
+        "phase_marking": {
+          "count": 2,
+          "total_ns": 1620800,
+          "min_ns": 806300,
+          "p50_ns": 814500,
+          "p95_ns": 814500,
+          "p99_ns": 814500,
+          "p999_ns": 814500,
+          "p9999_ns": 814500,
+          "max_ns": 814500
+        },
+        "phase_remark": {
+          "count": 2,
+          "total_ns": 84700,
+          "min_ns": 33400,
+          "p50_ns": 40960,
+          "p95_ns": 51300,
+          "p99_ns": 51300,
+          "p999_ns": 51300,
+          "p9999_ns": 51300,
+          "max_ns": 51300
+        },
+        "phase_ref_process": {
+          "count": 2,
+          "total_ns": 33900,
+          "min_ns": 15700,
+          "p50_ns": 16384,
+          "p95_ns": 18200,
+          "p99_ns": 18200,
+          "p999_ns": 18200,
+          "p9999_ns": 18200,
+          "max_ns": 18200
+        },
+        "phase_sweeping": {
+          "count": 2,
+          "total_ns": 223700,
+          "min_ns": 39000,
+          "p50_ns": 40960,
+          "p95_ns": 184700,
+          "p99_ns": 184700,
+          "p999_ns": 184700,
+          "p9999_ns": 184700,
+          "max_ns": 184700
+        },
+        "phase_finishing": {
+          "count": 2,
+          "total_ns": 220400,
+          "min_ns": 94400,
+          "p50_ns": 98304,
+          "p95_ns": 126000,
+          "p99_ns": 126000,
+          "p999_ns": 126000,
+          "p9999_ns": 126000,
+          "max_ns": 126000
+        },
+        "young_cycle_total": {
+          "count": 2,
+          "total_ns": 2693800,
+          "min_ns": 1265000,
+          "p50_ns": 1310720,
+          "p95_ns": 1428800,
+          "p99_ns": 1428800,
+          "p999_ns": 1428800,
+          "p9999_ns": 1428800,
+          "max_ns": 1428800
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 4,
+          "total_ns": 54100,
+          "min_ns": 3300,
+          "p50_ns": 6144,
+          "p95_ns": 25900,
+          "p99_ns": 25900,
+          "p999_ns": 25900,
+          "p9999_ns": 25900,
+          "max_ns": 25900
+        },
+        "handshake_ttsp": {
+          "count": 20,
+          "total_ns": 54000,
+          "min_ns": 400,
+          "p50_ns": 2560,
+          "p95_ns": 5120,
+          "p99_ns": 5200,
+          "p999_ns": 5200,
+          "p9999_ns": 5200,
+          "max_ns": 5200
+        },
+        "tlab_refill": {
+          "count": 1544,
+          "total_ns": 15543000,
+          "min_ns": 0,
+          "p50_ns": 448,
+          "p95_ns": 40960,
+          "p99_ns": 65536,
+          "p999_ns": 114688,
+          "p9999_ns": 192600,
+          "max_ns": 192600
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 20,
+          "total_ns": 6400,
+          "min_ns": 0,
+          "p50_ns": 128,
+          "p95_ns": 320,
+          "p99_ns": 4700,
+          "p999_ns": 4700,
+          "p9999_ns": 4700,
+          "max_ns": 4700
+        }
+      }
+    },
+    {
+      "benchmark": "Havlak",
+      "suite": "awfy",
+      "category": "awfy-macro",
+      "inner": 15,
+      "status": "ok",
+      "wall_s": 7.7879,
+      "total_methods_seen": 2653,
+      "compiled_methods": 771,
+      "total_compile_ms": 1280.25,
+      "total_code_bytes": 7050129,
+      "total_interp_entries": 17338,
+      "total_compiled_entries": 20707,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 5298,
+      "rejection_reasons": {
+        "native_method": 102
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [
+        {
+          "class": "java/lang/ref/ReferenceQueue",
+          "name": "poll",
+          "descriptor": "()Ljava/lang/ref/Reference;",
+          "interpreter_entries": 800,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 289,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "register",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 289,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        }
+      ],
+      "top_hot_compiled": [
+        {
+          "class": "java/util/Objects",
+          "name": "requireNonNull",
+          "descriptor": "(Ljava/lang/Object;)Ljava/lang/Object;",
+          "compiled_entries": 636,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "next",
+          "descriptor": "()Z",
+          "compiled_entries": 617,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 3162900,
+          "generated_code_bytes": 11820
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "bci",
+          "descriptor": "()I",
+          "compiled_entries": 603,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 128200,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "size",
+          "descriptor": "()I",
+          "compiled_entries": 593,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 126900,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "entryByIndex",
+          "descriptor": "(I)Ljava/lang/classfile/constantpool/PoolEntry;",
+          "compiled_entries": 553,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1887800,
+          "generated_code_bytes": 9926
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry",
+          "name": "width",
+          "descriptor": "()I",
+          "compiled_entries": 549,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 106300,
+          "generated_code_bytes": 165
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterType",
+          "descriptor": "(I)Ljava/lang/Class;",
+          "compiled_entries": 509,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 174500,
+          "generated_code_bytes": 482
+        },
+        {
+          "class": "java/lang/Enum",
+          "name": "ordinal",
+          "descriptor": "()I",
+          "compiled_entries": 384,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 358,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "opcode",
+          "descriptor": "()I",
+          "compiled_entries": 302,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 151700,
+          "generated_code_bytes": 317
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterCount",
+          "descriptor": "()I",
+          "compiled_entries": 301,
+          "compiled_backedges": 0,
+          "interpreter_entries": 10,
+          "compilation_ns": 138800,
+          "generated_code_bytes": 388
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry$Utf8EntryImpl",
+          "name": "writeTo",
+          "descriptor": "(Ljdk/internal/classfile/impl/BufWriterImpl;)V",
+          "compiled_entries": 301,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 771900,
+          "generated_code_bytes": 3117
+        },
+        {
+          "class": "java/lang/ref/FinalReference",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V",
+          "compiled_entries": 289,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/StackMapGenerator",
+          "name": "processBlock",
+          "descriptor": "(Ljdk/internal/classfile/impl/RawBytecodeHelper;)Z",
+          "compiled_entries": 286,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 92818600,
+          "generated_code_bytes": 426395
+        },
+        {
+          "class": "java/lang/String",
+          "name": "charAt",
+          "descriptor": "(I)C",
+          "compiled_entries": 246,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 319726,
+        "managed_bytes": 14989664,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 69
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 64,
+        "phase_begin_cycle": {
+          "count": 69,
+          "total_ns": 19546600,
+          "min_ns": 69800,
+          "p50_ns": 327680,
+          "p95_ns": 655360,
+          "p99_ns": 818500,
+          "p999_ns": 818500,
+          "p9999_ns": 818500,
+          "max_ns": 818500
+        },
+        "phase_root_scan": {
+          "count": 69,
+          "total_ns": 10551200,
+          "min_ns": 81500,
+          "p50_ns": 163840,
+          "p95_ns": 327680,
+          "p99_ns": 348800,
+          "p999_ns": 348800,
+          "p9999_ns": 348800,
+          "max_ns": 348800
+        },
+        "phase_marking": {
+          "count": 69,
+          "total_ns": 327333600,
+          "min_ns": 940500,
+          "p50_ns": 4194304,
+          "p95_ns": 8388608,
+          "p99_ns": 10042200,
+          "p999_ns": 10042200,
+          "p9999_ns": 10042200,
+          "max_ns": 10042200
+        },
+        "phase_remark": {
+          "count": 69,
+          "total_ns": 40077300,
+          "min_ns": 23400,
+          "p50_ns": 458752,
+          "p95_ns": 1572864,
+          "p99_ns": 1934800,
+          "p999_ns": 1934800,
+          "p9999_ns": 1934800,
+          "max_ns": 1934800
+        },
+        "phase_ref_process": {
+          "count": 69,
+          "total_ns": 1104100,
+          "min_ns": 8900,
+          "p50_ns": 14336,
+          "p95_ns": 24576,
+          "p99_ns": 129500,
+          "p999_ns": 129500,
+          "p9999_ns": 129500,
+          "max_ns": 129500
+        },
+        "phase_sweeping": {
+          "count": 69,
+          "total_ns": 12205800,
+          "min_ns": 28500,
+          "p50_ns": 114688,
+          "p95_ns": 524288,
+          "p99_ns": 802100,
+          "p999_ns": 802100,
+          "p9999_ns": 802100,
+          "max_ns": 802100
+        },
+        "phase_finishing": {
+          "count": 69,
+          "total_ns": 43536900,
+          "min_ns": 93300,
+          "p50_ns": 458752,
+          "p95_ns": 786432,
+          "p99_ns": 13394600,
+          "p999_ns": 13394600,
+          "p9999_ns": 13394600,
+          "max_ns": 13394600
+        },
+        "young_cycle_total": {
+          "count": 67,
+          "total_ns": 430844500,
+          "min_ns": 1547300,
+          "p50_ns": 6291456,
+          "p95_ns": 12582912,
+          "p99_ns": 12939700,
+          "p999_ns": 12939700,
+          "p9999_ns": 12939700,
+          "max_ns": 12939700
+        },
+        "full_cycle_total": {
+          "count": 2,
+          "total_ns": 23961900,
+          "min_ns": 8665100,
+          "p50_ns": 10485760,
+          "p95_ns": 15296800,
+          "p99_ns": 15296800,
+          "p999_ns": 15296800,
+          "p9999_ns": 15296800,
+          "max_ns": 15296800
+        },
+        "handshake_round": {
+          "count": 138,
+          "total_ns": 1245300,
+          "min_ns": 1900,
+          "p50_ns": 4096,
+          "p95_ns": 28672,
+          "p99_ns": 32768,
+          "p999_ns": 62500,
+          "p9999_ns": 62500,
+          "max_ns": 62500
+        },
+        "handshake_ttsp": {
+          "count": 690,
+          "total_ns": 1590000,
+          "min_ns": 300,
+          "p50_ns": 2560,
+          "p95_ns": 4096,
+          "p99_ns": 12288,
+          "p999_ns": 62500,
+          "p9999_ns": 62500,
+          "max_ns": 62500
+        },
+        "tlab_refill": {
+          "count": 658721,
+          "total_ns": 172080600,
+          "min_ns": 0,
+          "p50_ns": 64,
+          "p95_ns": 448,
+          "p99_ns": 768,
+          "p999_ns": 40960,
+          "p9999_ns": 65536,
+          "max_ns": 7511600
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 154007,
+          "total_ns": 8121600,
+          "min_ns": 0,
+          "p50_ns": 64,
+          "p95_ns": 128,
+          "p99_ns": 256,
+          "p999_ns": 448,
+          "p9999_ns": 1280,
+          "max_ns": 158800
+        }
+      }
+    },
+    {
+      "benchmark": "Json",
+      "suite": "awfy",
+      "category": "awfy-macro",
+      "inner": 10,
+      "status": "ok",
+      "wall_s": 1.5851,
+      "total_methods_seen": 1484,
+      "compiled_methods": 128,
+      "total_compile_ms": 283.04,
+      "total_code_bytes": 1505973,
+      "total_interp_entries": 2024,
+      "total_compiled_entries": 1403,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 431,
+      "rejection_reasons": {
+        "native_method": 80
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "java/lang/String",
+          "name": "equals",
+          "descriptor": "(Ljava/lang/Object;)Z",
+          "compiled_entries": 238,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 77,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 51,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1084800,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "json/JsonValue",
+          "name": "<init>",
+          "descriptor": "()V",
+          "compiled_entries": 48,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 136500,
+          "generated_code_bytes": 309
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 141200,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 45,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 473300,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "som/Vector",
+          "name": "append",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "compiled_entries": 37,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1011400,
+          "generated_code_bytes": 3657
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "json/JsonPureStringParser",
+          "name": "read",
+          "descriptor": "()V",
+          "compiled_entries": 34,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 800000,
+          "generated_code_bytes": 4583
+        },
+        {
+          "class": "som/Vector",
+          "name": "<init>",
+          "descriptor": "()V",
+          "compiled_entries": 31,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 187800,
+          "generated_code_bytes": 309
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 131500,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 466200,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "json/JsonObject",
+          "name": "asObject",
+          "descriptor": "()Ljson/JsonObject;",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 116900,
+          "generated_code_bytes": 187
+        },
+        {
+          "class": "json/JsonObject",
+          "name": "get",
+          "descriptor": "(Ljava/lang/String;)Ljson/JsonValue;",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1264500,
+          "generated_code_bytes": 6018
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 445159,
+        "managed_bytes": 15126208,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 12
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 12,
+        "phase_begin_cycle": {
+          "count": 12,
+          "total_ns": 893800,
+          "min_ns": 40800,
+          "p50_ns": 81920,
+          "p95_ns": 105200,
+          "p99_ns": 105200,
+          "p999_ns": 105200,
+          "p9999_ns": 105200,
+          "max_ns": 105200
+        },
+        "phase_root_scan": {
+          "count": 12,
+          "total_ns": 782800,
+          "min_ns": 48700,
+          "p50_ns": 57344,
+          "p95_ns": 99700,
+          "p99_ns": 99700,
+          "p999_ns": 99700,
+          "p9999_ns": 99700,
+          "max_ns": 99700
+        },
+        "phase_marking": {
+          "count": 12,
+          "total_ns": 3426900,
+          "min_ns": 60600,
+          "p50_ns": 327680,
+          "p95_ns": 470600,
+          "p99_ns": 470600,
+          "p999_ns": 470600,
+          "p9999_ns": 470600,
+          "max_ns": 470600
+        },
+        "phase_remark": {
+          "count": 12,
+          "total_ns": 371600,
+          "min_ns": 21400,
+          "p50_ns": 32768,
+          "p95_ns": 38000,
+          "p99_ns": 38000,
+          "p999_ns": 38000,
+          "p9999_ns": 38000,
+          "max_ns": 38000
+        },
+        "phase_ref_process": {
+          "count": 12,
+          "total_ns": 129900,
+          "min_ns": 4300,
+          "p50_ns": 5120,
+          "p95_ns": 21900,
+          "p99_ns": 21900,
+          "p999_ns": 21900,
+          "p9999_ns": 21900,
+          "max_ns": 21900
+        },
+        "phase_sweeping": {
+          "count": 12,
+          "total_ns": 331300,
+          "min_ns": 13800,
+          "p50_ns": 20480,
+          "p95_ns": 114000,
+          "p99_ns": 114000,
+          "p999_ns": 114000,
+          "p9999_ns": 114000,
+          "max_ns": 114000
+        },
+        "phase_finishing": {
+          "count": 12,
+          "total_ns": 808700,
+          "min_ns": 52700,
+          "p50_ns": 65536,
+          "p95_ns": 94000,
+          "p99_ns": 94000,
+          "p999_ns": 94000,
+          "p9999_ns": 94000,
+          "max_ns": 94000
+        },
+        "young_cycle_total": {
+          "count": 12,
+          "total_ns": 6793400,
+          "min_ns": 318300,
+          "p50_ns": 655360,
+          "p95_ns": 842600,
+          "p99_ns": 842600,
+          "p999_ns": 842600,
+          "p9999_ns": 842600,
+          "max_ns": 842600
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 24,
+          "total_ns": 404300,
+          "min_ns": 2200,
+          "p50_ns": 20480,
+          "p95_ns": 24576,
+          "p99_ns": 55100,
+          "p999_ns": 55100,
+          "p9999_ns": 55100,
+          "max_ns": 55100
+        },
+        "handshake_ttsp": {
+          "count": 120,
+          "total_ns": 204000,
+          "min_ns": 300,
+          "p50_ns": 1536,
+          "p95_ns": 3584,
+          "p99_ns": 5120,
+          "p999_ns": 26300,
+          "p9999_ns": 26300,
+          "max_ns": 26300
+        },
+        "tlab_refill": {
+          "count": 16097,
+          "total_ns": 19124600,
+          "min_ns": 0,
+          "p50_ns": 128,
+          "p95_ns": 512,
+          "p99_ns": 40960,
+          "p999_ns": 65536,
+          "p9999_ns": 94600,
+          "max_ns": 94600
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 12812,
+          "total_ns": 467000,
+          "min_ns": 0,
+          "p50_ns": 64,
+          "p95_ns": 128,
+          "p99_ns": 128,
+          "p999_ns": 320,
+          "p9999_ns": 2560,
+          "max_ns": 5400
+        }
+      }
+    },
+    {
+      "benchmark": "Richards",
+      "suite": "awfy",
+      "category": "awfy-macro",
+      "inner": 100,
+      "status": "ok",
+      "wall_s": 6.2697,
+      "total_methods_seen": 2573,
+      "compiled_methods": 616,
+      "total_compile_ms": 1001.27,
+      "total_code_bytes": 5490473,
+      "total_interp_entries": 14534,
+      "total_compiled_entries": 16172,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 3700,
+      "rejection_reasons": {
+        "native_method": 96
+      },
+      "top_rejected_methods": [],
+      "top_hot_interpreted": [
+        {
+          "class": "java/lang/ref/ReferenceQueue",
+          "name": "poll",
+          "descriptor": "()Ljava/lang/ref/Reference;",
+          "interpreter_entries": 467,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 278,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        },
+        {
+          "class": "java/lang/ref/Finalizer",
+          "name": "register",
+          "descriptor": "(Ljava/lang/Object;)V",
+          "interpreter_entries": 278,
+          "compilation_state": "not_requested",
+          "rejection_reason": null,
+          "rejected_bytecode": null
+        }
+      ],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "next",
+          "descriptor": "()Z",
+          "compiled_entries": 611,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 2186500,
+          "generated_code_bytes": 11820
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "bci",
+          "descriptor": "()I",
+          "compiled_entries": 597,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 114100,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/util/Objects",
+          "name": "requireNonNull",
+          "descriptor": "(Ljava/lang/Object;)Ljava/lang/Object;",
+          "compiled_entries": 495,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "size",
+          "descriptor": "()I",
+          "compiled_entries": 420,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 134000,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/classfile/impl/SplitConstantPool",
+          "name": "entryByIndex",
+          "descriptor": "(I)Ljava/lang/classfile/constantpool/PoolEntry;",
+          "compiled_entries": 395,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1909200,
+          "generated_code_bytes": 9926
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry",
+          "name": "width",
+          "descriptor": "()I",
+          "compiled_entries": 391,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 104800,
+          "generated_code_bytes": 165
+        },
+        {
+          "class": "java/lang/Enum",
+          "name": "ordinal",
+          "descriptor": "()I",
+          "compiled_entries": 371,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 328,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/invoke/MethodType",
+          "name": "parameterType",
+          "descriptor": "(I)Ljava/lang/Class;",
+          "compiled_entries": 325,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 180100,
+          "generated_code_bytes": 482
+        },
+        {
+          "class": "jdk/internal/classfile/impl/RawBytecodeHelper",
+          "name": "opcode",
+          "descriptor": "()I",
+          "compiled_entries": 299,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 137200,
+          "generated_code_bytes": 317
+        },
+        {
+          "class": "jdk/internal/classfile/impl/StackMapGenerator",
+          "name": "processBlock",
+          "descriptor": "(Ljdk/internal/classfile/impl/RawBytecodeHelper;)Z",
+          "compiled_entries": 283,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 91226400,
+          "generated_code_bytes": 426395
+        },
+        {
+          "class": "java/lang/ref/FinalReference",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/Object;Ljava/lang/ref/ReferenceQueue;)V",
+          "compiled_entries": 278,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "jdk/internal/classfile/impl/AbstractPoolEntry$Utf8EntryImpl",
+          "name": "writeTo",
+          "descriptor": "(Ljdk/internal/classfile/impl/BufWriterImpl;)V",
+          "compiled_entries": 211,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 683300,
+          "generated_code_bytes": 3117
+        },
+        {
+          "class": "java/lang/classfile/Opcode",
+          "name": "<init>",
+          "descriptor": "(Ljava/lang/String;IIILjava/lang/classfile/Opcode$Kind;)V",
+          "compiled_entries": 198,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 342000,
+          "generated_code_bytes": 1671
+        },
+        {
+          "class": "java/lang/Class",
+          "name": "isPrimitive",
+          "descriptor": "()Z",
+          "compiled_entries": 165,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 107132,
+        "managed_bytes": 4956096,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 59,
+          "total_ns": 1084200,
+          "min_ns": 2600,
+          "p50_ns": 16384,
+          "p95_ns": 40600,
+          "p99_ns": 40600,
+          "p999_ns": 40600,
+          "p9999_ns": 40600,
+          "max_ns": 40600
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "SciMark_FFT",
+      "suite": "scimark2",
+      "category": "scimark2",
+      "inner": 512,
+      "status": "ok",
+      "wall_s": 0.789,
+      "total_methods_seen": 1463,
+      "compiled_methods": 119,
+      "total_compile_ms": 212.2,
+      "total_code_bytes": 1103641,
+      "total_interp_entries": 1851,
+      "total_compiled_entries": 1033,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 415,
+      "rejection_reasons": {
+        "native_method": 79,
+        "huge_method": 1
+      },
+      "top_rejected_methods": [
+        {
+          "class": "jdk/internal/math/MathUtils",
+          "name": "<clinit>",
+          "descriptor": "()V",
+          "rejection_reason": "huge_method",
+          "rejected_bytecode": [
+            8000,
+            20
+          ],
+          "interpreter_entries": 1
+        }
+      ],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/math/ToDecimal",
+          "name": "putDigit",
+          "descriptor": "([BII)I",
+          "compiled_entries": 122,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 445000,
+          "generated_code_bytes": 1660
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "multiplyHigh",
+          "descriptor": "(JJ)J",
+          "compiled_entries": 60,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 172300,
+          "generated_code_bytes": 312
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 51,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 999200,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 41,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 144700,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 41,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 475500,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 34,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 468600,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/math/DoubleToDecimal",
+          "name": "rop",
+          "descriptor": "(JJJ)J",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 267000,
+          "generated_code_bytes": 968
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 565900,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 26,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 120700,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/util/Arrays",
+          "name": "copyOfRange",
+          "descriptor": "([BII)[B",
+          "compiled_entries": 18,
+          "compiled_backedges": 0,
+          "interpreter_entries": 3,
+          "compilation_ns": 1431900,
+          "generated_code_bytes": 7050
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1181000,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "checkBoundsOffCount",
+          "descriptor": "(III)I",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 14,
+          "compilation_ns": 247300,
+          "generated_code_bytes": 897
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 15857,
+        "managed_bytes": 884048,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "SciMark_SOR",
+      "suite": "scimark2",
+      "category": "scimark2",
+      "inner": 500,
+      "status": "ok",
+      "wall_s": 0.7537,
+      "total_methods_seen": 1460,
+      "compiled_methods": 115,
+      "total_compile_ms": 202.39,
+      "total_code_bytes": 1055735,
+      "total_interp_entries": 1828,
+      "total_compiled_entries": 1012,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 417,
+      "rejection_reasons": {
+        "native_method": 79,
+        "huge_method": 1
+      },
+      "top_rejected_methods": [
+        {
+          "class": "jdk/internal/math/MathUtils",
+          "name": "<clinit>",
+          "descriptor": "()V",
+          "rejection_reason": "huge_method",
+          "rejected_bytecode": [
+            8000,
+            20
+          ],
+          "interpreter_entries": 1
+        }
+      ],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/math/ToDecimal",
+          "name": "putDigit",
+          "descriptor": "([BII)I",
+          "compiled_entries": 120,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 435200,
+          "generated_code_bytes": 1660
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "multiplyHigh",
+          "descriptor": "(JJ)J",
+          "compiled_entries": 60,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 201000,
+          "generated_code_bytes": 312
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 51,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1036600,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 43,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 167900,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 43,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 481300,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 34,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 486100,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/math/DoubleToDecimal",
+          "name": "rop",
+          "descriptor": "(JJJ)J",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 267000,
+          "generated_code_bytes": 968
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 567200,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 28,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 127000,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/util/Arrays",
+          "name": "copyOfRange",
+          "descriptor": "([BII)[B",
+          "compiled_entries": 18,
+          "compiled_backedges": 0,
+          "interpreter_entries": 3,
+          "compilation_ns": 1381300,
+          "generated_code_bytes": 7050
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1178400,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "checkBoundsOffCount",
+          "descriptor": "(III)I",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 14,
+          "compilation_ns": 247800,
+          "generated_code_bytes": 897
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 15951,
+        "managed_bytes": 916048,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "SciMark_MonteCarlo",
+      "suite": "scimark2",
+      "category": "scimark2",
+      "inner": 1000000,
+      "status": "ok",
+      "wall_s": 0.9974,
+      "total_methods_seen": 1456,
+      "compiled_methods": 113,
+      "total_compile_ms": 206.21,
+      "total_code_bytes": 1062521,
+      "total_interp_entries": 1809,
+      "total_compiled_entries": 1023,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 499,
+      "rejection_reasons": {
+        "native_method": 79,
+        "huge_method": 1
+      },
+      "top_rejected_methods": [
+        {
+          "class": "jdk/internal/math/MathUtils",
+          "name": "<clinit>",
+          "descriptor": "()V",
+          "rejection_reason": "huge_method",
+          "rejected_bytecode": [
+            8000,
+            20
+          ],
+          "interpreter_entries": 1
+        }
+      ],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/math/ToDecimal",
+          "name": "putDigit",
+          "descriptor": "([BII)I",
+          "compiled_entries": 120,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 419200,
+          "generated_code_bytes": 1660
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 63,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 989000,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "multiplyHigh",
+          "descriptor": "(JJ)J",
+          "compiled_entries": 60,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 168300,
+          "generated_code_bytes": 312
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 42,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 152600,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 42,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 528100,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 34,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 479900,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/math/DoubleToDecimal",
+          "name": "rop",
+          "descriptor": "(JJJ)J",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 273900,
+          "generated_code_bytes": 968
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 573900,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 27,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 125200,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/util/Arrays",
+          "name": "copyOfRange",
+          "descriptor": "([BII)[B",
+          "compiled_entries": 18,
+          "compiled_backedges": 0,
+          "interpreter_entries": 3,
+          "compilation_ns": 1346400,
+          "generated_code_bytes": 7050
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1175100,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "checkBoundsOffCount",
+          "descriptor": "(III)I",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 14,
+          "compilation_ns": 244200,
+          "generated_code_bytes": 897
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 15890,
+        "managed_bytes": 837936,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "SciMark_SparseMatMult",
+      "suite": "scimark2",
+      "category": "scimark2",
+      "inner": 2000,
+      "status": "ok",
+      "wall_s": 0.7719,
+      "total_methods_seen": 1460,
+      "compiled_methods": 115,
+      "total_compile_ms": 206.27,
+      "total_code_bytes": 1054928,
+      "total_interp_entries": 1833,
+      "total_compiled_entries": 1010,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 438,
+      "rejection_reasons": {
+        "native_method": 79,
+        "huge_method": 1
+      },
+      "top_rejected_methods": [
+        {
+          "class": "jdk/internal/math/MathUtils",
+          "name": "<clinit>",
+          "descriptor": "()V",
+          "rejection_reason": "huge_method",
+          "rejected_bytecode": [
+            8000,
+            20
+          ],
+          "interpreter_entries": 1
+        }
+      ],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/math/ToDecimal",
+          "name": "putDigit",
+          "descriptor": "([BII)I",
+          "compiled_entries": 120,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 563600,
+          "generated_code_bytes": 1660
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "multiplyHigh",
+          "descriptor": "(JJ)J",
+          "compiled_entries": 60,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 160700,
+          "generated_code_bytes": 312
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 57,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1071300,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 42,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 149800,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 42,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 473800,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 34,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 474100,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/math/DoubleToDecimal",
+          "name": "rop",
+          "descriptor": "(JJJ)J",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 268400,
+          "generated_code_bytes": 968
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 27,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 125400,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 24,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 555200,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/util/Arrays",
+          "name": "copyOfRange",
+          "descriptor": "([BII)[B",
+          "compiled_entries": 18,
+          "compiled_backedges": 0,
+          "interpreter_entries": 3,
+          "compilation_ns": 1394400,
+          "generated_code_bytes": 7050
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1140600,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "checkBoundsOffCount",
+          "descriptor": "(III)I",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 14,
+          "compilation_ns": 249600,
+          "generated_code_bytes": 897
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 15857,
+        "managed_bytes": 914848,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 1,
+          "total_ns": 15700,
+          "min_ns": 15700,
+          "p50_ns": 15700,
+          "p95_ns": 15700,
+          "p99_ns": 15700,
+          "p999_ns": 15700,
+          "p9999_ns": 15700,
+          "max_ns": 15700
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    },
+    {
+      "benchmark": "SciMark_LU",
+      "suite": "scimark2",
+      "category": "scimark2",
+      "inner": 50,
+      "status": "ok",
+      "wall_s": 0.7702,
+      "total_methods_seen": 1458,
+      "compiled_methods": 116,
+      "total_compile_ms": 208.24,
+      "total_code_bytes": 1064447,
+      "total_interp_entries": 1825,
+      "total_compiled_entries": 1001,
+      "total_compiled_backedges": 0,
+      "total_intrinsic_entries": 394,
+      "rejection_reasons": {
+        "native_method": 79,
+        "huge_method": 1
+      },
+      "top_rejected_methods": [
+        {
+          "class": "jdk/internal/math/MathUtils",
+          "name": "<clinit>",
+          "descriptor": "()V",
+          "rejection_reason": "huge_method",
+          "rejected_bytecode": [
+            8000,
+            20
+          ],
+          "interpreter_entries": 1
+        }
+      ],
+      "top_hot_interpreted": [],
+      "top_hot_compiled": [
+        {
+          "class": "jdk/internal/math/ToDecimal",
+          "name": "putDigit",
+          "descriptor": "([BII)I",
+          "compiled_entries": 120,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 429500,
+          "generated_code_bytes": 1660
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "multiplyHigh",
+          "descriptor": "(JJ)J",
+          "compiled_entries": 60,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 165300,
+          "generated_code_bytes": 312
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutPairLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 51,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 1000300,
+          "generated_code_bytes": 4943
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "position",
+          "descriptor": "()I",
+          "compiled_entries": 43,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 174600,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "java/nio/ByteBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 43,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 504000,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "java/lang/Math",
+          "name": "min",
+          "descriptor": "(II)I",
+          "compiled_entries": 40,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "isLatin1",
+          "descriptor": "(B)Z",
+          "compiled_entries": 35,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/lang/String",
+          "name": "length",
+          "descriptor": "()I",
+          "compiled_entries": 34,
+          "compiled_backedges": 0,
+          "interpreter_entries": 0,
+          "compilation_ns": 0,
+          "generated_code_bytes": 0
+        },
+        {
+          "class": "java/nio/CharBuffer",
+          "name": "arrayOffset",
+          "descriptor": "()I",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 485000,
+          "generated_code_bytes": 2083
+        },
+        {
+          "class": "jdk/internal/math/DoubleToDecimal",
+          "name": "rop",
+          "descriptor": "(JJJ)J",
+          "compiled_entries": 30,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 257700,
+          "generated_code_bytes": 968
+        },
+        {
+          "class": "java/nio/Buffer",
+          "name": "limit",
+          "descriptor": "()I",
+          "compiled_entries": 28,
+          "compiled_backedges": 0,
+          "interpreter_entries": 15,
+          "compilation_ns": 122200,
+          "generated_code_bytes": 310
+        },
+        {
+          "class": "jdk/internal/util/DecimalDigits",
+          "name": "uncheckedPutCharLatin1",
+          "descriptor": "([BII)V",
+          "compiled_entries": 24,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 561300,
+          "generated_code_bytes": 2308
+        },
+        {
+          "class": "java/util/Arrays",
+          "name": "copyOfRange",
+          "descriptor": "([BII)[B",
+          "compiled_entries": 18,
+          "compiled_backedges": 0,
+          "interpreter_entries": 3,
+          "compilation_ns": 1355800,
+          "generated_code_bytes": 7050
+        },
+        {
+          "class": "java/lang/AbstractStringBuilder",
+          "name": "ensureCapacitySameCoder",
+          "descriptor": "([BBI)[B",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 13,
+          "compilation_ns": 1144800,
+          "generated_code_bytes": 5757
+        },
+        {
+          "class": "java/lang/String",
+          "name": "checkBoundsOffCount",
+          "descriptor": "(III)I",
+          "compiled_entries": 16,
+          "compiled_backedges": 0,
+          "interpreter_entries": 14,
+          "compilation_ns": 240200,
+          "generated_code_bytes": 897
+        }
+      ],
+      "ristretto_gc": {
+        "live_objects": 16056,
+        "managed_bytes": 1001296,
+        "workers": 2,
+        "jit_enabled": true,
+        "collections_completed": 0
+      },
+      "ristretto_gc_telemetry": {
+        "cycles_recorded": 0,
+        "phase_begin_cycle": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_root_scan": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_marking": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_remark": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_ref_process": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_sweeping": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "phase_finishing": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "young_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "full_cycle_total": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_round": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "handshake_ttsp": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "tlab_refill": {
+          "count": 1,
+          "total_ns": 3400,
+          "min_ns": 3400,
+          "p50_ns": 3400,
+          "p95_ns": 3400,
+          "p99_ns": 3400,
+          "p999_ns": 3400,
+          "p9999_ns": 3400,
+          "max_ns": 3400
+        },
+        "mutator_assist": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "allocation_stall": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        },
+        "barrier_slow_path": {
+          "count": 0,
+          "total_ns": 0,
+          "min_ns": 0,
+          "p50_ns": 0,
+          "p95_ns": 0,
+          "p99_ns": 0,
+          "p999_ns": 0,
+          "p9999_ns": 0,
+          "max_ns": 0
+        }
+      }
+    }
+  ]
+}

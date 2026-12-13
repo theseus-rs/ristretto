@@ -649,7 +649,10 @@ async fn test_sync_and_async_intrinsic_dispatch_releases_monitor() -> Result<()>
     ] {
         let intrinsic = vm.method_registry().method(class.name(), name, descriptor);
         assert_eq!(
-            matches!(intrinsic, Some(IntrinsicMethod::Async(_))),
+            matches!(
+                intrinsic,
+                Some(IntrinsicMethod::Async(_) | IntrinsicMethod::FastSync { .. })
+            ),
             asynchronous
         );
         assert!(intrinsic.is_some());

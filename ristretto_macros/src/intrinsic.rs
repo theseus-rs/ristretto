@@ -8,6 +8,7 @@ use syn::{Expr, ItemFn, LitStr};
 struct IntrinsicMethodArgs {
     signature: LitStr,
     version_specification: Expr,
+    fast_sync: Option<syn::Ident>,
 }
 
 impl Parse for IntrinsicMethodArgs {
@@ -15,12 +16,31 @@ impl Parse for IntrinsicMethodArgs {
         let signature: LitStr = input.parse()?;
         input.parse::<syn::Token![,]>()?;
         let version_spec: Expr = input.parse()?;
+        let mut fast_sync = None;
         if input.peek(syn::Token![,]) {
             input.parse::<syn::Token![,]>()?;
+            if !input.is_empty() {
+                let key: syn::Ident = input.parse()?;
+                if key != "fast_sync" {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("unknown intrinsic_method option `{key}`, expected `fast_sync`"),
+                    ));
+                }
+                input.parse::<syn::Token![=]>()?;
+                fast_sync = Some(input.parse::<syn::Ident>()?);
+                if input.peek(syn::Token![,]) {
+                    input.parse::<syn::Token![,]>()?;
+                }
+            }
+        }
+        if !input.is_empty() {
+            return Err(input.error("unexpected trailing tokens in intrinsic_method attribute"));
         }
         Ok(Self {
             signature,
             version_specification: version_spec,
+            fast_sync,
         })
     }
 }
@@ -41,6 +61,15 @@ pub(crate) fn process(attributes: TokenStream, item: TokenStream) -> TokenStream
         Ok(input_fn) => input_fn,
         Err(error) => return error.to_compile_error(),
     };
+    if let Some(fast_sync_ident) = &arguments.fast_sync
+        && input_fn.sig.asyncness.is_none()
+    {
+        return syn::Error::new_spanned(
+            fast_sync_ident,
+            "`fast_sync` is only valid on `async` intrinsic methods",
+        )
+        .to_compile_error();
+    }
     // Every registry entry shares an owned-argument, fallible calling convention, including
     // implementations that happen not to consume their arguments or produce an error.
     if input_fn.sig.asyncness.is_none() {
@@ -251,5 +280,29 @@ mod tests {
         .to_string();
 
         assert!(output.contains("compile_error"));
+    }
+
+    #[test]
+    fn process_handles_fast_sync_option() {
+        let valid = process(
+            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, fast_sync = get_class_try_sync },
+            quote! { pub async fn get_class() -> u8 { 7 } },
+        )
+        .to_string();
+        assert!(!valid.contains("compile_error"));
+
+        let sync_rejected = process(
+            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, fast_sync = get_class_try_sync },
+            quote! { pub fn get_class() -> u8 { 7 } },
+        )
+        .to_string();
+        assert!(sync_rejected.contains("compile_error"));
+
+        let bad_option = process(
+            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, bogus = foo },
+            quote! { pub async fn get_class() -> u8 { 7 } },
+        )
+        .to_string();
+        assert!(bad_option.contains("compile_error"));
     }
 }

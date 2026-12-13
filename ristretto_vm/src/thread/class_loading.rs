@@ -707,6 +707,16 @@ impl Thread {
         if class.is_unloadable() {
             ristretto_types::ClassRegistry::for_vm(&*vm)?.register_unloadable_class(class.clone());
         }
+        if class.declares_finalizer() {
+            let mut ancestor = class.parent()?;
+            while let Some(super_cls) = ancestor {
+                super_cls.mark_finalizable_subclass();
+                ancestor = super_cls.parent()?;
+            }
+            if let Some(compiler) = vm.compiler() {
+                compiler.on_finalizable_class_linked(&class);
+            }
+        }
         let elapsed_ns = link_start.map_or(0, |s| {
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });

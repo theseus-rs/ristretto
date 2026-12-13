@@ -219,6 +219,8 @@ pub struct Class {
     metaspace_charged: AtomicBool,
     /// True once eager signed-JAR verification has run for this class.
     signed_jar_verified: AtomicBool,
+    /// True if any linked subclass overrides `java/lang/Object.finalize()V`.
+    has_finalizable_subclass: AtomicBool,
 }
 
 impl Class {
@@ -430,6 +432,7 @@ impl Class {
             jfr_instrumented: AtomicBool::new(false),
             metaspace_charged: AtomicBool::new(false),
             signed_jar_verified: AtomicBool::new(false),
+            has_finalizable_subclass: AtomicBool::new(false),
         }))
     }
 
@@ -766,6 +769,29 @@ impl Class {
     /// Reverts a claimed metaspace charge if reservation failed (for example on `OutOfMemoryError`).
     pub fn clear_metaspace_charge(&self) {
         self.metaspace_charged.store(false, Ordering::Release);
+    }
+
+    /// Returns `true` if this class (excluding `java/lang/Object`) declares an instance
+    /// `finalize()V` override.
+    #[must_use]
+    pub fn declares_finalizer(&self) -> bool {
+        self.name() != "java/lang/Object"
+            && self
+                .method("finalize", "()V")
+                .is_some_and(|m| !m.is_static())
+    }
+
+    /// Returns `true` if any linked subclass of this class overrides `java/lang/Object.finalize()V`.
+    #[inline]
+    #[must_use]
+    pub fn has_finalizable_subclass(&self) -> bool {
+        self.has_finalizable_subclass.load(Ordering::SeqCst)
+    }
+
+    /// Records that a linked subclass of this class overrides `java/lang/Object.finalize()V`.
+    #[inline]
+    pub fn mark_finalizable_subclass(&self) {
+        self.has_finalizable_subclass.store(true, Ordering::SeqCst);
     }
 
     /// Get the resolved base element definition of an object array.

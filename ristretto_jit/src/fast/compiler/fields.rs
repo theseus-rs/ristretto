@@ -3,7 +3,7 @@
 use super::EmitCtx;
 use super::dispatch::{pop_field_value, push_field_bits, stack_live_refs};
 use crate::Result;
-use crate::fast::abi::{FieldIc, StaticIc, TypeCheckIc};
+use crate::fast::abi::{FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc};
 use crate::instruction::{FieldKind, resolve_field_descriptor};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
@@ -787,7 +787,34 @@ pub(super) fn emit_checkcast(
         TypeCheckIc::TARGET_TYPE_ID_OFFSET,
     );
     let eq = builder.ins().icmp(IntCC::Equal, actual_tid, target_tid);
-    builder.ins().brif(eq, done_block, &[], slow_block, &[]);
+    let probe_entry = builder.create_block();
+    builder.ins().brif(eq, done_block, &[], probe_entry, &[]);
+
+    // Probe positive subtype cache (`pos_tids[0..TYPE_CHECK_CACHE_LEN]`) for interfaces,
+    // abstract classes, and concrete superclasses. Slots fill contiguously; 0 means stop.
+    let mut cur_probe = probe_entry;
+    for slot in 0..TYPE_CHECK_CACHE_LEN {
+        builder.switch_to_block(cur_probe);
+        let pos_addr = builder
+            .ins()
+            .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
+        let cached_tid = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+        let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+        if slot + 1 < TYPE_CHECK_CACHE_LEN {
+            let miss_block = builder.create_block();
+            builder.ins().brif(pos_eq, done_block, &[], miss_block, &[]);
+            builder.switch_to_block(miss_block);
+            let next_probe = builder.create_block();
+            builder
+                .ins()
+                .brif(cached_tid, next_probe, &[], slow_block, &[]);
+            cur_probe = next_probe;
+        } else {
+            builder.ins().brif(pos_eq, done_block, &[], slow_block, &[]);
+        }
+    }
 
     builder.switch_to_block(slow_block);
     emit.shadow.spill(builder, locals, &refs, &[obj], bci)?;
@@ -884,18 +911,56 @@ pub(super) fn emit_instanceof(
 
     builder.switch_to_block(mismatch);
     // Exact iff states (3 = primitive array, 4 = final non-array class) definitely return 0.
-    let is_iff = builder.ins().icmp_imm_s(
-        IntCC::UnsignedGreaterThanOrEqual,
-        state,
-        i64::from(TypeCheckIc::EXACT_IFF_PRIM_ARRAY),
-    );
+    let state_m3 = builder
+        .ins()
+        .iadd_imm_s(state, -i64::from(TypeCheckIc::EXACT_IFF_PRIM_ARRAY));
+    let is_iff = builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, state_m3, 1);
+    let probe_entry = builder.create_block();
     builder.ins().brif(
         is_iff,
         done_block,
         &[BlockArg::Value(zero32)],
-        slow_block,
+        probe_entry,
         &[],
     );
+
+    let mut cur_probe = probe_entry;
+    for slot in 0..TYPE_CHECK_CACHE_LEN {
+        builder.switch_to_block(cur_probe);
+        let pos_addr = builder
+            .ins()
+            .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
+        let cached_tid = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+        let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+        if slot + 1 < TYPE_CHECK_CACHE_LEN {
+            let miss_block = builder.create_block();
+            builder.ins().brif(
+                pos_eq,
+                done_block,
+                &[BlockArg::Value(one32)],
+                miss_block,
+                &[],
+            );
+            builder.switch_to_block(miss_block);
+            let next_probe = builder.create_block();
+            builder
+                .ins()
+                .brif(cached_tid, next_probe, &[], slow_block, &[]);
+            cur_probe = next_probe;
+        } else {
+            builder.ins().brif(
+                pos_eq,
+                done_block,
+                &[BlockArg::Value(one32)],
+                slow_block,
+                &[],
+            );
+        }
+    }
 
     builder.switch_to_block(slow_block);
     emit.shadow.spill(builder, locals, &refs, &[obj], bci)?;
@@ -950,16 +1015,44 @@ pub(super) fn emit_ldc(
         }
         _ => {
             let refs = stack_live_refs(stack);
+            let ic_ptr = emit.next_ldc_ic(builder)?;
+            let cached = builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), ic_ptr);
+            let slow_block = builder.create_block();
+            builder.set_cold_block(slow_block);
+            let done_block = builder.create_block();
+            builder.append_block_param(done_block, types::I64);
+            builder.ins().brif(
+                cached,
+                done_block,
+                &[BlockArg::Value(cached)],
+                slow_block,
+                &[],
+            );
+
+            builder.switch_to_block(slow_block);
             emit.shadow.spill(builder, locals, &refs, &[], bci)?;
             let bci_v = builder.ins().iconst(types::I32, bci as i64);
             let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
             let call = builder.ins().call(
                 emit.helpers.ldc_slow,
-                &[emit.ctx_ptr, bci_v, emit.class_ptr, cp_v],
+                &[
+                    emit.ctx_ptr,
+                    bci_v,
+                    emit.class_ptr,
+                    cp_v,
+                    ic_ptr,
+                    emit.ic_table_ptr,
+                ],
             );
-            let obj = builder.inst_results(call)[0];
+            let slow_obj = builder.inst_results(call)[0];
             emit.emit_pending_exception_check(builder, bci);
+            builder.ins().jump(done_block, &[BlockArg::Value(slow_obj)]);
+
+            builder.switch_to_block(done_block);
             emit.barrier_elision.on_safepoint_or_call();
+            let obj = builder.block_params(done_block)[0];
             stack.push_object(builder, obj)
         }
     }

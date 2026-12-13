@@ -98,7 +98,32 @@ pub async fn clone<T: Thread + 'static>(
     Ok(Some(value))
 }
 
-#[intrinsic_method("java/lang/Object.getClass()Ljava/lang/Class;", Any)]
+/// Synchronous fast path for `java/lang/Object.getClass()` when the receiver's `java.lang.Class`
+/// mirror has already been materialized.
+///
+/// # Errors
+/// Returns an error if the VM cannot be accessed.
+pub fn get_class_try_sync<T: Thread + 'static>(
+    thread: &Arc<T>,
+    parameters: &Parameters,
+) -> Result<Option<Option<Value>>> {
+    let Some(Value::Object(Some(object))) = parameters.as_slice().last() else {
+        return Ok(None);
+    };
+    let tid = object.type_id();
+    let mirror = if tid <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY {
+        thread.vm()?.cached_primitive_array_mirror(tid)
+    } else {
+        object.cached_class_mirror()
+    };
+    Ok(mirror.map(|m| Some(Value::Object(Some(m)))))
+}
+
+#[intrinsic_method(
+    "java/lang/Object.getClass()Ljava/lang/Class;",
+    Any,
+    fast_sync = get_class_try_sync
+)]
 pub async fn get_class<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -106,10 +131,15 @@ pub async fn get_class<T: Thread + 'static>(
     let Some(object) = parameters.pop_reference()? else {
         return Err(InternalError("no object reference defined".to_string()));
     };
-
+    let tid = object.type_id();
     let object = Value::Object(Some(object));
     let class = ristretto_types::method_resolution::receiver_class(&*thread, &object).await?;
     let class = class.to_object(&thread).await?;
+    if tid <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY
+        && let Value::Object(Some(mirror)) = &class
+    {
+        thread.vm()?.cache_primitive_array_mirror(tid, mirror);
+    }
     Ok(Some(class))
 }
 
@@ -121,7 +151,7 @@ pub fn hash_code<T: Thread + 'static>(
     let Some(reference) = parameters.pop_reference()? else {
         return Err(InternalError("no object reference defined".to_string()));
     };
-    let hash_code = u64::from_ne_bytes(reference.as_handle_i64().to_ne_bytes());
+    let hash_code = u64::from_ne_bytes(reference.identity().to_i64().to_ne_bytes());
     #[expect(clippy::cast_possible_truncation)]
     let hash_code = (hash_code ^ (hash_code >> 32)) as u32;
     let hash_code: i32 = zerocopy::transmute!(hash_code);

@@ -353,6 +353,23 @@ pub fn arraycopy<T: Thread + 'static>(
         return Ok(None);
     }
 
+    // 2b. Sync same-type reference array fast path (avoids cloning `Arc<Class>` on identical types).
+    if src_type == dst_type && source.is_reference_array() {
+        let (source_position, destination_position, length) = check_arraycopy_bounds(
+            source_position_i32,
+            source.array_length(),
+            destination_position_i32,
+            destination.array_length(),
+            length_i32,
+        )?;
+        if length > 0 {
+            source
+                .arraycopy_to(source_position, &destination, destination_position, length)
+                .map_err(|err| InternalError(err.to_string()))?;
+        }
+        return Ok(None);
+    }
+
     // 3. ArrayStoreException checks for non-arrays or primitive/reference mismatches (before bounds).
     let (src_len, dst_len, ref_copy) = {
         let src_ref = source.as_reference()?;

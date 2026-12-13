@@ -70,9 +70,15 @@ pub const FIRST_DYNAMIC_TYPE_ID: u32 = 9;
 /// Bits 10..12: 2-bit young survival age (`0..=3`).
 pub const AGE_SHIFT: u32 = 10;
 pub const AGE_MASK: u64 = 0b11 << AGE_SHIFT;
-/// Bits 12..14: monitor/lock state (`00` unlocked, `01` thin, `10` inflated, `11` reserved).
+/// Bits 12..14: monitor/lock state (`00` unlocked, `01` thin, `10` inflated, `11` thin+contended).
 pub const LOCK_SHIFT: u32 = 12;
 pub const LOCK_MASK: u64 = 0b11 << LOCK_SHIFT;
+/// Lock state `01`: owned as an uncontended per-thread thin lock in Fast-JIT.
+pub const THIN_LOCK_BIT: u64 = 0b01 << LOCK_SHIFT;
+/// Lock state `10`: inflated into the VM monitor registry (monotonic; never reverts to thin/unlocked).
+pub const INFLATED_LOCK_BIT: u64 = 0b10 << LOCK_SHIFT;
+/// Lock state `11`: thin-locked with a contending thread waiting to inflate.
+pub const THIN_CONTENDED_BITS: u64 = 0b11 << LOCK_SHIFT;
 /// Bit 14: bits 16..63 carry an initialized identity hash or `ObjectId`.
 pub const HASH_BIT: u64 = 1 << 14;
 /// Bit 15: LOS object allocated outside the contiguous arena via `std::alloc`.
