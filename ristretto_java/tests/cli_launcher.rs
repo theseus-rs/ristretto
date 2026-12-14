@@ -766,3 +766,48 @@ async fn flight_recorder_logs_each_event_line_with_its_severity() -> TestResult 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn cds_dump_and_reload_cli_flags_work_end_to_end() -> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let archive = root.join("cli.rcds");
+    fs::write(
+        root.join("HelloCds.java"),
+        "public class HelloCds { public static void main(String[] args) { System.out.println(\"cds-ok\"); } }\n",
+    )?;
+    let compile = Command::new(jdk.join("bin/javac"))
+        .current_dir(root)
+        .arg("HelloCds.java")
+        .output()?;
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let archive_arg = format!("-XX:SharedArchiveFile={}", archive.display());
+    let ristretto = Path::new(env!("CARGO_BIN_EXE_java"));
+
+    let dump = command(ristretto, root, JAVA_25_VERSION)
+        .args(["-Xint", "-Xshare:dump", &archive_arg])
+        .output()?;
+    assert!(
+        dump.status.success(),
+        "CDS dump failed: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    assert!(archive.is_file(), "expected CDS archive to be created");
+
+    let run = command(ristretto, root, JAVA_25_VERSION)
+        .args(["-Xint", "-Xshare:on", &archive_arg, "-cp", ".", "HelloCds"])
+        .output()?;
+    assert!(
+        run.status.success(),
+        "CDS reload failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "cds-ok");
+    Ok(())
+}

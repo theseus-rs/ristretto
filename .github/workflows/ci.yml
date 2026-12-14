@@ -118,7 +118,7 @@ jobs:
     name: ${{ matrix.platform }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.platform == 'macos-arm' && 180 || (matrix.platform == 'windows-x64' && 120 || 90) }}
+    timeout-minutes: ${{ matrix.platform == 'macos-arm' && 180 || ((matrix.platform == 'windows-x64' || matrix.platform == 'linux-x64') && 120 || 90) }}
     strategy:
       fail-fast: false
       matrix:
@@ -351,6 +351,9 @@ jobs:
 
       # The runtime download tests exercise shared external services. Run them once instead of
       # concurrently on every matrix target, which can trigger GitHub's secondary rate limit.
+      # Use `--workspace --all-features --lib --bins --tests` so Cargo reuses the workspace
+      # feature unification and compiled test binaries from the `Tests` step above instead of
+      # recompiling the dependency graph once per `-p` package.
       - name: Network tests (linux-x64)
         if: ${{ matrix.platform == 'linux-x64' }}
         env:
@@ -359,14 +362,26 @@ jobs:
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
-          cargo test --profile release-tests --all-features -p ristretto_classfile --test java8_runtime_test -- --ignored --test-threads=1
-          cargo test --profile release-tests --all-features -p ristretto_classloader --lib -- runtime::util::tests --ignored --test-threads=1
-          cargo test --profile release-tests --all-features -p ristretto_classloader --lib -- --exact object::tests::test_as_string_java8 --ignored
-          cargo test --profile release-tests --all-features -p ristretto_classloader --test runtime -- --ignored --test-threads=1
-          cargo test --profile release-tests --all-features -p runtime_class_loader -- --ignored --test-threads=1
-          cargo test --profile release-tests --all-features -p resolver -- --ignored --test-threads=1
-          cargo test --profile release-tests --all-features -p sqlite_jdbc -- --ignored --test-threads=1
-          cargo test --profile release-tests --all-features -p spring_boot -- --ignored --test-threads=1
+          cargo test --profile release-tests --workspace --all-features --lib --bins --tests -- \
+            --ignored --test-threads=1 --exact \
+            verify \
+            runtime::util::tests::test_get_runtime_archive_latest_exact \
+            runtime::util::tests::test_get_runtime_archive_partial_version \
+            runtime::util::tests::test_get_runtime_archive_latest_major_version \
+            runtime::util::tests::test_get_runtime_archive_latest_lts \
+            runtime::util::tests::test_get_runtime_archive_unsupported_version \
+            runtime::util::tests::test_download_archive \
+            runtime::util::tests::test_get_release_versions \
+            object::tests::test_as_string_java8 \
+            test_get_runtime_v8 \
+            test_get_runtime_v11 \
+            test_get_runtime_v17 \
+            test_get_runtime_v21 \
+            test_get_runtime_v25 \
+            test::test_load_class \
+            test::test_resolve \
+            tests::test_sqlite_jdbc_in_memory_crud \
+            tests::test_spring_boot_crud_showcase
 
   compatibility:
     name: compatibility (${{ matrix.platform }})

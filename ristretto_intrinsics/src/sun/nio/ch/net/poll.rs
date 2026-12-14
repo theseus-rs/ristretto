@@ -70,12 +70,10 @@ pub async fn poll<T: Thread + 'static>(
     let vm = thread.vm()?;
     let fd = get_fd(&fd_value)?;
 
-    // Get the raw fd for the OS-level poll
-    let guard = vm
-        .socket_handles()
-        .get(&fd)
-        .await
-        .ok_or_else(|| InternalError(format!("socket not found for fd {fd}")))?;
+    // Get the raw fd for the OS-level poll; return 0 if closed concurrently.
+    let Some(guard) = vm.socket_handles().get(&fd).await else {
+        return Ok(Some(Value::Int(0)));
+    };
     #[cfg(unix)]
     let raw_handle = guard.socket_type.raw_fd();
     #[cfg(windows)]
@@ -143,6 +141,9 @@ pub async fn poll_connect<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = get_fd(&fd_value)?;
+    if vm.socket_handles().get(&fd).await.is_none() {
+        return Ok(Some(Value::from(false)));
+    }
     if finish_connect(&*vm, fd).await? {
         return Ok(Some(Value::from(true)));
     }
@@ -293,6 +294,27 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let result = poll_connect(thread, Parameters::default()).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_poll_and_poll_connect_on_closed_fd() -> Result<()> {
+        let (_vm, thread) = crate::test::java17_thread().await?;
+        let descriptor = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        crate::java::io::socketfiledescriptor::set_fd(&descriptor, -1)?;
+
+        let poll_result = poll(
+            thread.clone(),
+            Parameters::new(vec![descriptor.clone(), Value::Int(1), Value::Long(0)]),
+        )
+        .await?;
+        assert_eq!(Some(Value::Int(0)), poll_result);
+
+        let connect_result =
+            poll_connect(thread, Parameters::new(vec![descriptor, Value::Long(0)])).await?;
+        assert_eq!(Some(Value::from(false)), connect_result);
+        Ok(())
     }
 
     #[tokio::test]

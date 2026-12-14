@@ -386,3 +386,188 @@ impl BorrowedReturn {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Class;
+    use ristretto_classfile::{BaseType, ClassFile, ConstantPool};
+    use ristretto_gc::TYPE_ID_INT_ARRAY;
+
+    fn make_class(name: &str) -> Result<Arc<Class>> {
+        let mut constant_pool = ConstantPool::default();
+        let this_class = constant_pool.add_class(name)?;
+        let class_file = ClassFile {
+            constant_pool,
+            this_class,
+            ..Default::default()
+        };
+        Class::from(None, class_file)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single comprehensive test exercises every BorrowedObject/Value/Return variant"
+    )]
+    fn borrowed_object_value_and_return_roundtrips() -> Result<()> {
+        let gc = GarbageCollector::new();
+
+        // Primitive arrays + arraycopy success & error paths.
+        let src_int = GcObject::try_from_primitive_slice(&gc, TYPE_ID_INT_ARRAY, &[10i32, 20, 30])?;
+        let dst_int = GcObject::try_new_primitive_array(&gc, &BaseType::Int, 3)?;
+        let long_arr = GcObject::try_new_primitive_array(&gc, &BaseType::Long, 3)?;
+
+        let b_src = BorrowedObject::from_gc_object(&src_int);
+        let b_dst = BorrowedObject::from_gc_object(&dst_int);
+        let b_long = BorrowedObject::from_gc_object(&long_arr);
+
+        assert!(format!("{b_src:?}").starts_with("BorrowedObject("));
+        assert_eq!(b_src.header_ptr(), src_int.header_ptr());
+        assert!(b_src.ptr_eq(b_src));
+        assert!(!b_src.ptr_eq(b_dst));
+        assert_eq!(b_src.type_id(), TYPE_ID_INT_ARRAY);
+        assert_eq!(b_src.array_length(), 3);
+        let id = b_src.identity();
+        assert_eq!(b_src.identity(), id);
+        assert!(!b_src.is_reference_array());
+        assert!(!b_src.is_object_array_class());
+        assert!(b_src.cached_class_mirror_return().is_none());
+
+        // from_heap_ref null & non-null + to_rooted.
+        // SAFETY: `src_int` remains rooted for the entire test.
+        unsafe {
+            assert!(BorrowedObject::from_heap_ref(&gc, HeapRef::NULL).is_none());
+            let from_href =
+                BorrowedObject::from_heap_ref(&gc, src_int.heap_ref()).expect("non-null heap ref");
+            assert!(from_href.ptr_eq(b_src));
+            let rooted = from_href.to_rooted();
+            assert_eq!(rooted.header_ptr(), src_int.header_ptr());
+        }
+
+        // arraycopy_to primitive success & errors (src OOB, dst OOB, mismatched primitive type).
+        b_src.arraycopy_to(0, b_dst, 0, 3)?;
+        assert_eq!(
+            &*dst_int.as_prim_slice::<i32>(TYPE_ID_INT_ARRAY, "int[]")?,
+            &[10, 20, 30]
+        );
+        assert!(b_src.arraycopy_to(2, b_dst, 0, 2).is_err());
+        assert!(b_src.arraycopy_to(0, b_dst, 2, 2).is_err());
+        assert!(b_src.arraycopy_to(0, b_long, 0, 2).is_err());
+
+        // Reference arrays & plain instance.
+        let obj_class = make_class("java/lang/Object")?;
+        let obj_arr_class = make_class("[Ljava/lang/Object;")?;
+        let str_arr_class = make_class("[Ljava/lang/String;")?;
+        let inst = GcObject::try_new_instance(&gc, &obj_class)?;
+        let ref_src = GcObject::try_new_reference_array(&gc, &obj_arr_class, 2)?;
+        let ref_dst = GcObject::try_new_reference_array(&gc, &obj_arr_class, 2)?;
+        let str_arr = GcObject::try_new_reference_array(&gc, &str_arr_class, 2)?;
+
+        let b_inst = BorrowedObject::from_gc_object(&inst);
+        let b_ref_src = BorrowedObject::from_gc_object(&ref_src);
+        let b_ref_dst = BorrowedObject::from_gc_object(&ref_dst);
+        let b_str_arr = BorrowedObject::from_gc_object(&str_arr);
+
+        assert!(!b_inst.is_reference_array());
+        assert!(!b_inst.is_object_array_class());
+        assert!(b_ref_src.is_reference_array());
+        assert!(b_ref_src.is_object_array_class());
+        assert!(b_str_arr.is_reference_array());
+        assert!(!b_str_arr.is_object_array_class());
+        assert!(b_inst.cached_class_mirror_return().is_none());
+
+        // Reference arraycopy success & non-array error.
+        b_ref_src.arraycopy_to(0, b_ref_dst, 0, 2)?;
+        assert!(b_inst.arraycopy_to(0, b_ref_dst, 0, 0).is_err());
+
+        // BorrowedValue conversions & accessors.
+        let v_int = Value::Int(7);
+        let v_long = Value::Long(9);
+        let v_float = Value::Float(1.5);
+        let v_double = Value::Double(2.5);
+        let v_obj = Value::Object(Some(inst.clone()));
+        let v_null = Value::Object(None);
+        let v_unused = Value::Unused;
+
+        let bi = BorrowedValue::from_value(&v_int);
+        let bl = BorrowedValue::from_value(&v_long);
+        let bf = BorrowedValue::from_value(&v_float);
+        let bd = BorrowedValue::from_value(&v_double);
+        let bo = BorrowedValue::from_value(&v_obj);
+        let bn = BorrowedValue::from_value(&v_null);
+        let bu = BorrowedValue::from_value(&v_unused);
+
+        assert_eq!(bi.as_int(), Some(7));
+        assert_eq!(bi.as_long(), None);
+        assert_eq!(bl.as_long(), Some(9));
+        assert_eq!(bl.as_float(), None);
+        assert_eq!(bf.as_float(), Some(1.5));
+        assert_eq!(bf.as_double(), None);
+        assert_eq!(bd.as_double(), Some(2.5));
+        assert_eq!(bd.as_int(), None);
+        assert!(bo.as_object().flatten().is_some_and(|o| o.ptr_eq(b_inst)));
+        assert!(bo.as_int().is_none());
+        assert!(matches!(bn.as_object(), Some(None)));
+        assert!(bi.as_object().is_none());
+        assert_eq!(bu.as_int(), Some(0));
+
+        // PinnedGcObject + BorrowedReturn conversions.
+        let pinned = PinnedGcObject::new(inst.clone());
+        assert_eq!(pinned.to_gc_object().header_ptr(), inst.header_ptr());
+        let pinned_ret = pinned.as_borrowed_return();
+        assert_eq!(
+            pinned_ret.into_raw_bits(),
+            inst.header_ptr() as usize as u64
+        );
+
+        assert_eq!(BorrowedReturn::Void.into_raw_bits(), 0);
+        assert_eq!(BorrowedReturn::Null.into_raw_bits(), 0);
+        assert_eq!(BorrowedReturn::Int(-1).into_raw_bits(), u64::MAX);
+        assert_eq!(BorrowedReturn::Long(42).into_raw_bits(), 42);
+        assert_eq!(
+            BorrowedReturn::Float(1.5).into_raw_bits(),
+            u64::from(1.5f32.to_bits())
+        );
+        assert_eq!(
+            BorrowedReturn::Double(2.5).into_raw_bits(),
+            2.5f64.to_bits()
+        );
+        assert_eq!(
+            BorrowedReturn::Object(inst.clone()).into_raw_bits(),
+            inst.header_ptr() as usize as u64
+        );
+
+        assert!(BorrowedReturn::Void.into_opt_value(&gc).is_none());
+        assert_eq!(
+            BorrowedReturn::Int(5).into_opt_value(&gc),
+            Some(Value::Int(5))
+        );
+        assert_eq!(
+            BorrowedReturn::Long(6).into_opt_value(&gc),
+            Some(Value::Long(6))
+        );
+        assert_eq!(
+            BorrowedReturn::Float(1.25).into_opt_value(&gc),
+            Some(Value::Float(1.25))
+        );
+        assert_eq!(
+            BorrowedReturn::Double(2.25).into_opt_value(&gc),
+            Some(Value::Double(2.25))
+        );
+        assert_eq!(
+            BorrowedReturn::Null.into_opt_value(&gc),
+            Some(Value::Object(None))
+        );
+        assert!(matches!(
+            BorrowedReturn::Object(inst.clone()).into_opt_value(&gc),
+            Some(Value::Object(Some(_)))
+        ));
+        assert!(matches!(
+            pinned.as_borrowed_return().into_opt_value(&gc),
+            Some(Value::Object(Some(_)))
+        ));
+
+        Ok(())
+    }
+}

@@ -245,6 +245,13 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
         .native_agents(cli.native_agents.clone())
         .runtime_arguments(cli.vm_args.clone());
 
+    if let Some(archive_file) = &cli.shared_archive_file {
+        configuration_builder = configuration_builder.class_data_archive(archive_file.clone());
+    }
+    if let Some(share_mode) = cli.share_mode() {
+        configuration_builder = configuration_builder.share_mode(share_mode);
+    }
+
     configuration_builder = module::apply_module_configuration(&mut cli, configuration_builder);
 
     let configuration = configuration_builder.build()?;
@@ -258,6 +265,14 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
     };
     *vm_holder = Some(vm.clone());
     startup_trace!("[cli] vm created");
+
+    if cli.share_mode() == Some(ristretto_vm::ShareMode::Dump)
+        && cli.mainclass.is_none()
+        && cli.jar.is_none()
+        && cli.module.is_none()
+    {
+        return Ok(());
+    }
 
     let parameters = cli.parameters.unwrap_or_default();
     execute_vm(&vm, source_file.as_deref(), &parameters, &source_arguments).await

@@ -1042,6 +1042,12 @@ impl Frame {
             Instruction::Ldc_w(index) => {
                 crate::instruction::load_constant_async(self, stack, *index).await
             }
+            Instruction::Ldc2_w(index) => match crate::instruction::ldc2_w(self, stack, *index)? {
+                InstructionResult::Sync(result) => Ok(result),
+                InstructionResult::Async(_) => {
+                    crate::instruction::load_constant_async(self, stack, *index).await
+                }
+            },
             _ => Err(InternalError(format!(
                 "Unexpected slow instruction: {instruction:?}"
             ))),

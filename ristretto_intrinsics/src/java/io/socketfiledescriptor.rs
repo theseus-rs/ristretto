@@ -26,6 +26,11 @@ pub(crate) fn get_impl_fd(this: &Value) -> ristretto_types::Result<i32> {
         let this_ref = this.as_object_ref()?;
         this_ref.value("fd")?
     };
+    if fd_value.is_null() {
+        return Err(
+            ristretto_types::JavaError::SocketException("Socket closed".to_string()).into(),
+        );
+    }
     let fd_ref = fd_value.as_object_ref()?;
     Ok(fd_ref.value("fd")?.as_i32()?)
 }
@@ -174,7 +179,12 @@ mod tests {
         impl_object.set_value("fd", Value::Object(None))?;
         let value = Value::new_object(vm.garbage_collector(), Reference::Object(impl_object));
         let result = get_impl_fd(&value);
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::SocketException(_)
+            ))
+        ));
         Ok(())
     }
 

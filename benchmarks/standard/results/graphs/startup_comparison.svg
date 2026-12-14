@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="980" height="656" viewBox="0 0 980 656">
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="838" viewBox="0 0 980 838">
 <rect width="100%" height="100%" fill="#FFFFFF"/>
 <style>text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;fill:#0F172A}.title{font-size:18px;font-weight:700}.sub{font-size:12px;fill:#475569}.bname{font-size:13px;font-weight:600}.val{font-size:11px;font-weight:600;fill:#334155}.axis{font-size:11px;fill:#64748B}.leg{font-size:11px;fill:#334155}</style>
 <text x="24" y="34" class="title">Cold JVM Startup &amp; First-Iteration Latency (Lower is Better)</text>
-<text x="24" y="54" class="sub">Median wall-clock ms across 5 cold process launches per runtime (OpenJDK 25 vs Ristretto)</text>
+<text x="24" y="54" class="sub">Median wall-clock ms across 5 cold process launches per runtime (OpenJDK 25 vs Ristretto + CDS / WASI AOT)</text>
 <rect x="24" y="65" width="11" height="11" rx="2" fill="#2563EB"/>
 <text x="40" y="74" class="leg">OpenJDK 25 (default)</text>
 <rect x="178" y="65" width="11" height="11" rx="2" fill="#0891B2"/>
@@ -10,60 +10,84 @@
 <rect x="313" y="65" width="11" height="11" rx="2" fill="#64748B"/>
 <text x="329" y="74" class="leg">OpenJDK 25 (-Xint)</text>
 <rect x="455" y="65" width="11" height="11" rx="2" fill="#EA580C"/>
-<text x="471" y="74" class="leg">Ristretto (Native JIT)</text>
-<rect x="621" y="65" width="11" height="11" rx="2" fill="#D97706"/>
-<text x="637" y="74" class="leg">Ristretto (Native -Xint)</text>
-<rect x="799" y="65" width="11" height="11" rx="2" fill="#7C3AED"/>
-<text x="815" y="74" class="leg">Ristretto (WASI / Wasmtime)</text>
-<line x1="190.0" y1="86" x2="190.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
-<text x="190.0" y="638" text-anchor="middle" class="axis">0 ms</text>
-<line x1="330.0" y1="86" x2="330.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
-<text x="330.0" y="638" text-anchor="middle" class="axis">260 ms</text>
-<line x1="470.0" y1="86" x2="470.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
-<text x="470.0" y="638" text-anchor="middle" class="axis">520 ms</text>
-<line x1="610.0" y1="86" x2="610.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
-<text x="610.0" y="638" text-anchor="middle" class="axis">780 ms</text>
-<line x1="750.0" y1="86" x2="750.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
-<text x="750.0" y="638" text-anchor="middle" class="axis">1039 ms</text>
-<line x1="890.0" y1="86" x2="890.0" y2="620" stroke="#E2E8F0" stroke-width="1"/>
-<text x="890.0" y="638" text-anchor="middle" class="axis">1299 ms</text>
-<text x="176" y="168.0" text-anchor="end" class="bname">HelloWorld</text>
-<rect x="190" y="95" width="16.0" height="18" rx="3" fill="#2563EB"/>
-<text x="212.0" y="109" class="val">29.7 ms</text>
-<rect x="190" y="119" width="15.6" height="18" rx="3" fill="#0891B2"/>
-<text x="211.6" y="133" class="val">29.0 ms</text>
-<rect x="190" y="143" width="15.4" height="18" rx="3" fill="#64748B"/>
-<text x="211.4" y="157" class="val">28.6 ms</text>
-<rect x="190" y="167" width="84.1" height="18" rx="3" fill="#EA580C"/>
-<text x="280.1" y="181" class="val">156.1 ms</text>
-<rect x="190" y="191" width="53.8" height="18" rx="3" fill="#D97706"/>
-<text x="249.8" y="205" class="val">99.8 ms</text>
-<rect x="190" y="215" width="98.9" height="18" rx="3" fill="#7C3AED"/>
-<text x="294.9" y="229" class="val">183.5 ms</text>
-<text x="176" y="336.0" text-anchor="end" class="bname">ClassLoadBurst</text>
-<rect x="190" y="263" width="28.9" height="18" rx="3" fill="#2563EB"/>
-<text x="224.9" y="277" class="val">53.6 ms</text>
-<rect x="190" y="287" width="27.8" height="18" rx="3" fill="#0891B2"/>
-<text x="223.8" y="301" class="val">51.6 ms</text>
-<rect x="190" y="311" width="37.0" height="18" rx="3" fill="#64748B"/>
-<text x="233.0" y="325" class="val">68.7 ms</text>
-<rect x="190" y="335" width="608.7" height="18" rx="3" fill="#EA580C"/>
-<text x="804.7" y="349" class="val">1129.8 ms</text>
-<rect x="190" y="359" width="201.0" height="18" rx="3" fill="#D97706"/>
-<text x="397.0" y="373" class="val">373.1 ms</text>
-<rect x="190" y="383" width="345.9" height="18" rx="3" fill="#7C3AED"/>
-<text x="541.9" y="397" class="val">642.1 ms</text>
-<text x="176" y="504.0" text-anchor="end" class="bname">StartupToFirstIter</text>
-<rect x="190" y="431" width="17.1" height="18" rx="3" fill="#2563EB"/>
-<text x="213.1" y="445" class="val">31.6 ms</text>
-<rect x="190" y="455" width="16.8" height="18" rx="3" fill="#0891B2"/>
-<text x="212.8" y="469" class="val">31.3 ms</text>
-<rect x="190" y="479" width="16.4" height="18" rx="3" fill="#64748B"/>
-<text x="212.4" y="493" class="val">30.5 ms</text>
-<rect x="190" y="503" width="167.0" height="18" rx="3" fill="#EA580C"/>
-<text x="363.0" y="517" class="val">310.0 ms</text>
-<rect x="190" y="527" width="59.6" height="18" rx="3" fill="#D97706"/>
-<text x="255.6" y="541" class="val">110.6 ms</text>
-<rect x="190" y="551" width="108.7" height="18" rx="3" fill="#7C3AED"/>
-<text x="304.7" y="565" class="val">201.8 ms</text>
+<text x="471" y="74" class="leg">Ristretto (JIT)</text>
+<rect x="590" y="65" width="11" height="11" rx="2" fill="#16A34A"/>
+<text x="606" y="74" class="leg">Ristretto (JIT + CDS)</text>
+<rect x="750" y="65" width="11" height="11" rx="2" fill="#D97706"/>
+<text x="766" y="74" class="leg">Ristretto (-Xint)</text>
+<rect x="24" y="85" width="11" height="11" rx="2" fill="#059669"/>
+<text x="40" y="94" class="leg">Ristretto (-Xint + CDS)</text>
+<rect x="196" y="85" width="11" height="11" rx="2" fill="#7C3AED"/>
+<text x="212" y="94" class="leg">Ristretto (WASI)</text>
+<rect x="331" y="85" width="11" height="11" rx="2" fill="#9333EA"/>
+<text x="347" y="94" class="leg">Ristretto (WASI AOT + CDS)</text>
+<line x1="190.0" y1="106" x2="190.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
+<text x="190.0" y="820" text-anchor="middle" class="axis">0 ms</text>
+<line x1="330.0" y1="106" x2="330.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
+<text x="330.0" y="820" text-anchor="middle" class="axis">353 ms</text>
+<line x1="470.0" y1="106" x2="470.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
+<text x="470.0" y="820" text-anchor="middle" class="axis">707 ms</text>
+<line x1="610.0" y1="106" x2="610.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
+<text x="610.0" y="820" text-anchor="middle" class="axis">1060 ms</text>
+<line x1="750.0" y1="106" x2="750.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
+<text x="750.0" y="820" text-anchor="middle" class="axis">1414 ms</text>
+<line x1="890.0" y1="106" x2="890.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
+<text x="890.0" y="820" text-anchor="middle" class="axis">1767 ms</text>
+<text x="176" y="215.0" text-anchor="end" class="bname">HelloWorld</text>
+<rect x="190" y="115" width="11.8" height="16" rx="3" fill="#2563EB"/>
+<text x="207.8" y="127" class="val">29.9 ms</text>
+<rect x="190" y="137" width="11.8" height="16" rx="3" fill="#0891B2"/>
+<text x="207.8" y="149" class="val">29.8 ms</text>
+<rect x="190" y="159" width="11.6" height="16" rx="3" fill="#64748B"/>
+<text x="207.6" y="171" class="val">29.4 ms</text>
+<rect x="190" y="181" width="41.8" height="16" rx="3" fill="#EA580C"/>
+<text x="237.8" y="193" class="val">105.4 ms</text>
+<rect x="190" y="203" width="35.4" height="16" rx="3" fill="#16A34A"/>
+<text x="231.4" y="215" class="val">89.4 ms</text>
+<rect x="190" y="225" width="38.3" height="16" rx="3" fill="#D97706"/>
+<text x="234.3" y="237" class="val">96.7 ms</text>
+<rect x="190" y="247" width="32.9" height="16" rx="3" fill="#059669"/>
+<text x="228.9" y="259" class="val">83.1 ms</text>
+<rect x="190" y="269" width="72.5" height="16" rx="3" fill="#7C3AED"/>
+<text x="268.5" y="281" class="val">183.1 ms</text>
+<rect x="190" y="291" width="55.3" height="16" rx="3" fill="#9333EA"/>
+<text x="251.3" y="303" class="val">139.5 ms</text>
+<text x="176" y="437.0" text-anchor="end" class="bname">ClassLoadBurst</text>
+<rect x="190" y="337" width="21.4" height="16" rx="3" fill="#2563EB"/>
+<text x="217.4" y="349" class="val">54.0 ms</text>
+<rect x="190" y="359" width="20.4" height="16" rx="3" fill="#0891B2"/>
+<text x="216.4" y="371" class="val">51.6 ms</text>
+<rect x="190" y="381" width="26.7" height="16" rx="3" fill="#64748B"/>
+<text x="222.7" y="393" class="val">67.5 ms</text>
+<rect x="190" y="403" width="608.7" height="16" rx="3" fill="#EA580C"/>
+<text x="804.7" y="415" class="val">1536.6 ms</text>
+<rect x="190" y="425" width="596.7" height="16" rx="3" fill="#16A34A"/>
+<text x="792.7" y="437" class="val">1506.4 ms</text>
+<rect x="190" y="447" width="146.3" height="16" rx="3" fill="#D97706"/>
+<text x="342.3" y="459" class="val">369.4 ms</text>
+<rect x="190" y="469" width="135.6" height="16" rx="3" fill="#059669"/>
+<text x="331.6" y="481" class="val">342.3 ms</text>
+<rect x="190" y="491" width="251.1" height="16" rx="3" fill="#7C3AED"/>
+<text x="447.1" y="503" class="val">633.9 ms</text>
+<rect x="190" y="513" width="231.5" height="16" rx="3" fill="#9333EA"/>
+<text x="427.5" y="525" class="val">584.4 ms</text>
+<text x="176" y="659.0" text-anchor="end" class="bname">StartupToFirstIter</text>
+<rect x="190" y="559" width="12.4" height="16" rx="3" fill="#2563EB"/>
+<text x="208.4" y="571" class="val">31.4 ms</text>
+<rect x="190" y="581" width="12.2" height="16" rx="3" fill="#0891B2"/>
+<text x="208.2" y="593" class="val">30.8 ms</text>
+<rect x="190" y="603" width="12.0" height="16" rx="3" fill="#64748B"/>
+<text x="208.0" y="615" class="val">30.3 ms</text>
+<rect x="190" y="625" width="109.4" height="16" rx="3" fill="#EA580C"/>
+<text x="305.4" y="637" class="val">276.2 ms</text>
+<rect x="190" y="647" width="103.5" height="16" rx="3" fill="#16A34A"/>
+<text x="299.5" y="659" class="val">261.2 ms</text>
+<rect x="190" y="669" width="43.6" height="16" rx="3" fill="#D97706"/>
+<text x="239.6" y="681" class="val">110.1 ms</text>
+<rect x="190" y="691" width="37.3" height="16" rx="3" fill="#059669"/>
+<text x="233.3" y="703" class="val">94.2 ms</text>
+<rect x="190" y="713" width="77.2" height="16" rx="3" fill="#7C3AED"/>
+<text x="273.2" y="725" class="val">195.0 ms</text>
+<rect x="190" y="735" width="60.1" height="16" rx="3" fill="#9333EA"/>
+<text x="256.1" y="747" class="val">151.8 ms</text>
 </svg>

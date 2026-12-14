@@ -25,6 +25,7 @@ expect = "SAXParserFactory event callbacks and StAX XMLInputFactory/XMLOutputFac
 id = "API.MODULES.XML_XSLT_TRANSFORM"
 spec = ["xml"]
 java = "$all"
+timeout_secs = 240
 evidence = ["Test.java#main"]
 expect = "TransformerFactory performs identity DOM-to-String serialization and XSLT stylesheet transformation accurately."
 

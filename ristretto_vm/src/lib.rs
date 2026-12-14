@@ -75,6 +75,7 @@
 )]
 
 mod call_site_cache;
+pub mod cds;
 mod configuration;
 #[cfg(all(feature = "execution-measurement", target_has_atomic = "64"))]
 pub mod execution_measurement;
@@ -125,6 +126,7 @@ pub(crate) mod test;
 mod thread;
 mod vm;
 
+pub use cds::{CdsArchiveStats, ShareMode};
 pub use configuration::{
     AssertionConfiguration, Configuration, ConfigurationBuilder, JavaAgent, JdwpOptions,
     JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec, MainModule, ModuleExport, ModuleOpens,

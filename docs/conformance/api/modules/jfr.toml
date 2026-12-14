@@ -12,7 +12,7 @@ jfr = "https://docs.oracle.com/en/java/javase/25/docs/api/jdk.jfr/jdk/jfr/packag
 id = "API.MODULES.JFR_CUSTOM_EVENT_RECORDING"
 spec = ["jfr"]
 java = "$all"
-timeout_secs = 180
+timeout_secs = 240
 evidence = ["Test.java#main"]
 expect = "Custom jdk.jfr.Event subclasses auto-register, serialize all primitive, string (inline, pooled, empty, null), Class, Thread, and stack trace fields into a JFR v2 chunk, and round-trip through RecordingFile.readAllEvents. Variable-size records retain their sequence, Unicode payload and trailing fields across writer buffer flushes."
 

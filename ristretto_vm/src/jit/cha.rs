@@ -1,14 +1,30 @@
 //! Class Hierarchy Analysis (CHA) registry with exact per-method dependency tracking for
 //! Stage-4 devirtualization, CHA-speculative inlining, and zero-collateral invalidation.
 
-use crate::VM;
 use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::ClassAccessFlags;
 use ristretto_classloader::{Class, ResolvedMethod};
 use std::sync::Arc;
 
+/// Recorded method-precise CHA assumption tying a compiled method (and optional in-flight
+/// compilation token) to a single concrete target for `resolved` under a base class or interface.
+struct ChaDependency {
+    /// Compiled method key (`cache_key(method)`) relying on this CHA assumption.
+    dependent_method_key: usize,
+    /// Non-zero unique token of the in-flight compilation that recorded this assumption (`0` for
+    /// runtime `CallIc` devirtualization on an already-published compiled method).
+    compile_id: u64,
+    /// `Arc::as_ptr` of the assumed unique concrete target `Method`.
+    target_method_ptr: usize,
+    /// Resolved symbolic method descriptor checked against newly linked concrete subclasses.
+    resolved: ResolvedMethod,
+    /// `true` for `invokeinterface` assumptions (requires the selected override to be `public`).
+    is_interface: bool,
+}
+
 /// Per-VM linked class hierarchy tracked under a single mutex for strictly ordered CHA queries
-/// and targeted invalidation of ONLY the compiled methods depending on an invalidated ancestor.
+/// and method-precise invalidation of ONLY the compiled methods whose assumed unique target is
+/// actually overridden by a newly linked concrete class.
 #[derive(Default)]
 pub(super) struct ChaRegistry {
     /// Superclass `Arc::as_ptr` -> direct linked subclasses.
@@ -17,11 +33,14 @@ pub(super) struct ChaRegistry {
     interface_impls: AHashMap<usize, Vec<Arc<Class>>>,
     /// Internal JVM class name -> all linked `Class` definitions (supports multiple loaders).
     classes_by_name: AHashMap<String, Vec<Arc<Class>>>,
-    /// Assumed superclass/interface `Arc::as_ptr` -> compiled method keys (`cache_key(method)`)
-    /// relying on a unique CHA implementation for that class/interface.
-    dependents: AHashMap<usize, AHashSet<usize>>,
-    /// Method keys whose in-flight compilation had a CHA assumption invalidated before publication.
-    stale_compiles: AHashSet<usize>,
+    /// Assumed base class/interface `Arc::as_ptr` -> method-precise CHA dependencies relying on a
+    /// unique concrete implementation for a specific method under that base class/interface.
+    dependents: AHashMap<usize, Vec<ChaDependency>>,
+    /// Monotonic counter allocating unique tokens for in-flight compilations (`0` reserved).
+    next_compile_id: u64,
+    /// Active in-flight compilation tokens -> `true` if any CHA assumption recorded for that
+    /// compilation was invalidated before publication.
+    active_compiles: AHashMap<u64, bool>,
 }
 
 impl ChaRegistry {
@@ -61,31 +80,56 @@ impl ChaRegistry {
             }
         }
 
-        if self.dependents.is_empty() {
+        // Interfaces and abstract classes cannot be instantiated and cannot be supertypes of any
+        // already-linked concrete class; any future concrete subclass/implementor will traverse
+        // all transitive base classes/interfaces when it is linked.
+        if self.dependents.is_empty()
+            || class.is_interface()
+            || class
+                .class_file()
+                .access_flags
+                .contains(ClassAccessFlags::ABSTRACT)
+        {
             return Vec::new();
         }
 
-        // Walk all transitive superclasses and interfaces of `class` and collect ONLY the
-        // compiled methods that depended on those invalidated ancestors.
+        // Walk `class` and all transitive superclasses/interfaces, invalidating ONLY dependencies
+        // whose concrete method selection on `class` diverges from the assumed unique target.
         let mut visited: AHashSet<usize> = AHashSet::default();
-        let mut stack: Vec<Arc<Class>> = Vec::new();
-        if let Ok(Some(parent)) = class.parent() {
-            stack.push(parent);
-        }
-        if let Ok(ifaces) = class.interfaces() {
-            stack.extend(ifaces);
-        }
+        let mut stack: Vec<Arc<Class>> = vec![class.clone()];
         let mut affected: AHashSet<usize> = AHashSet::default();
         while let Some(anc) = stack.pop() {
             let ptr = Arc::as_ptr(&anc) as usize;
             if !visited.insert(ptr) {
                 continue;
             }
-            if let Some(deps) = self.dependents.remove(&ptr) {
-                for key in deps {
-                    self.stale_compiles.insert(key);
-                    affected.insert(key);
-                }
+            let remove_key = if let Some(deps) = self.dependents.get_mut(&ptr) {
+                deps.retain(|dep| {
+                    let still_valid =
+                        class
+                            .select_concrete_method(&dep.resolved)
+                            .is_ok_and(|selected| {
+                                Arc::as_ptr(&selected.method) as usize == dep.target_method_ptr
+                                    && (!dep.is_interface || selected.method.is_public())
+                            });
+                    if still_valid {
+                        true
+                    } else {
+                        if dep.compile_id != 0
+                            && let Some(stale) = self.active_compiles.get_mut(&dep.compile_id)
+                        {
+                            *stale = true;
+                        }
+                        affected.insert(dep.dependent_method_key);
+                        false
+                    }
+                });
+                deps.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                self.dependents.remove(&ptr);
             }
             if let Ok(Some(parent)) = anc.parent() {
                 stack.push(parent);
@@ -97,22 +141,33 @@ impl ChaRegistry {
         affected.into_iter().collect()
     }
 
-    /// Clears any stale-compile marker before starting a fresh compilation of `method_key`.
-    pub(super) fn begin_compile(&mut self, method_key: usize) {
-        self.stale_compiles.remove(&method_key);
+    /// Allocates a unique token tracking CHA assumptions for one in-flight compilation attempt.
+    pub(super) fn begin_compile(&mut self) -> u64 {
+        self.next_compile_id = self.next_compile_id.wrapping_add(1).max(1);
+        let id = self.next_compile_id;
+        self.active_compiles.insert(id, false);
+        id
     }
 
-    /// Returns `true` (and clears the marker) if a CHA assumption used by `method_key` was
-    /// invalidated while `method_key` was compiling.
-    pub(super) fn take_stale_compile(&mut self, method_key: usize) -> bool {
-        self.stale_compiles.remove(&method_key)
+    /// Consumes `compile_id` and returns `true` if any CHA assumption recorded for this
+    /// compilation was invalidated (or cleared) before publication.
+    pub(super) fn finish_compile(&mut self, compile_id: u64) -> bool {
+        self.active_compiles.remove(&compile_id).unwrap_or(true)
+    }
+
+    /// Releases an in-flight compilation token on early exit/error without publishing.
+    pub(super) fn abort_compile(&mut self, compile_id: u64) {
+        self.active_compiles.remove(&compile_id);
     }
 
     /// Clears all live CHA assumptions after `Compiler::invalidate_all()` resets compiled code and
-    /// inline caches. Preserves `subclasses`, `interface_impls`, and `classes_by_name`.
+    /// inline caches, and marks all active in-flight compilations stale so they cannot publish
+    /// pre-invalidation assumptions. Preserves `subclasses`, `interface_impls`, and `classes_by_name`.
     pub(super) fn clear_assumptions(&mut self) {
         self.dependents.clear();
-        self.stale_compiles.clear();
+        for stale in self.active_compiles.values_mut() {
+            *stale = true;
+        }
     }
 
     /// Removes unloaded classes from CHA hierarchy maps and dependency sets so unloaded classes
@@ -136,8 +191,16 @@ impl ChaRegistry {
             list.retain(|c| !unloaded_class_ptrs.contains(&(Arc::as_ptr(c) as usize)));
             !list.is_empty()
         });
-        self.dependents
-            .retain(|ptr, _| !unloaded_class_ptrs.contains(ptr));
+        self.dependents.retain(|ptr, deps| {
+            if unloaded_class_ptrs.contains(ptr) {
+                return false;
+            }
+            deps.retain(|dep| {
+                !unloaded_class_ptrs
+                    .contains(&(Arc::as_ptr(&dep.resolved.declaring_class) as usize))
+            });
+            !deps.is_empty()
+        });
     }
 
     /// Looks up a linked class by internal JVM name compatible with `caller_class`'s loader.
@@ -150,14 +213,49 @@ impl ChaRegistry {
         list.iter().find(|c| matches_loader(c)).cloned()
     }
 
+    fn record_dependency(
+        &mut self,
+        base_ptr: usize,
+        dependent_method_key: usize,
+        compile_id: u64,
+        target: &ResolvedMethod,
+        resolved: &ResolvedMethod,
+        is_interface: bool,
+    ) {
+        let target_method_ptr = Arc::as_ptr(&target.method) as usize;
+        let deps = self.dependents.entry(base_ptr).or_default();
+        let already_recorded = deps.iter().any(|existing| {
+            existing.dependent_method_key == dependent_method_key
+                && existing.compile_id == compile_id
+                && existing.target_method_ptr == target_method_ptr
+                && existing.is_interface == is_interface
+                && Arc::ptr_eq(
+                    &existing.resolved.declaring_class,
+                    &resolved.declaring_class,
+                )
+                && Arc::ptr_eq(&existing.resolved.method, &resolved.method)
+        });
+        if !already_recorded {
+            deps.push(ChaDependency {
+                dependent_method_key,
+                compile_id,
+                target_method_ptr,
+                resolved: resolved.clone(),
+                is_interface,
+            });
+        }
+    }
+
     /// Queries CHA for a unique concrete `invokevirtual` implementation of `resolved` across
-    /// `base` and all currently linked subclasses. Records `dependent_method_key` on all visited
-    /// hierarchy nodes before returning `Some` so any future subclass invalidates `dependent_method_key`.
+    /// `base` and all currently linked subclasses. Records a method-precise dependency on `base`
+    /// before returning `Some` so any future concrete subclass overriding `resolved` invalidates
+    /// `dependent_method_key` (and `compile_id` if still in flight).
     pub(super) fn single_virtual_target(
         &mut self,
         base: &Arc<Class>,
         resolved: &ResolvedMethod,
         dependent_method_key: usize,
+        compile_id: u64,
     ) -> Option<ResolvedMethod> {
         if dependent_method_key == 0
             || !base.is_linked()
@@ -201,23 +299,28 @@ impl ChaRegistry {
         }
 
         let target = unique_target?;
-        for ptr in visited {
-            self.dependents
-                .entry(ptr)
-                .or_default()
-                .insert(dependent_method_key);
-        }
+        self.record_dependency(
+            Arc::as_ptr(base) as usize,
+            dependent_method_key,
+            compile_id,
+            &target,
+            resolved,
+            false,
+        );
         Some(target)
     }
 
     /// Queries CHA for a unique concrete public `invokeinterface` implementation of `resolved`
     /// across all currently linked classes implementing `iface` (directly or via sub-interfaces).
-    /// Records `dependent_method_key` on all visited interfaces and classes before returning `Some`.
+    /// Records a method-precise dependency on `iface` before returning `Some` so any future
+    /// concrete implementor overriding `resolved` invalidates `dependent_method_key` (and
+    /// `compile_id` if still in flight).
     pub(super) fn single_interface_target(
         &mut self,
         iface: &Arc<Class>,
         resolved: &ResolvedMethod,
         dependent_method_key: usize,
+        compile_id: u64,
     ) -> Option<ResolvedMethod> {
         if dependent_method_key == 0
             || !iface.is_linked()
@@ -268,12 +371,14 @@ impl ChaRegistry {
         }
 
         let target = unique_target?;
-        for ptr in visited {
-            self.dependents
-                .entry(ptr)
-                .or_default()
-                .insert(dependent_method_key);
-        }
+        self.record_dependency(
+            Arc::as_ptr(iface) as usize,
+            dependent_method_key,
+            compile_id,
+            &target,
+            resolved,
+            true,
+        );
         Some(target)
     }
 }
@@ -281,11 +386,14 @@ impl ChaRegistry {
 /// Lock-free O(1) lookup mapping an Immix GC `type_id` back to its concrete `Arc<Class>` via the
 /// collector's `TypeTable`. Works for regular, JDK, hidden lambda, and synthetic classes alike.
 #[must_use]
-pub(super) fn class_for_type_id(vm: &VM, type_id: u32) -> Option<Arc<Class>> {
+pub(super) fn class_for_type_id(
+    gc: &ristretto_gc::GarbageCollector,
+    type_id: u32,
+) -> Option<Arc<Class>> {
     if type_id == 0 {
         return None;
     }
-    let desc = vm.garbage_collector().types().get(type_id)?;
+    let desc = gc.types().get(type_id)?;
     let owner = desc.klass_owner.as_ref()?.clone();
     owner.downcast::<Class>().ok()
 }
@@ -328,4 +436,195 @@ pub(super) fn is_class_assignable_to(sub: &Arc<Class>, sup: &Arc<Class>) -> bool
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{ClassFile, ConstantPool, Method, MethodAccessFlags};
+
+    fn make_class(
+        name: &str,
+        parent: Option<Arc<Class>>,
+        interfaces: Vec<Arc<Class>>,
+        flags: ClassAccessFlags,
+        methods: &[(&str, &str)],
+    ) -> ristretto_classloader::Result<Arc<Class>> {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class(name)?;
+        let super_class = if let Some(p) = &parent {
+            pool.add_class(p.name())?
+        } else {
+            0
+        };
+        let mut iface_indices = Vec::with_capacity(interfaces.len());
+        for iface in &interfaces {
+            iface_indices.push(pool.add_class(iface.name())?);
+        }
+        let code_name = pool.add_utf8("Code")?;
+        let mut cf_methods = Vec::with_capacity(methods.len());
+        for &(mname, mdesc) in methods {
+            let is_iface_abstract = flags.contains(ClassAccessFlags::INTERFACE)
+                || flags.contains(ClassAccessFlags::ABSTRACT);
+            let mflags = if is_iface_abstract {
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT
+            } else {
+                MethodAccessFlags::PUBLIC
+            };
+            let attrs = if is_iface_abstract {
+                vec![]
+            } else {
+                vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![Instruction::Iconst_1, Instruction::Ireturn],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }]
+            };
+            cf_methods.push(Method {
+                access_flags: mflags,
+                name_index: pool.add_utf8(mname)?,
+                descriptor_index: pool.add_utf8(mdesc)?,
+                attributes: attrs,
+            });
+        }
+        let class = Class::from(
+            None,
+            ClassFile {
+                version: ristretto_classfile::JAVA_21,
+                access_flags: flags,
+                constant_pool: pool,
+                this_class,
+                super_class,
+                interfaces: iface_indices,
+                methods: cf_methods,
+                ..Default::default()
+            },
+        )?;
+        if let Some(p) = parent {
+            class.set_parent(Some(p))?;
+        }
+        if !interfaces.is_empty() {
+            class.set_interfaces(interfaces)?;
+        }
+        class.finalize_field_layout()?;
+        Ok(class)
+    }
+
+    #[test]
+    fn method_precise_invalidation_and_compile_id_isolation() -> crate::Result<()> {
+        let mut cha = ChaRegistry::default();
+        let object = make_class(
+            "java/lang/Object",
+            None,
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[],
+        )?;
+        let base = make_class(
+            "test/PoolEntry",
+            Some(object.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[("width", "()I"), ("tag", "()I")],
+        )?;
+        let unrelated_sub = make_class(
+            "test/Utf8Entry",
+            Some(base.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[("tag", "()I")],
+        )?;
+        let abstract_sub = make_class(
+            "test/AbstractWideEntry",
+            Some(base.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::ABSTRACT,
+            &[("width", "()I")],
+        )?;
+        let overriding_sub = make_class(
+            "test/LongEntry",
+            Some(base.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[("width", "()I")],
+        )?;
+
+        assert_eq!(cha.record_linked(&object), Vec::<usize>::new());
+        assert_eq!(cha.record_linked(&base), Vec::<usize>::new());
+
+        let width_resolved = base.resolve_method("width", "()I")?;
+        let dep_method_key = 0x1234usize;
+
+        // Tier-2 starts compiling with `compile_id_t2` and records a CHA assumption on `width()`.
+        let compile_id_t2 = cha.begin_compile();
+        let unique = cha
+            .single_virtual_target(&base, &width_resolved, dep_method_key, compile_id_t2)
+            .expect("single concrete width() implementation");
+        assert!(Arc::ptr_eq(&unique.declaring_class, &base));
+
+        // Duplicate registration is deduplicated.
+        assert!(
+            cha.single_virtual_target(&base, &width_resolved, dep_method_key, compile_id_t2)
+                .is_some()
+        );
+
+        // Linking an unrelated subclass (overrides only `tag()`, inherits `width()`) or an
+        // abstract subclass MUST NOT invalidate the `width()` CHA assumption.
+        assert_eq!(cha.record_linked(&unrelated_sub), Vec::<usize>::new());
+        assert_eq!(cha.record_linked(&abstract_sub), Vec::<usize>::new());
+
+        // Linking `LongEntry` (concrete override of `width()`) invalidates `dep_method_key` AND
+        // marks `compile_id_t2` stale.
+        let affected = cha.record_linked(&overriding_sub);
+        assert_eq!(affected, vec![dep_method_key]);
+
+        // A concurrent Tier-1 compilation starts AFTER `LongEntry` linked (`compile_id_t1`);
+        // starting `compile_id_t1` MUST NOT clear `compile_id_t2`'s stale status!
+        let compile_id_t1 = cha.begin_compile();
+        assert!(
+            cha.single_virtual_target(&base, &width_resolved, dep_method_key, compile_id_t1)
+                .is_none()
+        );
+        assert!(cha.finish_compile(compile_id_t2));
+        assert!(!cha.finish_compile(compile_id_t1));
+
+        // Verify `clear_assumptions` marks active compilations stale and `abort_compile` cleans up.
+        let active_id = cha.begin_compile();
+        let aborted_id = cha.begin_compile();
+        cha.abort_compile(aborted_id);
+        cha.clear_assumptions();
+        assert!(cha.finish_compile(active_id));
+
+        // Verify `on_classes_unloaded` drops dependencies referencing unloaded classes.
+        let unload_id = cha.begin_compile();
+        let tag_iface = make_class(
+            "test/Taggable",
+            Some(object.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC | ClassAccessFlags::INTERFACE | ClassAccessFlags::ABSTRACT,
+            &[("id", "()I")],
+        )?;
+        let tag_impl = make_class(
+            "test/TagImpl",
+            Some(object),
+            vec![tag_iface.clone()],
+            ClassAccessFlags::PUBLIC,
+            &[("id", "()I")],
+        )?;
+        assert_eq!(cha.record_linked(&tag_iface), Vec::<usize>::new());
+        assert_eq!(cha.record_linked(&tag_impl), Vec::<usize>::new());
+        let id_resolved = tag_iface.resolve_interface_method("id", "()I")?;
+        assert!(
+            cha.single_interface_target(&tag_iface, &id_resolved, dep_method_key, unload_id)
+                .is_some()
+        );
+        let unloaded = AHashSet::from([Arc::as_ptr(&tag_impl) as usize]);
+        cha.on_classes_unloaded(&unloaded);
+        assert!(!cha.finish_compile(unload_id));
+        Ok(())
+    }
 }

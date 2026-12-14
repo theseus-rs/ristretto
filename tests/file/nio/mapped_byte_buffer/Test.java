@@ -19,10 +19,10 @@ public class Test {
              FileChannel channel = raf.getChannel()) {
             MappedByteBuffer buffer = channel.map(FileChannel.MapMode.READ_WRITE, 0, initial.length);
             System.out.println("capacity: " + buffer.capacity());
-            System.out.println("isLoaded: " + buffer.isLoaded());
 
             buffer.load();
             System.out.println("loaded");
+            System.out.println("isLoaded: " + buffer.isLoaded());
 
             byte[] readBack = new byte[initial.length];
             buffer.get(readBack);

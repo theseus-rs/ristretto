@@ -331,10 +331,12 @@ fn precount_method(
         && scope_id == 0
         && !is_sync
         && exception_table.is_empty()
-        && !instructions
-            .iter()
-            .any(|i| matches!(i, Instruction::Monitorenter | Instruction::Monitorexit))
-    {
+        && !instructions.iter().any(|i| {
+            matches!(
+                i,
+                Instruction::Monitorenter | Instruction::Monitorexit | Instruction::Athrow
+            )
+        }) {
         constant_pool
             .try_get_utf8(method.descriptor_index)
             .ok()
@@ -1660,17 +1662,24 @@ fn compile_to_ir_and_code(
     let Some(&block_zero) = blocks.get(&0) else {
         return Err(InvalidBlockAddress(0));
     };
-    let tail_call = (osr_entry.is_none() && !precount.tail_self_call_bcis.is_empty()).then(|| {
-        let depth_var = builder.declare_var(types::I32);
-        let zero_d = builder.ins().iconst(types::I32, 0);
-        builder.def_var(depth_var, zero_d);
-        TailCallTarget {
-            loop_block: block_zero,
-            param_slots: param_slots.clone(),
-            depth_var,
-            tail_bcis: precount.tail_self_call_bcis,
-        }
-    });
+    // Only eliminate tail self-recursion when the method contains no other observable calls;
+    // otherwise a callee (such as `StackWalker`, `Thread.getStackTrace`, or an exception
+    // constructor) could observe the missing recursive stack frames.
+    let tail_call = (osr_entry.is_none()
+        && !precount.tail_self_call_bcis.is_empty()
+        && precount.call_count == precount.tail_self_call_bcis.len()
+        && precount.indy_count == 0)
+        .then(|| {
+            let depth_var = builder.declare_var(types::I32);
+            let zero_d = builder.ins().iconst(types::I32, 0);
+            builder.def_var(depth_var, zero_d);
+            TailCallTarget {
+                loop_block: block_zero,
+                param_slots: param_slots.clone(),
+                depth_var,
+                tail_bcis: precount.tail_self_call_bcis,
+            }
+        });
     let entry_jump_target = if let Some((osr_bci, _)) = osr_entry {
         let Some(&osr_block) = blocks.get(&osr_bci) else {
             return Err(InvalidBlockAddress(osr_bci));
@@ -2616,6 +2625,111 @@ mod windows_abi_tests {
                 "{triple}: inlined <init> on class with final instance field must emit a Fence"
             );
         }
+        Ok(())
+    }
+
+    fn ir_call_indirect_count(compiled: &CompiledFastIr) -> usize {
+        let func = &compiled.module_ctx.func;
+        let mut count = 0usize;
+        for block in func.layout.blocks() {
+            for inst in func.layout.block_insts(block) {
+                if func.dfg.insts[inst].opcode() == codegen::ir::Opcode::CallIndirect {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn tail_recursion_skips_methods_with_non_tail_calls_or_athrow() -> Result<()> {
+        let isa = windows_target_isa("x86_64-pc-windows-msvc")?;
+        let helpers = HelperDecls::for_isa_only(isa.as_ref())?;
+
+        let compile_case = |extra: Option<Instruction>| -> Result<CompiledFastIr> {
+            let mut pool = ConstantPool::default();
+            let this_class = pool.add_class("TceGuard")?;
+            let code_idx = pool.add_utf8("Code")?;
+            let name_idx = pool.add_utf8("recurse")?;
+            let desc_idx = pool.add_utf8("(I)I")?;
+            let self_ref = pool.add_method_ref(this_class, "recurse", "(I)I")?;
+            let helper_ref = pool.add_method_ref(this_class, "walk", "()I")?;
+            // Byte offsets: 0:Iload_0(1B), 1:Ifne(3B), 4:base-case(2B or 4B), 6 or 8:Iload_0
+            let branch_off = if matches!(extra, Some(Instruction::Invokestatic(_))) {
+                7
+            } else {
+                5
+            };
+            let mut code = vec![Instruction::Iload_0, Instruction::Ifne(branch_off)];
+            match extra {
+                Some(Instruction::Invokestatic(_)) => {
+                    code.push(Instruction::Invokestatic(helper_ref));
+                    code.push(Instruction::Ireturn);
+                }
+                Some(Instruction::Athrow) => {
+                    code.push(Instruction::Aconst_null);
+                    code.push(Instruction::Athrow);
+                }
+                _ => {
+                    code.push(Instruction::Iconst_0);
+                    code.push(Instruction::Ireturn);
+                }
+            }
+            code.push(Instruction::Iload_0);
+            code.push(Instruction::Iconst_1);
+            code.push(Instruction::Isub);
+            code.push(Instruction::Invokestatic(self_ref));
+            code.push(Instruction::Ireturn);
+
+            let max_stack = code.max_stack(&pool)?;
+            let mut method = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: name_idx,
+                descriptor_index: desc_idx,
+                attributes: vec![],
+            };
+            let max_locals = code.max_locals(&pool, &method)?;
+            method.attributes.push(Attribute::Code {
+                name_index: code_idx,
+                max_stack,
+                max_locals,
+                code,
+                exception_table: vec![],
+                attributes: vec![],
+            });
+            let cf = ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC,
+                constant_pool: pool,
+                this_class,
+                methods: vec![method],
+                ..Default::default()
+            };
+            compile_to_ir_and_code(
+                isa.as_ref(),
+                &helpers,
+                &cf,
+                &cf.methods[0],
+                0x1000,
+                0x2000,
+                TEST_HEAP,
+                &NoInline,
+                None,
+            )
+        };
+
+        // 1. Pure tail self-recursion: eliminated into a loop (`0` indirect calls).
+        let pure = compile_case(None)?;
+        assert_eq!(ir_call_indirect_count(&pure), 0);
+
+        // 2. Tail self-recursion with another observable call (`walk()`): NOT eliminated so
+        //    stack walkers observe every recursive frame (both calls remain `CallIndirect`).
+        let with_call = compile_case(Some(Instruction::Invokestatic(0)))?;
+        assert_eq!(ir_call_indirect_count(&with_call), 2);
+
+        // 3. Tail self-recursion with `athrow`: NOT eliminated so exception stack traces preserve
+        //    every recursive frame (`recurse` remains a real `CallIndirect`).
+        let with_athrow = compile_case(Some(Instruction::Athrow))?;
+        assert_eq!(ir_call_indirect_count(&with_athrow), 1);
         Ok(())
     }
 }

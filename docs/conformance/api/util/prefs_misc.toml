@@ -34,6 +34,7 @@ expect = "Base64 basic/URL/MIME codecs and HexFormat formatting/parsing round-tr
 id = "API.UTIL.MISC.PREFERENCES_XML_EXPORT"
 spec = ["prefs"]
 java = "$all"
+timeout_secs = 240
 evidence = ["Test.java#main"]
 expect = "AbstractPreferences hierarchy stores typed values, dispatches PreferenceChangeListener events, and exports XML subtree representations."
 

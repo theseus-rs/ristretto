@@ -66,9 +66,9 @@ pub struct VM {
     /// String constructors selected once for the runtime's immutable layout.
     string_factory: StringFactory,
     /// The method registry for intrinsic methods
-    method_registry: MethodRegistry,
+    method_registry: Arc<MethodRegistry>,
     /// The JIT compiler (per-VM instance with its own cache and background compilation)
-    compiler: Option<Compiler>,
+    compiler: Option<Arc<Compiler>>,
     #[cfg(feature = "execution-profile")]
     pub(crate) execution_recorder: Arc<crate::execution_profile::Recorder>,
     emergency_oom: OnceLock<Value>,
@@ -105,7 +105,7 @@ pub struct VM {
     /// Allocation target cache for `new` and `anewarray` fast paths.
     alloc_ref_cache: AllocRefCache,
     /// Lazy Register-VM lowered bytecode cache shared by all threads in this VM.
-    reg_vm_cache: crate::reg_vm::RegVmCache,
+    reg_vm_cache: Arc<crate::reg_vm::RegVmCache>,
     /// Cached Immix `type_id` for `[Ljava/lang/Object;` (0 until first resolved).
     object_array_type_id: std::sync::atomic::AtomicU32,
     /// Cached `java.lang.Class` mirrors for primitive array type IDs `1..=8`.
@@ -139,6 +139,9 @@ pub struct VM {
 
 impl Drop for VM {
     fn drop(&mut self) {
+        if let Some(compiler) = &self.compiler {
+            compiler.shutdown();
+        }
         self.jvmti.shutdown();
         if let Some(hooks) = ristretto_types::JvmtiHookRegistry::try_for_vm(self) {
             hooks.set_notifier(None);
@@ -487,12 +490,8 @@ impl VM {
         &self.method_registry
     }
 
-    /// Get the JIT Compiler
-    pub(crate) fn compiler(&self) -> Option<&Compiler> {
-        self.compiler.as_ref()
-    }
-
-    /// Returns a weak handle to this VM (used by background JIT workers without pinning teardown).
+    /// Get a shared handle to the method registry (used by background JIT workers without
+    /// retaining an `Arc<VM>`).
     #[cfg(all(
         not(target_family = "wasm"),
         target_endian = "little",
@@ -504,9 +503,30 @@ impl VM {
             target_os = "solaris"
         ))
     ))]
-    #[must_use]
-    pub(crate) fn weak_self(&self) -> Weak<Self> {
-        self.vm.clone()
+    pub(crate) fn method_registry_arc(&self) -> &Arc<MethodRegistry> {
+        &self.method_registry
+    }
+
+    /// Get the JIT Compiler
+    pub(crate) fn compiler(&self) -> Option<&Compiler> {
+        self.compiler.as_deref()
+    }
+
+    /// Get a shared handle to the JIT Compiler (used by background JIT workers without
+    /// retaining an `Arc<VM>`).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn compiler_arc(&self) -> Option<&Arc<Compiler>> {
+        self.compiler.as_ref()
     }
 
     /// Whether this VM can dispatch compiled methods on its current runtime.
@@ -709,6 +729,23 @@ impl VM {
     /// Get the per-VM lazy Register-VM bytecode program cache.
     #[inline]
     pub(crate) fn reg_vm_cache(&self) -> &crate::reg_vm::RegVmCache {
+        &self.reg_vm_cache
+    }
+
+    /// Get a shared handle to the per-VM Register-VM bytecode program cache (used by background
+    /// JIT workers without retaining an `Arc<VM>`).
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn reg_vm_cache_arc(&self) -> &Arc<crate::reg_vm::RegVmCache> {
         &self.reg_vm_cache
     }
 

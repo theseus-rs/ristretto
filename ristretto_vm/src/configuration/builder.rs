@@ -10,6 +10,7 @@ use super::{
 };
 use crate::Error::InternalError;
 use crate::Result;
+use crate::cds::ShareMode;
 use ahash::{AHashMap, AHashSet};
 use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
 use ristretto_gc::GarbageCollector;
@@ -45,6 +46,8 @@ pub struct ConfigurationBuilder {
     jar: Option<PathBuf>,
     java_home: Option<PathBuf>,
     java_version: Option<String>,
+    class_data_archive: Option<PathBuf>,
+    share_mode: ShareMode,
     system_properties: AHashMap<String, String>,
     runtime_arguments: Vec<String>,
     assertion_configuration: AssertionConfiguration,
@@ -108,6 +111,8 @@ impl ConfigurationBuilder {
             jar: None,
             java_home: None,
             java_version: None,
+            class_data_archive: None,
+            share_mode: ShareMode::Off,
             system_properties: AHashMap::default(),
             runtime_arguments: Vec::new(),
             assertion_configuration: AssertionConfiguration::new(),
@@ -183,6 +188,26 @@ impl ConfigurationBuilder {
     #[must_use]
     pub fn java_version<S: AsRef<str>>(mut self, version: S) -> Self {
         self.java_version = Some(version.as_ref().to_string());
+        self
+    }
+
+    /// Set the Class Data Sharing (CDS) archive file path (`-XX:SharedArchiveFile`).
+    ///
+    /// If `share_mode` has not been explicitly configured yet, this switches it from
+    /// [`ShareMode::Off`] to [`ShareMode::Auto`].
+    #[must_use]
+    pub fn class_data_archive(mut self, path: PathBuf) -> Self {
+        self.class_data_archive = Some(path);
+        if self.share_mode == ShareMode::Off {
+            self.share_mode = ShareMode::Auto;
+        }
+        self
+    }
+
+    /// Set the Class Data Sharing mode (`-Xshare:{off,auto,on,dump}`).
+    #[must_use]
+    pub fn share_mode(mut self, mode: ShareMode) -> Self {
+        self.share_mode = mode;
         self
     }
 
@@ -560,6 +585,8 @@ impl ConfigurationBuilder {
             jar: self.jar,
             java_home,
             java_version,
+            class_data_archive: self.class_data_archive,
+            share_mode: self.share_mode,
             system_properties: {
                 #[cfg_attr(not(target_family = "wasm"), expect(unused_mut))]
                 let mut system_properties = self.system_properties;

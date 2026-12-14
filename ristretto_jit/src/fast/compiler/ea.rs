@@ -159,6 +159,7 @@ struct EaCollector<'a> {
     null_branch_candidates: AHashMap<(usize, usize), AbsVal>,
     cha_recv_candidates: AHashMap<(usize, usize), AbsVal>,
     call_recv_candidates: AHashMap<(usize, usize), AbsVal>,
+    aborted: bool,
 }
 
 impl EaCollector<'_> {
@@ -348,8 +349,14 @@ impl EaCollector<'_> {
                         false,
                     );
                 };
-                let _ =
-                    inliner.with_inline_callee(declaring_class_ptr, kind_code, cp_idx, &mut run);
+                if !inliner.with_inline_callee(declaring_class_ptr, kind_code, cp_idx, &mut run) {
+                    for &a in &call_args {
+                        self.mark_escaped(a);
+                    }
+                }
+                if self.aborted {
+                    return None;
+                }
                 if has_recv && let Some(&recv) = call_args.first() {
                     self.record_call_recv((scope_id, bci), recv);
                 }
@@ -506,31 +513,21 @@ impl EaCollector<'_> {
         });
 
         let mut worklist = VecDeque::new();
+        let mut in_queue = vec![false; instructions.len()];
         worklist.push_back(0usize);
-        // Seed exception handlers with empty locals-join (conservatively escaped stack top).
-        for exc in exception_table {
-            if let Some(&h_idx) = pc_to_idx.get(&usize::from(exc.handler_pc)) {
-                in_states[h_idx] = Some(FrameAbs {
-                    locals: vec![AbsVal::Escaped; max_locals],
-                    stack: vec![AbsVal::Escaped],
-                });
-                worklist.push_back(h_idx);
-            }
-        }
+        in_queue[0] = true;
 
         let max_steps = instructions.len().saturating_mul(8).max(64);
         let mut steps = 0usize;
         let mut merged_return: Option<AbsVal> = None;
 
         while let Some(idx) = worklist.pop_front() {
+            in_queue[idx] = false;
             steps += 1;
             if steps > max_steps {
-                // Non-converging complex CFG: conservatively mark all scope-visible allocs escaped.
-                if let Some(st) = &in_states[idx] {
-                    for &v in st.locals.iter().chain(st.stack.iter()) {
-                        self.mark_escaped(v);
-                    }
-                }
+                // Non-converging complex CFG: conservatively abort EA so no partially-analyzed
+                // allocation in locals or unvisited blocks can be treated as non-escaping.
+                self.aborted = true;
                 return returns_ref.then_some(AbsVal::Escaped);
             }
             let Some(mut state) = in_states[idx].clone() else {
@@ -538,6 +535,33 @@ impl EaCollector<'_> {
             };
             let bci = idx_to_pc[idx];
             let ins = &instructions[idx];
+
+            // Propagate pre-instruction locals across exception edges covering `bci`.
+            // Seeding exception handlers with synthetic `Escaped` locals would hide allocations
+            // live across `try` regions from downstream escapes and cause unbalanced lock elision
+            // between `monitorenter` in the `try` block and `monitorexit` in the handler.
+            if has_handlers && let Ok(bci_u16) = u16::try_from(bci) {
+                for exc in exception_table {
+                    if exc.range_pc.contains(&bci_u16)
+                        && let Some(&h_idx) = pc_to_idx.get(&usize::from(exc.handler_pc))
+                    {
+                        let exc_state = FrameAbs {
+                            locals: state.locals.clone(),
+                            stack: vec![AbsVal::Escaped],
+                        };
+                        let changed = if let Some(existing) = &mut in_states[h_idx] {
+                            existing.merge_from(&exc_state, &mut self.escaped)
+                        } else {
+                            in_states[h_idx] = Some(exc_state);
+                            true
+                        };
+                        if changed && !in_queue[h_idx] {
+                            in_queue[h_idx] = true;
+                            worklist.push_back(h_idx);
+                        }
+                    }
+                }
+            }
 
             let pop = |s: &mut Vec<AbsVal>| -> AbsVal { s.pop().unwrap_or(AbsVal::Escaped) };
             let mut fallthrough = true;
@@ -666,17 +690,6 @@ impl EaCollector<'_> {
                 Instruction::Pop => {
                     let _ = pop(&mut state.stack);
                 }
-                Instruction::Pop2 => {
-                    // Conservatively pop 1 or 2 abstract slots if non-ref; safe because `stack`
-                    // stores 1 slot per JVM value (both Cat1 & Cat2), wait: check Cat2!
-                    // For safety on Pop2, if top is Alloc, just mark not_scalar & escape.
-                    let top = pop(&mut state.stack);
-                    self.mark_escaped(top);
-                    if !state.stack.is_empty() {
-                        let next = pop(&mut state.stack);
-                        self.mark_escaped(next);
-                    }
-                }
                 Instruction::Dup => {
                     let top = state.stack.last().copied().unwrap_or(AbsVal::Escaped);
                     state.stack.push(top);
@@ -694,14 +707,15 @@ impl EaCollector<'_> {
                         state.stack.swap(len - 1, len - 2);
                     }
                 }
-                Instruction::Dup_x2
+                Instruction::Pop2
+                | Instruction::Dup_x2
                 | Instruction::Dup2
                 | Instruction::Dup2_x1
                 | Instruction::Dup2_x2 => {
-                    // Rare stack permutations: conservatively escape any live stack allocs.
-                    for &v in &state.stack {
-                        self.mark_escaped(v);
-                    }
+                    // Category-2-dependent stack permutations: conservatively abort EA so earlier
+                    // allocations stored in locals or unvisited blocks cannot be treated as
+                    // non-escaping or scalar-replaced.
+                    self.aborted = true;
                     return returns_ref.then_some(AbsVal::Escaped);
                 }
                 Instruction::Iaload
@@ -1055,12 +1069,11 @@ impl EaCollector<'_> {
                             )
                             .is_none()
                         {
+                            self.aborted = true;
                             return returns_ref.then_some(AbsVal::Escaped);
                         }
                     } else {
-                        for &v in state.locals.iter().chain(state.stack.iter()) {
-                            self.mark_escaped(v);
-                        }
+                        self.aborted = true;
                         return returns_ref.then_some(AbsVal::Escaped);
                     }
                 }
@@ -1070,12 +1083,14 @@ impl EaCollector<'_> {
                 branch_targets.push(idx + 1);
             }
             for target_idx in branch_targets {
-                if let Some(existing) = &mut in_states[target_idx] {
-                    if existing.merge_from(&state, &mut self.escaped) {
-                        worklist.push_back(target_idx);
-                    }
+                let changed = if let Some(existing) = &mut in_states[target_idx] {
+                    existing.merge_from(&state, &mut self.escaped)
                 } else {
                     in_states[target_idx] = Some(state.clone());
+                    true
+                };
+                if changed && !in_queue[target_idx] {
+                    in_queue[target_idx] = true;
                     worklist.push_back(target_idx);
                 }
             }
@@ -1155,6 +1170,7 @@ pub(super) fn analyze_escape(
         null_branch_candidates: AHashMap::default(),
         cha_recv_candidates: AHashMap::default(),
         call_recv_candidates: AHashMap::default(),
+        aborted: false,
     };
 
     // Root method arguments are always conservatively `Escaped`.
@@ -1167,6 +1183,9 @@ pub(super) fn analyze_escape(
         .map_or(0, |(ps, _)| ps.len() + usize::from(!is_static));
     let root_args = vec![AbsVal::Escaped; arg_count];
     let _ = collector.analyze_scope(0, root_cf, root_method, root_class_ptr, &root_args, true);
+    if collector.aborted {
+        return EaPlan::default();
+    }
 
     let mut plan = EaPlan::default();
     for (key, info_opt) in collector.alloc_infos {
@@ -1229,4 +1248,203 @@ pub(super) fn analyze_escape(
     }
 
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift::codegen::settings::{self, Configurable};
+    use ristretto_classfile::{ConstantPool, Version};
+
+    struct TestAllocProvider;
+
+    impl InlineProvider for TestAllocProvider {
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            _cp_index: u16,
+            _f: &mut super::super::InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+
+        fn resolve_alloc_info(&self, _class_ptr: usize, _cp_idx: u16) -> Option<ResolvedAllocInfo> {
+            Some(ResolvedAllocInfo {
+                type_id: 42,
+                alloc_size: 24,
+                is_initialized: true,
+                is_finalizable: false,
+                is_reference_subclass: false,
+                fields: Vec::new(),
+                owner: None,
+            })
+        }
+    }
+
+    fn build_method_with_perm(perm: Instruction) -> ClassFile<'static> {
+        let mut cp = ConstantPool::new();
+        let this_class = cp.add_class("TestEa").expect("this");
+        let super_class = cp.add_class("java/lang/Object").expect("super");
+        let name_idx = cp.add_utf8("make").expect("name");
+        let desc_idx = cp.add_utf8("([I)Ljava/lang/Object;").expect("desc");
+        let code_name = cp.add_utf8("Code").expect("code");
+        let obj_init = cp
+            .add_method_ref(super_class, "<init>", "()V")
+            .expect("init");
+        let code = vec![
+            Instruction::New(super_class),
+            Instruction::Dup,
+            Instruction::Invokespecial(obj_init),
+            Instruction::Astore_1,
+            Instruction::Aload_0,
+            Instruction::Iconst_0,
+            perm,
+            Instruction::Iaload,
+            Instruction::Iconst_1,
+            Instruction::Iadd,
+            Instruction::Iastore,
+            Instruction::Aload_1,
+            Instruction::Areturn,
+        ];
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 4,
+                max_locals: 2,
+                code,
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        };
+        ClassFile {
+            version: Version::Java8 { minor: 0 },
+            constant_pool: cp,
+            this_class,
+            super_class,
+            methods: vec![method],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dup2_and_pop2_abort_escape_analysis_for_local_allocations() {
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", "speed").expect("opt");
+        let flags = settings::Flags::new(flag_builder);
+        let isa = cranelift::native::builder()
+            .expect("native isa")
+            .finish(flags)
+            .expect("finish isa");
+        let inline_plan = AHashMap::default();
+
+        for perm in [Instruction::Dup2, Instruction::Pop2] {
+            let cf = build_method_with_perm(perm);
+            let plan = analyze_escape(
+                isa.as_ref(),
+                &TestAllocProvider,
+                &inline_plan,
+                &cf,
+                &cf.methods[0],
+                0x1000,
+            );
+            assert!(plan.scalar_allocs.is_empty());
+            assert!(plan.no_escape_allocs.is_empty());
+        }
+    }
+
+    #[test]
+    fn exception_handler_propagates_live_alloc_for_escape_and_lock_elision() {
+        use ristretto_classfile::attributes::ExceptionTableEntry;
+
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", "speed").expect("opt");
+        let flags = settings::Flags::new(flag_builder);
+        let isa = cranelift::native::builder()
+            .expect("native isa")
+            .finish(flags)
+            .expect("finish isa");
+        let inline_plan = AHashMap::default();
+
+        // Mirrors javac bytecode for:
+        //   Object lock = new Object();
+        //   try { synchronized (lock) { throw exc; } } catch (Throwable t) { escape(lock); }
+        let mut cp = ConstantPool::new();
+        let this_class = cp.add_class("TestSyncCatch").expect("this");
+        let obj_class = cp.add_class("java/lang/Object").expect("obj");
+        let name_idx = cp.add_utf8("run").expect("name");
+        let desc_idx = cp.add_utf8("(Ljava/lang/Throwable;)V").expect("desc");
+        let code_name = cp.add_utf8("Code").expect("code");
+        let escape_ref = cp
+            .add_method_ref(this_class, "escape", "(Ljava/lang/Object;)V")
+            .expect("escape");
+        let code = vec![
+            Instruction::New(obj_class),           // 0
+            Instruction::Astore_1,                 // 3: lock = new Object()
+            Instruction::Aload_1,                  // 4
+            Instruction::Dup,                      // 5
+            Instruction::Astore_2,                 // 6
+            Instruction::Monitorenter,             // 7
+            Instruction::Aload_0,                  // 8
+            Instruction::Athrow,                   // 9
+            Instruction::Astore_3,                 // 10 (sync catch-all handler)
+            Instruction::Aload_2,                  // 11
+            Instruction::Monitorexit,              // 12
+            Instruction::Aload_3,                  // 13
+            Instruction::Athrow,                   // 14
+            Instruction::Astore_2,                 // 15 (outer catch handler)
+            Instruction::Aload_1,                  // 16
+            Instruction::Invokestatic(escape_ref), // 17: lock escapes in catch handler!
+            Instruction::Return,                   // 20
+        ];
+        let exception_table = vec![
+            ExceptionTableEntry {
+                range_pc: 8..13,
+                handler_pc: 10,
+                catch_type: 0,
+            },
+            ExceptionTableEntry {
+                range_pc: 4..15,
+                handler_pc: 15,
+                catch_type: 0,
+            },
+        ];
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 4,
+                code,
+                exception_table,
+                attributes: Vec::new(),
+            }],
+        };
+        let cf = ClassFile {
+            version: Version::Java8 { minor: 0 },
+            constant_pool: cp,
+            this_class,
+            super_class: obj_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+
+        let plan = analyze_escape(
+            isa.as_ref(),
+            &TestAllocProvider,
+            &inline_plan,
+            &cf,
+            &cf.methods[0],
+            0x1000,
+        );
+        // Because `lock` escapes in the outer catch handler at BCI 17, neither the `monitorenter`
+        // at BCI 7 nor the `monitorexit` at BCI 12 may be elided.
+        assert!(plan.no_escape_allocs.is_empty());
+        assert!(plan.no_escape_lock_sites.is_empty());
+    }
 }

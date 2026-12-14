@@ -2,7 +2,7 @@ use anstyle::{AnsiColor, Style};
 use clap::builder::Styles;
 use clap::{ArgAction, ArgGroup, CommandFactory, Parser, ValueEnum};
 use ristretto_vm::{
-    AssertionConfiguration, JavaAgent, JdwpOptions, JvmtiAgentSpec, parse_memory_size,
+    AssertionConfiguration, JavaAgent, JdwpOptions, JvmtiAgentSpec, ShareMode, parse_memory_size,
 };
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -90,6 +90,9 @@ pub struct XOptions {
 
     #[arg(long = "Xverify", hide = true, default_value = "remote", value_enum)]
     pub verify: VerifyMode,
+
+    #[arg(long = "Xshare", hide = true)]
+    pub share: Option<String>,
 }
 
 #[derive(Debug, Parser)]
@@ -254,6 +257,9 @@ pub struct Arguments {
 
     #[arg(skip)]
     pub max_metaspace_size: Option<usize>,
+
+    #[arg(skip)]
+    pub shared_archive_file: Option<PathBuf>,
 }
 
 struct PreprocessedArgs {
@@ -268,6 +274,7 @@ struct PreprocessedArgs {
     initial_heap_size: Option<usize>,
     stack_size: Option<usize>,
     max_metaspace_size: Option<usize>,
+    shared_archive_file: Option<PathBuf>,
 }
 
 impl Arguments {
@@ -304,6 +311,7 @@ impl Arguments {
         cli.initial_heap_size = preprocessed.initial_heap_size;
         cli.stack_size = preprocessed.stack_size;
         cli.max_metaspace_size = preprocessed.max_metaspace_size;
+        cli.shared_archive_file = preprocessed.shared_archive_file;
         if let Some(trailing) = preprocessed.trailing
             && !trailing.is_empty()
         {
@@ -358,6 +366,7 @@ impl Arguments {
         let mut initial_heap_size = None;
         let mut stack_size = None;
         let mut max_metaspace_size = None;
+        let mut shared_archive_file = None;
         let Some(program) = arguments.first() else {
             return Ok(PreprocessedArgs {
                 clap_args: arguments,
@@ -371,6 +380,7 @@ impl Arguments {
                 initial_heap_size,
                 stack_size,
                 max_metaspace_size,
+                shared_archive_file,
             });
         };
 
@@ -535,6 +545,20 @@ impl Arguments {
                 index += 1;
                 continue;
             }
+            if let Some(flag) = raw_arg.to_str()
+                && let Some(spec) = flag.strip_prefix("-XX:SharedArchiveFile=")
+            {
+                if spec.is_empty() {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ValueValidation,
+                        "Empty path for -XX:SharedArchiveFile=\n",
+                    ));
+                }
+                shared_archive_file = Some(PathBuf::from(spec));
+                vm_args.push(flag.to_owned());
+                index += 1;
+                continue;
+            }
 
             let raw_text = raw_arg.to_string_lossy().into_owned();
             let mut normalized = raw_arg.clone();
@@ -560,6 +584,7 @@ impl Arguments {
                         initial_heap_size,
                         stack_size,
                         max_metaspace_size,
+                        shared_archive_file,
                     });
                 }
                 if option.starts_with("--jar=")
@@ -581,6 +606,7 @@ impl Arguments {
                         initial_heap_size,
                         stack_size,
                         max_metaspace_size,
+                        shared_archive_file,
                     });
                 }
                 option_value = Self::option_takes_value(&command, option);
@@ -603,6 +629,7 @@ impl Arguments {
             initial_heap_size,
             stack_size,
             max_metaspace_size,
+            shared_archive_file,
         })
     }
 
@@ -626,6 +653,10 @@ impl Arguments {
             s if s == OsStr::new("-Xverify:none") => {
                 *argument = OsString::from("--Xverify=none");
             }
+            s if s == OsStr::new("-Xshare:off") => *argument = OsString::from("--Xshare=off"),
+            s if s == OsStr::new("-Xshare:auto") => *argument = OsString::from("--Xshare=auto"),
+            s if s == OsStr::new("-Xshare:on") => *argument = OsString::from("--Xshare=on"),
+            s if s == OsStr::new("-Xshare:dump") => *argument = OsString::from("--Xshare=dump"),
             _ => {
                 // Rewrite single-dash `=` forms (`-jar=app.jar`, `-classpath=a:b`, etc.).
                 if let Some(text) = argument.to_str() {
@@ -637,6 +668,17 @@ impl Arguments {
                     }
                 }
             }
+        }
+    }
+    /// Resolves the configured `-Xshare:{off,auto,on,dump}` option to a [`ShareMode`].
+    #[must_use]
+    pub fn share_mode(&self) -> Option<ShareMode> {
+        match self.x_options.share.as_deref() {
+            Some("off") => Some(ShareMode::Off),
+            Some("auto") => Some(ShareMode::Auto),
+            Some("on") => Some(ShareMode::On),
+            Some("dump") => Some(ShareMode::Dump),
+            _ => None,
         }
     }
 }
@@ -1129,6 +1171,42 @@ mod tests {
         let cli = Arguments::try_parse_args(["java", "-Xcheck:jni", "-Xcheck:jni", "Main"])?;
         assert!(cli.x_options.check_jni);
         assert!(Arguments::try_parse_args(["java", "--enable-native-access=", "Main"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_cds_share_and_archive_flags() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-Xshare:on",
+            "-XX:SharedArchiveFile=/tmp/app.rcds",
+            "Main",
+        ])?;
+        assert_eq!(cli.share_mode(), Some(ShareMode::On));
+        assert_eq!(
+            cli.shared_archive_file,
+            Some(PathBuf::from("/tmp/app.rcds"))
+        );
+
+        let dump = Arguments::try_parse_args([
+            "java",
+            "-Xshare:dump",
+            "-XX:SharedArchiveFile=classes.rcds",
+        ])?;
+        assert_eq!(dump.share_mode(), Some(ShareMode::Dump));
+        assert_eq!(
+            dump.shared_archive_file,
+            Some(PathBuf::from("classes.rcds"))
+        );
+
+        let off = Arguments::try_parse_args(["java", "-Xshare:off", "Main"])?;
+        assert_eq!(off.share_mode(), Some(ShareMode::Off));
+        let auto = Arguments::try_parse_args(["java", "-Xshare:auto", "Main"])?;
+        assert_eq!(auto.share_mode(), Some(ShareMode::Auto));
+        let default = Arguments::try_parse_args(["java", "Main"])?;
+        assert_eq!(default.share_mode(), None);
+
+        assert!(Arguments::try_parse_args(["java", "-XX:SharedArchiveFile=", "Main"]).is_err());
         Ok(())
     }
 }

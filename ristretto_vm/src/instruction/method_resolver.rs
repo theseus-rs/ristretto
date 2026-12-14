@@ -717,7 +717,10 @@ mod tests {
         let method = create_synthetic_intrinsic_method("IntrinsicBindingTest", "call", "()V")?;
         let frame = Frame::new(&Arc::downgrade(&thread), &caller, &method);
         let first = resolve_method_ref(&frame, sync, InvokeKind::Static).await?;
-        assert!(matches!(first.intrinsic, Some(IntrinsicMethod::Sync(_))));
+        assert!(matches!(
+            first.intrinsic,
+            Some(IntrinsicMethod::SyncFast { .. })
+        ));
         let second = resolve_method_ref(&frame, sync, InvokeKind::Static).await?;
         assert!(Arc::ptr_eq(&first, &second));
         // A successful static resolution must not bypass validation for a different opcode.
