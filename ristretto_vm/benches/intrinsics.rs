@@ -83,12 +83,17 @@ fn allocations(name: &str, operation: impl FnOnce()) {
 fn benchmarks(criterion: &mut Criterion) {
     let registry = MethodRegistry::new(&JAVA_25).expect("registry");
     let thread = Thread::new(&Weak::new(), 1);
-    let Some(IntrinsicMethod::Sync(sync)) = registry
-        .method("java/lang/Float", "floatToRawIntBits", "(F)I")
-        .copied()
-    else {
-        panic!("expected intrinsic calling convention");
+    // Both cases measure owning Parameters, including when a borrowed fast path exists.
+    let lookup_sync = |class| match registry.method(class, "floatToRawIntBits", "(F)I") {
+        Some(
+            IntrinsicMethod::Sync(function)
+            | IntrinsicMethod::SyncFast {
+                fallback: function, ..
+            },
+        ) => *function,
+        _ => panic!("expected synchronous Float.floatToRawIntBits intrinsic"),
     };
+    let sync = lookup_sync("java/lang/Float");
     let Some(IntrinsicMethod::Async(yielding)) = registry
         .method("java/lang/Thread", "yield0", "()V")
         .copied()
@@ -182,11 +187,7 @@ fn benchmarks(criterion: &mut Criterion) {
     });
     criterion.bench_function("intrinsics/sync_lookup_owned", |b| {
         b.iter(|| {
-            let Some(IntrinsicMethod::Sync(function)) =
-                registry.method(black_box("java/lang/Float"), "floatToRawIntBits", "(F)I")
-            else {
-                panic!("expected synchronous intrinsic");
-            };
+            let function = lookup_sync(black_box("java/lang/Float"));
             function(
                 thread.clone(),
                 Parameters::new(black_box(vec![Value::Float(1.0)])),
