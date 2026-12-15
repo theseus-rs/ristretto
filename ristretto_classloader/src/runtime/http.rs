@@ -123,11 +123,88 @@ pub(crate) async fn get_bytes(
     }
 }
 
-/// Issue an HTTP GET, streaming chunks into a temporary file on disk while computing its lowercase
-/// hex SHA-256 digest.
-///
-/// Transient network and body errors are retried up to twice; any partially written file from a
-/// failed attempt is dropped and unlinked before retrying.
+/// Keep the file and digest together so a resumed download hashes each byte exactly once.
+#[cfg(not(target_family = "wasm"))]
+struct PartialArchive {
+    file: tokio::fs::File,
+    path: tempfile::TempPath,
+    hasher: sha2::Sha256,
+    written: u64,
+    total: Option<u64>,
+    etag: Option<reqwest::header::HeaderValue>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl PartialArchive {
+    fn for_response(
+        partial: Option<Self>,
+        response: &reqwest::Response,
+        temp_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            let archive = partial.ok_or_else(|| {
+                Error::RequestError("Unexpected partial runtime archive".to_string())
+            })?;
+            archive.validate_range(response)?;
+            return Ok(archive);
+        }
+        // A server may ignore Range or return a new version in full.
+        let (file, path) = create_temp_file(temp_dir)?.into_parts();
+        Ok(Self {
+            file: tokio::fs::File::from_std(file),
+            path,
+            hasher: sha2::Sha256::default(),
+            written: 0,
+            total: response.content_length(),
+            etag: response.headers().get(reqwest::header::ETAG).cloned(),
+        })
+    }
+
+    /// If-Range requires a strong validator. Restart from scratch without one.
+    fn resume_at(&self) -> Option<(&reqwest::header::HeaderValue, u64)> {
+        let etag = self.etag.as_ref()?;
+        let total = self.total?;
+        (matches!(etag.as_bytes(), [b'"', .., b'"']) && self.written > 0 && self.written < total)
+            .then_some((etag, total))
+    }
+
+    fn validate_range(&self, response: &reqwest::Response) -> Result<()> {
+        use reqwest::header::{CONTENT_RANGE, ETAG};
+
+        if let Some((etag, total)) = self.resume_at() {
+            let expected = format!("bytes {}-{}/{total}", self.written, total - 1);
+            if response.headers().get(ETAG) == Some(etag)
+                && response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .is_some_and(|value| value == expected.as_str())
+            {
+                return Ok(());
+            }
+        }
+        Err(Error::RequestError(
+            "Invalid runtime archive range response".to_string(),
+        ))
+    }
+
+    async fn finish(mut self) -> Result<(DownloadedArchive, String)> {
+        use sha2::Digest;
+        use tokio::io::AsyncWriteExt;
+
+        if self.total.is_some_and(|total| self.written != total) {
+            return Err(Error::RequestError(
+                "Incomplete runtime archive".to_string(),
+            ));
+        }
+        self.file.flush().await?;
+        let file = self.file.into_std().await;
+        let digest = checksums::format_sha256(&self.hasher.finalize());
+        Ok((DownloadedArchive::from_parts(file, self.path)?, digest))
+    }
+}
+
+/// Stream a runtime archive to disk and compute its SHA-256 digest. Retry transient failures
+/// up to twice, resuming interrupted downloads when the server identifies the same archive.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) async fn download_to_temp_file(
     url: &str,
@@ -135,64 +212,60 @@ pub(crate) async fn download_to_temp_file(
     query: &[(&str, &str)],
     temp_dir: Option<&std::path::Path>,
 ) -> Result<(DownloadedArchive, String)> {
-    use sha2::{Digest, Sha256};
+    use reqwest::header::{ACCEPT_ENCODING, IF_RANGE, RANGE};
+    use sha2::Digest;
     use tokio::io::AsyncWriteExt;
-
-    enum AttemptError {
-        Reqwest(reqwest::Error),
-        Io(std::io::Error),
-        Other(Error),
-    }
 
     let header_map = build_header_map(headers)?;
     let client = crate::tls::reqwest_client()?;
     let mut retries = 0u32;
+    let mut partial: Option<PartialArchive> = None;
     loop {
-        let attempt = async {
-            let mut response = client
-                .get(url)
-                .headers(header_map.clone())
-                .query(query)
-                .send()
-                .await
-                .map_err(AttemptError::Reqwest)?
-                .error_for_status()
-                .map_err(AttemptError::Reqwest)?;
-
-            let named_temp = create_temp_file(temp_dir).map_err(AttemptError::Io)?;
-            let (std_file, temp_path) = named_temp.into_parts();
-            let mut async_file = tokio::fs::File::from_std(std_file);
-            let mut hasher = Sha256::new();
-
-            while let Some(chunk) = response.chunk().await.map_err(AttemptError::Reqwest)? {
-                hasher.update(&chunk);
-                async_file
-                    .write_all(&chunk)
-                    .await
-                    .map_err(AttemptError::Io)?;
-            }
-            async_file.flush().await.map_err(AttemptError::Io)?;
-            let std_file = async_file.into_std().await;
-            let archive =
-                DownloadedArchive::from_parts(std_file, temp_path).map_err(AttemptError::Other)?;
-            let digest = checksums::format_sha256(&hasher.finalize());
-            Ok((archive, digest))
+        let mut request = client
+            .get(url)
+            .headers(header_map.clone())
+            .header(ACCEPT_ENCODING, "identity")
+            .query(query);
+        if let Some(archive) = &partial
+            && let Some((etag, _)) = archive.resume_at()
+        {
+            request = request
+                .header(RANGE, format!("bytes={}-", archive.written))
+                .header(IF_RANGE, etag);
         }
-        .await;
-
-        match attempt {
-            Ok(result) => return Ok(result),
-            Err(AttemptError::Reqwest(error))
-                if retries < 2 && is_retryable_reqwest_error(&error) =>
-            {
-                retries += 1;
-                tracing::warn!(%error, retries, "Retrying runtime download");
-                tokio::time::sleep(std::time::Duration::from_secs(u64::from(retries))).await;
+        let error = match request
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+        {
+            Err(error) => error,
+            Ok(mut response) => {
+                let mut archive =
+                    PartialArchive::for_response(partial.take(), &response, temp_dir)?;
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            archive.file.write_all(&chunk).await?;
+                            archive.hasher.update(&chunk);
+                            archive.written += u64::try_from(chunk.len())?;
+                        }
+                        Ok(None) => return archive.finish().await,
+                        Err(error) => {
+                            if archive.resume_at().is_some() {
+                                partial = Some(archive);
+                            }
+                            break error;
+                        }
+                    }
+                }
             }
-            Err(AttemptError::Reqwest(error)) => return Err(error.into()),
-            Err(AttemptError::Io(error)) => return Err(error.into()),
-            Err(AttemptError::Other(error)) => return Err(error),
+        };
+        if retries >= 2 || !is_retryable_reqwest_error(&error) {
+            return Err(error.into());
         }
+        retries += 1;
+        tracing::warn!(%error, retries, "Retrying runtime download");
+        tokio::time::sleep(std::time::Duration::from_secs(u64::from(retries))).await;
     }
 }
 
@@ -378,20 +451,27 @@ mod tests {
         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfull";
     const INCOMPLETE_HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length:";
 
-    async fn serve_responses(listener: &TcpListener, responses: &[&[u8]]) -> std::io::Result<()> {
+    async fn serve_responses(
+        listener: &TcpListener,
+        responses: &[&[u8]],
+    ) -> std::io::Result<Vec<String>> {
+        let mut requests = Vec::new();
         for response in responses {
             let (stream, _) = listener.accept().await?;
             let mut stream = BufReader::new(stream);
+            let mut request = String::new();
             loop {
                 let mut line = String::new();
                 if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
                     break;
                 }
+                request.push_str(&line);
             }
+            requests.push(request);
             stream.get_mut().write_all(response).await?;
             stream.get_mut().shutdown().await?;
         }
-        Ok(())
+        Ok(requests)
     }
 
     async fn fetch_responses(
@@ -458,37 +538,92 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_download_to_temp_file_streams_and_hashes_with_retry()
-    -> std::result::Result<(), Box<dyn std::error::Error>> {
-        use sha2::{Digest, Sha256};
-        use std::io::Read;
+    const INTERRUPTED_ARCHIVE: &[u8] =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nfu";
 
-        let temp_dir = tempfile::tempdir()?;
+    async fn download_responses(
+        temp_dir: &std::path::Path,
+        responses: &[&[u8]],
+    ) -> std::result::Result<
+        (Result<(DownloadedArchive, String)>, Vec<String>),
+        Box<dyn std::error::Error>,
+    > {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/archive.tar.gz", listener.local_addr()?);
         let headers = Headers::new();
-        let responses = [TRUNCATED, COMPLETE];
-        let (result, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, requests) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
-                download_to_temp_file(&url, &headers, &[], Some(temp_dir.path())),
-                serve_responses(&listener, &responses)
+                download_to_temp_file(&url, &headers, &[], Some(temp_dir)),
+                serve_responses(&listener, responses)
             )
         })
         .await?;
-        server?;
+        Ok((result, requests?))
+    }
 
-        let (mut archive, digest) = result?;
-        let expected_digest = checksums::format_sha256(&Sha256::digest(b"full"));
-        assert_eq!(digest, expected_digest);
+    fn assert_complete_archive(mut archive: DownloadedArchive, digest: &str) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
         let mut content = Vec::new();
         archive.file_mut().read_to_end(&mut content)?;
         assert_eq!(content, b"full");
+        assert_eq!(digest, checksums::format_sha256(&Sha256::digest(b"full")));
+        Ok(())
+    }
 
-        // Dropping the DownloadedArchive must clean up the temp file, and the failed retry must
-        // not have leaked a partial temp file either.
-        drop(archive);
+    #[tokio::test]
+    async fn test_resumed_archive_streams_and_hashes_each_byte_once()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let interrupted_suffix = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 2-3/4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nl";
+        let suffix = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 3-3/4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nl";
+        let (result, requests) = download_responses(
+            temp_dir.path(),
+            &[INTERRUPTED_ARCHIVE, interrupted_suffix, suffix],
+        )
+        .await?;
+        let (archive, digest) = result?;
+        assert_eq!(requests.len(), 3);
+        for (request, offset) in requests.iter().skip(1).zip([2, 3]) {
+            let retry = request.to_ascii_lowercase();
+            assert!(retry.contains(&format!("\r\nrange: bytes={offset}-\r\n")));
+            assert!(retry.contains("\r\nif-range: \"v1\"\r\n"));
+        }
+        assert_complete_archive(archive, &digest)?;
         assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_reject_mismatched_archive_range()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let wrong_range = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 1-3/4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\null";
+        let changed_etag = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 2-3/4\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nll";
+        for invalid in [wrong_range.as_slice(), changed_etag.as_slice()] {
+            let (result, _) =
+                download_responses(temp_dir.path(), &[INTERRUPTED_ARCHIVE, invalid]).await?;
+            assert!(matches!(result, Err(Error::RequestError(_))));
+            assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_restart_archive_when_server_returns_full_body()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp_dir = tempfile::tempdir()?;
+        let weak_etag = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: W/\"v1\"\r\nConnection: close\r\n\r\nfu";
+        for first in [TRUNCATED, weak_etag, INTERRUPTED_ARCHIVE] {
+            let (result, requests) =
+                download_responses(temp_dir.path(), &[first, COMPLETE]).await?;
+            let (archive, digest) = result?;
+            let retry = requests.last().ok_or("missing retry")?.to_ascii_lowercase();
+            assert_eq!(retry.contains("\r\nrange:"), first == INTERRUPTED_ARCHIVE);
+            assert_complete_archive(archive, &digest)?;
+            assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 0);
+        }
         Ok(())
     }
 
@@ -496,21 +631,8 @@ mod tests {
     async fn test_download_to_temp_file_http_error_creates_no_temp_file()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let temp_dir = tempfile::tempdir()?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}/missing.tar.gz", listener.local_addr()?);
-        let headers = Headers::new();
-        let responses = [
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
-        ];
-        let (result, server) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                download_to_temp_file(&url, &headers, &[], Some(temp_dir.path())),
-                serve_responses(&listener, &responses)
-            )
-        })
-        .await?;
-        server?;
-
+        let response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (result, _) = download_responses(temp_dir.path(), &[response]).await?;
         assert!(matches!(result, Err(Error::RequestError(_))));
         assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 0);
         Ok(())

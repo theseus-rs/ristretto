@@ -8,6 +8,8 @@
 //! This crate provides intrinsics methods for the Ristretto VM.
 
 #![deny(unsafe_code)]
+// The test VM's recursive Thread and Frame types need more depth for Send and Sync checks.
+#![cfg_attr(test, recursion_limit = "256")]
 #![cfg_attr(
     test,
     expect(

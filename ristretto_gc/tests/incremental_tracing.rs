@@ -13,10 +13,6 @@ use ristretto_gc::Gc;
 use ristretto_gc::{
     Configuration, FlatObjectKind, GarbageCollector, HeapRef, ObjectHeader, Result, TypeDescriptor,
 };
-#[cfg(not(target_family = "wasm"))]
-use std::sync::Arc;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicPtr, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::thread;
@@ -250,38 +246,43 @@ fn parallel_preparing_dirty_cards_and_large_ref_array_slicing_under_four_workers
         while !gc.step() {}
     }
 
-    // Populate all 8,192 slots with fresh young objects (dirtying every card in the LOS span)
-    // while a background mutator concurrently churns > 40 blocks of garbage.
-    let stop = Arc::new(AtomicBool::new(false));
+    // Churn 4 MiB (> 40 blocks) concurrently. An unbounded producer can keep requesting
+    // collections faster than the workers can return to idle and exhaust the runner's memory.
     let mutator_gc = gc.clone();
-    let mutator_stop = stop.clone();
     let mutator = thread::spawn(move || {
-        let mut i = 0u32;
-        while !mutator_stop.load(Ordering::Relaxed) {
-            let _ = mutator_gc.alloc_flat_zeroed(512, churn_tid, i, 0);
-            i = i.wrapping_add(1);
-            if i.is_multiple_of(128) {
-                thread::yield_now();
+        mutator_gc.register_context().with(|| -> Result<()> {
+            for i in 0..8192u32 {
+                mutator_gc.alloc_flat_zeroed(512, churn_tid, i, 0)?;
+                if i.is_multiple_of(128) {
+                    thread::yield_now();
+                }
             }
-        }
+            Ok(())
+        })
     });
 
-    for idx in 0..arr_len {
-        let leaf = gc.alloc_flat_zeroed(32, leaf_tid, u32::try_from(idx + 1).unwrap_or(0), 0)?;
-        write_ref_slot(&gc, arr, 16 + idx * size_of::<HeapRef>(), leaf);
-    }
+    // Use a dedicated allocation buffer so the churn thread cannot retire the block
+    // between allocating a leaf and publishing it in the array.
+    gc.register_context().with(|| -> Result<()> {
+        for idx in 0..arr_len {
+            let leaf =
+                gc.alloc_flat_zeroed(32, leaf_tid, u32::try_from(idx + 1).unwrap_or(0), 0)?;
+            write_ref_slot(&gc, arr, 16 + idx * size_of::<HeapRef>(), leaf);
+        }
+        Ok(())
+    })?;
 
     // Run both Young GC (parallel DirtyLosCard + DirtyImmixCard scanning) and Full GC
     // (parallel Preparing + parallel RefArraySlice work stealing) while the mutator churns.
-    let before_cycles = gc.statistics()?.collections_completed;
     gc.collect_young();
-    while gc.statistics()?.collections_completed <= before_cycles {
+    while !gc.step() {
         thread::yield_now();
     }
     gc.collect_full()?;
 
-    stop.store(true, Ordering::Relaxed);
-    assert!(mutator.join().is_ok(), "mutator thread panicked");
+    mutator
+        .join()
+        .map_err(|_| ristretto_gc::Error::SyncError("mutator thread panicked".to_string()))??;
     // A collection requested by the mutator can still be sweeping. Join the GC
     // workers before comparing exact heap counters with the object-start bitmaps.
     gc.stop()?;

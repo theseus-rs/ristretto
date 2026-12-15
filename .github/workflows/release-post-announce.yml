@@ -57,7 +57,7 @@ jobs:
           - { platform: i686-freebsd, cross: true, disable_tls: true, os: ubuntu-latest, target: i686-unknown-freebsd }
           - { platform: i686-linux-gnu, cross: true, os: ubuntu-latest, target: i686-unknown-linux-gnu }
           - { platform: i686-linux-musl, cross: true, os: ubuntu-latest, target: i686-unknown-linux-musl }
-          - { platform: i686-windows-gnu, cross: true, audio: true, os: ubuntu-latest, target: i686-pc-windows-gnu, rustflags: "-C link-arg=/opt/wine-stable/lib/wine/i386-windows/libws2_32.a" }
+          - { platform: i686-windows-gnu, cross: true, audio: true, os: ubuntu-latest, target: i686-pc-windows-gnu }
           - { platform: loongarch64-linux-gnu, cross: true, disable_tls: true, os: ubuntu-latest, target: loongarch64-unknown-linux-gnu }
           - { platform: loongarch64-linux-musl, cross: true, disable_tls: true, os: ubuntu-latest, target: loongarch64-unknown-linux-musl }
           - { platform: mips-linux-gnu, cross: true, build_std: true, disable_tls: true, os: ubuntu-latest, target: mips-unknown-linux-gnu }

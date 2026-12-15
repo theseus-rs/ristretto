@@ -1,3 +1,5 @@
+// Match the VM's trait solver depth for Send checks on nested futures.
+#![recursion_limit = "256"]
 #![cfg_attr(target_family = "wasm", allow(unused_imports, dead_code))]
 #![cfg_attr(
     not(target_family = "wasm"),

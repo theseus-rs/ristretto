@@ -1,6 +1,8 @@
 //! Integration tests for Ristretto's JNI Invocation API, unified JNI/JVMTI `JavaVM*`,
 //! `-Xcheck:jni` diagnostics, `WeakGlobalRef` GC clearing, and optional `jni-c-api` exports.
 #![cfg(not(target_family = "wasm"))]
+// Match the VM's trait solver depth for Send checks on nested futures.
+#![recursion_limit = "256"]
 #![expect(
     unsafe_code,
     reason = "JNI integration tests invoke C-ABI JavaVM and JNIEnv function pointers directly"
