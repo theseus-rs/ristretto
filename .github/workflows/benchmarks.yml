@@ -29,7 +29,8 @@ jobs:
           - shard: core
             args: "-p ristretto_classfile -p ristretto_classloader"
           - shard: vm
-            args: "-p ristretto_vm -p ristretto_javac"
+            # Four concurrent LTO builds exhaust memory and swap on the ARM runner.
+            args: "--jobs 2 -p ristretto_vm -p ristretto_javac"
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7

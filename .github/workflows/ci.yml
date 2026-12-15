@@ -495,8 +495,8 @@ jobs:
         include:
           - platform: macos-x64
             os: macos-26-intel
-            # Cold builds can take over 100 minutes before the workspace tests start.
-            timeout: 210
+            # A cold build took 135 minutes to compile and another 75 to reach doctests.
+            timeout: 270
             target: x86_64-apple-darwin
           - platform: windows-arm
             os: windows-11-arm
