@@ -33,12 +33,30 @@ pub struct FileHandleManager {
 impl FileHandleManager {
     /// Registers a file under its descriptor.
     ///
+    /// If `fd` is currently registered, waits for active operations on the existing
+    /// entry to finish without holding the table lock before replacing it.
+    ///
     /// # Errors
     /// Returns an error if the handle cannot be inserted.
     pub async fn insert(&self, fd: i64, handle: FileHandle) -> Result<()> {
-        self.handles
-            .insert(fd, Arc::new(RwLock::new(Some(handle))))
-            .await
+        loop {
+            let mut table = self.handles.write().await;
+            let Some(existing) = table.get(&fd).cloned() else {
+                table.insert(fd, Arc::new(RwLock::new(Some(handle))));
+                return Ok(());
+            };
+            drop(table);
+            let mut slot = existing.write().await;
+            let mut table = self.handles.write().await;
+            if table
+                .get(&fd)
+                .is_some_and(|current| Arc::ptr_eq(current, &existing))
+            {
+                let _ = slot.take();
+                table.insert(fd, Arc::new(RwLock::new(Some(handle))));
+                return Ok(());
+            }
+        }
     }
 
     /// Captures the entry currently registered under `fd` without locking it.

@@ -220,6 +220,42 @@ pub(crate) async fn close(file_handles: &FileHandleManager, fd: i64) -> bool {
     true
 }
 
+/// Acquires exclusive access to `fd` and flushes any pending asynchronous writes if it is
+/// registered as a writable managed file handle, returning the active per-handle guard so callers
+/// can perform raw-handle syscalls (`futimes`, `futimens`, `SetFileTime`) without releasing the
+/// handle to concurrent close or descriptor reuse.
+///
+/// `tokio::fs::File::write` dispatches OS writes onto Tokio's blocking thread pool and may return
+/// before the kernel write completes. Flushing ensures subsequent raw-handle timestamp updates
+/// observe the completed write instead of being clobbered by an in-flight background write.
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+pub(crate) async fn flush_and_lease(
+    file_handles: &FileHandleManager,
+    fd: i64,
+) -> std::io::Result<Option<impl std::ops::DerefMut<Target = FileHandle> + 'static>> {
+    use std::future::poll_fn;
+    use tokio::io::AsyncWrite;
+
+    let Some(mut handle) = file_handles.get_mut(&fd).await else {
+        return Ok(None);
+    };
+    if handle.mode != FileModeFlags::READ_ONLY {
+        poll_fn(|cx| std::pin::Pin::new(&mut handle.file).poll_flush(cx)).await?;
+    }
+    Ok(Some(handle))
+}
+
+/// Flushes any pending asynchronous writes for `fd` if it is currently registered as a writable
+/// managed file handle.
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+pub(crate) async fn flush_if_open(
+    file_handles: &FileHandleManager,
+    fd: i64,
+) -> std::io::Result<()> {
+    let _lease = flush_and_lease(file_handles, fd).await?;
+    Ok(())
+}
+
 /// Adopts ownership of an already-open Unix file descriptor and registers it with the VM.
 ///
 /// The caller must not close `fd` after this succeeds. On insertion failure the constructed

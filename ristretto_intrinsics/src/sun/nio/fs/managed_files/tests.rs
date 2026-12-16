@@ -991,3 +991,420 @@ async fn test_lock_nonblocking_conflict_returns_minus_one() -> ristretto_types::
     holder.unlock()?;
     Ok(())
 }
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+fn managed_pipe() -> std::io::Result<(FileHandle, std::io::PipeWriter)> {
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd as Owned;
+    #[cfg(windows)]
+    use std::os::windows::io::OwnedHandle as Owned;
+
+    let (reader, writer) = std::io::pipe()?;
+    let pipe = tokio::fs::File::from_std(std::fs::File::from(Owned::from(reader)));
+    Ok((FileHandle::from((pipe, FileModeFlags::READ_ONLY)), writer))
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+fn managed_writer() -> std::io::Result<(FileHandle, std::io::PipeReader)> {
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd as Owned;
+    #[cfg(windows)]
+    use std::os::windows::io::OwnedHandle as Owned;
+
+    let (reader, writer) = std::io::pipe()?;
+    let pipe = tokio::fs::File::from_std(std::fs::File::from(Owned::from(writer)));
+    Ok((FileHandle::from((pipe, FileModeFlags::READ_WRITE)), reader))
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+#[tokio::test]
+async fn blocked_java_write_allows_pending_read_to_complete() -> ristretto_types::Result<()> {
+    use crate::java::io::{fileoutputstream, randomaccessfile};
+    use ristretto_classloader::{Object, Reference, Value};
+    use ristretto_types::{Parameters, Thread};
+    use std::io::{Read, Write};
+    use std::task::Poll;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let handles = vm.file_handles();
+    let (reader, mut input) = managed_pipe()?;
+    handles.insert(9_201, reader).await?;
+    let mut descriptor = Object::new(thread.class("java/io/FileDescriptor").await?)?;
+    descriptor.set_value("fd", Value::Int(9_202))?;
+    #[cfg(windows)]
+    descriptor.set_value("handle", Value::Long(9_202))?;
+    let descriptor = Value::new_object(vm.garbage_collector(), Reference::Object(descriptor));
+    for class in ["java/io/FileOutputStream", "java/io/RandomAccessFile"] {
+        let (writer, mut output) = managed_writer()?;
+        handles.insert(9_202, writer).await?;
+        let mut stream = Object::new(thread.class(class).await?)?;
+        stream.set_value("fd", descriptor.clone())?;
+        let stream = Value::new_object(vm.garbage_collector(), Reference::Object(stream));
+        let bytes = Value::new_object(vm.garbage_collector(), Reference::from(vec![42i8; 1 << 20]));
+        let mut args = Parameters::new(vec![stream, bytes, Value::Int(0), Value::Int(1 << 20)]);
+        let mut write = std::pin::pin!(async {
+            if class == "java/io/FileOutputStream" {
+                args.push_bool(false);
+                fileoutputstream::write_bytes(thread.clone(), args).await
+            } else {
+                randomaccessfile::write_bytes_0(thread.clone(), args).await
+            }
+        });
+        let mut byte = [0];
+        let mut read = std::pin::pin!(read(&*vm, 9_201, &mut byte));
+        let mut close = std::pin::pin!(close(handles, 9_202));
+        std::future::poll_fn(|cx| {
+            assert!(read.as_mut().poll(cx).is_pending());
+            assert!(write.as_mut().poll(cx).is_pending());
+            assert!(close.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        input.write_all(b"x")?;
+        let progress = tokio::time::timeout(std::time::Duration::from_secs(2), read).await;
+        // Always unblock the worker before asserting, including on a timeout.
+        let drain = tokio::task::spawn_blocking(move || {
+            let mut data = Vec::new();
+            output.read_to_end(&mut data).expect("drain pipe");
+            data
+        });
+        assert_eq!(write.await?, None);
+        assert!(close.await);
+        assert_eq!(drain.await.expect("drain worker"), vec![42; 1 << 20]);
+        assert_eq!(
+            progress.unwrap_or_else(|_| panic!("{class} blocked read completion"))?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+#[tokio::test]
+async fn blocked_managed_writes_release_registry() -> std::io::Result<()> {
+    use std::task::Poll;
+
+    let (vm, _hold) = test_vm().await;
+    let handles = vm.file_handles();
+    for op in ["write", "write_all", "metadata", "seek"] {
+        let (writer, output) = managed_writer()?;
+        handles.insert(9_301, writer).await.expect("register pipe");
+        // Fill the pipe with a deferred write. Each next operation must wait for it.
+        let n = write(&vm, 9_301, &vec![42; 1 << 20]).await?;
+        assert!(n > 0);
+        let mut operation = std::pin::pin!(async {
+            match op {
+                "write" => write(&vm, 9_301, b"!").await.map(|_| ()),
+                "write_all" => write_all(&vm, 9_301, b"!").await,
+                "seek" => {
+                    // Windows can accept the seek and defer the write error to flush.
+                    seek(&vm, 9_301, std::io::SeekFrom::Start(0)).await?;
+                    flush_if_open(handles, 9_301).await
+                }
+                _ => metadata(&vm, 9_301).await.map(|_| ()),
+            }
+        });
+        let (pending, exclusive, free) = {
+            let mut same = std::pin::pin!(handles.get_mut(&9_301));
+            let mut other = std::pin::pin!(handles.get(&9_302));
+            std::future::poll_fn(|cx| {
+                Poll::Ready((
+                    operation.as_mut().poll(cx).is_pending(),
+                    same.as_mut().poll(cx).is_pending(),
+                    other.as_mut().poll(cx).is_ready(),
+                ))
+            })
+            .await
+        };
+        drop(output);
+        assert!(pending && exclusive, "{op} must reserve its own handle");
+        assert!(free, "{op} blocked another descriptor");
+        assert!(operation.await.is_err(), "expected a pipe error for {op}");
+        assert!(handles.get_mut(&9_301).await.is_some());
+        close(handles, 9_301).await;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+#[tokio::test]
+async fn pending_pipe_read_allows_unrelated_timestamp_flush_and_metadata() {
+    use std::io::Write;
+
+    let (vm, _hold) = test_vm().await;
+    let handles = vm.file_handles();
+    let (pipe, mut writer) = managed_pipe().expect("pipe");
+    handles.insert(9_311, pipe).await.expect("register pipe");
+    let file = tokio::fs::File::from_std(tempfile::tempfile().expect("temp file"));
+    handles
+        .insert(9_312, FileHandle::from((file, false)))
+        .await
+        .expect("register file");
+    assert_eq!(write(&vm, 9_312, b"abc").await.expect("queue write"), 3);
+
+    let mut byte = [0];
+    let mut read = std::pin::pin!(read(&vm, 9_311, &mut byte));
+    let pending =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx).is_pending()))
+            .await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        flush_if_open(handles, 9_312).await?;
+        metadata(&vm, 9_312).await
+    })
+    .await;
+    // Unblock the read before asserting, even if the metadata operation timed out.
+    writer.write_all(b"x").expect("release reader");
+    assert_eq!(read.await.expect("read pipe"), 1);
+    assert!(pending);
+    let info = result
+        .expect("an unrelated pipe read blocked the timestamp flush or metadata")
+        .expect("file metadata");
+    assert_eq!(info.len(), 3);
+    close(handles, 9_311).await;
+    close(handles, 9_312).await;
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+#[tokio::test]
+async fn pending_pipe_read_reserves_only_its_handle_until_cancelled() {
+    use std::io::Write;
+
+    let (vm, _hold) = test_vm().await;
+    let handles = vm.file_handles();
+    let (pipe, mut writer) = managed_pipe().expect("pipe");
+    handles.insert(9_321, pipe).await.expect("register pipe");
+    let mut byte = [0];
+    let mut reader = Box::pin(read(&vm, 9_321, &mut byte));
+    let mut remove = std::pin::pin!(handles.remove(&9_321));
+    let mut other = std::pin::pin!(handles.get(&9_322));
+    let (pending, reserved, unrelated) = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready((
+            reader.as_mut().poll(cx).is_pending(),
+            remove.as_mut().poll(cx).is_pending(),
+            other.as_mut().poll(cx).is_ready(),
+        ))
+    })
+    .await;
+    drop(reader);
+    writer.write_all(b"x").expect("release reader");
+    assert!(pending && reserved);
+    assert!(unrelated, "a queued close must not block other descriptors");
+    let handle = tokio::time::timeout(std::time::Duration::from_secs(2), remove)
+        .await
+        .expect("cancelled reader must release the handle");
+    assert!(handle.is_some());
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+#[tokio::test]
+async fn pending_pipe_read_through_java_io_allows_an_unrelated_flush() -> ristretto_types::Result<()>
+{
+    use crate::java::io::{fileinputstream, randomaccessfile};
+    use ristretto_classloader::{Object, Reference, Value};
+    use ristretto_types::{Parameters, Thread};
+    use std::io::Write;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let handles = vm.file_handles();
+    let (pipe, mut writer) = managed_pipe()?;
+    handles.insert(9_101, pipe).await?;
+    let file = tokio::fs::File::from_std(tempfile::tempfile()?);
+    handles
+        .insert(9_102, FileHandle::from((file, false)))
+        .await?;
+    let mut descriptor = Object::new(thread.class("java/io/FileDescriptor").await?)?;
+    descriptor.set_value("fd", Value::Int(9_101))?;
+    #[cfg(windows)]
+    descriptor.set_value("handle", Value::Long(9_101))?;
+    let descriptor = Value::new_object(vm.garbage_collector(), Reference::Object(descriptor));
+    for class in ["java/io/FileInputStream", "java/io/RandomAccessFile"] {
+        let mut stream = Object::new(thread.class(class).await?)?;
+        stream.set_value("fd", descriptor.clone())?;
+        let stream = Value::new_object(vm.garbage_collector(), Reference::Object(stream));
+        let bytes = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i8]));
+        let args = Parameters::new(vec![stream, bytes.clone(), Value::Int(0), Value::Int(1)]);
+        let mut read = std::pin::pin!(async {
+            if class == "java/io/FileInputStream" {
+                fileinputstream::read_bytes(thread.clone(), args).await
+            } else {
+                randomaccessfile::read_bytes_0(thread.clone(), args).await
+            }
+        });
+        let pending =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx).is_pending()))
+                .await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            flush_if_open(handles, 9_102),
+        )
+        .await;
+        writer.write_all(b"x")?;
+        assert!(pending);
+        assert_eq!(read.await?, Some(Value::Int(1)));
+        assert_eq!(bytes.as_byte_vec_ref()?.first(), Some(&120));
+        assert!(
+            result.is_ok(),
+            "{class} blocked an unrelated timestamp update"
+        );
+        result.expect("flush completed")?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+#[test]
+fn timestamp_flush_without_a_timer_driver() {
+    use tokio::io::AsyncWriteExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let handles = FileHandleManager::default();
+        let file = tokio::fs::File::from_std(tempfile::tempfile().expect("temp file"));
+        handles
+            .insert(9_331, FileHandle::from((file, false)))
+            .await
+            .expect("register");
+        {
+            let mut handle = handles.get_mut(&9_331).await.expect("handle");
+            handle.file.write_all(b"abc").await.expect("queue write");
+        }
+        flush_if_open(&handles, 9_331).await.expect("flush");
+        assert_eq!(
+            handles
+                .get(&9_331)
+                .await
+                .expect("handle")
+                .file
+                .metadata()
+                .await
+                .expect("metadata")
+                .len(),
+            3
+        );
+    });
+}
+
+#[cfg(any(target_family = "unix", target_os = "windows"))]
+#[tokio::test]
+async fn pending_flush_releases_registry_for_pipe_reader() {
+    #[cfg(unix)]
+    use std::os::fd::OwnedFd as Owned;
+    #[cfg(windows)]
+    use std::os::windows::io::OwnedHandle as Owned;
+
+    let (vm, _hold) = test_vm().await;
+    let handles = vm.file_handles();
+    let (reader, writer) = managed_pipe().expect("pipe");
+    handles
+        .insert(9_342, reader)
+        .await
+        .expect("register reader");
+    let file = tokio::fs::File::from_std(std::fs::File::from(Owned::from(writer)));
+    handles
+        .insert(9_341, FileHandle::from((file, false)))
+        .await
+        .expect("register");
+    let data = vec![42; 1024 * 1024];
+    let n = write(&vm, 9_341, &data).await.expect("queue write");
+    let mut flush = std::pin::pin!(flush_if_open(handles, 9_341));
+    let pending =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(flush.as_mut().poll(cx).is_pending()))
+            .await;
+    // A whole-map write would also let us replace the flushing writer.
+    // Check immediate access to the reader and actually drain it via the registry.
+    let file = tokio::fs::File::from_std(tempfile::tempfile().expect("replacement"));
+    let mut replace = std::pin::pin!(handles.insert(9_341, FileHandle::from((file, false))));
+    let mut lookup = std::pin::pin!(handles.get_mut(&9_342));
+    let (reserved, available) = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready((
+            replace.as_mut().poll(cx).is_pending(),
+            matches!(lookup.as_mut().poll(cx), std::task::Poll::Ready(Some(_))),
+        ))
+    })
+    .await;
+    assert!(
+        available,
+        "the managed reader needs the registry lock to drain the pipe"
+    );
+    let mut received = vec![0; n];
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut rest = received.as_mut_slice();
+        while !rest.is_empty() {
+            let count = read(&vm, 9_342, rest).await.expect("drain pipe");
+            assert_ne!(count, 0, "early EOF");
+            rest = rest.get_mut(count..).expect("read count within slice");
+        }
+        flush.await.expect("finish flush");
+    })
+    .await
+    .expect("managed pipe must make progress");
+    assert_eq!(received.as_slice(), data.get(..n).expect("written prefix"));
+    assert!(pending, "pipe must have backpressure");
+    assert!(reserved, "a pending flush must keep its original writer");
+    replace.await.expect("replace after flush");
+    assert!(handles.get(&9_341).await.is_some());
+    close(handles, 9_341).await;
+    close(handles, 9_342).await;
+}
+
+#[tokio::test]
+#[cfg(target_os = "windows")]
+async fn windows_set_file_time_flushes_pending_writes() {
+    use ristretto_classloader::Value;
+    use ristretto_types::Parameters;
+
+    let (vm, thread) = crate::test::thread().await.expect("thread");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("set_file_time_flush.bin");
+    let file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .await
+        .expect("open writable file");
+    let handles = vm.file_handles();
+    let fd = 42_001i64;
+    handles
+        .insert(
+            fd,
+            FileHandle {
+                file,
+                append: false,
+                mode: FileModeFlags::READ_WRITE,
+            },
+        )
+        .await
+        .expect("insert handle");
+
+    // 2020-01-01T00:00:00Z in Windows FILETIME (100-ns intervals since 1601-01-01).
+    let target_filetime = 132_223_104_000_000_000i64;
+    let expected_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_hours(438_288);
+
+    assert_eq!(
+        write(&*vm, fd, b"buffered payload").await.expect("write"),
+        16
+    );
+    let params = Parameters::new(vec![
+        Value::Long(fd),
+        Value::Long(-1),
+        Value::Long(-1),
+        Value::Long(target_filetime),
+    ]);
+    crate::sun::nio::fs::windowsnativedispatcher::file::set_file_time0(thread, params)
+        .await
+        .expect("set_file_time0");
+    close(handles, fd).await;
+
+    assert_eq!(std::fs::read(&path).expect("read"), b"buffered payload");
+    assert_eq!(
+        std::fs::metadata(&path)
+            .expect("metadata")
+            .modified()
+            .expect("mtime"),
+        expected_mtime
+    );
+}
