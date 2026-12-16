@@ -222,8 +222,16 @@ pub unsafe fn flat_read_field_ordered(
                 }
                 ptr
             } else {
+                // Enforce at least `Ordering::Acquire` on reference loads so any reader observing
+                // a newly published object synchronizes with its `ObjectHeader` initialization and
+                // the `Ordering::Release` publication store in `flat_write_field_ordered`.
+                let ref_ord = if matches!(ordering, Ordering::SeqCst) {
+                    Ordering::SeqCst
+                } else {
+                    Ordering::Acquire
+                };
                 // SAFETY: pointer-aligned inside live flat object.
-                unsafe { (&*ptr.cast::<AtomicPtr<ObjectHeader>>()).load(ordering) }
+                unsafe { (&*ptr.cast::<AtomicPtr<ObjectHeader>>()).load(ref_ord) }
             };
             RawFieldValue::Object(HeapRef::from_header(raw))
         }
