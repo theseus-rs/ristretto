@@ -2,6 +2,8 @@
 //! HFA & large indirect-return struct ABIs, foreign OS thread upcalls, and JDK 17 incubating
 //! `jdk.incubator.foreign.CLinker`.
 
+// Match the VM's trait solver depth for Send checks on nested futures.
+#![recursion_limit = "256"]
 #![cfg(all(
     not(target_family = "wasm"),
     any(target_arch = "aarch64", target_arch = "x86_64"),
