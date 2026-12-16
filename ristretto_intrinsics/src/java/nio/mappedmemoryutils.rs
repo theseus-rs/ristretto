@@ -58,7 +58,7 @@ pub async fn force_0<T: Thread + 'static>(
         }
         #[cfg(target_os = "windows")]
         if regions.backing_files.get(&base).await.is_some()
-            && let Err(e) = managed_files::sync_data(&regions.backing_files, base).await
+            && let Err(e) = managed_files::sync_data_handle(&regions.backing_files, base).await
         {
             return Err(IoException(format!("force0: {e}")).into());
         }
@@ -72,7 +72,7 @@ pub async fn force_0<T: Thread + 'static>(
     if let Err(e) = regions.write_back(base, &bytes, file_position).await {
         return Err(IoException(format!("force0: {e}")).into());
     }
-    if let Err(e) = managed_files::sync_data(&regions.backing_files, base).await {
+    if let Err(e) = managed_files::sync_data_handle(&regions.backing_files, base).await {
         return Err(IoException(format!("force0: {e}")).into());
     }
     Ok(None)

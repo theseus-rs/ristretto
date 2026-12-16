@@ -1,7 +1,7 @@
 use crate::assertions::AssertionConfiguration;
 #[cfg(not(target_family = "wasm"))]
 use crate::handles::SocketHandle;
-use crate::handles::{FileHandle, HandleManager, ThreadHandle};
+use crate::handles::{FileHandleManager, HandleManager, ThreadHandle};
 use crate::metrics::VmMetrics;
 use crate::module_access::ModuleAccess;
 use crate::monitor::MonitorRegistry;
@@ -163,7 +163,7 @@ pub trait VM: Send + Sync {
     fn cache_primitive_array_mirror(&self, _type_id: u32, _mirror: &GcObject) {}
 
     /// Get the file handles manager.
-    fn file_handles(&self) -> &HandleManager<i64, FileHandle>;
+    fn file_handles(&self) -> &FileHandleManager;
 
     /// Get the socket handles manager.
     #[cfg(not(target_family = "wasm"))]
@@ -350,7 +350,7 @@ impl<V: VM> VM for Arc<V> {
         (**self).thread_handles()
     }
 
-    fn file_handles(&self) -> &HandleManager<i64, FileHandle> {
+    fn file_handles(&self) -> &FileHandleManager {
         (**self).file_handles()
     }
 
@@ -431,7 +431,7 @@ mod tests {
         assert!(vm_ref.stderr().try_lock().is_ok());
         assert!(!vm_ref.native_memory().contains(0));
         assert!(format!("{:?}", vm_ref.resource_manager()).contains("ResourceManager"));
-        assert!(vm_ref.file_handles().read().await.is_empty());
+        assert!(vm_ref.file_handles().is_empty().await);
         #[cfg(not(target_family = "wasm"))]
         assert!(vm_ref.socket_handles().read().await.is_empty());
         assert!(vm_ref.thread_handles().read().await.is_empty());

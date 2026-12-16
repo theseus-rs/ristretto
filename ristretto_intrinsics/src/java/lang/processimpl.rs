@@ -153,6 +153,7 @@ async fn register_child_pipes<T: Thread + 'static>(
     fds_ref: Option<&GcObject>,
     child: &mut std::process::Child,
 ) -> Result<()> {
+    use crate::java::io::filedescriptor::reserve_stdio;
     use std::os::fd::{AsRawFd, OwnedFd};
 
     use ristretto_types::VM;
@@ -165,13 +166,13 @@ async fn register_child_pipes<T: Thread + 'static>(
     let mut pipe_data = Vec::new();
 
     if let Some(stdin) = child.stdin.take() {
-        pipe_data.push((0usize, OwnedFd::from(stdin)));
+        pipe_data.push((0usize, reserve_stdio(OwnedFd::from(stdin))?));
     }
     if let Some(stdout) = child.stdout.take() {
-        pipe_data.push((1usize, OwnedFd::from(stdout)));
+        pipe_data.push((1usize, reserve_stdio(OwnedFd::from(stdout))?));
     }
     if let Some(stderr) = child.stderr.take() {
-        pipe_data.push((2usize, OwnedFd::from(stderr)));
+        pipe_data.push((2usize, reserve_stdio(OwnedFd::from(stderr))?));
     }
 
     // Store fd numbers in the Java fds array (no await)

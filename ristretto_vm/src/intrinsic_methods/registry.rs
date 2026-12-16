@@ -396,6 +396,25 @@ mod tests {
         // intrinsic dispatch.
         if version_major >= JAVA_25.java() {
             required_methods.push("java/lang/Class.getModifiers()I".to_string());
+            if os != "windows" {
+                // NativeThreadSet needs to signal the carrier thread during blocked stdio/file
+                // operations even after JDK 25 moved NativeThread.current() into Java.
+                required_methods.push("sun/nio/ch/NativeThread.current()J".to_string());
+            }
+        }
+        // Windows OpenJDK defines NativeThread in pure Java with stub tokens; Ristretto
+        // intercepts these methods so NativeThreadSet can cancel blocked stdio operations.
+        if os == "windows" {
+            required_methods.extend([
+                "sun/nio/ch/NativeThread.current()J".to_string(),
+                "sun/nio/ch/NativeThread.signal(J)V".to_string(),
+            ]);
+            if version_major == JAVA_21.java() {
+                required_methods.push("sun/nio/ch/NativeThread.currentNativeThread()J".to_string());
+            }
+            if version_major > JAVA_17.java() {
+                required_methods.push("sun/nio/ch/NativeThread.isNativeThread(J)Z".to_string());
+            }
         }
         // initSystemClassLoader is only a native method in Java 8 and earlier
         if version_major <= JAVA_8.java() {

@@ -227,3 +227,37 @@ spec = ["nio"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "READ_WRITE MappedByteBuffers share live writes across sibling mappings and FileChannel.read without calling force(), PRIVATE mappings isolate writes via copy-on-write, and load()/isLoaded()/force() preserve NIO semantics."
+
+[[case]]
+id = "API.IONIO.FILE_DESCRIPTOR_STDIO"
+spec = ["io", "nio"]
+java = "$all"
+stdin = "0123456789abcdefghij"
+evidence = ["Test.java#main"]
+expect = "FileDescriptor.in/out/err support validity checks, sync(), SyncFailedException on invalid descriptors, stream and FileChannel scalar/vectored I/O, force(), and FileChannel.transferTo into stdout."
+
+[[case]]
+id = "API.IONIO.FILE_DESCRIPTOR_STDIO_HOST_FILE"
+spec = ["io", "nio"]
+java = "$all"
+isolated = true
+stdin = "0123456789abcdefghij"
+evidence = ["Test.java#main"]
+expect = "Host file-backed FileDescriptor.in/out/err descriptors support sync(), available(), skip(), FileChannel size/position/seek/pread/read/readv/write/writev/force/transferFrom, and file locking without closing the inherited OS descriptors."
+
+[[case]]
+id = "API.IONIO.FILE_DESCRIPTOR_STDIO_HOST_NULL"
+spec = ["io", "nio"]
+java = "$all"
+isolated = true
+evidence = ["Test.java#main"]
+expect = "Host null-device standard input and file-backed standard output/error match OpenJDK across FileDescriptor.sync() (including SyncFailedException on invalid descriptors and OS fsync parity on null stdin), FileChannel.size(), System.in.skip(), available(), and EOF reads."
+
+[[case]]
+id = "API.IONIO.FILE_DESCRIPTOR_STDIO_REDIRECTED_CONTRACT"
+spec = ["io", "nio"]
+java = "$all"
+oracle = "spec"
+stdin = "0123456789"
+evidence = ["Test.java#main"]
+expect = "Redirected non-seekable VM stdio streams handle sync(), force(), JDK 25+ FileInputStream.skip() via isRegularFile0, and report stream I/O errors rather than missing-descriptor errors on pread/pwrite/seek/truncate/lock and writes to stdin."

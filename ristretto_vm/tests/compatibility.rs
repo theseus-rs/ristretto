@@ -651,6 +651,7 @@ async fn run_test(
         .class_path(class_path)
         .java_version(&test_case.java_version)
         .main_class(TEST_CLASS_NAME)
+        .stdin(Arc::new(sync::Mutex::new(std::io::empty())))
         .stdout(stdout.clone())
         .stderr(stderr.clone())
         .garbage_collector(garbage_collector)

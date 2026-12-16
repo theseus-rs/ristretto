@@ -3,6 +3,7 @@ use crate::java::io::filedescriptor;
 use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
+use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::JAVA_8;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use ristretto_classfile::JAVA_11;
@@ -29,15 +30,11 @@ use std::fs::OpenOptions;
     not(target_os = "windows")
 ))]
 use std::io::ErrorKind;
-#[cfg(target_os = "wasi")]
-use std::io::Write;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 use tokio::fs::OpenOptions;
-#[cfg(not(target_family = "wasm"))]
-use tokio::io::AsyncWriteExt;
 use zerocopy::transmute_ref;
 
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
@@ -147,6 +144,8 @@ pub async fn open_0<T: Thread + 'static>(
 
         match file_result {
             Ok(file) => {
+                #[cfg(unix)]
+                let file = filedescriptor::reserve_stdio(file)?;
                 let fd = raw_file_descriptor(&file)?;
                 let vm = thread.vm()?;
                 let file_handles = vm.file_handles();
@@ -260,63 +259,10 @@ pub async fn write_bytes<T: Thread + 'static>(
         .checked_add(length)
         .ok_or_else(|| IoException("Write source range overflow".to_string()))?;
 
-    match fd {
-        1 => {
-            let stdout_lock = vm.stdout();
-            let data = bounds::range(&bytes, offset..end, "FileOutputStream.stdout")?.to_vec();
-            let mut stdout = stdout_lock.lock().await;
-            stdout
-                .write_all(&data)
-                .map_err(|error| IoException(error.to_string()))?;
-            stdout
-                .flush()
-                .map_err(|error| IoException(error.to_string()))?;
-        }
-        2 => {
-            let stderr_lock = vm.stderr();
-            let data = bounds::range(&bytes, offset..end, "FileOutputStream.stderr")?.to_vec();
-            let mut stderr = stderr_lock.lock().await;
-            stderr
-                .write_all(&data)
-                .map_err(|error| IoException(error.to_string()))?;
-            stderr
-                .flush()
-                .map_err(|error| IoException(error.to_string()))?;
-        }
-        _ => {
-            let file_handles = vm.file_handles();
-            let mut file_handle = file_handles
-                .get_mut(&fd)
-                .await
-                .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-            let file = &mut file_handle.file;
-
-            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-            {
-                let _ = file;
-            }
-
-            #[cfg(target_os = "wasi")]
-            {
-                let source = bounds::range(&bytes, offset..end, "FileOutputStream.write")?;
-                file.write_all(source)
-                    .map_err(|error| IoException(error.to_string()))?;
-                file.flush()
-                    .map_err(|error| IoException(error.to_string()))?;
-            }
-
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let source = bounds::range(&bytes, offset..end, "FileOutputStream.write")?;
-                file.write_all(source)
-                    .await
-                    .map_err(|error| IoException(error.to_string()))?;
-                file.flush()
-                    .await
-                    .map_err(|error| IoException(error.to_string()))?;
-            }
-        }
-    }
+    let source = bounds::range(&bytes, offset..end, "FileOutputStream.write")?;
+    managed_files::write_all(&*vm, fd, source)
+        .await
+        .map_err(|error| IoException(error.to_string()))?;
     Ok(None)
 }
 
@@ -329,6 +275,93 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let result = init_ids(thread, Parameters::default())?;
         assert_eq!(None, result);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_write_bytes_stdio_redirected() -> Result<()> {
+        use ristretto_classloader::Object;
+
+        let (vm, thread, (stdout_buf, stderr_buf)) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_25_VERSION,
+            Vec::new(),
+        )
+        .await?;
+
+        let make_fos = |fd: i32| {
+            let vm = vm.clone();
+            let thread = thread.clone();
+            async move {
+                let fd_class = thread.class("java/io/FileDescriptor").await?;
+                let mut fd_obj = Object::new(fd_class)?;
+                fd_obj.set_value("fd", Value::Int(fd))?;
+                fd_obj.set_value("handle", Value::Long(i64::from(fd)))?;
+                let fd_val = Value::new_object(vm.garbage_collector(), Reference::Object(fd_obj));
+
+                let fos_class = thread.class("java/io/FileOutputStream").await?;
+                let mut fos_obj = Object::new(fos_class)?;
+                fos_obj.set_value("fd", fd_val)?;
+                Ok::<Value, ristretto_types::Error>(Value::new_object(
+                    vm.garbage_collector(),
+                    Reference::Object(fos_obj),
+                ))
+            }
+        };
+
+        let out_fos = make_fos(1).await?;
+        let out_bytes = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![b'o'.cast_signed(), b'k'.cast_signed()]),
+        );
+        write_bytes(
+            thread.clone(),
+            Parameters::new(vec![
+                out_fos,
+                out_bytes,
+                Value::Int(0),
+                Value::Int(2),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        assert_eq!(*stdout_buf.lock().await, b"ok");
+
+        let err_fos = make_fos(2).await?;
+        let err_bytes = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![b'e'.cast_signed(), b'r'.cast_signed()]),
+        );
+        write_bytes(
+            thread.clone(),
+            Parameters::new(vec![
+                err_fos,
+                err_bytes,
+                Value::Int(0),
+                Value::Int(2),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        assert_eq!(*stderr_buf.lock().await, b"er");
+
+        let in_fos = make_fos(0).await?;
+        let in_bytes = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![b'x'.cast_signed()]),
+        );
+        let result = write_bytes(
+            thread,
+            Parameters::new(vec![
+                in_fos,
+                in_bytes,
+                Value::Int(0),
+                Value::Int(1),
+                Value::from(false),
+            ]),
+        )
+        .await;
+        crate::test::assert_stdio_io_exception("write stdin", result);
+
         Ok(())
     }
 }

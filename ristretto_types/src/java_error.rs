@@ -265,6 +265,12 @@ pub enum JavaError {
     /// - [StackOverflowError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/StackOverflowError.html)
     #[error("{0}")]
     StackOverflowError(String),
+    /// `SyncFailedException`
+    ///
+    /// # References
+    /// - [SyncFailedException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/SyncFailedException.html)
+    #[error("{0}")]
+    SyncFailedException(String),
     /// `UnmodifiableClassException`
     ///
     /// # References
@@ -353,6 +359,7 @@ impl JavaError {
             Self::SocketException(_) => "java.net.SocketException",
             Self::SocketTimeoutException(_) => "java.net.SocketTimeoutException",
             Self::StackOverflowError(_) => "java.lang.StackOverflowError",
+            Self::SyncFailedException(_) => "java.io.SyncFailedException",
             Self::UnmodifiableClassException(_) => {
                 "java.lang.instrument.UnmodifiableClassException"
             }
@@ -669,6 +676,13 @@ mod tests {
         let error = JavaError::StackOverflowError("foo".to_string());
         assert_eq!(error.class_name(), "java.lang.StackOverflowError");
         assert_eq!(error.message(), "foo");
+    }
+
+    #[test]
+    fn test_sync_failed_exception() {
+        let error = JavaError::SyncFailedException("sync failed".to_string());
+        assert_eq!(error.class_name(), "java.io.SyncFailedException");
+        assert_eq!(error.message(), "sync failed");
     }
 
     #[test]

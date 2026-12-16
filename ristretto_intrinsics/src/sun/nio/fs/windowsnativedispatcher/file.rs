@@ -470,53 +470,78 @@ pub async fn get_file_information_by_handle0<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let address = parameters.pop_long()?;
-    let handle = parameters.pop_long()?;
-    let vm = thread.vm()?;
-    let file = vm.file_handles().get(&handle).await.ok_or_else(|| {
-        InternalError("GetFileInformationByHandle: invalid file handle".to_string())
-    })?;
-    use std::os::windows::io::AsRawHandle;
-    let raw_handle = file.file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
-    let mut information =
-        windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
-    #[expect(unsafe_code)]
-    // SAFETY: `raw_handle` is held open by `file` and `information` is a writable
-    // `BY_HANDLE_FILE_INFORMATION` struct.
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle(
-            raw_handle,
-            &raw mut information,
-        )
-    };
-    drop(file);
-    if ok == 0 {
-        return Err(throw_windows_exception(&thread, last_windows_error()).await);
-    }
-    write_native_structure(&*vm, address, &information, "GetFileInformationByHandle")?;
-    Ok(None)
-}
-
-/// Returns `(volume_serial_number, number_of_links, file_index)` for the given file handle.
-#[expect(unsafe_code)]
-pub(crate) async fn file_identity(
-    file_handles: &ristretto_types::handles::HandleManager<
-        i64,
-        ristretto_types::handles::FileHandle,
-    >,
-    fd: i64,
-) -> Option<(u32, u32, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    let file_handle = file_handles.get(&fd).await?;
-    let raw_handle = file_handle.file.as_raw_handle() as HANDLE;
+    let address = parameters.pop_long()?;
+    let handle = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    let outcome = {
+        let file = vm.file_handles().get(&handle).await;
+        let raw_handle = if let Some(file_handle) = file.as_ref() {
+            Ok(file_handle.file.as_raw_handle() as HANDLE)
+        } else if let Some(stream) = managed_files::StdioStream::from_fd(handle) {
+            if stream.is_redirected(&*vm) {
+                Err(Some(6))
+            } else {
+                stream.host_handle().map_err(|_| Some(6))
+            }
+        } else {
+            Err(None)
+        };
+        match raw_handle {
+            Ok(raw_handle) => {
+                let mut information = BY_HANDLE_FILE_INFORMATION::default();
+                #[expect(unsafe_code)]
+                // SAFETY: `raw_handle` is held open for the duration of the call and `information` is a
+                // writable `BY_HANDLE_FILE_INFORMATION` struct.
+                let ok = unsafe { GetFileInformationByHandle(raw_handle, &raw mut information) };
+                if ok == 0 {
+                    Err(Some(last_windows_error()))
+                } else {
+                    Ok(information)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    };
+    match outcome {
+        Ok(information) => {
+            write_native_structure(&*vm, address, &information, "GetFileInformationByHandle")?;
+            Ok(None)
+        }
+        Err(Some(code)) => Err(throw_windows_exception(&thread, code).await),
+        Err(None) => Err(InternalError(
+            "GetFileInformationByHandle: invalid file handle".to_string(),
+        )),
+    }
+}
+
+/// Returns `(volume_serial_number, number_of_links, file_index)` for the given file handle.
+#[expect(unsafe_code)]
+pub(crate) async fn file_identity<V: VM + ?Sized>(vm: &V, fd: i64) -> Option<(u32, u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file_handle = vm.file_handles().get(&fd).await;
+    let raw_handle = if let Some(handle) = file_handle.as_ref() {
+        handle.file.as_raw_handle() as HANDLE
+    } else {
+        let stream = managed_files::StdioStream::from_fd(fd)?;
+        if stream.is_redirected(vm) {
+            return None;
+        }
+        stream.host_handle().ok()?
+    };
     // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain C struct where an all-zero value is valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `raw_handle` is held open by `file_handle` and `info` is writable storage.
+    // SAFETY: `raw_handle` is held open for the duration of the call and `info` is writable storage.
     let ok = unsafe { GetFileInformationByHandle(raw_handle, &raw mut info) };
+    drop(file_handle);
     if ok == 0 {
         return None;
     }
@@ -534,10 +559,8 @@ pub async fn get_file_size_ex<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let handle = parameters.pop_long()?;
     let vm = thread.vm()?;
-    match managed_files::metadata(vm.file_handles(), handle).await {
-        Ok(meta) => Ok(Some(Value::Long(
-            i64::try_from(meta.len()).unwrap_or(i64::MAX),
-        ))),
+    match managed_files::size(&*vm, handle).await {
+        Ok(size) => Ok(Some(Value::Long(i64::try_from(size).unwrap_or(i64::MAX)))),
         Err(e) => Err(throw_windows_exception(&thread, windows_error_code(&e)).await),
     }
 }
@@ -549,12 +572,11 @@ pub async fn set_end_of_file<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let handle = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let pos =
-        match managed_files::seek(vm.file_handles(), handle, std::io::SeekFrom::Current(0)).await {
-            Ok(p) => p,
-            Err(e) => return Err(throw_windows_exception(&thread, windows_error_code(&e)).await),
-        };
-    if let Err(e) = managed_files::set_len(vm.file_handles(), handle, pos).await {
+    let pos = match managed_files::seek(&*vm, handle, std::io::SeekFrom::Current(0)).await {
+        Ok(p) => p,
+        Err(e) => return Err(throw_windows_exception(&thread, windows_error_code(&e)).await),
+    };
+    if let Err(e) = managed_files::set_len(&*vm, handle, pos).await {
         return Err(throw_windows_exception(&thread, windows_error_code(&e)).await);
     }
     Ok(None)
@@ -590,10 +612,7 @@ pub async fn set_file_time<T: Thread + 'static>(
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code)]
 async fn set_file_time_via_handle(
-    file_handles: &ristretto_types::handles::HandleManager<
-        i64,
-        ristretto_types::handles::FileHandle,
-    >,
+    file_handles: &ristretto_types::handles::FileHandleManager,
     fd: i64,
     create_time: i64,
     last_access_time: i64,
@@ -727,10 +746,7 @@ pub async fn get_final_path_name_by_handle<T: Thread + 'static>(
 #[cfg(target_family = "windows")]
 #[expect(unsafe_code)]
 async fn final_path_name(
-    file_handles: &ristretto_types::handles::HandleManager<
-        i64,
-        ristretto_types::handles::FileHandle,
-    >,
+    file_handles: &ristretto_types::handles::FileHandleManager,
     fd: i64,
 ) -> std::result::Result<String, i32> {
     use std::os::windows::io::AsRawHandle;
@@ -766,10 +782,7 @@ async fn final_path_name(
 
 #[cfg(not(target_family = "windows"))]
 async fn final_path_name(
-    file_handles: &ristretto_types::handles::HandleManager<
-        i64,
-        ristretto_types::handles::FileHandle,
-    >,
+    file_handles: &ristretto_types::handles::FileHandleManager,
     _fd: i64,
 ) -> std::result::Result<String, i32> {
     let _ = file_handles;
@@ -802,10 +815,7 @@ pub async fn device_io_control_get_reparse_point<T: Thread + 'static>(
 #[cfg(target_family = "windows")]
 #[expect(unsafe_code)]
 async fn read_reparse_point(
-    file_handles: &ristretto_types::handles::HandleManager<
-        i64,
-        ristretto_types::handles::FileHandle,
-    >,
+    file_handles: &ristretto_types::handles::FileHandleManager,
     fd: i64,
     buffer_size: i32,
 ) -> std::result::Result<Vec<u8>, i32> {
@@ -845,10 +855,7 @@ async fn read_reparse_point(
 
 #[cfg(not(target_family = "windows"))]
 async fn read_reparse_point(
-    _file_handles: &ristretto_types::handles::HandleManager<
-        i64,
-        ristretto_types::handles::FileHandle,
-    >,
+    _file_handles: &ristretto_types::handles::FileHandleManager,
     _fd: i64,
     _buffer_size: i32,
 ) -> std::result::Result<Vec<u8>, i32> {

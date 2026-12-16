@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 #[expect(unsafe_code)]
-pub(in crate::sun::nio::ch) fn poll_socket_once(
+pub(in crate::sun::nio) fn poll_once(
     raw: std::os::fd::RawFd,
     events: i16,
     timeout: i32,
@@ -35,7 +35,7 @@ pub(in crate::sun::nio::ch) fn poll_socket_once(
 
 #[cfg(windows)]
 #[expect(unsafe_code)]
-pub(in crate::sun::nio::ch) fn poll_socket_once(
+pub(in crate::sun::nio::ch) fn poll_once(
     raw: std::os::windows::io::RawSocket,
     events: i16,
     timeout: i32,
@@ -106,11 +106,10 @@ pub async fn poll<T: Thread + 'static>(
             )
             .unwrap_or(100)
         });
-        let result = tokio::task::spawn_blocking(move || {
-            poll_socket_once(raw_handle, poll_events, interval)
-        })
-        .await
-        .map_err(|error| InternalError(format!("poll task failed: {error}")))?;
+        let result =
+            tokio::task::spawn_blocking(move || poll_once(raw_handle, poll_events, interval))
+                .await
+                .map_err(|error| InternalError(format!("poll task failed: {error}")))?;
         match result {
             Ok(ready) if ready != 0 => return Ok(Some(Value::Int(ready))),
             Ok(_) => {}
@@ -183,7 +182,7 @@ pub async fn poll_connect<T: Thread + 'static>(
             )
             .unwrap_or(100)
         });
-        let result = tokio::task::spawn_blocking(move || poll_socket_once(raw, events, interval))
+        let result = tokio::task::spawn_blocking(move || poll_once(raw, events, interval))
             .await
             .map_err(|error| InternalError(format!("pollConnect task failed: {error}")))?;
         match result {

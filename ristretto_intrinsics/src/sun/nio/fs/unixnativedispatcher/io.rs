@@ -55,9 +55,7 @@ pub async fn dup<T: Thread + 'static>(
     #[cfg(target_family = "unix")]
     {
         let vm = thread.vm()?;
-        match managed_files::try_clone(vm.file_handles(), vm.resource_manager(), i64::from(fd))
-            .await
-        {
+        match managed_files::try_clone(&*vm, i64::from(fd)).await {
             Ok(result) => Ok(Some(Value::Int(i32::try_from(result)?))),
             Err(error) => Err(throw_unix_exception(
                 &thread,
@@ -317,7 +315,7 @@ pub async fn read_0<T: Thread + 'static>(
     }
     buf.resize(count, 0);
 
-    match managed_files::read(vm.file_handles(), i64::from(fd), &mut buf).await {
+    match managed_files::read(&*vm, i64::from(fd), &mut buf).await {
         Ok(n) => {
             if n > 0 {
                 let Some(bytes) = buf.get(..n) else {
@@ -401,7 +399,7 @@ pub async fn write_0<T: Thread + 'static>(
         return Err(throw_unix_exception(&thread, libc::EFAULT).await);
     };
 
-    match managed_files::write(vm.file_handles(), i64::from(fd), &data).await {
+    match managed_files::write(&*vm, i64::from(fd), &data).await {
         Ok(n) => Ok(Some(Value::Int(i32::try_from(n)?))),
         Err(error) => {
             let errno = error.raw_os_error().unwrap_or(5 /* EIO */);
@@ -449,9 +447,22 @@ mod tests {
     async fn test_dup() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let mut parameters = Parameters::new(vec![]);
-        parameters.push_int(1);
+        parameters.push_int(99999);
         let result = dup(thread, parameters).await;
         assert!(matches!(result, Err(ristretto_types::Error::Throwable(_))));
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn test_dup_stdio_host() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let duplicated = dup(thread.clone(), Parameters::new(vec![Value::Int(1)]))
+            .await?
+            .expect("duplicated fd")
+            .as_i32()?;
+        assert!(duplicated > 2);
+        close_0(thread, Parameters::new(vec![Value::Int(duplicated)])).await?;
+        Ok(())
     }
 
     #[tokio::test]

@@ -5,8 +5,12 @@ use ristretto_classloader::{
 };
 use ristretto_gc::GarbageCollector;
 use ristretto_vm::{ConfigurationBuilder, Thread, VM};
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Mutex;
+
+pub(crate) type StdioBuffers = (Arc<Mutex<Vec<u8>>>, Arc<Mutex<Vec<u8>>>);
 
 /// Create a VM and thread configured for the default Java version.
 pub(crate) async fn thread() -> ristretto_types::Result<(Arc<VM>, Arc<Thread>)> {
@@ -58,4 +62,50 @@ pub(crate) async fn version_thread(
     let weak_vm = Arc::downgrade(&vm);
     let thread = Thread::new(&weak_vm, 3);
     Ok((vm, thread))
+}
+
+/// Create a VM and thread for the specified Java version with redirected standard streams.
+pub(crate) async fn version_thread_with_stdio(
+    version: &str,
+    stdin_bytes: Vec<u8>,
+) -> ristretto_types::Result<(Arc<VM>, Arc<Thread>, StdioBuffers)> {
+    let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let classes_path = cargo_manifest.join("..").join("classes");
+    let class_path = ClassPath::from(&[classes_path]);
+    let gc_config = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
+    let garbage_collector = GarbageCollector::with_config(gc_config);
+    let stdin = Arc::new(Mutex::new(Cursor::new(stdin_bytes)));
+    let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let configuration = ConfigurationBuilder::new()
+        .class_path(class_path)
+        .java_version(version)
+        .verify_mode(VerifyMode::None)
+        .garbage_collector(garbage_collector)
+        .batch_compilation(false)
+        .stdin(stdin)
+        .stdout(stdout.clone())
+        .stderr(stderr.clone())
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let weak_vm = Arc::downgrade(&vm);
+    let thread = Thread::new(&weak_vm, 3);
+    Ok((vm, thread, (stdout, stderr)))
+}
+
+/// Unsupported standard stream operations must reach the stream and report
+/// an `IOException` instead of failing descriptor lookup.
+pub(crate) fn assert_stdio_io_exception(
+    name: &str,
+    result: ristretto_types::Result<Option<ristretto_classloader::Value>>,
+) {
+    let Err(ristretto_types::Error::JavaError(ristretto_types::JavaError::IoException(message))) =
+        result
+    else {
+        panic!("{name} expected IOException, got {result:?}");
+    };
+    assert!(
+        !message.contains("bad fd") && !message.contains("File handle not found"),
+        "{name} reported a missing descriptor: {message}"
+    );
 }

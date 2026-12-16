@@ -1,7 +1,11 @@
 use ristretto_classfile::JAVA_17;
-use ristretto_classfile::VersionSpecification::{
-    Any, GreaterThan, GreaterThanOrEqual, LessThanOrEqual,
-};
+#[cfg(unix)]
+use ristretto_classfile::JAVA_25;
+#[cfg(not(windows))]
+use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
+use ristretto_classfile::VersionSpecification::{Any, GreaterThan, LessThanOrEqual};
+#[cfg(windows)]
+use ristretto_classfile::{JAVA_21, VersionSpecification::Equal};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Thread;
@@ -44,25 +48,104 @@ pub(crate) fn take_signal<T: Thread + ?Sized>(thread: &T) -> Result<bool> {
     Ok(state.swap(false, Ordering::AcqRel))
 }
 
+#[cfg(not(windows))]
 #[intrinsic_method("sun/nio/ch/NativeThread.current()J", LessThanOrEqual(JAVA_17))]
-pub fn current<T: Thread + 'static>(
+pub fn current_native<T: Thread + 'static>(
     thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let id = thread_id(&*thread)?;
+    current(&*thread)
+}
+
+// NativeThreadSet must be able to signal the carrier while a file operation
+// is in a native call. Other users (in particular sockets) rely on the JDK's
+// zero token on Windows and -1 sentinel for mounted virtual threads.
+#[cfg(any(unix, windows))]
+async fn registering_file_thread<T: Thread>(thread: &T) -> Result<bool> {
+    use ristretto_types::Frame;
+    Ok(thread
+        .frames()
+        .await?
+        .iter()
+        .rev()
+        .any(|frame| frame.class().name() == "sun/nio/ch/NativeThreadSet"))
+}
+
+#[cfg(unix)]
+#[intrinsic_method("sun/nio/ch/NativeThread.current()J", GreaterThanOrEqual(JAVA_25))]
+pub async fn current_unix<T: Thread + 'static>(
+    thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    if thread.logical_thread_id() != thread.id() && !registering_file_thread(&*thread).await? {
+        return Ok(Some(Value::Long(-1)));
+    }
+    current(&*thread)
+}
+
+#[cfg(windows)]
+#[intrinsic_method("sun/nio/ch/NativeThread.current()J", Any)]
+pub async fn current_windows<T: Thread + 'static>(
+    thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    if registering_file_thread(&*thread).await? {
+        current(&*thread)
+    } else if thread.logical_thread_id() != thread.id() {
+        Ok(Some(Value::Long(-1)))
+    } else {
+        Ok(Some(Value::Long(0)))
+    }
+}
+
+#[cfg(windows)]
+#[intrinsic_method("sun/nio/ch/NativeThread.currentNativeThread()J", Equal(JAVA_21))]
+pub async fn current_native_thread<T: Thread + 'static>(
+    thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    if registering_file_thread(&*thread).await? {
+        current(&*thread)
+    } else {
+        Ok(Some(Value::Long(0)))
+    }
+}
+
+#[cfg(windows)]
+#[intrinsic_method("sun/nio/ch/NativeThread.isNativeThread(J)Z", GreaterThan(JAVA_17))]
+pub fn is_native_thread<T: Thread + 'static>(
+    _thread: Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    Ok(Some(Value::from(parameters.pop_long()? > 0)))
+}
+
+#[cfg(windows)]
+#[intrinsic_method("sun/nio/ch/NativeThread.signal(J)V", GreaterThan(JAVA_17))]
+pub fn signal_windows<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
+) -> Result<Option<Value>> {
+    signal(thread, parameters)
+}
+
+fn current<T: Thread>(thread: &T) -> Result<Option<Value>> {
+    let id = thread_id(thread)?;
     let vm = thread.vm()?;
     let _ = signals(&*vm)?.state(id)?;
     Ok(Some(Value::Long(id)))
 }
 
+#[cfg(not(windows))]
 #[intrinsic_method("sun/nio/ch/NativeThread.current0()J", GreaterThan(JAVA_17))]
 pub fn current_0<T: Thread + 'static>(
     thread: Arc<T>,
-    parameters: Parameters,
+    _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    current(thread, parameters)
+    current(&*thread)
 }
 
+#[cfg(not(windows))]
 #[intrinsic_method("sun/nio/ch/NativeThread.init()V", Any)]
 pub fn init<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -84,6 +167,7 @@ pub fn signal<T: Thread + 'static>(
     Ok(None)
 }
 
+#[cfg(not(windows))]
 #[intrinsic_method("sun/nio/ch/NativeThread.signal0(J)V", GreaterThan(JAVA_17))]
 pub fn signal_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -92,6 +176,7 @@ pub fn signal_0<T: Thread + 'static>(
     signal(thread, parameters)
 }
 
+#[cfg(not(windows))]
 #[intrinsic_method(
     "sun/nio/ch/NativeThread.supportPendingSignals0()Z",
     GreaterThanOrEqual(JAVA_17)
@@ -110,10 +195,11 @@ mod tests {
     #[tokio::test]
     async fn test_current() {
         let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
-        let result = current(thread, Parameters::default());
+        let result = current(&*thread);
         assert!(result.is_ok());
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_current_0() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
@@ -124,7 +210,7 @@ mod tests {
     #[tokio::test]
     async fn test_signal() {
         let (_vm, thread) = crate::test::java17_thread().await.expect("thread");
-        let id = current(thread.clone(), Parameters::default())
+        let id = current(&*thread)
             .expect("current")
             .expect("id")
             .as_i64()
@@ -133,6 +219,7 @@ mod tests {
         assert!(take_signal(&*thread).expect("take signal"));
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_signal_0() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
@@ -140,6 +227,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_init() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
@@ -148,6 +236,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn test_support_pending_signals_0() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await.expect("thread");

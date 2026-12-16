@@ -19,7 +19,7 @@ pub(crate) fn create_epoll<V: VM + ?Sized>(vm: &V) -> Result<i32> {
     if fd == -1 {
         return Err(super::posix::last_io_exception("epoll_create1"));
     }
-    super::posix::register_descriptor(vm, fd)?;
+    let fd = super::posix::register_descriptor(vm, fd)?;
     Ok(fd)
 }
 

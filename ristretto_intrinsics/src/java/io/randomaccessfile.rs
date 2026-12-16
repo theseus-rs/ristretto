@@ -3,6 +3,7 @@ use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
 use crate::java::io::{filedescriptor, fileinputstream};
+use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17};
@@ -19,7 +20,6 @@ use ristretto_types::handles::FileModeFlags;
 use ristretto_types::{Parameters, Result};
 #[cfg(target_os = "wasi")]
 use std::fs::OpenOptions;
-#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use std::io::SeekFrom;
 #[cfg(target_os = "wasi")]
 use std::io::{Read, Seek, Write};
@@ -68,33 +68,19 @@ pub async fn get_file_pointer<T: Thread + 'static>(
         random_access_file.value("fd")?
     };
     let vm = thread.vm()?;
-    let file_handles = vm.file_handles();
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
     if fd < 0 {
         return Err(IoException("Stream Closed".to_string()).into());
     }
-    let mut file_handle = file_handles
-        .get_mut(&fd)
-        .await
-        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &mut file_handle.file;
-    let position: u64;
 
     #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-    {
-        let _ = file;
-        position = 0;
+    if vm.file_handles().get(&fd).await.is_some() {
+        return Ok(Some(Value::Long(0)));
     }
 
-    #[cfg(target_os = "wasi")]
-    {
-        position = file.stream_position()?;
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        position = file.stream_position().await?;
-    }
+    let position = managed_files::seek(&*vm, fd, SeekFrom::Current(0))
+        .await
+        .map_err(|error| IoException(error.to_string()))?;
 
     let position = i64::try_from(position)?;
     Ok(Some(Value::Long(position)))
@@ -127,36 +113,13 @@ pub async fn length_0<T: Thread + 'static>(
         random_access_file.value("fd")?
     };
     let vm = thread.vm()?;
-    let file_handles = vm.file_handles();
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
     if fd < 0 {
         return Err(IoException("Stream Closed".to_string()).into());
     }
-    let file_handle = file_handles
-        .get(&fd)
+    let length = managed_files::size(&*vm, fd)
         .await
-        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &file_handle.file;
-    let length: u64;
-
-    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-    {
-        let _ = file;
-        length = 0;
-    }
-
-    #[cfg(target_os = "wasi")]
-    {
-        let metadata = file.metadata()?;
-        length = metadata.len();
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let metadata = file.metadata().await?;
-        length = metadata.len();
-    }
-
+        .map_err(|error| IoException(error.to_string()))?;
     let length = i64::try_from(length)?;
     Ok(Some(Value::Long(length)))
 }
@@ -239,6 +202,8 @@ pub async fn open_0<T: Thread + 'static>(
                 fileinputstream::ensure_not_directory(&file, &path)?;
                 #[cfg(not(target_family = "wasm"))]
                 fileinputstream::ensure_not_directory(&file, &path).await?;
+                #[cfg(unix)]
+                let file = filedescriptor::reserve_stdio(file)?;
                 let fd = raw_file_descriptor(&file)?;
                 let vm = thread.vm()?;
                 let file_handles = vm.file_handles();

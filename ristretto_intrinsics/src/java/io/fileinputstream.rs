@@ -3,6 +3,7 @@ use crate::java::io::filedescriptor::file_descriptor_from_java_object;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use crate::java::io::filedescriptor::raw_file_descriptor;
 use crate::java::io::{filedescriptor, randomaccessfile};
+use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_17, JAVA_25};
 use ristretto_classloader::{GcObject, Reference, Value};
@@ -28,16 +29,10 @@ use std::fs::OpenOptions;
 ))]
 use std::io::ErrorKind;
 #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
-use std::io::SeekFrom;
-#[cfg(target_os = "wasi")]
-use std::io::{Read, Seek};
-#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 use tokio::fs::OpenOptions;
-#[cfg(not(target_family = "wasm"))]
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use zerocopy::transmute_ref;
 
 #[cfg(target_os = "wasi")]
@@ -93,45 +88,6 @@ fn resolve_path<T: Thread + 'static>(thread: &Arc<T>, path: &str) -> Result<Path
     }
 }
 
-#[cfg(unix)]
-fn non_regular_available(file: &tokio::fs::File) -> Option<u64> {
-    use std::os::fd::AsRawFd;
-
-    let mut available: libc::c_int = 0;
-    #[expect(unsafe_code)]
-    // SAFETY: `file` owns the open file descriptor for the duration of the call,
-    // and `available` is a valid writable `c_int` output parameter for `FIONREAD`.
-    let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &raw mut available) };
-    (result >= 0).then(|| u64::try_from(available).unwrap_or(0))
-}
-
-#[cfg(not(target_family = "wasm"))]
-async fn file_available(file: &mut tokio::fs::File) -> u64 {
-    if let Ok(metadata) = file.metadata().await
-        && metadata.is_file()
-    {
-        return match file.stream_position().await {
-            Ok(current_position) => metadata.len().saturating_sub(current_position),
-            Err(_) => 0,
-        };
-    }
-
-    #[cfg(unix)]
-    if let Some(bytes) = non_regular_available(file) {
-        return bytes;
-    }
-
-    let Ok(current_position) = file.stream_position().await else {
-        return 0;
-    };
-    let Ok(end_position) = file.seek(SeekFrom::End(0)).await else {
-        return 0;
-    };
-    let remaining = end_position.saturating_sub(current_position);
-    let _ = file.seek(SeekFrom::Start(current_position)).await;
-    remaining
-}
-
 #[intrinsic_method("java/io/FileInputStream.available0()I", Any)]
 pub async fn available_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -143,48 +99,10 @@ pub async fn available_0<T: Thread + 'static>(
         file_input_stream.value("fd")?
     };
     let vm = thread.vm()?;
-    let file_handles = vm.file_handles();
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
-    if fd == 0 && file_handles.get(&fd).await.is_none() {
-        return Ok(Some(Value::Int(0)));
-    }
-    let mut file_handle = file_handles
-        .get_mut(&fd)
+    let available_bytes = managed_files::available(&*vm, fd)
         .await
-        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &mut file_handle.file;
-    let available_bytes: u64;
-
-    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-    {
-        let _ = file;
-        available_bytes = 0;
-    }
-
-    #[cfg(target_os = "wasi")]
-    {
-        available_bytes = match (file.stream_position(), file.metadata()) {
-            (Ok(current_position), Ok(metadata)) if metadata.is_file() => {
-                metadata.len().saturating_sub(current_position)
-            }
-            (Ok(current_position), _) => match file.seek(SeekFrom::End(0)) {
-                Ok(end_position) => {
-                    let remaining = end_position.saturating_sub(current_position);
-                    let _ = file.seek(SeekFrom::Start(current_position));
-                    remaining
-                }
-                Err(_) => 0,
-            },
-            _ => 0,
-        };
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        available_bytes = file_available(file).await;
-    }
-
-    let available_bytes = i32::try_from(available_bytes).unwrap_or(i32::MAX);
+        .map_err(|error| IoException(error.to_string()))?;
     Ok(Some(Value::Int(available_bytes)))
 }
 
@@ -225,33 +143,8 @@ pub async fn is_regular_file_0<T: Thread + 'static>(
         value => value,
     };
     let vm = thread.vm()?;
-    let file_handles = vm.file_handles();
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
-    let file_handle = file_handles
-        .get(&fd)
-        .await
-        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &file_handle.file;
-    let is_regular_file: bool;
-
-    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-    {
-        let _ = file;
-        is_regular_file = false;
-    }
-
-    #[cfg(target_os = "wasi")]
-    {
-        let metadata = file.metadata()?;
-        is_regular_file = metadata.is_file();
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let metadata = file.metadata().await?;
-        is_regular_file = metadata.is_file();
-    }
-
+    let is_regular_file = managed_files::is_regular_file(&*vm, fd).await;
     Ok(Some(Value::from(is_regular_file)))
 }
 
@@ -321,6 +214,8 @@ pub async fn open_0<T: Thread + 'static>(
                 ensure_not_directory(&file, &path)?;
                 #[cfg(not(target_family = "wasm"))]
                 ensure_not_directory(&file, &path).await?;
+                #[cfg(unix)]
+                let file = filedescriptor::reserve_stdio(file)?;
                 let fd = raw_file_descriptor(&file)?;
                 let vm = thread.vm()?;
                 let file_handles = vm.file_handles();
@@ -433,66 +328,19 @@ pub async fn read_bytes<T: Thread + 'static>(
         return Ok(Some(Value::Int(0)));
     }
     let mut buffer = vec![0u8; length];
-
-    let bytes_read = if fd == 0 {
-        let stdin_lock = vm.stdin();
-
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let (data, n) = tokio::task::spawn_blocking(move || {
-                let mut stdin = stdin_lock.blocking_lock();
-                let mut buf = vec![0u8; length];
-                let buf_slice =
-                    bounds::range_mut(&mut buf, 0..length, "FileInputStream.read stdin")?;
-                let n = stdin
-                    .read(buf_slice)
-                    .map_err(|error| IoException(error.to_string()))?;
-                Ok::<_, ristretto_types::Error>((buf, n))
-            })
-            .await
-            .map_err(|error| IoException(error.to_string()))??;
-            let target = bounds::range_to_mut(&mut buffer, ..n, "FileInputStream.read buffer")?;
-            let source = bounds::range_to(&data, ..n, "FileInputStream.read source")?;
-            target.copy_from_slice(source);
-            n
-        }
-
-        #[cfg(target_family = "wasm")]
-        {
-            let mut stdin = stdin_lock.lock().await;
-            let buffer_slice =
-                bounds::range_mut(&mut buffer, 0..length, "FileInputStream.read stdin")?;
-            stdin
-                .read(buffer_slice)
-                .map_err(|error| IoException(error.to_string()))?
-        }
-    } else {
-        let file_handles = vm.file_handles();
-        let mut file_handle = file_handles
-            .get_mut(&fd)
-            .await
-            .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-        let file = &mut file_handle.file;
-
+    let bytes_read = {
         #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-        {
-            let _ = file;
+        if vm.file_handles().get(&fd).await.is_some() {
             0
-        }
-
-        #[cfg(target_os = "wasi")]
-        {
-            let buffer_slice =
-                bounds::range_mut(&mut buffer, 0..length, "FileInputStream.read file")?;
-            file.read(buffer_slice)
+        } else {
+            managed_files::read(&*vm, fd, &mut buffer)
+                .await
                 .map_err(|error| IoException(error.to_string()))?
         }
 
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         {
-            let buffer_slice =
-                bounds::range_mut(&mut buffer, 0..length, "FileInputStream.read file")?;
-            file.read(buffer_slice)
+            managed_files::read(&*vm, fd, &mut buffer)
                 .await
                 .map_err(|error| IoException(error.to_string()))?
         }
@@ -527,7 +375,6 @@ pub async fn skip_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let skip_bytes = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let file_handles = vm.file_handles();
     let stream_or_descriptor = parameters.pop()?;
     let fd = match stream_or_descriptor {
         Value::Int(fd) => i64::from(fd),
@@ -549,46 +396,10 @@ pub async fn skip_0<T: Thread + 'static>(
             );
         }
     };
-    let mut file_handle = file_handles
-        .get_mut(&fd)
+
+    let skipped_bytes = managed_files::skip(&*vm, fd, skip_bytes)
         .await
-        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &mut file_handle.file;
-    let original_position: u64;
-    let current_position: u64;
-
-    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-    {
-        let _ = skip_bytes;
-        let _ = file;
-        original_position = 0;
-        current_position = 0;
-    }
-
-    #[cfg(target_os = "wasi")]
-    {
-        original_position = file
-            .stream_position()
-            .map_err(|error| IoException(error.to_string()))?;
-        current_position = file
-            .seek(SeekFrom::Current(skip_bytes))
-            .map_err(|error| IoException(error.to_string()))?;
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        original_position = file
-            .stream_position()
-            .await
-            .map_err(|error| IoException(error.to_string()))?;
-        current_position = file
-            .seek(SeekFrom::Current(skip_bytes))
-            .await
-            .map_err(|error| IoException(error.to_string()))?;
-    }
-
-    let skipped_bytes =
-        i64::try_from(i128::from(current_position) - i128::from(original_position))?;
+        .map_err(|error| IoException(error.to_string()))?;
     Ok(Some(Value::Long(skipped_bytes)))
 }
 
@@ -607,6 +418,33 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         let result = init_ids(thread, Parameters::default())?;
         assert_eq!(None, result);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_concurrent_skip_counts_only_own_bytes() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        let fd = 4100;
+        vm.file_handles()
+            .insert(fd, FileHandle::from((file, false)))
+            .await?;
+        let skip = |amount| {
+            skip_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(fd), Value::Long(amount)]),
+            )
+        };
+        let results = tokio::join!(skip(1), skip(1), skip(1));
+        for result in <[_; 3]>::from(results) {
+            assert_eq!(result?, Some(Value::Long(1)));
+        }
+        assert_eq!(
+            managed_files::seek(&*vm, fd, std::io::SeekFrom::Current(0)).await?,
+            3
+        );
+        assert_eq!(skip(-2).await?, Some(Value::Long(-2)));
         Ok(())
     }
 
@@ -682,6 +520,84 @@ mod tests {
 
         let available = available_0(thread, Parameters::new(vec![fis])).await?;
         assert_eq!(Some(Value::Int(11)), available);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    async fn create_fis_for_fd(
+        vm: &Arc<ristretto_vm::VM>,
+        thread: &Arc<ristretto_vm::Thread>,
+        fd: i32,
+    ) -> Result<(Value, Value)> {
+        let fd_class = thread.class("java/io/FileDescriptor").await?;
+        let mut descriptor = Object::new(fd_class)?;
+        descriptor.set_value("fd", Value::Int(fd))?;
+        if cfg!(target_os = "windows")
+            || vm.java_class_file_version() >= &ristretto_classfile::JAVA_11
+        {
+            descriptor.set_value("handle", Value::Long(i64::from(fd)))?;
+        }
+        let descriptor = Value::new_object(vm.garbage_collector(), Reference::Object(descriptor));
+
+        let fis_class = thread.class("java/io/FileInputStream").await?;
+        let mut fis = Object::new(fis_class)?;
+        fis.set_value("fd", descriptor.clone())?;
+        let fis = Value::new_object(vm.garbage_collector(), Reference::Object(fis));
+        Ok((fis, descriptor))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_stdio_is_regular_file_available_length_position_skip() -> Result<()> {
+        let (vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_25_VERSION,
+            b"abcdef".to_vec(),
+        )
+        .await?;
+        let (fis, descriptor) = create_fis_for_fd(&vm, &thread, 0).await?;
+
+        // Redirected stdin is not a regular file.
+        let is_regular = is_regular_file_0(
+            thread.clone(),
+            Parameters::new(vec![fis.clone(), descriptor.clone()]),
+        )
+        .await?;
+        assert_eq!(Some(Value::from(false)), is_regular);
+
+        // Available bytes for redirected stdin/stdout/stderr is 0.
+        for fd in [0, 1, 2] {
+            let (stream, _) = create_fis_for_fd(&vm, &thread, fd).await?;
+            let avail = available_0(thread.clone(), Parameters::new(vec![stream])).await?;
+            assert_eq!(Some(Value::Int(0)), avail);
+        }
+
+        // length0 on Unix returns 0 for redirected stdin; on Windows fails with non-disk error.
+        let length_res = length_0(thread.clone(), Parameters::new(vec![fis.clone()])).await;
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(Some(Value::Long(0)), length_res?);
+        #[cfg(target_os = "windows")]
+        crate::test::assert_stdio_io_exception("length0", length_res);
+
+        crate::test::assert_stdio_io_exception(
+            "position0",
+            position_0(thread.clone(), Parameters::new(vec![fis.clone()])).await,
+        );
+        crate::test::assert_stdio_io_exception(
+            "skip0",
+            skip_0(thread.clone(), Parameters::new(vec![fis, Value::Long(3)])).await,
+        );
+
+        let (stdout_fis, _) = create_fis_for_fd(&vm, &thread, 1).await?;
+        let buf = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i8; 4]));
+        crate::test::assert_stdio_io_exception(
+            "read stdout",
+            read_bytes(
+                thread,
+                Parameters::new(vec![stdout_fis, buf, Value::Int(0), Value::Int(4)]),
+            )
+            .await,
+        );
+
         Ok(())
     }
 }

@@ -35,6 +35,10 @@ use std::io::SeekFrom;
 use std::sync::Arc;
 
 fn io_status(operation: &str, error: &std::io::Error) -> Result<i64> {
+    #[cfg(windows)]
+    if error.kind() == std::io::ErrorKind::Interrupted {
+        return Ok(-3);
+    }
     #[cfg(target_family = "unix")]
     match error.kind() {
         std::io::ErrorKind::WouldBlock => return Ok(-2),
@@ -56,6 +60,28 @@ pub fn can_transfer_to_from_overlapped_map_0<T: Thread + 'static>(
     Ok(Some(Value::Int(0))) // false
 }
 
+pub(super) async fn force_channel<T: Thread, V: VM>(
+    thread: &T,
+    vm: &V,
+    fd: i64,
+    metadata: bool,
+) -> Result<Option<Value>> {
+    let force = async {
+        if metadata {
+            managed_files::sync_all(vm, fd).await
+        } else {
+            managed_files::sync_data(vm, fd).await
+        }
+    };
+    match super::channel_io(thread, fd, force).await {
+        Ok(()) => Ok(Some(Value::Int(0))),
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+            Ok(Some(Value::Int(super::IOS_INTERRUPTED)))
+        }
+        Err(error) => Err(JavaError::IoException(format!("force0: {error}")).into()),
+    }
+}
+
 async fn close_internal<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -70,7 +96,7 @@ async fn close_internal<T: Thread + 'static>(
     mark_closed(vm.as_ref(), fd);
     managed_files::close(vm.file_handles(), fd).await;
     #[cfg(target_family = "unix")]
-    {
+    if fd > 2 {
         #[expect(clippy::cast_possible_truncation)]
         let _ = super::posix::close_descriptor(&*vm, fd as i32)?;
     }
@@ -83,6 +109,7 @@ async fn close_internal<T: Thread + 'static>(
         #[expect(clippy::cast_possible_truncation)]
         vm.socket_handles().remove(&(fd as i32)).await;
     }
+    managed_files::stdio::check_close(&*vm, fd)?;
     Ok(None)
 }
 
@@ -124,9 +151,12 @@ pub async fn close_int_fd<T: Thread + 'static>(
         regions.detach_fd(i64::from(fd));
     }
     managed_files::close(vm.file_handles(), i64::from(fd)).await;
-    let _ = super::posix::close_descriptor(&*vm, fd)?;
+    if fd > 2 {
+        let _ = super::posix::close_descriptor(&*vm, fd)?;
+    }
     #[cfg(not(target_family = "wasm"))]
     vm.socket_handles().remove(&fd).await;
+    managed_files::stdio::check_close(&*vm, i64::from(fd))?;
     Ok(None)
 }
 
@@ -148,10 +178,9 @@ pub async fn dup_0<T: Thread + 'static>(
         return Ok(None);
     }
 
-    let new_fd =
-        managed_files::try_clone(vm.file_handles(), vm.resource_manager(), i64::from(src_fd))
-            .await
-            .map_err(|e| JavaError::IoException(format!("dup0: {e}")))?;
+    let new_fd = managed_files::try_clone(&*vm, i64::from(src_fd))
+        .await
+        .map_err(|e| JavaError::IoException(format!("dup0: {e}")))?;
 
     let new_fd_int = i32::try_from(new_fd)
         .map_err(|_| InternalError("dup0: new fd out of i32 range".to_string()))?;
@@ -179,7 +208,6 @@ pub async fn force_0<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
-    let file_handles = vm.file_handles();
     if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) {
         for (address, region) in regions.writable_entries_for_fd(fd) {
             #[cfg(not(target_family = "wasm"))]
@@ -190,16 +218,7 @@ pub async fn force_0<T: Thread + 'static>(
             let _ = regions.write_back(address, &bytes, region.position).await;
         }
     }
-    if meta_data {
-        managed_files::sync_all(file_handles, fd)
-            .await
-            .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
-    } else {
-        managed_files::sync_data(file_handles, fd)
-            .await
-            .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
-    }
-    Ok(Some(Value::Int(0)))
+    force_channel(&*thread, &*vm, fd, meta_data).await
 }
 
 #[cfg(target_os = "linux")]
@@ -215,7 +234,6 @@ pub async fn force_0_linux<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
-    let file_handles = vm.file_handles();
     if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) {
         for (address, region) in regions.writable_entries_for_fd(fd) {
             #[cfg(not(target_family = "wasm"))]
@@ -226,19 +244,10 @@ pub async fn force_0_linux<T: Thread + 'static>(
             let _ = regions.write_back(address, &bytes, region.position).await;
         }
     }
-    if meta_data {
-        managed_files::sync_all(file_handles, fd)
-            .await
-            .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
-    } else {
-        managed_files::sync_data(file_handles, fd)
-            .await
-            .map_err(|e| JavaError::IoException(format!("force0: {e}")))?;
-    }
-    Ok(Some(Value::Int(0)))
+    force_channel(&*thread, &*vm, fd, meta_data).await
 }
 
-#[cfg(target_family = "unix")]
+#[cfg(not(target_os = "windows"))]
 #[intrinsic_method("sun/nio/ch/FileDispatcherImpl.init()V", LessThanOrEqual(JAVA_17))]
 pub fn init<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -247,7 +256,7 @@ pub fn init<T: Thread + 'static>(
     Ok(None)
 }
 
-#[cfg(any(target_os = "linux", target_os = "wasi"))]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method("sun/nio/ch/FileDispatcherImpl.init0()V", GreaterThanOrEqual(JAVA_21))]
 pub fn init_0<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -255,6 +264,18 @@ pub fn init_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     Ok(None)
 }
+
+// FileChannelImpl registers the range before calling lock0, then calls
+// release0 *before* signalling waiting threads on close. Track pending stdio
+// lock loops so release0 cancels them and prevents a late acquisition from
+// outliving close on Unix or failing UnlockFileEx on Windows.
+#[cfg(any(unix, windows))]
+type PendingLockMap =
+    std::collections::HashMap<(i64, u64, u64), Vec<Arc<std::sync::atomic::AtomicBool>>>;
+
+#[cfg(any(unix, windows))]
+#[derive(Default)]
+struct PendingStdioLocks(parking_lot::Mutex<PendingLockMap>);
 
 async fn lock_internal<T: Thread + 'static>(
     thread: Arc<T>,
@@ -271,18 +292,81 @@ async fn lock_internal<T: Thread + 'static>(
     let _ = (pos, size);
 
     #[cfg(any(target_family = "unix", target_os = "windows"))]
-    let value = managed_files::lock_range(
-        vm.file_handles(),
-        fd,
-        u64::try_from(pos).map_err(|_| InternalError("lock0: negative position".to_string()))?,
-        u64::try_from(size).map_err(|_| InternalError("lock0: negative size".to_string()))?,
-        shared,
-        blocking,
-    )
-    .await
-    .map_err(|e| JavaError::IoException(format!("lock0: {e}")))?;
+    let value = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let position = u64::try_from(pos)
+            .map_err(|_| InternalError("lock0: negative position".to_string()))?;
+        let length =
+            u64::try_from(size).map_err(|_| InternalError("lock0: negative size".to_string()))?;
+        // Neither blocking F_SETLKW nor LockFileEx observes VM signals.
+        // Retry nonblocking requests so close cannot leave a lock behind.
+        let interruptible = blocking && (0..=2).contains(&fd);
+        let pending = if interruptible {
+            let pending = vm
+                .resource_manager()
+                .get_or_init(PendingStdioLocks::default)?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            pending
+                .0
+                .lock()
+                .entry((fd, position, length))
+                .or_default()
+                .push(cancelled.clone());
+            Some((pending, cancelled))
+        } else {
+            None
+        };
+        let result = async {
+            loop {
+                if interruptible
+                    && (pending
+                        .as_ref()
+                        .is_some_and(|(_, cancelled)| cancelled.load(Ordering::Acquire))
+                        || super::nativethread::take_signal(&*thread)?)
+                {
+                    break Ok::<_, ristretto_types::Error>(2); // FileDispatcher.INTERRUPTED
+                }
+                let result = managed_files::lock_range(
+                    &*vm,
+                    fd,
+                    position,
+                    length,
+                    shared,
+                    blocking && !interruptible,
+                )
+                .await
+                .map_err(|e| JavaError::IoException(format!("lock0: {e}")))?;
+                if result != -1 || !interruptible {
+                    break Ok(result);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        .await;
+        if let Some((pending, cancelled)) = pending {
+            {
+                let mut map = pending.0.lock();
+                if let Some(entries) = map.get_mut(&(fd, position, length)) {
+                    entries.retain(|entry| !Arc::ptr_eq(entry, &cancelled));
+                    if entries.is_empty() {
+                        map.remove(&(fd, position, length));
+                    }
+                }
+            }
+            if cancelled.load(Ordering::Acquire) {
+                if matches!(result, Ok(0)) {
+                    managed_files::unlock_range(&*vm, fd, position, length)
+                        .await
+                        .map_err(|e| JavaError::IoException(format!("release0: {e}")))?;
+                }
+                return Ok(Some(Value::Int(2)));
+            }
+        }
+        result?
+    };
     #[cfg(not(any(target_family = "unix", target_os = "windows")))]
-    let value = managed_files::lock(vm.file_handles(), fd, shared, blocking)
+    let value = managed_files::lock(&*vm, fd, shared, blocking)
         .await
         .map_err(|e| JavaError::IoException(format!("lock0: {e}")))?;
 
@@ -352,7 +436,7 @@ async fn pread_internal<T: Thread + 'static>(
     let offset = u64::try_from(position)
         .map_err(|_| InternalError("pread0: negative position".to_string()))?;
     let mut buf = vec![0u8; count];
-    let n = managed_files::read_at(vm.file_handles(), fd, &mut buf, offset)
+    let n = managed_files::read_at(&*vm, fd, &mut buf, offset)
         .await
         .map_err(|e| JavaError::IoException(format!("pread0: {e}")))?;
 
@@ -406,7 +490,7 @@ async fn pwrite_internal<T: Thread + 'static>(
     let data = vm.native_memory().read_bytes(address, count);
     let offset = u64::try_from(position)
         .map_err(|_| InternalError("pwrite0: negative position".to_string()))?;
-    let n = managed_files::write_at(vm.file_handles(), fd, &data, offset)
+    let n = managed_files::write_at(&*vm, fd, &data, offset)
         .await
         .map_err(|e| JavaError::IoException(format!("pwrite0: {e}")))?;
 
@@ -460,7 +544,7 @@ async fn read_internal<T: Thread + 'static>(
     let count = usize::try_from(count)?;
     let mut buf = vec![0u8; count];
 
-    match managed_files::read(vm.file_handles(), fd, &mut buf).await {
+    match super::channel_io(&*thread, fd, managed_files::read(&*vm, fd, &mut buf)).await {
         Ok(n) => {
             if n > 0 {
                 let bytes = bounds::range_to(&buf, ..n, "read0")?;
@@ -525,7 +609,6 @@ async fn readv_internal<T: Thread + 'static>(
     }
 
     let native_memory = vm.native_memory();
-    let file_handles = vm.file_handles();
 
     let entries = super::iovec::parse_iovecs(native_memory, address, count)?;
     let mut chunks = Vec::with_capacity(entries.len());
@@ -541,15 +624,16 @@ async fn readv_internal<T: Thread + 'static>(
         return Ok(Some(Value::Long(0)));
     }
 
-    let (n, returned_chunks) = match managed_files::readv(file_handles, fd, chunks).await {
-        Ok(result) => result,
-        Err(error) => {
-            return Ok(Some(Value::Long(io_status(
-                "FileDispatcherImpl.readv0",
-                &error,
-            )?)));
-        }
-    };
+    let (n, returned_chunks) =
+        match super::channel_io(&*thread, fd, managed_files::readv(&*vm, fd, chunks)).await {
+            Ok(result) => result,
+            Err(error) => {
+                return Ok(Some(Value::Long(io_status(
+                    "FileDispatcherImpl.readv0",
+                    &error,
+                )?)));
+            }
+        };
 
     if n == 0 {
         return Ok(Some(Value::Long(-1)));
@@ -606,17 +690,26 @@ async fn release_internal<T: Thread + 'static>(
     #[cfg(not(any(target_family = "unix", target_os = "windows")))]
     let _ = (pos, size);
 
-    #[cfg(any(target_family = "unix", target_os = "windows"))]
-    managed_files::unlock_range(
-        vm.file_handles(),
-        fd,
-        u64::try_from(pos).map_err(|_| InternalError("release0: negative position".to_string()))?,
-        u64::try_from(size).map_err(|_| InternalError("release0: negative size".to_string()))?,
-    )
-    .await
-    .map_err(|e| JavaError::IoException(format!("release0: {e}")))?;
+    #[cfg(any(unix, windows))]
+    {
+        let position = u64::try_from(pos)
+            .map_err(|_| InternalError("release0: negative position".to_string()))?;
+        let length = u64::try_from(size)
+            .map_err(|_| InternalError("release0: negative size".to_string()))?;
+        if let Some(pending) = vm.resource_manager().get::<PendingStdioLocks>()
+            && let Some(entries) = pending.0.lock().remove(&(fd, position, length))
+        {
+            for entry in entries {
+                entry.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(None);
+        }
+        managed_files::unlock_range(&*vm, fd, position, length)
+            .await
+            .map_err(|e| JavaError::IoException(format!("release0: {e}")))?;
+    }
     #[cfg(not(any(target_family = "unix", target_os = "windows")))]
-    managed_files::unlock(vm.file_handles(), fd)
+    managed_files::unlock(&*vm, fd)
         .await
         .map_err(|e| JavaError::IoException(format!("release0: {e}")))?;
 
@@ -657,13 +750,13 @@ async fn seek_internal<T: Thread + 'static>(
 
     let result = if pos == -1 {
         // Return current position
-        managed_files::seek(vm.file_handles(), fd, SeekFrom::Current(0))
+        managed_files::seek(&*vm, fd, SeekFrom::Current(0))
             .await
             .map_err(|e| JavaError::IoException(format!("seek0: {e}")))?
     } else {
         let offset = u64::try_from(pos)
             .map_err(|_| InternalError("seek0: negative position".to_string()))?;
-        managed_files::seek(vm.file_handles(), fd, SeekFrom::Start(offset))
+        managed_files::seek(&*vm, fd, SeekFrom::Start(offset))
             .await
             .map_err(|e| JavaError::IoException(format!("seek0: {e}")))?
     };
@@ -712,10 +805,9 @@ async fn size_internal<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
-    let size = managed_files::metadata(vm.file_handles(), fd)
+    let size = managed_files::size(&*vm, fd)
         .await
-        .map_err(|e| JavaError::IoException(format!("size0: {e}")))?
-        .len();
+        .map_err(|e| JavaError::IoException(format!("size0: {e}")))?;
     Ok(Some(Value::Long(i64::try_from(size)?)))
 }
 
@@ -746,12 +838,26 @@ pub async fn size_0_windows<T: Thread + 'static>(
     "sun/nio/ch/FileDispatcherImpl.transferTo0(Ljava/io/FileDescriptor;JJLjava/io/FileDescriptor;Z)J",
     GreaterThanOrEqual(JAVA_21)
 )]
-pub fn transfer_to_0<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn transfer_to_0<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    // Return IOStatus.UNSUPPORTED_CASE (-6) or IOStatus.UNSUPPORTED (-4)
-    Ok(Some(Value::Long(-4)))
+    if parameters.is_empty() {
+        return Ok(Some(Value::Long(-4)));
+    }
+    let _append = parameters.pop_bool()?;
+    // JDK 21 disables direct transfers to *all* files after one unsupported
+    // file target. On Unix managed files already carry O_APPEND, so use the
+    // same direct path as JDK 17. Keep Java's append-aware fallback elsewhere.
+    let destination = parameters.pop()?;
+    let vm = thread.vm()?;
+    let fd = file_descriptor_from_java_object(&vm, &destination)?;
+    let direct_files = cfg!(unix) && vm.java_class_file_version() == &JAVA_21;
+    if !direct_files && (!matches!(fd, 1 | 2) || vm.file_handles().get(&fd).await.is_some()) {
+        return Ok(Some(Value::Long(-6)));
+    }
+    parameters.push(destination);
+    super::filechannelimpl::transfer_to_0(thread, parameters).await
 }
 
 async fn truncate_internal<T: Thread + 'static>(
@@ -764,7 +870,7 @@ async fn truncate_internal<T: Thread + 'static>(
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
     let size =
         u64::try_from(size).map_err(|_| InternalError("truncate0: negative size".to_string()))?;
-    managed_files::set_len(vm.file_handles(), fd, size)
+    managed_files::set_len(&*vm, fd, size)
         .await
         .map_err(|e| JavaError::IoException(format!("truncate0: {e}")))?;
     Ok(Some(Value::Int(0)))
@@ -793,7 +899,7 @@ pub async fn truncate_0_windows<T: Thread + 'static>(
     truncate_internal(thread, parameters).await
 }
 
-#[cfg(target_family = "unix")]
+#[cfg(not(target_os = "windows"))]
 #[intrinsic_method(
     "sun/nio/ch/FileDispatcherImpl.write0(Ljava/io/FileDescriptor;JI)I",
     LessThanOrEqual(JAVA_17)
@@ -808,6 +914,7 @@ pub async fn write_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
+    #[cfg(target_family = "unix")]
     if let Ok(socket_fd) = i32::try_from(fd)
         && vm.socket_handles().get(&socket_fd).await.is_some()
     {
@@ -819,9 +926,11 @@ pub async fn write_0<T: Thread + 'static>(
     }
 
     let count = usize::try_from(count)?;
-    let data = vm.native_memory().read_bytes(address, count);
+    let data = vm
+        .native_memory()
+        .read_bytes(address, super::write_size(fd, count));
 
-    match managed_files::write(vm.file_handles(), fd, &data).await {
+    match super::channel_io(&*thread, fd, managed_files::write(&*vm, fd, &data)).await {
         Ok(n) => Ok(Some(Value::Int(i32::try_from(n)?))),
         Err(error) => Ok(Some(Value::Int(i32::try_from(io_status(
             "FileDispatcherImpl.write0",
@@ -830,7 +939,7 @@ pub async fn write_0<T: Thread + 'static>(
     }
 }
 
-#[cfg(target_family = "unix")]
+#[cfg(not(target_os = "windows"))]
 #[intrinsic_method(
     "sun/nio/ch/FileDispatcherImpl.writev0(Ljava/io/FileDescriptor;JI)J",
     LessThanOrEqual(JAVA_17)
@@ -845,6 +954,7 @@ pub async fn writev_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
+    #[cfg(target_family = "unix")]
     if let Ok(socket_fd) = i32::try_from(fd)
         && vm.socket_handles().get(&socket_fd).await.is_some()
     {
@@ -856,8 +966,9 @@ pub async fn writev_0<T: Thread + 'static>(
     }
 
     let native_memory = vm.native_memory();
-    let file_handles = vm.file_handles();
-    let chunks: Vec<_> = super::iovec::parse_iovecs(native_memory, address, count)?
+    let mut entries = super::iovec::parse_iovecs(native_memory, address, count)?;
+    super::limit_write_iovecs(fd, &mut entries);
+    let chunks: Vec<_> = entries
         .into_iter()
         .filter(|(_, len)| *len != 0)
         .map(|(base, len)| native_memory.read_bytes(base, len))
@@ -867,7 +978,7 @@ pub async fn writev_0<T: Thread + 'static>(
         return Ok(Some(Value::Long(0)));
     }
 
-    let n = match managed_files::writev(file_handles, fd, chunks).await {
+    let n = match super::channel_io(&*thread, fd, managed_files::writev(&*vm, fd, chunks)).await {
         Ok(n) => n,
         Err(error) => {
             return Ok(Some(Value::Long(io_status(
@@ -905,14 +1016,9 @@ pub async fn available0<T: Thread + 'static>(
     let fd_value = parameters.pop_reference()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &Value::from(fd_value))?;
-    let metadata = managed_files::metadata(vm.file_handles(), fd)
+    let result = managed_files::available(&*vm, fd)
         .await
         .map_err(|e| JavaError::IoException(format!("available0: {e}")))?;
-    let pos = managed_files::seek(vm.file_handles(), fd, SeekFrom::Current(0))
-        .await
-        .map_err(|e| JavaError::IoException(format!("available0: {e}")))?;
-    let remaining = metadata.len().saturating_sub(pos);
-    let result = i32::try_from(remaining).unwrap_or(i32::MAX);
     Ok(Some(Value::Int(result)))
 }
 
@@ -928,6 +1034,7 @@ pub async fn close_by_handle<T: Thread + 'static>(
     managed_files::close(vm.file_handles(), handle).await;
     #[expect(clippy::cast_possible_truncation)]
     vm.socket_handles().remove(&(handle as i32)).await;
+    managed_files::stdio::check_close(&*vm, handle)?;
     Ok(None)
 }
 
@@ -939,7 +1046,7 @@ pub async fn duplicate_handle<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let handle = parameters.pop_long()?;
     let vm = thread.vm()?;
-    let duplicate = managed_files::try_clone(vm.file_handles(), vm.resource_manager(), handle)
+    let duplicate = managed_files::try_clone(&*vm, handle)
         .await
         .map_err(|error| JavaError::IoException(format!("duplicateHandle: {error}")))?;
     Ok(Some(Value::Long(duplicate)))
@@ -957,10 +1064,9 @@ pub async fn is_other0<T: Thread + 'static>(
     let fd_value = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
-    let metadata = managed_files::metadata(vm.file_handles(), fd)
+    let is_other = managed_files::is_other(&*vm, fd)
         .await
         .map_err(|e| JavaError::IoException(format!("isOther0: {e}")))?;
-    let is_other = !metadata.is_file() && !metadata.is_dir() && !metadata.is_symlink();
     Ok(Some(Value::Int(i32::from(is_other))))
 }
 
@@ -1000,10 +1106,7 @@ pub async fn map0<T: Thread + 'static>(
 #[cfg(target_os = "windows")]
 #[expect(unsafe_code)]
 async fn path_for_fd(
-    file_handles: &ristretto_types::handles::HandleManager<
-        i64,
-        ristretto_types::handles::FileHandle,
-    >,
+    file_handles: &ristretto_types::handles::FileHandleManager,
     fd: i64,
 ) -> Option<String> {
     use std::os::windows::io::AsRawHandle;
@@ -1063,6 +1166,22 @@ pub fn set_direct0<T: Thread + 'static>(
 )]
 pub async fn transfer_from0<T: Thread + 'static>(
     thread: Arc<T>,
+    parameters: Parameters,
+) -> Result<Option<Value>> {
+    transfer_from0_inner(thread, parameters).await
+}
+
+#[cfg(all(test, unix, not(target_os = "linux")))]
+pub async fn transfer_from0<T: Thread + 'static>(
+    thread: Arc<T>,
+    parameters: Parameters,
+) -> Result<Option<Value>> {
+    transfer_from0_inner(thread, parameters).await
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+async fn transfer_from0_inner<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let append = parameters.pop_bool()?;
@@ -1077,34 +1196,85 @@ pub async fn transfer_from0<T: Thread + 'static>(
     if count <= 0 {
         return Ok(Some(Value::Long(0)));
     }
-    let count_usize = usize::try_from(count)
-        .map_err(|_| InternalError("transferFrom0: count too large".to_string()))?;
-    let file_handles = vm.file_handles();
-    let mut buf = vec![0u8; count_usize];
-    let n = managed_files::read(file_handles, src_fd, &mut buf)
-        .await
-        .map_err(|e| JavaError::IoException(format!("transferFrom0: {e}")))?;
-    if n == 0 {
-        // IOStatus.EOF
-        return Ok(Some(Value::Long(-1)));
-    }
-    let written = if append {
-        managed_files::seek(file_handles, dst_fd, SeekFrom::End(0))
-            .await
-            .map_err(|e| JavaError::IoException(format!("transferFrom0: {e}")))?;
-        let bytes = bounds::range_to(&buf, ..n, "transferFrom0")?;
-        managed_files::write(file_handles, dst_fd, bytes)
-            .await
-            .map_err(|e| JavaError::IoException(format!("transferFrom0: {e}")))?
+    let offset = if append {
+        None
     } else {
-        let offset = u64::try_from(position)
-            .map_err(|_| InternalError("transferFrom0: negative position".to_string()))?;
-        let bytes = bounds::range_to(&buf, ..n, "transferFrom0")?;
-        managed_files::write_at(file_handles, dst_fd, bytes, offset)
-            .await
-            .map_err(|e| JavaError::IoException(format!("transferFrom0: {e}")))?
+        Some(
+            u64::try_from(position)
+                .map_err(|_| InternalError("transferFrom0: negative position".to_string()))?,
+        )
     };
-    Ok(Some(Value::Long(i64::try_from(written)?)))
+    let mut buf = super::transfer_buffer(count)?;
+    let result = if managed_files::is_regular_file(&*vm, src_fd).await {
+        let channel_fd = if (0..=2).contains(&src_fd) {
+            src_fd
+        } else {
+            dst_fd
+        };
+        super::channel_io(
+            &*thread,
+            channel_fd,
+            managed_files::transfer_regular(&*vm, src_fd, dst_fd, buf, offset),
+        )
+        .await
+    } else {
+        // An opaque reader has no seek operation. Reserve its bytes until
+        // the positional write reports how many of them actually arrived.
+        let input = if src_fd == 0 && vm.is_stdin_redirected() {
+            Some(
+                vm.resource_manager()
+                    .get_or_init(super::interruptible::InputWorker::default)?,
+            )
+        } else {
+            None
+        };
+        let transfer = async {
+            let mut pending = if let Some(input) = &input {
+                Some(super::channel_io(&*thread, src_fd, input.fill(vm.stdin(), buf.len())).await?)
+            } else {
+                None
+            };
+            let bytes = if let Some(input) = pending.as_mut() {
+                input.bytes(buf.len())?
+            } else {
+                let n = super::channel_io(
+                    &*thread,
+                    src_fd,
+                    managed_files::read(&*vm, src_fd, &mut buf),
+                )
+                .await?;
+                buf.get(..n)
+                    .ok_or_else(|| std::io::Error::other("invalid transfer count"))?
+            };
+            if bytes.is_empty() {
+                return Ok(0);
+            }
+            let pos = match offset {
+                Some(pos) => pos,
+                None => managed_files::size(&*vm, dst_fd).await?,
+            };
+            let written = super::channel_io(
+                &*thread,
+                dst_fd,
+                managed_files::write_at(&*vm, dst_fd, bytes, pos),
+            )
+            .await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            if let Some(mut pending) = pending {
+                pending.consume(written);
+            }
+            Ok(written)
+        };
+        transfer.await
+    };
+    let status = match result {
+        Ok(0) => -1, // IOStatus.EOF
+        Ok(n) => i64::try_from(n)?,
+        Err(error) => io_status("transferFrom0", &error)?,
+    };
+    Ok(Some(Value::Long(status)))
 }
 
 #[cfg(target_os = "windows")]
@@ -1141,17 +1311,20 @@ pub async fn write0<T: Thread + 'static>(
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
     let count = usize::try_from(count)?;
-    let data = vm.native_memory().read_bytes(address, count);
+    let data = vm
+        .native_memory()
+        .read_bytes(address, super::write_size(fd, count));
 
     if append {
-        let _ = managed_files::seek(vm.file_handles(), fd, SeekFrom::End(0)).await;
+        let _ = managed_files::seek(&*vm, fd, SeekFrom::End(0)).await;
     }
 
-    match managed_files::write(vm.file_handles(), fd, &data).await {
+    match super::channel_io(&*thread, fd, managed_files::write(&*vm, fd, &data)).await {
         Ok(n) => Ok(Some(Value::Int(i32::try_from(n)?))),
-        Err(error) => {
-            Err(JavaError::IoException(format!("FileDispatcherImpl.write0: {error}")).into())
-        }
+        Err(error) => Ok(Some(Value::Int(i32::try_from(io_status(
+            "FileDispatcherImpl.write0",
+            &error,
+        )?)?))),
     }
 }
 
@@ -1172,37 +1345,33 @@ pub async fn writev0<T: Thread + 'static>(
     let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
     let native_memory = vm.native_memory();
-    let file_handles = vm.file_handles();
-    let mut chunks = Vec::new();
-
-    for i in 0..count {
-        let iov_offset = i64::from(i) * 16;
-        let iov_base = native_memory
-            .read_i64(address + iov_offset)
-            .ok_or_else(|| InternalError("writev0: bad iov_base".to_string()))?;
-        let iov_len = native_memory
-            .read_i64(address + iov_offset + 8)
-            .ok_or_else(|| InternalError("writev0: bad iov_len".to_string()))?;
-        let len = usize::try_from(iov_len)?;
-        if len > 0 {
-            chunks.push(native_memory.read_bytes(iov_base, len));
-        }
-    }
+    let mut entries = super::iovec::parse_iovecs(native_memory, address, count)?;
+    super::limit_write_iovecs(fd, &mut entries);
+    let chunks: Vec<_> = entries
+        .into_iter()
+        .filter(|(_, len)| *len != 0)
+        .map(|(base, len)| native_memory.read_bytes(base, len))
+        .collect();
 
     if chunks.is_empty() {
         return Ok(Some(Value::Long(0)));
     }
 
     if append {
-        let _ = managed_files::seek(file_handles, fd, SeekFrom::End(0)).await;
+        let _ = managed_files::seek(&*vm, fd, SeekFrom::End(0)).await;
     }
 
-    let n = managed_files::writev(file_handles, fd, chunks)
-        .await
-        .map_err(|e| JavaError::IoException(format!("writev0: {e}")))?;
-
-    Ok(Some(Value::Long(i64::try_from(n)?)))
+    match super::channel_io(&*thread, fd, managed_files::writev(&*vm, fd, chunks)).await {
+        Ok(n) => Ok(Some(Value::Long(i64::try_from(n)?))),
+        Err(error) => Ok(Some(Value::Long(io_status(
+            "FileDispatcherImpl.writev0",
+            &error,
+        )?))),
+    }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod stdio_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1439,7 +1608,7 @@ mod tests {
     #[tokio::test]
     async fn test_transfer_to_0() {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = transfer_to_0(thread, Parameters::default()).unwrap();
+        let result = transfer_to_0(thread, Parameters::default()).await.unwrap();
         assert_eq!(result, Some(Value::Long(-4)));
     }
 
@@ -1648,5 +1817,330 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) async fn make_stdio_fd<T: Thread + 'static>(
+        thread: &Arc<T>,
+        fd: i32,
+    ) -> Result<Value> {
+        use ristretto_classloader::{Object, Reference};
+
+        let vm = thread.vm()?;
+        let class = thread.class("java/io/FileDescriptor").await?;
+        let mut object = Object::new(class)?;
+        object.set_value("fd", Value::Int(fd))?;
+        object.set_value("handle", Value::Long(i64::from(fd)))?;
+        Ok(Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(object),
+        ))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_stdio_query_and_read_intrinsics_redirected_java17() -> Result<()> {
+        let (vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_17_VERSION,
+            b"abcDEF".to_vec(),
+        )
+        .await?;
+
+        let stdin_fd = make_stdio_fd(&thread, 0).await?;
+        let stdout_fd = make_stdio_fd(&thread, 1).await?;
+        let stderr_fd = make_stdio_fd(&thread, 2).await?;
+
+        for fd in [&stdin_fd, &stdout_fd, &stderr_fd] {
+            for meta in [0, 1] {
+                #[cfg(not(target_os = "linux"))]
+                let res = force_0(
+                    thread.clone(),
+                    Parameters::new(vec![fd.clone(), Value::Int(meta)]),
+                )
+                .await?;
+                #[cfg(target_os = "linux")]
+                let res = force_0_linux(
+                    thread.clone(),
+                    Parameters::new(vec![fd.clone(), Value::Int(meta)]),
+                )
+                .await?;
+                assert_eq!(Some(Value::Int(0)), res);
+            }
+        }
+
+        let size_res = size_0(thread.clone(), Parameters::new(vec![stdin_fd.clone()])).await;
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(Some(Value::Long(0)), size_res?);
+        #[cfg(target_os = "windows")]
+        crate::test::assert_stdio_io_exception("size_0", size_res);
+
+        let read_addr = vm.native_memory().allocate(3).expect("read buf");
+        let n = read_0(
+            thread.clone(),
+            Parameters::new(vec![
+                stdin_fd.clone(),
+                Value::Long(read_addr),
+                Value::Int(3),
+            ]),
+        )
+        .await?;
+        assert_eq!(Some(Value::Int(3)), n);
+        assert_eq!(vm.native_memory().read_bytes(read_addr, 3), b"abc");
+
+        let v1 = vm.native_memory().allocate(1).expect("v1");
+        let v2 = vm.native_memory().allocate(2).expect("v2");
+        let mut iov_bytes = Vec::new();
+        for word in [usize::try_from(v1)?, 1usize, usize::try_from(v2)?, 2usize] {
+            iov_bytes.extend_from_slice(&word.to_ne_bytes());
+        }
+        let iov_addr = vm
+            .native_memory()
+            .allocate(iov_bytes.len())
+            .expect("iov table");
+        vm.native_memory().write_bytes(iov_addr, &iov_bytes);
+        let nv = readv_0(
+            thread,
+            Parameters::new(vec![stdin_fd, Value::Long(iov_addr), Value::Int(2)]),
+        )
+        .await?;
+        assert_eq!(Some(Value::Long(3)), nv);
+        assert_eq!(vm.native_memory().read_bytes(v1, 1), b"D");
+        assert_eq!(vm.native_memory().read_bytes(v2, 2), b"EF");
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_stdio_write_intrinsics_redirected_java17() -> Result<()> {
+        let (vm, thread, (stdout_buf, stderr_buf)) =
+            crate::test::version_thread_with_stdio(ristretto_classloader::JAVA_17_VERSION, vec![])
+                .await?;
+
+        let stdout_fd = make_stdio_fd(&thread, 1).await?;
+        let stderr_fd = make_stdio_fd(&thread, 2).await?;
+        let out_addr = vm.native_memory().allocate(2).expect("out buf");
+        vm.native_memory().write_bytes(out_addr, b"hi");
+        let err_addr = vm.native_memory().allocate(2).expect("err buf");
+        vm.native_memory().write_bytes(err_addr, b"er");
+
+        #[cfg(target_family = "unix")]
+        {
+            assert_eq!(
+                Some(Value::Int(2)),
+                write_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        stdout_fd.clone(),
+                        Value::Long(out_addr),
+                        Value::Int(2),
+                    ]),
+                )
+                .await?
+            );
+            assert_eq!(
+                Some(Value::Int(2)),
+                write_0(
+                    thread.clone(),
+                    Parameters::new(vec![stderr_fd, Value::Long(err_addr), Value::Int(2)]),
+                )
+                .await?
+            );
+
+            let w1 = vm.native_memory().allocate(1).expect("w1");
+            let w2 = vm.native_memory().allocate(1).expect("w2");
+            vm.native_memory().write_bytes(w1, b"!");
+            vm.native_memory().write_bytes(w2, b"?");
+            let mut wiov_bytes = Vec::new();
+            for word in [usize::try_from(w1)?, 1usize, usize::try_from(w2)?, 1usize] {
+                wiov_bytes.extend_from_slice(&word.to_ne_bytes());
+            }
+            let wiov_addr = vm
+                .native_memory()
+                .allocate(wiov_bytes.len())
+                .expect("wiov table");
+            vm.native_memory().write_bytes(wiov_addr, &wiov_bytes);
+            assert_eq!(
+                Some(Value::Long(2)),
+                writev_0(
+                    thread,
+                    Parameters::new(vec![stdout_fd, Value::Long(wiov_addr), Value::Int(2)]),
+                )
+                .await?
+            );
+            assert_eq!(*stdout_buf.lock().await, b"hi!?");
+            assert_eq!(*stderr_buf.lock().await, b"er");
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(
+                Some(Value::Int(2)),
+                write0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        stdout_fd,
+                        Value::Long(out_addr),
+                        Value::Int(2),
+                        Value::from(false),
+                    ]),
+                )
+                .await?
+            );
+            assert_eq!(
+                Some(Value::Int(2)),
+                write0(
+                    thread,
+                    Parameters::new(vec![
+                        stderr_fd,
+                        Value::Long(err_addr),
+                        Value::Int(2),
+                        Value::from(false),
+                    ]),
+                )
+                .await?
+            );
+            assert_eq!(*stdout_buf.lock().await, b"hi");
+            assert_eq!(*stderr_buf.lock().await, b"er");
+        }
+
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_stdio_unsupported_intrinsics_redirected_java17() -> Result<()> {
+        let (vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_17_VERSION,
+            b"abc".to_vec(),
+        )
+        .await?;
+
+        let stdin_fd = make_stdio_fd(&thread, 0).await?;
+        let stdout_fd = make_stdio_fd(&thread, 1).await?;
+        let buf_addr = vm.native_memory().allocate(3).expect("buf");
+        vm.native_memory().write_bytes(buf_addr, b"hi!");
+
+        let lock_params = Parameters::new(vec![
+            stdout_fd.clone(),
+            Value::Int(0),
+            Value::Long(0),
+            Value::Long(10),
+            Value::Int(0),
+        ]);
+        crate::test::assert_stdio_io_exception("lock_0", lock_0(thread.clone(), lock_params).await);
+        let rel_params = Parameters::new(vec![stdout_fd.clone(), Value::Long(0), Value::Long(10)]);
+        crate::test::assert_stdio_io_exception(
+            "release_0",
+            release_0(thread.clone(), rel_params).await,
+        );
+        let pread_params = Parameters::new(vec![
+            stdin_fd.clone(),
+            Value::Long(buf_addr),
+            Value::Int(3),
+            Value::Long(0),
+        ]);
+        crate::test::assert_stdio_io_exception(
+            "pread_0",
+            pread_0(thread.clone(), pread_params).await,
+        );
+        let pwrite_params = Parameters::new(vec![
+            stdout_fd.clone(),
+            Value::Long(buf_addr),
+            Value::Int(2),
+            Value::Long(0),
+        ]);
+        crate::test::assert_stdio_io_exception(
+            "pwrite_0",
+            pwrite_0(thread.clone(), pwrite_params).await,
+        );
+        let seek_params = Parameters::new(vec![stdin_fd.clone(), Value::Long(-1)]);
+        crate::test::assert_stdio_io_exception("seek_0", seek_0(thread.clone(), seek_params).await);
+        let trunc_params = Parameters::new(vec![stdout_fd.clone(), Value::Long(0)]);
+        crate::test::assert_stdio_io_exception(
+            "truncate_0",
+            truncate_0(thread.clone(), trunc_params).await,
+        );
+
+        #[cfg(target_family = "unix")]
+        {
+            let dst_fd = make_stdio_fd(&thread, -1).await?;
+            let dup_params = Parameters::new(vec![stdout_fd, dst_fd]);
+            crate::test::assert_stdio_io_exception("dup_0", dup_0(thread, dup_params).await);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            crate::test::assert_stdio_io_exception(
+                "duplicate_handle",
+                duplicate_handle(thread.clone(), Parameters::new(vec![Value::Long(1)])).await,
+            );
+            assert_eq!(
+                Some(Value::Int(0)),
+                available0(thread.clone(), Parameters::new(vec![stdin_fd.clone()])).await?
+            );
+            assert_eq!(
+                Some(Value::Int(1)),
+                is_other0(thread, Parameters::new(vec![stdin_fd])).await?
+            );
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_transfer_from0_from_redirected_stdin() -> Result<()> {
+        use ristretto_classloader::{Object, Reference};
+        use ristretto_types::handles::{FileHandle, FileModeFlags};
+
+        let (vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_25_VERSION,
+            b"stdin-transfer".to_vec(),
+        )
+        .await?;
+
+        let temp = tempfile::NamedTempFile::new()?;
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path())
+            .await?;
+        let dst_num = i64::from(vm.next_nio_fd());
+        vm.file_handles()
+            .insert(dst_num, FileHandle::from((file, FileModeFlags::READ_WRITE)))
+            .await?;
+
+        let make_fd = |fd: i32| {
+            let vm = vm.clone();
+            let thread = thread.clone();
+            async move {
+                let class = thread.class("java/io/FileDescriptor").await?;
+                let mut object = Object::new(class)?;
+                object.set_value("fd", Value::Int(fd))?;
+                object.set_value("handle", Value::Long(i64::from(fd)))?;
+                Ok::<Value, ristretto_types::Error>(Value::new_object(
+                    vm.garbage_collector(),
+                    Reference::Object(object),
+                ))
+            }
+        };
+
+        let src_fd = make_fd(0).await?;
+        let dst_fd = make_fd(i32::try_from(dst_num)?).await?;
+
+        let transferred = transfer_from0(
+            thread,
+            Parameters::new(vec![
+                src_fd,
+                dst_fd,
+                Value::Long(0),
+                Value::Long(14),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        assert_eq!(Some(Value::Long(14)), transferred);
+        assert_eq!(std::fs::read(temp.path())?, b"stdin-transfer");
+        Ok(())
     }
 }

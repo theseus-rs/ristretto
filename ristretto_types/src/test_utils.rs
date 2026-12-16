@@ -1,4 +1,4 @@
-use crate::handles::{FileHandle, HandleManager, ThreadHandle};
+use crate::handles::{FileHandleManager, HandleManager, ThreadHandle};
 #[cfg(not(target_family = "wasm"))]
 use crate::handles::{SocketHandle, SocketType};
 use crate::module_access::{AccessCheckResult, DefinedModule, ModuleAccess};
@@ -279,7 +279,7 @@ pub(crate) struct MockVm {
     native_memory: NativeMemory,
     resource_manager: ResourceManager,
     metrics: crate::VmMetrics,
-    file_handles: HandleManager<i64, FileHandle>,
+    file_handles: FileHandleManager,
     #[cfg(not(target_family = "wasm"))]
     socket_handles: HandleManager<i32, SocketHandle>,
     thread_handles: HandleManager<u64, ThreadHandle<MockThread>>,
@@ -321,7 +321,7 @@ impl MockVm {
             native_memory: NativeMemory::new(),
             resource_manager: ResourceManager::new(),
             metrics: crate::VmMetrics::new(),
-            file_handles: HandleManager::new(),
+            file_handles: FileHandleManager::default(),
             #[cfg(not(target_family = "wasm"))]
             socket_handles: HandleManager::new(),
             thread_handles: HandleManager::new(),
@@ -515,7 +515,7 @@ impl VM for MockVm {
         &self.metrics
     }
 
-    fn file_handles(&self) -> &HandleManager<i64, FileHandle> {
+    fn file_handles(&self) -> &FileHandleManager {
         &self.file_handles
     }
 
@@ -587,7 +587,7 @@ impl MockVm {
             native_memory: NativeMemory::new(),
             resource_manager: ResourceManager::new(),
             metrics: crate::VmMetrics::new(),
-            file_handles: HandleManager::new(),
+            file_handles: FileHandleManager::default(),
             #[cfg(not(target_family = "wasm"))]
             socket_handles: HandleManager::new(),
             thread_handles: HandleManager::new(),
@@ -1025,7 +1025,7 @@ async fn test_mock_vm_thread_and_module_system_methods() -> Result<()> {
     assert!(vm.stderr().try_lock().is_ok());
     assert!(!vm.native_memory().contains(1));
     assert!(format!("{:?}", vm.resource_manager()).contains("ResourceManager"));
-    assert!(vm.file_handles().read().await.is_empty());
+    assert!(vm.file_handles().is_empty().await);
     #[cfg(not(target_family = "wasm"))]
     assert!(vm.socket_handles().read().await.is_empty());
     assert!(vm.thread_handles().read().await.is_empty());

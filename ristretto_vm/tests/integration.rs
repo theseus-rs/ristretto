@@ -14,3 +14,6 @@ mod hello_world;
 #[cfg(not(target_family = "wasm"))]
 #[path = "integration/jdbc_h2.rs"]
 mod jdbc_h2;
+
+#[path = "integration/stdio_file_descriptor.rs"]
+mod stdio_file_descriptor;

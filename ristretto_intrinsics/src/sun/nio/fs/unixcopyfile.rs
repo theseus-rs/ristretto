@@ -20,7 +20,9 @@ pub async fn transfer<T: Thread + 'static>(
     let dst = parameters.pop_int()?;
 
     let vm = thread.vm()?;
-    let file_handles = (*vm).file_handles();
+    if dst == 0 && vm.file_handles().get(&i64::from(dst)).await.is_none() {
+        return Err(throw_unix_exception(&thread, libc::EBADF).await);
+    }
     let mut buf = vec![0u8; 8192];
 
     loop {
@@ -32,7 +34,7 @@ pub async fn transfer<T: Thread + 'static>(
                 return Err(throw_unix_exception(&thread, libc::ECANCELED).await);
             }
         }
-        let n = match managed_files::read(file_handles, i64::from(src), &mut buf).await {
+        let n = match managed_files::read(&*vm, i64::from(src), &mut buf).await {
             Ok(n) => n,
             Err(e) => {
                 let errno = e.raw_os_error().unwrap_or(5);
@@ -45,7 +47,7 @@ pub async fn transfer<T: Thread + 'static>(
         let Some(bytes) = buf.get(..n) else {
             return Err(throw_unix_exception(&thread, 5).await);
         };
-        if let Err(e) = managed_files::write_all(file_handles, i64::from(dst), bytes).await {
+        if let Err(e) = managed_files::write_all(&*vm, i64::from(dst), bytes).await {
             let errno = e.raw_os_error().unwrap_or(5);
             return Err(throw_unix_exception(&thread, errno).await);
         }

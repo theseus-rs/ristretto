@@ -119,24 +119,79 @@ pub async fn transfer_to_0<T: Thread + 'static>(
     let vm = thread.vm()?;
     let src_fd = file_descriptor_from_java_object(&vm, &src_fd_value)?;
     let dst_fd = file_descriptor_from_java_object(&vm, &dst_fd_value)?;
-    if vm.file_handles().get(&dst_fd).await.is_none() {
+    let dst_entry = if matches!(dst_fd, 1 | 2) {
+        None
+    } else if let Some(entry) = vm.file_handles().entry(&dst_fd).await {
+        Some(entry)
+    } else {
         // Selectable channels use a separate handle table. IOStatus.UNSUPPORTED_CASE
         // asks FileChannelImpl to write to the target through its Java channel API.
         return Ok(Some(Value::Long(-6)));
-    }
-    let count_usize = usize::try_from(count)?;
+    };
     let position_u64 = u64::try_from(position)?;
-    let mut buf = vec![0u8; count_usize];
-    let n = managed_files::read_at(vm.file_handles(), src_fd, &mut buf, position_u64)
+    let mut buf = super::transfer_buffer(count)?;
+    let n = managed_files::read_at(&*vm, src_fd, &mut buf, position_u64)
         .await
         .map_err(|e| IoException(format!("transferTo0: {e}")))?;
     if n == 0 {
         return Ok(Some(Value::Long(0)));
     }
     let bytes = bounds::range_to(&buf, ..n, "transferTo0")?;
-    let written = managed_files::write(vm.file_handles(), dst_fd, bytes)
-        .await
-        .map_err(|e| IoException(format!("transferTo0: {e}")))?;
+    // Through JDK 21 only the source registers the transfer thread. The
+    // destination can close without ever signalling this worker.
+    let closed =
+        || file_descriptor_from_java_object(&vm, &dst_fd_value).is_ok_and(|fd| fd != dst_fd);
+    if closed() {
+        let exception = thread
+            .object("java/nio/channels/AsynchronousCloseException", "", &[])
+            .await?;
+        return Err(ristretto_types::Error::Throwable(exception));
+    }
+    let result = if let Some(dst_entry) = dst_entry {
+        let Some(result) = managed_files::write_entry(&dst_entry, bytes).await else {
+            let exception = thread
+                .object("java/nio/channels/AsynchronousCloseException", "", &[])
+                .await?;
+            return Err(ristretto_types::Error::Throwable(exception));
+        };
+        result
+    } else {
+        // Report no progress directly. The JDK's mapped file-channel fallback
+        // retries a zero-byte write indefinitely on a full nonblocking pipe.
+        let write = managed_files::write(&*vm, dst_fd, bytes);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            super::interruptible::run(&*thread, write, closed).await
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            write.await
+        }
+    };
+    let written = match result {
+        Ok(n) => n,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            return Ok(Some(Value::Long(i64::from(super::IOS_UNAVAILABLE))));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+            if closed() {
+                let exception = thread
+                    .object("java/nio/channels/AsynchronousCloseException", "", &[])
+                    .await?;
+                return Err(ristretto_types::Error::Throwable(exception));
+            }
+            // Java retries INTERRUPTED while the source is open, even when
+            // the destination is closing. An incomplete, non-retryable result
+            // lets afterTransfer remove the thread and report the close.
+            let status = if matches!(dst_fd, 1 | 2) {
+                super::IOS_UNAVAILABLE
+            } else {
+                super::IOS_INTERRUPTED
+            };
+            return Ok(Some(Value::Long(i64::from(status))));
+        }
+        Err(error) => return Err(IoException(format!("transferTo0: {error}")).into()),
+    };
     Ok(Some(Value::Long(
         i64::try_from(written).map_err(|e| InternalError(e.to_string()))?,
     )))

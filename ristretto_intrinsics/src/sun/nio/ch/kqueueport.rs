@@ -84,8 +84,8 @@ pub fn socketpair<T: Thread + 'static>(
         };
     }
     let vm = thread.vm()?;
-    super::posix::register_descriptor(&*vm, descriptors[0])?;
-    super::posix::register_descriptor(&*vm, descriptors[1])?;
+    descriptors[0] = super::posix::register_descriptor(&*vm, descriptors[0])?;
+    descriptors[1] = super::posix::register_descriptor(&*vm, descriptors[1])?;
     let mut values = pair.as_int_vec_mut()?;
     let [first, second, ..] = values.as_mut() else {
         return Err(ristretto_types::Error::InternalError(
