@@ -1,21 +1,15 @@
-#[cfg(not(target_family = "wasm"))]
 use crate::java::io::filedescriptor::file_descriptor_from_java_object;
-#[cfg(target_family = "unix")]
 use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::JAVA_21;
-#[cfg(not(target_family = "wasm"))]
 use ristretto_classfile::JAVA_25;
-#[cfg(not(target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::Equal;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-#[cfg(not(target_family = "wasm"))]
 use ristretto_types::Error::InternalError;
-#[cfg(target_family = "wasm")]
 use ristretto_types::JavaError;
 use ristretto_types::Thread;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(target_os = "windows")]
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -31,76 +25,99 @@ use std::sync::Arc;
     LessThanOrEqual(JAVA_21)
 )]
 pub async fn init_0<T: Thread + 'static>(
-    #[cfg_attr(target_family = "wasm", expect(unused_variables))] thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let fd_value = parameters.pop()?;
     let this = parameters.pop_reference()?;
 
-    #[cfg(target_family = "wasm")]
-    {
-        let _ = (fd_value, this);
-        Err(JavaError::UnsupportedOperationException(
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    if this.is_none() || fd_value.is_null() {
+        return Err(JavaError::UnsupportedOperationException(
             "File keys are not available on WebAssembly".to_string(),
         )
-        .into())
+        .into());
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let Some(this) = this else {
-            return Err(InternalError("FileKey.init: this is null".to_string()));
-        };
-        let vm = thread.vm()?;
-        let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
+    let Some(this) = this else {
+        return Err(InternalError("FileKey.init: this is null".to_string()));
+    };
+    let vm = thread.vm()?;
+    let fd = file_descriptor_from_java_object(&vm, &fd_value)?;
 
-        #[cfg(target_family = "unix")]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = managed_files::metadata(vm.file_handles(), fd)
-                .await
-                .map_err(|error| InternalError(format!("FileKey.init: {error}")))?;
-            #[expect(clippy::cast_possible_wrap)]
-            let dev = metadata.dev() as i64;
-            #[expect(clippy::cast_possible_wrap)]
-            let ino = metadata.ino() as i64;
-            (dev, ino)
-        };
+    #[cfg(not(target_os = "windows"))]
+    let identity = file_key(&*vm, fd).await?;
 
-        #[cfg(target_os = "windows")]
-        let identity = {
-            let (serial, _n_links, index) =
-                crate::sun::nio::fs::windowsnativedispatcher::file_identity(vm.file_handles(), fd)
-                    .await
-                    .ok_or_else(|| {
-                        InternalError("FileKey.init: file identity unavailable".to_string())
-                    })?;
+    #[cfg(target_os = "windows")]
+    let identity = {
+        if let Some((serial, _n_links, index)) =
+            crate::sun::nio::fs::windowsnativedispatcher::file_identity(&*vm, fd).await
+        {
             #[expect(clippy::cast_possible_wrap)]
             let high = (index >> 32) as i64;
             #[expect(clippy::cast_possible_wrap)]
             let low = (index & 0xFFFF_FFFF) as i64;
             (i64::from(serial), high, low)
-        };
+        } else if vm.file_handles().get(&fd).await.is_none()
+            && managed_files::stdio::StdioStream::from_fd(fd).is_some()
+        {
+            (0i64, 0i64, fd)
+        } else {
+            return Err(JavaError::IoException(
+                "FileKey.init: file identity unavailable".to_string(),
+            )
+            .into());
+        }
+    };
 
-        let this_value = Value::Object(Some(this));
-        let mut object = this_value.as_object_mut()?;
+    let this_value = Value::Object(Some(this));
+    let mut object = this_value.as_object_mut()?;
 
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (dev, ino) = identity;
+        object.set_value("st_dev", Value::Long(dev))?;
+        object.set_value("st_ino", Value::Long(ino))?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (serial, high, low) = identity;
+        object.set_value("dwVolumeSerialNumber", Value::Long(serial))?;
+        object.set_value("nFileIndexHigh", Value::Long(high))?;
+        object.set_value("nFileIndexLow", Value::Long(low))?;
+    }
+
+    Ok(None)
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn file_key<V: ristretto_types::VM>(vm: &V, fd: i64) -> Result<(i64, i64)> {
+    // Streams without a host inode still need a stable key so tryLock reaches lock0.
+    match managed_files::metadata(vm, fd).await {
         #[cfg(target_family = "unix")]
-        {
-            let (dev, ino) = identity;
-            object.set_value("st_dev", Value::Long(dev))?;
-            object.set_value("st_ino", Value::Long(ino))?;
+        Ok(metadata) => {
+            use std::os::unix::fs::MetadataExt;
+            Ok((metadata.dev().cast_signed(), metadata.ino().cast_signed()))
         }
-
-        #[cfg(target_os = "windows")]
+        #[cfg(target_family = "wasm")]
+        Ok(_) => Err(JavaError::UnsupportedOperationException(
+            "File keys are not available on WebAssembly".to_string(),
+        )
+        .into()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::Unsupported
+                && managed_files::stdio::StdioStream::from_fd(fd).is_some() =>
         {
-            let (serial, high, low) = identity;
-            object.set_value("dwVolumeSerialNumber", Value::Long(serial))?;
-            object.set_value("nFileIndexHigh", Value::Long(high))?;
-            object.set_value("nFileIndexLow", Value::Long(low))?;
+            Ok((0, fd))
         }
-
-        Ok(None)
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+        Err(_) => Err(JavaError::UnsupportedOperationException(
+            "File keys are not available on WebAssembly".to_string(),
+        )
+        .into()),
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
+        Err(error) => Err(JavaError::IoException(format!("FileKey.init: {error}")).into()),
     }
 }
 
@@ -108,22 +125,19 @@ pub async fn init_0<T: Thread + 'static>(
 ///
 /// Static method that fills the supplied `long[]` with `[st_dev, st_ino]` taken from the metadata
 /// of the file referenced by the supplied `FileDescriptor`.
-#[cfg(target_family = "unix")]
+#[cfg(not(target_os = "windows"))]
 #[intrinsic_method("sun/nio/ch/FileKey.init(Ljava/io/FileDescriptor;[J)V", Equal(JAVA_25))]
 pub async fn init_1<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    use std::os::unix::fs::MetadataExt;
     let Some(finfo) = parameters.pop_reference()? else {
         return Err(InternalError("FileKey.init: finfo is null".to_string()));
     };
     let fd = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd)?;
-    let metadata = managed_files::metadata(vm.file_handles(), fd)
-        .await
-        .map_err(|error| InternalError(format!("FileKey.init: {error}")))?;
+    let (dev, ino) = file_key(&*vm, fd).await?;
 
     let mut guard = finfo.as_reference_mut()?;
     let ristretto_classloader::FlatReferenceMut::LongArray(values) = &mut guard else {
@@ -134,11 +148,8 @@ pub async fn init_1<T: Thread + 'static>(
     let [device, inode, ..] = values else {
         return Err(InternalError("FileKey.init: finfo length < 2".to_string()));
     };
-    #[expect(clippy::cast_possible_wrap)]
-    {
-        *device = metadata.dev() as i64;
-        *inode = metadata.ino() as i64;
-    }
+    *device = dev;
+    *inode = ino;
 
     Ok(None)
 }
@@ -160,10 +171,19 @@ pub async fn init_2<T: Thread + 'static>(
     let fd = parameters.pop()?;
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &fd)?;
-    let (serial, _n_links, index) =
-        crate::sun::nio::fs::windowsnativedispatcher::file_identity(vm.file_handles(), fd)
-            .await
-            .ok_or_else(|| InternalError("FileKey.init: file identity unavailable".to_string()))?;
+    let (serial, index) = if let Some((serial, _n_links, index)) =
+        crate::sun::nio::fs::windowsnativedispatcher::file_identity(&*vm, fd).await
+    {
+        (serial, index)
+    } else if vm.file_handles().get(&fd).await.is_none()
+        && managed_files::stdio::StdioStream::from_fd(fd).is_some()
+    {
+        (0u32, fd.cast_unsigned())
+    } else {
+        return Err(
+            JavaError::IoException("FileKey.init: file identity unavailable".to_string()).into(),
+        );
+    };
 
     let mut guard = finfo.as_reference_mut()?;
     let ristretto_classloader::FlatReferenceMut::IntArray(values) = &mut guard else {
@@ -202,6 +222,7 @@ mod tests {
     #[cfg(target_family = "unix")]
     use ristretto_classloader::FlatReference;
     use ristretto_classloader::{Object, Reference};
+    use ristretto_types::VM;
     use ristretto_types::handles::{FileHandle, FileModeFlags};
     use std::io::Write;
     use tempfile::NamedTempFile;
@@ -337,6 +358,26 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_family = "unix")]
+    #[tokio::test]
+    async fn test_init_redirected_stdio_synthetic_key() -> Result<()> {
+        let (vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_25_VERSION,
+            Vec::new(),
+        )
+        .await?;
+        let finfo = Value::new_object(vm.garbage_collector(), Reference::from(vec![-1i64; 2]));
+        let fd = create_file_descriptor(&thread, 1).await?;
+        let result = init_1(thread, Parameters::new(vec![fd, finfo.clone()])).await?;
+        assert_eq!(None, result);
+        let guard = finfo.as_reference()?;
+        let FlatReference::LongArray(values) = &*guard else {
+            panic!("expected long array");
+        };
+        assert_eq!(values, &[0i64, 1i64]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_init_ids() -> Result<()> {
         let (_vm, thread) = crate::test::java21_thread().await?;
@@ -381,6 +422,7 @@ mod tests {
 mod wasm_tests {
     use super::*;
 
+    #[cfg(not(target_os = "wasi"))]
     #[tokio::test]
     async fn test_init_0_unsupported() {
         let (_vm, thread) = crate::test::java21_thread().await.expect("thread");
@@ -393,6 +435,19 @@ mod wasm_tests {
             "File keys are not available on WebAssembly",
             result.unwrap_err().to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn test_stdio_file_keys() -> Result<()> {
+        let (vm, _thread, _) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_17_VERSION,
+            Vec::new(),
+        )
+        .await?;
+        for fd in 0..=2 {
+            assert_eq!(file_key(&*vm, fd).await?, (0, fd));
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use crate::sun::nio::fs::managed_files;
 use ahash::AHashMap;
 use ristretto_gc::sync::Mutex;
 use ristretto_types::JavaError::{IoException, OutOfMemoryError};
-use ristretto_types::handles::{FileHandle, HandleManager};
+use ristretto_types::handles::FileHandleManager;
 use ristretto_types::{Result, VM};
 use std::io;
 
@@ -81,7 +81,7 @@ pub struct MappedRegion {
 pub struct MappedRegions {
     regions: Mutex<AHashMap<i64, MappedRegion>>,
     // Mapping addresses are unique for the life of the VM, including after a channel closes.
-    pub(crate) backing_files: HandleManager<i64, FileHandle>,
+    pub(crate) backing_files: FileHandleManager,
     /// Reference-counted set of canonicalized file paths that currently have one or more
     /// active mappings. Used (on Windows) to refuse `DeleteFile0` for mapped files.
     mapped_paths: Mutex<AHashMap<String, usize>>,
@@ -99,7 +99,7 @@ impl MappedRegions {
         Self {
             regions: Mutex::default(),
             mapped_paths: Mutex::default(),
-            backing_files: HandleManager::new(),
+            backing_files: FileHandleManager::default(),
         }
     }
 
@@ -128,18 +128,27 @@ impl MappedRegions {
                 .allocate(1)
                 .ok_or_else(|| OutOfMemoryError("Unable to map 0 bytes".to_string()))?
         } else {
-            let cloned = managed_files::clone_file_handle(vm.file_handles(), fd)
-                .await
-                .map_err(|error| IoException(format!("map0: {error}")))?;
-            let std_file = cloned.file.into_std().await;
-            let mapping = OsMapping::map_file(&std_file, mode, position, length).map_err(
-                |error| match error.kind() {
-                    io::ErrorKind::OutOfMemory => ristretto_types::Error::from(OutOfMemoryError(
-                        format!("Unable to map {length} bytes: {error}"),
-                    )),
-                    _ => ristretto_types::Error::from(IoException(format!("map0: {error}"))),
-                },
-            )?;
+            // Closing even a temporary dup releases all POSIX record locks
+            // held by this process for the file. mmap needs only a borrow.
+            #[cfg(unix)]
+            let mapping = managed_files::with_file(vm, fd, |file| {
+                OsMapping::map_file(file, mode, position, length)
+            })
+            .await;
+            #[cfg(windows)]
+            let mapping = {
+                let cloned = managed_files::clone_file_handle(vm, fd)
+                    .await
+                    .map_err(|error| IoException(format!("map0: {error}")))?;
+                let std_file = cloned.file.into_std().await;
+                OsMapping::map_file(&std_file, mode, position, length)
+            };
+            let mapping = mapping.map_err(|error| match error.kind() {
+                io::ErrorKind::OutOfMemory => ristretto_types::Error::from(OutOfMemoryError(
+                    format!("Unable to map {length} bytes: {error}"),
+                )),
+                _ => ristretto_types::Error::from(IoException(format!("map0: {error}"))),
+            })?;
             vm.native_memory()
                 .register_backing(Box::new(mapping))
                 .ok_or_else(|| OutOfMemoryError(format!("Unable to map {length} bytes")))?
@@ -158,14 +167,13 @@ impl MappedRegions {
                     return Err(OutOfMemoryError(format!("Unable to map {length} bytes")).into());
                 }
                 buf.resize(length, 0);
-                let n =
-                    match managed_files::read_at(vm.file_handles(), fd, &mut buf, position).await {
-                        Ok(n) => n,
-                        Err(error) => {
-                            vm.native_memory().free(address);
-                            return Err(IoException(format!("map0: {error}")).into());
-                        }
-                    };
+                let n = match managed_files::read_at(vm, fd, &mut buf, position).await {
+                    Ok(n) => n,
+                    Err(error) => {
+                        vm.native_memory().free(address);
+                        return Err(IoException(format!("map0: {error}")).into());
+                    }
+                };
                 if n < length {
                     for byte in buf.iter_mut().skip(n) {
                         *byte = 0;
@@ -212,7 +220,7 @@ impl MappedRegions {
             && region.mode.is_writable_back_to_file()
             && let Some(fd) = region.channel_fd
         {
-            let file = managed_files::clone_file_handle(vm.file_handles(), fd)
+            let file = managed_files::clone_file_handle(vm, fd)
                 .await
                 .map_err(|error| {
                     vm.native_memory().free(address);
@@ -282,7 +290,8 @@ impl MappedRegions {
         mut position: u64,
     ) -> io::Result<()> {
         while !bytes.is_empty() {
-            let count = managed_files::write_at(&self.backing_files, base, bytes, position).await?;
+            let count =
+                managed_files::write_at_handle(&self.backing_files, base, bytes, position).await?;
             if count == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }

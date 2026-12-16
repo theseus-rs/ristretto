@@ -18,7 +18,7 @@ pub fn eventfd0<T: Thread + 'static>(
         return Err(super::posix::last_io_exception("eventfd"));
     }
     let vm = thread.vm()?;
-    super::posix::register_descriptor(&*vm, fd)?;
+    let fd = super::posix::register_descriptor(&*vm, fd)?;
     Ok(Some(Value::Int(fd)))
 }
 

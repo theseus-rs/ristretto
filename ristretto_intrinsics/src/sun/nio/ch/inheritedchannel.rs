@@ -12,7 +12,7 @@ use ristretto_types::{Parameters, Result, VM};
 use socket2::{Domain, Socket};
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 fn io_exception(operation: &str, error: &std::io::Error) -> ristretto_types::Error {
@@ -70,25 +70,27 @@ async fn inet_peer_address<T: Thread + 'static>(thread: &Arc<T>, fd: RawFd) -> R
 }
 
 #[expect(unsafe_code)]
-async fn adopt_descriptor<V: VM>(vm: &V, fd: RawFd) -> Result<()> {
+async fn adopt_descriptor<V: VM>(vm: &V, fd: RawFd) -> Result<RawFd> {
+    // SAFETY: open and dup transfer ownership of this new descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let owned = crate::java::io::filedescriptor::reserve_stdio(owned)?;
+    let fd = owned.as_raw_fd();
     let socket = borrowed_socket(fd);
     if socket.r#type().is_ok() {
         let family = socket_family(fd);
-        // SAFETY: fd is newly duplicated and ownership is transferred to Socket.
-        let socket = unsafe { Socket::from_raw_fd(fd) };
+        let socket = Socket::from(owned);
         let mut handle = SocketHandle::new(SocketType::Raw(socket));
         handle.is_ipv6 = family == 2;
         handle.is_unix = family == 3;
         vm.socket_handles().insert(fd, handle).await?;
     } else {
-        // SAFETY: fd is newly opened/duplicated and ownership is transferred to File.
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let file = std::fs::File::from(owned);
         let file = tokio::fs::File::from_std(file);
         vm.file_handles()
             .insert(i64::from(fd), FileHandle::from((file, false)))
             .await?;
     }
-    Ok(())
+    Ok(fd)
 }
 
 #[intrinsic_method("sun/nio/ch/InheritedChannel.addressFamily(I)I", GreaterThan(JAVA_11))]
@@ -135,7 +137,7 @@ pub async fn dup<T: Thread + 'static>(
         return Err(io_exception("dup", &std::io::Error::last_os_error()));
     }
     let vm = thread.vm()?;
-    adopt_descriptor(&*vm, new_fd).await?;
+    let new_fd = adopt_descriptor(&*vm, new_fd).await?;
     Ok(Some(Value::Int(new_fd)))
 }
 
@@ -202,7 +204,7 @@ pub async fn open_0<T: Thread + 'static>(
         return Err(io_exception("open", &std::io::Error::last_os_error()));
     }
     let vm = thread.vm()?;
-    adopt_descriptor(&*vm, fd).await?;
+    let fd = adopt_descriptor(&*vm, fd).await?;
     Ok(Some(Value::Int(fd)))
 }
 

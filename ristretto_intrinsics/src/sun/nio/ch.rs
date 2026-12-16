@@ -27,7 +27,6 @@ pub mod kqueuearraywrapper;
 #[cfg(target_os = "macos")]
 pub mod kqueueport;
 pub mod nativesocketaddress;
-#[cfg(any(target_family = "unix", target_os = "wasi"))]
 pub mod nativethread;
 #[cfg(not(target_family = "wasm"))]
 pub mod net;
@@ -48,11 +47,11 @@ pub mod socketdispatcher;
 pub mod unixasynchronousserversocketchannelimpl;
 #[cfg(target_family = "unix")]
 pub mod unixasynchronoussocketchannelimpl;
-#[cfg(target_family = "unix")]
+#[cfg(not(target_os = "windows"))]
 pub mod unixdispatcher;
 #[cfg(not(target_family = "wasm"))]
 pub mod unixdomainsockets;
-#[cfg(any(target_family = "unix", target_os = "wasi"))]
+#[cfg(not(target_os = "windows"))]
 pub mod unixfiledispatcherimpl;
 #[cfg(target_os = "windows")]
 pub mod wepoll;
@@ -72,3 +71,51 @@ pub(crate) const IOS_UNAVAILABLE: i32 = -2;
 
 #[cfg(target_os = "wasi")]
 pub mod wasi_ioutil;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod interruptible;
+
+/// `FileChannel.close` and `Thread.interrupt` signal blocked I/O through `NativeThread`.
+/// Return `IOStatus.INTERRUPTED` so Java can finish the close and choose the exception.
+async fn channel_io<T: ristretto_types::Thread, R>(
+    thread: &T,
+    fd: i64,
+    operation: impl Future<Output = std::io::Result<R>>,
+) -> std::io::Result<R> {
+    #[cfg(not(target_family = "wasm"))]
+    if (0..=2).contains(&fd) {
+        return interruptible::run(thread, operation, || false).await;
+    }
+    #[cfg(target_family = "wasm")]
+    let _ = (thread, fd);
+    operation.await
+}
+
+/// A native transfer may complete partially even for a `Long.MAX_VALUE` request.
+fn transfer_buffer(count: i64) -> ristretto_types::Result<Vec<u8>> {
+    let size = usize::try_from(count.min(1024 * 1024))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| {
+        ristretto_types::JavaError::OutOfMemoryError("file transfer buffer".to_string())
+    })?;
+    bytes.resize(size, 0);
+    Ok(bytes)
+}
+
+/// Limit copies from Java memory before allocating buffers for a channel that
+/// may make only partial progress (for example a nonblocking standard pipe).
+fn write_size(fd: i64, requested: usize) -> usize {
+    if matches!(fd, 1 | 2) {
+        requested.min(64 * 1024)
+    } else {
+        requested
+    }
+}
+
+fn limit_write_iovecs(fd: i64, entries: &mut [(i64, usize)]) {
+    let mut remaining = write_size(fd, usize::MAX);
+    for (_, length) in entries {
+        *length = (*length).min(remaining);
+        remaining -= *length;
+    }
+}

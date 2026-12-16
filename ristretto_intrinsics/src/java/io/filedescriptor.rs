@@ -1,3 +1,4 @@
+use crate::sun::nio::fs::managed_files;
 #[cfg(target_os = "windows")]
 use ristretto_classfile::JAVA_8;
 #[cfg(target_os = "windows")]
@@ -8,7 +9,7 @@ use ristretto_classfile::VersionSpecification::{
 use ristretto_classfile::{JAVA_11, JAVA_17};
 use ristretto_classloader::{FlatObjectView, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError::IoException;
+use ristretto_types::JavaError::{IoException, SyncFailedException};
 use ristretto_types::Parameters;
 use ristretto_types::Thread;
 use ristretto_types::{Result, VM};
@@ -83,6 +84,27 @@ pub(crate) fn raw_file_descriptor(
     Ok(counter.0.fetch_sub(1, Ordering::Relaxed))
 }
 
+/// Unix returns the lowest unused fd on open. A closed host stream may still
+/// have a configured VM reader or writer, so keep 0, 1 and 2 reserved for Java.
+#[cfg(unix)]
+#[expect(unsafe_code)]
+pub(crate) fn reserve_stdio<F: std::os::fd::AsRawFd + std::os::fd::FromRawFd>(
+    file: F,
+) -> std::io::Result<F> {
+    let fd = file.as_raw_fd();
+    if fd > libc::STDERR_FILENO {
+        return Ok(file);
+    }
+    // SAFETY: file owns fd. F_DUPFD_CLOEXEC returns a new descriptor >= 3
+    // referring to the same open file description, or -1 on failure.
+    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if new_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: transfer ownership of the new descriptor exactly once.
+    Ok(unsafe { F::from_raw_fd(new_fd) })
+}
+
 /// Converts a `File` into its corresponding file descriptor, which is an integer value that
 /// represents the file handle in the operating system.
 #[cfg(target_os = "wasi")]
@@ -138,6 +160,7 @@ pub async fn close_0<T: Thread + 'static>(
     }
 
     let Some(handle) = file_handles.remove(&fd).await else {
+        managed_files::stdio::check_close(&*vm, fd)?;
         return Ok(None);
     };
 
@@ -163,12 +186,19 @@ pub async fn get_append<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let handle = parameters.pop_int()?;
-    if (0..=2).contains(&handle) {
-        return Ok(Some(Value::from(false)));
-    }
     let vm = thread.vm()?;
     if let Some(file) = vm.file_handles().get(&i64::from(handle)).await {
         return Ok(Some(Value::from(file.append)));
+    }
+    if let Some(stream) = managed_files::stdio::StdioStream::from_fd(i64::from(handle)) {
+        #[cfg(not(target_family = "wasm"))]
+        let append = managed_files::stdio::append(&*vm, stream);
+        #[cfg(target_family = "wasm")]
+        let append = {
+            let _ = stream;
+            false
+        };
+        return Ok(Some(Value::from(append)));
     }
     // InheritedChannel constructs a FileDescriptor around a duplicated Unix socket.
     #[cfg(unix)]
@@ -211,28 +241,16 @@ pub async fn sync_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let file_descriptor = parameters.pop()?;
     let vm = thread.vm()?;
-    let file_handles = vm.file_handles();
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
-    let file_handle = file_handles
-        .get_mut(&fd)
+    // Only -1 denotes a closed descriptor. Bare WebAssembly registers
+    // synthetic files under other negative keys.
+    if fd == -1 {
+        return Err(SyncFailedException("sync failed".to_string()).into());
+    }
+
+    managed_files::sync_all(&*vm, fd)
         .await
-        .ok_or_else(|| IoException(format!("File handle not found: {fd}")))?;
-    let file = &file_handle.file;
-
-    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
-    {
-        let _ = file;
-    }
-
-    #[cfg(target_os = "wasi")]
-    {
-        file.sync_all()?;
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        file.sync_all().await?;
-    }
+        .map_err(|_| SyncFailedException("sync failed".to_string()))?;
 
     Ok(None)
 }
@@ -293,6 +311,102 @@ mod tests {
         assert!(matches!(result, Some(Value::Long(_))));
         let result = set(thread, Parameters::new(vec![Value::Int(99)]))?;
         assert_eq!(Some(Value::Long(-1)), result);
+        Ok(())
+    }
+
+    async fn create_stdio_fd(thread: &Arc<ristretto_vm::Thread>, fd: i32) -> Result<Value> {
+        let vm = thread.vm()?;
+        let class = thread.class("java/io/FileDescriptor").await?;
+        let mut object = ristretto_classloader::Object::new(class)?;
+        object.set_value("fd", Value::Int(fd))?;
+        if cfg!(target_os = "windows") || vm.java_class_file_version() >= &JAVA_11 {
+            object.set_value("handle", Value::Long(i64::from(fd)))?;
+        }
+        Ok(Value::new_object(
+            vm.garbage_collector(),
+            ristretto_classloader::Reference::Object(object),
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_sync_0_stdio_redirected() -> Result<()> {
+        let (_vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_25_VERSION,
+            Vec::new(),
+        )
+        .await?;
+        for fd in [0, 1, 2] {
+            let descriptor = create_stdio_fd(&thread, fd).await?;
+            let result = sync_0(thread.clone(), Parameters::new(vec![descriptor])).await?;
+            assert_eq!(None, result);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sync_java17_stdio_redirected() -> Result<()> {
+        let (_vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_17_VERSION,
+            Vec::new(),
+        )
+        .await?;
+        for fd in [0, 1, 2] {
+            let descriptor = create_stdio_fd(&thread, fd).await?;
+            let result = sync(thread.clone(), Parameters::new(vec![descriptor])).await?;
+            assert_eq!(None, result);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sync_synthetic_fd_until_closed() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+        let fd = managed_files::open(vm.file_handles(), vm.resource_manager(), "synthetic", 0, 0)
+            .await?;
+        // Exercise the same descriptor lookup on hosts that can run the VM tests.
+        #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
+        let fd = {
+            ristretto_test_util::init_wasi_tempdir();
+            let file = tempfile::tempfile()?;
+            #[cfg(not(target_family = "wasm"))]
+            let file = File::from_std(file);
+            vm.file_handles()
+                .insert(-1000, (file, false).into())
+                .await?;
+            -1000
+        };
+        assert!(fd <= -1000);
+        let descriptor = create_stdio_fd(&thread, i32::try_from(fd)?).await?;
+        let params = || Parameters::new(vec![descriptor.clone()]);
+        assert_eq!(sync_0(thread.clone(), params()).await?, None);
+        assert!(managed_files::close(vm.file_handles(), fd).await);
+        assert!(matches!(
+            sync_0(thread, params()).await,
+            Err(ristretto_types::Error::JavaError(SyncFailedException(_)))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_sync_0_invalid_fd_throws_sync_failed_exception() -> Result<()> {
+        let (_vm, thread, _stdio) = crate::test::version_thread_with_stdio(
+            ristretto_classloader::JAVA_25_VERSION,
+            Vec::new(),
+        )
+        .await?;
+        let descriptor = create_stdio_fd(&thread, -1).await?;
+        let error = sync_0(thread, Parameters::new(vec![descriptor]))
+            .await
+            .expect_err("invalid fd sync should fail");
+        assert!(
+            matches!(
+                &error,
+                ristretto_types::Error::JavaError(java_error)
+                    if java_error.class_name() == "java.io.SyncFailedException"
+            ),
+            "expected SyncFailedException, got {error:?}"
+        );
         Ok(())
     }
 }

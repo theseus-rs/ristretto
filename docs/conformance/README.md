@@ -101,7 +101,7 @@ Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tes
    applicable `java` versions (`$all`, `$jdk11_plus`, `$jdk17_plus`, `$jdk21_plus`, `$jdk25`),
    optional compilation/runtime settings (`release`, `javac_args`, `jvm_args`, `main_module`,
    `system_properties`, `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `headful`,
-   `skip_compile`, `native_libs`, `tool`, `tool_args`, `tool_stdin`, `timeout_secs`),
+   `skip_compile`, `native_libs`, `tool`, `tool_args`, `tool_stdin`, `stdin`, `timeout_secs`),
    and scoped `[[case.xfail]]` entries. Supported `jvm_args` include `--finalization=enabled|disabled`
    (JEP 421), assertion flags (`-ea`, `-da`, `-esa`, `-dsa`, `-enableassertions`, `-disableassertions`,
    `-enablesystemassertions`, `-disablesystemassertions`), `-D` properties, JPMS flags

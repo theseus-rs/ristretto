@@ -28,8 +28,6 @@ use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::NullPointerException;
 use ristretto_types::Thread;
-#[cfg(any(target_family = "unix", target_os = "wasi"))]
-use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::MetadataExt;
@@ -408,7 +406,7 @@ pub async fn fstat_0<T: Thread + 'static>(
     let fd = parameters.pop_int()?;
 
     let vm = thread.vm()?;
-    let metadata = match managed_files::metadata(vm.file_handles(), i64::from(fd)).await {
+    let metadata = match managed_files::metadata(&*vm, i64::from(fd)).await {
         Ok(m) => m,
         Err(e) => {
             #[cfg(target_family = "unix")]

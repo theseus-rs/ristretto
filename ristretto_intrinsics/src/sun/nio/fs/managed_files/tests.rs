@@ -41,26 +41,26 @@ async fn test_windows_range_locks() {
 
     assert_eq!(
         0,
-        lock_range(vm.file_handles(), first_fd, 0, 1, false, false)
+        lock_range(&vm, first_fd, 0, 1, false, false)
             .await
             .expect("first lock")
     );
     assert_eq!(
         -1,
-        lock_range(vm.file_handles(), second_fd, 0, 1, false, false)
+        lock_range(&vm, second_fd, 0, 1, false, false)
             .await
             .expect("conflicting lock")
     );
     assert_eq!(
         0,
-        lock_range(vm.file_handles(), second_fd, 1, 1, false, false)
+        lock_range(&vm, second_fd, 1, 1, false, false)
             .await
             .expect("disjoint lock")
     );
-    unlock_range(vm.file_handles(), first_fd, 0, 1)
+    unlock_range(&vm, first_fd, 0, 1)
         .await
         .expect("first unlock");
-    unlock_range(vm.file_handles(), second_fd, 1, 1)
+    unlock_range(&vm, second_fd, 1, 1)
         .await
         .expect("second unlock");
 }
@@ -85,15 +85,15 @@ async fn test_open_read_write_close() {
     .expect("open");
 
     let data = b"managed_files test";
-    let written = write(fh, fd, data).await.expect("write");
+    let written = write(&vm, fd, data).await.expect("write");
     assert_eq!(written, data.len());
 
-    seek(fh, fd, std::io::SeekFrom::Start(0))
+    seek(&vm, fd, std::io::SeekFrom::Start(0))
         .await
         .expect("seek");
 
     let mut buf = vec![0u8; data.len()];
-    let n = read(fh, fd, &mut buf).await.expect("read");
+    let n = read(&vm, fd, &mut buf).await.expect("read");
     assert_eq!(n, data.len());
     assert_eq!(&buf, data);
 
@@ -121,13 +121,13 @@ async fn test_write_all() {
     .expect("open");
 
     let data = b"write_all test data";
-    write_all(fh, fd, data).await.expect("write_all");
+    write_all(&vm, fd, data).await.expect("write_all");
 
-    seek(fh, fd, std::io::SeekFrom::Start(0))
+    seek(&vm, fd, std::io::SeekFrom::Start(0))
         .await
         .expect("seek");
     let mut buf = vec![0u8; data.len()];
-    let n = read(fh, fd, &mut buf).await.expect("read");
+    let n = read(&vm, fd, &mut buf).await.expect("read");
     assert_eq!(n, data.len());
     assert_eq!(&buf, data);
 
@@ -138,8 +138,7 @@ async fn test_write_all() {
 #[tokio::test]
 async fn test_write_all_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
-    let result = write_all(fh, 999_999, b"data").await;
+    let result = write_all(&vm, 999_999, b"data").await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -147,9 +146,8 @@ async fn test_write_all_bad_fd() {
 #[tokio::test]
 async fn test_read_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
     let mut buf = [0u8; 16];
-    let result = read(fh, 999_999, &mut buf).await;
+    let result = read(&vm, 999_999, &mut buf).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -157,8 +155,7 @@ async fn test_read_bad_fd() {
 #[tokio::test]
 async fn test_write_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
-    let result = write(fh, 999_999, b"data").await;
+    let result = write(&vm, 999_999, b"data").await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -174,8 +171,7 @@ async fn test_close_nonexistent_fd() {
 #[tokio::test]
 async fn test_metadata_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
-    let result = metadata(fh, 999_999).await;
+    let result = metadata(&vm, 999_999).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -193,7 +189,7 @@ async fn test_metadata_success() {
         .await
         .expect("open");
 
-    let meta = metadata(fh, fd).await.expect("metadata");
+    let meta = metadata(&vm, fd).await.expect("metadata");
     assert!(meta.len() > 0);
 
     close(fh, fd).await;
@@ -203,8 +199,7 @@ async fn test_metadata_success() {
 #[tokio::test]
 async fn test_seek_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
-    let result = seek(fh, 999_999, std::io::SeekFrom::Start(0)).await;
+    let result = seek(&vm, 999_999, std::io::SeekFrom::Start(0)).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -212,8 +207,7 @@ async fn test_seek_bad_fd() {
 #[tokio::test]
 async fn test_sync_all_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
-    let result = sync_all(fh, 999_999).await;
+    let result = sync_all(&vm, 999_999).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -221,8 +215,7 @@ async fn test_sync_all_bad_fd() {
 #[tokio::test]
 async fn test_sync_data_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
-    let result = sync_data(fh, 999_999).await;
+    let result = sync_data(&vm, 999_999).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -230,8 +223,7 @@ async fn test_sync_data_bad_fd() {
 #[tokio::test]
 async fn test_set_len_bad_fd() {
     let (vm, _hold) = test_vm().await;
-    let fh = vm.file_handles();
-    let result = set_len(fh, 999_999, 100).await;
+    let result = set_len(&vm, 999_999, 100).await;
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
@@ -255,8 +247,8 @@ async fn test_set_len_success() {
     .await
     .expect("open");
 
-    set_len(fh, fd, 42).await.expect("set_len");
-    let meta = metadata(fh, fd).await.expect("metadata");
+    set_len(&vm, fd, 42).await.expect("set_len");
+    let meta = metadata(&vm, fd).await.expect("metadata");
     assert_eq!(meta.len(), 42);
 
     close(fh, fd).await;
@@ -282,8 +274,8 @@ async fn test_sync_all_success() {
     .await
     .expect("open");
 
-    write_all(fh, fd, b"sync test").await.expect("write_all");
-    sync_all(fh, fd).await.expect("sync_all");
+    write_all(&vm, fd, b"sync test").await.expect("write_all");
+    sync_all(&vm, fd).await.expect("sync_all");
 
     close(fh, fd).await;
     let _ = std::fs::remove_file(&path);
@@ -308,10 +300,10 @@ async fn test_sync_data_success() {
     .await
     .expect("open");
 
-    write_all(fh, fd, b"sync data test")
+    write_all(&vm, fd, b"sync data test")
         .await
         .expect("write_all");
-    sync_data(fh, fd).await.expect("sync_data");
+    sync_data(&vm, fd).await.expect("sync_data");
 
     close(fh, fd).await;
     let _ = std::fs::remove_file(&path);
@@ -330,11 +322,11 @@ async fn test_try_clone() {
         .await
         .expect("open");
 
-    let cloned_fd = try_clone(fh, rm, fd).await.expect("try_clone");
+    let cloned_fd = try_clone(&vm, fd).await.expect("try_clone");
     assert_ne!(fd, cloned_fd);
 
     let mut buf = vec![0u8; 15];
-    let n = read(fh, cloned_fd, &mut buf).await.expect("read cloned");
+    let n = read(&vm, cloned_fd, &mut buf).await.expect("read cloned");
     assert_eq!(n, 15);
     assert_eq!(&buf, b"clone test data");
 
@@ -364,12 +356,12 @@ async fn test_read_at_write_at() {
 
     // Write at offset 5
     let data = b"hello";
-    let n = write_at(fh, fd, data, 5).await.expect("write_at");
+    let n = write_at(&vm, fd, data, 5).await.expect("write_at");
     assert_eq!(n, data.len());
 
     // Read at offset 5
     let mut buf = vec![0u8; 5];
-    let n = read_at(fh, fd, &mut buf, 5).await.expect("read_at");
+    let n = read_at(&vm, fd, &mut buf, 5).await.expect("read_at");
     assert_eq!(n, 5);
     assert_eq!(&buf, b"hello");
 
@@ -395,15 +387,15 @@ async fn test_readv_writev() {
         .expect("open");
 
     let chunks = vec![b"hello ".to_vec(), b"world".to_vec()];
-    let n = writev(fh, fd, chunks).await.expect("writev");
+    let n = writev(&vm, fd, chunks).await.expect("writev");
     assert_eq!(n, 11);
 
-    seek(fh, fd, std::io::SeekFrom::Start(0))
+    seek(&vm, fd, std::io::SeekFrom::Start(0))
         .await
         .expect("seek");
 
     let bufs = vec![vec![0u8; 6], vec![0u8; 5]];
-    let (n, filled) = readv(fh, fd, bufs).await.expect("readv");
+    let (n, filled) = readv(&vm, fd, bufs).await.expect("readv");
     assert_eq!(n, 11);
     assert_eq!(
         filled.first().map(Vec::as_slice),
@@ -446,7 +438,7 @@ async fn test_readv_returns_after_one_partial_socket_read() {
 
     let (read, chunks) = tokio::time::timeout(
         Duration::from_secs(1),
-        readv(file_handles, fd, vec![vec![0; 2], vec![0; 3]]),
+        readv(&vm, fd, vec![vec![0; 2], vec![0; 3]]),
     )
     .await
     .expect("readv must not wait for the remaining bytes")
@@ -524,7 +516,7 @@ async fn test_open_forwards_open_reparse_point_flag() {
     )
     .await
     .expect("open reparse point");
-    let metadata = metadata(file_handles, fd).await.expect("link metadata");
+    let metadata = metadata(&vm, fd).await.expect("link metadata");
     assert_ne!(0, metadata.file_attributes() & 0x0000_0400);
     close(file_handles, fd).await;
 }
@@ -542,10 +534,10 @@ async fn test_lock_unlock() {
         .await
         .expect("open");
 
-    let result = lock(fh, fd, false, true).await.expect("lock");
+    let result = lock(&vm, fd, false, true).await.expect("lock");
     assert_eq!(result, 0);
 
-    unlock(fh, fd).await.expect("unlock");
+    unlock(&vm, fd).await.expect("unlock");
 
     close(fh, fd).await;
     let _ = std::fs::remove_file(&path);
@@ -564,10 +556,10 @@ async fn test_lock_shared() {
         .await
         .expect("open");
 
-    let result = lock(fh, fd, true, true).await.expect("lock shared");
+    let result = lock(&vm, fd, true, true).await.expect("lock shared");
     assert_eq!(result, 0);
 
-    unlock(fh, fd).await.expect("unlock");
+    unlock(&vm, fd).await.expect("unlock");
 
     close(fh, fd).await;
     let _ = std::fs::remove_file(&path);
@@ -635,7 +627,7 @@ async fn test_open_append() {
     .await
     .expect("open append");
 
-    write_all(fh, fd, b" appended").await.expect("write");
+    write_all(&vm, fd, b" appended").await.expect("write");
     close(fh, fd).await;
 
     let content = std::fs::read(&path).unwrap();
@@ -652,10 +644,10 @@ async fn test_locking_nonblocking_and_error_paths() {
     let rm = vm.resource_manager();
 
     // Bad fd errors across lock, unlock, lock_range, unlock_range.
-    assert!(lock(fh, 999_999, false, false).await.is_err());
-    assert!(unlock(fh, 999_999).await.is_err());
-    assert!(lock_range(fh, 999_999, 0, 10, false, false).await.is_err());
-    assert!(unlock_range(fh, 999_999, 0, 10).await.is_err());
+    assert!(lock(&vm, 999_999, false, false).await.is_err());
+    assert!(unlock(&vm, 999_999).await.is_err());
+    assert!(lock_range(&vm, 999_999, 0, 10, false, false).await.is_err());
+    assert!(unlock_range(&vm, 999_999, 0, 10).await.is_err());
 
     let path = temp_path("_test_mf_lock_edges.tmp");
     std::fs::write(&path, b"lock edge test data").unwrap();
@@ -664,30 +656,338 @@ async fn test_locking_nonblocking_and_error_paths() {
         .expect("open");
 
     // Non-blocking shared and exclusive locks + unlock.
-    assert_eq!(lock(fh, fd, true, false).await.expect("try_lock_shared"), 0);
-    unlock(fh, fd).await.expect("unlock shared");
-    assert_eq!(lock(fh, fd, false, false).await.expect("try_lock"), 0);
-    unlock(fh, fd).await.expect("unlock exclusive");
+    assert_eq!(
+        lock(&vm, fd, true, false).await.expect("try_lock_shared"),
+        0
+    );
+    unlock(&vm, fd).await.expect("unlock shared");
+    assert_eq!(lock(&vm, fd, false, false).await.expect("try_lock"), 0);
+    unlock(&vm, fd).await.expect("unlock exclusive");
 
     // Range lock/unlock with i64::MAX (EOF) and overflow errors on position/size.
     assert!(
-        lock_range(fh, fd, u64::MAX, 10, false, false)
+        lock_range(&vm, fd, u64::MAX, 10, false, false)
             .await
             .is_err()
     );
-    assert!(lock_range(fh, fd, 0, u64::MAX, false, false).await.is_err());
-    assert!(unlock_range(fh, fd, u64::MAX, 10).await.is_err());
-    assert!(unlock_range(fh, fd, 0, u64::MAX).await.is_err());
+    assert!(
+        lock_range(&vm, fd, 0, u64::MAX, false, false)
+            .await
+            .is_err()
+    );
+    assert!(unlock_range(&vm, fd, u64::MAX, 10).await.is_err());
+    assert!(unlock_range(&vm, fd, 0, u64::MAX).await.is_err());
     assert_eq!(
-        lock_range(fh, fd, 0, i64::MAX.cast_unsigned(), false, false)
+        lock_range(&vm, fd, 0, i64::MAX.cast_unsigned(), false, false)
             .await
             .expect("lock to eof"),
         0
     );
-    unlock_range(fh, fd, 0, i64::MAX.cast_unsigned())
+    unlock_range(&vm, fd, 0, i64::MAX.cast_unsigned())
         .await
         .expect("unlock to eof");
 
     close(fh, fd).await;
     let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_stdio_read_while_another_file_is_blocked() -> ristretto_types::Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::time::Duration;
+
+    let (vm, _thread, _) = crate::test::version_thread_with_stdio(
+        ristretto_classloader::JAVA_25_VERSION,
+        b"x".to_vec(),
+    )
+    .await?;
+    let (reader, writer) = std::io::pipe()?;
+    let file = tokio::fs::File::from_std(OwnedFd::from(reader).into());
+    vm.file_handles()
+        .insert(42, FileHandle::from((file, false)))
+        .await?;
+
+    // Poll the pipe first so that its read is already pending when stdin runs.
+    let mut byte = [0];
+    let mut blocked = std::pin::pin!(read(&*vm, 42, &mut byte));
+    tokio::select! {
+        biased;
+        result = &mut blocked => panic!("pipe returned early: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    let mut input = [0];
+    let result = tokio::time::timeout(Duration::from_secs(2), read(&*vm, 0, &mut input)).await;
+    drop(writer);
+    assert_eq!(blocked.await?, 0);
+    assert_eq!(
+        result.expect("stdin waited for an unrelated descriptor")?,
+        1
+    );
+    assert_eq!(input, *b"x");
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn test_stdio_write_and_flush_use_blocking_workers() -> ristretto_types::Result<()> {
+    use std::io::Write;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    struct ShortWriter {
+        worker: std::thread::ThreadId,
+        data: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert_ne!(self.worker, std::thread::current().id());
+            self.data.extend(buf.iter().take(2));
+            Ok(buf.len().min(2))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            assert_ne!(self.worker, std::thread::current().id());
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let output = Arc::new(Mutex::new(ShortWriter {
+        worker: std::thread::current().id(),
+        data: Vec::new(),
+        flushes: 0,
+    }));
+    let config = ristretto_vm::ConfigurationBuilder::new()
+        .stdout(output.clone())
+        .stderr(output.clone())
+        .batch_compilation(false)
+        .build()?;
+    let vm = ristretto_vm::VM::new(config).await?;
+    assert_eq!(write(&*vm, 1, b"abc").await?, 2);
+    assert_eq!(writev(&*vm, 2, vec![vec![b'c'], b"de".to_vec()]).await?, 2);
+    write_all(&*vm, 1, b"efgh").await?;
+    sync_all(&*vm, 2).await?;
+    let writer = output.lock().await;
+    assert_eq!(writer.data, b"abcdefgh");
+    assert_eq!(writer.flushes, 4);
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn test_stdio_channel_flush_error_preserves_progress() -> ristretto_types::Result<()> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    #[derive(Default)]
+    struct BufferedOutput {
+        bytes: Vec<u8>,
+        blocked: bool,
+    }
+    impl Write for BufferedOutput {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.blocked {
+                Err(ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let writer = Arc::new(Mutex::new(BufferedOutput::default()));
+    let config = ristretto_vm::ConfigurationBuilder::new()
+        .stdout(writer.clone())
+        .batch_compilation(false)
+        .build()?;
+    let vm = ristretto_vm::VM::new(config).await?;
+    writer.lock().await.blocked = true;
+    assert_eq!(write(&*vm, 1, b"X").await?, 1);
+    assert_eq!(
+        writev(&*vm, 1, vec![vec![b'Y']])
+            .await
+            .expect_err("pending flush")
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    writer.lock().await.blocked = false;
+    assert_eq!(write(&*vm, 1, b"Y").await?, 1);
+    assert_eq!(writer.lock().await.bytes, b"XY");
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn test_managed_files_stdio_and_bad_fd_queries() -> ristretto_types::Result<()> {
+    use std::io::ErrorKind;
+
+    let (vm, _thread, _) = crate::test::version_thread_with_stdio(
+        ristretto_classloader::JAVA_25_VERSION,
+        b"x".to_vec(),
+    )
+    .await?;
+
+    assert_eq!(
+        size(&*vm, 99_999).await.expect_err("bad fd").kind(),
+        ErrorKind::NotFound
+    );
+    assert!(!is_regular_file(&*vm, 99_999).await);
+    assert_eq!(
+        is_other(&*vm, 99_999).await.expect_err("bad fd").kind(),
+        ErrorKind::NotFound
+    );
+    assert!(is_other(&*vm, 0).await?);
+    assert_eq!(
+        available(&*vm, 99_999).await.expect_err("bad fd").kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(available(&*vm, 0).await?, 0);
+    let mut buf = [0u8; 4];
+    assert_eq!(
+        read_at(&*vm, 99_999, &mut buf, 0)
+            .await
+            .expect_err("bad fd")
+            .kind(),
+        ErrorKind::NotFound
+    );
+    assert!(readv(&*vm, 1, vec![vec![0; 4]]).await.is_err());
+    assert_eq!(readv(&*vm, 0, vec![]).await?.0, 0);
+    let (read_count, chunks) = readv(&*vm, 0, vec![vec![0; 1], vec![0; 4]]).await?;
+    assert_eq!(read_count, 1);
+    assert_eq!(chunks.first().map(Vec::as_slice), Some(&b"x"[..]));
+    assert_eq!(write(&*vm, 1, b"").await?, 0);
+    write_all(&*vm, 1, b"").await?;
+    assert!(write_at(&*vm, 0, b"a", 0).await.is_err());
+    #[cfg(target_family = "unix")]
+    {
+        assert!(lock(&*vm, 0, true, false).await.is_err());
+        assert!(unlock(&*vm, 0).await.is_err());
+    }
+    assert_eq!(
+        try_clone(&*vm, 0)
+            .await
+            .expect_err("redirected clone")
+            .kind(),
+        ErrorKind::Unsupported
+    );
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn test_managed_files_transfer_and_stderr_close() -> ristretto_types::Result<()> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    struct BrokenStderrFlush;
+    impl Write for BrokenStderrFlush {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::new(ErrorKind::BrokenPipe, "flush failed"))
+        }
+    }
+
+    let (vm, _thread, _) =
+        crate::test::version_thread_with_stdio(ristretto_classloader::JAVA_25_VERSION, Vec::new())
+            .await?;
+
+    let temp = tempfile::NamedTempFile::new()?;
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temp.path())
+        .await?;
+    let fd = 9_950;
+    vm.file_handles()
+        .insert(fd, FileHandle::from((file, false)))
+        .await?;
+    write_all(&*vm, fd, b"abcd").await?;
+    assert_eq!(size(&*vm, fd).await?, 4);
+    assert!(!is_other(&*vm, fd).await?);
+
+    #[cfg(unix)]
+    {
+        assert!(
+            transfer_regular(&*vm, 1, fd, vec![0; 4], Some(0))
+                .await
+                .is_err()
+        );
+        assert!(
+            transfer_regular(&*vm, fd, 0, vec![0; 4], Some(0))
+                .await
+                .is_err()
+        );
+        assert!(
+            transfer_regular(&*vm, 0, fd, vec![0; 4], Some(0))
+                .await
+                .is_err()
+        );
+        seek(&*vm, fd, std::io::SeekFrom::Start(0)).await?;
+        assert_eq!(
+            transfer_regular(&*vm, fd, fd, vec![0; 4], Some(4)).await?,
+            4
+        );
+        assert_eq!(size(&*vm, fd).await?, 8);
+        seek(&*vm, fd, std::io::SeekFrom::End(0)).await?;
+        assert_eq!(
+            transfer_regular(&*vm, fd, fd, vec![0; 4], Some(8)).await?,
+            0
+        );
+    }
+    close(vm.file_handles(), fd).await;
+
+    let broken_config = ristretto_vm::ConfigurationBuilder::new()
+        .stderr(Arc::new(Mutex::new(BrokenStderrFlush)))
+        .batch_compilation(false)
+        .build()?;
+    let broken_vm = ristretto_vm::VM::new(broken_config).await?;
+    assert_eq!(
+        sync_all(&*broken_vm, 2)
+            .await
+            .expect_err("sync flush failure")
+            .kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert_eq!(write(&*broken_vm, 2, b"e").await?, 1);
+    assert!(stdio::check_close(&*broken_vm, 2).is_err());
+    assert!(stdio::check_close(&*broken_vm, 99_999).is_ok());
+    Ok(())
+}
+
+#[cfg(target_family = "unix")]
+#[tokio::test]
+async fn test_lock_nonblocking_conflict_returns_minus_one() -> ristretto_types::Result<()> {
+    let (vm, _hold) = test_vm().await;
+    let temp = tempfile::NamedTempFile::new()?;
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temp.path())?;
+    holder.lock()?;
+    let target = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temp.path())
+        .await?;
+    let fd = 9_951;
+    vm.file_handles()
+        .insert(fd, FileHandle::from((target, false)))
+        .await?;
+    assert_eq!(lock(&vm, fd, true, false).await?, -1);
+    assert_eq!(lock(&vm, fd, false, false).await?, -1);
+    close(vm.file_handles(), fd).await;
+    holder.unlock()?;
+    Ok(())
 }

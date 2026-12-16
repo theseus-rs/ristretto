@@ -23,7 +23,7 @@ use ristretto_classloader::{
     ClassLoader, ClassLoaderType, ClassPath, ClassPathEntry, Object, Value, runtime,
 };
 use ristretto_gc::GarbageCollector;
-use ristretto_types::handles::{HandleManager, ThreadHandle};
+use ristretto_types::handles::{FileHandleManager, HandleManager, ThreadHandle};
 use ristretto_types::{NativeMemory, ResourceManager, StringFactory};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
@@ -151,7 +151,7 @@ impl VM {
                     resource_manager: ResourceManager::new(),
                     metrics,
                     thread_handles: HandleManager::new(),
-                    file_handles: HandleManager::new(),
+                    file_handles: FileHandleManager::default(),
                     #[cfg(not(target_family = "wasm"))]
                     socket_handles: HandleManager::new(),
                     member_handles: HandleManager::new(),

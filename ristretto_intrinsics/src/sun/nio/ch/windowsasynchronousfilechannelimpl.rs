@@ -96,7 +96,7 @@ pub async fn lock_file<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     validate_file_operation(vm.as_ref(), handle, None, "LockFile").await?;
-    let file = managed_files::clone_file(vm.file_handles(), handle)
+    let file = managed_files::clone_file(&*vm, handle)
         .await
         .map_err(|error| io_exception("LockFile", error))?;
 
@@ -163,7 +163,7 @@ pub async fn read_file<T: Thread + 'static>(
     let offset = u64::try_from(offset).map_err(|_| io_exception("ReadFile", "negative offset"))?;
     let vm = thread.vm()?;
     validate_file_operation(vm.as_ref(), handle, Some((address, length)), "ReadFile").await?;
-    let file = managed_files::clone_file(vm.file_handles(), handle)
+    let file = managed_files::clone_file(&*vm, handle)
         .await
         .map_err(|error| io_exception("ReadFile", error))?;
 
@@ -207,7 +207,7 @@ pub async fn write_file<T: Thread + 'static>(
     let offset = u64::try_from(offset).map_err(|_| io_exception("WriteFile", "negative offset"))?;
     let vm = thread.vm()?;
     validate_file_operation(vm.as_ref(), handle, Some((address, length)), "WriteFile").await?;
-    let file = managed_files::clone_file(vm.file_handles(), handle)
+    let file = managed_files::clone_file(&*vm, handle)
         .await
         .map_err(|error| io_exception("WriteFile", error))?;
     let data = if length == 0 {

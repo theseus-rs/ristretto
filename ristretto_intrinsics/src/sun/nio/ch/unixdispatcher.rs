@@ -1,13 +1,13 @@
+use crate::java::nio::mapped_regions::MappedRegions;
+use crate::sun::nio::fs::managed_files;
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
+use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
-
-use crate::sun::nio::fs::managed_files;
-use ristretto_types::Thread;
 
 #[intrinsic_method(
     "sun/nio/ch/UnixDispatcher.close0(Ljava/io/FileDescriptor;)V",
@@ -26,10 +26,17 @@ pub async fn close_0<T: Thread + 'static>(
         object.value("fd")?.as_i32()?
     };
     let vm = thread.vm()?;
+    if let Ok(regions) = vm.resource_manager().get_or_init(MappedRegions::new) {
+        regions.detach_fd(i64::from(fd));
+    }
     managed_files::close(vm.file_handles(), i64::from(fd)).await;
-    let _ = super::posix::close_descriptor(&*vm, fd)?;
+    #[cfg(target_family = "unix")]
+    if fd > 2 {
+        let _ = super::posix::close_descriptor(&*vm, fd)?;
+    }
     #[cfg(not(target_family = "wasm"))]
     vm.socket_handles().remove(&fd).await;
+    managed_files::stdio::check_close(&*vm, i64::from(fd))?;
     Ok(None)
 }
 
@@ -46,10 +53,17 @@ pub fn init<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_21)
 )]
 pub async fn pre_close_0<T: Thread + 'static>(
-    thread: Arc<T>,
-    parameters: Parameters,
+    #[cfg_attr(not(target_family = "unix"), expect(unused_variables))] thread: Arc<T>,
+    #[cfg_attr(not(target_family = "unix"), expect(unused_variables))] parameters: Parameters,
 ) -> Result<Option<Value>> {
-    super::filedispatcherimpl::pre_close_0(thread, parameters).await
+    #[cfg(target_family = "unix")]
+    {
+        super::filedispatcherimpl::pre_close_0(thread, parameters).await
+    }
+    #[cfg(not(target_family = "unix"))]
+    {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

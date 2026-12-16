@@ -26,7 +26,7 @@ use ristretto_classloader::{
 use ristretto_gc::{ClassUnloadingHook, GarbageCollector, ObjectHeader, Statistics};
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::handles::SocketHandle;
-use ristretto_types::handles::{FileHandle, HandleManager, MemberHandle, ThreadHandle};
+use ristretto_types::handles::{FileHandleManager, HandleManager, MemberHandle, ThreadHandle};
 use ristretto_types::{NativeMemory, ResourceManager, StringFactory};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -87,7 +87,7 @@ pub struct VM {
     /// The VM thread handles
     thread_handles: HandleManager<u64, ThreadHandle<Thread>>,
     /// The VM file handles
-    file_handles: HandleManager<i64, FileHandle>,
+    file_handles: FileHandleManager,
     /// Socket handles for TCP/UDP sockets.
     #[cfg(not(target_family = "wasm"))]
     socket_handles: HandleManager<i32, SocketHandle>,
@@ -635,7 +635,7 @@ impl VM {
     }
 
     /// Get the VM file handles
-    pub(crate) fn file_handles(&self) -> &HandleManager<i64, FileHandle> {
+    pub(crate) fn file_handles(&self) -> &FileHandleManager {
         &self.file_handles
     }
 
@@ -1229,7 +1229,7 @@ impl ristretto_types::VM for VM {
         self.configuration.is_stderr_redirected()
     }
 
-    fn file_handles(&self) -> &HandleManager<i64, FileHandle> {
+    fn file_handles(&self) -> &FileHandleManager {
         Self::file_handles(self)
     }
 

@@ -357,6 +357,11 @@ pub async fn make_pipe<T: Thread + 'static>(
 
         let read_tokio = tokio::fs::File::from_std(read_file);
         let write_tokio = tokio::fs::File::from_std(write_file);
+        #[cfg(unix)]
+        let (read_tokio, write_tokio) = (
+            crate::java::io::filedescriptor::reserve_stdio(read_tokio)?,
+            crate::java::io::filedescriptor::reserve_stdio(write_tokio)?,
+        );
 
         let vm = thread.vm()?;
         let file_handles = vm.file_handles();

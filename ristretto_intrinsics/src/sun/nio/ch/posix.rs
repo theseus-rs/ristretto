@@ -56,20 +56,38 @@ pub(crate) fn last_io_exception(operation: &str) -> ristretto_types::Error {
     io_exception(operation, &std::io::Error::last_os_error())
 }
 
-pub(crate) fn register_descriptor<V: VM + ?Sized>(vm: &V, fd: i32) -> Result<()> {
+#[expect(unsafe_code)]
+pub(crate) fn register_descriptor<V: VM + ?Sized>(vm: &V, fd: i32) -> Result<i32> {
+    use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+
+    let fd = if (0..=libc::STDERR_FILENO).contains(&fd) {
+        // SAFETY: `fd` is a newly created, exclusively owned descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        // Keep 0, 1, and 2 reserved for Java standard streams when duplicable.
+        // Non-duplicable descriptors (such as BSD/macOS kqueue) stay as-is.
+        // SAFETY: `F_DUPFD_CLOEXEC` takes an integer argument and duplicates `fd`.
+        let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if moved >= 0 {
+            drop(owned);
+            moved
+        } else {
+            owned.into_raw_fd()
+        }
+    } else {
+        fd
+    };
     let result = vm
         .resource_manager()
         .get_or_init(NativeDescriptors::default)
         .and_then(|descriptors| descriptors.insert(fd));
     if result.is_err() {
-        #[expect(unsafe_code)]
         // SAFETY: registration transfers ownership of this newly created descriptor;
         // a failed transfer leaves ownership with this function.
         unsafe {
             libc::close(fd);
         }
     }
-    result
+    result.map(|()| fd)
 }
 
 #[expect(unsafe_code)]

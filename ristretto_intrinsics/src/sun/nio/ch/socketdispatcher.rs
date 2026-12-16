@@ -62,7 +62,7 @@ pub(super) async fn wait_raw_socket<T: Thread + 'static>(
             use windows_sys::Win32::Networking::WinSock::{POLLIN, POLLOUT};
 
             let events = if write { POLLOUT } else { POLLIN };
-            super::net::poll::poll_socket_once(
+            super::net::poll::poll_once(
                 raw_socket,
                 events,
                 i32::try_from(SIGNAL_CHECK_INTERVAL.as_millis()).unwrap_or(100),
@@ -145,14 +145,21 @@ fn socket_io_status(operation: &str, error: &std::io::Error) -> Result<i64> {
     }
 }
 
-async fn read_file_descriptor<V: VM>(
-    vm: &V,
+async fn read_file_descriptor<T: Thread>(
+    thread: &T,
+    vm: &T::Vm,
     fd: i32,
     address: i64,
     count: usize,
 ) -> Result<Option<Value>> {
     let mut buf = zeroed_buffer(count, "SocketDispatcher.read0")?;
-    match managed_files::read(vm.file_handles(), i64::from(fd), &mut buf).await {
+    match super::channel_io(
+        thread,
+        i64::from(fd),
+        managed_files::read(vm, i64::from(fd), &mut buf),
+    )
+    .await
+    {
         Ok(0) if count > 0 => Ok(Some(Value::Int(-1))),
         Ok(n) => {
             if n > 0 {
@@ -168,8 +175,9 @@ async fn read_file_descriptor<V: VM>(
     }
 }
 
-async fn readv_file_descriptor<V: VM>(
-    vm: &V,
+async fn readv_file_descriptor<T: Thread>(
+    thread: &T,
+    vm: &T::Vm,
     fd: i32,
     iov_entries: &[(i64, usize)],
 ) -> Result<Option<Value>> {
@@ -184,16 +192,21 @@ async fn readv_file_descriptor<V: VM>(
         return Ok(Some(Value::Long(0)));
     }
 
-    let (n, returned_chunks) =
-        match managed_files::readv(vm.file_handles(), i64::from(fd), chunks).await {
-            Ok(result) => result,
-            Err(error) => {
-                return Ok(Some(Value::Long(socket_io_status(
-                    "SocketDispatcher.readv0",
-                    &error,
-                )?)));
-            }
-        };
+    let (n, returned_chunks) = match super::channel_io(
+        thread,
+        i64::from(fd),
+        managed_files::readv(vm, i64::from(fd), chunks),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            return Ok(Some(Value::Long(socket_io_status(
+                "SocketDispatcher.readv0",
+                &error,
+            )?)));
+        }
+    };
     if n == 0 {
         return Ok(Some(Value::Long(-1)));
     }
@@ -220,8 +233,19 @@ async fn readv_file_descriptor<V: VM>(
     Ok(Some(Value::Long(total)))
 }
 
-async fn write_file_descriptor<V: VM>(vm: &V, fd: i32, data: &[u8]) -> Result<Option<Value>> {
-    let n = match managed_files::write(vm.file_handles(), i64::from(fd), data).await {
+async fn write_file_descriptor<T: Thread, V: VM>(
+    thread: &T,
+    vm: &V,
+    fd: i32,
+    data: &[u8],
+) -> Result<Option<Value>> {
+    let n = match super::channel_io(
+        thread,
+        i64::from(fd),
+        managed_files::write(vm, i64::from(fd), data),
+    )
+    .await
+    {
         Ok(n) => n,
         Err(error) => {
             return Ok(Some(Value::Int(i32::try_from(socket_io_status(
@@ -233,11 +257,22 @@ async fn write_file_descriptor<V: VM>(vm: &V, fd: i32, data: &[u8]) -> Result<Op
     Ok(Some(Value::Int(i32::try_from(n)?)))
 }
 
-async fn writev_file_descriptor<V: VM>(vm: &V, fd: i32, data: &[u8]) -> Result<Option<Value>> {
+async fn writev_file_descriptor<T: Thread, V: VM>(
+    thread: &T,
+    vm: &V,
+    fd: i32,
+    data: &[u8],
+) -> Result<Option<Value>> {
     if data.is_empty() {
         return Ok(Some(Value::Long(0)));
     }
-    let n = match managed_files::write(vm.file_handles(), i64::from(fd), data).await {
+    let n = match super::channel_io(
+        thread,
+        i64::from(fd),
+        managed_files::write(vm, i64::from(fd), data),
+    )
+    .await
+    {
         Ok(n) => n,
         Err(error) => {
             return Ok(Some(Value::Long(socket_io_status(
@@ -277,7 +312,7 @@ pub async fn read_0<T: Thread + 'static>(
     // For TcpStream: loop with try_read, dropping guard between retries to avoid deadlock
     loop {
         let Some(handle) = vm.socket_handles().get(&fd).await else {
-            return read_file_descriptor(&*vm, fd, address, count).await;
+            return read_file_descriptor(&*thread, &*vm, fd, address, count).await;
         };
 
         if let Some(stream) = handle.socket_type.as_tcp_stream() {
@@ -402,7 +437,7 @@ pub async fn readv_0<T: Thread + 'static>(
     // Loop with try_read, dropping guard between retries to avoid deadlock
     loop {
         let Some(handle) = vm.socket_handles().get(&fd).await else {
-            return readv_file_descriptor(&*vm, fd, &iov_entries).await;
+            return readv_file_descriptor(&*thread, &*vm, fd, &iov_entries).await;
         };
 
         if let Some(stream) = handle.socket_type.as_tcp_stream() {
@@ -554,14 +589,14 @@ pub async fn write_0<T: Thread + 'static>(
     let data = native_bytes(
         vm.native_memory(),
         address,
-        count,
+        super::write_size(i64::from(fd), count),
         "SocketDispatcher.write0",
     )?;
 
     // Loop with try_write, dropping guard between retries to avoid deadlock
     loop {
         let Some(handle) = vm.socket_handles().get(&fd).await else {
-            return write_file_descriptor(&*vm, fd, &data).await;
+            return write_file_descriptor(&*thread, &*vm, fd, &data).await;
         };
 
         if let Some(stream) = handle.socket_type.as_tcp_stream() {
@@ -657,7 +692,8 @@ pub async fn writev_0<T: Thread + 'static>(
         .get(&fd)
         .await
         .is_some_and(|guard| guard.non_blocking);
-    let iov_entries = parse_iovecs(vm.native_memory(), iov_address, iov_count)?;
+    let mut iov_entries = parse_iovecs(vm.native_memory(), iov_address, iov_count)?;
+    super::limit_write_iovecs(i64::from(fd), &mut iov_entries);
     let total_len = iov_entries.iter().try_fold(0usize, |total, (_, length)| {
         total
             .checked_add(*length)
@@ -677,7 +713,7 @@ pub async fn writev_0<T: Thread + 'static>(
     // Loop with try_write, dropping guard between retries to avoid deadlock
     loop {
         let Some(handle) = vm.socket_handles().get(&fd).await else {
-            return writev_file_descriptor(&*vm, fd, &data).await;
+            return writev_file_descriptor(&*thread, &*vm, fd, &data).await;
         };
 
         if let Some(stream) = handle.socket_type.as_tcp_stream() {
@@ -998,7 +1034,7 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
     async fn test_file_descriptor_fallback_helpers() -> Result<()> {
-        let (vm, _thread) = crate::test::java17_thread().await?;
+        let (vm, thread) = crate::test::java17_thread().await?;
         let temp_file = tempfile::NamedTempFile::new()?;
         std::fs::write(temp_file.path(), b"abcdef")?;
         let file = tokio::fs::OpenOptions::new()
@@ -1016,16 +1052,16 @@ mod tests {
             .allocate(6)
             .expect("native memory allocation");
         assert_eq!(
-            read_file_descriptor(&*vm, fd, address, 6).await?,
+            read_file_descriptor(&*thread, &*vm, fd, address, 6).await?,
             Some(Value::Int(6))
         );
         assert_eq!(vm.native_memory().read_bytes(address, 6), b"abcdef");
         assert_eq!(
-            read_file_descriptor(&*vm, fd, address, 1).await?,
+            read_file_descriptor(&*thread, &*vm, fd, address, 1).await?,
             Some(Value::Int(-1))
         );
 
-        managed_files::seek(vm.file_handles(), i64::from(fd), SeekFrom::Start(0)).await?;
+        managed_files::seek(&*vm, i64::from(fd), SeekFrom::Start(0)).await?;
         let first = vm
             .native_memory()
             .allocate(2)
@@ -1036,38 +1072,54 @@ mod tests {
             .expect("native memory allocation");
         let entries = [(first, 2), (second, 4)];
         assert_eq!(
-            readv_file_descriptor(&*vm, fd, &entries).await?,
+            readv_file_descriptor(&*thread, &*vm, fd, &entries).await?,
             Some(Value::Long(6))
         );
         assert_eq!(vm.native_memory().read_bytes(first, 2), b"ab");
         assert_eq!(vm.native_memory().read_bytes(second, 4), b"cdef");
         assert_eq!(
-            readv_file_descriptor(&*vm, fd, &entries).await?,
+            readv_file_descriptor(&*thread, &*vm, fd, &entries).await?,
             Some(Value::Long(-1))
         );
         assert_eq!(
-            readv_file_descriptor(&*vm, fd, &[]).await?,
+            readv_file_descriptor(&*thread, &*vm, fd, &[]).await?,
             Some(Value::Long(0))
         );
 
-        managed_files::seek(vm.file_handles(), i64::from(fd), SeekFrom::Start(0)).await?;
+        managed_files::seek(&*vm, i64::from(fd), SeekFrom::Start(0)).await?;
         assert_eq!(
-            write_file_descriptor(&*vm, fd, b"123").await?,
+            write_file_descriptor(&*thread, &*vm, fd, b"123").await?,
             Some(Value::Int(3))
         );
         assert_eq!(
-            writev_file_descriptor(&*vm, fd, b"45").await?,
+            writev_file_descriptor(&*thread, &*vm, fd, b"45").await?,
             Some(Value::Long(2))
         );
         assert_eq!(
-            writev_file_descriptor(&*vm, fd, &[]).await?,
+            writev_file_descriptor(&*thread, &*vm, fd, &[]).await?,
             Some(Value::Long(0))
         );
 
-        assert!(read_file_descriptor(&*vm, -1, address, 1).await.is_err());
-        assert!(readv_file_descriptor(&*vm, -1, &entries).await.is_err());
-        assert!(write_file_descriptor(&*vm, -1, b"x").await.is_err());
-        assert!(writev_file_descriptor(&*vm, -1, b"x").await.is_err());
+        assert!(
+            read_file_descriptor(&*thread, &*vm, -1, address, 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            readv_file_descriptor(&*thread, &*vm, -1, &entries)
+                .await
+                .is_err()
+        );
+        assert!(
+            write_file_descriptor(&*thread, &*vm, -1, b"x")
+                .await
+                .is_err()
+        );
+        assert!(
+            writev_file_descriptor(&*thread, &*vm, -1, b"x")
+                .await
+                .is_err()
+        );
         Ok(())
     }
 

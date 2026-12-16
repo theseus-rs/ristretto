@@ -13,6 +13,10 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use super::common::throw_unix_exception;
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::fd::OwnedFd;
 
 /// Read native errno from the last OS error.
 #[cfg(target_os = "linux")]
@@ -23,11 +27,10 @@ fn last_errno() -> i32 {
 /// Register a raw Unix file descriptor in the VM `file_handles` map so it can be
 /// read from / written to via `UnixNativeDispatcher.read`/`write`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn register_raw_fd<T: Thread + 'static>(thread: &Arc<T>, raw_fd: i32) -> Result<()> {
-    use std::os::fd::FromRawFd;
-    #[expect(unsafe_code)]
-    // SAFETY: `raw_fd` is a newly created, exclusively owned descriptor transferred into `File`.
-    let std_file = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+async fn register_raw_fd<T: Thread + 'static>(thread: &Arc<T>, file: OwnedFd) -> Result<i32> {
+    use std::os::fd::AsRawFd;
+    let std_file = std::fs::File::from(crate::java::io::filedescriptor::reserve_stdio(file)?);
+    let raw_fd = std_file.as_raw_fd();
     let tokio_file = tokio::fs::File::from_std(std_file);
     let handle = FileHandle {
         file: tokio_file,
@@ -44,7 +47,7 @@ async fn register_raw_fd<T: Thread + 'static>(thread: &Arc<T>, raw_fd: i32) -> R
                 "Failed to register file descriptor {raw_fd}: {error}"
             ))
         })?;
-    Ok(())
+    Ok(raw_fd)
 }
 
 #[intrinsic_method("sun/nio/fs/LinuxWatchService.configureBlocking(IZ)V", Any)]
@@ -168,7 +171,10 @@ pub async fn inotify_init<T: Thread + 'static>(
         if fd < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
         }
-        register_raw_fd(&thread, fd).await?;
+        #[expect(unsafe_code)]
+        // SAFETY: inotify_init returned a new owned descriptor.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let fd = register_raw_fd(&thread, owned).await?;
         Ok(Some(Value::Int(fd)))
     }
 
@@ -305,13 +311,18 @@ pub async fn socketpair<T: Thread + 'static>(
         if result < 0 {
             return Err(throw_unix_exception(&thread, last_errno()).await);
         }
-        let [first_fd, second_fd] = sv;
-        register_raw_fd(&thread, first_fd).await?;
-        if let Err(error) = register_raw_fd(&thread, second_fd).await {
-            let vm = thread.vm()?;
-            super::managed_files::close(vm.file_handles(), i64::from(first_fd)).await;
-            return Err(error);
-        }
+        #[expect(unsafe_code)]
+        // SAFETY: both ends of the new socketpair are owned, including on early return.
+        let [first, second] = sv.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let first_fd = register_raw_fd(&thread, first).await?;
+        let second_fd = match register_raw_fd(&thread, second).await {
+            Ok(fd) => fd,
+            Err(error) => {
+                let vm = thread.vm()?;
+                super::managed_files::close(vm.file_handles(), i64::from(first_fd)).await;
+                return Err(error);
+            }
+        };
         // Write the two fds into the int[] argument.
         let assigned = {
             let mut int_vec = array_value.as_int_vec_mut()?;

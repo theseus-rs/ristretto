@@ -142,6 +142,7 @@ struct ConformanceCase {
     tool: Option<String>,
     tool_args: Vec<String>,
     tool_stdin: Option<String>,
+    stdin: Option<String>,
     expect_exit_code: Option<i32>,
     stdout_contains: Vec<String>,
     stderr_contains: Vec<String>,
@@ -861,6 +862,7 @@ struct RawCaseSpec {
     tool: Option<String>,
     tool_args: Vec<String>,
     tool_stdin: Option<String>,
+    stdin: Option<String>,
     expect_exit_code: Option<i32>,
     stdout_contains: Vec<String>,
     stderr_contains: Vec<String>,
@@ -1058,6 +1060,10 @@ fn parse_single_case(
         .get("tool_stdin")
         .and_then(toml::Value::as_str)
         .map(str::to_string);
+    let stdin = case
+        .get("stdin")
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
     let expect_exit_code = case
         .get("expect_exit_code")
         .and_then(toml::Value::as_i64)
@@ -1109,6 +1115,7 @@ fn parse_single_case(
             tool: tool.clone(),
             tool_args: tool_args.clone(),
             tool_stdin: tool_stdin.clone(),
+            stdin: stdin.clone(),
             expect_exit_code,
             stdout_contains: stdout_contains.clone(),
             stderr_contains: stderr_contains.clone(),
@@ -1196,6 +1203,7 @@ fn load_conformance_cases(
             tool: item.tool,
             tool_args: item.tool_args,
             tool_stdin: item.tool_stdin,
+            stdin: item.stdin,
             expect_exit_code: item.expect_exit_code,
             stdout_contains: item.stdout_contains,
             stderr_contains: item.stderr_contains,
@@ -1877,7 +1885,11 @@ fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
         cmd.args(&base_args)
             .args(main_args)
             .current_dir(&case.source_dir);
-        let output = process::run(&mut cmd, case.timeout)?;
+        let output = process::run_with_stdin(
+            &mut cmd,
+            case.stdin.as_deref().map(str::as_bytes),
+            case.timeout,
+        )?;
         if case.oracle == OracleMode::Differential {
             output.require_success()?;
         } else if output.timed_out {
@@ -1998,7 +2010,12 @@ fn run_isolated(
             interpreted: engine.is_interpreted(),
             worker_threads,
         };
-        runs.push(run_isolated_request(&exe, &req, case.timeout)?);
+        runs.push(run_isolated_request(
+            &exe,
+            &req,
+            case.stdin.as_deref().map(str::as_bytes),
+            case.timeout,
+        )?);
     }
     Ok(runs)
 }
@@ -2007,6 +2024,7 @@ fn run_isolated(
 fn run_isolated_request(
     exe: &Path,
     request: &IsolatedRequest,
+    stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> std::result::Result<ReferenceRun, String> {
     // libtest writes progress notices to its stdout. Give Java its own stream before
@@ -2030,7 +2048,7 @@ fn run_isolated_request(
             .map_err(|error| error.to_string())?,
     )
     .current_dir(&request.source_dir);
-    let output = process::run(&mut cmd, timeout).map_err(|e| format!("{e:?}"))?;
+    let output = process::run_with_stdin(&mut cmd, stdin, timeout).map_err(|e| format!("{e:?}"))?;
     let bytes = fs::read(&stdout_file).map_err(|error| error.to_string())?;
     let stdout = String::from_utf8_lossy(&bytes).into_owned();
     if output.timed_out {
@@ -2080,7 +2098,7 @@ fn isolated_java_output_survives_nonzero_exit_and_libtest_progress() -> Result<(
         interpreted: true,
         worker_threads: 1,
     };
-    let output = run_isolated_request(&std::env::current_exe()?, &request, timeout)
+    let output = run_isolated_request(&std::env::current_exe()?, &request, None, timeout)
         .map_err(InternalError)?;
     assert_eq!(output.exit_code, Some(7));
     assert_eq!(output.stdout, message);
@@ -2166,6 +2184,13 @@ async fn run_vm_invocation(
         .garbage_collector(gc)
         .add_system_property("user.dir", user_dir)
         .interpreted(interpreted);
+    builder = if let Some(data) = &case.stdin {
+        builder.stdin(Arc::new(sync::Mutex::new(std::io::Cursor::new(
+            data.as_bytes().to_vec(),
+        ))))
+    } else {
+        builder.stdin(Arc::new(sync::Mutex::new(std::io::empty())))
+    };
     if let Some(main_module) = &case.main_module {
         builder = builder
             .add_module_path(case.class_dir.join("modules"))
