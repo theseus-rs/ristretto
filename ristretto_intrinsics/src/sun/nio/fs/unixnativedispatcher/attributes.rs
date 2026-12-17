@@ -28,6 +28,8 @@ use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::NullPointerException;
 use ristretto_types::Thread;
+#[cfg(target_family = "unix")]
+use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 #[cfg(target_family = "unix")]
 use std::os::unix::fs::MetadataExt;
@@ -506,6 +508,21 @@ pub async fn futimens<T: Thread + 'static>(
 }
 
 #[cfg(target_family = "unix")]
+async fn flush_and_lease_for_timestamp<T: Thread + 'static>(
+    thread: &Arc<T>,
+    file_handles: &ristretto_types::handles::FileHandleManager,
+    fd: i32,
+) -> Result<Option<impl std::ops::DerefMut<Target = ristretto_types::handles::FileHandle> + 'static>>
+{
+    match managed_files::flush_and_lease(file_handles, i64::from(fd)).await {
+        Ok(lease) => Ok(lease),
+        Err(error) => {
+            Err(throw_unix_exception(thread, error.raw_os_error().unwrap_or(libc::EIO)).await)
+        }
+    }
+}
+
+#[cfg(target_family = "unix")]
 #[intrinsic_method(
     "sun/nio/fs/UnixNativeDispatcher.futimens0(IJJ)V",
     GreaterThanOrEqual(JAVA_21)
@@ -520,6 +537,8 @@ pub async fn futimens_0<T: Thread + 'static>(
 
     #[cfg(target_family = "unix")]
     {
+        let vm = thread.vm()?;
+        let _lease = flush_and_lease_for_timestamp(&thread, vm.file_handles(), fd).await?;
         let times = [
             libc::timespec {
                 tv_sec: platform_time_component(access_time / 1_000_000_000),
@@ -571,6 +590,8 @@ pub async fn futimes_0<T: Thread + 'static>(
 
     #[cfg(target_family = "unix")]
     {
+        let vm = thread.vm()?;
+        let _lease = flush_and_lease_for_timestamp(&thread, vm.file_handles(), fd).await?;
         #[cfg(not(any(target_os = "android", target_os = "illumos", target_os = "solaris")))]
         let times = [
             libc::timeval {
@@ -1344,6 +1365,49 @@ mod tests {
             matches!(result, Err(ristretto_types::Error::ParametersUnderflow)),
             "expected ParametersUnderflow, got {result:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn timestamp_updates_propagate_pending_write_errors() -> Result<()> {
+        use ristretto_types::handles::{FileHandle, FileModeFlags};
+        use std::os::fd::AsRawFd;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let temp = tempfile::NamedTempFile::new()?;
+        let original = temp.as_file().metadata()?.modified()?;
+        // A read-only descriptor registered for writing produces a deferred EBADF
+        // while the raw timestamp syscalls would still succeed for the owner.
+        for nanos in [false, true] {
+            let file = tokio::fs::File::open(temp.path()).await?;
+            let fd = file.as_raw_fd();
+            let handles = vm.file_handles();
+            handles
+                .insert(
+                    i64::from(fd),
+                    FileHandle {
+                        file,
+                        append: false,
+                        mode: FileModeFlags::READ_WRITE,
+                    },
+                )
+                .await?;
+            assert_eq!(managed_files::write(&*vm, i64::from(fd), b"x").await?, 1);
+            let args = Parameters::new(vec![Value::Int(fd), Value::Long(0), Value::Long(0)]);
+            let result = if nanos {
+                futimens_0(thread.clone(), args).await
+            } else {
+                futimes_0(thread.clone(), args).await
+            };
+            managed_files::close(handles, i64::from(fd)).await;
+            let Err(ristretto_types::Error::Throwable(exception)) = result else {
+                panic!("expected UnixException, got {result:?}");
+            };
+            let exception = exception.as_object_ref()?;
+            assert_eq!(exception.class().name(), "sun/nio/fs/UnixException");
+            assert_eq!(exception.value("errno")?.as_i32()?, libc::EBADF);
+            assert_eq!(temp.as_file().metadata()?.modified()?, original);
+        }
+        Ok(())
     }
 
     #[tokio::test]

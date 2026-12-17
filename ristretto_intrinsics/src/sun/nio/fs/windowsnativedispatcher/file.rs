@@ -621,9 +621,11 @@ async fn set_file_time_via_handle(
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::SetFileTime;
-    let file_handle = file_handles.get(&fd).await.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "SetFileTime0: bad handle")
-    })?;
+    let file_handle = managed_files::flush_and_lease(file_handles, fd)
+        .await?
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "SetFileTime0: bad handle")
+        })?;
     let raw_handle = file_handle.file.as_raw_handle() as HANDLE;
     let to_filetime = |value: i64| -> FILETIME {
         let v = u64::from_ne_bytes(value.to_ne_bytes());

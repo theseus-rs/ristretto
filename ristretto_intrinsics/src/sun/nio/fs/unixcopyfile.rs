@@ -53,6 +53,11 @@ pub async fn transfer<T: Thread + 'static>(
         }
     }
 
+    if let Err(e) = managed_files::flush_if_open(vm.file_handles(), i64::from(dst)).await {
+        let errno = e.raw_os_error().unwrap_or(5);
+        return Err(throw_unix_exception(&thread, errno).await);
+    }
+
     Ok(None)
 }
 
