@@ -129,49 +129,25 @@ preview3Filesystem.types.Descriptor.prototype.readViaStream = function (offset) 
   return [stream, result] as unknown as ReturnType<typeof preview3ReadViaStream>;
 };
 
-/** Instantiate once per worker. Repeated calls retain JShell's VM and in-memory files. */
-export async function createEngine(assets: Assets, emit: (event: Event) => void) {
-  let request: Request;
-  let executing = false;
-  let terminal: Event | undefined;
-  let stopped = false;
-  let outputSize = 0;
-  let outputChunks = 0;
-  let outputLimitExceeded = false;
-  let stopComponent: (() => void) | undefined;
-  let notifyTerminal: (() => void) | undefined;
-  const send = (event: Event) => {
-    if (terminal || event.id !== request?.id) return;
-    if (event.type === 'output') {
-      outputSize += encoder.encode(event.text).length;
-      if (outputSize > OUTPUT_LIMIT) {
-        outputLimitExceeded = true;
-        stopped = true;
-        terminal = {
-          id: request.id,
-          type: 'error',
-          message: 'Output exceeded 1 MiB; session stopped.',
-        };
-        notifyTerminal?.();
-        stopComponent?.();
-        return;
-      }
-    }
-    if (['error', 'done', 'ready', 'completions'].includes(event.type)) {
-      terminal = event;
-      notifyTerminal?.();
-      return;
-    }
-    emit(event);
-  };
-  const decoder = new EventDecoder(send);
+type ComponentSetup = {
+  args: string[];
+  includeLanguages: boolean;
+  onStdout: (bytes: Uint8Array) => void;
+  onStderr: (bytes: Uint8Array) => void;
+};
+
+/**
+ * Mount the in-memory WASI filesystem and instantiate the shared playground component with
+ * Preview 2 and Preview 3 shims (network disabled).
+ */
+async function instantiatePlaygroundComponent(assets: Assets, setup: ComponentSetup) {
   const files = new Map(assets);
   const jdk = files.get('jdk.zip');
   if (!jdk) throw new Error('Missing runtime archive: jdk.zip');
   const root: Tree = {
     dir: {
       jdk: mergeArchives([jdk]),
-      languages: extractLanguageTree(assets),
+      ...(setup.includeLanguages ? { languages: extractLanguageTree(assets) } : {}),
       workspace: { dir: {} },
       tmp: { dir: {} },
     },
@@ -185,30 +161,14 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
   };
   preview3Cli._setCwd('/workspace');
   preview3Cli._setEnv({});
-  preview3Cli._setArgs(['ristretto_playground']);
+  preview3Cli._setArgs(setup.args);
   preview3Cli._setStdin({
     blockingRead() {
       throw { tag: 'closed' };
     },
   });
-  preview3Cli._setStdout({
-    write: (bytes) => {
-      outputChunks++;
-      decoder.push(bytes);
-    },
-  });
-  const stderr = new TextDecoder();
-  preview3Cli._setStderr({
-    write: (bytes) => {
-      outputChunks++;
-      send({
-        id: request.id,
-        type: 'output',
-        stream: 'stderr',
-        text: stderr.decode(bytes, { stream: true }),
-      });
-    },
-  });
+  preview3Cli._setStdout({ write: setup.onStdout });
+  preview3Cli._setStderr({ write: setup.onStderr });
   const shim = new WASIShim({
     sandbox: { enableNetwork: false },
     http: {
@@ -221,33 +181,6 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
     },
   });
   const preview2Imports = shim.getImportObject();
-  const drainOutput = async (closing: boolean) => {
-    if (closing) {
-      try {
-        await preview3Cli._shutdown();
-      } catch {
-        // Ignore shutdown failures when the guest already exited or trapped.
-      }
-      return;
-    }
-    // preview3-shim transfers stdout/stderr chunks asynchronously on a persistent stream
-    // that stays open across requests, and jco schedules stream completion on setTimeout.
-    // Wait for queued stream reads to deliver the terminal event without closing the reader.
-    for (let idleTicks = 0; !terminal && idleTicks < 5;) {
-      const before = outputChunks;
-      await new Promise<void>((resolve) => {
-        const finish = () => {
-          notifyTerminal = undefined;
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(finish, 0);
-        notifyTerminal = finish;
-      });
-      idleTicks = outputChunks === before ? idleTicks + 1 : 0;
-    }
-    await preview3Cli._flush();
-  };
   const preview3Base = {
     'wasi:cli/environment': preview3Cli.environment,
     'wasi:cli/exit': preview3Cli.exit,
@@ -297,11 +230,94 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
     ...preview3Base,
     ...preview3Versioned,
   } as unknown as ImportObject;
-  const component = await instantiate(async (name) => {
+  return instantiate(async (name) => {
     const bytes = files.get(name);
     if (!bytes) throw new Error(`Missing runtime module: ${name}`);
     return WebAssembly.compile(bytes);
   }, imports);
+}
+
+/** Instantiate once per worker. Repeated calls retain JShell's VM and in-memory files. */
+export async function createEngine(assets: Assets, emit: (event: Event) => void) {
+  let request: Request;
+  let executing = false;
+  let terminal: Event | undefined;
+  let stopped = false;
+  let outputSize = 0;
+  let outputChunks = 0;
+  let outputLimitExceeded = false;
+  let stopComponent: (() => void) | undefined;
+  let notifyTerminal: (() => void) | undefined;
+  const send = (event: Event) => {
+    if (terminal || event.id !== request?.id) return;
+    if (event.type === 'output') {
+      outputSize += encoder.encode(event.text).length;
+      if (outputSize > OUTPUT_LIMIT) {
+        outputLimitExceeded = true;
+        stopped = true;
+        terminal = {
+          id: request.id,
+          type: 'error',
+          message: 'Output exceeded 1 MiB; session stopped.',
+        };
+        notifyTerminal?.();
+        stopComponent?.();
+        return;
+      }
+    }
+    if (['error', 'done', 'ready', 'completions'].includes(event.type)) {
+      terminal = event;
+      notifyTerminal?.();
+      return;
+    }
+    emit(event);
+  };
+  const decoder = new EventDecoder(send);
+  const stderr = new TextDecoder();
+  const component = await instantiatePlaygroundComponent(assets, {
+    args: ['ristretto_playground'],
+    includeLanguages: true,
+    onStdout: (bytes) => {
+      outputChunks++;
+      decoder.push(bytes);
+    },
+    onStderr: (bytes) => {
+      outputChunks++;
+      send({
+        id: request.id,
+        type: 'output',
+        stream: 'stderr',
+        text: stderr.decode(bytes, { stream: true }),
+      });
+    },
+  });
+  const drainOutput = async (closing: boolean) => {
+    if (closing) {
+      try {
+        await preview3Cli._shutdown();
+      } catch {
+        // Ignore shutdown failures when the guest already exited or trapped.
+      }
+      return;
+    }
+    // preview3-shim transfers stdout/stderr chunks asynchronously on a persistent stream
+    // that stays open across requests, and jco schedules stream completion on setTimeout.
+    // Wait for queued stream reads to deliver the terminal event without closing the reader.
+    for (let idleTicks = 0; !terminal && idleTicks < 5;) {
+      const before = outputChunks;
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          notifyTerminal = undefined;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 0);
+        notifyTerminal = finish;
+      });
+      idleTicks = outputChunks === before ? idleTicks + 1 : 0;
+    }
+    await preview3Cli._flush();
+  };
   stopComponent = () => (component as { _util?: { stop?: () => void } })._util?.stop?.();
   return {
     async execute(next: Request) {
@@ -385,6 +401,29 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
         );
       }
       return !stopped;
+    },
+  };
+}
+
+/**
+ * Instantiate the playground WASI component purely for Java LSP requests inside a dedicated
+ * worker. Mounts only `/jdk`, `/workspace`, and `/tmp` with zero JVM execution overhead.
+ */
+export async function createLspEngine(assets: Assets) {
+  const component = await instantiatePlaygroundComponent(assets, {
+    args: ['ristretto_lsp'],
+    includeLanguages: false,
+    onStdout: () => {},
+    onStderr: () => {},
+  });
+
+  return {
+    async init(javaVersion: number) {
+      const error = await component.lspInit(javaVersion);
+      if (error) throw new Error(error);
+    },
+    async send(jsonRpc: string) {
+      return await component.lspMessage(jsonRpc);
     },
   };
 }

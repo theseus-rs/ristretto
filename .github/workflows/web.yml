@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "languages=$(jq -c 'keys' web/languages.json)" >> "$GITHUB_OUTPUT"
-          core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
+          core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/lsp.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
           kgc_args="tests/browser/languages.spec.ts --grep 'language controls|Kotlin|Groovy|Clojure'"
           scala_args="tests/browser/languages.spec.ts --grep 'Scala'"
           chromium=$(jq -nc \

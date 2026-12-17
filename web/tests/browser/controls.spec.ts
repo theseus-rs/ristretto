@@ -45,6 +45,10 @@ test('Cmd and Ctrl Enter run once without changing the source and reuse the warm
   const code =
     'public class Main { public static void main(String[] args) { System.out.println("shortcut works"); } }';
   await editor.fill(code);
+  // Wait for the background Java LSP worker to settle before counting execution workers.
+  await expect(page.locator('#lsp-status')).toHaveAttribute('data-state', 'ready', {
+    timeout: 120_000,
+  });
   let workers = 0;
   page.on('worker', () => workers++);
   for (const modifier of ['Control', 'Meta']) {
@@ -69,9 +73,16 @@ test('Cmd and Ctrl Enter run once without changing the source and reuse the warm
 for (const failure of ['error', 'messageerror'] as const) {
   test(`a reused Java worker recovers from ${failure}`, async ({ page }) => {
     await page.addInitScript((failure) => {
-      // Simulate transport failure only on the second request to the same worker.
+      // Simulate transport failure only on the second request to the same execution worker.
       const seen = new WeakSet<Worker>();
-      Worker.prototype.postMessage = function (this: Worker, { request }) {
+      const originalPostMessage = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (this: Worker, payload: unknown, ...rest: unknown[]) {
+        if (!payload || typeof payload !== 'object' || !('request' in payload)) {
+          return originalPostMessage.apply(this, [payload, ...rest] as Parameters<
+            typeof originalPostMessage
+          >);
+        }
+        const { request } = payload as { request: { id: number } };
         if (seen.has(this)) {
           this.dispatchEvent(new Event(failure));
           return;
@@ -95,7 +106,14 @@ for (const failure of ['error', 'messageerror'] as const) {
 
 test('renders ANSI colors for compiler diagnostics and runtime output', async ({ page }) => {
   await page.addInitScript(() => {
-    Worker.prototype.postMessage = function (this: Worker, { request }) {
+    const originalPostMessage = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (this: Worker, payload: unknown, ...rest: unknown[]) {
+      if (!payload || typeof payload !== 'object' || !('request' in payload)) {
+        return originalPostMessage.apply(this, [payload, ...rest] as Parameters<
+          typeof originalPostMessage
+        >);
+      }
+      const { request } = payload as { request: { id: number; action: string } };
       const emit = (data: Record<string, unknown>) =>
         this.dispatchEvent(new MessageEvent('message', { data: { id: request.id, ...data } }));
       if (request.action === 'compile') {

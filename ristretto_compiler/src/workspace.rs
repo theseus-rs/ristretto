@@ -316,6 +316,32 @@ impl Workspace {
         }
     }
 
+    /// Borrow the active [`CompilerOptions`].
+    #[must_use]
+    pub const fn options(&self) -> &CompilerOptions {
+        &self.options
+    }
+
+    /// Borrow the cached [`ClassPathIndex`].
+    #[must_use]
+    pub const fn classpath(&self) -> &Arc<ClassPathIndex> {
+        &self.classpath
+    }
+
+    /// Return all tracked normalized file paths in deterministic order.
+    #[must_use]
+    pub fn file_paths(&self) -> Vec<PathBuf> {
+        self.files.keys().cloned().collect()
+    }
+
+    /// Return the current source text for a tracked path, if present.
+    #[must_use]
+    pub fn file_text(&self, path: &Path) -> Option<Arc<str>> {
+        self.files
+            .get(&normalize_workspace_path(path))
+            .map(|cached| Arc::from(cached.source.text.as_str()))
+    }
+
     /// Insert or incrementally update a single file's contents (re-lexing and re-parsing only this file).
     pub fn set_file(&mut self, path: impl Into<PathBuf>, text: impl Into<String>) {
         let path = normalize_workspace_path(&path.into());
@@ -722,6 +748,83 @@ impl Analysis {
         self.files.get(self.index_of(id)?).map(Arc::as_ref)
     }
 
+    /// Return all tracked [`SourceFile`]s in deterministic order.
+    #[must_use]
+    pub fn files(&self) -> &[Arc<SourceFile>] {
+        &self.files
+    }
+
+    /// Borrow the parsed [`CompilationUnit`] for `id`.
+    #[must_use]
+    pub fn unit(&self, id: FileId) -> Option<&CompilationUnit> {
+        self.units.get(self.index_of(id)?).map(Arc::as_ref)
+    }
+
+    /// Borrow the lexed [`TokenStream`] for `id`.
+    #[must_use]
+    pub fn tokens(&self, id: FileId) -> Option<&TokenStream> {
+        self.tokens.get(self.index_of(id)?).map(Arc::as_ref)
+    }
+
+    /// Borrow the per-unit semantic analysis table ([`UnitSema`]) for `id`.
+    #[must_use]
+    pub fn unit_sema(&self, id: FileId) -> Option<&UnitSema> {
+        self.unit_semas.get(self.index_of(id)?).map(Arc::as_ref)
+    }
+
+    /// Borrow the shared workspace [`SymbolTable`].
+    #[must_use]
+    pub fn symbols(&self) -> &SymbolTable {
+        &self.symbols
+    }
+
+    /// Return the innermost AST expression covering `offset` in `file`.
+    #[must_use]
+    pub fn innermost_expr_at_offset(&self, file: FileId, offset: TextSize) -> Option<&Expr> {
+        let idx = self.index_of(file)?;
+        self.innermost_expr_at(idx, offset)
+    }
+
+    /// Resolve a header/import type-use declaration span at `offset` in `file`.
+    #[must_use]
+    pub fn header_type_use_at(&self, file: FileId, offset: TextSize) -> Option<Span> {
+        let uses = self.file_index.header_type_uses_by_file.get(&file)?;
+        lookup_sorted_type_use(uses, offset)
+    }
+
+    /// Resolve a body type-use declaration span at `offset` in `file`.
+    #[must_use]
+    pub fn body_type_use_at(&self, file: FileId, offset: TextSize) -> Option<Span> {
+        let sema = self.unit_sema(file)?;
+        lookup_sorted_span_use(&sema.type_uses, offset)
+    }
+
+    /// Return the internal JVM name of the innermost enclosing class at `offset` in `file`.
+    #[must_use]
+    pub fn enclosing_class_at(&self, file: FileId, offset: TextSize) -> Option<String> {
+        let unit = self.unit(file)?;
+        find_enclosing_class_in_unit(unit, offset)
+    }
+
+    /// Return accessible member completions for `receiver` from `caller` in `file`.
+    #[must_use]
+    pub fn member_completions_for(
+        &self,
+        file: FileId,
+        receiver: &crate::types::ClassType,
+        caller: &str,
+        static_only: bool,
+        super_access: bool,
+    ) -> Vec<CompletionItem> {
+        member_completions(
+            self.symbols.for_file(file),
+            receiver,
+            caller,
+            static_only,
+            super_access,
+        )
+    }
+
     /// Return all diagnostics across the entire workspace.
     #[must_use]
     pub fn all_diagnostics(&self) -> &[Diagnostic] {
@@ -807,9 +910,12 @@ impl Analysis {
                 let Some(cls) = symbols.class_arena.get(cls_idx) else {
                     continue;
                 };
-                // Anonymous classes have no identifier. Their synthetic name and
-                // constructor spans cover the entire creation expression.
-                if !cls.simple_name.is_empty() && cls.name_span.range.contains(offset) {
+                // Anonymous classes have no identifier, and JEP 512 compact source files have an
+                // implicit class whose `name_span` spans the entire compilation unit.
+                if !cls.simple_name.is_empty()
+                    && !cls.is_compact_source
+                    && cls.name_span.range.contains(offset)
+                {
                     return Some(cls.name_span);
                 }
                 for f in &cls.fields {
@@ -818,7 +924,7 @@ impl Analysis {
                     }
                 }
                 for m in &cls.methods {
-                    if (!cls.simple_name.is_empty() || m.span != cls.name_span)
+                    if m.span != cls.name_span
                         && m.span.file == file
                         && m.span.range.contains(offset)
                     {
@@ -920,14 +1026,17 @@ impl Analysis {
         };
         let symbols = self.symbols.for_file(file);
 
-        // Check if cursor is immediately after a `.` (member completion!)
+        // Check if cursor is immediately after a `.` or a partial identifier following `.`.
         let prefix_text = sf
             .text
             .get(..(offset as usize).min(sf.text.len()))
             .unwrap_or("");
-        let trimmed = prefix_text.trim_end();
+        let without_ident =
+            prefix_text.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+        let trimmed = without_ident.trim_end();
         if let Some(before_dot) = trimmed.strip_suffix('.') {
-            let probe_offset = u32::try_from(before_dot.len().saturating_sub(1)).unwrap_or(0);
+            let probe_offset =
+                u32::try_from(before_dot.trim_end().len().saturating_sub(1)).unwrap_or(0);
             if let Some(recv_expr) = self.innermost_expr_at(idx, probe_offset) {
                 let recv_ty = sema.get_type(recv_expr.id);
                 let is_static_only =
@@ -942,6 +1051,13 @@ impl Analysis {
                         is_static_only,
                         matches!(recv_expr.kind, ExprKind::Super(_)),
                     );
+                }
+                if matches!(recv_ty, Type::Array(_)) {
+                    return vec![CompletionItem {
+                        label: "length".to_string(),
+                        kind: CompletionKind::Field,
+                        detail: Some("int".to_string()),
+                    }];
                 }
             }
         }

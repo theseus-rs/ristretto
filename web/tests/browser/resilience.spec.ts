@@ -95,8 +95,8 @@ test('retries failed downloads and runs when persistent storage is unavailable',
       },
     });
   });
-  await page.goto('./');
   await page.route('**/runtime/*.wasm', (route) => route.fulfill({ status: 404, body: 'missing' }));
+  await page.goto('./');
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   await expect(page.locator('#status')).toHaveAttribute('data-state', 'error', {
     timeout: 755_000,

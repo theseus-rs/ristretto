@@ -11,7 +11,7 @@ use ristretto_jimage::Image;
 use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Formatter};
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -391,7 +391,7 @@ struct ZipClassProvider {
 }
 
 enum ZipBacking {
-    File(File),
+    File(BufReader<File>),
     Bytes(Cursor<Vec<u8>>),
 }
 
@@ -417,7 +417,7 @@ impl ZipClassProvider {
     fn open_jar(path: &Path, target: u16) -> Result<Self> {
         let file = File::open(path).map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
         Ok(Self::from_archive(
-            ZipArchive::new(ZipBacking::File(file))?,
+            ZipArchive::new(ZipBacking::File(BufReader::with_capacity(64 * 1024, file)))?,
             "",
             None,
             target,
@@ -457,10 +457,7 @@ impl ZipClassProvider {
         let mut packages: AHashMap<String, Vec<String>> = AHashMap::new();
         let mut package_prefixes: AHashSet<String> = AHashSet::new();
         for idx in 0..len {
-            let Ok(entry) = archive.by_index_raw(idx) else {
-                continue;
-            };
-            let Ok(raw_name) = entry.name() else {
+            let Some(Ok(raw_name)) = archive.name_for_index(idx) else {
                 continue;
             };
             let Some(stripped) = raw_name.strip_prefix(prefix) else {
@@ -528,7 +525,7 @@ impl ZipClassProvider {
 
 /// Pure-Rust `lib/ct.sym` historical API symbol provider for `--release 8..25`.
 struct CtSymProvider {
-    archive: Mutex<ZipArchive<File>>,
+    archive: Mutex<ZipArchive<BufReader<File>>>,
     /// `internal_name -> (module_name, zip entry index)`.
     entries: AHashMap<String, (String, usize)>,
     /// `internal_pkg -> list of internal class names`.
@@ -550,7 +547,7 @@ impl CtSymProvider {
             return Ok(None);
         }
         let file = File::open(path).map_err(|e| Error::io(Some(path.to_path_buf()), e))?;
-        let mut archive = ZipArchive::new(file)?;
+        let archive = ZipArchive::new(BufReader::with_capacity(64 * 1024, file))?;
         let len = archive.len();
         let mut entries = AHashMap::with_capacity(len / 2);
         let mut packages: AHashMap<String, Vec<String>> = AHashMap::new();
@@ -558,10 +555,7 @@ impl CtSymProvider {
         let mut modules = AHashMap::new();
 
         for idx in 0..len {
-            let Ok(entry) = archive.by_index_raw(idx) else {
-                continue;
-            };
-            let Ok(raw_name) = entry.name() else {
+            let Some(Ok(raw_name)) = archive.name_for_index(idx) else {
                 continue;
             };
             let Some(without_ext) = raw_name.strip_suffix(".sig") else {
@@ -2194,6 +2188,205 @@ impl ClassPathIndex {
             }
         }
         sources_have_package(&self.user_entries, package_internal)
+    }
+
+    /// Search binary classes on the boot/JDK and user classpath whose simple name matches `query`.
+    ///
+    /// When `exact` is `true`, performs a case-sensitive exact simple-name match (useful for
+    /// auto-import quick fixes); otherwise performs a case-insensitive prefix match (useful for
+    /// type completions). Synthetic and anonymous `$` classes are excluded, and standard `java.*`
+    /// / `javax.*` classes are ranked ahead of internal JDK packages.
+    #[must_use]
+    pub fn search_classes_by_simple_name(
+        &self,
+        query: &str,
+        exact: bool,
+        limit: usize,
+    ) -> Vec<String> {
+        if query.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let query_lower = if exact {
+            String::new()
+        } else {
+            query.to_ascii_lowercase()
+        };
+        let mut matched = BTreeSet::new();
+
+        let matches_name = |internal: &str| -> bool {
+            let simple = internal.rsplit('/').next().unwrap_or(internal);
+            if simple.is_empty()
+                || simple.contains('$')
+                || simple == "package-info"
+                || simple == "module-info"
+            {
+                return false;
+            }
+            if exact {
+                simple == query
+            } else {
+                simple.len() >= query_lower.len()
+                    && simple
+                        .get(..query_lower.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&query_lower))
+            }
+        };
+
+        let scan_sources = |sources: &[ClassPathSource], out: &mut BTreeSet<String>| {
+            for source in sources {
+                match source {
+                    ClassPathSource::Jar(jar) | ClassPathSource::Jmod(jar) => {
+                        for internal in jar.entries.keys() {
+                            if matches_name(internal) {
+                                out.insert(internal.clone());
+                            }
+                        }
+                    }
+                    ClassPathSource::Directory(dir) => {
+                        collect_dir_classes_matching(&dir.root, "", &matches_name, out);
+                    }
+                }
+            }
+        };
+
+        scan_sources(&self.boot_entries, &mut matched);
+        if let Some(ct) = &self.ct_sym {
+            for internal in ct.entries.keys() {
+                if matches_name(internal) {
+                    matched.insert(internal.clone());
+                }
+            }
+        } else if let Some(jimg) = &self.jimage {
+            jimg.ensure_indexed();
+            for internal in jimg.classes.read().keys() {
+                if matches_name(internal) {
+                    matched.insert(internal.clone());
+                }
+            }
+        }
+        scan_sources(&self.user_entries, &mut matched);
+
+        if self.observable.is_some() {
+            matched.retain(|item| self.has_class(item));
+        }
+
+        let mut ranked: Vec<String> = matched.into_iter().collect();
+        ranked.sort_by(|a, b| {
+            let rank = |name: &str| -> u8 {
+                if name.starts_with("java/lang/") {
+                    0
+                } else if name.starts_with("java/util/") {
+                    1
+                } else if name.starts_with("java/") {
+                    2
+                } else if name.starts_with("javax/") {
+                    3
+                } else if name.starts_with("com/sun/")
+                    || name.starts_with("sun/")
+                    || name.starts_with("jdk/internal/")
+                {
+                    5
+                } else {
+                    4
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+        });
+        ranked.truncate(limit);
+        ranked
+    }
+
+    /// List direct child package segments beneath `prefix_internal` (e.g. `"java"` -> `["io", "lang", ...]`).
+    #[must_use]
+    pub fn list_subpackages(&self, prefix_internal: &str) -> Vec<String> {
+        let mut children = BTreeSet::new();
+        let collect_prefix_set = |prefixes: &AHashSet<String>, out: &mut BTreeSet<String>| {
+            for pkg in prefixes {
+                if pkg.is_empty() {
+                    continue;
+                }
+                if prefix_internal.is_empty() {
+                    let first = pkg.split('/').next().unwrap_or("");
+                    if !first.is_empty() {
+                        out.insert(first.to_string());
+                    }
+                } else if let Some(rest) = pkg
+                    .strip_prefix(prefix_internal)
+                    .and_then(|s| s.strip_prefix('/'))
+                {
+                    let seg = rest.split('/').next().unwrap_or("");
+                    if !seg.is_empty() {
+                        out.insert(seg.to_string());
+                    }
+                }
+            }
+        };
+
+        let scan_sources = |sources: &[ClassPathSource], out: &mut BTreeSet<String>| {
+            for source in sources {
+                match source {
+                    ClassPathSource::Jar(jar) | ClassPathSource::Jmod(jar) => {
+                        collect_prefix_set(&jar.package_prefixes, out);
+                    }
+                    ClassPathSource::Directory(dir) => {
+                        let listing = if prefix_internal.is_empty() {
+                            dir.root_listing()
+                        } else {
+                            dir.nested_listing(prefix_internal)
+                        };
+                        if let Some(listing) = listing {
+                            for sub in &listing.subdirs {
+                                out.insert(sub.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        scan_sources(&self.boot_entries, &mut children);
+        if let Some(ct) = &self.ct_sym {
+            collect_prefix_set(&ct.package_prefixes, &mut children);
+        } else if let Some(jimg) = &self.jimage {
+            jimg.ensure_indexed();
+            collect_prefix_set(&jimg.package_prefixes.read(), &mut children);
+        }
+        scan_sources(&self.user_entries, &mut children);
+        children.into_iter().collect()
+    }
+}
+
+fn collect_dir_classes_matching(
+    dir: &Path,
+    pkg_prefix: &str,
+    predicate: &impl Fn(&str) -> bool,
+    out: &mut BTreeSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            let next_prefix = if pkg_prefix.is_empty() {
+                name
+            } else {
+                format!("{pkg_prefix}/{name}")
+            };
+            collect_dir_classes_matching(&path, &next_prefix, predicate, out);
+        } else if let Some(stem) = name.strip_suffix(".class") {
+            let internal = if pkg_prefix.is_empty() {
+                stem.to_string()
+            } else {
+                format!("{pkg_prefix}/{stem}")
+            };
+            if predicate(&internal) {
+                out.insert(internal);
+            }
+        }
     }
 }
 

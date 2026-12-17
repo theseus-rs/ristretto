@@ -234,7 +234,8 @@ PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
 - Flexible class loading from directories, JARs, JMODs, JImage files, in-memory buffers, and URLs.
 - Built-in support for reading, writing, and strictly verifying Java bytecode (`ristretto_classfile`).
 - Pure-Rust Java 1.0–25 compiler and incremental LSP analysis library targeting JVM bytecode with
-  classic or annotated diagnostics (`ristretto_compiler`).
+  classic or annotated diagnostics (`ristretto_compiler`), plus a full LSP 3.17 language server
+  library and CLI (`ristretto_lsp` / `ristretto-lsp`).
 - JDK-compatible CLIs and reusable Rust libraries:
     - `java` runtime (`ristretto_java`), `javac` compiler (`ristretto_javac`, backed by
       `ristretto_compiler` with optional OpenJDK fallback, file or in-memory),

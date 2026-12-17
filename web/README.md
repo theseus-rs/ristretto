@@ -12,7 +12,7 @@ top-level statements. Each language and Scala generation retains its own draft a
 Java 25 examples use JEP 512 compact source files with `void main()` and `IO.println()`.
 Switching Java versions adapts unedited examples and preserves custom code.
 
-**Compile** and **Run** both compile Java and populate the **Bytecode** tab with `javap` disassembly for every generated class. Use the `+` tab above the Java editor to compile multiple Java files together. Repeat Java compilations reuse a warm in-browser `javac` session for the active JDK. **Check** compiles Kotlin, Groovy, and Scala scripts without running
+**Compile** and **Run** both compile Java and populate the **Bytecode** tab with `javap` disassembly for every generated class. Use the `+` tab above the Java editor to compile multiple Java files together. Repeat Java compilations reuse a warm in-browser `javac` session for the active JDK. While editing Java, a dedicated background **Ristretto LSP** WebAssembly worker provides live diagnostics & quick fixes (**Problems** tab + inline squiggles), autocomplete with auto-imports, hover signatures & Javadoc, signature help, Cmd/Ctrl+click & F12 go-to-definition, F2 multi-file rename, semantic tokens, inlay hints, clickable Run/reference Code Lenses, symbol breadcrumbs & **Outline** (symbols, references, call/type hierarchy), folding, and Shift+Alt+F formatting. **Check** compiles Kotlin, Groovy, and Scala scripts without running
 the script body. Clojure Check validates reader syntax only, with reader evaluation disabled;
 name resolution and evaluation happen during **Run**. Run starts a fresh program without a separate Check step. Cmd+Enter
 and Ctrl+Enter run from the editor. JShell displays elapsed time while submissions are running.

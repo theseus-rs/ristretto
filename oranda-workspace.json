@@ -71,6 +71,10 @@
         "path": "./ristretto_keytool"
       },
       {
+        "slug": "ristretto_lsp",
+        "path": "./ristretto_lsp"
+      },
+      {
         "slug": "ristretto_serialver",
         "path": "./ristretto_serialver"
       }

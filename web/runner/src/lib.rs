@@ -17,6 +17,7 @@ use ristretto_javap::{
     ClassMetadata, Options as JavapOptions, Visibility, format_bytes_with_metadata,
 };
 use ristretto_jdeps::{AnalysisOptions, Verbosity, analyze_and_format_classes, descriptor};
+use ristretto_lsp::{LspConfig, LspServer, OutgoingMessage, RpcResponse, jsonrpc::error_codes};
 use ristretto_vm::{ClassPath, ClassPathEntry, ConfigurationBuilder, Memory, VM};
 use serde::Deserialize;
 use serde_json::json;
@@ -825,6 +826,13 @@ struct RistrettoCompilerCache {
     classpath: Arc<ClassPathIndex>,
 }
 
+struct LspSession {
+    java_version: u16,
+    java_home: PathBuf,
+    classpath: Arc<ClassPathIndex>,
+    server: LspServer,
+}
+
 struct ShellSession {
     vm: Arc<VM>,
     version: u16,
@@ -885,12 +893,90 @@ static COMPILER: wasm_state::WasmGlobal<RefCell<Option<CompilerSession>>> =
 #[cfg(target_family = "wasm")]
 static RISTRETTO_COMPILER: wasm_state::WasmGlobal<RefCell<Option<RistrettoCompilerCache>>> =
     wasm_state::WasmGlobal::new(RefCell::new(None));
+#[cfg(target_family = "wasm")]
+static LSP_SESSION: wasm_state::WasmGlobal<RefCell<Option<LspSession>>> =
+    wasm_state::WasmGlobal::new(RefCell::new(None));
 
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
     static SHELL: RefCell<Option<ShellSession>> = const { RefCell::new(None) };
     static COMPILER: RefCell<Option<CompilerSession>> = const { RefCell::new(None) };
     static RISTRETTO_COMPILER: RefCell<Option<RistrettoCompilerCache>> = const { RefCell::new(None) };
+    static LSP_SESSION: RefCell<Option<LspSession>> = const { RefCell::new(None) };
+}
+
+/// Initialize (or reset) the persistent in-memory Java LSP session for `java_version`.
+///
+/// # Errors
+///
+/// Returns a descriptive message if `java_version` is unsupported or the JDK index fails to load.
+pub fn lsp_init(java_version: u16) -> Result<(), String> {
+    lsp_init_with_paths(java_version, RuntimePaths::default())
+}
+
+fn lsp_init_with_paths(java_version: u16, paths: RuntimePaths) -> Result<(), String> {
+    let source_version = source_version_for(java_version).map_err(|e| e.to_string())?;
+    let options = CompilerOptions {
+        source_version,
+        target_version: TargetVersion(source_version),
+        java_home: Some(paths.java_home.clone()),
+        use_default_class_path: false,
+        debug_info: DebugInfo::all(),
+        proc_mode: ProcMode::None,
+        ..CompilerOptions::default()
+    };
+
+    let cached_cp = LSP_SESSION.with(|cell| {
+        let slot = cell.borrow();
+        let session = slot.as_ref()?;
+        (session.java_version == java_version && session.java_home == paths.java_home)
+            .then(|| Arc::clone(&session.classpath))
+    });
+    let classpath = match cached_cp {
+        Some(cp) => cp,
+        None => Arc::new(ClassPathIndex::from_options(&options).map_err(|e| e.to_string())?),
+    };
+
+    let config = LspConfig {
+        java_home: Some(paths.java_home.clone()),
+        java_version: Some(java_version),
+        in_memory_only: true,
+        ..LspConfig::default()
+    };
+    let server = LspServer::with_classpath(options, Arc::clone(&classpath), config);
+    LSP_SESSION.with(|cell| {
+        *cell.borrow_mut() = Some(LspSession {
+            java_version,
+            java_home: paths.java_home,
+            classpath,
+            server,
+        });
+    });
+    Ok(())
+}
+
+/// Process a single LSP JSON-RPC 2.0 message against the active in-memory session and return a
+/// JSON array of outgoing responses and notifications.
+#[must_use]
+pub fn lsp_handle_message(message: &str) -> String {
+    let outgoing = LSP_SESSION.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else {
+            return vec![OutgoingMessage::Response(RpcResponse::err(
+                None,
+                error_codes::INTERNAL_ERROR,
+                "LSP session is busy",
+            ))];
+        };
+        let Some(session) = slot.as_mut() else {
+            return vec![OutgoingMessage::Response(RpcResponse::err(
+                None,
+                error_codes::SERVER_NOT_INITIALIZED,
+                "LSP session not initialized; call lsp_init first",
+            ))];
+        };
+        session.server.handle_raw(message)
+    });
+    serde_json::to_string(&outgoing).unwrap_or_else(|_| "[]".to_string())
 }
 
 /// Drops any cached VM sessions before process teardown.
@@ -912,9 +998,14 @@ pub fn shutdown() {
         let mut slot = cell.try_borrow_mut().ok()?;
         slot.take()
     });
+    let lsp = LSP_SESSION.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        slot.take()
+    });
     drop(compiler);
     drop(ristretto_compiler);
     drop(shell);
+    drop(lsp);
 }
 
 async fn new_shell(
@@ -1050,6 +1141,10 @@ mod host_turn;
     clippy::same_length_and_capacity,
     reason = "wit-bindgen lifts canonical ABI strings with capacity equal to their length"
 )]
+#[expect(
+    clippy::mem_forget,
+    reason = "wit-bindgen transfers canonical ABI return buffers to post-return cleanup via mem::forget"
+)]
 mod component {
     wit_bindgen::generate!({ path: "wit", world: "playground" });
     use super::wasm_state::WasmGlobal;
@@ -1129,6 +1224,17 @@ mod component {
                 });
             });
         }
+
+        fn lsp_init(java_version: u16) -> String {
+            match super::lsp_init(java_version) {
+                Ok(()) => String::new(),
+                Err(message) => message,
+            }
+        }
+
+        fn lsp_message(message: String) -> String {
+            super::lsp_handle_message(&message)
+        }
     }
     fn report_busy(request: &str) {
         let id = serde_json::from_str::<super::Request>(request).map_or(0, |r| r.id);
@@ -1138,4 +1244,234 @@ mod component {
     }
 
     export!(Engine);
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod lsp_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test asserts LSP protocol responses"
+    )]
+    async fn lsp_session_handles_initialize_diagnostics_hover_and_formatting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (java_home, _, _) = ristretto_classloader::runtime::default_class_loader().await?;
+        let paths = RuntimePaths {
+            java_home,
+            workspace: PathBuf::from("/workspace"),
+            languages: PathBuf::from("/languages"),
+        };
+        lsp_init_with_paths(25, paths).map_err(io::Error::other)?;
+
+        let init_raw = lsp_handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "capabilities": {} }
+            })
+            .to_string(),
+        );
+        let init_msgs: Vec<serde_json::Value> = serde_json::from_str(&init_raw)?;
+        assert_eq!(init_msgs.len(), 1);
+        assert_eq!(
+            init_msgs
+                .first()
+                .and_then(|m| m.pointer("/result/capabilities/hoverProvider"))
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+
+        let open_raw = lsp_handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {
+                    "textDocument": {
+                        "uri": "file:///workspace/Main.java",
+                        "languageId": "java",
+                        "version": 1,
+                        "text": "void main(){int x=1+2;}"
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let open_msgs: Vec<serde_json::Value> = serde_json::from_str(&open_raw)?;
+        assert!(
+            open_msgs
+                .iter()
+                .any(|m| m.get("method").and_then(serde_json::Value::as_str)
+                    == Some("textDocument/publishDiagnostics"))
+        );
+
+        let fmt_raw = lsp_handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "textDocument/formatting",
+                "params": {
+                    "textDocument": { "uri": "file:///workspace/Main.java" },
+                    "options": { "tabSize": 4, "insertSpaces": true }
+                }
+            })
+            .to_string(),
+        );
+        let fmt_msgs: Vec<serde_json::Value> = serde_json::from_str(&fmt_raw)?;
+        let formatted = fmt_msgs
+            .first()
+            .and_then(|m| m.pointer("/result/0/newText"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or("missing formatted text")?;
+        assert!(formatted.contains("int x = 1 + 2;"));
+
+        shutdown();
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test asserts LSP error responses"
+    )]
+    fn lsp_handle_message_reports_uninitialized_and_busy_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        shutdown();
+
+        let uninit_raw = lsp_handle_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "capabilities": {} }
+            })
+            .to_string(),
+        );
+        let uninit_msgs: Vec<serde_json::Value> = serde_json::from_str(&uninit_raw)?;
+        assert_eq!(uninit_msgs.len(), 1);
+        assert_eq!(
+            uninit_msgs
+                .first()
+                .and_then(|m| m.pointer("/error/code"))
+                .and_then(serde_json::Value::as_i64),
+            Some(i64::from(error_codes::SERVER_NOT_INITIALIZED))
+        );
+        assert_eq!(
+            uninit_msgs
+                .first()
+                .and_then(|m| m.pointer("/error/message"))
+                .and_then(serde_json::Value::as_str),
+            Some("LSP session not initialized; call lsp_init first")
+        );
+
+        let busy_raw = LSP_SESSION.with(|cell| {
+            let _borrow = cell.borrow();
+            lsp_handle_message("{}")
+        });
+        let busy_msgs: Vec<serde_json::Value> = serde_json::from_str(&busy_raw)?;
+        assert_eq!(busy_msgs.len(), 1);
+        assert_eq!(
+            busy_msgs
+                .first()
+                .and_then(|m| m.pointer("/error/code"))
+                .and_then(serde_json::Value::as_i64),
+            Some(i64::from(error_codes::INTERNAL_ERROR))
+        );
+        assert_eq!(
+            busy_msgs
+                .first()
+                .and_then(|m| m.pointer("/error/message"))
+                .and_then(serde_json::Value::as_str),
+            Some("LSP session is busy")
+        );
+
+        shutdown();
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "unit test asserts LSP initialization and classpath reuse"
+    )]
+    fn lsp_init_validates_version_reuses_classpath_and_handles_reinit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        shutdown();
+
+        let unsupported = lsp_init(99)
+            .err()
+            .ok_or("expected unsupported Java version error")?;
+        assert!(unsupported.contains("Unsupported Java version"));
+
+        lsp_init(25).map_err(io::Error::other)?;
+        shutdown();
+
+        let dir = tempfile::tempdir()?;
+        let broken_home = dir.path().join("broken-jdk");
+        std::fs::create_dir_all(broken_home.join("lib"))?;
+        std::fs::write(broken_home.join("lib").join("modules"), b"not-a-jimage")?;
+        let broken_paths = RuntimePaths {
+            java_home: broken_home,
+            workspace: PathBuf::from("/workspace"),
+            languages: PathBuf::from("/languages"),
+        };
+        assert!(lsp_init_with_paths(25, broken_paths).is_err());
+
+        let primary_home = dir.path().join("jdk-primary");
+        let secondary_home = dir.path().join("jdk-secondary");
+        let make_paths = |java_home: PathBuf| RuntimePaths {
+            java_home,
+            workspace: PathBuf::from("/workspace"),
+            languages: PathBuf::from("/languages"),
+        };
+        let active_classpath = || {
+            LSP_SESSION.with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .map(|session| Arc::clone(&session.classpath))
+            })
+        };
+
+        lsp_init_with_paths(25, make_paths(primary_home.clone())).map_err(io::Error::other)?;
+        let cp_initial = active_classpath().ok_or("missing initial session")?;
+
+        lsp_init_with_paths(25, make_paths(primary_home.clone())).map_err(io::Error::other)?;
+        let cp_reused = active_classpath().ok_or("missing reused session")?;
+        assert!(Arc::ptr_eq(&cp_initial, &cp_reused));
+
+        lsp_init_with_paths(21, make_paths(primary_home.clone())).map_err(io::Error::other)?;
+        let cp_java21 = active_classpath().ok_or("missing java 21 session")?;
+        assert!(!Arc::ptr_eq(&cp_initial, &cp_java21));
+
+        lsp_init_with_paths(21, make_paths(secondary_home)).map_err(io::Error::other)?;
+        let cp_secondary = active_classpath().ok_or("missing secondary home session")?;
+        assert!(!Arc::ptr_eq(&cp_java21, &cp_secondary));
+
+        let parse_err_raw = lsp_handle_message("{invalid json");
+        let parse_err_msgs: Vec<serde_json::Value> = serde_json::from_str(&parse_err_raw)?;
+        assert_eq!(
+            parse_err_msgs
+                .first()
+                .and_then(|m| m.pointer("/error/code"))
+                .and_then(serde_json::Value::as_i64),
+            Some(i64::from(error_codes::PARSE_ERROR))
+        );
+
+        shutdown();
+        let after_shutdown = lsp_handle_message("{}");
+        let after_msgs: Vec<serde_json::Value> = serde_json::from_str(&after_shutdown)?;
+        assert_eq!(
+            after_msgs
+                .first()
+                .and_then(|m| m.pointer("/error/code"))
+                .and_then(serde_json::Value::as_i64),
+            Some(i64::from(error_codes::SERVER_NOT_INITIALIZED))
+        );
+
+        lsp_init_with_paths(17, make_paths(primary_home)).map_err(io::Error::other)?;
+        shutdown();
+        Ok(())
+    }
 }

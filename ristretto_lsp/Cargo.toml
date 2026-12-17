@@ -1,0 +1,67 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A pure-Rust Java Language Server Protocol (LSP 3.17) library and CLI powered by ristretto_compiler."
+edition.workspace = true
+keywords = ["java", "lsp", "language-server", "ide", "compiler"]
+license.workspace = true
+name = "ristretto_lsp"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "A63A4C8B-5D4F-4E91-B2A7-8F3E1C4D9021"
+path-guid = "C94F71E2-8B13-4A6D-9E52-3D7B6A01F488"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ristretto-lsp"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ahash = { workspace = true }
+clap = { workspace = true, features = ["derive"], optional = true }
+dirs = { workspace = true, optional = true }
+lsp-types = { workspace = true }
+ristretto_compiler = { path = "../ristretto_compiler", version = "0.36.0" }
+ristretto_pom = { path = "../ristretto_pom", version = "0.36.0", optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
+walkdir = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ristretto_resolver = { path = "../ristretto_resolver", version = "0.36.0", default-features = false, optional = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"], optional = true }
+
+[dev-dependencies]
+ristretto_test_util = { path = "../ristretto_test_util" }
+tempfile = { workspace = true }
+
+[features]
+default = ["cli", "tls-rustls-ring"]
+cli = [
+    "dep:clap",
+    "dep:dirs",
+    "dep:ristretto_pom",
+    "dep:ristretto_resolver",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:walkdir",
+]
+tls-native-tls = ["ristretto_resolver?/tls-native-tls"]
+tls-rustls-aws-lc-rs = ["ristretto_resolver?/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["ristretto_resolver?/tls-rustls-ring"]
