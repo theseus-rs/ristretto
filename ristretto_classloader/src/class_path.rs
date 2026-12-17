@@ -341,7 +341,9 @@ mod tests {
             classes_directory.to_string_lossy().to_string(),
             classes_jar.to_string_lossy().to_string(),
             #[cfg(all(feature = "url", not(target_family = "wasm")))]
-            "https//repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar".to_string(),
+            crate::test_jar::serve_jar()
+                .await?
+                .replace("http://", "http//"),
         ];
 
         let class_path_entry = ClassPath::from(&class_path_entries);
@@ -357,13 +359,8 @@ mod tests {
 
         #[cfg(all(feature = "url", not(target_family = "wasm")))]
         {
-            let class_file = class_path_entry
-                .read_class("org/springframework/boot/SpringApplication")
-                .await?;
-            assert_eq!(
-                "org/springframework/boot/SpringApplication",
-                class_file.class_name()?
-            );
+            let class_file = class_path_entry.read_class("fixture/Remote").await?;
+            assert_eq!("fixture/Remote", class_file.class_name()?);
         }
         Ok(())
     }
@@ -420,7 +417,9 @@ mod tests {
             classes_directory.to_string_lossy().to_string(),
             classes_jar.to_string_lossy().to_string(),
             #[cfg(all(feature = "url", not(target_family = "wasm")))]
-            "https//repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar".to_string(),
+            crate::test_jar::serve_jar()
+                .await?
+                .replace("http://", "http//"),
         ];
 
         let class_path_entry = ClassPath::from(&class_path_entries);
@@ -430,9 +429,7 @@ mod tests {
 
         #[cfg(all(feature = "url", not(target_family = "wasm")))]
         {
-            assert!(
-                class_names.contains(&"org/springframework/boot/SpringApplication".to_string())
-            );
+            assert!(class_names.contains(&"fixture/Remote".to_string()));
         }
         Ok(())
     }

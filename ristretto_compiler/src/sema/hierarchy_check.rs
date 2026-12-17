@@ -1402,6 +1402,9 @@ pub(super) fn check_overrides_and_abstracts(
                     inherited_method.type_params.clear();
                 } else {
                     for tp in &mut inherited_method.type_params {
+                        // Adaptation already tagged the method variables. Do not rebind an
+                        // enclosing method variable introduced by class substitution.
+                        tp.span = crate::span::Span::SYNTHETIC;
                         for bound in &mut tp.bounds {
                             *bound = if m_tp_names.is_empty() {
                                 bound.substitute(&subst)
@@ -1792,6 +1795,7 @@ pub(super) fn check_overrides_and_abstracts(
     // Only maximally specific defaults participate when no class method wins.
     let mut defaults =
         indexmap::IndexMap::<ErasedSig, InheritedReturns<'_>, ahash::RandomState>::default();
+    let mut concrete_sigs: AHashSet<ErasedSig> = AHashSet::new();
     let mut overridden_defaults = AHashSet::new();
     for item in &inherited {
         if !item.is_interface {
@@ -1959,6 +1963,25 @@ pub(super) fn check_overrides_and_abstracts(
                     target_owner: cls.super_class.as_ref().map(Type::internal_symbol),
                 });
             }
+            continue;
+        }
+        // A superclass can implement I<T>.accept(T) with accept(Object) by
+        // erasure. Specializing that superclass preserves the implementation.
+        if bucket
+            .iter()
+            .filter_map(|&i| inherited.get(i))
+            .filter(|cand| !cand.is_interface)
+            .filter_map(|cand| cand.resolve(&owners))
+            .find(|(_, ps, _)| erased_params_eq(ps, &sup.params))
+            .is_some_and(|(m, ps, _)| {
+                !m.is_static()
+                    && !m.is_abstract()
+                    && is_subsignature(m, ps, sup, &sup.params)
+                    && is_erased_subtype(table, m.owner, sup.owner)
+            })
+        {
+            overridden_defaults.insert((sup.owner, sup.name, sup.descriptor));
+            concrete_sigs.insert((sup.name, erased_params_sig(params)));
             continue;
         }
         if bucket
@@ -2161,7 +2184,7 @@ pub(super) fn check_overrides_and_abstracts(
     }
     if must_implement_abstract {
         // Build set of concrete signatures implemented in `cls` or any superclass/default interface method.
-        let mut concrete_sigs: AHashSet<ErasedSig> = AHashSet::new();
+
         for m in &cls.methods {
             if !m.is_abstract() && !m.is_static() && !m.is_constructor() {
                 concrete_sigs.insert((m.name, erased_params_sig(&m.params)));

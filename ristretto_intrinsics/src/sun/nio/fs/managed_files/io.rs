@@ -367,7 +367,7 @@ async fn file_available(file: &mut tokio::fs::File) -> u64 {
     {
         use std::os::windows::io::AsRawHandle;
         let raw_handle = file.as_raw_handle();
-        let pipe_bytes = stdio::windows_pipe_available_handle(raw_handle);
+        let pipe_bytes = stdio::windows_pipe_available_handle(raw_handle).unwrap_or(0);
         if pipe_bytes > 0 {
             return u64::try_from(pipe_bytes).unwrap_or(0);
         }

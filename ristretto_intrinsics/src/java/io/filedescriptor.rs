@@ -248,9 +248,18 @@ pub async fn sync_0<T: Thread + 'static>(
         return Err(SyncFailedException("sync failed".to_string()).into());
     }
 
-    managed_files::sync_all(&*vm, fd)
-        .await
-        .map_err(|_| SyncFailedException("sync failed".to_string()))?;
+    let result = managed_files::sync_all(&*vm, fd).await;
+    // OpenJDK's Windows handleSync ignores ERROR_ACCESS_DENIED from
+    // FlushFileBuffers on read-only handles, including inherited NUL input.
+    #[cfg(windows)]
+    if let Err(error) = &result
+        && error.raw_os_error()
+            == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED.cast_signed())
+        && !managed_files::StdioStream::from_fd(fd).is_some_and(|stream| stream.is_redirected(&*vm))
+    {
+        return Ok(None);
+    }
+    result.map_err(|_| SyncFailedException("sync failed".to_string()))?;
 
     Ok(None)
 }

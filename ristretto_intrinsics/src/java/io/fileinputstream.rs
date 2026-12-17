@@ -144,6 +144,14 @@ pub async fn is_regular_file_0<T: Thread + 'static>(
     };
     let vm = thread.vm()?;
     let fd = file_descriptor_from_java_object(&vm, &file_descriptor)?;
+    // Windows OpenJDK's handleIsRegularFile selects the native seek path
+    // even for NUL. VM-provided streams still need the read-based fallback.
+    #[cfg(windows)]
+    if let Some(stream) = managed_files::StdioStream::from_fd(fd)
+        && !stream.is_redirected(&*vm)
+    {
+        return Ok(Some(Value::from(true)));
+    }
     let is_regular_file = managed_files::is_regular_file(&*vm, fd).await;
     Ok(Some(Value::from(is_regular_file)))
 }

@@ -118,7 +118,8 @@ jobs:
     name: ${{ matrix.platform }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.platform == 'macos-arm' && 180 || ((matrix.platform == 'windows-x64' || matrix.platform == 'linux-x64') && 120 || 90) }}
+    # A cold Windows x64 build took 85 minutes before workspace tests started.
+    timeout-minutes: ${{ (matrix.platform == 'macos-arm' || matrix.platform == 'windows-x64') && 180 || (matrix.platform == 'linux-x64' && 120 || 90) }}
     strategy:
       fail-fast: false
       matrix:

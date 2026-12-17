@@ -11,13 +11,9 @@ use std::fmt::Write as _;
 fn compile_ok_verified(
     sources: &[(&str, &str)],
     version: SourceVersion,
-) -> std::collections::BTreeMap<String, Vec<u8>> {
-    let Some(cp) = shared_classpath() else {
-        return std::collections::BTreeMap::new();
-    };
-    let Some(jdk_home) = openjdk_25_home() else {
-        return std::collections::BTreeMap::new();
-    };
+) -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
+    let cp = shared_classpath()?;
+    let jdk_home = openjdk_25_home()?;
     let opts = CompilerOptions {
         java_home: Some(jdk_home.clone()),
         source_version: version,
@@ -33,7 +29,7 @@ fn compile_ok_verified(
         .map(|(p, s)| SourceUnit::new(*p, *s))
         .collect();
     match compiler.compile_sources(&units) {
-        Ok(out) => out.classes,
+        Ok(out) => Some(out.classes),
         Err(e) => panic!("expected verified compilation to succeed, got:\n{e}"),
     }
 }
@@ -132,7 +128,10 @@ public class LocalAndNested {
     }
 }
 "#;
-    let classes = compile_ok_verified(&[("LocalAndNested.java", src)], SourceVersion::Java25);
+    let Some(classes) = compile_ok_verified(&[("LocalAndNested.java", src)], SourceVersion::Java25)
+    else {
+        return;
+    };
     assert!(classes.contains_key("LocalAndNested"));
 }
 
@@ -287,7 +286,11 @@ public class LambdaOverloadSwitch {
     }
 }
 "#;
-    let classes = compile_ok_verified(&[("LambdaOverloadSwitch.java", src)], SourceVersion::Java25);
+    let Some(classes) =
+        compile_ok_verified(&[("LambdaOverloadSwitch.java", src)], SourceVersion::Java25)
+    else {
+        return;
+    };
     assert!(classes.contains_key("LambdaOverloadSwitch"));
 }
 
@@ -343,7 +346,7 @@ public class Impl implements Runnable {
     public void run() {}
 }
 ";
-    let classes = compile_ok_verified(
+    let Some(classes) = compile_ok_verified(
         &[
             ("mypkg/package-info.java", pkg_info),
             ("mypkg/Consts.java", consts_src),
@@ -353,7 +356,9 @@ public class Impl implements Runnable {
             ("module-info.java", mod_src),
         ],
         SourceVersion::Java25,
-    );
+    ) else {
+        return;
+    };
     assert!(classes.contains_key("mypkg.VarEnum"));
     assert!(classes.contains_key("module-info"));
 
@@ -388,8 +393,11 @@ import java.lang.annotation.*;
 @RichAnn(cls = String.class, nested = @SubAnn(k = 7), arr = {1, 2}, pol = RetentionPolicy.RUNTIME)
 public class AnnotatedHost {}
 ";
-    let ann_classes =
-        compile_ok_verified(&[("AnnotatedHost.java", ann_src)], SourceVersion::Java25);
+    let Some(ann_classes) =
+        compile_ok_verified(&[("AnnotatedHost.java", ann_src)], SourceVersion::Java25)
+    else {
+        return;
+    };
     let host_bytes = ann_classes.get("AnnotatedHost").expect("AnnotatedHost");
     let host_info = BinaryClassInfo::parse(host_bytes, None).expect("parse AnnotatedHost");
     assert_ne!(
@@ -458,10 +466,12 @@ public class AdvancedGenericsAndLocals {
     }
 }
 ";
-    let classes = compile_ok_verified(
+    let Some(classes) = compile_ok_verified(
         &[("AdvancedGenericsAndLocals.java", src)],
         SourceVersion::Java25,
-    );
+    ) else {
+        return;
+    };
     assert!(classes.contains_key("AdvancedGenericsAndLocals"));
     assert!(classes.contains_key("AdvancedGenericsAndLocals$SubInner"));
 
@@ -636,10 +646,12 @@ public class EmitBodyAndCheckEdges {
     }
 }
 "#;
-    let classes = compile_ok_verified(
+    let Some(classes) = compile_ok_verified(
         &[("EmitBodyAndCheckEdges.java", src)],
         SourceVersion::Java25,
-    );
+    ) else {
+        return;
+    };
     assert!(classes.contains_key("EmitBodyAndCheckEdges"));
 }
 
@@ -842,7 +854,11 @@ public class WideAndOps {{
 }}
 "#
     );
-    let classes = compile_ok_verified(&[("WideAndOps.java", &wide_src)], SourceVersion::Java25);
+    let Some(classes) =
+        compile_ok_verified(&[("WideAndOps.java", &wide_src)], SourceVersion::Java25)
+    else {
+        return;
+    };
     assert!(classes.contains_key("WideAndOps"));
 
     // 2. Binary class with `boolean` constant + private/protected nested classes loaded from `-cp`
@@ -946,7 +962,10 @@ public class BigStr {{
 }}
 "#
     );
-    let classes = compile_ok_verified(&[("BigStr.java", &big_src)], SourceVersion::Java25);
+    let Some(classes) = compile_ok_verified(&[("BigStr.java", &big_src)], SourceVersion::Java25)
+    else {
+        return;
+    };
     assert!(classes.contains_key("BigStr"));
 
     // Java 8 `-source 8 -target 8` StringBuilder concatenation for every primitive & ref type

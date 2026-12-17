@@ -924,7 +924,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -1350,7 +1350,7 @@ dependencies = [
  "log",
  "pathfinder_geometry",
  "pathfinder_simd",
- "walkdir 2.5.1",
+ "walkdir",
  "winapi",
  "yeslogic-fontconfig-sys",
 ]
@@ -3682,7 +3682,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "walkdir 3.1.1",
+ "walkdir",
  "wstd",
  "zerocopy",
  "zip",
@@ -3884,7 +3884,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "walkdir 3.1.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -4000,7 +4000,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
- "walkdir 3.1.1",
+ "walkdir",
  "zip",
 ]
 
@@ -4016,7 +4016,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
- "walkdir 3.1.1",
+ "walkdir",
  "zip",
 ]
 
@@ -4204,7 +4204,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "walkdir 3.1.1",
+ "walkdir",
  "zerocopy",
 ]
 
@@ -5344,18 +5344,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

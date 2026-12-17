@@ -2397,3 +2397,165 @@ mod review_fixes {
         )]);
     }
 }
+
+#[test]
+fn jdk25_wildcard_projection_during_inference() {
+    run(
+        "import java.util.*;
+        class Main {
+            static int size(List<?> values) {
+                return new ArrayList<>(values).size() + List.copyOf(values).size();
+            }
+            public static void main(String[] args) { System.out.print(size(List.of(1, 2))); }
+        }",
+        "4",
+    );
+    assert_both_reject(
+        "different captures cannot be unified",
+        "Main.java",
+        "import java.util.*; class Main {
+            static <T> void same(Collection<T> a, Collection<T> b) {}
+            void test(List<?> a, List<?> b) { same(a, b); }
+        }",
+    );
+}
+
+#[test]
+fn jdk25_type_import_requires_canonical_member() {
+    assert_compiles_ok(&[
+        (
+            "p/Base.java",
+            "package p; public interface Base { enum Kind { X } }",
+        ),
+        (
+            "p/Sub.java",
+            "package p; public class Sub implements Base {}",
+        ),
+        (
+            "p/Other.java",
+            "package p; public class Other { public enum Kind { Y } }",
+        ),
+        (
+            "Main.java",
+            "import p.Sub.*; import static p.Other.*; class Main { Kind k = Kind.Y; }",
+        ),
+        (
+            "Test.java",
+            "import static p.Sub.*; class Test { Kind k = Kind.X; }",
+        ),
+    ]);
+}
+
+#[test]
+fn jdk25_local_and_anonymous_recursive_bounds() {
+    assert_compiles_ok(&[(
+        "Main.java",
+        "interface Sink<T, S extends Sink<T, S>> {}
+         interface Mapper<S extends Sink<String, S>> {}
+         class Main {
+             <T> void f() { class Local implements Sink<T, Local> {} }
+             void g() {
+                 class Local implements Sink<String, Local> {}
+                 Mapper<Local> mapper = new Mapper<>() {};
+             }
+         }",
+    )]);
+    assert_both_reject(
+        "local self reference must satisfy the actual bound",
+        "Main.java",
+        "interface Sink<T, S extends Sink<String, S>> {}
+         class Main { void f() { class Local implements Sink<Integer, Local> {} } }",
+    );
+}
+
+#[test]
+fn jdk25_inherited_generic_methods() {
+    assert_compiles_ok(&[(
+        "Main.java",
+        "import java.util.function.Function;
+         interface MapOp<T> { <R> Pipeline<R> map(Function<? super T, ? extends R> f); }
+         class Pipeline<T> implements MapOp<T> {
+             public <R> Pipeline<R> map(Function<? super T, ? extends R> f) {
+                 return new Pipeline<>() {};
+             }
+         }
+         class Parent<T> implements Comparable<T> {
+             public int compareTo(Object other) { return 0; }
+         }
+         class Main extends Parent<String> {}",
+    )]);
+    assert_both_reject(
+        "unrelated superclass overload does not implement specialized interface",
+        "Main.java",
+        "class Parent { public int compareTo(Object o) { return 0; } }
+         class Main extends Parent implements Comparable<String> {}",
+    );
+}
+
+#[test]
+fn jdk25_target_typed_return_and_inner_pattern() {
+    assert_compiles_ok(&[(
+        "Main.java",
+        "class Main<T> {
+            interface Base<U> {}
+            class Inner<U> implements Base<U> {}
+            boolean matches(Base<T> b) { return b instanceof Inner<?> i; }
+            <U extends Number> U get() { return null; }
+            void take(Integer i) {}
+            void test() { take(get()); }
+        }",
+    )]);
+    assert_both_reject(
+        "inner pattern with unknown enclosing type",
+        "Main.java",
+        "class Main<T> {
+            interface Base<U> {}
+            class Inner<U> implements Base<U> {}
+            boolean matches(Base<String> b) { return b instanceof Inner<?> i; }
+        }",
+    );
+}
+
+#[test]
+fn jdk25_lambda_return_inference() {
+    assert_compiles_ok(&[(
+        "Main.java",
+        "import java.util.*;
+         import java.util.function.Function;
+         interface Attribute<A extends Attribute<A>> {}
+         interface Tag extends Attribute<Tag> {}
+         interface Result<T> {
+             Optional<T> value();
+             static <T> Result<T> from(Optional<T> t) { return null; }
+         }
+         class Main {
+             static <T> Result<T> find(Function<String, Result<T>> f) { return null; }
+             Optional<String> s = find(m -> Result.from(m.isEmpty()
+                     ? Optional.empty() : Optional.of(m))).value();
+             List<Attribute<?>> copy(List<Attribute<?>> a) {
+                 return a.stream().map(x -> switch (x) {
+                     case Tag t -> t;
+                     default -> x;
+                 }).toList();
+             }
+         }",
+    )]);
+}
+
+#[test]
+fn jdk25_capture_after_definite_assignment() {
+    run(
+        r#"class Main {
+            static Runnable make(int i) {
+                final String s;
+                if (false) s = "dead"; else s = "ok";
+                switch (i) {
+                    case 1: int n = 1; return () -> System.out.print(s + n);
+                    default: n = 2; return null;
+                }
+            }
+            public static void main(String[] args) { make(1).run(); }
+        }"#,
+        "ok1",
+    );
+}

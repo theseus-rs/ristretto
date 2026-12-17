@@ -295,7 +295,8 @@ impl Archive {
             #[cfg(not(target_family = "wasm"))]
             {
                 let client = crate::tls::reqwest_client()?;
-                let bytes = client.get(url).send().await?.bytes().await?.to_vec();
+                let response = client.get(url).send().await?.error_for_status()?;
+                let bytes = response.bytes().await?.to_vec();
                 let cursor = io::Cursor::new(bytes);
                 let archive = ZipArchive::new(cursor)?;
                 self.zip_archive = Some(archive);
@@ -426,8 +427,6 @@ mod tests {
     use ristretto_classfile::attributes::{Attribute, ModuleAccessFlags, Requires, RequiresFlags};
     use ristretto_classfile::{ClassAccessFlags, ConstantPool, JAVA_17};
     use std::fs;
-    #[cfg(not(target_family = "wasm"))]
-    use std::io::BufRead;
     use std::io::{self, Write};
     use std::path::PathBuf;
     use zip::write::SimpleFileOptions;
@@ -679,58 +678,35 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
     async fn test_archive_from_url() -> Result<()> {
-        let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let classes_jar = cargo_manifest
-            .join("..")
-            .join("classes")
-            .join("classes.jar");
-        let bytes = fs::read(classes_jar)?;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let address = listener.local_addr()?;
-        let server = std::thread::spawn(move || -> io::Result<()> {
-            let (mut stream, _) = listener.accept()?;
-            let mut request = io::BufReader::new(stream.try_clone()?);
-            let mut line = String::new();
-            while request.read_line(&mut line)? > 0 {
-                if line == "\r\n" {
-                    break;
-                }
-                line.clear();
-            }
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                bytes.len()
-            )?;
-            stream.write_all(&bytes)
-        });
-
-        let mut archive = Archive::from_url(format!("http://{address}/classes.jar"));
+        let mut archive = Archive::from_url(crate::test_jar::serve_jar().await?);
         assert!(!archive.zip_archive().await?.is_empty());
-        server
-            .join()
-            .map_err(|_| io::Error::other("HTTP server thread panicked"))??;
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_archive_http_error() -> Result<()> {
+        let url =
+            crate::test_jar::serve_response("503 Service Unavailable", b"offline".to_vec()).await?;
+        let mut archive = Archive::from_url(url);
+        assert!(
+            matches!(archive.zip_archive().await, Err(crate::Error::RequestError(message)) if message.contains("503"))
+        );
         Ok(())
     }
 
     #[cfg(all(feature = "url", not(target_family = "wasm")))]
     #[tokio::test]
     async fn test_from_url_read_class() -> Result<()> {
-        let url = "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar";
-        let url = Jar::from_url(url);
+        let jar = Jar::from_url(crate::test_jar::serve_jar().await?);
         // Read the class file twice to test caching
         for _ in 0..2 {
-            let class_file = url
-                .read_class("org/springframework/boot/SpringApplication")
-                .await?;
-            assert_eq!(
-                "org/springframework/boot/SpringApplication",
-                class_file.class_name()?
-            );
+            let class_file = jar.read_class("fixture/Remote").await?;
+            assert_eq!("fixture/Remote", class_file.class_name()?);
         }
 
         // Test class file initialization
-        let result = url.read_class("Foo").await;
+        let result = jar.read_class("Foo").await;
         assert!(matches!(result, Err(ClassNotFound(_))));
         Ok(())
     }
@@ -738,10 +714,9 @@ mod tests {
     #[cfg(all(feature = "url", not(target_family = "wasm")))]
     #[tokio::test]
     async fn test_from_url_read_names() -> Result<()> {
-        let url = "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar";
-        let url = Jar::from_url(url);
-        let class_names = url.class_names().await?;
-        assert!(class_names.contains(&"org/springframework/boot/SpringApplication".to_string()));
+        let jar = Jar::from_url(crate::test_jar::serve_jar().await?);
+        let class_names = jar.class_names().await?;
+        assert!(class_names.contains(&"fixture/Remote".to_string()));
         Ok(())
     }
 }
