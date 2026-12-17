@@ -1,6 +1,8 @@
 import { EditorView, basicSetup } from 'codemirror';
 import { keymap } from '@codemirror/view';
-import { Compartment, Prec } from '@codemirror/state';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
+import { indentUnit } from '@codemirror/language';
+import { search } from '@codemirror/search';
 import { languageNames, languageIcons, languageSupport } from './languages';
 import {
   DraftPersistence,
@@ -45,6 +47,40 @@ import {
 import '../shared/style.css';
 import { AnsiStreamParser, appendAnsiSegments } from '../shared/ansi';
 import { loadRuntime } from '../shared/runtime';
+import { JavaLspClient } from './lsp/client';
+import {
+  applyLspDiagnostics,
+  createJavaLspExtensions,
+  lspTextEditsToChanges,
+  setCodeLensesEffect,
+  setFoldingRangesEffect,
+  setHighlightsEffect,
+  setInlayHintsEffect,
+  setSemanticTokensEffect,
+  setSignatureHelpEffect,
+} from './lsp/extensions';
+import {
+  classNameToUri,
+  lspPositionToOffset,
+  offsetToLspPosition,
+  type LspCodeAction,
+  type LspDiagnostic,
+  type LspDocumentSymbol,
+  type LspLocation,
+  type LspPosition,
+  type LspStatus,
+  type LspTextEdit,
+  type LspWorkspaceEdit,
+} from './lsp/types';
+import {
+  renderBreadcrumbs,
+  renderOutlinePanel,
+  renderProblemsPanel,
+  type CallHierarchyResult,
+  type OutlineViewMode,
+  type ProblemItem,
+  type TypeHierarchyResult,
+} from './lsp/ui';
 
 const runIcon =
   '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 3 11 7-11 7Z" fill="currentColor"/></svg>';
@@ -74,13 +110,17 @@ app.innerHTML = `
       <div class="panes">
         <section id="source-pane" class="source-pane" aria-label="Java source">
           <div id="file-tabs" class="file-tabs" role="tablist" aria-label="Java source files"></div>
+          <div id="breadcrumbs" class="breadcrumbs" aria-label="Symbol breadcrumbs" hidden></div>
+          <div id="rename-bar" class="rename-bar" role="region" aria-label="Rename symbol" hidden><label for="rename-input">Rename symbol</label><input id="rename-input" type="text" spellcheck="false" autocomplete="off" /><button id="rename-apply" class="rename-btn primary" type="button">Rename</button><button id="rename-cancel" class="rename-btn" type="button">Cancel</button></div>
           <div id="editor"></div>
-          <div class="editor-footer"><span id="main-class-control"><label for="class-name">Main class</label><input id="class-name" value="Main" spellcheck="false" autocomplete="off" aria-describedby="main-help" /></span><span id="extra-class-control" hidden><label for="extra-class-name">File class</label><input id="extra-class-name" value="" spellcheck="false" autocomplete="off" /></span><span id="cursor">Ln 1, Col 1</span></div>
+          <div class="editor-footer"><span id="main-class-control"><label for="class-name">Main class</label><input id="class-name" value="Main" spellcheck="false" autocomplete="off" aria-describedby="main-help" /></span><span id="extra-class-control" hidden><label for="extra-class-name">File class</label><input id="extra-class-name" value="" spellcheck="false" autocomplete="off" /></span><span class="editor-footer-right"><span id="lsp-controls" class="lsp-controls"><button id="format-code" class="editor-footer-button" type="button" title="Format Java code (Shift+Alt+F)">Format</button><span id="lsp-status" class="lsp-status" data-state="idle" title="Ristretto Java Language Server"><span class="lsp-dot"></span><span id="lsp-status-text">LSP</span></span></span><span id="cursor">Ln 1, Col 1</span></span></div>
         </section>
         <section class="output-pane" aria-label="Program output">
-          <div class="pane-header"><div class="output-tabs" role="tablist" aria-label="Output view"><button id="tab-console" class="output-tab active" role="tab" aria-selected="true" aria-controls="panel-console" type="button"><span class="console-prompt" aria-hidden="true">›_</span> Console</button><button id="tab-bytecode" class="output-tab" role="tab" aria-selected="false" aria-controls="panel-bytecode" type="button">Bytecode<span id="bytecode-count" class="tab-badge" hidden></span></button></div><button id="clear" class="text-button">Clear output</button></div>
+          <div class="pane-header"><div class="output-tabs" role="tablist" aria-label="Output view"><button id="tab-console" class="output-tab active" role="tab" aria-selected="true" aria-controls="panel-console" type="button"><span class="console-prompt" aria-hidden="true">›_</span> Console</button><button id="tab-problems" class="output-tab" role="tab" aria-selected="false" aria-controls="panel-problems" type="button">Problems<span id="problems-count" class="tab-badge" hidden></span></button><button id="tab-outline" class="output-tab" role="tab" aria-selected="false" aria-controls="panel-outline" type="button">Outline</button><button id="tab-bytecode" class="output-tab" role="tab" aria-selected="false" aria-controls="panel-bytecode" type="button">Bytecode<span id="bytecode-count" class="tab-badge" hidden></span></button></div><button id="clear" class="text-button">Clear output</button></div>
           <div class="console-body">
             <div id="panel-console" class="output-panel" role="tabpanel" aria-labelledby="tab-console"><div id="empty-output"><span class="empty-icon" aria-hidden="true">›_</span><p>Hit <b>Run</b> to run your code<br />and see the output.</p><kbd>⌘ / Ctrl + Enter</kbd></div><pre id="output" aria-label="Console output" tabindex="0"></pre></div>
+            <div id="panel-problems" class="output-panel" role="tabpanel" aria-labelledby="tab-problems" hidden><div id="empty-problems" class="empty-bytecode"><p>Waiting for Java LSP…</p></div><div id="problems-list" class="problems-list" role="list" aria-label="Java problems"></div></div>
+            <div id="panel-outline" class="output-panel" role="tabpanel" aria-labelledby="tab-outline" hidden><div class="outline-toolbar" role="group" aria-label="Outline views"><button id="outline-mode-symbols" class="outline-mode-btn active" type="button">Symbols</button><button id="outline-mode-references" class="outline-mode-btn" type="button">References</button><button id="outline-mode-calls" class="outline-mode-btn" type="button">Calls</button><button id="outline-mode-types" class="outline-mode-btn" type="button">Types</button></div><div id="outline-content" class="outline-content" tabindex="0" aria-label="Java outline"></div></div>
             <div id="panel-bytecode" class="output-panel" role="tabpanel" aria-labelledby="tab-bytecode" hidden><div id="bytecode-controls" class="bytecode-controls" hidden><label for="bytecode-class">Class</label><select id="bytecode-class"></select><span id="bytecode-size" class="bytecode-size"></span></div><div id="empty-bytecode" class="empty-bytecode"><p>Hit <b>Compile</b> or <b>Run</b> to inspect generated JVM bytecode.</p></div><pre id="bytecode-output" aria-label="Bytecode disassembly" tabindex="0"></pre></div>
           </div>
           <div class="console-footer"><span id="status" role="status" aria-live="polite" data-state="ready"><span class="status-dot"></span><span id="status-text">Ready when you are</span></span><a id="open-full-playground" class="embed-link" href="./" target="_blank" rel="noreferrer" hidden>Open in Ristretto Playground ↗</a><span id="elapsed"></span></div>
@@ -111,9 +151,30 @@ const elapsed = element<HTMLSpanElement>('elapsed');
 const fileTabs = element<HTMLDivElement>('file-tabs');
 const tabConsole = element<HTMLButtonElement>('tab-console');
 const tabBytecode = element<HTMLButtonElement>('tab-bytecode');
+const tabProblems = element<HTMLButtonElement>('tab-problems');
+const tabOutline = element<HTMLButtonElement>('tab-outline');
 const clearButton = element<HTMLButtonElement>('clear');
 const panelConsole = element<HTMLDivElement>('panel-console');
 const panelBytecode = element<HTMLDivElement>('panel-bytecode');
+const panelProblems = element<HTMLDivElement>('panel-problems');
+const panelOutline = element<HTMLDivElement>('panel-outline');
+const problemsCount = element<HTMLSpanElement>('problems-count');
+const problemsList = element<HTMLDivElement>('problems-list');
+const emptyProblems = element<HTMLDivElement>('empty-problems');
+const outlineContent = element<HTMLDivElement>('outline-content');
+const outlineModeSymbols = element<HTMLButtonElement>('outline-mode-symbols');
+const outlineModeReferences = element<HTMLButtonElement>('outline-mode-references');
+const outlineModeCalls = element<HTMLButtonElement>('outline-mode-calls');
+const outlineModeTypes = element<HTMLButtonElement>('outline-mode-types');
+const breadcrumbsEl = element<HTMLDivElement>('breadcrumbs');
+const renameBar = element<HTMLDivElement>('rename-bar');
+const renameInput = element<HTMLInputElement>('rename-input');
+const renameApplyBtn = element<HTMLButtonElement>('rename-apply');
+const renameCancelBtn = element<HTMLButtonElement>('rename-cancel');
+const lspControls = element<HTMLSpanElement>('lsp-controls');
+const formatButton = element<HTMLButtonElement>('format-code');
+const lspStatusEl = element<HTMLSpanElement>('lsp-status');
+const lspStatusText = element<HTMLSpanElement>('lsp-status-text');
 const bytecodeCount = element<HTMLSpanElement>('bytecode-count');
 const bytecodeControls = element<HTMLDivElement>('bytecode-controls');
 const bytecodeClassPicker = element<HTMLSelectElement>('bytecode-class');
@@ -134,6 +195,7 @@ const themeCompartment = new Compartment();
 document.documentElement.dataset.theme = selectedTheme();
 const languageCompartment = new Compartment();
 const attributesCompartment = new Compartment();
+const lspCompartment = new Compartment();
 
 let state = restoreState(null, null);
 try {
@@ -186,10 +248,491 @@ let activeFileIndex =
 className.value = sharedInitial?.className ?? state.drafts[target]?.className ?? 'Main';
 
 let compiledBytecode: BytecodeClass[] = [];
-let activeOutputTab: 'console' | 'bytecode' = 'console';
+let activeOutputTab: 'console' | 'bytecode' | 'problems' | 'outline' = 'console';
 let syncingEditor = false;
 let saveTimer: ReturnType<typeof setTimeout>;
 let shareFeedbackTimer: ReturnType<typeof setTimeout>;
+let lspSyncTimer: ReturnType<typeof setTimeout>;
+let lspCursorTimer: ReturnType<typeof setTimeout>;
+let lspEmbedStarted = false;
+let lspRefreshSeq = 0;
+let lspCursorSeq = 0;
+
+const diagnosticsByUri = new Map<string, LspDiagnostic[]>();
+const quickFixesByUri = new Map<string, Map<number, LspCodeAction[]>>();
+let activeSymbols: LspDocumentSymbol[] = [];
+let activeReferences: LspLocation[] = [];
+let activeCallHierarchy: CallHierarchyResult | null = null;
+let activeTypeHierarchy: TypeHierarchyResult | null = null;
+let outlineMode: OutlineViewMode = 'symbols';
+let pendingRenamePos: { uri: string; position: LspPosition } | null = null;
+
+function allJavaFiles(): SourceFile[] {
+  syncActiveFileFromEditor();
+  return [
+    { className: className.value.trim() || 'Main', source: mainSource },
+    ...extraFiles.map((file) => ({
+      className: file.className.trim() || 'Helper',
+      source: file.source,
+    })),
+  ];
+}
+
+function activeFileClassName(): string {
+  return activeFileIndex === 0
+    ? className.value.trim() || 'Main'
+    : extraFiles[activeFileIndex - 1]?.className.trim() || 'Helper';
+}
+
+function activeFileUri(): string {
+  return classNameToUri(activeFileClassName());
+}
+
+function fileIndexForUri(uri: string): number {
+  const files = allJavaFiles();
+  return files.findIndex((file) => classNameToUri(file.className) === uri);
+}
+
+function applyTextEditsToString(source: string, edits: LspTextEdit[]): string {
+  const lines = source.split('\n');
+  const lineStarts: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    lineStarts.push(offset);
+    offset += line.length + 1;
+  }
+  const toOffset = (pos: LspPosition): number => {
+    const start = lineStarts[Math.min(pos.line, lineStarts.length - 1)] ?? source.length;
+    const lineLen = lines[Math.min(pos.line, lines.length - 1)]?.length ?? 0;
+    return Math.min(start + pos.character, start + lineLen);
+  };
+  const sorted = edits
+    .map((e) => ({ from: toOffset(e.range.start), to: toOffset(e.range.end), text: e.newText }))
+    .sort((a, b) => b.from - a.from || b.to - a.to);
+  let next = source;
+  for (const e of sorted) {
+    next = next.slice(0, e.from) + e.text + next.slice(e.to);
+  }
+  return next;
+}
+
+function applyWorkspaceEdit(edit: LspWorkspaceEdit) {
+  if (!edit.changes) return;
+  persistence.markEdited();
+  const curUri = activeFileUri();
+  for (const [uri, edits] of Object.entries(edit.changes)) {
+    if (edits.length === 0) continue;
+    if (uri === curUri) {
+      editor.dispatch({ changes: lspTextEditsToChanges(editor.state.doc, edits) });
+    } else {
+      const idx = fileIndexForUri(uri);
+      if (idx === 0) {
+        mainSource = applyTextEditsToString(mainSource, edits);
+      } else if (idx > 0 && extraFiles[idx - 1]) {
+        extraFiles[idx - 1].source = applyTextEditsToString(extraFiles[idx - 1].source, edits);
+      }
+    }
+  }
+  syncActiveFileFromEditor();
+  save();
+  scheduleLspSync(true);
+}
+
+function navigateToLocation(location: LspLocation) {
+  const idx = fileIndexForUri(location.uri);
+  if (idx < 0) return;
+  if (idx !== activeFileIndex) {
+    selectFile(idx);
+  }
+  const doc = editor.state.doc;
+  const from = lspPositionToOffset(doc, location.range.start);
+  const to = lspPositionToOffset(doc, location.range.end);
+  editor.dispatch({
+    selection: { anchor: from, head: Math.max(from, to) },
+    effects: EditorView.scrollIntoView(from, { y: 'center' }),
+  });
+  editor.focus();
+}
+
+function updateProblemsUi() {
+  const files = language === 'java' ? allJavaFiles() : [];
+  const validUris = new Set(files.map((f) => classNameToUri(f.className)));
+  const items: ProblemItem[] = [];
+  for (const [uri, diags] of diagnosticsByUri) {
+    if (!validUris.has(uri)) continue;
+    const fixesMap = quickFixesByUri.get(uri);
+    diags.forEach((diagnostic, idx) => {
+      items.push({
+        uri,
+        diagnostic,
+        quickFixes: fixesMap?.get(idx) ?? [],
+      });
+    });
+  }
+  items.sort((a, b) => {
+    if (a.uri !== b.uri) return a.uri.localeCompare(b.uri);
+    return (
+      a.diagnostic.range.start.line - b.diagnostic.range.start.line ||
+      a.diagnostic.range.start.character - b.diagnostic.range.start.character
+    );
+  });
+  renderProblemsPanel(
+    problemsList,
+    emptyProblems,
+    problemsCount,
+    items,
+    lspClient.isReady,
+    navigateToLocation,
+    applyWorkspaceEdit,
+  );
+}
+
+function updateOutlineUi() {
+  if (language !== 'java') return;
+  renderOutlinePanel(
+    outlineContent,
+    outlineMode,
+    {
+      uri: activeFileUri(),
+      symbols: activeSymbols,
+      references: activeReferences,
+      callHierarchy: activeCallHierarchy,
+      typeHierarchy: activeTypeHierarchy,
+      lspReady: lspClient.isReady,
+    },
+    navigateToLocation,
+  );
+}
+
+function updateBreadcrumbsUi() {
+  if (language !== 'java' || embedOptions.embed) {
+    breadcrumbsEl.hidden = true;
+    return;
+  }
+  breadcrumbsEl.hidden = false;
+  const pos = offsetToLspPosition(editor.state.doc, editor.state.selection.main.head);
+  renderBreadcrumbs(
+    breadcrumbsEl,
+    simpleFileName(activeFileClassName()),
+    activeSymbols,
+    pos,
+    (targetPos) => {
+      navigateToLocation({
+        uri: activeFileUri(),
+        range: { start: targetPos, end: targetPos },
+      });
+    },
+  );
+}
+
+function hasUnreadDomSelection(): boolean {
+  if (!editor.hasFocus || !editor.state.selection.main.empty) return false;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+  return editor.contentDOM.contains(sel.anchorNode) && editor.contentDOM.contains(sel.focusNode);
+}
+
+function dispatchBackgroundLspUpdate(run: () => void, retries = 3) {
+  if (retries > 0 && hasUnreadDomSelection()) {
+    setTimeout(() => dispatchBackgroundLspUpdate(run, retries - 1), 50);
+    return;
+  }
+  run();
+}
+
+function updateLspStatusUi(lspState: LspStatus, detail?: string) {
+  const prevState = lspStatusEl.dataset.state;
+  lspStatusEl.dataset.state = lspState;
+  if (lspState === 'ready') {
+    lspStatusText.textContent = detail ? `LSP · ${detail}` : 'LSP ready';
+    lspStatusEl.title = 'Ristretto Java Language Server is active';
+  } else if (lspState === 'loading') {
+    lspStatusText.textContent = detail || 'Loading LSP…';
+    lspStatusEl.title = 'Downloading and initializing Java Language Server';
+  } else if (lspState === 'error') {
+    lspStatusText.textContent = 'LSP offline';
+    lspStatusEl.title = detail || 'Java Language Server unavailable';
+  } else {
+    lspStatusText.textContent = 'LSP';
+    lspStatusEl.title = 'Ristretto Java Language Server';
+  }
+  formatButton.disabled = lspState !== 'ready';
+  if (prevState !== lspState) {
+    updateProblemsUi();
+    updateOutlineUi();
+  }
+  if (lspState === 'ready') {
+    void refreshActiveLspDecorations();
+  }
+}
+
+async function refreshDiagnosticsQuickFixes(uri: string, diags: LspDiagnostic[]) {
+  const fixMap = new Map<number, LspCodeAction[]>();
+  const capped = diags.slice(0, 10);
+  await Promise.all(
+    capped.map(async (diag, idx) => {
+      const actions = await lspClient.codeActions(uri, diag.range);
+      if (actions.length > 0) fixMap.set(idx, actions);
+    }),
+  );
+  // Ignore stale async results if newer diagnostics arrived while quick fixes were loading.
+  if (diagnosticsByUri.get(uri) !== diags) return;
+  quickFixesByUri.set(uri, fixMap);
+  if (language === 'java' && uri === activeFileUri()) {
+    dispatchBackgroundLspUpdate(() => {
+      if (language === 'java' && uri === activeFileUri() && diagnosticsByUri.get(uri) === diags) {
+        applyLspDiagnostics(editor, diags, fixMap, applyWorkspaceEdit);
+      }
+    });
+  }
+  updateProblemsUi();
+}
+
+const lspClient = new JavaLspClient({
+  onStatusChange: (lspState, detail) => updateLspStatusUi(lspState, detail),
+  onDiagnostics: (uri, diags) => {
+    diagnosticsByUri.set(uri, diags);
+    quickFixesByUri.delete(uri);
+    if (language === 'java' && uri === activeFileUri()) {
+      dispatchBackgroundLspUpdate(() => {
+        if (language === 'java' && uri === activeFileUri() && diagnosticsByUri.get(uri) === diags) {
+          applyLspDiagnostics(editor, diags, new Map(), applyWorkspaceEdit);
+        }
+      });
+    }
+    updateProblemsUi();
+    if (diags.length > 0) {
+      void refreshDiagnosticsQuickFixes(uri, diags);
+    }
+  },
+});
+
+async function refreshActiveLspDecorations() {
+  if (language !== 'java' || !lspClient.isReady) return;
+  const seq = ++lspRefreshSeq;
+  const uri = activeFileUri();
+  const lastLine = Math.max(0, editor.state.doc.lines - 1);
+  const fullRange = {
+    start: { line: 0, character: 0 },
+    end: { line: lastLine + 1, character: 0 },
+  };
+  const [sem, hints, lenses, folds, syms] = await Promise.all([
+    lspClient.semanticTokens(uri),
+    embedOptions.embed ? Promise.resolve([]) : lspClient.inlayHints(uri, fullRange),
+    embedOptions.embed ? Promise.resolve([]) : lspClient.codeLenses(uri),
+    lspClient.foldingRanges(uri),
+    lspClient.documentSymbols(uri),
+  ]);
+  if (seq !== lspRefreshSeq || language !== 'java' || uri !== activeFileUri()) return;
+  activeSymbols = syms;
+  dispatchBackgroundLspUpdate(() => {
+    if (seq !== lspRefreshSeq || language !== 'java' || uri !== activeFileUri()) return;
+    editor.dispatch({
+      effects: [
+        setSemanticTokensEffect.of(sem),
+        setInlayHintsEffect.of(hints),
+        setCodeLensesEffect.of(lenses),
+        setFoldingRangesEffect.of(folds),
+      ],
+    });
+    // Re-apply cached diagnostics for the active tab (important right after switching tabs).
+    const activeDiags = diagnosticsByUri.get(uri) ?? [];
+    applyLspDiagnostics(
+      editor,
+      activeDiags,
+      quickFixesByUri.get(uri) ?? new Map(),
+      applyWorkspaceEdit,
+    );
+  });
+  updateBreadcrumbsUi();
+  updateOutlineUi();
+}
+
+async function refreshCursorLspState() {
+  if (language !== 'java' || !lspClient.isReady) return;
+  const seq = ++lspCursorSeq;
+  const uri = activeFileUri();
+  const head = editor.state.selection.main.head;
+  const pos = offsetToLspPosition(editor.state.doc, head);
+  updateBreadcrumbsUi();
+
+  const [highlights, sig] = await Promise.all([
+    lspClient.documentHighlights(uri, pos),
+    lspClient.signatureHelp(uri, pos),
+  ]);
+  if (seq !== lspCursorSeq || language !== 'java' || uri !== activeFileUri()) return;
+  editor.dispatch({
+    effects: [
+      setHighlightsEffect.of(highlights),
+      setSignatureHelpEffect.of(sig ? { pos: head, help: sig } : null),
+    ],
+  });
+}
+
+function flushLspDocumentSync() {
+  if (language !== 'java' || !lspClient.isReady) return;
+  lspClient.syncFiles(allJavaFiles());
+}
+
+function scheduleLspSync(immediate = false) {
+  clearTimeout(lspSyncTimer);
+  if (language !== 'java') return;
+  if (embedOptions.embed && !lspEmbedStarted) {
+    lspEmbedStarted = true;
+    void lspClient.start(state.javaVersion, allJavaFiles());
+    return;
+  }
+  const run = () => {
+    if (language !== 'java') return;
+    lspClient.syncFiles(allJavaFiles());
+    if (lspClient.isReady) {
+      void refreshActiveLspDecorations();
+    }
+  };
+  if (immediate) run();
+  else lspSyncTimer = setTimeout(run, 180);
+}
+
+function scheduleCursorLsp() {
+  clearTimeout(lspCursorTimer);
+  if (language !== 'java' || !lspClient.isReady) return;
+  lspCursorTimer = setTimeout(() => void refreshCursorLspState(), 140);
+}
+
+function clearLspDecorations() {
+  activeSymbols = [];
+  activeReferences = [];
+  activeCallHierarchy = null;
+  activeTypeHierarchy = null;
+  diagnosticsByUri.clear();
+  quickFixesByUri.clear();
+  applyLspDiagnostics(editor, [], new Map(), applyWorkspaceEdit);
+  editor.dispatch({
+    effects: [
+      setSemanticTokensEffect.of(null),
+      setInlayHintsEffect.of([]),
+      setCodeLensesEffect.of([]),
+      setHighlightsEffect.of([]),
+      setSignatureHelpEffect.of(null),
+      setFoldingRangesEffect.of([]),
+    ],
+  });
+  updateProblemsUi();
+  updateOutlineUi();
+  updateBreadcrumbsUi();
+}
+
+function openRenameBar(view: EditorView) {
+  if (language !== 'java' || !lspClient.isReady) return;
+  const uri = activeFileUri();
+  const pos = offsetToLspPosition(view.state.doc, view.state.selection.main.head);
+  void lspClient.prepareRename(uri, pos).then((prep) => {
+    if (!prep) return;
+    let placeholder = '';
+    if ('placeholder' in prep) {
+      placeholder = prep.placeholder;
+    } else if ('start' in prep) {
+      const from = lspPositionToOffset(view.state.doc, prep.start);
+      const to = lspPositionToOffset(view.state.doc, prep.end);
+      placeholder = view.state.doc.sliceString(from, to);
+    }
+    pendingRenamePos = { uri, position: pos };
+    renameInput.value = placeholder;
+    renameBar.hidden = false;
+    renameInput.focus();
+    renameInput.select();
+  });
+}
+
+function closeRenameBar() {
+  pendingRenamePos = null;
+  renameBar.hidden = true;
+  editor.focus();
+}
+
+async function submitRename() {
+  const req = pendingRenamePos;
+  const newName = renameInput.value.trim();
+  closeRenameBar();
+  if (!req || !newName) return;
+  const docBefore = editor.state.doc;
+  const uriBefore = activeFileUri();
+  const edit = await lspClient.rename(req.uri, req.position, newName);
+  if (editor.state.doc !== docBefore || activeFileUri() !== uriBefore) return;
+  if (edit) applyWorkspaceEdit(edit);
+}
+
+async function formatActiveDocument(view: EditorView) {
+  if (language !== 'java' || !lspClient.isReady) return;
+  const uriBefore = activeFileUri();
+  const docBefore = view.state.doc;
+  lspClient.syncFiles(allJavaFiles());
+  const edits = await lspClient.formatting(uriBefore, 4, true);
+  if (edits.length === 0 || view.state.doc !== docBefore || activeFileUri() !== uriBefore) return;
+  persistence.markEdited();
+  view.dispatch({ changes: lspTextEditsToChanges(view.state.doc, edits) });
+  syncActiveFileFromEditor();
+  save();
+  scheduleLspSync(true);
+}
+
+async function showReferencesInOutline(uri: string, position: LspPosition) {
+  if (language !== 'java' || !lspClient.isReady) return;
+  activeReferences = await lspClient.references(uri, position, true);
+  setOutlineMode('references');
+  setOutputTab('outline');
+}
+
+async function inspectCallHierarchyAtCursor() {
+  if (language !== 'java' || !lspClient.isReady) return;
+  const uri = activeFileUri();
+  const pos = offsetToLspPosition(editor.state.doc, editor.state.selection.main.head);
+  const items = await lspClient.prepareCallHierarchy(uri, pos);
+  const root = items[0];
+  if (!root) {
+    activeCallHierarchy = null;
+  } else {
+    const [incoming, outgoing] = await Promise.all([
+      lspClient.incomingCalls(root),
+      lspClient.outgoingCalls(root),
+    ]);
+    activeCallHierarchy = { root, incoming, outgoing };
+  }
+  updateOutlineUi();
+}
+
+async function inspectTypeHierarchyAtCursor() {
+  if (language !== 'java' || !lspClient.isReady) return;
+  const uri = activeFileUri();
+  const pos = offsetToLspPosition(editor.state.doc, editor.state.selection.main.head);
+  const items = await lspClient.prepareTypeHierarchy(uri, pos);
+  const root = items[0];
+  if (!root) {
+    activeTypeHierarchy = null;
+  } else {
+    const [supertypes, subtypes] = await Promise.all([
+      lspClient.supertypes(root),
+      lspClient.subtypes(root),
+    ]);
+    activeTypeHierarchy = { root, supertypes, subtypes };
+  }
+  updateOutlineUi();
+}
+
+function setOutlineMode(mode: OutlineViewMode) {
+  outlineMode = mode;
+  outlineModeSymbols.classList.toggle('active', mode === 'symbols');
+  outlineModeReferences.classList.toggle('active', mode === 'references');
+  outlineModeCalls.classList.toggle('active', mode === 'calls');
+  outlineModeTypes.classList.toggle('active', mode === 'types');
+  if (mode === 'calls') {
+    void inspectCallHierarchyAtCursor();
+  } else if (mode === 'types') {
+    void inspectTypeHierarchyAtCursor();
+  } else {
+    updateOutlineUi();
+  }
+}
 
 function currentFileSource(): string {
   return activeFileIndex === 0 ? mainSource : (extraFiles[activeFileIndex - 1]?.source ?? '');
@@ -241,12 +784,30 @@ function save() {
   saveTimer = setTimeout(persist, 200);
 }
 
+const javaLspExtensions = createJavaLspExtensions({
+  client: lspClient,
+  getActiveUri: activeFileUri,
+  isJavaActive: () => language === 'java',
+  isEmbed: () => embedOptions.embed,
+  flushSync: flushLspDocumentSync,
+  onNavigate: navigateToLocation,
+  onApplyWorkspaceEdit: applyWorkspaceEdit,
+  onRunMain: () => void start('run'),
+  onShowReferences: (uri, pos) => void showReferencesInOutline(uri, pos),
+  onRequestRename: openRenameBar,
+  onFormatDocument: (view) => void formatActiveDocument(view),
+});
+
 const editor = new EditorView({
   doc: currentFileSource(),
   extensions: [
     basicSetup,
+    search({ top: true }),
+    indentUnit.of('    '),
+    EditorState.tabSize.of(4),
     languageCompartment.of(languageSupport(language)),
     themeCompartment.of(editorTheme(selectedTheme())),
+    lspCompartment.of(language === 'java' ? javaLspExtensions : []),
     Prec.highest(
       keymap.of([
         {
@@ -286,6 +847,19 @@ const editor = new EditorView({
         persistence.markEdited();
         syncActiveFileFromEditor();
         save();
+        scheduleLspSync();
+      }
+      if (
+        update.focusChanged &&
+        update.view.hasFocus &&
+        embedOptions.embed &&
+        language === 'java' &&
+        !lspEmbedStarted
+      ) {
+        scheduleLspSync(true);
+      }
+      if (update.selectionSet || update.docChanged) {
+        scheduleCursorLsp();
       }
       const position = update.state.selection.main.head;
       const line = update.state.doc.lineAt(position);
@@ -448,6 +1022,7 @@ function selectFile(index: number) {
   updateClassControls();
   renderFileTabs();
   save();
+  scheduleLspSync(true);
 }
 
 function nextHelperName(): string {
@@ -488,18 +1063,34 @@ function removeExtraFile(extraIndex: number) {
   updateClassControls();
   renderFileTabs();
   save();
+  scheduleLspSync(true);
 }
 
-function setOutputTab(tab: 'console' | 'bytecode') {
-  activeOutputTab = tab === 'bytecode' && language === 'java' ? 'bytecode' : 'console';
-  const showBytecode = activeOutputTab === 'bytecode';
-  tabConsole.classList.toggle('active', !showBytecode);
-  tabConsole.setAttribute('aria-selected', String(!showBytecode));
-  tabBytecode.classList.toggle('active', showBytecode);
-  tabBytecode.setAttribute('aria-selected', String(showBytecode));
-  panelConsole.hidden = showBytecode;
-  panelBytecode.hidden = !showBytecode;
-  clearButton.textContent = showBytecode ? 'Clear bytecode' : 'Clear output';
+function setOutputTab(tab: 'console' | 'bytecode' | 'problems' | 'outline') {
+  const allowJavaTabs = language === 'java';
+  const allowIdeTabs = allowJavaTabs && !embedOptions.embed;
+  activeOutputTab =
+    tab === 'bytecode' && allowJavaTabs
+      ? 'bytecode'
+      : (tab === 'problems' || tab === 'outline') && allowIdeTabs
+        ? tab
+        : 'console';
+  const tabs: [HTMLButtonElement, HTMLElement, typeof activeOutputTab][] = [
+    [tabConsole, panelConsole, 'console'],
+    [tabBytecode, panelBytecode, 'bytecode'],
+    [tabProblems, panelProblems, 'problems'],
+    [tabOutline, panelOutline, 'outline'],
+  ];
+  for (const [btn, panel, id] of tabs) {
+    const selected = activeOutputTab === id;
+    btn.classList.toggle('active', selected);
+    btn.setAttribute('aria-selected', String(selected));
+    panel.hidden = !selected;
+  }
+  clearButton.hidden = activeOutputTab === 'problems' || activeOutputTab === 'outline';
+  clearButton.textContent = activeOutputTab === 'bytecode' ? 'Clear bytecode' : 'Clear output';
+  if (activeOutputTab === 'problems') updateProblemsUi();
+  if (activeOutputTab === 'outline') updateOutlineUi();
 }
 
 function renderBytecodeView() {
@@ -534,6 +1125,24 @@ function clearBytecode() {
 
 tabConsole.onclick = () => setOutputTab('console');
 tabBytecode.onclick = () => setOutputTab('bytecode');
+tabProblems.onclick = () => setOutputTab('problems');
+tabOutline.onclick = () => setOutputTab('outline');
+outlineModeSymbols.onclick = () => setOutlineMode('symbols');
+outlineModeReferences.onclick = () => setOutlineMode('references');
+outlineModeCalls.onclick = () => setOutlineMode('calls');
+outlineModeTypes.onclick = () => setOutlineMode('types');
+formatButton.onclick = () => void formatActiveDocument(editor);
+renameApplyBtn.onclick = () => void submitRename();
+renameCancelBtn.onclick = () => closeRenameBar();
+renameInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    void submitRename();
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    closeRenameBar();
+  }
+});
 bytecodeClassPicker.onchange = () => {
   const selected = compiledBytecode.find((entry) => entry.name === bytecodeClassPicker.value);
   if (!selected) return;
@@ -761,6 +1370,9 @@ function handleWorkerMessage({ data: event }: MessageEvent<Event>) {
         'ready',
         shouldKeepWorker(activeLanguage, event),
       );
+      if (language === 'java' && lspClient.currentStatus === 'error') {
+        void lspClient.start(state.javaVersion, allJavaFiles());
+      }
       break;
     case 'error': {
       if (!event.reported) append(`\n${event.message}\n`, 'stderr');
@@ -910,8 +1522,18 @@ function updateVersion() {
   element('java-picker').hidden = language !== 'java';
   element('compiler-picker').hidden = language !== 'java';
   element('scala-picker').hidden = language !== 'scala';
+  const showIdeChrome = language === 'java' && !embedOptions.embed;
   tabBytecode.hidden = language !== 'java';
-  if (language !== 'java' && activeOutputTab === 'bytecode') setOutputTab('console');
+  tabProblems.hidden = !showIdeChrome;
+  tabOutline.hidden = !showIdeChrome;
+  lspControls.hidden = !showIdeChrome;
+  breadcrumbsEl.hidden = !showIdeChrome;
+  if (
+    (language !== 'java' && activeOutputTab !== 'console') ||
+    (!showIdeChrome && (activeOutputTab === 'problems' || activeOutputTab === 'outline'))
+  ) {
+    setOutputTab('console');
+  }
   element('source-pane').setAttribute('aria-label', `${languageNames[language]} source`);
   compileButton.textContent = language === 'java' ? 'Compile' : 'Check';
   element('main-help').textContent =
@@ -959,6 +1581,7 @@ function switchLanguage() {
     },
     effects: [
       languageCompartment.reconfigure(languageSupport(language)),
+      lspCompartment.reconfigure(language === 'java' ? javaLspExtensions : []),
       attributesCompartment.reconfigure(
         EditorView.contentAttributes.of({
           'aria-label': `${languageNames[language]} source code`,
@@ -968,6 +1591,7 @@ function switchLanguage() {
     ],
   });
   syncingEditor = false;
+  closeRenameBar();
   className.value = draft?.className ?? 'Main';
   className.setCustomValidity('');
   extraClassName.setCustomValidity('');
@@ -979,11 +1603,25 @@ function switchLanguage() {
   setStatus('Ready when you are');
   persistence.onLanguageSwitched();
   persist();
+  if (language === 'java') {
+    if (!embedOptions.embed) {
+      void lspClient.start(state.javaVersion, allJavaFiles());
+    }
+  } else {
+    lspClient.stop();
+    clearLspDecorations();
+  }
 }
 
 populateExamples();
 updateVersion();
 renderBytecodeView();
+updateLspStatusUi('idle');
+updateBreadcrumbsUi();
+
+if (language === 'java' && !embedOptions.embed) {
+  void lspClient.start(state.javaVersion, allJavaFiles());
+}
 
 languagePicker.onchange = scalaPicker.onchange = switchLanguage;
 element('language-icon').onclick = () => {
@@ -1008,6 +1646,10 @@ versionPicker.onchange = () => {
   clearBytecode();
   updateVersion();
   save();
+  if (language === 'java' && (!embedOptions.embed || lspEmbedStarted)) {
+    clearLspDecorations();
+    void lspClient.start(state.javaVersion, allJavaFiles());
+  }
 };
 compilerPicker.onchange = () => {
   state.javaCompiler = compilerPicker.value as JavaCompiler;
@@ -1029,6 +1671,7 @@ className.oninput = () => {
   className.setCustomValidity('');
   renderFileTabs();
   save();
+  scheduleLspSync();
 };
 extraClassName.oninput = () => {
   extraClassName.setCustomValidity('');
@@ -1037,6 +1680,7 @@ extraClassName.oninput = () => {
     extraFiles[activeFileIndex - 1].className = extraClassName.value;
     renderFileTabs();
     save();
+    scheduleLspSync();
   }
 };
 examplePicker.onchange = () => {
@@ -1051,6 +1695,7 @@ examplePicker.onchange = () => {
   renderFileTabs();
   persistence.markEdited();
   save();
+  scheduleLspSync(true);
   editor.focus();
 };
 window.addEventListener('beforeunload', persist);

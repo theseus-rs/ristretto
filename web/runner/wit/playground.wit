@@ -6,4 +6,8 @@ world playground {
     /// Drive the request until completion or its cooperative time slice.
     export poll-request: func() -> bool;
     export execute: func(request: string);
+    /// Initialize or reset the persistent in-memory Java LSP session for `java-version`.
+    export lsp-init: func(java-version: u16) -> string;
+    /// Handle one JSON-RPC 2.0 LSP message and return a JSON array of outgoing messages.
+    export lsp-message: func(message: string) -> string;
 }

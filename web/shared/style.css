@@ -1325,8 +1325,425 @@ progress::-moz-progress-bar {
   display: none;
 }
 
+/* --- LSP & IDE Chrome --- */
+.breadcrumbs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--muted);
+  overflow-x: auto;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.breadcrumb-item {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+.breadcrumb-item:hover {
+  background: var(--tint);
+  color: var(--text);
+}
+.breadcrumb-file {
+  font-weight: 600;
+  color: var(--text);
+}
+.breadcrumb-sep {
+  color: var(--subtle);
+  font-size: 11px;
+}
+
+.rename-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--tint);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.rename-bar label {
+  font-weight: 550;
+  color: var(--text);
+}
+.rename-bar input {
+  flex: 1;
+  min-width: 120px;
+  max-width: 260px;
+  padding: 4px 8px;
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+}
+.rename-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+}
+.rename-btn.primary {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.editor-footer-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.lsp-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.editor-footer-button {
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.editor-footer-button:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--tint);
+  border-color: var(--focus);
+}
+.lsp-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--subtle);
+}
+.lsp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--subtle);
+}
+.lsp-status[data-state='ready'] .lsp-dot {
+  background: var(--success);
+}
+.lsp-status[data-state='ready'] {
+  color: var(--muted);
+}
+.lsp-status[data-state='loading'] .lsp-dot {
+  background: var(--busy);
+}
+.lsp-status[data-state='error'] .lsp-dot {
+  background: var(--error);
+}
+
+/* CodeMirror 6 Code Lenses (visible text via CSS attr so editor textContent stays pure source) */
+.cm-lsp-codelens-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  line-height: 1.3;
+  padding-top: 2px;
+  user-select: none;
+}
+.cm-lsp-codelens-btn {
+  border: none;
+  background: transparent;
+  padding: 0 3px;
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+  font-size: 11px;
+  color: var(--subtle);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.cm-lsp-codelens-btn::before {
+  content: attr(data-label);
+}
+.cm-lsp-codelens-btn:hover {
+  color: var(--accent);
+  background: var(--tint);
+}
+.cm-lsp-codelens-run {
+  color: var(--accent);
+  font-weight: 550;
+}
+
+/* Hover & Signature Help tooltips */
+.cm-lsp-hover {
+  max-width: 520px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.cm-lsp-hover-sig {
+  margin: 0;
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+.cm-lsp-hover-doc {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+  white-space: pre-wrap;
+  color: var(--muted);
+  font-size: 12px;
+}
+.cm-lsp-signature {
+  padding: 5px 9px;
+  font-size: 12px;
+  line-height: 1.4;
+  max-width: 540px;
+  white-space: pre-wrap;
+}
+.cm-lsp-signature-label {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+}
+.cm-lsp-signature-active {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.cm-lsp-signature-count {
+  color: var(--subtle);
+  font-size: 11px;
+}
+
+/* Problems tab */
+.tab-badge[data-severity='error'] {
+  background: var(--error-bg);
+  color: var(--error);
+}
+.problems-list {
+  flex: 1;
+  overflow: auto;
+  padding: 6px 0;
+}
+.problem-item {
+  border-bottom: 1px solid var(--border-soft);
+  padding: 6px 14px;
+}
+.problem-nav {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 2px 0;
+  color: var(--text);
+}
+.problem-nav:hover {
+  color: var(--accent);
+}
+.problem-icon {
+  flex-shrink: 0;
+  font-size: 12px;
+  margin-top: 1px;
+}
+.problem-error .problem-icon {
+  color: var(--error);
+}
+.problem-warning .problem-icon {
+  color: var(--busy);
+}
+.problem-info .problem-icon {
+  color: var(--accent);
+}
+.problem-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.problem-message {
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.problem-meta {
+  font-size: 11px;
+  color: var(--subtle);
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+}
+.problem-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 2px 20px;
+}
+.problem-fix-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+}
+.problem-fix-btn:hover {
+  background: var(--tint);
+  border-color: var(--focus);
+}
+
+/* Outline / References / Hierarchy tab */
+.outline-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface-2);
+  flex-shrink: 0;
+}
+.outline-mode-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 5px;
+}
+.outline-mode-btn:hover {
+  background: var(--tint);
+  color: var(--text);
+}
+.outline-mode-btn.active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--accent);
+}
+.outline-content {
+  flex: 1;
+  overflow: auto;
+  padding: 6px 0;
+}
+.outline-tree {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.outline-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 14px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+.outline-row:hover {
+  background: var(--tint);
+}
+.outline-kind {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--tint);
+  color: var(--accent);
+}
+.outline-kind-method,
+.outline-kind-constructor {
+  background: var(--surface-2);
+  color: var(--ansi-blue);
+}
+.outline-kind-field {
+  background: var(--surface-2);
+  color: var(--ansi-magenta);
+}
+.outline-name {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.outline-loc {
+  margin-left: auto;
+  color: var(--subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.hierarchy-section {
+  padding: 6px 0 8px;
+  border-bottom: 1px solid var(--border-soft);
+}
+.hierarchy-heading {
+  margin: 0;
+  padding: 4px 14px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.hierarchy-empty {
+  margin: 4px 14px;
+  font-size: 11px;
+  color: var(--subtle);
+}
+
+:root[data-embed='true'] .breadcrumbs,
+:root[data-embed='true'] .lsp-controls,
+:root[data-embed='true'] #tab-problems,
+:root[data-embed='true'] #tab-outline {
+  display: none !important;
+}
+
 @media (max-width: 560px) {
   .actions {
     flex-wrap: wrap;
+  }
+  .lsp-status {
+    display: none;
+  }
+  .output-tabs {
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .output-tab {
+    padding: 5px 7px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .editor-footer {
+    flex-wrap: wrap;
+    gap: 6px 10px;
   }
 }
