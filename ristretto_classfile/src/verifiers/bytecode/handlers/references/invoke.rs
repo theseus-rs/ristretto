@@ -1,9 +1,62 @@
-use super::parse_type_descriptor;
+use crate::field_type::{ParsedBase, ParsedField};
 use crate::verifiers::bytecode::frame::Frame;
-use crate::verifiers::bytecode::type_system::VerificationType;
+use crate::verifiers::bytecode::type_system::{ClassName, VerificationType};
 use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
-use crate::{CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType, JavaStr, JavaString};
+use crate::{BaseType, CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldType, JavaStr};
+
+/// Scans a method descriptor without heap allocation for typical arities (<= 16 parameters),
+/// pops and checks each argument in reverse order, and returns the borrowed return field type.
+fn pop_and_check_args<'a, C: VerificationContext>(
+    frame: &mut Frame,
+    descriptor: &'a JavaStr,
+    label: &str,
+    context: &C,
+) -> Result<Option<ParsedField<'a>>> {
+    const INLINE_CAP: usize = 16;
+    const DUMMY: ParsedField<'static> = ParsedField {
+        dimensions: 0,
+        base: ParsedBase::Primitive(BaseType::Int),
+    };
+    let mut inline = [DUMMY; INLINE_CAP];
+    let mut inline_len = 0usize;
+    let mut overflow = Vec::new();
+
+    let (_, return_field) = FieldType::scan_method_descriptor_borrowed(descriptor, |param| {
+        if let Some(slot) = inline.get_mut(inline_len) {
+            *slot = param;
+            inline_len += 1;
+        } else {
+            overflow.push(param);
+        }
+    })
+    .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+
+    let mut check_param = |param: ParsedField<'a>| -> Result<()> {
+        let value = if param.is_category2() {
+            frame.pop_category2()?
+        } else {
+            frame.pop()?
+        };
+        if !value.is_assignable_to_parsed_field(param, context)? {
+            let param_type = VerificationType::from_parsed_field(param)?;
+            return Err(VerifyError::VerifyError(format!(
+                "{label}: argument {value} is not assignable to {param_type}"
+            )));
+        }
+        Ok(())
+    };
+
+    for &param in overflow.iter().rev() {
+        check_param(param)?;
+    }
+    if let Some(slice) = inline.get(..inline_len) {
+        for &param in slice.iter().rev() {
+            check_param(param)?;
+        }
+    }
+    Ok(return_field)
+}
 
 /// Handles method invocation instructions.
 ///
@@ -20,50 +73,16 @@ pub fn handle_invoke<C: VerificationContext>(
     is_static: bool,
     context: &C,
 ) -> Result<Option<VerificationType>> {
-    if method_name == CONSTRUCTOR_NAME || method_name == CLASS_INITIALIZER_NAME {
-        return Err(VerifyError::VerifyError(
-            "<init> may only be invoked by invokespecial".to_string(),
-        ));
-    }
-
-    let (params, return_type) = FieldType::parse_method_descriptor(descriptor)
-        .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
-
-    // Pop arguments in reverse order
-    for param in params.iter().rev() {
-        let param_type = VerificationType::from_field_type(param);
-        let value = if param_type.is_category2() {
-            frame.pop_category2()?
-        } else {
-            frame.pop()?
-        };
-
-        if !value.is_assignable_to(&param_type, context)? {
-            return Err(VerifyError::VerifyError(format!(
-                "invoke: argument {value} is not assignable to {param_type}"
-            )));
-        }
-    }
-
-    // For non-static methods, pop objectref
-    if !is_static {
-        let objectref = frame.pop()?;
-
-        let expected = if class_name.as_bytes().starts_with(b"[") {
-            parse_type_descriptor(class_name)?
-        } else {
-            VerificationType::Object(JavaString::from(class_name))
-        };
-        if !objectref.is_null() && !objectref.is_assignable_to(&expected, context)? {
-            return Err(VerifyError::VerifyError(format!(
-                "invoke: {objectref} is not assignable to {class_name}"
-            )));
-        }
-    }
-
-    // Push return type
-    if let Some(ret) = return_type {
-        let ret_type = VerificationType::from_field_type(&ret);
+    let return_field = handle_invoke_common(
+        frame,
+        class_name,
+        method_name,
+        descriptor,
+        is_static,
+        context,
+    )?;
+    if let Some(ret) = return_field {
+        let ret_type = VerificationType::from_parsed_field(ret)?;
         frame.push(ret_type.clone())?;
         if ret_type.is_category2() {
             frame.push(VerificationType::Top)?;
@@ -72,6 +91,75 @@ pub fn handle_invoke<C: VerificationContext>(
     } else {
         Ok(None)
     }
+}
+
+/// Handles method invocation using `intern` for return types and avoiding redundant clones.
+pub(crate) fn handle_invoke_with<'a, C: VerificationContext>(
+    frame: &mut Frame,
+    class_name: &JavaStr,
+    method_name: &JavaStr,
+    descriptor: &'a JavaStr,
+    is_static: bool,
+    context: &C,
+    intern: &mut impl FnMut(&'a JavaStr) -> ClassName,
+) -> Result<()> {
+    let return_field = handle_invoke_common(
+        frame,
+        class_name,
+        method_name,
+        descriptor,
+        is_static,
+        context,
+    )?;
+    if let Some(ret) = return_field {
+        let ret_type = VerificationType::from_parsed_field_with(ret, intern)?;
+        if ret_type.is_category2() {
+            frame.push(ret_type)?;
+            frame.push(VerificationType::Top)?;
+        } else {
+            frame.push(ret_type)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_invoke_common<'a, C: VerificationContext>(
+    frame: &mut Frame,
+    class_name: &JavaStr,
+    method_name: &JavaStr,
+    descriptor: &'a JavaStr,
+    is_static: bool,
+    context: &C,
+) -> Result<Option<ParsedField<'a>>> {
+    if method_name == CONSTRUCTOR_NAME || method_name == CLASS_INITIALIZER_NAME {
+        return Err(VerifyError::VerifyError(
+            "<init> may only be invoked by invokespecial".to_string(),
+        ));
+    }
+
+    let return_field = pop_and_check_args(frame, descriptor, "invoke", context)?;
+
+    // For non-static methods, pop objectref
+    if !is_static {
+        let objectref = frame.pop()?;
+
+        if !objectref.is_null() {
+            let assignable = if class_name.as_bytes().starts_with(b"[") {
+                let parsed = FieldType::parse_field_descriptor_borrowed(class_name)
+                    .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+                objectref.is_assignable_to_parsed_field(parsed, context)?
+            } else {
+                objectref.is_assignable_to_class(class_name, context)?
+            };
+            if !assignable {
+                return Err(VerifyError::VerifyError(format!(
+                    "invoke: {objectref} is not assignable to {class_name}"
+                )));
+            }
+        }
+    }
+
+    Ok(return_field)
 }
 
 /// Handles `invokespecial` including constructor calls.
@@ -87,24 +175,28 @@ pub fn handle_invokespecial<C: VerificationContext>(
     current_class: &JavaStr,
     context: &C,
 ) -> Result<()> {
-    let (params, return_type) = FieldType::parse_method_descriptor(descriptor)
-        .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+    handle_invokespecial_with(
+        frame,
+        class_name,
+        method_name,
+        descriptor,
+        current_class,
+        context,
+        &mut ClassName::from_java_str,
+    )
+}
 
-    // Pop arguments in reverse order
-    for param in params.iter().rev() {
-        let param_type = VerificationType::from_field_type(param);
-        let value = if param_type.is_category2() {
-            frame.pop_category2()?
-        } else {
-            frame.pop()?
-        };
-
-        if !value.is_assignable_to(&param_type, context)? {
-            return Err(VerifyError::VerifyError(format!(
-                "invokespecial: argument {value} is not assignable to {param_type}"
-            )));
-        }
-    }
+/// Handles `invokespecial` using `intern` to cache initialized class and return types.
+pub(crate) fn handle_invokespecial_with<'a, C: VerificationContext>(
+    frame: &mut Frame,
+    class_name: &'a JavaStr,
+    method_name: &JavaStr,
+    descriptor: &'a JavaStr,
+    current_class: &'a JavaStr,
+    context: &C,
+    intern: &mut impl FnMut(&'a JavaStr) -> ClassName,
+) -> Result<()> {
+    let return_field = pop_and_check_args(frame, descriptor, "invokespecial", context)?;
 
     // Pop objectref
     let objectref = frame.pop()?;
@@ -113,11 +205,11 @@ pub fn handle_invokespecial<C: VerificationContext>(
         // Constructor call; initialize the object
         match &objectref {
             VerificationType::Uninitialized(offset) => {
-                let initialized = VerificationType::Object(JavaString::from(class_name));
+                let initialized = VerificationType::Object(intern(class_name));
                 frame.initialize_object(&VerificationType::Uninitialized(*offset), &initialized);
             }
             VerificationType::UninitializedThis => {
-                let initialized = VerificationType::Object(JavaString::from(current_class));
+                let initialized = VerificationType::Object(intern(current_class));
                 frame.initialize_object(&VerificationType::UninitializedThis, &initialized);
             }
             _ => {
@@ -126,19 +218,15 @@ pub fn handle_invokespecial<C: VerificationContext>(
                 )));
             }
         }
-    } else {
-        // Non-constructor special method
-        let expected = VerificationType::Object(JavaString::from(class_name));
-        if !objectref.is_null() && !objectref.is_assignable_to(&expected, context)? {
-            return Err(VerifyError::VerifyError(format!(
-                "invokespecial: {objectref} is not assignable to {class_name}"
-            )));
-        }
+    } else if !objectref.is_null() && !objectref.is_assignable_to_class(class_name, context)? {
+        return Err(VerifyError::VerifyError(format!(
+            "invokespecial: {objectref} is not assignable to {class_name}"
+        )));
     }
 
     // Push return type
-    if let Some(ret) = return_type {
-        let ret_type = VerificationType::from_field_type(&ret);
+    if let Some(ret) = return_field {
+        let ret_type = VerificationType::from_parsed_field_with(ret, intern)?;
         if ret_type.is_category2() {
             frame.push(ret_type)?;
             frame.push(VerificationType::Top)?;
@@ -164,28 +252,21 @@ pub fn handle_invokedynamic<C: VerificationContext>(
     descriptor: &JavaStr,
     context: &C,
 ) -> Result<()> {
-    let (params, return_type) = FieldType::parse_method_descriptor(descriptor)
-        .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
+    handle_invokedynamic_with(frame, descriptor, context, &mut ClassName::from_java_str)
+}
 
-    // Pop arguments in reverse order
-    for param in params.iter().rev() {
-        let param_type = VerificationType::from_field_type(param);
-        let value = if param_type.is_category2() {
-            frame.pop_category2()?
-        } else {
-            frame.pop()?
-        };
-
-        if !value.is_assignable_to(&param_type, context)? {
-            return Err(VerifyError::VerifyError(format!(
-                "invokedynamic: argument {value} is not assignable to {param_type}"
-            )));
-        }
-    }
+/// Handles `invokedynamic` using `intern` to cache return class names.
+pub(crate) fn handle_invokedynamic_with<'a, C: VerificationContext>(
+    frame: &mut Frame,
+    descriptor: &'a JavaStr,
+    context: &C,
+    intern: &mut impl FnMut(&'a JavaStr) -> ClassName,
+) -> Result<()> {
+    let return_field = pop_and_check_args(frame, descriptor, "invokedynamic", context)?;
 
     // Push return type
-    if let Some(ret) = return_type {
-        let ret_type = VerificationType::from_field_type(&ret);
+    if let Some(ret) = return_field {
+        let ret_type = VerificationType::from_parsed_field_with(ret, intern)?;
         if ret_type.is_category2() {
             frame.push(ret_type)?;
             frame.push(VerificationType::Top)?;

@@ -2,7 +2,7 @@
 
 use crate::Image;
 use crate::Result;
-use crate::index::Index;
+use crate::index::{Index, ResourceLookup};
 use byteorder::ByteOrder;
 use std::borrow::Cow;
 
@@ -32,34 +32,36 @@ impl<'a> Resource<'a> {
     pub(crate) fn from_bytes<T: ByteOrder>(image: &'a Image, index: usize) -> Result<Self> {
         let attribute_offset = Index::get_attribute_offset::<T>(image, index)?;
         let attributes = Index::get_attributes(image, attribute_offset)?;
-        let module = Self::get_string_from_attribute(image, attributes.module_offset())?;
-        let parent = Self::get_string_from_attribute(image, attributes.parent_offset())?;
-        let base = Self::get_string_from_attribute(image, attributes.base_offset())?;
-        let extension = Self::get_string_from_attribute(image, attributes.extension_offset())?;
-        let data = Index::get_data(image, &attributes)?;
-        Ok(Self {
-            module,
-            parent,
-            base,
-            extension,
-            offset: attributes.offset(),
-            compressed_size: attributes.compressed_size(),
-            uncompressed_size: attributes.uncompressed_size(),
-            data,
-        })
+        let module = Index::get_optional_string(image, attributes.module_offset())?;
+        let parent = Index::get_optional_string(image, attributes.parent_offset())?;
+        let base = Index::get_optional_string(image, attributes.base_offset())?;
+        let extension = Index::get_optional_string(image, attributes.extension_offset())?;
+        Self::from_lookup(
+            image,
+            ResourceLookup {
+                attributes,
+                module,
+                parent,
+                base,
+                extension,
+            },
+        )
     }
 
-    /// Retrieves a string from the attribute data at the given offset or an empty string if the
-    /// offset is zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the attribute data cannot be read.
-    fn get_string_from_attribute(image: &'_ Image, offset: usize) -> Result<Cow<'_, str>> {
-        if offset == 0 {
-            return Ok(Cow::Owned(String::new()));
-        }
-        Index::get_string(image, offset)
+    /// Constructs a `Resource` from already-parsed index lookup metadata without re-reading
+    /// attribute or string-table entries.
+    pub(crate) fn from_lookup(image: &'a Image, lookup: ResourceLookup<'a>) -> Result<Self> {
+        let data = Index::get_data(image, &lookup.attributes)?;
+        Ok(Self {
+            module: lookup.module,
+            parent: lookup.parent,
+            base: lookup.base,
+            extension: lookup.extension,
+            offset: lookup.attributes.offset(),
+            compressed_size: lookup.attributes.compressed_size(),
+            uncompressed_size: lookup.attributes.uncompressed_size(),
+            data,
+        })
     }
 
     /// Returns the module of the resource.

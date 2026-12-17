@@ -1,8 +1,10 @@
 import { deflateSync, inflateSync } from 'fflate';
 import {
   JAVA_25,
+  isJavaCompiler,
   isJavaVersion,
   isLanguage,
+  type JavaCompiler,
   type JavaVersion,
   type Language,
   type ScalaVersion,
@@ -18,6 +20,7 @@ export type SharedState = {
   language: Language;
   scalaVersion?: ScalaVersion;
   javaVersion?: JavaVersion;
+  javaCompiler?: JavaCompiler;
   className?: string;
   source: string;
   files?: SourceFile[];
@@ -33,6 +36,7 @@ type WirePayload = {
   l: Language;
   s?: ScalaVersion;
   j?: JavaVersion;
+  k?: JavaCompiler;
   c?: string;
   src: string;
   f?: SourceFile[];
@@ -77,6 +81,9 @@ export function encodeShareHash(state: SharedState): string {
     if (state.javaVersion && state.javaVersion !== JAVA_25) {
       payload.j = state.javaVersion;
     }
+    if (state.javaCompiler && state.javaCompiler !== 'ristretto') {
+      payload.k = state.javaCompiler;
+    }
     if (state.className && state.className !== 'Main') {
       payload.c = state.className;
     }
@@ -110,6 +117,9 @@ export function decodeShareHash(hash: string): SharedState | undefined {
     }
     if (parsed.l === 'java') {
       result.javaVersion = isJavaVersion(parsed.j) ? parsed.j : JAVA_25;
+      if (isJavaCompiler(parsed.k) && parsed.k !== 'ristretto') {
+        result.javaCompiler = parsed.k;
+      }
       result.className = typeof parsed.c === 'string' && parsed.c.trim() ? parsed.c : 'Main';
       const files = sanitizeExtraFiles(parsed.f);
       if (files.length > 0) {

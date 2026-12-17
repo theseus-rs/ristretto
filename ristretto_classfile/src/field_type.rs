@@ -101,31 +101,34 @@ pub enum FieldType {
 #[derive(Debug)]
 pub(crate) struct MethodDescriptorInfo {
     pub parameter_slots: u16,
+    pub return_slots: u8,
     pub returns_void: bool,
 }
 
-struct ParsedField<'a> {
-    dimensions: usize,
-    base: ParsedBase<'a>,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParsedField<'a> {
+    pub(crate) dimensions: usize,
+    pub(crate) base: ParsedBase<'a>,
 }
 
-enum ParsedBase<'a> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ParsedBase<'a> {
     Primitive(BaseType),
     Object(&'a [u8]),
 }
 
 impl ParsedField<'_> {
-    fn slot_count(&self) -> u16 {
-        if self.dimensions == 0
+    #[inline]
+    pub(crate) fn is_category2(&self) -> bool {
+        self.dimensions == 0
             && matches!(
                 self.base,
                 ParsedBase::Primitive(BaseType::Long | BaseType::Double)
             )
-        {
-            2
-        } else {
-            1
-        }
+    }
+
+    pub(crate) fn slot_count(&self) -> u16 {
+        if self.is_category2() { 2 } else { 1 }
     }
 
     fn into_field_type(self) -> FieldType {
@@ -441,10 +444,50 @@ impl FieldType {
     pub(crate) fn method_descriptor_info(descriptor: &JavaStr) -> Result<MethodDescriptorInfo> {
         let (parameter_slots, return_type) =
             Self::scan_method_descriptor(descriptor.as_bytes(), descriptor, |_| {})?;
+        let return_slots = match &return_type {
+            None => 0,
+            Some(field) if field.is_category2() => 2,
+            Some(_) => 1,
+        };
         Ok(MethodDescriptorInfo {
             parameter_slots,
+            return_slots,
             returns_void: return_type.is_none(),
         })
+    }
+
+    /// Zero-allocation borrowed field descriptor parser using the exact same grammar as
+    /// [`Self::parse_java_str`].
+    pub(crate) fn parse_field_descriptor_borrowed(descriptor: &JavaStr) -> Result<ParsedField<'_>> {
+        let bytes = descriptor.as_bytes();
+        if let [code] = bytes
+            && !matches!(code, b'L' | b'[')
+        {
+            let base = BaseType::parse(char::from(*code))
+                .map_err(|_| InvalidFieldTypeCode(char::from(*code)))?;
+            return Ok(ParsedField {
+                dimensions: 0,
+                base: ParsedBase::Primitive(base),
+            });
+        }
+        let (field, consumed) =
+            Self::parse_field_descriptor(bytes, descriptor).map_err(|error| match error {
+                crate::Error::InvalidBaseTypeCode(code) => InvalidFieldTypeCode(code),
+                other => other,
+            })?;
+        if consumed != bytes.len() {
+            return Err(InvalidFieldTypeDescriptor(descriptor.to_string()));
+        }
+        Ok(field)
+    }
+
+    /// Zero-allocation borrowed method descriptor scanner using the exact same grammar as
+    /// [`Self::parse_method_descriptor`].
+    pub(crate) fn scan_method_descriptor_borrowed<'a>(
+        descriptor: &'a JavaStr,
+        parameter: impl FnMut(ParsedField<'a>),
+    ) -> Result<(u16, Option<ParsedField<'a>>)> {
+        Self::scan_method_descriptor(descriptor.as_bytes(), descriptor, parameter)
     }
 
     /// Internal byte-level method descriptor parser.

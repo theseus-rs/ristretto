@@ -316,7 +316,7 @@ impl Instruction {
         if matches!(self, Self::Athrow) {
             return Err(Error::InvalidStackEffect(self.code()));
         }
-        let (consumed, produced) = self.stack_effect(constant_pool)?;
+        let (consumed, produced) = self.slot_counts(constant_pool)?;
         Ok(i16::try_from(produced)? - i16::try_from(consumed)?)
     }
 

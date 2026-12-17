@@ -1,0 +1,52 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A pure-Rust Java compiler and incremental analysis library targeting JVM bytecode."
+edition.workspace = true
+keywords = ["java", "javac", "compiler", "bytecode", "lsp"]
+license.workspace = true
+name = "ristretto_compiler"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "ristretto_compiler"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+ahash = { workspace = true }
+anstyle = { workspace = true }
+byteorder = { workspace = true }
+dashmap = { workspace = true }
+hashbrown = { workspace = true }
+icu_properties = { workspace = true }
+indexmap = { workspace = true }
+memchr = { workspace = true }
+parking_lot = { workspace = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_jimage = { path = "../ristretto_jimage", version = "0.36.0", default-features = false }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+zip = { workspace = true, features = ["deflate"] }
+
+[target.'cfg(any(unix, windows, target_os = "wasi"))'.dependencies]
+url = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+jiff = { workspace = true }
+rayon = { workspace = true }
+stacker = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+indoc = { workspace = true }
+ristretto_test_util = { path = "../ristretto_test_util" }
+tempfile = { workspace = true }
+
+[[bench]]
+harness = false
+name = "compiler"

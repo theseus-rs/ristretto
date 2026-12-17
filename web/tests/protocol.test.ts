@@ -1,6 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventDecoder, shouldKeepWorker, type Event } from '../shared/protocol.ts';
+import {
+  EventDecoder,
+  isJavaCompiler,
+  isWorkerReadyMessage,
+  sendWhenWorkerReady,
+  shouldKeepWorker,
+  type Event,
+  type WorkerLike,
+} from '../shared/protocol.ts';
 
 test('decodes fragmented records and UTF-8 independently across stdout and stderr', () => {
   const events: Event[] = [];
@@ -156,4 +164,76 @@ test('decodes jdeps dependency analysis events', () => {
   };
   decoder.push(new TextEncoder().encode(JSON.stringify(dependencies) + '\n'));
   assert.deepEqual(events, [dependencies]);
+});
+
+test('validates Java compiler backend identifiers', () => {
+  assert.equal(isJavaCompiler('ristretto'), true);
+  assert.equal(isJavaCompiler('openjdk'), true);
+  assert.equal(isJavaCompiler('javac'), false);
+  assert.equal(isJavaCompiler(undefined), false);
+});
+
+test('waits for worker-ready before posting the initial payload', () => {
+  assert.equal(isWorkerReadyMessage({ type: 'worker-ready' }), true);
+  assert.equal(isWorkerReadyMessage({ type: 'done', id: 1 }), false);
+  assert.equal(isWorkerReadyMessage(null), false);
+
+  const posted: unknown[] = [];
+  const received: Event[] = [];
+  const fakeWorker: WorkerLike = {
+    onmessage: null,
+    postMessage(message: unknown) {
+      posted.push(message);
+    },
+  };
+  sendWhenWorkerReady(fakeWorker, { request: { id: 1 } }, ({ data }) => received.push(data));
+  assert.deepEqual(posted, []);
+
+  fakeWorker.onmessage?.({ data: { type: 'worker-ready' } } as MessageEvent);
+  assert.deepEqual(posted, [{ request: { id: 1 } }]);
+  assert.deepEqual(received, []);
+
+  const doneEvent: Event = { id: 1, type: 'done' };
+  fakeWorker.onmessage?.({ data: doneEvent } as MessageEvent);
+  assert.deepEqual(received, [doneEvent]);
+});
+
+test('skips posting the initial payload when cancelled before worker-ready', () => {
+  const posted: unknown[] = [];
+  let active = true;
+  const fakeWorker: WorkerLike = {
+    onmessage: null,
+    postMessage(message: unknown) {
+      posted.push(message);
+    },
+  };
+  sendWhenWorkerReady(
+    fakeWorker,
+    { request: { id: 2 } },
+    () => {},
+    () => active,
+  );
+  active = false;
+  fakeWorker.onmessage?.({ data: { type: 'worker-ready' } } as MessageEvent);
+  assert.deepEqual(posted, []);
+});
+
+test('forwards postMessage errors to onError after worker-ready', () => {
+  const errors: unknown[] = [];
+  const boom = new Error('clone failed');
+  const fakeWorker: WorkerLike = {
+    onmessage: null,
+    postMessage() {
+      throw boom;
+    },
+  };
+  sendWhenWorkerReady(
+    fakeWorker,
+    { request: { id: 3 } },
+    () => {},
+    () => true,
+    (error) => errors.push(error),
+  );
+  fakeWorker.onmessage?.({ data: { type: 'worker-ready' } } as MessageEvent);
+  assert.deepEqual(errors, [boom]);
 });

@@ -63,6 +63,49 @@ pub(crate) fn mutf8_encode(value: &str) -> Vec<u8> {
     out
 }
 
+/// Borrow ordinary UTF-8 directly. Modified UTF-8 encodes NUL specially and
+/// supplementary characters as two three-byte UTF-16 surrogate encodings.
+pub(crate) fn mutf8_decode(bytes: &[u8]) -> Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Cow::Borrowed(text);
+    }
+
+    let mut text = String::with_capacity(bytes.len());
+    let mut remaining = bytes;
+    while let Some(chunk) = remaining.utf8_chunks().next() {
+        text.push_str(chunk.valid());
+        let (_, rest) = remaining.split_at(chunk.valid().len());
+        remaining = match rest {
+            [] => break,
+            [0xC0, 0x80, tail @ ..] => {
+                text.push('\0');
+                tail
+            }
+            [
+                0xED,
+                a @ 0xA0..=0xAF,
+                b @ 0x80..=0xBF,
+                0xED,
+                c @ 0xB0..=0xBF,
+                d @ 0x80..=0xBF,
+                tail @ ..,
+            ] => {
+                let high = (u32::from(a & 0x0F) << 6) | u32::from(b & 0x3F);
+                let low = (u32::from(c & 0x0F) << 6) | u32::from(d & 0x3F);
+                let scalar = 0x1_0000 + (high << 10) + low;
+                text.push(char::from_u32(scalar).unwrap_or(char::REPLACEMENT_CHARACTER));
+                tail
+            }
+            _ => {
+                // Preserve the reader's lossy fallback for malformed input.
+                text.push(char::REPLACEMENT_CHARACTER);
+                rest.split_at(chunk.invalid().len()).1
+            }
+        };
+    }
+    Cow::Owned(text)
+}
+
 /// Computes the `OpenJDK` `JImage` string hash using the given 32-bit `seed`, matching
 /// `jdk.internal.jimage.ImageStringsReader.hashCode(String, int)`.
 #[must_use]
@@ -78,6 +121,53 @@ pub(crate) fn hash_str(value: &str, seed: u32) -> u32 {
         }
     }
     hash & 0x7FFF_FFFF
+}
+
+/// Compares `name` against the canonical full resource name formed from `(module, parent, base, extension)`
+/// without allocating a `String`.
+#[must_use]
+pub(crate) fn matches_full_name(
+    mut name: &str,
+    module: &str,
+    parent: &str,
+    base: &str,
+    extension: &str,
+) -> bool {
+    if !module.is_empty() {
+        let Some(rest) = name.strip_prefix('/') else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(module) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix('/') else {
+            return false;
+        };
+        name = rest;
+    }
+    if !parent.is_empty() {
+        let Some(rest) = name.strip_prefix(parent) else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix('/') else {
+            return false;
+        };
+        name = rest;
+    }
+    let Some(rest) = name.strip_prefix(base) else {
+        return false;
+    };
+    name = rest;
+    if !extension.is_empty() {
+        let Some(rest) = name.strip_prefix('.') else {
+            return false;
+        };
+        let Some(rest) = rest.strip_prefix(extension) else {
+            return false;
+        };
+        name = rest;
+    }
+    name.is_empty()
 }
 
 /// Reconstructs the canonical full resource name from its attribute string parts.
@@ -99,6 +189,17 @@ pub(crate) fn build_full_name(module: &str, parent: &str, base: &str, extension:
         full_name.push_str(extension);
     }
     full_name
+}
+
+/// Matched resource metadata from a single index lookup, allowing callers to construct a
+/// [`crate::Resource`] without re-parsing attributes or name components.
+#[derive(Debug)]
+pub(crate) struct ResourceLookup<'a> {
+    pub(crate) attributes: Attributes,
+    pub(crate) module: Cow<'a, str>,
+    pub(crate) parent: Cow<'a, str>,
+    pub(crate) base: Cow<'a, str>,
+    pub(crate) extension: Cow<'a, str>,
 }
 
 /// Provides methods to access the index section of a Image file.
@@ -137,10 +238,20 @@ impl Index {
     ///
     /// Returns an error if the resource name is not found.
     pub(crate) fn get_resource_offset<T: ByteOrder>(image: &Image, name: &str) -> Result<usize> {
+        let (slot, lookup) = Self::lookup_resource::<T>(image, name)?;
+        lookup.map(|_| slot).ok_or(InvalidIndex(slot))
+    }
+
+    /// Returns the candidate slot and its decoded attributes and name components on an exact match.
+    /// An empty slot or a hash collision is a miss, while malformed index data remains an error.
+    pub(crate) fn lookup_resource<'a, T: ByteOrder>(
+        image: &'a Image,
+        name: &str,
+    ) -> Result<(usize, Option<ResourceLookup<'a>>)> {
         let header = image.header();
         let table_length = header.table_length();
         if table_length == 0 {
-            return Err(InvalidIndex(0));
+            return Ok((0, None));
         }
 
         let hash = usize::try_from(hash_str(name, HASH_MULTIPLIER))?;
@@ -159,22 +270,26 @@ impl Index {
         let attribute_offset = Self::get_attribute_offset::<T>(image, resource_index)?;
         let attributes = Self::get_attributes(image, attribute_offset)?;
         if attributes.is_empty() {
-            return Err(InvalidIndex(resource_index));
+            return Ok((resource_index, None));
         }
 
-        // Reconstruct the resource name from attributes and validate
+        // Compare each name component without building a full path.
         let module = Self::get_optional_string(image, attributes.module_offset())?;
         let parent = Self::get_optional_string(image, attributes.parent_offset())?;
         let base = Self::get_optional_string(image, attributes.base_offset())?;
         let extension = Self::get_optional_string(image, attributes.extension_offset())?;
 
-        let reconstructed_name = build_full_name(&module, &parent, &base, &extension);
-
-        if reconstructed_name == name {
-            Ok(resource_index)
-        } else {
-            Err(InvalidIndex(resource_index))
-        }
+        let found = matches_full_name(name, &module, &parent, &base, &extension);
+        Ok((
+            resource_index,
+            found.then_some(ResourceLookup {
+                attributes,
+                module,
+                parent,
+                base,
+                extension,
+            }),
+        ))
     }
 
     /// Retrieves the attribute offset for the given redirect index. Returns the offset into the
@@ -241,22 +356,12 @@ impl Index {
             return Err(InvalidIndex(index));
         };
         let byte_source = image.byte_source();
-        let bytes = byte_source.get_bytes_to_null(string_offset)?;
+        let bytes = byte_source.get_bytes_to_null_in(string_offset..header.data_offset())?;
 
-        match &bytes {
-            Cow::Borrowed(borrowed_bytes) => match std::str::from_utf8(borrowed_bytes) {
-                Ok(value) => Ok(Cow::Borrowed(value)),
-                Err(_) => Ok(Cow::Owned(
-                    String::from_utf8_lossy(borrowed_bytes).into_owned(),
-                )),
-            },
-            Cow::Owned(owned_bytes) => match std::str::from_utf8(owned_bytes) {
-                Ok(value) => Ok(Cow::Owned(value.to_string())),
-                Err(_) => Ok(Cow::Owned(
-                    String::from_utf8_lossy(owned_bytes).into_owned(),
-                )),
-            },
-        }
+        Ok(match bytes {
+            Cow::Borrowed(bytes) => mutf8_decode(bytes),
+            Cow::Owned(bytes) => Cow::Owned(mutf8_decode(&bytes).into_owned()),
+        })
     }
 
     /// Retrieves resource data from the data section for the specified attributes, transparently
@@ -326,6 +431,14 @@ mod tests {
         // Supplementary character (😀 = U+1F600 -> UTF-16 surrogates 0xD83D 0xDE00)
         assert_eq!(mutf8_encode("😀"), vec![0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]);
         assert_ne!(hash_str("é", HASH_MULTIPLIER), 0);
+    }
+
+    #[test]
+    fn mutf8_decode_borrows_bmp_and_round_trips_special_encodings() {
+        assert!(matches!(mutf8_decode("abcé".as_bytes()), Cow::Borrowed(_)));
+        for name in ["\0", "\u{10000}", "\u{10ffff}", "p😀\0é𐐀.class"] {
+            assert_eq!(mutf8_decode(&mutf8_encode(name)), name);
+        }
     }
 
     #[test]

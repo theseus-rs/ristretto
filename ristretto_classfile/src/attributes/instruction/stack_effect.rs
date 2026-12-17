@@ -21,8 +21,35 @@ impl Instruction {
     /// discard its remaining stack, and handle exception-handler stacks separately.
     /// This method does not check stack underflow, operand types or categories,
     /// or control flow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for reserved opcodes, missing or incompatible constant pool
+    /// operands, or invalid descriptors needed to determine slot counts. Full
+    /// constant pool structure and class version checks belong to the verifier.
+    pub fn stack_effect(&self, constant_pool: &ConstantPool<'_>) -> Result<(u16, u16)> {
+        match self {
+            Self::Ldc(index) => check_loadable(constant_pool, u16::from(*index), 1)?,
+            Self::Ldc_w(index) => check_loadable(constant_pool, *index, 1)?,
+            Self::Ldc2_w(index) => check_loadable(constant_pool, *index, 2)?,
+            Self::New(index)
+            | Self::Anewarray(index)
+            | Self::Checkcast(index)
+            | Self::Instanceof(index) => {
+                constant_pool.try_get_class(*index)?;
+            }
+            _ => {}
+        }
+        self.slot_counts(constant_pool)
+    }
+
+    // The older stack_delta and max_stack APIs also work on partially built pools
+    // when the opcode alone determines the slot counts.
     #[expect(clippy::too_many_lines)]
-    pub(crate) fn stack_effect(&self, constant_pool: &ConstantPool<'_>) -> Result<(u16, u16)> {
+    pub(in crate::attributes) fn slot_counts(
+        &self,
+        constant_pool: &ConstantPool<'_>,
+    ) -> Result<(u16, u16)> {
         // Exhaustive match: new opcodes must explicitly define their stack effect.
         let effect = match self {
             Self::Nop
@@ -225,7 +252,7 @@ impl Instruction {
             | Self::Putfield(index) => {
                 let (_, name_and_type) = constant_pool.try_get_field_ref(*index)?;
                 let descriptor = descriptor(constant_pool, *name_and_type)?;
-                let slots = u16::from(FieldType::parse_java_str(descriptor)?.slot_count());
+                let slots = FieldType::parse_field_descriptor_borrowed(descriptor)?.slot_count();
                 match self {
                     Self::Getstatic(..) => (0, slots),
                     Self::Putstatic(..) => (slots, 0),
@@ -274,13 +301,8 @@ impl Instruction {
             }
             Self::Multianewarray(index, dimensions) => {
                 let descriptor = constant_pool.try_get_class(*index)?;
-                FieldType::parse_java_str(descriptor)?;
-                let rank = descriptor
-                    .as_bytes()
-                    .iter()
-                    .take_while(|&&b| b == b'[')
-                    .count();
-                if *dimensions == 0 || usize::from(*dimensions) > rank {
+                let parsed = FieldType::parse_field_descriptor_borrowed(descriptor)?;
+                if *dimensions == 0 || usize::from(*dimensions) > parsed.dimensions {
                     return Err(Error::InvalidInstruction(self.code()));
                 }
                 (u16::from(*dimensions), 1)
@@ -293,22 +315,41 @@ impl Instruction {
     }
 }
 
+fn check_loadable(pool: &ConstantPool<'_>, index: u16, expected: u16) -> Result<()> {
+    let slots = match pool.try_get(index)? {
+        Constant::Integer(_)
+        | Constant::Float(_)
+        | Constant::String(_)
+        | Constant::Class(_)
+        | Constant::MethodHandle { .. }
+        | Constant::MethodType { .. } => 1,
+        Constant::Long(_) | Constant::Double(_) => 2,
+        Constant::Dynamic {
+            name_and_type_index,
+            ..
+        } => {
+            let field = descriptor(pool, *name_and_type_index)?;
+            FieldType::parse_field_descriptor_borrowed(field)?.slot_count()
+        }
+        _ => return Err(Error::InvalidConstantPoolIndexType(index)),
+    };
+    if slots != expected {
+        return Err(Error::InvalidConstantPoolIndexType(index));
+    }
+    Ok(())
+}
+
 fn descriptor<'a>(pool: &'a ConstantPool<'_>, name_and_type: u16) -> Result<&'a JavaStr> {
     let (_, index) = pool.try_get_name_and_type(name_and_type)?;
     pool.try_get_utf8(*index)
 }
 
 fn invoke_effect(descriptor: &JavaStr, has_receiver: bool) -> Result<(u16, u16)> {
-    let (parameters, return_type) = FieldType::parse_method_descriptor(descriptor)?;
+    let info = FieldType::method_descriptor_info(descriptor)?;
     // The parser limits parameter slots to 255, so this sum cannot overflow.
-    let consumed = u16::from(has_receiver)
-        + parameters
-            .iter()
-            .map(|parameter| u16::from(parameter.slot_count()))
-            .sum::<u16>();
+    let consumed = u16::from(has_receiver) + info.parameter_slots;
     if consumed > 255 {
         return Err(Error::InvalidMethodDescriptor(descriptor.to_string()));
     }
-    let produced = return_type.map_or(0, |field_type| u16::from(field_type.slot_count()));
-    Ok((consumed, produced))
+    Ok((consumed, u16::from(info.return_slots)))
 }

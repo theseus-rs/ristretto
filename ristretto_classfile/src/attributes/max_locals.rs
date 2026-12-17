@@ -157,20 +157,41 @@ pub trait MaxLocals {
 impl MaxLocals for [Instruction] {
     fn max_locals(&self, constant_pool: &ConstantPool<'_>, method: &Method) -> Result<u16> {
         let method_descriptor = constant_pool.try_get_utf8(method.descriptor_index)?;
-        let (parameters, _return_type) = FieldType::parse_method_descriptor(method_descriptor)?;
-        // Keep verification entries separate: chop frames remove entries, and
-        // a long/double entry occupies two local slots.
-        let mut initial_locals = Vec::with_capacity(parameters.len() + 1);
-        if !method.access_flags.contains(MethodAccessFlags::STATIC) {
-            initial_locals.push(1);
-        }
-        initial_locals.extend(parameters.iter().map(FieldType::slot_count));
-        let mut max_locals = metadata::slot_count(&initial_locals)?;
-        if max_locals > 255 {
-            return Err(Error::InvalidMethodDescriptor(
-                method_descriptor.to_string(),
-            ));
-        }
+        let is_static = method.access_flags.contains(MethodAccessFlags::STATIC);
+        let has_code_attrs = method
+            .attributes
+            .iter()
+            .any(|attr| matches!(attr, crate::attributes::Attribute::Code { attributes, .. } if !attributes.is_empty()));
+
+        let mut max_locals = if has_code_attrs {
+            // Keep verification entries separate: chop frames remove entries, and
+            // a long/double entry occupies two local slots.
+            let mut initial_locals = Vec::new();
+            if !is_static {
+                initial_locals.push(1u8);
+            }
+            let (param_slots, _) =
+                FieldType::scan_method_descriptor_borrowed(method_descriptor, |field| {
+                    initial_locals.push(if field.is_category2() { 2 } else { 1 });
+                })?;
+            let param_total = u16::from(!is_static) + param_slots;
+            if param_total > 255 {
+                return Err(Error::InvalidMethodDescriptor(
+                    method_descriptor.to_string(),
+                ));
+            }
+            let meta = metadata::max_locals(constant_pool, method, &initial_locals)?;
+            param_total.max(meta)
+        } else {
+            let info = FieldType::method_descriptor_info(method_descriptor)?;
+            let param_total = u16::from(!is_static) + info.parameter_slots;
+            if param_total > 255 {
+                return Err(Error::InvalidMethodDescriptor(
+                    method_descriptor.to_string(),
+                ));
+            }
+            param_total
+        };
 
         for instruction in self {
             if let Some(local_index) = instruction.max_locals_index()? {
@@ -180,11 +201,7 @@ impl MaxLocals for [Instruction] {
             }
         }
 
-        Ok(max_locals.max(metadata::max_locals(
-            constant_pool,
-            method,
-            &initial_locals,
-        )?))
+        Ok(max_locals)
     }
 }
 

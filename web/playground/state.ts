@@ -1,6 +1,8 @@
 import {
+  isJavaCompiler,
   isJavaVersion,
   isLanguage,
+  type JavaCompiler,
   type JavaVersion,
   type Language,
   type ScalaVersion,
@@ -21,6 +23,7 @@ export type PlaygroundState = {
   language: Language;
   scalaVersion: ScalaVersion;
   javaVersion: JavaVersion;
+  javaCompiler: JavaCompiler;
   drafts: Partial<Record<Target, Draft>>;
 };
 export const storageKey = 'ristretto-playground-source-v2';
@@ -77,6 +80,7 @@ export function restoreState(raw: string | null, legacy: string | null): Playgro
     language: 'java',
     scalaVersion: '3',
     javaVersion: 25,
+    javaCompiler: 'ristretto',
     drafts: {},
   };
   try {
@@ -84,6 +88,7 @@ export function restoreState(raw: string | null, legacy: string | null): Playgro
     const old = parse(legacy);
     const version = saved?.javaVersion ?? old?.javaVersion;
     if (isJavaVersion(version)) result.javaVersion = version;
+    if (isJavaCompiler(saved?.javaCompiler)) result.javaCompiler = saved.javaCompiler;
     if (isLanguage(saved?.language)) result.language = saved.language;
     if (saved?.scalaVersion === '2.13') result.scalaVersion = '2.13';
     for (const target of ['java', 'kotlin', 'groovy', 'scala2', 'scala3', 'clojure'] as const) {

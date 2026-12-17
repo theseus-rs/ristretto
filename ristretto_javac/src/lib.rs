@@ -1,8 +1,19 @@
-//! Java compiler (`javac`) library and CLI backed by the Ristretto virtual machine.
+//! Java compiler (`javac`) library and CLI supporting both the pure-Rust `ristretto_compiler`
+//! engine (`ristretto` feature) and `OpenJDK` `javac` hosted inside `ristretto_vm` (`openjdk`
+//! feature).
 //!
-//! `ristretto_javac` hosts the JDK's `javac` compiler inside [`ristretto_vm::VM`], providing both
-//! file-oriented compilation with standard `javac` CLI flags and in-memory compilation that
-//! returns every generated `.class` file directly as bytecode.
+//! `ristretto_javac` provides both file-oriented compilation with standard `javac` CLI flags and
+//! in-memory compilation that returns every generated `.class` file directly as bytecode.
+//!
+//! # Cargo Features
+//!
+//! - `ristretto` *(default)*: enables the pure-Rust `ristretto_compiler` backend (default backend
+//!   when enabled) and `ErrorFormat` / `ColorMode` diagnostic options.
+//! - `openjdk` *(default)*: enables the `OpenJDK` `com.sun.tools.javac.Main` backend hosted inside
+//!   `ristretto_vm`, plus automatic fallback for annotation processors, compiler plugins, and
+//!   `--enable-preview`.
+//!
+//! At least one of `ristretto` or `openjdk` must be enabled.
 //!
 //! # Examples
 //!
@@ -33,6 +44,11 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(any(feature = "openjdk", feature = "ristretto")))]
+compile_error!(
+    "ristretto_javac requires at least one compiler backend feature: enable `ristretto` and/or `openjdk`"
+);
+
 mod bridge;
 mod builder;
 mod compiled_classes;
@@ -43,10 +59,16 @@ mod runtime;
 
 pub use builder::CompilerBuilder;
 pub use compiled_classes::{CompiledClasses, CompiledClassesIterator};
-pub use compiler::Compiler;
+#[cfg(feature = "ristretto")]
+pub use compiler::try_compile_cli_sync;
+pub use compiler::{Compiler, CompilerBackend};
 pub use error::{Error, Result};
 pub use java_source::JavaSource;
-pub use ristretto_vm::{ClassPath, Configuration, ConfigurationBuilder, Memory, VM};
+pub use ristretto_classloader::{ClassPath, Memory};
+#[cfg(feature = "ristretto")]
+pub use ristretto_compiler::{ColorMode, DiagnosticCode, ErrorFormat};
+#[cfg(feature = "openjdk")]
+pub use ristretto_vm::{Configuration, ConfigurationBuilder, VM};
 
 use std::ffi::OsStr;
 use std::fmt::Debug;

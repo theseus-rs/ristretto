@@ -1,4 +1,5 @@
 use super::FastPathVerifier;
+use crate::JavaStr;
 use crate::attributes::Instruction;
 use crate::verifiers::bytecode::control_flow::compute_successors;
 use crate::verifiers::bytecode::frame::Frame;
@@ -7,7 +8,6 @@ use crate::verifiers::bytecode::handlers::references::ConstantPoolResolver;
 use crate::verifiers::bytecode::type_system::VerificationType;
 use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
-use crate::{JavaStr, JavaString};
 
 impl<C: VerificationContext> FastPathVerifier<'_, C> {
     /// Executes an instruction, returning the next frame and successors.
@@ -101,58 +101,61 @@ impl<C: VerificationContext> FastPathVerifier<'_, C> {
 
         match instruction {
             Instruction::New(index) => {
-                let class_name = resolver.resolve_class(*index)?;
-                handlers::references::handle_new(frame, offset, &class_name)?;
+                let class_name = resolver.resolve_class_borrowed(*index)?;
+                handlers::references::handle_new(frame, offset, class_name)?;
             }
             Instruction::Newarray(atype) => {
                 handlers::references::handle_newarray(frame, atype)?;
             }
             Instruction::Anewarray(index) => {
-                let class_name = resolver.resolve_class(*index)?;
-                handlers::references::handle_anewarray(frame, &class_name)?;
+                let class_name = resolver.resolve_class_borrowed(*index)?;
+                handlers::references::handle_anewarray(frame, class_name)?;
             }
             Instruction::Multianewarray(index, dimensions) => {
-                let class_name = resolver.resolve_class(*index)?;
-                handlers::references::handle_multianewarray(frame, &class_name, *dimensions)?;
+                let class_name = resolver.resolve_class_borrowed(*index)?;
+                handlers::references::handle_multianewarray(frame, class_name, *dimensions)?;
             }
             Instruction::Getfield(index) => {
-                let (class_name, _, descriptor) = resolver.resolve_field_ref(*index)?;
-                self.verify_getfield(frame, &class_name, &descriptor)?;
+                let (class_name, _, descriptor) = resolver.resolve_field_ref_borrowed(*index)?;
+                self.verify_getfield(frame, class_name, descriptor)?;
             }
             Instruction::Putfield(index) => {
-                let (class_name, _, descriptor) = resolver.resolve_field_ref(*index)?;
-                self.verify_putfield(frame, &class_name, &descriptor)?;
+                let (class_name, _, descriptor) = resolver.resolve_field_ref_borrowed(*index)?;
+                self.verify_putfield(frame, class_name, descriptor)?;
             }
             Instruction::Getstatic(index) => {
-                let (_, _, descriptor) = resolver.resolve_field_ref(*index)?;
-                handlers::references::handle_getstatic(frame, &descriptor)?;
+                let (_, _, descriptor) = resolver.resolve_field_ref_borrowed(*index)?;
+                handlers::references::handle_getstatic(frame, descriptor)?;
             }
             Instruction::Putstatic(index) => {
-                let (_, _, descriptor) = resolver.resolve_field_ref(*index)?;
-                handlers::references::handle_putstatic(frame, &descriptor, self.context)?;
+                let (_, _, descriptor) = resolver.resolve_field_ref_borrowed(*index)?;
+                handlers::references::handle_putstatic(frame, descriptor, self.context)?;
             }
             Instruction::Invokevirtual(index) | Instruction::Invokeinterface(index, _) => {
-                let (class_name, method_name, descriptor) = resolver.resolve_method_ref(*index)?;
-                self.verify_invoke(frame, &class_name, &method_name, &descriptor, false)?;
+                let (class_name, method_name, descriptor) =
+                    resolver.resolve_method_ref_borrowed(*index)?;
+                self.verify_invoke(frame, class_name, method_name, descriptor, false)?;
             }
             Instruction::Invokespecial(index) => {
-                let (class_name, method_name, descriptor) = resolver.resolve_method_ref(*index)?;
-                self.verify_invokespecial(frame, &class_name, &method_name, &descriptor)?;
+                let (class_name, method_name, descriptor) =
+                    resolver.resolve_method_ref_borrowed(*index)?;
+                self.verify_invokespecial(frame, class_name, method_name, descriptor)?;
             }
             Instruction::Invokestatic(index) => {
-                let (class_name, method_name, descriptor) = resolver.resolve_method_ref(*index)?;
-                self.verify_invoke(frame, &class_name, &method_name, &descriptor, true)?;
+                let (class_name, method_name, descriptor) =
+                    resolver.resolve_method_ref_borrowed(*index)?;
+                self.verify_invoke(frame, class_name, method_name, descriptor, true)?;
             }
             Instruction::Invokedynamic(index) => {
-                let descriptor = resolver.resolve_invoke_dynamic(*index)?;
-                handlers::references::handle_invokedynamic(frame, &descriptor, self.context)?;
+                let descriptor = resolver.resolve_invoke_dynamic_borrowed(*index)?;
+                handlers::references::handle_invokedynamic(frame, descriptor, self.context)?;
             }
             Instruction::Checkcast(index) => {
-                let class_name = resolver.resolve_class(*index)?;
-                handlers::references::handle_checkcast(frame, &class_name)?;
+                let class_name = resolver.resolve_class_borrowed(*index)?;
+                handlers::references::handle_checkcast(frame, class_name)?;
             }
             Instruction::Instanceof(index) => {
-                resolver.resolve_class(*index)?;
+                resolver.resolve_class_borrowed(*index)?;
                 handlers::references::handle_instanceof(frame)?;
             }
             Instruction::Arraylength => {
@@ -243,7 +246,7 @@ impl<C: VerificationContext> FastPathVerifier<'_, C> {
                     .constant_pool
                     .try_get_class(handler.catch_type)
                     .map_err(|e| VerifyError::ClassFormatError(e.to_string()))?;
-                VerificationType::Object(JavaString::from(class_name))
+                VerificationType::object(class_name)
             };
 
             // Create handler frame: same locals, stack = [exception_type]

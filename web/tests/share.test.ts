@@ -98,3 +98,23 @@ test('parses embed query options and builds share/embed URLs and iframe HTML', (
   assert.ok(html.includes('embed=1&amp;autorun=1#code='));
   assert.ok(html.endsWith('</iframe>'));
 });
+
+test('round-trips non-default Java compiler selection in share hashes', () => {
+  const defaultHash = encodeShareHash({
+    language: 'java',
+    javaVersion: 25,
+    javaCompiler: 'ristretto',
+    className: 'Main',
+    source: 'void main() {}',
+  });
+  assert.equal(decodeShareHash(defaultHash)?.javaCompiler, undefined);
+
+  const openJdkHash = encodeShareHash({
+    language: 'java',
+    javaVersion: 25,
+    javaCompiler: 'openjdk',
+    className: 'Main',
+    source: 'void main() {}',
+  });
+  assert.equal(decodeShareHash(openJdkHash)?.javaCompiler, 'openjdk');
+});

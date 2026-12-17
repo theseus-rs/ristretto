@@ -27,7 +27,7 @@ jobs:
       matrix:
         include:
           - shard: core
-            args: "-p ristretto_classfile -p ristretto_classloader"
+            args: "-p ristretto_classfile -p ristretto_classloader -p ristretto_compiler"
           - shard: vm
             # Four concurrent LTO builds exhaust memory and swap on the ARM runner.
             args: "--jobs 2 -p ristretto_vm -p ristretto_javac"

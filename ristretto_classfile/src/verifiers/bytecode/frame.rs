@@ -88,6 +88,105 @@ impl Frame {
         }
     }
 
+    /// Overwrites this frame with `other`, reusing existing vector allocations.
+    pub(crate) fn clone_from_frame(&mut self, other: &Self) {
+        self.locals.clone_from(&other.locals);
+        self.stack.clone_from(&other.stack);
+        self.max_stack = other.max_stack;
+        self.this_uninitialized = other.this_uninitialized;
+    }
+
+    /// Builds an initial exception-handler frame directly from `source`, optionally invalidating
+    /// local aliases of `invalidated_local` (for failed `<init>` calls) and pushing `exception`.
+    pub(crate) fn from_exception_source(
+        source: &Self,
+        max_stack: usize,
+        exception: VerificationType,
+        invalidated_local: Option<&VerificationType>,
+    ) -> Result<Self> {
+        if max_stack == 0 {
+            return Err(VerifyError::VerifyError(
+                "Operand stack overflow".to_string(),
+            ));
+        }
+        let locals = if let Some(inv) = invalidated_local {
+            source
+                .locals
+                .iter()
+                .map(|ty| {
+                    if ty == inv {
+                        VerificationType::Top
+                    } else {
+                        ty.clone()
+                    }
+                })
+                .collect()
+        } else {
+            source.locals.clone()
+        };
+        let stack = vec![exception];
+        Ok(Self {
+            locals,
+            stack,
+            max_stack,
+            this_uninitialized: source.this_uninitialized,
+        })
+    }
+
+    /// Merges an exception edge from `source` with exception type `exception` directly into
+    /// `self` without cloning `source`.
+    pub(crate) fn merge_exception_from<C: VerificationContext>(
+        &mut self,
+        source: &Self,
+        exception: &VerificationType,
+        invalidated_local: Option<&VerificationType>,
+        context: &C,
+    ) -> Result<bool> {
+        if self.stack.len() != 1 {
+            return Err(VerifyError::VerifyError(format!(
+                "Stack depth mismatch at merge point: {} vs 1",
+                self.stack.len(),
+            )));
+        }
+        if self.locals.len() < source.locals.len() {
+            return Err(VerifyError::VerifyError(format!(
+                "Locals count mismatch: {} vs {}",
+                self.locals.len(),
+                source.locals.len()
+            )));
+        }
+
+        let mut changed = !self.this_uninitialized && source.this_uninitialized;
+        self.this_uninitialized |= source.this_uninitialized;
+
+        for (target, src) in self.locals.iter_mut().zip(&source.locals) {
+            let effective = if invalidated_local.is_some_and(|inv| src == inv) {
+                &VerificationType::Top
+            } else {
+                src
+            };
+            if target != effective {
+                let merged = target.merge(effective, context)?;
+                if *target != merged {
+                    *target = merged;
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(target_exc) = self.stack.first_mut()
+            && target_exc != exception
+        {
+            let merged = target_exc.merge(exception, context)?;
+            if *target_exc != merged {
+                *target_exc = merged;
+                changed = true;
+            }
+        }
+
+        Ok(changed)
+    }
+
     /// Creates a frame with the given locals and an empty stack.
     ///
     /// # Arguments
@@ -522,8 +621,8 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::JavaStr;
     use crate::verifiers::bytecode::handlers::test_utils::MockContext;
-    use crate::{JavaStr, JavaString};
 
     #[test]
     fn test_new_frame() {
@@ -666,25 +765,19 @@ mod tests {
         let ctx = MockContext::PERMISSIVE;
         let mut frame1 = Frame::new(5, 10);
         frame1
-            .set_local(
-                0,
-                VerificationType::Object(JavaString::from("java/lang/String")),
-            )
+            .set_local(0, VerificationType::object("java/lang/String"))
             .unwrap();
 
         let mut frame2 = Frame::new(5, 10);
         frame2
-            .set_local(
-                0,
-                VerificationType::Object(JavaString::from("java/lang/Integer")),
-            )
+            .set_local(0, VerificationType::object("java/lang/Integer"))
             .unwrap();
 
         let changed = frame1.merge(&frame2, &ctx).unwrap();
         assert!(changed);
         assert_eq!(
             *frame1.get_local(0).unwrap(),
-            VerificationType::Object(JavaString::from("java/lang/Object"))
+            VerificationType::object("java/lang/Object")
         );
     }
 
@@ -709,24 +802,18 @@ mod tests {
 
         let mut stack_target = Frame::new(1, 10);
         stack_target
-            .push(VerificationType::Object(JavaString::from(
-                "java/lang/String",
-            )))
+            .push(VerificationType::object("java/lang/String"))
             .unwrap();
 
         let mut stack_source = Frame::new(1, 10);
         stack_source
-            .push(VerificationType::Object(JavaString::from(
-                "java/lang/Integer",
-            )))
+            .push(VerificationType::object("java/lang/Integer"))
             .unwrap();
 
         assert!(stack_target.merge(&stack_source, &ctx).unwrap());
         assert_eq!(
             stack_target.stack,
-            vec![VerificationType::Object(JavaString::from(
-                "java/lang/Object"
-            ))]
+            vec![VerificationType::object("java/lang/Object")]
         );
     }
 
@@ -734,7 +821,7 @@ mod tests {
     fn test_initialize_object() {
         let mut frame = Frame::new(5, 10);
         let uninit = VerificationType::Uninitialized(0);
-        let init = VerificationType::Object(JavaString::from("java/lang/Object"));
+        let init = VerificationType::object("java/lang/Object");
 
         frame.set_local(0, uninit.clone()).unwrap();
         frame.push(uninit.clone()).unwrap();

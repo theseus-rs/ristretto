@@ -7,10 +7,12 @@ test('runs Java 25 features in Firefox, cancels compilation, and diagnoses inval
 }) => {
   test.setTimeout(1_200_000);
   await page.goto('./');
+  await page.getByLabel('Compiler').selectOption('openjdk');
   await page.getByRole('button', { name: 'Run', exact: true }).click();
   await expect(page.locator('#status')).toContainText('Compiling…', { timeout: 120_000 });
   await page.getByRole('button', { name: 'Stop', exact: true }).click();
   await expect(page.locator('#status')).toContainText('Stopped');
+  await page.getByLabel('Compiler').selectOption('ristretto');
   await page.context().setOffline(true);
   await page.getByRole('textbox', { name: 'Java source code' }).fill(`package example;
 import java.util.List;

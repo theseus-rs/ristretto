@@ -4,8 +4,15 @@
 //! stdout carries JSON events; Java output is encoded as bytes so split UTF-8 writes survive.
 
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
+use ristretto_compiler::{
+    ClassPathIndex, ColorMode, Compiler as RistrettoCompiler, CompilerOptions, DebugInfo,
+    Error as RistrettoCompilerError, ErrorFormat, ProcMode, SourceUnit, SourceVersion,
+    TargetVersion,
+};
 use ristretto_jar::{JarBuilder, list_jar_bytes};
-use ristretto_javac::{CompiledClasses, Compiler, Error as CompilerError, JavaSource};
+use ristretto_javac::{
+    CompiledClasses, Compiler, CompilerBackend, CompilerBuilder, Error as CompilerError, JavaSource,
+};
 use ristretto_javap::{
     ClassMetadata, Options as JavapOptions, Visibility, format_bytes_with_metadata,
 };
@@ -74,6 +81,8 @@ struct Request {
     #[serde(default)]
     language: Language,
     #[serde(default)]
+    compiler: JavaCompiler,
+    #[serde(default)]
     scala_version: Option<String>,
     #[serde(default)]
     operation: ShellOperation,
@@ -108,6 +117,14 @@ enum Language {
     Groovy,
     Scala,
     Clojure,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum JavaCompiler {
+    #[default]
+    Ristretto,
+    OpenJdk,
 }
 
 fn emit(event: &serde_json::Value) -> io::Result<()> {
@@ -189,6 +206,32 @@ fn build_sources(request: &Request) -> Vec<JavaSource> {
             .iter()
             .map(|file| JavaSource::new(&file.class_name, &file.source))
             .collect()
+    }
+}
+
+fn build_source_units(request: &Request) -> Vec<SourceUnit> {
+    if request.files.is_empty() {
+        vec![SourceUnit::from_class_name(
+            &request.class_name,
+            request.source.as_str(),
+        )]
+    } else {
+        request
+            .files
+            .iter()
+            .map(|file| SourceUnit::from_class_name(&file.class_name, file.source.as_str()))
+            .collect()
+    }
+}
+
+fn source_version_for(version: u16) -> Result<SourceVersion, Box<dyn std::error::Error>> {
+    match version {
+        8 => Ok(SourceVersion::Java8),
+        11 => Ok(SourceVersion::Java11),
+        17 => Ok(SourceVersion::Java17),
+        21 => Ok(SourceVersion::Java21),
+        25 => Ok(SourceVersion::Java25),
+        _ => Err("Unsupported Java version".into()),
     }
 }
 
@@ -378,21 +421,118 @@ fn analyze_dependencies(id: u32, classes: &CompiledClasses) -> serde_json::Value
     }
 }
 
-async fn new_compiler(
+async fn new_openjdk_compiler(
     request: &Request,
     paths: &RuntimePaths,
 ) -> Result<CompilerSession, Box<dyn std::error::Error>> {
     let id = Arc::new(AtomicU32::new(request.id));
     let written = Arc::new(AtomicUsize::new(0));
     let config = configuration(&id, &written, paths).build()?;
+    let compiler = CompilerBuilder::new()
+        .configuration(config)
+        .backend(CompilerBackend::OpenJdk)
+        .build()
+        .await?;
     Ok(CompilerSession {
-        compiler: Compiler::new(config).await?,
+        compiler,
         version: request.java_version,
         id,
         written,
     })
 }
 
+fn compile_with_ristretto(
+    request: &Request,
+    paths: &RuntimePaths,
+    output_id: &Arc<AtomicU32>,
+    written: &Arc<AtomicUsize>,
+) -> Result<Option<CompiledClasses>, Box<dyn std::error::Error>> {
+    let has_empty_class_name = if request.files.is_empty() {
+        request.class_name.trim().is_empty()
+    } else {
+        request
+            .files
+            .iter()
+            .any(|file| file.class_name.trim().is_empty())
+    };
+    if has_empty_class_name {
+        return Err(CompilerError::InvalidArguments.into());
+    }
+    let source_version = source_version_for(request.java_version)?;
+    let mut options = CompilerOptions {
+        source_version,
+        target_version: TargetVersion(source_version),
+        java_home: Some(paths.java_home.clone()),
+        use_default_class_path: false,
+        debug_info: DebugInfo::all(),
+        proc_mode: ProcMode::None,
+        error_format: ErrorFormat::Annotated,
+        color_mode: ColorMode::Always,
+        ..CompilerOptions::default()
+    };
+
+    let cached = RISTRETTO_COMPILER.with(|cell| cell.borrow_mut().take());
+    let cache = match cached {
+        Some(cache)
+            if cache.java_version == request.java_version && cache.java_home == paths.java_home =>
+        {
+            cache
+        }
+        _ => {
+            let classpath = Arc::new(ClassPathIndex::from_options(&options)?);
+            RistrettoCompilerCache {
+                java_version: request.java_version,
+                java_home: paths.java_home.clone(),
+                classpath,
+            }
+        }
+    };
+
+    // Programs can create, replace or remove workspace classes between requests.
+    // Share only the immutable JDK index, including after a failed lookup.
+    options.class_path.push(paths.workspace.clone());
+    let classpath = cache.classpath.with_user_classpath(&options)?;
+    let compiler = RistrettoCompiler::with_classpath(options, Arc::new(classpath));
+    if !request.measure_collections {
+        RISTRETTO_COMPILER.with(|cell| *cell.borrow_mut() = Some(cache));
+    }
+
+    let units = build_source_units(request);
+    let mut stderr = EventWriter {
+        id: output_id.clone(),
+        stream: "stderr",
+        written: written.clone(),
+    };
+    match compiler.compile_sources(&units) {
+        Ok(output) => {
+            if !output.rendered_diagnostics.is_empty() {
+                stderr.write_all(output.rendered_diagnostics.as_bytes())?;
+                stderr.flush()?;
+            }
+            Ok(Some(CompiledClasses::from_map(output.classes)))
+        }
+        Err(RistrettoCompilerError::CompilationFailed { rendered, .. }) => {
+            let reported = !rendered.is_empty();
+            if reported {
+                stderr.write_all(rendered.as_bytes())?;
+                stderr.flush()?;
+            }
+            emit(&json!({
+                "id": request.id,
+                "type": "error",
+                "message": "Compilation failed",
+                "reported": reported,
+            }))?;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level playground request dispatcher covering compile, run, script, and JShell"
+)]
 async fn execute(
     request: &Request,
     paths: &RuntimePaths,
@@ -409,45 +549,81 @@ async fn execute(
             return Err("JShell requires Java".into());
         }
         COMPILER.with(|cell| *cell.borrow_mut() = None);
+        RISTRETTO_COMPILER.with(|cell| *cell.borrow_mut() = None);
         return execute_jshell(request, paths).await;
     }
     if request.language != Language::Java {
         COMPILER.with(|cell| *cell.borrow_mut() = None);
+        RISTRETTO_COMPILER.with(|cell| *cell.borrow_mut() = None);
         return execute_script(request, paths).await;
     }
     if request.action == Action::Check {
         return Err("Use Compile to check Java source".into());
     }
     emit(&json!({"id": id, "type": "phase", "phase": "compiling"}))?;
-    let previous = COMPILER.with(|cell| cell.borrow_mut().take());
-    let session = match previous {
-        Some(session) if session.version == request.java_version => session,
-        _ => new_compiler(request, paths).await?,
-    };
-    session.id.store(id, Ordering::Relaxed);
-    session.written.store(0, Ordering::Relaxed);
-    let output_id = session.id.clone();
-    let written = session.written.clone();
-    let sources = build_sources(request);
-    let classes = match session
-        .compiler
-        .compile_sources(&sources, &["-proc:none", "-g"])
-        .await
-    {
-        Ok(classes) => {
-            // Keep the compiler VM warm across requests unless measuring GC heap isolation.
-            if !request.measure_collections {
-                COMPILER.with(|cell| *cell.borrow_mut() = Some(session));
-            }
-            classes
+    let (output_id, written, classes) = match request.compiler {
+        JavaCompiler::Ristretto => {
+            COMPILER.with(|cell| *cell.borrow_mut() = None);
+            let output_id = Arc::new(AtomicU32::new(id));
+            let written = Arc::new(AtomicUsize::new(0));
+            let Some(classes) = compile_with_ristretto(request, paths, &output_id, &written)?
+            else {
+                return Ok(());
+            };
+            (output_id, written, classes)
         }
-        Err(error) => {
-            // Format VM errors while the compiler still owns the throwable's GC heap.
-            let message = error.to_string();
-            if !request.measure_collections && !matches!(error, CompilerError::Vm(_)) {
-                COMPILER.with(|cell| *cell.borrow_mut() = Some(session));
-            }
-            return Err(message.into());
+        JavaCompiler::OpenJdk => {
+            RISTRETTO_COMPILER.with(|cell| *cell.borrow_mut() = None);
+            let previous = COMPILER.with(|cell| cell.borrow_mut().take());
+            let session = match previous {
+                Some(session) if session.version == request.java_version => session,
+                _ => new_openjdk_compiler(request, paths).await?,
+            };
+            session.id.store(id, Ordering::Relaxed);
+            session.written.store(0, Ordering::Relaxed);
+            let output_id = session.id.clone();
+            let written = session.written.clone();
+            let sources = build_sources(request);
+            let classes = match session
+                .compiler
+                .compile_sources(&sources, &["-proc:none", "-g"])
+                .await
+            {
+                Ok(classes) => {
+                    // Keep the compiler VM warm across requests unless measuring GC heap isolation.
+                    if !request.measure_collections {
+                        COMPILER.with(|cell| *cell.borrow_mut() = Some(session));
+                    }
+                    classes
+                }
+                Err(error) => {
+                    // Format VM errors while the compiler still owns the throwable's GC heap.
+                    let message = error.to_string();
+                    let reported = matches!(error, CompilerError::CompilationFailed)
+                        && written.load(Ordering::Relaxed) > 0;
+                    if !request.measure_collections
+                        && !matches!(
+                            error,
+                            CompilerError::Vm(_)
+                                | CompilerError::ClassLoader(_)
+                                | CompilerError::InternalError(_)
+                        )
+                    {
+                        COMPILER.with(|cell| *cell.borrow_mut() = Some(session));
+                    }
+                    if reported {
+                        emit(&json!({
+                            "id": id,
+                            "type": "error",
+                            "message": message,
+                            "reported": true,
+                        }))?;
+                        return Ok(());
+                    }
+                    return Err(message.into());
+                }
+            };
+            (output_id, written, classes)
         }
     };
     emit(&json!({"id": id, "type": "compiled", "classes": classes.len()}))?;
@@ -643,6 +819,12 @@ struct CompilerSession {
     written: Arc<AtomicUsize>,
 }
 
+struct RistrettoCompilerCache {
+    java_version: u16,
+    java_home: PathBuf,
+    classpath: Arc<ClassPathIndex>,
+}
+
 struct ShellSession {
     vm: Arc<VM>,
     version: u16,
@@ -700,11 +882,15 @@ static SHELL: wasm_state::WasmGlobal<RefCell<Option<ShellSession>>> =
 #[cfg(target_family = "wasm")]
 static COMPILER: wasm_state::WasmGlobal<RefCell<Option<CompilerSession>>> =
     wasm_state::WasmGlobal::new(RefCell::new(None));
+#[cfg(target_family = "wasm")]
+static RISTRETTO_COMPILER: wasm_state::WasmGlobal<RefCell<Option<RistrettoCompilerCache>>> =
+    wasm_state::WasmGlobal::new(RefCell::new(None));
 
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
     static SHELL: RefCell<Option<ShellSession>> = const { RefCell::new(None) };
     static COMPILER: RefCell<Option<CompilerSession>> = const { RefCell::new(None) };
+    static RISTRETTO_COMPILER: RefCell<Option<RistrettoCompilerCache>> = const { RefCell::new(None) };
 }
 
 /// Drops any cached VM sessions before process teardown.
@@ -718,11 +904,16 @@ pub fn shutdown() {
         let mut slot = cell.try_borrow_mut().ok()?;
         slot.take()
     });
+    let ristretto_compiler = RISTRETTO_COMPILER.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        slot.take()
+    });
     let shell = SHELL.with(|cell| {
         let mut slot = cell.try_borrow_mut().ok()?;
         slot.take()
     });
     drop(compiler);
+    drop(ristretto_compiler);
     drop(shell);
 }
 

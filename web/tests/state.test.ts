@@ -46,7 +46,13 @@ test('ignores malformed storage, invalid choices, and invalid drafts', () => {
     }),
     null,
   );
-  assert.deepEqual(saved, { language: 'java', scalaVersion: '3', javaVersion: 25, drafts: {} });
+  assert.deepEqual(saved, {
+    language: 'java',
+    scalaVersion: '3',
+    javaVersion: 25,
+    javaCompiler: 'ristretto',
+    drafts: {},
+  });
 });
 
 test('restores multi-file Java drafts and clamps invalid active file indices', () => {
@@ -103,4 +109,16 @@ test('protects saved drafts while viewing an unedited shared URL', () => {
   assert.equal(switchedFromShared.shouldRememberBeforeLanguageSwitch(), false);
   switchedFromShared.onLanguageSwitched();
   assert.equal(switchedFromShared.canPersist, true);
+});
+
+test('restores and validates the selected Java compiler backend', () => {
+  assert.equal(restoreState(null, null).javaCompiler, 'ristretto');
+  assert.equal(
+    restoreState(JSON.stringify({ javaCompiler: 'openjdk' }), null).javaCompiler,
+    'openjdk',
+  );
+  assert.equal(
+    restoreState(JSON.stringify({ javaCompiler: 'invalid' }), null).javaCompiler,
+    'ristretto',
+  );
 });

@@ -6,7 +6,95 @@
 use ristretto_classfile::attributes::{
     ExceptionTableEntry, Instruction, LookupSwitch, MaxStack, TableSwitch,
 };
-use ristretto_classfile::{ConstantPool, Error, FieldType, JavaStr, Result};
+use ristretto_classfile::{ConstantPool, Error, FieldType, JavaStr, ReferenceKind, Result};
+
+#[test]
+fn stack_effect_rejects_missing_constant_operands() {
+    let pool = ConstantPool::new();
+    for instruction in [
+        Instruction::Ldc(1),
+        Instruction::Ldc_w(1),
+        Instruction::Ldc2_w(1),
+        Instruction::New(1),
+        Instruction::Anewarray(1),
+        Instruction::Checkcast(1),
+        Instruction::Instanceof(1),
+    ] {
+        assert!(instruction.stack_effect(&pool).is_err(), "{instruction}");
+    }
+}
+
+#[test]
+fn stack_effect_checks_loadable_constant_categories() -> Result<()> {
+    let mut pool = ConstantPool::new();
+    let int = pool.add_integer(42)?;
+    let float = pool.add_float(1.0)?;
+    let string = pool.add_string("hello")?;
+    let class = pool.add_class("Example")?;
+    let method = pool.add_method_ref(class, "example", "()V")?;
+    let method_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, method)?;
+    let method_type = pool.add_method_type("()V")?;
+    let long = pool.add_long(42)?;
+    let literal_double = pool.add_double(2.0)?;
+    let array = pool.add_dynamic(0, "array", "[J")?;
+    let double = pool.add_dynamic(0, "number", "D")?;
+    let invalid = pool.add_dynamic(0, "bad", "V")?;
+    let utf8 = pool.add_utf8("literal")?;
+    for index in [int, float, string, class, method_handle, method_type, array] {
+        assert_eq!(
+            Instruction::Ldc(u8::try_from(index)?).stack_effect(&pool)?,
+            (0, 1)
+        );
+        assert_eq!(Instruction::Ldc_w(index).stack_effect(&pool)?, (0, 1));
+        assert!(Instruction::Ldc2_w(index).stack_effect(&pool).is_err());
+    }
+    for index in [long, literal_double, double] {
+        assert_eq!(Instruction::Ldc2_w(index).stack_effect(&pool)?, (0, 2));
+        assert!(
+            Instruction::Ldc(u8::try_from(index)?)
+                .stack_effect(&pool)
+                .is_err()
+        );
+        assert!(Instruction::Ldc_w(index).stack_effect(&pool).is_err());
+    }
+    for index in [invalid, utf8, method] {
+        assert!(Instruction::Ldc_w(index).stack_effect(&pool).is_err());
+        assert!(Instruction::Ldc2_w(index).stack_effect(&pool).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_slot_sizing_still_accepts_an_incomplete_pool() -> Result<()> {
+    let pool = ConstantPool::new();
+    let code = [
+        Instruction::Ldc(1),
+        Instruction::Ldc2_w(2),
+        Instruction::New(4),
+        Instruction::Return,
+    ];
+    assert_eq!(Instruction::Ldc(1).stack_delta(&pool)?, 1);
+    assert_eq!(code.max_stack(&pool)?, 4);
+    Ok(())
+}
+
+#[test]
+fn stack_effect_requires_class_operands() -> Result<()> {
+    let mut pool = ConstantPool::new();
+    let class = pool.add_class("Example")?;
+    let int = pool.add_integer(1)?;
+    assert_eq!(Instruction::New(class).stack_effect(&pool)?, (0, 1));
+    assert!(Instruction::New(int).stack_effect(&pool).is_err());
+    for op in [
+        Instruction::Anewarray,
+        Instruction::Checkcast,
+        Instruction::Instanceof,
+    ] {
+        assert_eq!(op(class).stack_effect(&pool)?, (1, 1));
+        assert!(op(int).stack_effect(&pool).is_err());
+    }
+    Ok(())
+}
 
 #[test]
 fn long_constant() -> Result<()> {

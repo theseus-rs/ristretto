@@ -1,0 +1,4 @@
+# Compiler options passed via @argfile
+-g
+-parameters
+-Xlint:all

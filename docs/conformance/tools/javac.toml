@@ -39,3 +39,294 @@ timeout_secs = 240
 tool_args = ["--release", "11", "-Xlint:unchecked", "-d", "{work_dir}", "{source_dir}/ReleaseTarget.java"]
 expect_files = ["ReleaseTarget.class"]
 expect = "Compiles cleanly with --release 11 and -Xlint flags enabled."
+
+[[case]]
+id = "TOOL.JAVAC.LAMBDAS_AND_GENERICS"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/LambdasGenerics.java"]
+expect_files = ["LambdasGenerics.class"]
+expect = "Compiles lambdas, method references, generic methods, and streams with exit code 0."
+
+[[case]]
+id = "TOOL.JAVAC.INNER_AND_ANON_CLASSES"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/Outer.java"]
+expect_files = ["Outer.class", "Outer$Inner.class", "Outer$1.class"]
+expect = "Compiles non-static inner classes and capturing anonymous classes into expected class files."
+
+[[case]]
+id = "TOOL.JAVAC.RECORDS_AND_SEALED"
+spec = ["javac"]
+java = "$jdk17_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/Shapes.java"]
+expect_files = ["Shapes.class", "Shapes$Circle.class", "Shapes$Rect.class"]
+expect = "Compiles records with compact constructors and sealed hierarchies on JDK 17+."
+
+[[case]]
+id = "TOOL.JAVAC.PATTERN_SWITCH"
+spec = ["javac"]
+java = "$jdk21_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/PatternSwitch.java"]
+expect_files = ["PatternSwitch.class", "PatternSwitch$Pair.class"]
+expect = "Compiles pattern matching for switch with record patterns, when guards, and case null, default."
+
+[[case]]
+id = "TOOL.JAVAC.COMPACT_SOURCE_FILE"
+spec = ["javac"]
+java = "$jdk25"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/CompactMain.java"]
+expect_files = ["CompactMain.class"]
+expect = "Compiles a JEP 512 compact source file with an instance main method and IO.println on JDK 25."
+
+[[case]]
+id = "TOOL.JAVAC.FLEXIBLE_CONSTRUCTOR_BODY"
+spec = ["javac"]
+java = "$jdk25"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/FlexibleCtor.java"]
+expect_files = ["FlexibleCtor.class", "FlexibleCtor$Child.class"]
+expect = "Compiles JEP 513 flexible constructor bodies with prologue statements before super(...)."
+
+[[case]]
+id = "TOOL.JAVAC.JPMS_MODULE_INFO"
+spec = ["javac"]
+java = "$jdk11_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/module-info.java", "{source_dir}/demo/Api.java"]
+expect_files = ["module-info.class", "demo/Api.class"]
+expect = "Compiles a JPMS module-info.java descriptor alongside exported package classes."
+
+[[case]]
+id = "TOOL.JAVAC.RELEASE_VERSION_GATE_ERROR"
+spec = ["javac"]
+java = "$jdk11_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["--release", "11", "-d", "{work_dir}", "{source_dir}/TooNew.java"]
+expect = "Rejects Java 16+ record syntax when targeting --release 11 with a non-zero exit code."
+
+[[case]]
+id = "TOOL.JAVAC.ANNOTATIONS_AND_DEBUG_INFO"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-g", "-parameters", "-d", "{work_dir}", "{source_dir}/Annotated.java"]
+expect_files = ["Annotated.class", "Annotated$Tag.class"]
+expect = "Compiles runtime annotations with default values and full debug/parameter metadata."
+
+[[case]]
+id = "TOOL.JAVAC.MULTI_FILE_PACKAGES"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/pkg/a/Base.java", "{source_dir}/pkg/b/Sub.java"]
+expect_files = ["pkg/a/Base.class", "pkg/b/Sub.class"]
+expect = "Compiles multi-file cross-package inheritance into matching package directories."
+
+[[case]]
+id = "TOOL.JAVAC.ARGFILE_OPTIONS"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["@{source_dir}/flags.args", "-d", "{work_dir}", "{source_dir}/ArgTarget.java"]
+expect_files = ["ArgTarget.class"]
+expect = "Expands @argfile compiler flags with comments and compiles the target class."
+
+[[case]]
+id = "TOOL.JAVAC.LOCAL_CLASSES_AND_RECORDS"
+spec = ["javac"]
+java = "$jdk21_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/LocalTypes.java"]
+expect_files = ["LocalTypes.class", "LocalTypes$1Value.class", "LocalTypes$1Helper.class"]
+expect = "Compiles local classes and local records used in instanceof, class literals, and record pattern switch."
+
+[[case]]
+id = "TOOL.JAVAC.TRY_WITH_RESOURCES_AND_MULTICATCH"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/ResourceFlow.java"]
+expect_files = ["ResourceFlow.class", "ResourceFlow$Resource.class"]
+expect = "Compiles try-with-resources, multi-catch, and finally blocks."
+
+[[case]]
+id = "TOOL.JAVAC.ENUM_POLYMORPHIC_METHODS"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/Operation.java"]
+expect_files = ["Operation.class", "Operation$1.class", "Operation$2.class"]
+expect = "Compiles enums with constant-specific class bodies, constructors, and enum switch."
+
+[[case]]
+id = "TOOL.JAVAC.GENERIC_BOUNDS_AND_BRIDGES"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/GenericBridges.java"]
+expect_files = ["GenericBridges.class", "GenericBridges$Box.class", "GenericBridges$StringBox.class"]
+expect = "Compiles bounded generics, covariant overrides requiring bridge methods, and nested generic calls."
+
+[[case]]
+id = "TOOL.JAVAC.TEXT_BLOCKS_AND_SWITCH_EXPRS"
+spec = ["javac"]
+java = "$jdk17_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/TextAndSwitch.java"]
+expect_files = ["TextAndSwitch.class"]
+expect = "Compiles Java 15+ text blocks and Java 14+ switch expressions with yield and multi-label arms."
+
+[[case]]
+id = "TOOL.JAVAC.UNNAMED_PATTERNS_AND_VARS"
+spec = ["javac"]
+java = "$jdk25"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/UnnamedPatterns.java"]
+expect_files = ["UnnamedPatterns.class", "UnnamedPatterns$Pair.class"]
+expect = "Compiles JEP 456 unnamed variables and patterns (_) in loops, catch blocks, and record patterns."
+
+[[case]]
+id = "TOOL.JAVAC.TYPE_MISMATCH_ERROR"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/TypeMismatch.java"]
+expect = "Rejects incompatible type assignment with a non-zero exit code matching OpenJDK javac."
+
+[[case]]
+id = "TOOL.JAVAC.UNRESOLVED_SYMBOL_ERROR"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/Unresolved.java"]
+expect = "Rejects unresolved identifier references with a non-zero exit code matching OpenJDK javac."
+
+[[case]]
+id = "TOOL.JAVAC.RELEASE_API_GATE_ERROR"
+spec = ["javac"]
+java = "$jdk11_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["--release", "11", "-d", "{work_dir}", "{source_dir}/TooNewApi.java"]
+expect = "Rejects Java 15+ String.formatted() when targeting --release 11 via ct.sym."
+
+[[case]]
+id = "TOOL.JAVAC.RELEASE_UNSUPPORTED_ERROR"
+spec = ["javac"]
+java = "$jdk11_plus"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["--release", "99", "-d", "{work_dir}", "{source_dir}/UnsupportedRelease.java"]
+expect = "Rejects an unsupported --release version with exit code 2 matching OpenJDK javac."
+
+[[case]]
+id = "TOOL.JAVAC.MISSING_RETURN_ERROR"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/MissingReturn.java"]
+expect = "Rejects a non-void method missing a return statement with a non-zero exit code."
+
+[[case]]
+id = "TOOL.JAVAC.FINAL_CLASS_EXTEND_ERROR"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/ExtendFinal.java"]
+expect = "Rejects subclassing a final class (java.lang.String) with a non-zero exit code."
+
+[[case]]
+id = "TOOL.JAVAC.SOURCE8_VAR_GATE_ERROR"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-source", "8", "-target", "8", "-d", "{work_dir}", "{source_dir}/Source8Var.java"]
+expect = "Rejects Java 10+ local var declarations when targeting -source 8 -target 8."
+
+[[case]]
+id = "TOOL.JAVAC.VERSION_FLAG"
+spec = ["javac"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-version"]
+expect = "Prints compiler version information and exits with status 0."

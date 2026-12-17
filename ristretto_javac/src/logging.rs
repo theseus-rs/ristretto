@@ -1,11 +1,10 @@
-use ristretto_vm::{Error::InternalError, Result};
 use std::io::IsTerminal;
 use tracing_subscriber::filter::{Directive, EnvFilter};
 use tracing_subscriber::fmt;
 
 const LOG_ENV_VAR: &str = "RISTRETTO_LOG";
 
-pub(crate) fn initialize() -> Result<()> {
+pub(crate) fn initialize() -> Result<(), String> {
     if std::env::var_os(LOG_ENV_VAR).is_none() {
         return Ok(());
     }
@@ -21,7 +20,7 @@ pub(crate) fn initialize() -> Result<()> {
         .compact();
     let cranelift_directive = "cranelift=warn"
         .parse::<Directive>()
-        .map_err(|error| InternalError(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
     let filter = EnvFilter::from_env(LOG_ENV_VAR).add_directive(cranelift_directive);
     fmt()
         .with_env_filter(filter)

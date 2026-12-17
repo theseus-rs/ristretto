@@ -7,7 +7,8 @@ use crate::attributes::ArrayType;
 use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::handlers::test_utils::MockContext;
 use crate::verifiers::bytecode::type_system::VerificationType;
-use crate::{CONSTRUCTOR_NAME, JavaStr, JavaString};
+use crate::{CONSTRUCTOR_NAME, JavaStr};
+use std::sync::Arc;
 
 #[test]
 fn test_handle_invoke_static_no_args_void_return() {
@@ -86,9 +87,7 @@ fn test_handle_invoke_virtual_success() {
 fn test_handle_invoke_constructor_name_fails() {
     let ctx = MockContext::STRICT;
     let mut frame = Frame::new(5, 10);
-    frame
-        .push(VerificationType::Object(JavaString::from("other/Class")))
-        .unwrap();
+    frame.push(VerificationType::object("other/Class")).unwrap();
 
     let result = handle_invoke(
         &mut frame,
@@ -123,9 +122,7 @@ fn test_handle_invoke_wrong_arg_type_fails() {
 fn test_handle_invoke_wrong_objectref_type_fails() {
     let ctx = MockContext::STRICT;
     let mut frame = Frame::new(5, 10);
-    frame
-        .push(VerificationType::Object(JavaString::from("other/Class")))
-        .unwrap();
+    frame.push(VerificationType::object("other/Class")).unwrap();
 
     let result = handle_invoke(
         &mut frame,
@@ -314,9 +311,7 @@ fn test_handle_invokespecial_wrong_arg_type_fails() {
 fn test_handle_invokespecial_non_constructor_wrong_objectref_fails() {
     let ctx = MockContext::STRICT;
     let mut frame = Frame::new(5, 10);
-    frame
-        .push(VerificationType::Object(JavaString::from("other/Class")))
-        .unwrap();
+    frame.push(VerificationType::object("other/Class")).unwrap();
 
     let result = handle_invokespecial(
         &mut frame,
@@ -439,7 +434,7 @@ fn test_handle_newarray_float() {
     handle_newarray(&mut frame, &ArrayType::Float).unwrap();
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Float))
+        VerificationType::Array(Arc::new(VerificationType::Float))
     );
 }
 
@@ -451,7 +446,7 @@ fn test_handle_newarray_double() {
     handle_newarray(&mut frame, &ArrayType::Double).unwrap();
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Double))
+        VerificationType::Array(Arc::new(VerificationType::Double))
     );
 }
 
@@ -464,7 +459,7 @@ fn test_handle_anewarray_nested_array() {
 
     assert_eq!(
         *frame.peek().unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Array(Box::new(
+        VerificationType::Array(Arc::new(VerificationType::Array(Arc::new(
             VerificationType::Integer,
         ))))
     );
@@ -474,9 +469,7 @@ fn test_handle_anewarray_nested_array() {
 fn test_handle_arraylength_legacy_array_representation() {
     let mut frame = Frame::new(5, 10);
     // Legacy representation: Object with name starting with '['
-    frame
-        .push(VerificationType::Object(JavaString::from("[I")))
-        .unwrap();
+    frame.push(VerificationType::object("[I")).unwrap();
 
     handle_arraylength(&mut frame).unwrap();
     assert_eq!(*frame.peek().unwrap(), VerificationType::Integer);
@@ -568,7 +561,7 @@ fn test_category2_fields_invokes_and_array_checkcast() {
     handle_checkcast(&mut cast, &JavaStr::cow_from_str("[I")).unwrap();
     assert_eq!(
         *cast.peek().unwrap(),
-        VerificationType::Array(Box::new(VerificationType::Integer))
+        VerificationType::Array(Arc::new(VerificationType::Integer))
     );
 }
 
@@ -578,7 +571,7 @@ fn test_reference_assignability_failures() {
 
     let mut getfield = Frame::new(5, 10);
     getfield
-        .push(VerificationType::Object(JavaString::from("OtherClass")))
+        .push(VerificationType::object("OtherClass"))
         .unwrap();
     assert!(
         handle_getfield(
@@ -592,7 +585,7 @@ fn test_reference_assignability_failures() {
 
     let mut putfield = Frame::new(5, 10);
     putfield
-        .push(VerificationType::Object(JavaString::from("OtherClass")))
+        .push(VerificationType::object("OtherClass"))
         .unwrap();
     putfield.push(VerificationType::Integer).unwrap();
     assert!(
@@ -606,9 +599,7 @@ fn test_reference_assignability_failures() {
     );
 
     let mut invoke = Frame::new(5, 10);
-    invoke
-        .push(VerificationType::Object(JavaString::from("OtherClass")))
-        .unwrap();
+    invoke.push(VerificationType::object("OtherClass")).unwrap();
     assert!(
         handle_invoke(
             &mut invoke,
@@ -679,11 +670,7 @@ fn test_invoke_array_clone_uses_array_receiver_type() {
             .is_ok()
         );
         let mut frame = Frame::new(0, 1);
-        frame
-            .push(VerificationType::Object(JavaString::from(
-                "java/lang/Object",
-            )))
-            .unwrap();
+        frame.push(VerificationType::java_lang_object()).unwrap();
         assert!(
             handle_invoke(
                 &mut frame,

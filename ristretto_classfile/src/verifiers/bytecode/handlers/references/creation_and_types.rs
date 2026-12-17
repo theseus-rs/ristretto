@@ -1,9 +1,11 @@
-use super::parse_type_descriptor;
+use std::sync::Arc;
+
+use super::parse_type_descriptor_with;
+use crate::JavaStr;
 use crate::attributes::ArrayType;
 use crate::verifiers::bytecode::frame::Frame;
-use crate::verifiers::bytecode::type_system::VerificationType;
+use crate::verifiers::bytecode::type_system::{ClassName, VerificationType};
 use crate::verifiers::error::{Result, VerifyError};
-use crate::{JavaStr, JavaString};
 
 /// Handles `new` - create new object.
 ///
@@ -69,7 +71,7 @@ pub fn handle_newarray(frame: &mut Frame, atype: &ArrayType) -> Result<()> {
         ArrayType::Double => VerificationType::Double,
     };
 
-    frame.push(VerificationType::Array(Box::new(component)))
+    frame.push(VerificationType::primitive_array(component))
 }
 
 /// Handles `anewarray` - create new reference array.
@@ -84,6 +86,15 @@ pub fn handle_newarray(frame: &mut Frame, atype: &ArrayType) -> Result<()> {
 ///
 /// - [JVMS §6.5.anewarray](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.anewarray)
 pub fn handle_anewarray(frame: &mut Frame, class_name: &JavaStr) -> Result<()> {
+    handle_anewarray_with(frame, class_name, &mut ClassName::from_java_str)
+}
+
+/// Handles `anewarray` using `intern` to cache component class names.
+pub(crate) fn handle_anewarray_with<'a>(
+    frame: &mut Frame,
+    class_name: &'a JavaStr,
+    intern: &mut impl FnMut(&'a JavaStr) -> ClassName,
+) -> Result<()> {
     if class_name
         .as_bytes()
         .iter()
@@ -106,12 +117,12 @@ pub fn handle_anewarray(frame: &mut Frame, class_name: &JavaStr) -> Result<()> {
     // The component type is the referenced class
     let component = if class_name.as_bytes().starts_with(b"[") {
         // Creating an array of arrays
-        parse_type_descriptor(class_name)?
+        parse_type_descriptor_with(class_name, intern)?
     } else {
-        VerificationType::Object(JavaString::from(class_name))
+        VerificationType::Object(intern(class_name))
     };
 
-    frame.push(VerificationType::Array(Box::new(component)))
+    frame.push(VerificationType::Array(Arc::new(component)))
 }
 
 /// Handles `multianewarray` - create new multidimensional array.
@@ -129,6 +140,16 @@ pub fn handle_multianewarray(
     frame: &mut Frame,
     class_name: &JavaStr,
     dimensions: u8,
+) -> Result<()> {
+    handle_multianewarray_with(frame, class_name, dimensions, &mut ClassName::from_java_str)
+}
+
+/// Handles `multianewarray` using `intern` to cache element class names.
+pub(crate) fn handle_multianewarray_with<'a>(
+    frame: &mut Frame,
+    class_name: &'a JavaStr,
+    dimensions: u8,
+    intern: &mut impl FnMut(&'a JavaStr) -> ClassName,
 ) -> Result<()> {
     if dimensions == 0
         || usize::from(dimensions)
@@ -154,7 +175,7 @@ pub fn handle_multianewarray(
     }
 
     // Parse the array type
-    let array_type = parse_type_descriptor(class_name)?;
+    let array_type = parse_type_descriptor_with(class_name, intern)?;
     frame.push(array_type)
 }
 
@@ -170,6 +191,15 @@ pub fn handle_multianewarray(
 ///
 /// - [JVMS §6.5.checkcast](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.checkcast)
 pub fn handle_checkcast(frame: &mut Frame, class_name: &JavaStr) -> Result<()> {
+    handle_checkcast_with(frame, class_name, &mut ClassName::from_java_str)
+}
+
+/// Handles `checkcast` using `intern` to cache target class names.
+pub(crate) fn handle_checkcast_with<'a>(
+    frame: &mut Frame,
+    class_name: &'a JavaStr,
+    intern: &mut impl FnMut(&'a JavaStr) -> ClassName,
+) -> Result<()> {
     let objectref = frame.pop()?;
 
     // Must be a reference type
@@ -181,9 +211,9 @@ pub fn handle_checkcast(frame: &mut Frame, class_name: &JavaStr) -> Result<()> {
 
     // Push the cast type (the reference is now known to be this type or null)
     let cast_type = if class_name.as_bytes().starts_with(b"[") {
-        parse_type_descriptor(class_name)?
+        parse_type_descriptor_with(class_name, intern)?
     } else {
-        VerificationType::Object(JavaString::from(class_name))
+        VerificationType::Object(intern(class_name))
     };
 
     frame.push(cast_type)

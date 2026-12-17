@@ -1,16 +1,25 @@
-use crate::{CompiledClasses, Error, JavaSource, Result};
+#[cfg(feature = "openjdk")]
+use crate::CompiledClasses;
+use crate::{Error, JavaSource, Result};
+#[cfg(feature = "openjdk")]
 use ristretto_classfile::ClassFile;
+#[cfg(feature = "openjdk")]
 use ristretto_vm::{Class, Error as VmError, VM, Value};
+#[cfg(feature = "openjdk")]
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+#[cfg(feature = "openjdk")]
 use std::sync::Arc;
 
+#[cfg(feature = "openjdk")]
 pub(crate) const BRIDGE_CLASS: &str = "org.ristretto.compiler.CompilerBridge";
+#[cfg(feature = "openjdk")]
 pub(crate) const BRIDGE_COMPILE_METHOD: &str = concat!(
     "compile([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)",
     "[Ljava/lang/Object;"
 );
 
+#[cfg(feature = "openjdk")]
 const BRIDGE_CLASSES: &[&[u8]] = &[
     include_bytes!("bridge/classes/org/ristretto/compiler/CompilerBridge.class"),
     include_bytes!("bridge/classes/org/ristretto/compiler/CompilerBridge$MemoryFileManager.class"),
@@ -32,13 +41,14 @@ where
 
     if options.iter().any(|option| {
         let option = option.as_ref();
-        option == "-d" || option == "-s" || option == "-h"
+        option == "-d" || option == "-s" || option == "-h" || option == "-Xstdout"
     }) {
         return Err(Error::InvalidArguments);
     }
     Ok(())
 }
 
+#[cfg(feature = "openjdk")]
 pub(crate) fn parse_bridge_result(result: &Value) -> Result<CompiledClasses> {
     let (_, values) = result.as_class_vec_ref().map_err(VmError::from)?;
     let Some(status) = values.first() else {
@@ -72,6 +82,7 @@ pub(crate) fn parse_bridge_result(result: &Value) -> Result<CompiledClasses> {
     Ok(CompiledClasses(classes))
 }
 
+#[cfg(feature = "openjdk")]
 pub(crate) async fn register_bridge_classes(vm: &Arc<VM>) -> ristretto_vm::Result<()> {
     let class_loader_lock = vm.class_loader();
     let class_loader = class_loader_lock.read().await;
@@ -88,6 +99,7 @@ pub(crate) async fn register_bridge_classes(vm: &Arc<VM>) -> ristretto_vm::Resul
 mod tests {
     use super::*;
 
+    #[cfg(feature = "openjdk")]
     #[test]
     fn embedded_bridge_classes_are_valid() {
         for bytecode in BRIDGE_CLASSES {
@@ -106,7 +118,7 @@ mod tests {
     fn validate_memory_output_options() {
         let sources = [JavaSource::new("Test", "class Test {}")];
         assert!(validate_memory_arguments(&sources, &[] as &[&str]).is_ok());
-        for option in ["-d", "-s", "-h"] {
+        for option in ["-d", "-s", "-h", "-Xstdout"] {
             let result = validate_memory_arguments(&sources, &[option]);
             assert!(matches!(result, Err(Error::InvalidArguments)));
         }

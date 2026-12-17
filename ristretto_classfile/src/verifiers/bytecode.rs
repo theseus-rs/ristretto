@@ -81,7 +81,11 @@ pub(crate) mod verifier;
 // Re-export main entry points
 pub use cache::VerificationCache;
 pub use config::{FallbackStrategy, VerifierConfig, VerifierFlags, VerifyMode};
-pub use stackmap::{compute_stack_map, compute_stack_maps};
+pub use stackmap::{
+    StackMapOptions, compute_stack_map, compute_stack_map_with_options, compute_stack_maps,
+    compute_stack_maps_for_methods, compute_stack_maps_for_methods_with_options,
+    compute_stack_maps_with_options,
+};
 pub use unified::{
     ErrorClass, VerificationPath, VerificationResult, verify_class, verify_class_cached,
     verify_method, verify_method_cached,

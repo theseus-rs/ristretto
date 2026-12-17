@@ -6,7 +6,7 @@ use crate::verifiers::bytecode::config::VerifierConfig;
 use crate::verifiers::bytecode::control_flow::CodeInfo;
 use crate::verifiers::bytecode::frame::Frame;
 use crate::verifiers::bytecode::inference::InferenceVerifier;
-use crate::verifiers::bytecode::type_system::VerificationType;
+use crate::verifiers::bytecode::type_system::{ClassName, VerificationType};
 use crate::verifiers::context::VerificationContext;
 use crate::verifiers::error::{Result, VerifyError};
 use crate::verifiers::format;
@@ -21,14 +21,44 @@ use std::ops::Range;
 /// appended across rebuilds.
 const CLASS_PREFIX_LIMIT: u16 = 128;
 
+/// Configuration options controlling `StackMapTable` generation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StackMapOptions {
+    /// When `true`, runs backward local-slot liveness analysis and prunes dead non-parameter
+    /// local slots at branch and exception-handler targets so emitted frames use compact
+    /// `SameFrame`/`ChopFrame` deltas instead of retaining stale block-scoped locals.
+    ///
+    /// When `false` (the default), all inferred local variable types are retained verbatim.
+    pub prune_dead_locals: bool,
+}
+
+impl StackMapOptions {
+    /// Creates default generation options with dead-local pruning disabled.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            prune_dead_locals: false,
+        }
+    }
+
+    /// Enables or disables dead non-parameter local pruning during frame generation.
+    #[must_use]
+    pub const fn with_prune_dead_locals(mut self, prune_dead_locals: bool) -> Self {
+        self.prune_dead_locals = prune_dead_locals;
+        self
+    }
+}
+
 /// Rebuilds the `StackMapTable` for the method at `method_index` after editing its bytecode.
 ///
-/// Infers frames from the method's `Code`, ignoring any existing stack map. The
-/// new table replaces the old one or is added if absent. If no explicit frames
-/// are needed, the table is removed. This includes raw tables retained when
-/// upgrading a pre-Java 6 class. Native and abstract methods without code
-/// are left unchanged. The caller must supply valid `max_stack` and `max_locals`.
-/// Offsets in retained `Code` attributes must already match the edited bytecode.
+/// Infers frames from the method's `Code`, ignoring any existing stack map. All inferred local
+/// variable types are retained verbatim (without dead-local pruning); use
+/// [`compute_stack_map_with_options`] to control dead-local pruning explicitly. The new table
+/// replaces the old one or is added if absent. If no explicit frames are needed, the table is
+/// removed. This includes raw tables retained when upgrading a pre-Java 6 class. Native and
+/// abstract methods without code are left unchanged. The caller must supply valid `max_stack`
+/// and `max_locals`. Offsets in retained `Code` attributes must already match the edited
+/// bytecode.
 ///
 /// To rebuild tables for every method in a class while sharing a single constant-pool
 /// lookup index, prefer [`compute_stack_maps`].
@@ -64,6 +94,24 @@ pub fn compute_stack_map<C: VerificationContext>(
     method_index: usize,
     context: &C,
 ) -> Result<()> {
+    compute_stack_map_with_options(class_file, method_index, context, StackMapOptions::new())
+}
+
+/// Rebuilds the `StackMapTable` for the method at `method_index` using the given [`StackMapOptions`].
+///
+/// Behaves identically to [`compute_stack_map`], except dead non-parameter local pruning is
+/// controlled by `options.prune_dead_locals`.
+///
+/// # Errors
+///
+/// Returns an error for an invalid method index or format, legacy `jsr`/`ret` subroutines, failed
+/// inference, or a table that cannot be encoded in the target class file; see [`compute_stack_map`].
+pub fn compute_stack_map_with_options<C: VerificationContext>(
+    class_file: &mut ClassFile<'_>,
+    method_index: usize,
+    context: &C,
+    options: StackMapOptions,
+) -> Result<()> {
     let method = class_file.methods.get(method_index).ok_or_else(|| {
         VerifyError::ClassFormatError(format!(
             "Method index {method_index} out of bounds (len {})",
@@ -76,7 +124,7 @@ pub fn compute_stack_map<C: VerificationContext>(
     let Some(info) = info else {
         return Ok(());
     };
-    let table = encoder.generate(class_file, method, info, context)?;
+    let table = encoder.generate(class_file, method, info, context, options.prune_dead_locals)?;
     let pending = encoder.pending;
 
     // Inference borrows the class. Reborrow the method only after generation succeeds.
@@ -89,10 +137,12 @@ pub fn compute_stack_map<C: VerificationContext>(
 
 /// Rebuilds the `StackMapTable` for every method in `class_file`.
 ///
-/// Equivalent to calling [`compute_stack_map`] for each method, except that all
-/// methods share one constant-pool lookup index (matching `javac`-like whole-class
-/// compilation) and updates are committed atomically: if any method fails,
-/// `class_file` is left unchanged.
+/// Equivalent to calling [`compute_stack_map`] for each method (retaining all inferred local
+/// variable types verbatim without dead-local pruning), except that all methods share one
+/// constant-pool lookup index (matching `javac`-like whole-class compilation) and updates are
+/// committed atomically: if any method fails, `class_file` is left unchanged.
+///
+/// To control dead-local pruning explicitly, use [`compute_stack_maps_with_options`].
 ///
 /// # Examples
 ///
@@ -114,13 +164,119 @@ pub fn compute_stack_maps<C: VerificationContext>(
     class_file: &mut ClassFile<'_>,
     context: &C,
 ) -> Result<()> {
+    compute_stack_maps_with_options(class_file, context, StackMapOptions::new())
+}
+
+/// Rebuilds the `StackMapTable` for every method in `class_file` using the given
+/// [`StackMapOptions`].
+///
+/// Behaves identically to [`compute_stack_maps`], except dead non-parameter local pruning is
+/// controlled by `options.prune_dead_locals`.
+///
+/// # Errors
+///
+/// Returns the first error encountered for any method; see [`compute_stack_map`].
+pub fn compute_stack_maps_with_options<C: VerificationContext>(
+    class_file: &mut ClassFile<'_>,
+    context: &C,
+    options: StackMapOptions,
+) -> Result<()> {
     let mut encoder = StackMapEncoder::new(class_file)?;
     let mut updates = Vec::with_capacity(class_file.methods.len());
     for (method_index, method) in class_file.methods.iter().enumerate() {
         let Some(info) = format::verify_method_with_code_info(class_file, method)? else {
             continue;
         };
-        let table = encoder.generate(class_file, method, info, context)?;
+        let table =
+            encoder.generate(class_file, method, info, context, options.prune_dead_locals)?;
+        updates.push((method_index, table));
+    }
+    let pending = encoder.pending;
+
+    for (method_index, table) in updates {
+        apply_table(class_file, method_index, table);
+    }
+    for constant in pending {
+        class_file.constant_pool.push(constant);
+    }
+    Ok(())
+}
+
+/// Rebuilds the `StackMapTable` for only the specified `method_indices` in `class_file`, sharing
+/// a single constant-pool lookup index across all selected methods while leaving unselected
+/// methods untouched.
+///
+/// Unlike [`compute_stack_map`] and [`compute_stack_maps`], this function enables dead
+/// non-parameter local pruning (`StackMapOptions::new().with_prune_dead_locals(true)`) so
+/// compiler-emitted bytecode with block-scoped temporaries encodes compact
+/// `SameFrame`/`ChopFrame` deltas instead of retaining stale locals. Use
+/// [`compute_stack_maps_for_methods_with_options`] to choose whether dead locals are pruned.
+///
+/// Duplicate indices in `method_indices` are processed only once (in first-seen order).
+/// Updates are committed atomically: if any selected method fails, `class_file` is left unchanged.
+///
+/// # Errors
+///
+/// Returns an error if any index is out of bounds or any selected method fails verification or
+/// stack-map generation; see [`compute_stack_map`].
+pub fn compute_stack_maps_for_methods<C: VerificationContext>(
+    class_file: &mut ClassFile<'_>,
+    method_indices: &[usize],
+    context: &C,
+) -> Result<()> {
+    compute_stack_maps_for_methods_with_options(
+        class_file,
+        method_indices,
+        context,
+        StackMapOptions::new().with_prune_dead_locals(true),
+    )
+}
+
+/// Rebuilds the `StackMapTable` for only the specified `method_indices` using `options`.
+///
+/// Shares a single constant-pool lookup index across all selected methods while leaving unselected
+/// methods untouched. Duplicate indices in `method_indices` are processed only once (in first-seen
+/// order). Updates are committed atomically: if any selected method fails, `class_file` is left
+/// unchanged.
+///
+/// # Errors
+///
+/// Returns an error if any index is out of bounds or any selected method fails verification or
+/// stack-map generation; see [`compute_stack_map`].
+pub fn compute_stack_maps_for_methods_with_options<C: VerificationContext>(
+    class_file: &mut ClassFile<'_>,
+    method_indices: &[usize],
+    context: &C,
+    options: StackMapOptions,
+) -> Result<()> {
+    if method_indices.is_empty() {
+        return Ok(());
+    }
+    let method_count = class_file.methods.len();
+    let mut seen = if method_indices.len() > 1 {
+        vec![false; method_count]
+    } else {
+        Vec::new()
+    };
+    let mut encoder = StackMapEncoder::new(class_file)?;
+    let mut updates = Vec::with_capacity(method_indices.len().min(method_count));
+    for &method_index in method_indices {
+        let method = class_file.methods.get(method_index).ok_or_else(|| {
+            VerifyError::ClassFormatError(format!(
+                "Method index {method_index} out of bounds (len {method_count})"
+            ))
+        })?;
+        if let Some(visited) = seen.get_mut(method_index) {
+            if *visited {
+                continue;
+            }
+            *visited = true;
+        }
+        let Some(info) = format::verify_method_with_code_info(class_file, method)? else {
+            continue;
+        };
+        let table =
+            encoder.generate(class_file, method, info, context, options.prune_dead_locals)?;
         updates.push((method_index, table));
     }
     let pending = encoder.pending;
@@ -225,6 +381,7 @@ struct StackMapEncoder<'a> {
     table_name: Option<u16>,
     classes: AHashMap<Cow<'a, JavaStr>, u16>,
     utf8s: AHashMap<&'a [u8], u16>,
+    name_cache: AHashMap<&'a JavaStr, ClassName>,
     pending: Vec<Constant<'static>>,
 }
 
@@ -242,16 +399,18 @@ impl<'a> StackMapEncoder<'a> {
             table_name: None,
             classes: AHashMap::default(),
             utf8s: AHashMap::default(),
+            name_cache: AHashMap::default(),
             pending: Vec::new(),
         })
     }
 
     fn generate<C: VerificationContext>(
         &mut self,
-        class_file: &ClassFile<'_>,
+        class_file: &'a ClassFile<'a>,
         method: &Method,
         info: CodeInfo,
         context: &C,
+        prune_dead_locals: bool,
     ) -> Result<Option<Attribute>> {
         let Some((body, attributes)) = method.attributes.iter().find_map(|attr| match attr {
             Attribute::Code { attributes, .. } => Some((attr, attributes)),
@@ -267,9 +426,23 @@ impl<'a> StackMapEncoder<'a> {
         format::verify_code_metadata(class_file, body, &info, false)?;
         verify_retained_code_attributes(class_file, method, attributes, info.code_length())?;
         let config = VerifierConfig::default();
-        let mut verifier =
-            InferenceVerifier::with_code_info(class_file, method, context, &config, Some(info))?;
-        let Some((initial, entries)) = verifier.infer_stack_map_frames()? else {
+        let name_cache = std::mem::take(&mut self.name_cache);
+        let mut verifier = InferenceVerifier::with_code_info_and_cache(
+            class_file,
+            method,
+            context,
+            &config,
+            Some(info),
+            name_cache,
+        )?;
+        let inferred_res = if prune_dead_locals {
+            verifier.infer_stack_map_frames_pruned()
+        } else {
+            verifier.infer_stack_map_frames()
+        };
+        self.name_cache = verifier.into_name_cache();
+        let inferred = inferred_res?;
+        let Some((initial, entries)) = inferred else {
             validate_install_capacity(
                 attributes,
                 false,
@@ -1902,5 +2075,277 @@ mod tests {
         ] {
             assert!(encoder.encode_type(&ty).is_err());
         }
+    }
+
+    #[test]
+    fn compute_stack_maps_for_methods_updates_only_selected_methods() {
+        let mut class = without_table("()V", vec![Return]);
+        let pool = &mut class.constant_pool;
+        let code_name = pool.add_utf8("Code").unwrap();
+        let m2_name = pool.add_utf8("branchy").unwrap();
+        let m2_desc = pool.add_utf8("(I)I").unwrap();
+        class.methods.push(Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: m2_name,
+            descriptor_index: m2_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 2,
+                code: vec![
+                    Instruction::Iload_0,
+                    Ifeq(5),
+                    Iconst_0,
+                    Instruction::Ireturn,
+                    Iconst_0,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        });
+
+        compute_stack_maps_for_methods(&mut class, &[1], &CONTEXT).unwrap();
+        assert!(
+            !method_code(&mut class.methods[0])
+                .attributes
+                .iter()
+                .any(|a| matches!(a, Attribute::StackMapTable { .. }))
+        );
+        assert!(
+            method_code(&mut class.methods[1])
+                .attributes
+                .iter()
+                .any(|a| matches!(a, Attribute::StackMapTable { .. }))
+        );
+        verify_class(&class, &CONTEXT, &VerifierConfig::default()).unwrap();
+    }
+
+    #[test]
+    fn compute_stack_maps_for_methods_prunes_dead_non_parameter_locals() {
+        // Store a temporary in slot 1 (non-parameter) that is never read after the branch;
+        // pruning collapses the target frame to SameFrame instead of AppendFrame([Integer]).
+        let mut class = without_table(
+            "(I)I",
+            vec![
+                Instruction::Iconst_1,
+                Istore_1,
+                Instruction::Iload_0,
+                Ifeq(5),
+                Iconst_0,
+                Instruction::Ireturn,
+                Instruction::Iconst_1,
+                Instruction::Ireturn,
+            ],
+        );
+        compute_stack_maps_for_methods(&mut class, &[0], &CONTEXT).unwrap();
+        let frames = method_code(&mut class.methods[0])
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::StackMapTable { frames, .. } => Some(frames.clone()),
+                _ => None,
+            })
+            .expect("StackMapTable should be emitted");
+        assert_eq!(frames, vec![StackFrame::SameFrame { frame_type: 8 }]);
+        verify_class(&class, &CONTEXT, &VerifierConfig::default()).unwrap();
+    }
+
+    #[test]
+    fn compute_stack_maps_for_methods_avoids_full_frame_ping_pong_on_early_return() {
+        // Initialize 4 non-parameter locals (slots 1..=4), branch over an early `return` target
+        // to a continuation that still reads all 4 locals. Preserving matching trailing locals at
+        // the early-return target avoids chopping >3 locals (FullFrame) and immediately
+        // re-appending >3 locals (FullFrame) at the continuation.
+        let mut class = without_table(
+            "(I)I",
+            vec![
+                Instruction::Iconst_1,
+                Istore_1,
+                Instruction::Iconst_2,
+                Instruction::Istore_2,
+                Instruction::Iconst_3,
+                Instruction::Istore_3,
+                Instruction::Iconst_4,
+                Instruction::Istore(4),
+                Instruction::Iload_0,
+                Ifeq(7),
+                Instruction::Iload_0,
+                Instruction::Ifgt(5),
+                // Early return target: none of slots 1..=4 are read here.
+                Iconst_0,
+                Instruction::Ireturn,
+                // Continuation target: all 4 locals are live again.
+                Instruction::Iload_1,
+                Instruction::Iload_2,
+                Instruction::Iadd,
+                Instruction::Iload_3,
+                Instruction::Iadd,
+                Instruction::Iload(4),
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        );
+        compute_stack_maps_for_methods(&mut class, &[0], &CONTEXT).unwrap();
+        let frames = method_code(&mut class.methods[0])
+            .attributes
+            .iter()
+            .find_map(|a| match a {
+                Attribute::StackMapTable { frames, .. } => Some(frames.clone()),
+                _ => None,
+            })
+            .expect("StackMapTable should be emitted");
+        assert!(
+            frames
+                .iter()
+                .filter(|f| matches!(f, StackFrame::FullFrame { .. }))
+                .count()
+                <= 1,
+            "expected at most 1 initial FullFrame (no FullFrame ping-pong), got: {frames:?}"
+        );
+        verify_class(&class, &CONTEXT, &VerifierConfig::default()).unwrap();
+    }
+
+    #[test]
+    fn compute_stack_maps_for_methods_deduplicates_method_indices() {
+        let mut class = without_table(
+            "(I)I",
+            vec![
+                Instruction::Iload_0,
+                Ifeq(5),
+                Iconst_0,
+                Instruction::Ireturn,
+                Instruction::Iconst_1,
+                Instruction::Ireturn,
+            ],
+        );
+        let mut second = class.methods[0].clone();
+        second.name_index = class.constant_pool.add_utf8("second").unwrap();
+        class.methods.push(second);
+
+        let before = class.clone();
+        assert!(matches!(
+            compute_stack_maps_for_methods(&mut class, &[0, 0, 99], &CONTEXT),
+            Err(VerifyError::ClassFormatError(_))
+        ));
+        assert_eq!(class, before);
+
+        CODE_INFO_BUILDS.set(0);
+        compute_stack_maps_for_methods(&mut class, &[0, 0], &CONTEXT).unwrap();
+        assert_eq!(CODE_INFO_BUILDS.get(), 1);
+        assert!(
+            method_code(&mut class.methods[0])
+                .attributes
+                .iter()
+                .any(|a| matches!(a, Attribute::StackMapTable { .. }))
+        );
+        assert!(
+            !method_code(&mut class.methods[1])
+                .attributes
+                .iter()
+                .any(|a| matches!(a, Attribute::StackMapTable { .. }))
+        );
+
+        CODE_INFO_BUILDS.set(0);
+        compute_stack_maps_for_methods(&mut class, &[1, 0, 1, 0], &CONTEXT).unwrap();
+        assert_eq!(CODE_INFO_BUILDS.get(), 2);
+        let first_attributes = method_code(&mut class.methods[0]).attributes.clone();
+        assert_eq!(
+            first_attributes,
+            *method_code(&mut class.methods[1]).attributes
+        );
+        verify_class(&class, &CONTEXT, &VerifierConfig::strict()).unwrap();
+    }
+
+    #[test]
+    fn stack_map_options_control_dead_local_pruning_consistently() {
+        let template = without_table(
+            "(I)I",
+            vec![
+                Instruction::Iconst_1,
+                Istore_1,
+                Instruction::Iload_0,
+                Ifeq(5),
+                Iconst_0,
+                Instruction::Ireturn,
+                Instruction::Iconst_1,
+                Instruction::Ireturn,
+            ],
+        );
+        let unpruned_expected = vec![StackFrame::AppendFrame {
+            frame_type: 252,
+            offset_delta: 8,
+            locals: vec![EncodedType::Integer],
+        }];
+        let pruned_expected = vec![StackFrame::SameFrame { frame_type: 8 }];
+        let extract_frames = |class: &mut ClassFile<'_>| {
+            method_code(&mut class.methods[0])
+                .attributes
+                .iter()
+                .find_map(|a| match a {
+                    Attribute::StackMapTable { frames, .. } => Some(frames.clone()),
+                    _ => None,
+                })
+                .expect("StackMapTable should be emitted")
+        };
+
+        let mut single_default = template.clone();
+        compute_stack_map(&mut single_default, 0, &CONTEXT).unwrap();
+        assert_eq!(extract_frames(&mut single_default), unpruned_expected);
+        verify_class(&single_default, &CONTEXT, &VerifierConfig::strict()).unwrap();
+
+        let mut single_pruned = template.clone();
+        compute_stack_map_with_options(
+            &mut single_pruned,
+            0,
+            &CONTEXT,
+            StackMapOptions::new().with_prune_dead_locals(true),
+        )
+        .unwrap();
+        assert_eq!(extract_frames(&mut single_pruned), pruned_expected);
+        verify_class(&single_pruned, &CONTEXT, &VerifierConfig::strict()).unwrap();
+
+        let mut all_default = template.clone();
+        compute_stack_maps(&mut all_default, &CONTEXT).unwrap();
+        assert_eq!(extract_frames(&mut all_default), unpruned_expected);
+
+        let mut all_pruned = template.clone();
+        compute_stack_maps_with_options(
+            &mut all_pruned,
+            &CONTEXT,
+            StackMapOptions::new().with_prune_dead_locals(true),
+        )
+        .unwrap();
+        assert_eq!(extract_frames(&mut all_pruned), pruned_expected);
+
+        let mut selected_unpruned = template.clone();
+        compute_stack_maps_for_methods_with_options(
+            &mut selected_unpruned,
+            &[0],
+            &CONTEXT,
+            StackMapOptions::new(),
+        )
+        .unwrap();
+        assert_eq!(extract_frames(&mut selected_unpruned), unpruned_expected);
+        verify_class(&selected_unpruned, &CONTEXT, &VerifierConfig::strict()).unwrap();
+    }
+
+    #[test]
+    fn unreachable_trailing_code_reports_same_error_with_and_without_pruning() {
+        let template = without_table("()V", vec![Iconst_0, Istore_1, Goto(3), Return, Nop]);
+        let mut unpruned = template.clone();
+        let unpruned_err = compute_stack_map(&mut unpruned, 0, &CONTEXT).unwrap_err();
+        assert_eq!(unpruned, template);
+        assert!(
+            unpruned_err
+                .to_string()
+                .contains("unreachable code at offset 6"),
+            "{unpruned_err}"
+        );
+
+        let mut pruned = template.clone();
+        let pruned_err = compute_stack_maps_for_methods(&mut pruned, &[0], &CONTEXT).unwrap_err();
+        assert_eq!(pruned, template);
+        assert_eq!(pruned_err, unpruned_err);
     }
 }
