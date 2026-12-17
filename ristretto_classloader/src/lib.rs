@@ -66,6 +66,8 @@ pub mod module;
 mod object;
 mod reference;
 pub mod runtime;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod test_jar;
 #[cfg(not(target_family = "wasm"))]
 mod tls;
 mod value;

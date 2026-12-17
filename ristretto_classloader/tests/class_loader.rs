@@ -5,6 +5,10 @@
     reason = "integration tests use assertions in Result-returning test functions"
 )]
 
+#[cfg(feature = "url")]
+#[path = "../src/test_jar.rs"]
+mod test_jar;
+
 use ristretto_classloader::{ClassLoader, ClassPath, JavaStr, Result};
 use std::path::PathBuf;
 
@@ -39,14 +43,12 @@ async fn test_load_class_from_class_path_jar() -> Result<()> {
 #[cfg(feature = "url")]
 #[tokio::test]
 async fn test_load_class_from_class_path_url() -> Result<()> {
-    let class_path_url = "https//repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar";
+    let class_path_url = test_jar::serve_jar().await?;
     let class_path = ClassPath::from(&[class_path_url]);
     let class_loader = ClassLoader::new("url-test", class_path);
     let class = class_loader
-        .load(JavaStr::try_from_str(
-            "org.springframework.boot.SpringApplication",
-        )?)
+        .load(JavaStr::try_from_str("fixture.Remote")?)
         .await?;
-    assert_eq!("org/springframework/boot/SpringApplication", class.name());
+    assert_eq!("fixture/Remote", class.name());
     Ok(())
 }

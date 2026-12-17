@@ -323,6 +323,13 @@ pub fn glb_pair<H: TypeHierarchy + ?Sized>(h: &H, a: &Type, b: &Type) -> Type {
 /// with wildcards so capture variables never leak out of an expression scope.
 #[must_use]
 pub fn upward_project_captures(ty: &Type) -> Type {
+    // Project a capture whose declared bound refers back to itself
+    // (e.g. A extends Attribute<A>) to ? instead of expanding it repeatedly.
+    fn recursive_capture(tv: &crate::types::TypeVar) -> bool {
+        matches!(tv.upper_bound.as_ref(), Type::Class(upper)
+            if upper.args.iter().any(|a| matches!(a, TypeArg::Exact(Type::TypeVar(v)) if v == tv)))
+    }
+
     match ty {
         Type::TypeVar(tv) if tv.lower_bound.is_some() => upward_project_captures(&tv.upper_bound),
         Type::Array(elem) => Type::Array(Arc::new(upward_project_captures(elem))),
@@ -351,6 +358,8 @@ pub fn upward_project_captures(ty: &Type) -> Type {
                                 upper: None,
                                 lower: Some(Arc::new(upward_project_captures(lb))),
                             }
+                        } else if recursive_capture(tv) {
+                            TypeArg::unbounded()
                         } else {
                             let ub = upward_project_captures(&tv.upper_bound);
                             if ub.is_object() {

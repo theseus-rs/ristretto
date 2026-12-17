@@ -299,7 +299,7 @@ mod tests {
     #[cfg(feature = "url")]
     #[test]
     fn test_new_url() {
-        let url = "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar";
+        let url = "https://example.invalid/classes.jar";
         let class_path_entry = ClassPathEntry::new(url);
 
         assert!(matches!(class_path_entry, ClassPathEntry::Jar(_)));
@@ -309,28 +309,23 @@ mod tests {
     #[cfg(all(feature = "url", not(target_family = "wasm")))]
     #[tokio::test]
     async fn test_read_class_url() -> Result<()> {
-        let url = "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar";
-        let class_path_entry = ClassPathEntry::new(url);
-        let class_file = class_path_entry
-            .read_class("org/springframework/boot/SpringApplication")
-            .await?;
+        let url = crate::test_jar::serve_jar().await?;
+        let class_path_entry = ClassPathEntry::new(&url);
+        let class_file = class_path_entry.read_class("fixture/Remote").await?;
 
         assert!(matches!(class_path_entry, ClassPathEntry::Jar(_)));
-        assert_eq!(class_path_entry.name(), url);
-        assert_eq!(
-            "org/springframework/boot/SpringApplication",
-            class_file.class_name()?
-        );
+        assert_eq!(class_path_entry.name(), url.as_str());
+        assert_eq!("fixture/Remote", class_file.class_name()?);
         Ok(())
     }
 
     #[cfg(all(feature = "url", not(target_family = "wasm")))]
     #[tokio::test]
     async fn test_class_names_url() -> Result<()> {
-        let url = "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot/3.3.0/spring-boot-3.3.0.jar";
-        let class_path_entry = ClassPathEntry::new(url);
+        let url = crate::test_jar::serve_jar().await?;
+        let class_path_entry = ClassPathEntry::new(&url);
         let class_names = class_path_entry.class_names().await?;
-        assert!(class_names.contains(&"org/springframework/boot/SpringApplication".to_string()));
+        assert!(class_names.contains(&"fixture/Remote".to_string()));
         Ok(())
     }
 }

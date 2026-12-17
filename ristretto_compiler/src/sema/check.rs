@@ -767,6 +767,7 @@ impl BodyChecker<'_> {
                                     crate::sema::enter::validate_class_type_args(
                                         self.table,
                                         sym,
+                                        None,
                                         owner.as_ref(),
                                         targs.len(),
                                         &args,
@@ -841,6 +842,7 @@ impl BodyChecker<'_> {
                                     crate::sema::enter::validate_class_type_args(
                                         self.table,
                                         sym,
+                                        None,
                                         owner_ct.as_ref(),
                                         targs.len(),
                                         &args,
@@ -8562,7 +8564,9 @@ impl BodyChecker<'_> {
                 let ty = self.check_expr(a, None);
                 let reference_conditional = matches!(&self.arena.expr(stripped_a).kind,
                     ExprKind::Conditional { then_expr, else_expr, .. }
-                    if self.returns_method_variable(*then_expr) || self.returns_method_variable(*else_expr));
+                    if self.returns_method_variable(*then_expr) || self.returns_method_variable(*else_expr)
+                        || self.poly_inferred_exprs.contains(&strip_parens(self.arena, *then_expr))
+                        || self.poly_inferred_exprs.contains(&strip_parens(self.arena, *else_expr)));
                 if reference_conditional
                     || is_call
                         && (self.poly_inferred_exprs.contains(&stripped_a)
@@ -8837,7 +8841,13 @@ impl BodyChecker<'_> {
                                 accepts(self.sema.get_type(*then_expr))
                                     && accepts(self.sema.get_type(*else_expr))
                             }
-                            _ => accepts(spec_ty),
+                            // The standalone type of <T extends Base> T get() is Base.
+                            // A more specific target can still constrain T in this invocation.
+                            _ => {
+                                accepts(spec_ty)
+                                    || (self.returns_method_variable(arg)
+                                        && is_subtype(self.table, formal, spec_ty))
+                            }
                         };
                         if !spec_ty.is_error() && !compatible {
                             ok = false;
@@ -9168,49 +9178,50 @@ impl BodyChecker<'_> {
                         // (e.g. `thenCompose(r -> ...)` -> `CompletionStage<?>`, `docFinder.search(..., m -> ...)`
                         // -> `Result<?>`), replace unconstrained method type variables with `?` so inner
                         // generic calls aren't falsely locked to `Object`!
-                        let target_for_arg =
-                            if matches!(stripped_expr.kind, ExprKind::MethodCall(_))
-                                && !cur_unconstrained.is_empty()
-                                && let Some(ofp) = orig_fp
+                        let nested_poly = matches!(
+                            stripped_expr.kind,
+                            ExprKind::MethodCall(_) | ExprKind::Conditional { .. }
+                        );
+                        let target_for_arg = if nested_poly
+                            && !cur_unconstrained.is_empty()
+                            && let Some(ofp) = orig_fp
+                        {
+                            substitute_unconstrained_to_wildcards(
+                                ofp,
+                                &cur_subst,
+                                &cur_unconstrained,
+                            )
+                        } else if matches!(stripped_expr.kind, ExprKind::Lambda(_))
+                            && !cur_unconstrained.is_empty()
+                            && let Some(ofp) = orig_fp
+                        {
+                            // Keep SAM parameter types concrete (e.g. `BiConsumer<T, Consumer<R>>`
+                            // in `Stream.mapMulti`); only widen inference variables that do not
+                            // appear in SAM parameter types.
+                            let safe_open: AHashSet<Symbol> = if let Some(orig_ft) =
+                                self.table.resolve_functional_interface(ofp)
                             {
-                                substitute_unconstrained_to_wildcards(
-                                    ofp,
-                                    &cur_subst,
-                                    &cur_unconstrained,
-                                )
-                            } else if matches!(stripped_expr.kind, ExprKind::Lambda(_))
-                                && !cur_unconstrained.is_empty()
-                                && let Some(ofp) = orig_fp
-                            {
-                                // Keep SAM parameter types concrete (e.g. `BiConsumer<T, Consumer<R>>`
-                                // in `Stream.mapMulti`); only widen inference variables that do not
-                                // appear in SAM parameter types.
-                                let safe_open: AHashSet<Symbol> = if let Some(orig_ft) =
-                                    self.table.resolve_functional_interface(ofp)
-                                {
-                                    cur_unconstrained
-                                        .iter()
-                                        .copied()
-                                        .filter(|&v| {
-                                            !orig_ft
-                                                .sam_param_types
-                                                .iter()
-                                                .any(|sp| type_mentions_var(sp, v))
-                                        })
-                                        .collect()
-                                } else {
-                                    cur_unconstrained.clone()
-                                };
-                                if safe_open.is_empty() {
-                                    formal_for_arg.clone()
-                                } else {
-                                    substitute_unconstrained_to_wildcards(
-                                        ofp, &cur_subst, &safe_open,
-                                    )
-                                }
+                                cur_unconstrained
+                                    .iter()
+                                    .copied()
+                                    .filter(|&v| {
+                                        !orig_ft
+                                            .sam_param_types
+                                            .iter()
+                                            .any(|sp| type_mentions_var(sp, v))
+                                    })
+                                    .collect()
                             } else {
-                                formal_for_arg.clone()
+                                cur_unconstrained.clone()
                             };
+                            if safe_open.is_empty() {
+                                formal_for_arg.clone()
+                            } else {
+                                substitute_unconstrained_to_wildcards(ofp, &cur_subst, &safe_open)
+                            }
+                        } else {
+                            formal_for_arg.clone()
+                        };
                         let is_generic_lambda_arg =
                             matches!(stripped_expr.kind, ExprKind::Lambda(_))
                                 && !cand.symbol.type_params.is_empty()
@@ -9381,7 +9392,17 @@ impl BodyChecker<'_> {
                             ..
                         } = &stripped_expr.kind
                         {
-                            for id in [*then_expr, *else_expr] {
+                            // A target-dependent arm (e.g. Optional.empty()) supplies
+                            // no independent constraint when the other arm is concrete.
+                            let open = |id| {
+                                self.poly_inferred_exprs
+                                    .contains(&strip_parens(self.arena, id))
+                            };
+                            for (id, other) in [(*then_expr, *else_expr), (*else_expr, *then_expr)]
+                            {
+                                if open(id) && !open(other) {
+                                    continue;
+                                }
                                 poly_return_constraints
                                     .push((self.sema.get_type(id).boxed(), orig_fp.clone()));
                             }
@@ -10874,6 +10895,7 @@ impl BodyChecker<'_> {
                             crate::sema::enter::validate_class_type_args(
                                 self.table,
                                 ct.internal_name,
+                                None,
                                 ct.owner.as_deref(),
                                 targs.len(),
                                 &args,
@@ -11014,10 +11036,20 @@ impl BodyChecker<'_> {
             if cls.is_interface() {
                 let tp_names: smallvec::SmallVec<[Symbol; 4]> =
                     cls.type_params.iter().map(|tp| tp.name).collect();
+                // Anonymous interface diamond uses a synthetic constructor.
+                // Its bounds must refer to the same inference variables as its return type.
+                let mut type_params = cls.type_params.clone();
+                for bound in type_params.iter_mut().flat_map(|tp| &mut tp.bounds) {
+                    *bound = bound.tag_type_vars_scoped(
+                        &tp_names,
+                        Some(cls.internal_name),
+                        METHOD_TYPE_VAR_TAG,
+                    );
+                }
                 let sym = crate::sema::env::MethodSymbol {
                     owner: Symbol::OBJECT,
                     name: Symbol::INIT,
-                    type_params: cls.type_params.clone(),
+                    type_params,
                     params: Vec::new(),
                     param_names: Vec::new(),
                     return_type: Type::Void,
@@ -14441,51 +14473,40 @@ fn capture_args_for_formal(table: &SymbolTable, actual: &Type, orig_formal: &Typ
     {
         return actual.clone();
     }
-    let Some(proj) = project_supertype(table, ac, ofc.internal_name) else {
+    // Projection captures wildcards in the subtype. Capture once so inference
+    // and applicability see the same variable for e.g. List<?> as Collection<? extends E>.
+    if ac.internal_name != ofc.internal_name {
+        return if type_has_owner_var(orig_formal, METHOD_TYPE_VAR_TAG)
+            && is_erased_subtype(table, ac.internal_name, ofc.internal_name)
+        {
+            Type::Class(capture_conversion(table, ac))
+        } else {
+            actual.clone()
+        };
+    }
+    if ac.args.len() != ofc.args.len() {
         return actual.clone();
+    }
+    let needs_capture = |arg: &TypeArg, formal: &TypeArg| {
+        matches!(arg, TypeArg::Wildcard { .. })
+            && matches!(formal, TypeArg::Exact(Type::TypeVar(tv)) if tv.owner == METHOD_TYPE_VAR_TAG)
     };
-    if proj.args.len() != ofc.args.len() {
+    let pairs = ac.args.iter().zip(ofc.args.iter());
+    if !pairs.clone().any(|(a, f)| needs_capture(a, f)) {
         return actual.clone();
     }
-    let needs_capture = proj.args.iter().zip(ofc.args.iter()).any(|(pa, fa)| {
-        matches!(pa, TypeArg::Wildcard { .. })
-            && matches!(
-                fa,
-                TypeArg::Exact(Type::TypeVar(tv)) if tv.owner == METHOD_TYPE_VAR_TAG
-            )
-    });
-    if !needs_capture {
-        return actual.clone();
-    }
-    if ac.internal_name == ofc.internal_name && ac.args.len() == ofc.args.len() {
-        let captured = capture_conversion(table, ac);
-        let merged: Vec<TypeArg> = ac
-            .args
-            .iter()
-            .zip(captured.args.iter())
-            .zip(ofc.args.iter())
-            .map(|((orig_a, cap_a), fa)| {
-                if matches!(orig_a, TypeArg::Wildcard { .. })
-                    && matches!(
-                        fa,
-                        TypeArg::Exact(Type::TypeVar(tv)) if tv.owner == METHOD_TYPE_VAR_TAG
-                    )
-                {
-                    cap_a.clone()
-                } else {
-                    orig_a.clone()
-                }
-            })
-            .collect();
-        Type::Class(ClassType {
-            internal_name: ac.internal_name,
-            args: merged.into(),
-            is_raw: false,
-            owner: ac.owner.clone(),
+    let captured = capture_conversion(table, ac);
+    let args = pairs
+        .zip(&captured.args)
+        .map(|((a, f), cap)| {
+            if needs_capture(a, f) {
+                cap.clone()
+            } else {
+                a.clone()
+            }
         })
-    } else {
-        Type::Class(capture_conversion(table, ac))
-    }
+        .collect();
+    Type::Class(ClassType { args, ..ac.clone() })
 }
 
 fn substitute_unconstrained_to_wildcards(
@@ -15303,6 +15324,17 @@ fn is_checked_instanceof(table: &SymbolTable, src: &Type, target: &Type) -> bool
             };
             let mut fixed = AHashMap::new();
             collect_pattern_arguments(&proj, source, &mut fixed);
+            // A source type argument may itself be a type variable of the
+            // enclosing class, as in Base<T> instanceof Outer<T>.Inner<?>.
+            if dest.owner.is_some() {
+                for arg in &source.args {
+                    if let TypeArg::Exact(Type::TypeVar(tv)) = arg {
+                        fixed
+                            .entry((tv.owner, tv.name))
+                            .or_insert_with(|| arg.clone());
+                    }
+                }
+            }
             pattern_arguments_fixed(table, dest, &fixed)
         }
         (Type::Array(a), Type::Array(b)) => is_checked_instanceof(table, a, b),

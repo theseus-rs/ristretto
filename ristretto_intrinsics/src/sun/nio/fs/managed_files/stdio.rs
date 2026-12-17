@@ -955,8 +955,10 @@ pub(super) fn available<V: VM + ?Sized>(vm: &V, stream: StdioStream) -> std::io:
 
     #[cfg(target_os = "windows")]
     {
-        use std::io::Seek;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE};
+        use std::io::{IsTerminal, Seek};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE,
+        };
 
         if stream.is_redirected(vm) {
             return Ok(0);
@@ -968,7 +970,19 @@ pub(super) fn available<V: VM + ?Sized>(vm: &V, stream: StdioStream) -> std::io:
                 let remaining = len.saturating_sub(pos);
                 Ok(i32::try_from(remaining).unwrap_or(i32::MAX))
             }
-            FILE_TYPE_PIPE => Ok(windows_pipe_available(stream)),
+            FILE_TYPE_CHAR if stream == StdioStream::Stdin && std::io::stdin().is_terminal() => {
+                Ok(0)
+            }
+            FILE_TYPE_CHAR | FILE_TYPE_PIPE => {
+                // Before JDK 24 only a broken pipe counted as EOF. In particular,
+                // PeekNamedPipe on NUL failed with ERROR_INVALID_FUNCTION.
+                let result = windows_pipe_available_handle(stream.host_handle()?);
+                if vm.java_major_version() >= 24 {
+                    Ok(result.unwrap_or(0))
+                } else {
+                    result
+                }
+            }
             _ => Ok(0),
         }
     }
@@ -991,11 +1005,14 @@ pub(super) fn unix_fionread(raw_fd: std::os::fd::RawFd) -> Option<u64> {
     unsafe_code,
     reason = "Win32 PeekNamedPipe for buffered bytes on pipe handle"
 )]
-pub(super) fn windows_pipe_available_handle(handle: windows_sys::Win32::Foundation::HANDLE) -> i32 {
+pub(super) fn windows_pipe_available_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> std::io::Result<i32> {
+    use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
     let mut total_avail = 0u32;
-    // SAFETY: `handle` is an open pipe handle and `total_avail` is valid writable storage.
+    // SAFETY: `handle` is an open handle and `total_avail` is valid writable storage.
     let ok = unsafe {
         PeekNamedPipe(
             handle,
@@ -1007,18 +1024,13 @@ pub(super) fn windows_pipe_available_handle(handle: windows_sys::Win32::Foundati
         )
     };
     if ok == 0 {
-        0
-    } else {
-        i32::try_from(total_avail).unwrap_or(i32::MAX)
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(ERROR_BROKEN_PIPE.cast_signed()) {
+            return Err(error);
+        }
+        return Ok(0);
     }
-}
-
-#[cfg(target_os = "windows")]
-fn windows_pipe_available(stream: StdioStream) -> i32 {
-    let Ok(handle) = stream.host_handle() else {
-        return 0;
-    };
-    windows_pipe_available_handle(handle)
+    Ok(i32::try_from(total_avail).unwrap_or(i32::MAX))
 }
 
 #[cfg_attr(

@@ -948,19 +948,11 @@ enum CaptureKind {
 }
 
 #[derive(Clone, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Independent JLS §16 / §4.12.4 definite-assignment and effective-finality flags"
-)]
 struct TrackedVar {
     name: Symbol,
     decl_span: Span,
     is_blank_final: bool,
     is_field: bool,
-    /// `true` for parameters, catch/pattern/enhanced-for variables, and locals declared with an
-    /// initializer (JLS §4.12.4: any subsequent assignment makes them non-effectively-final, even
-    /// in unreachable/constant-false branches where `du` is `Top`).
-    has_initializer: bool,
     scope_depth: usize,
     /// `true` if this local variable was assigned when not definitely unassigned, or via
     /// compound assignment / `++` / `--`, or from a nested scope (not effectively final).
@@ -1381,7 +1373,6 @@ impl<'a> FlowAnalyzer<'a> {
             decl_span,
             is_blank_final,
             is_field,
-            has_initializer: initialized,
             scope_depth: self.scope_depth,
             mutated_non_ef: false,
             mutated_span: None,
@@ -2133,9 +2124,6 @@ impl<'a> FlowAnalyzer<'a> {
                         TryResource::VarDecl { name, init, .. } => {
                             let id =
                                 self.declare_var(name.name, name.span, true, false, false, false);
-                            if let Some(v) = self.vars.get_mut(id) {
-                                v.has_initializer = true;
-                            }
                             self.check_expr(*init);
                             self.da.insert(id);
                             self.du.remove(id, self.vars.len());
@@ -3210,9 +3198,6 @@ impl<'a> FlowAnalyzer<'a> {
                 false,
             );
             if let Some(init) = var.init {
-                if let Some(v) = self.vars.get_mut(id) {
-                    v.has_initializer = true;
-                }
                 self.check_expr(init);
                 self.da.insert(id);
                 self.du.remove(id, self.vars.len());
@@ -3372,12 +3357,11 @@ impl<'a> FlowAnalyzer<'a> {
                 let in_nested_scope = self.scope_depth > var.scope_depth;
                 let in_guard_capture =
                     !in_nested_scope && self.guard_var_limit.is_some_and(|limit| id < limit);
-                // JLS §4.12.4: a local with an initializer (or parameter) is never effectively
-                // final if assigned anywhere (even in dead code like `if (false)`), and a local
-                // without an initializer must be DU AND not DA before every plain assignment.
-                if var.has_initializer
-                    || !self.du.contains(id)
-                    || self.da.contains(id)
+                // An earlier switch label's initializer may have been bypassed.
+                // A blank final is checked for duplicate assignments above, even
+                // when constant folding makes a branch both DA and DU.
+                if !self.du.contains(id)
+                    || (self.da.contains(id) && !var.is_blank_final)
                     || in_nested_scope
                     || in_guard_capture
                 {

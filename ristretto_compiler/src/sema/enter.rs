@@ -1623,6 +1623,7 @@ fn resolve_type_hierarchy_header(
                 tr,
                 header_scope,
                 Some(&internal_name),
+                None,
                 file_id,
                 tv_scope,
                 table,
@@ -3135,6 +3136,7 @@ pub fn resolve_type_ref(
         ty_ref,
         enclosing_class,
         None,
+        None,
         file_id,
         tv_scope,
         table,
@@ -3160,6 +3162,7 @@ pub(crate) fn resolve_type_ref_recording(
         ty_ref,
         enclosing_class,
         None,
+        None,
         file_id,
         tv_scope,
         table,
@@ -3182,6 +3185,7 @@ fn resolve_type_ref_in_class(
     resolve_type_ref_full(
         ty_ref,
         enclosing_class,
+        None,
         None,
         file_id,
         tv_scope,
@@ -3249,6 +3253,7 @@ fn resolve_type_ref_full(
     ty_ref: &TypeRef,
     enclosing_class: &str,
     access_nest: Option<&str>,
+    direct_subtype: Option<Symbol>,
     file_id: crate::span::FileId,
     tv_scope: &AHashMap<Symbol, Type>,
     table: &SymbolTable,
@@ -3265,6 +3270,7 @@ fn resolve_type_ref_full(
             element,
             enclosing_class,
             access_nest,
+            None,
             file_id,
             tv_scope,
             table,
@@ -3281,6 +3287,7 @@ fn resolve_type_ref_full(
                         b,
                         enclosing_class,
                         access_nest,
+                        None,
                         file_id,
                         tv_scope,
                         table,
@@ -3299,6 +3306,7 @@ fn resolve_type_ref_full(
                         a,
                         enclosing_class,
                         access_nest,
+                        None,
                         file_id,
                         tv_scope,
                         table,
@@ -3532,6 +3540,7 @@ fn resolve_type_ref_full(
                                     u,
                                     enclosing_class,
                                     access_nest,
+                                    None,
                                     file_id,
                                     tv_scope,
                                     table,
@@ -3559,6 +3568,7 @@ fn resolve_type_ref_full(
                                     l,
                                     enclosing_class,
                                     access_nest,
+                                    None,
                                     file_id,
                                     tv_scope,
                                     table,
@@ -3587,6 +3597,7 @@ fn resolve_type_ref_full(
                                 other,
                                 enclosing_class,
                                 access_nest,
+                                None,
                                 file_id,
                                 tv_scope,
                                 table,
@@ -3629,6 +3640,7 @@ fn resolve_type_ref_full(
                     &outer_ref,
                     enclosing_class,
                     access_nest,
+                    None,
                     file_id,
                     tv_scope,
                     table,
@@ -3687,6 +3699,7 @@ fn resolve_type_ref_full(
                 validate_class_type_args(
                     table,
                     internal_sym,
+                    direct_subtype,
                     owner.as_deref(),
                     raw_args.len(),
                     &resolved_args,
@@ -4178,10 +4191,15 @@ fn resolve_simple_type_name_checked_full(
                 list.push(cand);
             }
         };
+        // Type-import-on-demand requires a canonical name (JLS §7.5.2).
+        // Only static imports can bring in inherited member types.
         for owner in &sc.on_demand_classes {
             if owner.contains('/')
                 && let Some(nested) = find_nested_type_in_hierarchy(table, owner, name)
-                && nested.contains('/')
+                && nested
+                    .strip_prefix(owner.as_str())
+                    .and_then(|s| s.strip_prefix('$'))
+                    == Some(name)
                 && table.visible_type(file_id, &nested, access_from)
             {
                 push_unique(nested, &mut tier4);
@@ -4253,6 +4271,7 @@ fn resolve_simple_type_name_checked_full(
 pub(crate) fn validate_class_type_args(
     table: &SymbolTable,
     internal_sym: Symbol,
+    direct_subtype: Option<Symbol>,
     owner: Option<&ClassType>,
     raw_arg_count: usize,
     resolved_args: &[TypeArg],
@@ -4423,6 +4442,18 @@ pub(crate) fn validate_class_type_args(
                     .collect();
             }
             if eff_bound.is_object() || eff_bound.is_error() {
+                continue;
+            }
+            // A local class is not registered until its header has been resolved.
+            // For class C implements Sink<T, C> the declaration itself proves the
+            // bound C extends Sink<T, C>. Nested type arguments get no such proof.
+            if let (Some(sub), TypeArg::Exact(Type::Class(actual)), Type::Class(required)) =
+                (direct_subtype, arg, &eff_bound)
+                && actual.internal_name == sub
+                && required.internal_name == internal_sym
+                && required.args.as_ref() == resolved_args
+                && required.owner.as_deref() == owner
+            {
                 continue;
             }
             let ok = match arg {
@@ -6050,6 +6081,7 @@ fn scan_type_decl_for_local_anons(
                         e,
                         enc,
                         Some(&internal_name),
+                        None,
                         file_id,
                         &tv_scope,
                         table,
@@ -6067,6 +6099,7 @@ fn scan_type_decl_for_local_anons(
                             i,
                             enc,
                             Some(&internal_name),
+                            None,
                             file_id,
                             &tv_scope,
                             table,
@@ -6102,6 +6135,7 @@ fn scan_type_decl_for_local_anons(
                             i,
                             enc,
                             Some(&internal_name),
+                            None,
                             file_id,
                             &tv_scope,
                             table,
@@ -6129,6 +6163,7 @@ fn scan_type_decl_for_local_anons(
                             i,
                             enc,
                             Some(&internal_name),
+                            None,
                             file_id,
                             &tv_scope,
                             table,
@@ -6173,6 +6208,7 @@ fn scan_type_decl_for_local_anons(
                             i,
                             enc,
                             Some(&internal_name),
+                            None,
                             file_id,
                             &tv_scope,
                             table,
@@ -6889,6 +6925,7 @@ fn scan_stmt_for_local_anons_inner(
                                     e,
                                     owner,
                                     Some(&local_name),
+                                    Some(local_sym),
                                     file_id,
                                     &tv_scope,
                                     table,
@@ -6906,6 +6943,7 @@ fn scan_stmt_for_local_anons_inner(
                                         i,
                                         owner,
                                         Some(&local_name),
+                                        Some(local_sym),
                                         file_id,
                                         &tv_scope,
                                         table,
@@ -6943,6 +6981,7 @@ fn scan_stmt_for_local_anons_inner(
                                         i,
                                         owner,
                                         Some(&local_name),
+                                        Some(local_sym),
                                         file_id,
                                         &tv_scope,
                                         table,
@@ -6980,6 +7019,7 @@ fn scan_stmt_for_local_anons_inner(
                                         i,
                                         owner,
                                         Some(&local_name),
+                                        Some(local_sym),
                                         file_id,
                                         &tv_scope,
                                         table,
@@ -7009,6 +7049,7 @@ fn scan_stmt_for_local_anons_inner(
                                         i,
                                         owner,
                                         Some(&local_name),
+                                        Some(local_sym),
                                         file_id,
                                         &tv_scope,
                                         table,
@@ -7778,6 +7819,7 @@ fn scan_expr_for_local_anons_inner(
                     resolve_type_ref_full(
                         &nc.ty,
                         owner,
+                        None,
                         None,
                         file_id,
                         &tv_scope,

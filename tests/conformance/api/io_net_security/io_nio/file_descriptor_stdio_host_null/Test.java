@@ -44,7 +44,11 @@ public class Test {
             System.out.println("skip=IOException");
         }
 
-        System.out.println("available=" + in.available());
+        try {
+            System.out.println("available=" + in.available());
+        } catch (IOException expected) {
+            System.out.println("available=IOException");
+        }
         System.out.println("read=" + in.read());
         System.out.println("chan_read=" + inChannel.read(ByteBuffer.allocate(8)));
         System.out.println("chan_readv=" + inChannel.read(new ByteBuffer[] {

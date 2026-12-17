@@ -1964,11 +1964,14 @@ fn benchmark_script_verifies_corpus_output() {
             assert bad_corrupt["output_verified"] is False, f"expected failure on corrupt class: {bad_corrupt}"
     "#};
 
-    let py = if Command::new("python").arg("--version").output().is_ok() {
-        "python"
-    } else if Command::new("python3").arg("--version").output().is_ok() {
-        "python3"
-    } else {
+    // A cross runner may start a subprocess that cannot execute host tools.
+    // Check that Python can run code with the same language feature as the script.
+    let Some(py) = ["python3", "python"].into_iter().find(|py| {
+        Command::new(py)
+            .args(["-c", "from __future__ import annotations"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }) else {
         return;
     };
 
@@ -1980,7 +1983,8 @@ fn benchmark_script_verifies_corpus_output() {
         .expect("run python benchmark verification");
     assert!(
         out.status.success(),
-        "benchmark corpus output verification test failed:\nstdout: {}\nstderr: {}",
+        "benchmark corpus output verification test failed ({}):\nstdout: {}\nstderr: {}",
+        out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
