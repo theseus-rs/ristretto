@@ -523,6 +523,12 @@ jobs:
         with:
           tool: cross
 
+      - name: Pull configured cross image
+        if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 .github/scripts/pull_cross_image.py "$TARGET"
+
       - name: Install Linux dependencies
         if: ${{ startsWith(matrix.platform, 'linux') }}
         run: .github/scripts/setup-linux.sh
