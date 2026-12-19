@@ -9,13 +9,12 @@ mod java;
 mod scaler;
 mod shaper;
 
-#[cfg(target_family = "unix")]
-pub(crate) use catalog::detect_fontconfig_aa_hint;
-#[cfg(all(test, target_family = "unix"))]
+#[cfg(all(test, any(target_family = "unix", target_family = "wasm")))]
 pub(crate) use catalog::inspect_font_bytes;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use catalog::inspect_font_file;
 pub(crate) use catalog::{DiscoveredFace, OsFontCatalog, parse_xlfd};
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+pub(crate) use catalog::{detect_fontconfig_aa_hint, detect_fontconfig_settings};
 pub(crate) use face::FontFace;
 pub(crate) use java::{
     build_general_path, build_point_2d_float, build_rect_2d_float, build_strike_metrics,
@@ -26,7 +25,6 @@ pub(crate) use shaper::shape_run;
 
 use ahash::AHashMap;
 use catalog::normalize_font_name;
-#[cfg(not(target_family = "wasm"))]
 use catalog::score_named_match;
 use parking_lot::RwLock;
 use portable_atomic::{AtomicI64, Ordering};
@@ -187,7 +185,6 @@ impl FontEngine {
     }
 
     /// Registers all faces from an additional font file path (dynamic / directory font loading).
-    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub(crate) fn register_extra_font_file(&self, path: &Path) -> Vec<DiscoveredFace> {
         let discovered = inspect_font_file(path);
@@ -204,7 +201,6 @@ impl FontEngine {
     }
 
     /// Loads and caches immutable file bytes for `path` so TTC faces share one allocation.
-    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub(crate) fn load_file_bytes(&self, path: &Path) -> Option<Arc<[u8]>> {
         let cached = self.file_cache.read().get(path).cloned();
@@ -221,7 +217,6 @@ impl FontEngine {
 
     /// Resolves a font name + Java `Font` style bitmask (`1 = BOLD, 2 = ITALIC`) against
     /// dynamically registered fonts and the OS font catalog, loading a `FontFace`.
-    #[cfg_attr(target_family = "wasm", expect(clippy::unused_self))]
     #[must_use]
     pub(crate) fn load_named_font(
         &self,
@@ -229,27 +224,19 @@ impl FontEngine {
         style: i32,
         java_home: Option<&Path>,
     ) -> Option<Arc<FontFace>> {
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = (name, style, java_home);
-            None
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let extra = self.extra_fonts.read();
-            let catalog = self.os_catalog(java_home);
-            let want_bold = (style & 1) != 0;
-            let want_italic = (style & 2) != 0;
+        let extra = self.extra_fonts.read();
+        let catalog = self.os_catalog(java_home);
+        let want_bold = (style & 1) != 0;
+        let want_italic = (style & 2) != 0;
 
-            let best = extra
-                .iter()
-                .chain(catalog.faces.iter())
-                .max_by_key(|face| score_named_match(face, name, want_bold, want_italic))
-                .cloned()?;
-            drop(extra);
-            let data = self.load_file_bytes(&best.path)?;
-            FontFace::from_bytes(data, best.face_index).map(Arc::new)
-        }
+        let best = extra
+            .iter()
+            .chain(catalog.faces.iter())
+            .max_by_key(|face| score_named_match(face, name, want_bold, want_italic))
+            .cloned()?;
+        drop(extra);
+        let data = self.load_file_bytes(&best.path)?;
+        FontFace::from_bytes(data, best.face_index).map(Arc::new)
     }
 
     /// Resolves an X11 XLFD string (e.g. `-*-helvetica-bold-o-normal-*-*-120-*-*-p-*-iso8859-1`)

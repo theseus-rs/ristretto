@@ -6,7 +6,7 @@ use crate::sun::java2d::software::{Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::{Parameters, Result, Thread};
+use ristretto_types::{Parameters, Rect, Result, Thread};
 use std::sync::Arc;
 
 #[expect(clippy::too_many_lines)]
@@ -37,7 +37,7 @@ pub fn draw_path<T: Thread + 'static>(
         return Ok(None);
     }
 
-    let (point_types, num_types, coords) = {
+    let (num_types, pt_val, fc_val) = {
         let obj = p2df.as_object_ref()?;
         let num_types = usize::try_from(
             obj.value("numTypes")
@@ -52,12 +52,10 @@ pub fn draw_path<T: Thread + 'static>(
         if pt_val.is_null() || fc_val.is_null() {
             return Ok(None);
         }
-        (
-            pt_val.as_byte_vec_ref()?.to_vec(),
-            num_types,
-            fc_val.as_float_vec_ref()?.to_vec(),
-        )
+        (num_types, pt_val, fc_val)
     };
+    let point_types = pt_val.as_byte_vec_ref()?;
+    let coords = fc_val.as_float_vec_ref()?;
 
     #[expect(clippy::cast_precision_loss)]
     let tx = trans_x as f32;
@@ -159,7 +157,36 @@ pub fn draw_path<T: Thread + 'static>(
         polylines.push((current, false));
     }
 
-    dst_desc.with_writer(|writer| {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for (pts, _) in &polylines {
+        for &(x, y) in pts {
+            #[expect(clippy::cast_possible_truncation)]
+            let ix = x.floor() as i32;
+            #[expect(clippy::cast_possible_truncation)]
+            let iy = y.floor() as i32;
+            min_x = min_x.min(ix);
+            min_y = min_y.min(iy);
+            max_x = max_x.max(ix.saturating_add(1));
+            max_y = max_y.max(iy.saturating_add(1));
+        }
+    }
+    let dst_w = i32::try_from(dst_desc.width).unwrap_or(i32::MAX);
+    let dst_h = i32::try_from(dst_desc.height).unwrap_or(i32::MAX);
+    let rx0 = min_x.max(0).max(ctx.clip.lox);
+    let ry0 = min_y.max(0).max(ctx.clip.loy);
+    let rx1 = max_x.min(dst_w).min(ctx.clip.hix);
+    let ry1 = max_y.min(dst_h).min(ctx.clip.hiy);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return Ok(None);
+    }
+    let dirty = Rect::new(
+        rx0,
+        ry0,
+        (rx1 - rx0).cast_unsigned(),
+        (ry1 - ry0).cast_unsigned(),
+    );
+
+    dst_desc.with_writer_dirty(Some(dirty), |writer| {
         for (pts, closed) in &polylines {
             if pts.len() == 1 {
                 if let Some(&(x, y)) = pts.first() {

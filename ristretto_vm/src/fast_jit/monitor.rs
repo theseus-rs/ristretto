@@ -28,32 +28,71 @@ pub(super) fn inflate_current_thread_thin_lock(
 }
 
 #[cold]
+fn inflate_single_thin_lock(vm_ctx: &FastVmContext<'_>, raw_obj: u64, depth: u32) {
+    let ptr = raw_obj as usize as *mut ObjectHeader;
+    let obj_gc = GcObject::from_live_header_rooted(vm_ctx.gc, ptr);
+    match vm_ctx
+        .thread
+        .acquire_inflated_monitor_for_thin_lock(&obj_gc, depth.max(1))
+    {
+        Ok(()) => {
+            // Publish `INFLATED_LOCK_BIT` AFTER `monitor` is already owned `depth` times by this
+            // thread, waking any contending thread spinning in `enter_monitor` to block cleanly on
+            // `Monitor`.
+            obj_gc.mark_monitor_inflated();
+        }
+        Err(err) => {
+            tracing::error!("failed to inflate active thin lock: {err}");
+        }
+    }
+}
+
+#[cold]
 fn inflate_current_thread_thin_lock_cold(
     jit_ctx: &mut FastJitContext,
     vm_ctx: &FastVmContext<'_>,
-    raw_obj: u64,
+    top_obj: u64,
 ) {
-    let depth = jit_ctx.thin_lock_depth.max(1);
+    let prev_len = (jit_ctx.thin_lock_prev_len as usize).min(FastJitContext::THIN_LOCK_PREV_SLOTS);
+    let prev_objs = jit_ctx.thin_lock_prev_objs;
+    let prev_depths = jit_ctx.thin_lock_prev_depths;
+    let top_depth = jit_ctx.thin_lock_depth.max(1);
+
     jit_ctx.thin_lock_obj = 0;
     jit_ctx.thin_lock_depth = 0;
-    let ptr = raw_obj as usize as *mut ObjectHeader;
-    let obj_gc = GcObject::from_live_header_rooted(vm_ctx.gc, ptr);
-    if let Err(err) = vm_ctx
-        .thread
-        .acquire_inflated_monitor_for_thin_lock(&obj_gc, depth)
-    {
-        tracing::error!("failed to inflate active thin lock: {err}");
+    jit_ctx.thin_lock_prev_len = 0;
+
+    // Inflate bottom-to-top so `thread.explicit_monitors` matches exact lock acquisition order.
+    for i in 0..prev_len {
+        if let (Some(&raw), Some(&depth)) = (prev_objs.get(i), prev_depths.get(i))
+            && raw != 0
+        {
+            inflate_single_thin_lock(vm_ctx, raw, depth);
+        }
     }
-    // Publish `INFLATED_LOCK_BIT` AFTER `monitor` is already owned `depth` times by this thread,
-    // waking any contending thread spinning in `enter_monitor` to block cleanly on `Monitor`.
-    obj_gc.mark_monitor_inflated();
+    inflate_single_thin_lock(vm_ctx, top_obj, top_depth);
+}
+
+#[inline]
+fn release_thin_lock_header(ptr: *mut ObjectHeader) {
+    // SAFETY: `ptr` is non-null and rooted while we release its thin lock.
+    let mw = unsafe { &(*ptr).mark_word };
+    let mut word = mw.load(Ordering::Relaxed);
+    loop {
+        let unlocked = word & !LOCK_MASK;
+        match mw.compare_exchange_weak(word, unlocked, Ordering::Release, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => word = observed,
+        }
+    }
 }
 
 /// Fast-path `monitorenter` / instance `ACC_SYNCHRONIZED` slow helper.
 ///
-/// Retries uncontended thin-lock acquisition if the JIT CAS lost only to a concurrent GC header
-/// update; otherwise inflates any active thin lock and falls back to synchronous
-/// [`crate::Thread::try_enter_monitor`] and async [`crate::Thread::enter_monitor`].
+/// Handles re-entrant acquisition on outer thin-locked objects (`A -> B -> A`), retries uncontended
+/// thin-lock acquisition if the JIT CAS lost only to a concurrent GC header update, pushes nested
+/// locks onto the 8-slot thread-local thin-lock stack without inflation, and otherwise falls back
+/// to zero-rooting [`crate::Thread::try_enter_monitor_raw`] and async [`crate::Thread::enter_monitor`].
 pub(super) extern "C" fn jit_fast_monitorenter(ctx: *mut FastJitContext, bci: i32, obj: i64) {
     guard_ffi(
         ctx,
@@ -66,10 +105,33 @@ pub(super) extern "C" fn jit_fast_monitorenter(ctx: *mut FastJitContext, bci: i3
                 record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
                 return;
             }
+            let raw_u64 = ptr as usize as u64;
 
-            // If this thread's thin-lock slot is free, retry thin CAS while the header is still
-            // unlocked (`00`) so a concurrent GC mark/age flip never forces unnecessary inflation.
-            if jit_ctx.thin_lock_obj == 0 {
+            // 1. Re-entrant acquisition on top-of-stack or any outer thin-locked object (`A->B->A`).
+            if jit_ctx.thin_lock_obj == raw_u64
+                && let Some(next_depth) = jit_ctx.thin_lock_depth.checked_add(1)
+            {
+                jit_ctx.thin_lock_depth = next_depth;
+                return;
+            }
+            let prev_len =
+                (jit_ctx.thin_lock_prev_len as usize).min(FastJitContext::THIN_LOCK_PREV_SLOTS);
+            for i in 0..prev_len {
+                if jit_ctx.thin_lock_prev_objs.get(i).copied() == Some(raw_u64)
+                    && let Some(depth_slot) = jit_ctx.thin_lock_prev_depths.get_mut(i)
+                    && let Some(next_depth) = depth_slot.checked_add(1)
+                {
+                    *depth_slot = next_depth;
+                    return;
+                }
+            }
+
+            // 2. If the thread-local thin-lock stack has room, retry uncontended thin CAS while
+            //    the header is still unlocked (`00`) so concurrent GC mark/age updates or nested
+            //    distinct locks never force unnecessary inflation.
+            let has_thin_room =
+                jit_ctx.thin_lock_obj == 0 || prev_len < FastJitContext::THIN_LOCK_PREV_SLOTS;
+            if has_thin_room {
                 // SAFETY: `ptr` is non-null and rooted by the caller's ShadowFrame.
                 let mw = unsafe { &(*ptr).mark_word };
                 let mut word = mw.load(Ordering::Acquire);
@@ -82,26 +144,42 @@ pub(super) extern "C" fn jit_fast_monitorenter(ctx: *mut FastJitContext, bci: i3
                         Ordering::Acquire,
                     ) {
                         Ok(_) => {
-                            jit_ctx.thin_lock_obj = ptr as usize as u64;
+                            if jit_ctx.thin_lock_obj != 0
+                                && let (Some(o_slot), Some(d_slot)) = (
+                                    jit_ctx.thin_lock_prev_objs.get_mut(prev_len),
+                                    jit_ctx.thin_lock_prev_depths.get_mut(prev_len),
+                                )
+                            {
+                                *o_slot = jit_ctx.thin_lock_obj;
+                                *d_slot = jit_ctx.thin_lock_depth;
+                                jit_ctx.thin_lock_prev_len =
+                                    u32::try_from(prev_len + 1).unwrap_or(0);
+                            }
+                            jit_ctx.thin_lock_obj = raw_u64;
                             jit_ctx.thin_lock_depth = 1;
                             return;
                         }
                         Err(observed) => word = observed,
                     }
                 }
-            } else {
-                // Nested lock (distinct object or depth overflow): inflate our active thin lock
-                // first so both monitors live uniformly in `explicit_monitors`.
-                inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
             }
 
-            let Some(obj_gc) = GcObject::from_heap_ref_rooted(vm_ctx.gc, HeapRef(ptr)) else {
-                record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
-                return;
-            };
-            match vm_ctx.thread.try_enter_monitor(&obj_gc) {
+            // 3. Inflated/contended monitor or >8 nested distinct locks: inflate any active thin
+            //    locks so all monitors live uniformly in `explicit_monitors`, then use the
+            //    zero-rooting raw fast path before falling back to async blocking.
+            inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+
+            match vm_ctx
+                .thread
+                .try_enter_monitor_raw(vm_ctx.vm, vm_ctx.gc, HeapRef(ptr))
+            {
                 Ok(true) => {}
                 Ok(false) => {
+                    let Some(obj_gc) = GcObject::from_heap_ref_rooted(vm_ctx.gc, HeapRef(ptr))
+                    else {
+                        record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
+                        return;
+                    };
                     let thread = vm_ctx.thread.clone();
                     let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
                         thread.enter_monitor(&obj_gc).await
@@ -207,40 +285,74 @@ pub(super) extern "C" fn jit_fast_monitorexit(ctx: *mut FastJitContext, bci: i32
                 return;
             }
 
-            // Thin-lock exit fallback (concurrent GC header update or contended `11` state):
-            // clear `LOCK_MASK` (`01|11 -> 00`) with Release ordering so any waiting thread can
-            // immediately transition `00 -> 10` and acquire the heavy monitor.
-            if jit_ctx.thin_lock_obj == ptr as usize as u64 {
+            let raw_u64 = ptr as usize as u64;
+
+            // 1. Top-of-stack thin-lock exit fallback (concurrent GC header update or contended
+            //    `11` state): clear `LOCK_MASK` (`01|11 -> 00`) with Release ordering and pop any
+            //    outer thin lock back into `thin_lock_obj`.
+            if jit_ctx.thin_lock_obj == raw_u64 {
                 if jit_ctx.thin_lock_depth > 1 {
                     jit_ctx.thin_lock_depth -= 1;
                     return;
                 }
-                jit_ctx.thin_lock_obj = 0;
-                jit_ctx.thin_lock_depth = 0;
-                // SAFETY: `ptr` is non-null and rooted while we release its thin lock.
-                let mw = unsafe { &(*ptr).mark_word };
-                let mut word = mw.load(Ordering::Relaxed);
-                loop {
-                    let unlocked = word & !LOCK_MASK;
-                    match mw.compare_exchange_weak(
-                        word,
-                        unlocked,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return,
-                        Err(observed) => word = observed,
+                let prev_len =
+                    (jit_ctx.thin_lock_prev_len as usize).min(FastJitContext::THIN_LOCK_PREV_SLOTS);
+                if prev_len > 0 {
+                    let next_len = prev_len - 1;
+                    jit_ctx.thin_lock_prev_len = u32::try_from(next_len).unwrap_or(0);
+                    jit_ctx.thin_lock_obj = jit_ctx
+                        .thin_lock_prev_objs
+                        .get(next_len)
+                        .copied()
+                        .unwrap_or(0);
+                    jit_ctx.thin_lock_depth = jit_ctx
+                        .thin_lock_prev_depths
+                        .get(next_len)
+                        .copied()
+                        .unwrap_or(0);
+                } else {
+                    jit_ctx.thin_lock_obj = 0;
+                    jit_ctx.thin_lock_depth = 0;
+                }
+                release_thin_lock_header(ptr);
+                return;
+            }
+
+            // 2. Non-LIFO thin-lock exit (unlocking an outer object while holding an inner one).
+            let prev_len =
+                (jit_ctx.thin_lock_prev_len as usize).min(FastJitContext::THIN_LOCK_PREV_SLOTS);
+            for i in (0..prev_len).rev() {
+                if jit_ctx.thin_lock_prev_objs.get(i).copied() == Some(raw_u64) {
+                    if let Some(depth_slot) = jit_ctx.thin_lock_prev_depths.get_mut(i)
+                        && *depth_slot > 1
+                    {
+                        *depth_slot -= 1;
+                        return;
                     }
+                    for j in i..prev_len.saturating_sub(1) {
+                        let next_obj = jit_ctx.thin_lock_prev_objs.get(j + 1).copied().unwrap_or(0);
+                        let next_depth = jit_ctx
+                            .thin_lock_prev_depths
+                            .get(j + 1)
+                            .copied()
+                            .unwrap_or(0);
+                        if let Some(o_slot) = jit_ctx.thin_lock_prev_objs.get_mut(j) {
+                            *o_slot = next_obj;
+                        }
+                        if let Some(d_slot) = jit_ctx.thin_lock_prev_depths.get_mut(j) {
+                            *d_slot = next_depth;
+                        }
+                    }
+                    jit_ctx.thin_lock_prev_len = u32::try_from(prev_len - 1).unwrap_or(0);
+                    release_thin_lock_header(ptr);
+                    return;
                 }
             }
 
-            let Some(obj_gc) = GcObject::from_heap_ref_rooted(vm_ctx.gc, HeapRef(ptr)) else {
-                if jit_ctx.pending_exception != FastJitContext::HOST_ERROR_SENTINEL {
-                    record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
-                }
-                return;
-            };
-            if let Err(err) = vm_ctx.thread.exit_monitor(&obj_gc)
+            // 3. Inflated monitor exit via zero-rooting raw fast path (zero `GlobalRoots` churn).
+            if let Err(err) = vm_ctx
+                .thread
+                .exit_monitor_raw(vm_ctx.vm, vm_ctx.gc, HeapRef(ptr))
                 && jit_ctx.pending_exception != FastJitContext::HOST_ERROR_SENTINEL
             {
                 record_error(jit_ctx, vm_ctx, bci, err);
@@ -300,6 +412,9 @@ mod tests {
             vector_tids: std::ptr::from_ref(vm.vector_type_ids()),
             thin_lock_obj: 0,
             thin_lock_depth: 0,
+            thin_lock_prev_len: 0,
+            thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
             thin_lock_pad: 0,
         };
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
@@ -339,15 +454,30 @@ mod tests {
         jit_ctx.pending_exception = 0;
         vm_ctx.pending_exception_root = None;
 
-        // 7. Nested enter on a second object inflates active thin lock and acquires second monitor.
+        // 7. Nested enter on a second object stays thin-locked on the 8-slot stack (no inflation),
+        //    supports A -> B -> A re-entrancy and non-LIFO exits cleanly!
         jit_fast_monitorenter(ctx_ptr, 0, raw1);
         assert_eq!(jit_ctx.thin_lock_obj, raw1 as u64);
+        assert_eq!(jit_ctx.thin_lock_prev_len, 0);
         jit_fast_monitorenter(ctx_ptr, 0, raw2);
         assert_eq!(jit_ctx.pending_exception, 0);
-        assert_eq!(jit_ctx.thin_lock_obj, 0);
-        jit_fast_monitorexit(ctx_ptr, 0, raw2);
+        assert_eq!(jit_ctx.thin_lock_obj, raw2 as u64);
+        assert_eq!(jit_ctx.thin_lock_prev_len, 1);
+        assert_eq!(jit_ctx.thin_lock_prev_objs[0], raw1 as u64);
+        // Re-enter outer raw1 while raw2 is top-of-stack (`A -> B -> A`).
+        jit_fast_monitorenter(ctx_ptr, 0, raw1);
+        assert_eq!(jit_ctx.pending_exception, 0);
+        assert_eq!(jit_ctx.thin_lock_prev_depths[0], 2);
+        jit_fast_monitorexit(ctx_ptr, 0, raw1);
+        assert_eq!(jit_ctx.thin_lock_prev_depths[0], 1);
+        // Non-LIFO exit of raw1 before raw2.
         jit_fast_monitorexit(ctx_ptr, 0, raw1);
         assert_eq!(jit_ctx.pending_exception, 0);
+        assert_eq!(jit_ctx.thin_lock_prev_len, 0);
+        assert_eq!(jit_ctx.thin_lock_obj, raw2 as u64);
+        jit_fast_monitorexit(ctx_ptr, 0, raw2);
+        assert_eq!(jit_ctx.pending_exception, 0);
+        assert_eq!(jit_ctx.thin_lock_obj, 0);
         Ok(())
     }
 
@@ -431,6 +561,64 @@ mod tests {
             unsafe { (*obj_pinned.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
         assert_eq!(pinned_bits, INFLATED_LOCK_BIT);
         thread_a.exit_monitor(obj_pinned)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inflated_monitor_deflates_after_uncontended_releases_and_stays_inflated_after_wait()
+    -> crate::Result<()> {
+        use ristretto_gc::header::INFLATED_LOCK_BIT;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let obj_class = thread.class("java/lang/Object").await?;
+
+        // 1. An inflated monitor that never contends or calls `wait()` deflates back to unlocked
+        //    (`00`) after 2 consecutive uncontended releases so JIT thin-locking resumes!
+        let val = Value::from_object(gc, Object::new(obj_class.clone())?);
+        let Value::Object(Some(obj)) = &val else {
+            return Err(InternalError("expected object".to_owned()));
+        };
+        assert!(thread.try_enter_monitor_raw(&vm, gc, obj.heap_ref())?);
+        // SAFETY: `obj` is rooted.
+        let lock_bits_inflated =
+            unsafe { (*obj.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(lock_bits_inflated, INFLATED_LOCK_BIT);
+        thread.exit_monitor_raw(&vm, gc, obj.heap_ref())?;
+        // After 1st uncontended release, still inflated (hysteresis threshold = 2).
+        // SAFETY: `obj` is rooted.
+        let lock_bits_after_first =
+            unsafe { (*obj.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(lock_bits_after_first, INFLATED_LOCK_BIT);
+        // After 2nd consecutive uncontended acquire/release, header deflates back to `00`!
+        assert!(thread.try_enter_monitor_raw(&vm, gc, obj.heap_ref())?);
+        thread.exit_monitor_raw(&vm, gc, obj.heap_ref())?;
+        // SAFETY: `obj` is rooted.
+        let lock_bits_deflated =
+            unsafe { (*obj.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(lock_bits_deflated, 0);
+
+        // 2. A monitor that has participated in `Object.wait()` never deflates back to thin.
+        let val_wait = Value::from_object(gc, Object::new(obj_class)?);
+        let Value::Object(Some(obj_wait)) = &val_wait else {
+            return Err(InternalError("expected wait object".to_owned()));
+        };
+        thread.enter_monitor(obj_wait).await?;
+        let monitor_id = ristretto_intrinsics::get_monitor_id(obj_wait)
+            .ok_or_else(|| InternalError("missing monitor id".to_owned()))?;
+        let monitor = vm.monitor_registry().monitor(monitor_id);
+        let _ = monitor
+            .wait_timeout(thread.id(), std::time::Duration::from_millis(1))
+            .await?;
+        thread.exit_monitor(obj_wait)?;
+        for _ in 0..3 {
+            assert!(thread.try_enter_monitor_raw(&vm, gc, obj_wait.heap_ref())?);
+            thread.exit_monitor_raw(&vm, gc, obj_wait.heap_ref())?;
+        }
+        // SAFETY: `obj_wait` is rooted.
+        let wait_bits =
+            unsafe { (*obj_wait.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(wait_bits, INFLATED_LOCK_BIT);
         Ok(())
     }
 }

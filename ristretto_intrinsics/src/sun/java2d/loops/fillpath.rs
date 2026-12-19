@@ -33,7 +33,7 @@ pub fn fill_path<T: Thread + 'static>(
         return Ok(None);
     }
 
-    let (winding_rule, point_types, num_types, coords) = {
+    let (winding_rule, num_types, pt_val, fc_val) = {
         let obj = p2df.as_object_ref()?;
         let rule = obj
             .value("windingRule")
@@ -53,13 +53,10 @@ pub fn fill_path<T: Thread + 'static>(
         if pt_val.is_null() || fc_val.is_null() {
             return Ok(None);
         }
-        (
-            rule,
-            pt_val.as_byte_vec_ref()?.to_vec(),
-            num_types,
-            fc_val.as_float_vec_ref()?.to_vec(),
-        )
+        (rule, num_types, pt_val, fc_val)
     };
+    let point_types = pt_val.as_byte_vec_ref()?;
+    let coords = fc_val.as_float_vec_ref()?;
 
     let dst_w = i32::try_from(dst_desc.width).unwrap_or(0);
     let dst_h = i32::try_from(dst_desc.height).unwrap_or(0);
@@ -81,8 +78,27 @@ pub fn fill_path<T: Thread + 'static>(
         trans_y as f32,
     );
 
-    dst_desc.with_writer(|writer| {
-        while let Some([x0, y0, x1, y1]) = iter.next_span() {
+    let mut spans = Vec::new();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    while let Some(span @ [x0, y0, x1, y1]) = iter.next_span() {
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+        spans.push(span);
+    }
+    if spans.is_empty() {
+        return Ok(None);
+    }
+    let Some((_, dirty)) =
+        ctx.clip
+            .clipped_bounds(min_x, min_y, max_x, max_y, dst_desc.width, dst_desc.height)
+    else {
+        return Ok(None);
+    };
+
+    dst_desc.with_writer_dirty(Some(dirty), |writer| {
+        for [x0, y0, x1, y1] in spans {
             writer.fill_rect_clipped(
                 &ctx.clip,
                 x0,

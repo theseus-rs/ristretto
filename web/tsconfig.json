@@ -9,5 +9,5 @@
     "noEmit": true,
     "types": ["vite/client"]
   },
-  "include": ["shared", "playground", "jshell", "vite.config.ts", "playwright.config.ts"]
+  "include": ["shared", "playground", "jshell", "desktop", "vite.config.ts", "playwright.config.ts"]
 }

@@ -375,6 +375,16 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
         }
     }
 
+    if crate::sun::awt::display_state::AwtDisplayState::is_headful(vm) {
+        properties.insert("java.awt.headless", Cow::Borrowed("false"));
+        properties.insert("sun.java2d.opengl", Cow::Borrowed("false"));
+        properties.insert("sun.java2d.xrender", Cow::Borrowed("false"));
+        properties.insert("sun.java2d.d3d", Cow::Borrowed("false"));
+        properties.insert("sun.java2d.metal", Cow::Borrowed("false"));
+    } else if vm.display_backend().is_some() {
+        properties.insert("java.awt.headless", Cow::Borrowed("true"));
+    }
+
     properties.insert("file.encoding", "UTF-8".into());
     properties.insert("file.separator", MAIN_SEPARATOR_STR.into());
 
@@ -578,7 +588,7 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
         properties.insert("user.home", home_dir.to_string_lossy().into_owned().into());
     }
     #[cfg(target_family = "wasm")]
-    properties.insert("user.home", Cow::Borrowed(""));
+    properties.insert("user.home", Cow::Borrowed("/tmp"));
     properties.insert("user.language", Cow::Owned(language_owned));
     #[cfg(not(target_family = "wasm"))]
     let username = whoami::username().map_err(|error| InternalError(error.to_string()))?;

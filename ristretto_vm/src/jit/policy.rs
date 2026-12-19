@@ -1,13 +1,40 @@
 use crate::VM;
 use ristretto_classloader::{Class, Method};
+use std::sync::OnceLock;
 use tracing::{debug, info};
+
+#[inline]
+pub(super) fn fast_jit_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RISTRETTO_FAST_JIT_TRACE").is_some())
+}
+
+pub(super) fn log_fast_jit_symbol(
+    tag: &str,
+    class: &Class,
+    method: &Method,
+    addr: usize,
+    code_bytes: usize,
+) {
+    if fast_jit_trace_enabled() {
+        #[expect(clippy::print_stderr, reason = "opt-in diagnostic trace")]
+        {
+            eprintln!(
+                "[fast-jit {tag}] {}.{}{}|0x{addr:x}+0x{code_bytes:x}",
+                class.name(),
+                method.name(),
+                method.descriptor()
+            );
+        }
+    }
+}
 
 pub(super) fn log_fast_jit_outcome(
     class: &Class,
     method: &Method,
     error: Option<&dyn std::fmt::Display>,
 ) {
-    let trace = std::env::var_os("RISTRETTO_FAST_JIT_TRACE").is_some();
+    let trace = fast_jit_trace_enabled();
     match error {
         None => {
             if trace {

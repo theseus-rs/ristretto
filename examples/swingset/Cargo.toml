@@ -1,0 +1,24 @@
+[package]
+description = "Clean-room Ristretto SwingSet showcase demonstrating AWT, Swing, Java2D, Applets, and JNLP."
+edition.workspace = true
+license.workspace = true
+name = "swingset"
+publish = false
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ristretto_appletviewer = { path = "../../ristretto_appletviewer", default-features = false, features = ["gui", "audio", "tls-rustls-ring"] }
+ristretto_classloader = { path = "../../ristretto_classloader", default-features = false }
+ristretto_compiler = { path = "../../ristretto_compiler" }
+ristretto_javaws = { path = "../../ristretto_javaws", default-features = false, features = ["gui", "audio", "tls-rustls-ring"] }
+ristretto_types = { path = "../../ristretto_types" }
+ristretto_vm = { path = "../../ristretto_vm" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

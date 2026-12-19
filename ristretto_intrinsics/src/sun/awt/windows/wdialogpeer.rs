@@ -1,9 +1,12 @@
+use crate::sun::awt::windows::wcomponentpeer::{hide_peer_handle, show_peer_handle};
+use crate::sun::awt::windows::wobjectpeer::{
+    Win32WidgetKind, create_top_level_peer, target_bool_field,
+};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, WindowKind};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -11,26 +14,35 @@ use std::sync::Arc;
     Any
 )]
 pub fn create_awt_dialog<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _parent = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDialogPeer.createAwtDialog(Lsun/awt/windows/WComponentPeer;)V"
-            .to_string(),
-    )
-    .into())
+    let parent = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let undecorated = target_bool_field(&this, "undecorated", false);
+    let modal = target_bool_field(&this, "modal", false);
+    let _ = create_top_level_peer(
+        vm.as_ref(),
+        &this,
+        &parent,
+        Win32WidgetKind::Dialog,
+        WindowKind::Dialog,
+        !undecorated,
+        modal,
+    )?;
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WDialogPeer.endModal()V", Any)]
 pub fn end_modal<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WDialogPeer.endModal()V".to_string())
-            .into(),
-    )
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    hide_peer_handle(vm.as_ref(), &this);
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WDialogPeer.pSetIMMOption(Ljava/lang/String;)V", Any)]
@@ -39,21 +51,19 @@ pub fn p_set_immoption<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _option = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDialogPeer.pSetIMMOption(Ljava/lang/String;)V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WDialogPeer.showModal()V", Any)]
 pub fn show_modal<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WDialogPeer.showModal()V".to_string())
-            .into(),
-    )
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    show_peer_handle(vm.as_ref(), &this);
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -62,45 +72,18 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_create_awt_dialog() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = create_awt_dialog(thread, Parameters::new(vec![Value::Object(None)]));
+    async fn test_wdialogpeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(
-            "sun/awt/windows/WDialogPeer.createAwtDialog(Lsun/awt/windows/WComponentPeer;)V",
-            result.unwrap_err().to_string()
+            create_awt_dialog(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_end_modal() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = end_modal(thread, Parameters::default());
+        assert_eq!(show_modal(thread.clone(), Parameters::default())?, None);
+        assert_eq!(end_modal(thread.clone(), Parameters::default())?, None);
         assert_eq!(
-            "sun/awt/windows/WDialogPeer.endModal()V",
-            result.unwrap_err().to_string()
+            p_set_immoption(thread, Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_p_set_immoption() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = p_set_immoption(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/awt/windows/WDialogPeer.pSetIMMOption(Ljava/lang/String;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_show_modal() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = show_modal(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WDialogPeer.showModal()V",
-            result.unwrap_err().to_string()
-        );
+        Ok(())
     }
 }

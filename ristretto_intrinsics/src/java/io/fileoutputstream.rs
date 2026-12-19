@@ -102,6 +102,8 @@ pub async fn open_0<T: Thread + 'static>(
     {
         let file_result;
         let resolved_path = resolve_path(&thread, &path)?;
+        let vm_check = thread.vm()?;
+        crate::sandbox::check_file_write(vm_check.as_ref(), &resolved_path)?;
 
         #[cfg(target_os = "wasi")]
         {

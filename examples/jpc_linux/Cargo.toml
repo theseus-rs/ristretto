@@ -1,0 +1,21 @@
+[package]
+description = "Example running modern Tiny Core Linux 16.2 (Linux 6.12) inside the pure-Java JPC x86 PC emulator on Ristretto."
+edition.workspace = true
+license.workspace = true
+name = "jpc_linux"
+publish = false
+version.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+dirs = { workspace = true }
+flate2 = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["rustls"] }
+ristretto_classloader = { path = "../../ristretto_classloader", default-features = false }
+ristretto_types = { path = "../../ristretto_types" }
+ristretto_vm = { path = "../../ristretto_vm" }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+zip = { workspace = true, features = ["deflate"] }

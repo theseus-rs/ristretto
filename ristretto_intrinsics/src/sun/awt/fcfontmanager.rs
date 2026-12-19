@@ -1,8 +1,8 @@
 use crate::sun::font::fontconfigmanager::discover_font_dirs;
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
@@ -41,7 +41,7 @@ pub async fn get_font_path_native<T: Thread + 'static>(
     font_path_native(thread, parameters).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/FcFontManager.getFontPathNative(ZZ)Ljava/lang/String;",
     GreaterThanOrEqual(JAVA_11)

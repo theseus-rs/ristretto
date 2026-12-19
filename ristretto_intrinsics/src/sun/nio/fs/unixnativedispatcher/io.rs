@@ -201,6 +201,14 @@ pub async fn open_0<T: Thread + 'static>(
 
     let vm = thread.vm()?;
     let path_bytes = read_native_path(&*vm, path_address)?;
+    let path_str = String::from_utf8_lossy(&path_bytes);
+    let check_path = std::path::Path::new(path_str.as_ref());
+    let access_mode = flags & libc::O_ACCMODE;
+    if access_mode == libc::O_RDONLY && (flags & (libc::O_CREAT | libc::O_TRUNC)) == 0 {
+        crate::sandbox::check_file_read(vm.as_ref(), check_path)?;
+    } else {
+        crate::sandbox::check_file_write(vm.as_ref(), check_path)?;
+    }
     let path = to_cstring(&path_bytes)?;
     #[expect(unsafe_code)]
     // SAFETY: `path` is a valid NUL-terminated CString and `mode` is passed as `c_uint`.
@@ -227,6 +235,11 @@ pub async fn open_0<T: Thread + 'static>(
     let address = parameters.pop_long()?;
     let vm = thread.vm()?;
     let path = path_from_bytes(&read_native_path(&*vm, address)?);
+    if (flags & (0x3 | 0x40 | 0x200)) == 0 {
+        crate::sandbox::check_file_read(vm.as_ref(), &path)?;
+    } else {
+        crate::sandbox::check_file_write(vm.as_ref(), &path)?;
+    }
     match managed_files::open_path(vm.file_handles(), vm.resource_manager(), &path, flags, mode)
         .await
     {

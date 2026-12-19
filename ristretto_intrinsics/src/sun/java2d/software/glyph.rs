@@ -2,11 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::composite::Sg2dDrawContext;
-use super::surface::SurfaceDesc;
+use super::composite::{CompositeOp, RULE_SRC_OVER, Sg2dDrawContext};
+use super::surface::{LcdGammaLut, SurfaceDesc};
 use crate::sun::font::strikecache;
 use ristretto_classloader::Value;
-use ristretto_types::{Result, Thread};
+use ristretto_types::{Rect, Result, Thread};
 use std::sync::Arc;
 
 /// Rendering mode for `DrawGlyphList*`.
@@ -79,12 +79,14 @@ pub(crate) fn draw_glyph_list<T: Thread + 'static>(
     if len <= 0 || images_val.is_null() {
         return Ok(());
     }
-    let images: Vec<i64> = images_val.as_long_vec_ref()?.to_vec();
-    let positions: Vec<f32> = if use_positions && !positions_val.is_null() {
-        positions_val.as_float_vec_ref()?.to_vec()
+    let images_ref = images_val.as_long_vec_ref()?;
+    let images: &[i64] = &images_ref;
+    let positions_ref = if use_positions && !positions_val.is_null() {
+        Some(positions_val.as_float_vec_ref()?)
     } else {
-        Vec::new()
+        None
     };
+    let positions: &[f32] = positions_ref.as_deref().unwrap_or(&[]);
 
     let start = usize::try_from(from_glyph.unwrap_or(0).max(0)).unwrap_or(0);
     let end = usize::try_from(to_glyph.unwrap_or(len).max(0))
@@ -108,7 +110,48 @@ pub(crate) fn draw_glyph_list<T: Thread + 'static>(
         }
     }
 
-    dst_desc.with_writer(|writer| {
+    let custom_lut = (mode == GlyphDrawMode::Lcd && ctx.lcd_contrast != 140)
+        .then(|| LcdGammaLut::new(ctx.lcd_contrast));
+    let lcd_lut: &LcdGammaLut = custom_lut
+        .as_ref()
+        .unwrap_or_else(|| LcdGammaLut::default_lut());
+    let fast_opaque_src_over = matches!(
+        ctx.composite,
+        CompositeOp::Alpha {
+            rule: RULE_SRC_OVER,
+            extra_alpha,
+        } if (extra_alpha - 1.0).abs() < 1e-6 && (ctx.color_argb >> 24) == 0xFF
+    );
+    let simple_clip = ctx.clip.rects.is_none();
+
+    let dst_max_x = i32::try_from(dst_desc.width).unwrap_or(i32::MAX);
+    let dst_max_y = i32::try_from(dst_desc.height).unwrap_or(i32::MAX);
+    let dirty_left = ctx.clip.lox.max(0);
+    let dirty_top = ctx.clip.loy.max(0);
+    let dirty_right = ctx.clip.hix.min(dst_max_x);
+    let dirty_bottom = ctx.clip.hiy.min(dst_max_y);
+    if dirty_left >= dirty_right || dirty_top >= dirty_bottom {
+        return Ok(());
+    }
+    let dirty = Rect::new(
+        dirty_left,
+        dirty_top,
+        (dirty_right - dirty_left).cast_unsigned(),
+        (dirty_bottom - dirty_top).cast_unsigned(),
+    );
+
+    let mut pixel_scratch: Vec<u8> = Vec::with_capacity(512);
+    dst_desc.with_writer_dirty(Some(dirty), |writer| {
+        let surf_w = writer.width();
+        let surf_h = writer.height();
+        let min_x = ctx.clip.lox.max(0);
+        let min_y = ctx.clip.loy.max(0);
+        let max_x = ctx.clip.hix.min(surf_w);
+        let max_y = ctx.clip.hiy.min(surf_h);
+        if min_x >= max_x || min_y >= max_y {
+            return;
+        }
+
         for i in start..end {
             let ptr = images.get(i).copied().unwrap_or(0);
             let Some(info) = strikecache::read_glyph_info(vm.as_ref(), ptr) else {
@@ -132,47 +175,97 @@ pub(crate) fn draw_glyph_list<T: Thread + 'static>(
                 pos
             };
 
-            let Some(pixels) = strikecache::read_glyph_pixels(vm.as_ref(), &info) else {
+            if info.width == 0 || info.height == 0 {
                 continue;
-            };
-            let gw = usize::from(info.width);
-            let gh = usize::from(info.height);
-            let rb = usize::from(info.row_bytes);
+            }
+            let gw = i32::from(info.width);
+            let gh = i32::from(info.height);
+            let row_start = (min_y - gy).max(0);
+            let row_end = (max_y - gy).min(gh);
+            let col_start = (min_x - gx).max(0);
+            let col_end = (max_x - gx).min(gw);
+            if row_start >= row_end || col_start >= col_end {
+                continue;
+            }
 
-            for row in 0..gh {
-                let dy = gy + i32::try_from(row).unwrap_or(0);
-                if dy < 0 || dy >= writer.height() {
-                    continue;
-                }
+            if !strikecache::read_glyph_pixels_into(vm.as_ref(), &info, &mut pixel_scratch) {
+                continue;
+            }
+            let gw_u = usize::from(info.width);
+            let rb = usize::from(info.row_bytes);
+            let col_start_u = usize::try_from(col_start).unwrap_or(0);
+            let col_end_u = usize::try_from(col_end).unwrap_or(0);
+            let span_cols = col_end_u.saturating_sub(col_start_u);
+
+            for row_i in row_start..row_end {
+                let dy = gy + row_i;
+                let row = usize::try_from(row_i).unwrap_or(0);
                 let row_off = row * rb;
-                for col in 0..gw {
-                    let dx = gx + i32::try_from(col).unwrap_or(0);
-                    if dx < 0 || dx >= writer.width() || !ctx.clip.contains(dx, dy) {
+                if simple_clip {
+                    match mode {
+                        GlyphDrawMode::Lcd if rb >= gw_u * 3 => {
+                            let start_idx = row_off + col_start_u * 3;
+                            if let Some(rgb_slice) =
+                                pixel_scratch.get(start_idx..start_idx + span_cols * 3)
+                            {
+                                writer.blend_glyph_lcd_row(
+                                    gx + col_start,
+                                    dy,
+                                    rgb_slice,
+                                    lcd_rgb_order,
+                                    ctx.color_argb,
+                                    lcd_lut,
+                                );
+                                continue;
+                            }
+                        }
+                        GlyphDrawMode::Antialiased | GlyphDrawMode::Lcd if fast_opaque_src_over => {
+                            let start_idx = row_off + col_start_u;
+                            if let Some(cov_slice) =
+                                pixel_scratch.get(start_idx..start_idx + span_cols)
+                            {
+                                writer.blend_glyph_aa_row_opaque_src_over(
+                                    gx + col_start,
+                                    dy,
+                                    cov_slice,
+                                    ctx.color_argb,
+                                );
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for col_i in col_start..col_end {
+                    let dx = gx + col_i;
+                    if !simple_clip && !ctx.clip.contains(dx, dy) {
                         continue;
                     }
+                    let col = usize::try_from(col_i).unwrap_or(0);
                     match mode {
-                        GlyphDrawMode::Lcd if rb >= gw * 3 => {
+                        GlyphDrawMode::Lcd if rb >= gw_u * 3 => {
                             let idx = row_off + col * 3;
-                            let c0 = pixels.get(idx).copied().unwrap_or(0);
-                            let c1 = pixels.get(idx + 1).copied().unwrap_or(0);
-                            let c2 = pixels.get(idx + 2).copied().unwrap_or(0);
-                            let (ar, ag, ab) = if lcd_rgb_order {
-                                (c0, c1, c2)
+                            let c0 = pixel_scratch.get(idx).copied().unwrap_or(0);
+                            let c1 = pixel_scratch.get(idx + 1).copied().unwrap_or(0);
+                            let c2 = pixel_scratch.get(idx + 2).copied().unwrap_or(0);
+                            let coverage = if lcd_rgb_order {
+                                [c0, c1, c2]
                             } else {
-                                (c2, c1, c0)
+                                [c2, c1, c0]
                             };
-                            writer.blend_pixel_lcd(dx, dy, ctx.color_argb, ar, ag, ab);
+                            writer.blend_pixel_lcd(dx, dy, ctx.color_argb, coverage, lcd_lut);
                         }
                         GlyphDrawMode::Mono => {
-                            let cov = if rb >= gw {
-                                if pixels.get(row_off + col).copied().unwrap_or(0) != 0 {
+                            let cov = if rb >= gw_u {
+                                if pixel_scratch.get(row_off + col).copied().unwrap_or(0) != 0 {
                                     255u8
                                 } else {
                                     0u8
                                 }
                             } else {
                                 // 1-bit MSB-first packed bitmap fallback.
-                                let byte = pixels.get(row_off + col / 8).copied().unwrap_or(0);
+                                let byte =
+                                    pixel_scratch.get(row_off + col / 8).copied().unwrap_or(0);
                                 if (byte & (0x80 >> (col % 8))) != 0 {
                                     255u8
                                 } else {
@@ -180,13 +273,21 @@ pub(crate) fn draw_glyph_list<T: Thread + 'static>(
                                 }
                             };
                             if cov != 0 {
-                                writer.blend_pixel(dx, dy, ctx.color_argb, ctx.composite, cov);
+                                if fast_opaque_src_over {
+                                    writer.write_argb(dx, dy, ctx.color_argb);
+                                } else {
+                                    writer.blend_pixel(dx, dy, ctx.color_argb, ctx.composite, cov);
+                                }
                             }
                         }
                         GlyphDrawMode::Antialiased | GlyphDrawMode::Lcd => {
-                            let cov = pixels.get(row_off + col).copied().unwrap_or(0);
+                            let cov = pixel_scratch.get(row_off + col).copied().unwrap_or(0);
                             if cov != 0 {
-                                writer.blend_pixel(dx, dy, ctx.color_argb, ctx.composite, cov);
+                                if fast_opaque_src_over {
+                                    writer.blend_glyph_opaque_src_over(dx, dy, ctx.color_argb, cov);
+                                } else {
+                                    writer.blend_pixel(dx, dy, ctx.color_argb, ctx.composite, cov);
+                                }
                             }
                         }
                     }

@@ -477,6 +477,9 @@ pub async fn bind_0<T: Thread + 'static>(
     };
     #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let addr = inet_socket_address(&inet_addr_obj, prefer_ipv6, port as u16)?;
+    if let Some(sock_addr) = addr.as_socket() {
+        crate::sandbox::check_network_listen(vm.as_ref(), sock_addr.port())?;
+    }
     if let Err(error) = socket.bind(&addr) {
         return Err(ristretto_types::JavaError::BindException(format!(
             "Net.bind0(addr={addr:?}): {error}"
@@ -502,6 +505,10 @@ pub async fn connect_0<T: Thread + 'static>(
     let fd = get_fd(&fd_value)?;
     #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let addr = inet_socket_address(&inet_addr_obj, prefer_ipv6, port as u16)?;
+    if let Some(sock_addr) = addr.as_socket() {
+        let host = sock_addr.ip().to_string();
+        crate::sandbox::check_network_connect(vm.as_ref(), &host, sock_addr.port())?;
+    }
     #[cfg(not(windows))]
     let (result, non_blocking) = {
         let handle = vm

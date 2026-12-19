@@ -8,10 +8,16 @@ use super::{
 };
 use crate::sun::font::strikecache;
 use ristretto_types::{Result, VM};
+use std::cell::RefCell;
 use std::sync::Arc;
 use swash::scale::image::Content;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
 use swash::zeno::{Command, Format, PathData, Transform, Vector};
+
+thread_local! {
+    /// Per-thread reusable `swash::ScaleContext` avoiding heap reallocations per glyph.
+    static SCALE_CONTEXT: RefCell<ScaleContext> = RefCell::new(ScaleContext::new());
+}
 
 /// `Path2D` segment type constants.
 const SEG_MOVETO: i8 = 0;
@@ -262,60 +268,62 @@ impl ScalerContext {
             return (Vec::new(), Vec::new());
         };
         let pt_size = self.point_size();
-        let mut scale_ctx = ScaleContext::new();
-        #[expect(clippy::cast_possible_truncation)]
-        let mut scaler = scale_ctx
-            .builder(font_ref)
-            .size(pt_size as f32)
-            .hint(false)
-            .build();
-        let Some(mut outline) = scaler.scale_outline(glyph_id) else {
-            return (Vec::new(), Vec::new());
-        };
-        let embolden = self.embolden_strength(pt_size);
-        if embolden > 0.0 {
-            outline.embolden(embolden, embolden);
-        }
-        if let Some(tx) = self.normalized_zeno_transform(pt_size) {
-            outline.transform(&tx);
-        }
+        SCALE_CONTEXT.with(|cell| {
+            let mut scale_ctx = cell.borrow_mut();
+            #[expect(clippy::cast_possible_truncation)]
+            let mut scaler = scale_ctx
+                .builder(font_ref)
+                .size(pt_size as f32)
+                .hint(false)
+                .build();
+            let Some(mut outline) = scaler.scale_outline(glyph_id) else {
+                return (Vec::new(), Vec::new());
+            };
+            let embolden = self.embolden_strength(pt_size);
+            if embolden > 0.0 {
+                outline.embolden(embolden, embolden);
+            }
+            if let Some(tx) = self.normalized_zeno_transform(pt_size) {
+                outline.transform(&tx);
+            }
 
-        let mut types = Vec::new();
-        let mut coords = Vec::new();
-        for cmd in outline.path().commands() {
-            match cmd {
-                Command::MoveTo(p) => {
-                    types.push(SEG_MOVETO);
-                    coords.push(p.x + offset_x);
-                    coords.push(-p.y + offset_y);
-                }
-                Command::LineTo(p) => {
-                    types.push(SEG_LINETO);
-                    coords.push(p.x + offset_x);
-                    coords.push(-p.y + offset_y);
-                }
-                Command::QuadTo(c, p) => {
-                    types.push(SEG_QUADTO);
-                    coords.push(c.x + offset_x);
-                    coords.push(-c.y + offset_y);
-                    coords.push(p.x + offset_x);
-                    coords.push(-p.y + offset_y);
-                }
-                Command::CurveTo(c1, c2, p) => {
-                    types.push(SEG_CUBICTO);
-                    coords.push(c1.x + offset_x);
-                    coords.push(-c1.y + offset_y);
-                    coords.push(c2.x + offset_x);
-                    coords.push(-c2.y + offset_y);
-                    coords.push(p.x + offset_x);
-                    coords.push(-p.y + offset_y);
-                }
-                Command::Close => {
-                    types.push(SEG_CLOSE);
+            let mut types = Vec::new();
+            let mut coords = Vec::new();
+            for cmd in outline.path().commands() {
+                match cmd {
+                    Command::MoveTo(p) => {
+                        types.push(SEG_MOVETO);
+                        coords.push(p.x + offset_x);
+                        coords.push(-p.y + offset_y);
+                    }
+                    Command::LineTo(p) => {
+                        types.push(SEG_LINETO);
+                        coords.push(p.x + offset_x);
+                        coords.push(-p.y + offset_y);
+                    }
+                    Command::QuadTo(c, p) => {
+                        types.push(SEG_QUADTO);
+                        coords.push(c.x + offset_x);
+                        coords.push(-c.y + offset_y);
+                        coords.push(p.x + offset_x);
+                        coords.push(-p.y + offset_y);
+                    }
+                    Command::CurveTo(c1, c2, p) => {
+                        types.push(SEG_CUBICTO);
+                        coords.push(c1.x + offset_x);
+                        coords.push(-c1.y + offset_y);
+                        coords.push(c2.x + offset_x);
+                        coords.push(-c2.y + offset_y);
+                        coords.push(p.x + offset_x);
+                        coords.push(-p.y + offset_y);
+                    }
+                    Command::Close => {
+                        types.push(SEG_CLOSE);
+                    }
                 }
             }
-        }
-        (types, coords)
+            (types, coords)
+        })
     }
 
     /// Returns the `Java2D` Y-down bounding box `[x, y, width, height]` of `glyph_id`'s outline.
@@ -325,31 +333,33 @@ impl ScalerContext {
             return [0.0; 4];
         };
         let pt_size = self.point_size();
-        let mut scale_ctx = ScaleContext::new();
-        #[expect(clippy::cast_possible_truncation)]
-        let mut scaler = scale_ctx
-            .builder(font_ref)
-            .size(pt_size as f32)
-            .hint(false)
-            .build();
-        let Some(mut outline) = scaler.scale_outline(glyph_id) else {
-            return [0.0; 4];
-        };
-        let embolden = self.embolden_strength(pt_size);
-        if embolden > 0.0 {
-            outline.embolden(embolden, embolden);
-        }
-        if let Some(tx) = self.normalized_zeno_transform(pt_size) {
-            outline.transform(&tx);
-        }
-        if outline.points().is_empty() {
-            return [0.0; 4];
-        }
-        let bounds = outline.bounds();
-        let w = (bounds.max.x - bounds.min.x).max(0.0);
-        let h = (bounds.max.y - bounds.min.y).max(0.0);
-        // Convert Y-up bounds [min.y..max.y] to Java2D Y-down [-max.y..-min.y]
-        [bounds.min.x, -bounds.max.y, w, h]
+        SCALE_CONTEXT.with(|cell| {
+            let mut scale_ctx = cell.borrow_mut();
+            #[expect(clippy::cast_possible_truncation)]
+            let mut scaler = scale_ctx
+                .builder(font_ref)
+                .size(pt_size as f32)
+                .hint(false)
+                .build();
+            let Some(mut outline) = scaler.scale_outline(glyph_id) else {
+                return [0.0; 4];
+            };
+            let embolden = self.embolden_strength(pt_size);
+            if embolden > 0.0 {
+                outline.embolden(embolden, embolden);
+            }
+            if let Some(tx) = self.normalized_zeno_transform(pt_size) {
+                outline.transform(&tx);
+            }
+            if outline.points().is_empty() {
+                return [0.0; 4];
+            }
+            let bounds = outline.bounds();
+            let w = (bounds.max.x - bounds.min.x).max(0.0);
+            let h = (bounds.max.y - bounds.min.y).max(0.0);
+            // Convert Y-up bounds [min.y..max.y] to Java2D Y-down [-max.y..-min.y]
+            [bounds.min.x, -bounds.max.y, w, h]
+        })
     }
 
     /// Returns a specific scaled outline control point for `GPOS` anchor attachment.
@@ -361,23 +371,25 @@ impl ScalerContext {
     ) -> Option<(f32, f32)> {
         let font_ref = self.face.as_font_ref()?;
         let pt_size = self.point_size();
-        let mut scale_ctx = ScaleContext::new();
-        #[expect(clippy::cast_possible_truncation)]
-        let mut scaler = scale_ctx
-            .builder(font_ref)
-            .size(pt_size as f32)
-            .hint(false)
-            .build();
-        let mut outline = scaler.scale_outline(glyph_id)?;
-        let embolden = self.embolden_strength(pt_size);
-        if embolden > 0.0 {
-            outline.embolden(embolden, embolden);
-        }
-        if let Some(tx) = self.normalized_zeno_transform(pt_size) {
-            outline.transform(&tx);
-        }
-        let pt = outline.points().get(pt_number)?;
-        Some((pt.x, -pt.y))
+        SCALE_CONTEXT.with(|cell| {
+            let mut scale_ctx = cell.borrow_mut();
+            #[expect(clippy::cast_possible_truncation)]
+            let mut scaler = scale_ctx
+                .builder(font_ref)
+                .size(pt_size as f32)
+                .hint(false)
+                .build();
+            let mut outline = scaler.scale_outline(glyph_id)?;
+            let embolden = self.embolden_strength(pt_size);
+            if embolden > 0.0 {
+                outline.embolden(embolden, embolden);
+            }
+            if let Some(tx) = self.normalized_zeno_transform(pt_size) {
+                outline.transform(&tx);
+            }
+            let pt = outline.points().get(pt_number)?;
+            Some((pt.x, -pt.y))
+        })
     }
 
     /// Rasterizes `glyph_id` into a `RasterizedGlyph` suitable for `StrikeCache` off-heap storage.
@@ -410,122 +422,478 @@ impl ScalerContext {
             self.aa_hint,
             AA_LCD_HRGB | AA_LCD_HBGR | AA_LCD_VRGB | AA_LCD_VBGR
         );
-        let is_bgr = matches!(self.aa_hint, AA_LCD_HBGR | AA_LCD_VBGR);
-        let format = if is_lcd {
-            if is_bgr {
-                Format::subpixel_bgra()
-            } else {
-                Format::Subpixel
-            }
-        } else {
-            Format::Alpha
-        };
 
-        let mut scale_ctx = ScaleContext::new();
-        let hint = self.aa_hint == AA_OFF && Self::is_upright(self.glyph_tx);
-        #[expect(clippy::cast_possible_truncation)]
-        let mut scaler = scale_ctx
-            .builder(font_ref)
-            .size(pt_size as f32)
-            .hint(hint)
-            .build();
-        let sources = [
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-            Source::Bitmap(StrikeWith::BestFit),
-        ];
-        let mut renderer = Render::new(&sources);
-        renderer.format(format);
-        renderer.offset(Vector::new(subpixel_offset.0, -subpixel_offset.1));
+        let hint = self.fm_hint == FM_OFF && Self::is_upright(self.glyph_tx);
         let embolden = self.embolden_strength(pt_size);
-        if embolden > 0.0 {
-            renderer.embolden(embolden);
-        }
-        if let Some(tx) = self.normalized_zeno_transform(pt_size) {
-            renderer.transform(Some(tx));
-        }
-        let Some(image) = renderer.render(&mut scaler, glyph_id) else {
-            return empty;
-        };
-        let img_width = image.placement.width;
-        let img_height = image.placement.height;
-        if img_width == 0 || img_height == 0 || image.data.is_empty() {
-            return empty;
-        }
-        let (Ok(width), Ok(height)) = (u16::try_from(img_width), u16::try_from(img_height)) else {
-            return empty;
-        };
+        let norm_tx = self.normalized_zeno_transform(pt_size);
 
-        let (row_bytes, pixels) = match image.content {
-            Content::Color => {
-                // Convert straight RGBA bytes to premultiplied IntArgbPre (native-endian u32).
-                let Some(rb) = width.checked_mul(4) else {
-                    return empty;
+        SCALE_CONTEXT.with(|cell| {
+            let mut scale_ctx = cell.borrow_mut();
+            #[expect(clippy::cast_possible_truncation)]
+            let mut scaler = scale_ctx
+                .builder(font_ref)
+                .size(pt_size as f32)
+                .hint(hint)
+                .build();
+
+            // For monochrome (AA_OFF) text, rasterize the hinted outline directly with
+            // pixel-center non-zero winding + dropout control (matching FreeType
+            // FT_RENDER_MODE_MONO) so 12pt stems stay crisp 1px instead of blotchy 2px
+            // blobs or vanished thin crossbars.
+            if self.aa_hint == AA_OFF
+                && let Some(mut outline) = scaler.scale_outline(glyph_id)
+            {
+                if embolden > 0.0 {
+                    outline.embolden(embolden, embolden);
+                }
+                if let Some(tx) = norm_tx {
+                    outline.transform(&tx);
+                }
+                if let Some(mono) =
+                    rasterize_mono_outline(&outline, subpixel_offset, advance_x, advance_y)
+                {
+                    return mono;
+                }
+            }
+
+            // For subpixel LCD modes, rasterize hinted outline glyphs at 3x horizontal
+            // resolution with Format::Alpha and apply FreeType's exact 5-tap FIR filter
+            // ([8, 77, 86, 77, 8] / 256). Color emoji/bitmaps bypass 3x LCD stretching.
+            let has_color_source = font_ref.color_palettes().next().is_some();
+            if is_lcd && !has_color_source {
+                let lcd_tx = match norm_tx {
+                    Some(t) => Transform::new(t.xx * 3.0, t.xy, t.yx * 3.0, t.yy, 0.0, 0.0),
+                    None => Transform::scale(3.0, 1.0),
                 };
-                let mut out = Vec::with_capacity(usize::from(rb) * usize::from(height));
-                for chunk in image.data.as_chunks::<4>().0 {
-                    let r = u32::from(chunk.first().copied().unwrap_or(0));
-                    let g = u32::from(chunk.get(1).copied().unwrap_or(0));
-                    let b = u32::from(chunk.get(2).copied().unwrap_or(0));
-                    let a = u32::from(chunk.get(3).copied().unwrap_or(0));
-                    let pr = (r * a + 127) / 255;
-                    let pg = (g * a + 127) / 255;
-                    let pb = (b * a + 127) / 255;
-                    let argb_pre = (a << 24) | (pr << 16) | (pg << 8) | pb;
-                    out.extend_from_slice(&argb_pre.to_ne_bytes());
+                let lcd_sources = [Source::Outline, Source::Bitmap(StrikeWith::BestFit)];
+                let mut renderer = Render::new(&lcd_sources);
+                renderer.format(Format::Alpha);
+                renderer.offset(Vector::new(subpixel_offset.0 * 3.0, -subpixel_offset.1));
+                if embolden > 0.0 {
+                    renderer.embolden(embolden);
                 }
-                (rb, out)
-            }
-            Content::SubpixelMask => {
-                // Convert 4-byte RGBA subpixel mask into OpenJDK's 3-byte RGB (or BGR) LCD mask.
-                let Some(rb) = width.checked_mul(3) else {
-                    return empty;
-                };
-                let mut out = Vec::with_capacity(usize::from(rb) * usize::from(height));
-                for chunk in image.data.as_chunks::<4>().0 {
-                    let c0 = chunk.first().copied().unwrap_or(0);
-                    let c1 = chunk.get(1).copied().unwrap_or(0);
-                    let c2 = chunk.get(2).copied().unwrap_or(0);
-                    if is_bgr {
-                        out.push(c2);
-                        out.push(c1);
-                        out.push(c0);
-                    } else {
-                        out.push(c0);
-                        out.push(c1);
-                        out.push(c2);
-                    }
+                renderer.transform(Some(lcd_tx));
+                if let Some(image) = renderer.render(&mut scaler, glyph_id)
+                    && image.placement.width > 0
+                    && image.placement.height > 0
+                    && !image.data.is_empty()
+                    && let Ok(height) = u16::try_from(image.placement.height)
+                    && let Some((px_left, out_w, out_rb, pixels)) = filter_lcd_3x_alpha(
+                        &image.data,
+                        image.placement.left,
+                        image.placement.width,
+                        height,
+                    )
+                {
+                    #[expect(clippy::cast_precision_loss)]
+                    let top_left_x = px_left as f32;
+                    #[expect(clippy::cast_precision_loss)]
+                    let top_left_y = -(image.placement.top as f32);
+                    return RasterizedGlyph {
+                        advance_x,
+                        advance_y,
+                        width: out_w,
+                        height,
+                        row_bytes: out_rb,
+                        top_left_x,
+                        top_left_y,
+                        pixels,
+                    };
                 }
-                (rb, out)
             }
-            Content::Mask => {
-                let mut out = image.data;
-                if self.aa_hint == AA_OFF {
-                    for px in &mut out {
-                        *px = if *px >= 128 { 255 } else { 0 };
-                    }
-                }
-                (width, out)
-            }
-        };
 
-        #[expect(clippy::cast_precision_loss)]
-        let top_left_x = image.placement.left as f32;
-        #[expect(clippy::cast_precision_loss)]
-        let top_left_y = -(image.placement.top as f32);
+            let sources = [
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+                Source::Outline,
+                Source::Bitmap(StrikeWith::BestFit),
+            ];
+            let mut renderer = Render::new(&sources);
+            renderer.format(Format::Alpha);
+            renderer.offset(Vector::new(subpixel_offset.0, -subpixel_offset.1));
+            if embolden > 0.0 {
+                renderer.embolden(embolden);
+            }
+            if let Some(tx) = norm_tx {
+                renderer.transform(Some(tx));
+            }
+            let Some(image) = renderer.render(&mut scaler, glyph_id) else {
+                return empty;
+            };
+            let img_width = image.placement.width;
+            let img_height = image.placement.height;
+            if img_width == 0 || img_height == 0 || image.data.is_empty() {
+                return empty;
+            }
+            let (Ok(width), Ok(height)) = (u16::try_from(img_width), u16::try_from(img_height))
+            else {
+                return empty;
+            };
 
-        RasterizedGlyph {
-            advance_x,
-            advance_y,
-            width,
-            height,
-            row_bytes,
-            top_left_x,
-            top_left_y,
-            pixels,
+            #[expect(clippy::cast_precision_loss)]
+            let top_left_x = image.placement.left as f32;
+            #[expect(clippy::cast_precision_loss)]
+            let top_left_y = -(image.placement.top as f32);
+
+            let (row_bytes, pixels) = match image.content {
+                Content::Color => {
+                    // Convert straight RGBA bytes to premultiplied IntArgbPre (native-endian u32).
+                    let Some(rb) = width.checked_mul(4) else {
+                        return empty;
+                    };
+                    let mut out = Vec::with_capacity(usize::from(rb) * usize::from(height));
+                    for chunk in image.data.as_chunks::<4>().0 {
+                        let r = u32::from(chunk.first().copied().unwrap_or(0));
+                        let g = u32::from(chunk.get(1).copied().unwrap_or(0));
+                        let b = u32::from(chunk.get(2).copied().unwrap_or(0));
+                        let a = u32::from(chunk.get(3).copied().unwrap_or(0));
+                        let pr = (r * a + 127) / 255;
+                        let pg = (g * a + 127) / 255;
+                        let pb = (b * a + 127) / 255;
+                        let argb_pre = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                        out.extend_from_slice(&argb_pre.to_ne_bytes());
+                    }
+                    (rb, out)
+                }
+                Content::Mask | Content::SubpixelMask => {
+                    let mut out = image.data;
+                    if self.aa_hint == AA_OFF {
+                        for px in &mut out {
+                            *px = if *px >= 128 { 255 } else { 0 };
+                        }
+                    }
+                    (width, out)
+                }
+            };
+
+            RasterizedGlyph {
+                advance_x,
+                advance_y,
+                width,
+                height,
+                row_bytes,
+                top_left_x,
+                top_left_y,
+                pixels,
+            }
+        })
+    }
+}
+
+/// Applies `FreeType`'s `FT_LCD_FILTER_DEFAULT` 5-tap FIR filter (`[8, 77, 86, 77, 8] / 256`)
+/// horizontally across a 3x-oversampled `Format::Alpha` mask, producing 3-byte-per-pixel spatial
+/// subpixel masks (`[left, center, right]`) aligned to whole pixel boundaries.
+fn filter_lcd_3x_alpha(
+    alpha_3x: &[u8],
+    sub_left: i32,
+    sub_width: u32,
+    height: u16,
+) -> Option<(i32, u16, u16, Vec<u8>)> {
+    const WEIGHTS: [u32; 5] = [8, 77, 86, 77, 8];
+    let sub_w_usize = usize::try_from(sub_width).ok()?;
+    let sub_w_i32 = i32::try_from(sub_width).ok()?;
+    let h_usize = usize::from(height);
+    if sub_w_usize == 0 || h_usize == 0 {
+        return None;
+    }
+
+    // After 5-tap FIR (radius 2 subpixels), non-zero energy spans [sub_left - 2, sub_left + sub_w + 2).
+    let px_left = sub_left.saturating_sub(2).div_euclid(3);
+    let px_right = sub_left
+        .saturating_add(sub_w_i32)
+        .saturating_add(4)
+        .div_euclid(3);
+    let out_w_i32 = px_right.checked_sub(px_left)?;
+    if out_w_i32 <= 0 {
+        return None;
+    }
+    let out_w = u16::try_from(out_w_i32).ok()?;
+    let out_rb = out_w.checked_mul(3)?;
+    let out_rb_usize = usize::from(out_rb);
+    let mut out = vec![0u8; out_rb_usize.checked_mul(h_usize)?];
+
+    let origin_sub = px_left.saturating_mul(3);
+    for row in 0..h_usize {
+        let src_row_start = row * sub_w_usize;
+        let out_row_start = row * out_rb_usize;
+        for k in 0..out_rb_usize {
+            let g_sub = origin_sub.saturating_add(i32::try_from(k).unwrap_or(0));
+            let s_center = g_sub.saturating_sub(sub_left);
+            let mut acc = 128u32;
+            for (tap, &weight) in WEIGHTS.iter().enumerate() {
+                let sample_idx = s_center + i32::try_from(tap).unwrap_or(0) - 2;
+                if sample_idx >= 0
+                    && let Ok(u_idx) = usize::try_from(sample_idx)
+                    && u_idx < sub_w_usize
+                    && let Some(&val) = alpha_3x.get(src_row_start + u_idx)
+                {
+                    acc += u32::from(val) * weight;
+                }
+            }
+            if let Some(slot) = out.get_mut(out_row_start + k) {
+                *slot = u8::try_from((acc >> 8).min(255)).unwrap_or(255);
+            }
         }
     }
+    Some((px_left, out_w, out_rb, out))
+}
+
+/// Flattens a quadratic Bézier curve `(p0, c, p1)` into line segments in `edges`.
+fn flatten_quad(
+    p0: (f32, f32),
+    ctrl: (f32, f32),
+    p1: (f32, f32),
+    depth: u8,
+    edges: &mut Vec<(f32, f32, f32, f32)>,
+) {
+    let mx = 0.5f32.mul_add(p0.0 + p1.0, -ctrl.0);
+    let my = 0.5f32.mul_add(p0.1 + p1.1, -ctrl.1);
+    if depth >= 6 || mx.mul_add(mx, my * my) <= 0.015 {
+        if (p0.0 - p1.0).abs() > 1e-6 || (p0.1 - p1.1).abs() > 1e-6 {
+            edges.push((p0.0, p0.1, p1.0, p1.1));
+        }
+        return;
+    }
+    let q0 = (f32::midpoint(p0.0, ctrl.0), f32::midpoint(p0.1, ctrl.1));
+    let q1 = (f32::midpoint(ctrl.0, p1.0), f32::midpoint(ctrl.1, p1.1));
+    let mid = (f32::midpoint(q0.0, q1.0), f32::midpoint(q0.1, q1.1));
+    flatten_quad(p0, q0, mid, depth + 1, edges);
+    flatten_quad(mid, q1, p1, depth + 1, edges);
+}
+
+/// Flattens a cubic Bézier curve `(p0, c1, c2, p1)` into line segments in `edges`.
+fn flatten_cubic(
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p1: (f32, f32),
+    depth: u8,
+    edges: &mut Vec<(f32, f32, f32, f32)>,
+) {
+    let d1x = 3.0f32.mul_add(c1.0, -2.0f32.mul_add(p0.0, p1.0));
+    let d1y = 3.0f32.mul_add(c1.1, -2.0f32.mul_add(p0.1, p1.1));
+    let d2x = 3.0f32.mul_add(c2.0, -2.0f32.mul_add(p1.0, p0.0));
+    let d2y = 3.0f32.mul_add(c2.1, -2.0f32.mul_add(p1.1, p0.1));
+    let err = d1x.mul_add(d1x, d1y * d1y).max(d2x.mul_add(d2x, d2y * d2y));
+    if depth >= 6 || err <= 0.15 {
+        if (p0.0 - p1.0).abs() > 1e-6 || (p0.1 - p1.1).abs() > 1e-6 {
+            edges.push((p0.0, p0.1, p1.0, p1.1));
+        }
+        return;
+    }
+    let a0 = (f32::midpoint(p0.0, c1.0), f32::midpoint(p0.1, c1.1));
+    let a1 = (f32::midpoint(c1.0, c2.0), f32::midpoint(c1.1, c2.1));
+    let a2 = (f32::midpoint(c2.0, p1.0), f32::midpoint(c2.1, p1.1));
+    let b0 = (f32::midpoint(a0.0, a1.0), f32::midpoint(a0.1, a1.1));
+    let b1 = (f32::midpoint(a1.0, a2.0), f32::midpoint(a1.1, a2.1));
+    let mid = (f32::midpoint(b0.0, b1.0), f32::midpoint(b0.1, b1.1));
+    flatten_cubic(p0, a0, b0, mid, depth + 1, edges);
+    flatten_cubic(mid, b1, a2, p1, depth + 1, edges);
+}
+
+/// Rasterizes a hinted glyph outline in monochrome (`0` or `255`) using pixel-center non-zero
+/// winding scan conversion plus horizontal and vertical dropout control (matching `FreeType`
+/// `FT_RENDER_MODE_MONO`).
+#[expect(clippy::too_many_lines)]
+fn rasterize_mono_outline(
+    outline: &swash::scale::outline::Outline,
+    subpixel_offset: (f32, f32),
+    advance_x: f32,
+    advance_y: f32,
+) -> Option<RasterizedGlyph> {
+    if outline.points().is_empty() {
+        return Some(RasterizedGlyph {
+            advance_x,
+            advance_y,
+            width: 0,
+            height: 0,
+            row_bytes: 0,
+            top_left_x: 0.0,
+            top_left_y: 0.0,
+            pixels: Vec::new(),
+        });
+    }
+
+    let ox = subpixel_offset.0;
+    let oy = subpixel_offset.1;
+    let mut edges: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(outline.points().len() * 2);
+    let mut cur = (0.0f32, 0.0f32);
+    let mut start = (0.0f32, 0.0f32);
+    for cmd in outline.path().commands() {
+        match cmd {
+            Command::MoveTo(p) => {
+                cur = (p.x + ox, -p.y + oy);
+                start = cur;
+            }
+            Command::LineTo(p) => {
+                let next = (p.x + ox, -p.y + oy);
+                if (cur.0 - next.0).abs() > 1e-6 || (cur.1 - next.1).abs() > 1e-6 {
+                    edges.push((cur.0, cur.1, next.0, next.1));
+                }
+                cur = next;
+            }
+            Command::QuadTo(c, p) => {
+                let ctrl = (c.x + ox, -c.y + oy);
+                let next = (p.x + ox, -p.y + oy);
+                flatten_quad(cur, ctrl, next, 0, &mut edges);
+                cur = next;
+            }
+            Command::CurveTo(c1, c2, p) => {
+                let ctrl1 = (c1.x + ox, -c1.y + oy);
+                let ctrl2 = (c2.x + ox, -c2.y + oy);
+                let next = (p.x + ox, -p.y + oy);
+                flatten_cubic(cur, ctrl1, ctrl2, next, 0, &mut edges);
+                cur = next;
+            }
+            Command::Close => {
+                if (cur.0 - start.0).abs() > 1e-6 || (cur.1 - start.1).abs() > 1e-6 {
+                    edges.push((cur.0, cur.1, start.0, start.1));
+                }
+                cur = start;
+            }
+        }
+    }
+    if edges.is_empty() {
+        return None;
+    }
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(ax, ay, bx, by) in &edges {
+        min_x = min_x.min(ax).min(bx);
+        max_x = max_x.max(ax).max(bx);
+        min_y = min_y.min(ay).min(by);
+        max_y = max_y.max(ay).max(by);
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return None;
+    }
+
+    #[expect(clippy::cast_possible_truncation)]
+    let x0 = min_x.floor() as i32;
+    #[expect(clippy::cast_possible_truncation)]
+    let y0 = min_y.floor() as i32;
+    #[expect(clippy::cast_possible_truncation)]
+    let x1 = max_x.ceil() as i32;
+    #[expect(clippy::cast_possible_truncation)]
+    let y1 = max_y.ceil() as i32;
+    let width_i32 = (x1 - x0).max(0);
+    let height_i32 = (y1 - y0).max(0);
+    if width_i32 == 0 || height_i32 == 0 || width_i32 > 4096 || height_i32 > 4096 {
+        return None;
+    }
+    let width = u16::try_from(width_i32).ok()?;
+    let height = u16::try_from(height_i32).ok()?;
+    let w_usize = usize::from(width);
+    let h_usize = usize::from(height);
+    let mut pixels = vec![0u8; w_usize.checked_mul(h_usize)?];
+    let mut crossings: Vec<(f32, i32)> = Vec::with_capacity(16);
+
+    #[expect(clippy::cast_precision_loss)]
+    let x0_f = x0 as f32;
+    #[expect(clippy::cast_precision_loss)]
+    let y0_f = y0 as f32;
+
+    // Horizontal scanlines: pixel-center non-zero winding + horizontal dropout control.
+    for row in 0..h_usize {
+        #[expect(clippy::cast_precision_loss)]
+        let cy = y0_f + (row as f32) + 0.5;
+        crossings.clear();
+        for &(ax, ay, bx, by) in &edges {
+            if (ay <= cy && by > cy) || (by <= cy && ay > cy) {
+                let t = (cy - ay) / (by - ay);
+                let x_hit = t.mul_add(bx - ax, ax);
+                let dir = if by > ay { 1 } else { -1 };
+                crossings.push((x_hit, dir));
+            }
+        }
+        crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0i32;
+        let mut span_start = 0.0f32;
+        for &(x_hit, dir) in &crossings {
+            let prev = winding;
+            winding += dir;
+            if prev == 0 && winding != 0 {
+                span_start = x_hit;
+            } else if prev != 0 && winding == 0 && x_hit > span_start {
+                #[expect(clippy::cast_possible_truncation)]
+                let c0 = ((span_start - x0_f - 0.5).ceil() as i32).max(0);
+                #[expect(clippy::cast_possible_truncation)]
+                let c1 = ((x_hit - x0_f - 0.5).floor() as i32).min(width_i32 - 1);
+                if c0 <= c1 {
+                    for col in c0..=c1 {
+                        if let Ok(uc) = usize::try_from(col)
+                            && let Some(slot) = pixels.get_mut(row * w_usize + uc)
+                        {
+                            *slot = 255;
+                        }
+                    }
+                } else if x_hit - span_start > 0.05 {
+                    #[expect(clippy::cast_possible_truncation)]
+                    let mid = ((f32::midpoint(span_start, x_hit) - x0_f).floor() as i32)
+                        .clamp(0, width_i32 - 1);
+                    if let Ok(uc) = usize::try_from(mid)
+                        && let Some(slot) = pixels.get_mut(row * w_usize + uc)
+                    {
+                        *slot = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    // Vertical dropout control: preserve thin horizontal bars/crossbars (e.g. 'e', 'H', 't').
+    for col in 0..w_usize {
+        #[expect(clippy::cast_precision_loss)]
+        let cx = x0_f + (col as f32) + 0.5;
+        crossings.clear();
+        for &(ax, ay, bx, by) in &edges {
+            if (ax <= cx && bx > cx) || (bx <= cx && ax > cx) {
+                let t = (cx - ax) / (bx - ax);
+                let y_hit = t.mul_add(by - ay, ay);
+                let dir = if bx > ax { 1 } else { -1 };
+                crossings.push((y_hit, dir));
+            }
+        }
+        crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut winding = 0i32;
+        let mut span_start = 0.0f32;
+        for &(y_hit, dir) in &crossings {
+            let prev = winding;
+            winding += dir;
+            if prev == 0 && winding != 0 {
+                span_start = y_hit;
+            } else if prev != 0 && winding == 0 && y_hit > span_start {
+                #[expect(clippy::cast_possible_truncation)]
+                let r0 = ((span_start - y0_f - 0.5).ceil() as i32).max(0);
+                #[expect(clippy::cast_possible_truncation)]
+                let r1 = ((y_hit - y0_f - 0.5).floor() as i32).min(height_i32 - 1);
+                if r0 > r1 && y_hit - span_start > 0.05 {
+                    #[expect(clippy::cast_possible_truncation)]
+                    let mid = ((f32::midpoint(span_start, y_hit) - y0_f).floor() as i32)
+                        .clamp(0, height_i32 - 1);
+                    if let Ok(ur) = usize::try_from(mid)
+                        && let Some(slot) = pixels.get_mut(ur * w_usize + col)
+                    {
+                        *slot = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(RasterizedGlyph {
+        advance_x,
+        advance_y,
+        width,
+        height,
+        row_bytes: width,
+        top_left_x: x0_f,
+        top_left_y: y0_f,
+        pixels,
+    })
 }
 
 /// Rasterizes a glyph and writes its contiguous `GlyphInfo + pixels` block into VM native memory.

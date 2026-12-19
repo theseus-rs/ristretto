@@ -1,9 +1,10 @@
+use crate::sun::awt::display_state::AwtDisplayState;
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::Value;
+use ristretto_classloader::{Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{
+    FileDialogMode, FileDialogRequest, JavaObject, Parameters, Result, Thread, VM,
+};
 use std::sync::Arc;
 
 #[intrinsic_method("sun/awt/X11/GtkFileDialogPeer.initIDs()V", Any)]
@@ -11,10 +12,7 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/GtkFileDialogPeer.initIDs()V".to_string())
-            .into(),
-    )
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/GtkFileDialogPeer.quit()V", Any)]
@@ -22,26 +20,102 @@ pub fn quit<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/X11/GtkFileDialogPeer.quit()V".to_string()).into())
+    Ok(None)
 }
 
 #[intrinsic_method(
     "sun/awt/X11/GtkFileDialogPeer.run(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/io/FilenameFilter;ZII)V",
     Any
 )]
-pub fn run<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn run<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _y = parameters.pop_int()?;
     let _x = parameters.pop_int()?;
-    let _multiple = parameters.pop_bool()?;
-    let _jfilter = parameters.pop_reference()?;
-    let _jfile = parameters.pop_reference()?;
-    let _jdir = parameters.pop_reference()?;
-    let _mode = parameters.pop_int()?;
-    let _jtitle = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/X11/GtkFileDialogPeer.run(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/io/FilenameFilter;ZII)V".to_string()).into())
+    let multiple = parameters.pop_bool()?;
+    let _filter = parameters.pop()?;
+    let file = parameters.pop()?;
+    let dir = parameters.pop()?;
+    let mode_int = parameters.pop_int()?;
+    let title = parameters.pop()?;
+    let this = parameters.pop()?;
+
+    let vm = thread.vm()?;
+    let title_str = if title.is_null() {
+        String::new()
+    } else {
+        title.as_string()?
+    };
+    let dir_str = if dir.is_null() {
+        None
+    } else {
+        Some(dir.as_string()?)
+    };
+    let file_str = if file.is_null() {
+        None
+    } else {
+        Some(file.as_string()?)
+    };
+    let mode = if mode_int == 1 {
+        FileDialogMode::Save
+    } else if multiple {
+        FileDialogMode::OpenMultiple
+    } else {
+        FileDialogMode::Open
+    };
+    let req = FileDialogRequest {
+        mode,
+        title: title_str,
+        directory: dir_str,
+        default_file: file_str,
+        filters: Vec::new(),
+        parent: None,
+    };
+
+    let selected = if let Some(backend) = AwtDisplayState::backend(vm.as_ref()) {
+        backend.show_file_dialog(req)?
+    } else {
+        None
+    };
+
+    if let Some(files) = selected
+        && let Some(first) = files.first()
+        && !this.is_null()
+    {
+        let first_path = first.path.as_deref().unwrap_or(&first.name);
+        let parent_dir = std::path::Path::new(first_path)
+            .parent()
+            .map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+        let dir_val = parent_dir.to_object(&thread).await?;
+        let mut names = Vec::with_capacity(files.len());
+        for f in &files {
+            if let Some(p) = &f.path
+                && let Some(policy) = vm.sandbox_policy()
+            {
+                if mode == FileDialogMode::Save {
+                    policy.allow_write_path(p);
+                } else {
+                    policy.allow_read_path(p);
+                }
+            }
+            names.push(f.name.as_str().to_object(&thread).await?);
+        }
+        let str_arr_class = vm.class("[Ljava/lang/String;").await?;
+        let names_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((str_arr_class, names))?,
+        )
+        .await?;
+        let _ = thread
+            .invoke(
+                "sun/awt/X11/GtkFileDialogPeer",
+                "setFileInternal(Ljava/lang/String;[Ljava/lang/String;)V",
+                &[this, dir_val, names_arr],
+            )
+            .await;
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/GtkFileDialogPeer.setBounds(IIIII)V", Any)]
@@ -50,14 +124,11 @@ pub fn set_bounds<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _op = parameters.pop_int()?;
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
+    let _h = parameters.pop_int()?;
+    let _w = parameters.pop_int()?;
     let _y = parameters.pop_int()?;
     let _x = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/GtkFileDialogPeer.setBounds(IIIII)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/GtkFileDialogPeer.toFront()V", Any)]
@@ -65,89 +136,5 @@ pub fn to_front<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/GtkFileDialogPeer.toFront()V".to_string())
-            .into(),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11/GtkFileDialogPeer.initIDs()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_quit() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = quit(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11/GtkFileDialogPeer.quit()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_run() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = run(
-            thread,
-            Parameters::new(vec![
-                Value::Object(None),
-                Value::Int(0),
-                Value::Object(None),
-                Value::Object(None),
-                Value::Object(None),
-                Value::from(false),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/GtkFileDialogPeer.run(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Ljava/io/FilenameFilter;ZII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_set_bounds() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_bounds(
-            thread,
-            Parameters::new(vec![
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/GtkFileDialogPeer.setBounds(IIIII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_to_front() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = to_front(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11/GtkFileDialogPeer.toFront()V",
-            result.unwrap_err().to_string()
-        );
-    }
+    Ok(None)
 }

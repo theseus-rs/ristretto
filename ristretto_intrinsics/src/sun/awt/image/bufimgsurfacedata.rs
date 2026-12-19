@@ -53,6 +53,7 @@ pub fn init_raster<T: Thread + 'static>(
             scan_stride: scan_str,
         },
     );
+    state.register_surface_object(handle, this_sd.clone());
     this_sd
         .as_object_mut()?
         .set_value("pData", Value::Long(handle))?;

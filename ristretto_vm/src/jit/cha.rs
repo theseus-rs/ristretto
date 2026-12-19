@@ -386,7 +386,7 @@ impl ChaRegistry {
 /// Lock-free O(1) lookup mapping an Immix GC `type_id` back to its concrete `Arc<Class>` via the
 /// collector's `TypeTable`. Works for regular, JDK, hidden lambda, and synthetic classes alike.
 #[must_use]
-pub(super) fn class_for_type_id(
+pub(crate) fn class_for_type_id(
     gc: &ristretto_gc::GarbageCollector,
     type_id: u32,
 ) -> Option<Arc<Class>> {
@@ -401,7 +401,7 @@ pub(super) fn class_for_type_id(
 /// Fast synchronous assignability check verifying `sub` is `sup`, a subclass of `sup`, or
 /// implements `sup` (directly or transitively).
 #[must_use]
-pub(super) fn is_class_assignable_to(sub: &Arc<Class>, sup: &Arc<Class>) -> bool {
+pub(crate) fn is_class_assignable_to(sub: &Arc<Class>, sup: &Arc<Class>) -> bool {
     if Arc::ptr_eq(sub, sup) {
         return true;
     }

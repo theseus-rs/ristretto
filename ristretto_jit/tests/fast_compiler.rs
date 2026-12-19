@@ -114,6 +114,9 @@ fn test_jit_context(flag: &u8) -> FastJitContext {
         vector_tids: std::ptr::null(),
         thin_lock_obj: 0,
         thin_lock_depth: 0,
+        thin_lock_prev_len: 0,
+        thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+        thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
         thin_lock_pad: 0,
     }
 }
@@ -797,6 +800,204 @@ fn polymorphic_call_ic_four_way_megamorphic_null_wide_and_reset() -> Result<()> 
     let w2_hit = unsafe { iface_fn.call_raw(&raw mut ctx, &[p2, 10, 20, 30, 40]) };
     assert_eq!(w2_hit as i32, 300);
     assert_eq!(PIC_SLOW_CALLS.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+static MEGA_SLOW_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn mega_target_a(_ctx: *mut FastJitContext, _recv: u64, x: u64) -> u64 {
+    x.wrapping_add(1000)
+}
+extern "C" fn mega_target_b(_ctx: *mut FastJitContext, _recv: u64, x: u64) -> u64 {
+    x.wrapping_add(2000)
+}
+extern "C" fn mega_target_upgraded(_ctx: *mut FastJitContext, _recv: u64, x: u64) -> u64 {
+    x.wrapping_add(9000)
+}
+
+extern "C" fn test_mega_invoke_slow(
+    ctx: *mut FastJitContext,
+    _bci: i32,
+    _class_ptr: *const u8,
+    _kind: i32,
+    _cp_idx: i32,
+    ic_ptr: *const CallIc,
+    ic_table_ptr: *const FastIcTable,
+    args_ptr: *const u64,
+    nargs: i32,
+) -> i64 {
+    MEGA_SLOW_CALLS.fetch_add(1, Ordering::SeqCst);
+    // SAFETY: `args_ptr` has `nargs == 2` elements (`[recv, x]`).
+    let args = unsafe { std::slice::from_raw_parts(args_ptr, nargs as usize) };
+    assert!(args.len() >= 2);
+    let recv_ptr = args[0] as usize as *const FakeHeader;
+    // SAFETY: test passes live `FakeHeader`.
+    let tid = unsafe { (*recv_ptr).type_id };
+    let fn_addr = if tid == 512 {
+        mega_target_b as *const () as usize
+    } else {
+        mega_target_a as *const () as usize
+    };
+    // SAFETY: `ic_ptr` and `ic_table_ptr` belong to the compiled test function.
+    let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
+    let epoch = ic_table.call_epoch();
+    let state = ic.state.load(Ordering::Acquire);
+    if matches!(state, CallIc::UNRESOLVED | CallIc::POLYMORPHIC_FAST) {
+        let _ = ic_table.try_populate_call(
+            ic,
+            epoch,
+            CallIcTarget::PolymorphicFast {
+                expected_type_id: tid,
+                fn_ptr: fn_addr,
+                owner: Arc::new(()),
+            },
+        );
+    } else if state == CallIc::MEGAMORPHIC {
+        let _ = ic_table.insert_megamorphic(epoch, ic, tid, fn_addr, Arc::new(()));
+    }
+    // SAFETY: `fn_addr` matches `(ctx, recv, x) -> u64`.
+    let f: extern "C" fn(*mut FastJitContext, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(fn_addr) };
+    f(ctx, args[0], args[1]).cast_signed()
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end dense megamorphic dispatch, in-place Tier-2 replacement, and targeted invalidation test"
+)]
+fn megamorphic_call_ic_dense_tids_and_targeted_replace_invalidate() -> Result<()> {
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("MegaHarness")?;
+    let base_class = pool.add_class("Opcode")?;
+    let virt_ref = pool.add_method_ref(base_class, "execute", "(I)I")?;
+    let code_index = pool.add_utf8("Code")?;
+    let m_name = pool.add_utf8("dispatch")?;
+    let m_desc = pool.add_utf8("(LOpcode;I)I")?;
+    let method = Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: m_name,
+        descriptor_index: m_desc,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 2,
+            max_locals: 2,
+            code: vec![
+                Instruction::Aload_0,
+                Instruction::Iload_1,
+                Instruction::Invokevirtual(virt_ref),
+                Instruction::Ireturn,
+            ],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let cf = ClassFile {
+        constant_pool: pool,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class,
+        methods: vec![method],
+        ..Default::default()
+    };
+    let compiler = FastCompiler::new()?;
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        if *name == symbols::INVOKE_SLOW {
+            *ptr = test_mega_invoke_slow as *const u8;
+        }
+    }
+    let func = compiler.compile(&cf, &cf.methods[0], 0x1000, 0x2000, TEST_HEAP_ABI, &syms)?;
+
+    // Build 320 sequential + wrapped receiver type_ids (simulating emulator opcode classes).
+    let mut headers: Vec<FakeHeader> = (100u32..360u32)
+        .chain(500u32..560u32)
+        .map(|tid| FakeHeader {
+            mark_word: 0,
+            type_id: tid,
+            aux: 0,
+        })
+        .collect();
+    let total_types = headers.len();
+
+    MEGA_SLOW_CALLS.store(0, Ordering::SeqCst);
+    let zero_flag = 0u8;
+    let mut ctx = test_jit_context(&zero_flag);
+    for header in &headers {
+        let ptr = std::ptr::from_ref(header) as usize as u64;
+        // SAFETY: live receiver header.
+        let res = unsafe { func.call_raw(&raw mut ctx, &[ptr, 7]) };
+        let expected = if header.type_id == 512 { 2007 } else { 1007 };
+        assert_eq!(res as i32, expected);
+    }
+    assert_eq!(func.ic_table().calls[0].state_value(), CallIc::MEGAMORPHIC);
+    assert_eq!(MEGA_SLOW_CALLS.load(Ordering::SeqCst), total_types);
+
+    // Every single one of the 320 warmed receiver types must now dispatch 100% inline (0 misses!).
+    for header in &headers {
+        let ptr = std::ptr::from_ref(header) as usize as u64;
+        // SAFETY: live receiver header.
+        let res = unsafe { func.call_raw(&raw mut ctx, &[ptr, 9]) };
+        let expected = if header.type_id == 512 { 2009 } else { 1009 };
+        assert_eq!(res as i32, expected);
+    }
+    assert_eq!(
+        MEGA_SLOW_CALLS.load(Ordering::SeqCst),
+        total_types,
+        "hashed inline probe loop must serve all 320 megamorphic types with zero slow-path misses"
+    );
+
+    // Tier-2 in-place replacement of target_b -> target_upgraded keeps ALL 320 types inline!
+    let new_owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+    func.ic_table().replace_target_addr(
+        mega_target_b as *const () as usize,
+        mega_target_upgraded as *const () as usize,
+        &new_owner,
+    );
+    assert_eq!(func.ic_table().calls[0].state_value(), CallIc::MEGAMORPHIC);
+    for header in &headers {
+        let ptr = std::ptr::from_ref(header) as usize as u64;
+        // SAFETY: live receiver header.
+        let res = unsafe { func.call_raw(&raw mut ctx, &[ptr, 3]) };
+        let expected = if header.type_id == 512 { 9003 } else { 1003 };
+        assert_eq!(res as i32, expected);
+    }
+    assert_eq!(
+        MEGA_SLOW_CALLS.load(Ordering::SeqCst),
+        total_types,
+        "replace_target_addr must update target in place with zero IC wipes or slow calls"
+    );
+
+    // Targeted invalidation removes ONLY target_upgraded (tid 512); the other 319 stay inline!
+    func.ic_table()
+        .invalidate_target_addr(mega_target_upgraded as *const () as usize);
+    assert_eq!(func.ic_table().calls[0].state_value(), CallIc::MEGAMORPHIC);
+    for header in &headers {
+        if header.type_id == 512 {
+            continue;
+        }
+        let ptr = std::ptr::from_ref(header) as usize as u64;
+        // SAFETY: live receiver header.
+        let res = unsafe { func.call_raw(&raw mut ctx, &[ptr, 4]) };
+        assert_eq!(res as i32, 1004);
+    }
+    assert_eq!(
+        MEGA_SLOW_CALLS.load(Ordering::SeqCst),
+        total_types,
+        "unrelated megamorphic targets must remain inline after targeted invalidation"
+    );
+    let h512 = headers
+        .iter_mut()
+        .find(|h| h.type_id == 512)
+        .expect("header 512");
+    let ptr512 = std::ptr::from_ref(&*h512) as usize as u64;
+    // SAFETY: live receiver header.
+    let res512 = unsafe { func.call_raw(&raw mut ctx, &[ptr512, 4]) };
+    assert_eq!(res512 as i32, 2004);
+    assert_eq!(
+        MEGA_SLOW_CALLS.load(Ordering::SeqCst),
+        total_types + 1,
+        "only the invalidated receiver type should re-enter invoke_slow"
+    );
     Ok(())
 }
 
@@ -2310,5 +2511,534 @@ fn counted_loop_rce_versioning_runs_unchecked_fast_path_and_preserves_exact_oob_
     assert_eq!(empty_sum as i32, 0);
     assert_eq!(ctx.pending_exception, 0);
     assert_eq!(RCE_NPE_CALLS.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn static_final_constant_branch_prunes_dead_code() -> Result<()> {
+    use ristretto_jit::fast::ResolvedStaticField;
+
+    struct ConstStaticInliner {
+        flag_cp: u16,
+    }
+    impl InlineProvider for ConstStaticInliner {
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            _cp_index: u16,
+            _f: &mut InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+
+        fn resolve_static_field(
+            &self,
+            caller_class_ptr: usize,
+            cp_index: u16,
+        ) -> Option<ResolvedStaticField> {
+            (cp_index == self.flag_cp).then_some(ResolvedStaticField {
+                cell_ptr: 0xDEAD,
+                is_volatile: false,
+                is_final: true,
+                constant_bits: Some(0), // static final boolean DEBUG = false;
+                declaring_class_ptr: caller_class_ptr,
+                owner: None,
+            })
+        }
+    }
+
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("ConstPrune")?;
+    let flag_ref = pool.add_field_ref(this_class, "DEBUG", "Z")?;
+    let dead_call_ref = pool.add_method_ref(this_class, "neverCalled", "()V")?;
+    let name_index = pool.add_utf8("run")?;
+    let descriptor_index = pool.add_utf8("()I")?;
+    let code_index = pool.add_utf8("Code")?;
+    // 0: getstatic DEBUG (3B)
+    // 3: ifeq +6 -> 9 (3B)
+    // 6: invokestatic neverCalled (3B) -- dead branch!
+    // 9: bipush 42 (2B)
+    // 11: ireturn (1B)
+    let code = vec![
+        Instruction::Getstatic(flag_ref),
+        Instruction::Ifeq(6),
+        Instruction::Invokestatic(dead_call_ref),
+        Instruction::Bipush(42),
+        Instruction::Ireturn,
+    ];
+    let cf = ClassFile {
+        constant_pool: pool,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class,
+        methods: vec![Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index,
+            descriptor_index,
+            attributes: vec![Attribute::Code {
+                name_index: code_index,
+                max_stack: 2,
+                max_locals: 0,
+                code,
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        }],
+        ..Default::default()
+    };
+
+    let compiler = FastCompiler::new()?;
+    let syms = stub_symbols();
+    let inliner = ConstStaticInliner { flag_cp: flag_ref };
+    let func = compiler.compile_with_inliner(
+        &cf,
+        &cf.methods[0],
+        0x1000,
+        0x2000,
+        TEST_HEAP_ABI,
+        &syms,
+        &inliner,
+    )?;
+    // Dead `invokestatic` must have been completely pruned (zero CallIc slots allocated).
+    assert_eq!(func.ic_table().calls.len(), 0);
+
+    let flag = 0u8;
+    let mut ctx = test_jit_context(&flag);
+    // SAFETY: valid test JIT context; compiled method takes 0 args and returns 42.
+    let res = unsafe { func.call_raw(&raw mut ctx, &[]) };
+    assert_eq!(res as i32, 42);
+    assert_eq!(ctx.pending_exception, 0);
+    Ok(())
+}
+
+static GROUPED_FALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn grouped_fallback_invoke_slow(
+    _ctx: *mut FastJitContext,
+    _bci: i32,
+    _class_ptr: *const u8,
+    _kind: i32,
+    _cp_idx: i32,
+    _ic_ptr: *const CallIc,
+    _ic_table_ptr: *const FastIcTable,
+    _args_ptr: *const u64,
+    _nargs: i32,
+) -> i64 {
+    GROUPED_FALLBACK_CALLS.fetch_add(1, Ordering::SeqCst);
+    999
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end grouped guarded inlining integration test"
+)]
+fn grouped_guarded_inlining_shares_body_across_subclasses() -> Result<()> {
+    #[repr(C)]
+    struct FakeObj {
+        mark_word: u64,
+        type_id: u32,
+        aux: u32,
+    }
+
+    struct GroupedSpecInliner<'a> {
+        callee_cf: &'a ClassFile<'a>,
+        callee_method: &'a Method,
+        target_cp: u16,
+    }
+    impl InlineProvider for GroupedSpecInliner<'_> {
+        fn is_tier2(&self) -> bool {
+            true
+        }
+
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            _cp_index: u16,
+            _f: &mut InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+
+        fn with_speculative_callees(
+            &self,
+            _caller_class_ptr: usize,
+            _caller_scope_id: usize,
+            _bci: usize,
+            _invoke_kind: u32,
+            cp_index: u16,
+            f: &mut ristretto_jit::fast::SpeculativeCalleeCallback<'_>,
+        ) -> usize {
+            if cp_index != self.target_cp {
+                return 0;
+            }
+            // Three distinct subclass type_ids all inheriting the exact same base method!
+            for tid in [101u32, 102u32, 103u32] {
+                f(
+                    tid,
+                    self.callee_cf,
+                    self.callee_method,
+                    0x3000,
+                    0x4000,
+                    None,
+                );
+            }
+            3
+        }
+    }
+
+    let mut pool = ConstantPool::default();
+    let base_class = pool.add_class("Base")?;
+    let call_ref = pool.add_method_ref(base_class, "compute", "(I)I")?;
+    let code_index = pool.add_utf8("Code")?;
+    let outer_name = pool.add_utf8("caller")?;
+    let outer_desc = pool.add_utf8("(LBase;I)I")?;
+    let target_name = pool.add_utf8("compute")?;
+    let target_desc = pool.add_utf8("(I)I")?;
+
+    let outer_method = Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: outer_name,
+        descriptor_index: outer_desc,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 2,
+            max_locals: 2,
+            code: vec![
+                Instruction::Aload_0,
+                Instruction::Iload_1,
+                Instruction::Invokevirtual(call_ref),
+                Instruction::Ireturn,
+            ],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let target_method = Method {
+        access_flags: MethodAccessFlags::PUBLIC,
+        name_index: target_name,
+        descriptor_index: target_desc,
+        attributes: vec![Attribute::Code {
+            name_index: code_index,
+            max_stack: 2,
+            max_locals: 2,
+            code: vec![
+                Instruction::Iload_1,
+                Instruction::Bipush(7),
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let cf = ClassFile {
+        constant_pool: pool,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class: base_class,
+        methods: vec![outer_method, target_method],
+        ..Default::default()
+    };
+
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        if *name == symbols::INVOKE_SLOW {
+            *ptr = grouped_fallback_invoke_slow as *const u8;
+        }
+    }
+
+    let compiler = FastCompiler::new()?;
+    let inliner = GroupedSpecInliner {
+        callee_cf: &cf,
+        callee_method: &cf.methods[1],
+        target_cp: call_ref,
+    };
+    let func = compiler.compile_with_inliner(
+        &cf,
+        &cf.methods[0],
+        0x1000,
+        0x2000,
+        TEST_HEAP_ABI,
+        &syms,
+        &inliner,
+    )?;
+    // Grouping 3 subclasses sharing 1 method must produce exactly 1 inline frame, not 3!
+    assert_eq!(func.ic_table().inline_frames.len(), 1);
+
+    let flag = 0u8;
+    let mut ctx = test_jit_context(&flag);
+    GROUPED_FALLBACK_CALLS.store(0, Ordering::SeqCst);
+
+    for tid in [101u32, 102u32, 103u32] {
+        let obj = FakeObj {
+            mark_word: 0,
+            type_id: tid,
+            aux: 0,
+        };
+        let ptr = std::ptr::from_ref(&obj) as usize as u64;
+        // SAFETY: valid object header with matching grouped `type_id`.
+        let r = unsafe { func.call_raw(&raw mut ctx, &[ptr, 35]) };
+        assert_eq!(r as i32, 42);
+        assert_eq!(ctx.pending_exception, 0);
+    }
+    assert_eq!(GROUPED_FALLBACK_CALLS.load(Ordering::SeqCst), 0);
+
+    // Unseen 4th subclass misses guarded check and falls back cleanly through CallIc.
+    let other = FakeObj {
+        mark_word: 0,
+        type_id: 204,
+        aux: 0,
+    };
+    let ptr = std::ptr::from_ref(&other) as usize as u64;
+    // SAFETY: valid object header with unseen `type_id`.
+    let fallback_r = unsafe { func.call_raw(&raw mut ctx, &[ptr, 35]) };
+    assert_eq!(fallback_r as i32, 999);
+    assert_eq!(GROUPED_FALLBACK_CALLS.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+static COLD_THROW_CALLS: AtomicUsize = AtomicUsize::new(0);
+static COLD_THROW_SAW_NULL_IC: AtomicUsize = AtomicUsize::new(0);
+static COLD_THROW_SAW_LINKED_FRAME: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn cold_throw_invoke_slow(
+    ctx: *mut FastJitContext,
+    _bci: i32,
+    _class_ptr: *const u8,
+    _kind: i32,
+    _cp_idx: i32,
+    ic_ptr: *const CallIc,
+    _ic_table_ptr: *const FastIcTable,
+    _args_ptr: *const u64,
+    _nargs: i32,
+) -> i64 {
+    COLD_THROW_CALLS.fetch_add(1, Ordering::SeqCst);
+    if ic_ptr.is_null() {
+        COLD_THROW_SAW_NULL_IC.fetch_add(1, Ordering::SeqCst);
+    }
+    // SAFETY: `ctx` is live on stack during the JIT call.
+    if unsafe { !(*ctx).shadow_frame_top.is_null() } {
+        COLD_THROW_SAW_LINKED_FRAME.fetch_add(1, Ordering::SeqCst);
+    }
+    0xCAFE_BABEi64
+}
+
+extern "C" fn record_athrow_exc(ctx: *mut FastJitContext, _bci: i32, exc: i64) {
+    // SAFETY: `ctx` is live on stack during the JIT call.
+    unsafe {
+        (*ctx).pending_exception = exc.cast_unsigned();
+    }
+}
+
+extern "C" fn match_all_exc(_ctx: *mut FastJitContext, _cls: *const u8, _cp_idx: i32) -> i32 {
+    1
+}
+
+extern "C" fn take_pending_exc(ctx: *mut FastJitContext) -> i64 {
+    // SAFETY: `ctx` is live on stack during the JIT call.
+    unsafe {
+        let exc = (*ctx).pending_exception;
+        (*ctx).pending_exception = 0;
+        exc.cast_signed()
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end inlined try/catch and lazy-leaf cold throw tail integration test"
+)]
+fn inlined_callee_try_catch_and_cold_throw_tail_leaf_frame() -> Result<()> {
+    struct DirectCalleeInliner<'a> {
+        cf: &'a ClassFile<'a>,
+        callee: &'a Method,
+        callee_cp: u16,
+    }
+    impl InlineProvider for DirectCalleeInliner<'_> {
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            cp_index: u16,
+            f: &mut InlineCalleeCallback<'_>,
+        ) -> bool {
+            if cp_index == self.callee_cp {
+                f(
+                    self.cf,
+                    self.callee,
+                    0x1000,
+                    0x2001,
+                    ristretto_jit::fast::InlineCalleeKind::Direct,
+                    None,
+                );
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("InlineTryCatch")?;
+    let exc_class = pool.add_class("java/lang/RuntimeException")?;
+    let callee_ref = pool.add_method_ref(this_class, "guarded", "(I)I")?;
+    let make_exc_ref =
+        pool.add_method_ref(this_class, "makeExc", "()Ljava/lang/RuntimeException;")?;
+    let code_index = pool.add_utf8("Code")?;
+    let outer_name = pool.add_utf8("caller")?;
+    let outer_desc = pool.add_utf8("(I)I")?;
+    let inner_name = pool.add_utf8("guarded")?;
+    let inner_desc = pool.add_utf8("(I)I")?;
+
+    // Callee `guarded(int x)`:
+    // 0: iload_0 (1B)
+    // 1: ifge +8 -> 9 (3B)
+    // 4: invokestatic makeExc() (3B) -- inside `try` covered by catch, returns exception
+    // 7: athrow (1B) -- caught at 12!
+    // 8: nop (1B)
+    // 9: iload_0 (1B)
+    // 10: ireturn (1B)
+    // 11: nop (1B)
+    // 12: pop (1B) -- handler for [0..8): catches exception and returns -1!
+    // 13: iconst_m1 (1B)
+    // 14: ireturn (1B)
+    let inner_code = vec![
+        Instruction::Iload_0,
+        Instruction::Ifge(8),
+        Instruction::Invokestatic(make_exc_ref),
+        Instruction::Athrow,
+        Instruction::Nop,
+        Instruction::Iload_0,
+        Instruction::Ireturn,
+        Instruction::Nop,
+        Instruction::Pop,
+        Instruction::Iconst_m1,
+        Instruction::Ireturn,
+    ];
+    let inner_exc_table = vec![ristretto_classfile::attributes::ExceptionTableEntry {
+        range_pc: 0..8,
+        handler_pc: 12,
+        catch_type: exc_class,
+    }];
+
+    // Caller `caller(int x)`:
+    // 0: iload_0 (1B)
+    // 1: bipush -100 (2B)
+    // 3: if_icmpge +7 -> 10 (3B)
+    // 6: invokestatic makeExc() (3B) -- uncaught `athrow`-only cold tail (`!reaches_return`)!
+    // 9: athrow (1B)
+    // 10: iload_0 (1B)
+    // 11: invokestatic guarded(int) (3B) -- Direct-inlined callee with its own `try/catch`!
+    // 14: ireturn (1B)
+    let outer_code = vec![
+        Instruction::Iload_0,
+        Instruction::Bipush(-100),
+        Instruction::If_icmpge(7),
+        Instruction::Invokestatic(make_exc_ref),
+        Instruction::Athrow,
+        Instruction::Iload_0,
+        Instruction::Invokestatic(callee_ref),
+        Instruction::Ireturn,
+    ];
+
+    let cf = ClassFile {
+        constant_pool: pool,
+        access_flags: ClassAccessFlags::PUBLIC,
+        this_class,
+        methods: vec![
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: outer_name,
+                descriptor_index: outer_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_index,
+                    max_stack: 3,
+                    max_locals: 1,
+                    code: outer_code,
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            },
+            Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: inner_name,
+                descriptor_index: inner_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_index,
+                    max_stack: 3,
+                    max_locals: 1,
+                    code: inner_code,
+                    exception_table: inner_exc_table,
+                    attributes: Vec::new(),
+                }],
+            },
+        ],
+        ..Default::default()
+    };
+
+    let mut syms = stub_symbols();
+    for (name, ptr) in &mut syms {
+        if *name == symbols::INVOKE_SLOW {
+            *ptr = cold_throw_invoke_slow as *const u8;
+        } else if *name == symbols::ATHROW {
+            *ptr = record_athrow_exc as *const u8;
+        } else if *name == symbols::EXCEPTION_MATCHES {
+            *ptr = match_all_exc as *const u8;
+        } else if *name == symbols::TAKE_EXCEPTION {
+            *ptr = take_pending_exc as *const u8;
+        }
+    }
+
+    let compiler = FastCompiler::new()?;
+    let inliner = DirectCalleeInliner {
+        cf: &cf,
+        callee: &cf.methods[1],
+        callee_cp: callee_ref,
+    };
+    let func = compiler.compile_with_inliner(
+        &cf,
+        &cf.methods[0],
+        0x1000,
+        0x2000,
+        TEST_HEAP_ABI,
+        &syms,
+        &inliner,
+    )?;
+    // `guarded` (which has an exception_table) must be inlined!
+    assert_eq!(func.ic_table().inline_frames.len(), 1);
+
+    let flag = 0u8;
+    let mut ctx = test_jit_context(&flag);
+    COLD_THROW_CALLS.store(0, Ordering::SeqCst);
+    COLD_THROW_SAW_NULL_IC.store(0, Ordering::SeqCst);
+    COLD_THROW_SAW_LINKED_FRAME.store(0, Ordering::SeqCst);
+
+    // 1. Hot normal path (`x = 12`): returns 12 with zero shadow frame overhead.
+    // SAFETY: valid test context.
+    let ok_r = unsafe { func.call_raw(&raw mut ctx, &[12]) };
+    assert_eq!(ok_r as i32, 12);
+    assert_eq!(ctx.pending_exception, 0);
+    assert!(ctx.shadow_frame_top.is_null());
+
+    // 2. Caught exception inside inlined callee (`x = -5`): callee's `try/catch` recovers `-1`.
+    // SAFETY: valid test context.
+    let caught_r = unsafe { func.call_raw(&raw mut ctx, &[u64::from((-5i32).cast_unsigned())]) };
+    assert_eq!(caught_r as i32, -1);
+    assert_eq!(ctx.pending_exception, 0);
+    assert!(ctx.shadow_frame_top.is_null());
+
+    // 3. Uncaught cold `athrow`-only tail (`x = -120`): calls `makeExc` with null `CallIc` AND
+    //    lazily linked `FastShadowFrame`, then unlinks cleanly after `athrow`!
+    let prev_null_ics = COLD_THROW_SAW_NULL_IC.load(Ordering::SeqCst);
+    // SAFETY: valid test context.
+    let _ = unsafe { func.call_raw(&raw mut ctx, &[u64::from((-120i32).cast_unsigned())]) };
+    assert_eq!(ctx.pending_exception, 0xCAFE_BABE);
+    assert!(ctx.shadow_frame_top.is_null());
+    assert_eq!(
+        COLD_THROW_SAW_NULL_IC.load(Ordering::SeqCst),
+        prev_null_ics + 1
+    );
+    assert!(COLD_THROW_SAW_LINKED_FRAME.load(Ordering::SeqCst) >= 2);
     Ok(())
 }

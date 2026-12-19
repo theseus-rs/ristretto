@@ -1,7 +1,10 @@
+use crate::sun::awt::display_state::AwtDisplayState;
+use crate::sun::awt::windows::wobjectpeer::{
+    Win32AwtState, Win32WidgetKind, create_child_peer, paint_widget, peer_hwnd,
+};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -11,14 +14,15 @@ use std::sync::Arc;
     Any
 )]
 pub fn create<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _parent = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WCheckboxPeer.create(Lsun/awt/windows/WComponentPeer;)V".to_string(),
-    )
-    .into())
+    let parent = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let hwnd = create_child_peer(vm.as_ref(), &this, &parent, Win32WidgetKind::Checkbox)?;
+    paint_widget(vm.as_ref(), hwnd);
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WCheckboxPeer.getCheckMarkSize()I", Any)]
@@ -26,10 +30,7 @@ pub fn get_check_mark_size<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WCheckboxPeer.getCheckMarkSize()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(13)))
 }
 
 #[intrinsic_method(
@@ -37,38 +38,77 @@ pub fn get_check_mark_size<T: Thread + 'static>(
     Any
 )]
 pub fn set_checkbox_group<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _group = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WCheckboxPeer.setCheckboxGroup(Ljava/awt/CheckboxGroup;)V".to_string(),
-    )
-    .into())
+    let group = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            w.is_radio = !group.is_null();
+        }
+        paint_widget(vm.as_ref(), hwnd);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WCheckboxPeer.setLabel(Ljava/lang/String;)V", Any)]
 pub fn set_label<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _label = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WCheckboxPeer.setLabel(Ljava/lang/String;)V".to_string(),
-    )
-    .into())
+    let label_val = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let label = if label_val.is_null() {
+        String::new()
+    } else {
+        label_val.as_string()?
+    };
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(rec) = state.windows.write().get_mut(&hwnd)
+        {
+            rec.widget_label.clone_from(&label);
+        }
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            w.label = label;
+        }
+        paint_widget(vm.as_ref(), hwnd);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WCheckboxPeer.setState(Z)V", Any)]
 pub fn set_state<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _state = parameters.pop_bool()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WCheckboxPeer.setState(Z)V".to_string())
-            .into(),
-    )
+    let checked = parameters.pop_bool()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(rec) = state.windows.write().get_mut(&hwnd)
+        {
+            rec.widget_checked = checked;
+        }
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            w.checked = checked;
+        }
+        paint_widget(vm.as_ref(), hwnd);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -77,56 +117,28 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_create() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = create(thread, Parameters::new(vec![Value::Object(None)]));
+    async fn test_wcheckboxpeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(
-            "sun/awt/windows/WCheckboxPeer.create(Lsun/awt/windows/WComponentPeer;)V",
-            result.unwrap_err().to_string()
+            create(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_check_mark_size() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_check_mark_size(thread, Parameters::default());
         assert_eq!(
-            "sun/awt/windows/WCheckboxPeer.getCheckMarkSize()I",
-            result.unwrap_err().to_string()
+            get_check_mark_size(thread.clone(), Parameters::default())?,
+            Some(Value::Int(13))
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_checkbox_group() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_checkbox_group(thread, Parameters::new(vec![Value::Object(None)]));
         assert_eq!(
-            "sun/awt/windows/WCheckboxPeer.setCheckboxGroup(Ljava/awt/CheckboxGroup;)V",
-            result.unwrap_err().to_string()
+            set_checkbox_group(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_label() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_label(thread, Parameters::new(vec![Value::Object(None)]));
         assert_eq!(
-            "sun/awt/windows/WCheckboxPeer.setLabel(Ljava/lang/String;)V",
-            result.unwrap_err().to_string()
+            set_label(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_state() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_state(thread, Parameters::new(vec![Value::from(false)]));
         assert_eq!(
-            "sun/awt/windows/WCheckboxPeer.setState(Z)V",
-            result.unwrap_err().to_string()
+            set_state(thread, Parameters::new(vec![Value::from(true)]))?,
+            None
         );
+        Ok(())
     }
 }

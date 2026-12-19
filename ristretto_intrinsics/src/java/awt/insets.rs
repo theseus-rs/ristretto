@@ -20,8 +20,19 @@ mod tests {
     #[tokio::test]
     async fn test_init_ids() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = init_ids(thread, Parameters::default())?;
+        let result = init_ids(thread.clone(), Parameters::default())?;
         assert_eq!(result, None);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let insets = thread
+                .object(
+                    "java/awt/Insets",
+                    "IIII",
+                    &[Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)],
+                )
+                .await?;
+            assert!(!insets.is_null());
+        }
         Ok(())
     }
 }

@@ -1,0 +1,20 @@
+[package]
+description = "Example running the pure-Java JPC x86 PC emulator with FreeDOS and Shareware DOOM v1.9 inside Ristretto."
+edition.workspace = true
+license.workspace = true
+name = "jpc_doom"
+publish = false
+version.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+dirs = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["rustls"] }
+ristretto_classloader = { path = "../../ristretto_classloader", default-features = false }
+ristretto_types = { path = "../../ristretto_types" }
+ristretto_vm = { path = "../../ristretto_vm" }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+zip = { workspace = true, features = ["deflate"] }

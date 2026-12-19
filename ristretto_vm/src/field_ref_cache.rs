@@ -646,7 +646,8 @@ pub(crate) async fn resolve_field_reference_in_class_file(
     let (declaring_class, field) = target
         .resolve_field(&name, Some(&field_type))?
         .ok_or_else(|| NoSuchFieldError([target.name(), ".", &name, ":", &descriptor].concat()))?;
-    let protected_receiver = check_access(thread, caller, &declaring_class, &field).await?;
+    let protected_receiver =
+        check_access(thread, caller, &target, &declaring_class, &field).await?;
     enforce_field_loading_constraints(caller, &declaring_class, &field)?;
     let slot = declaring_class.field_storage_slot(&field)?;
     let storage = if field.access_flags().contains(FieldAccessFlags::STATIC) {
@@ -696,6 +697,7 @@ fn is_subclass_or_same(class: &Arc<Class>, parent: &Arc<Class>) -> Result<bool> 
 async fn check_access(
     thread: &crate::Thread,
     caller: &Arc<Class>,
+    target: &Arc<Class>,
     class: &Arc<Class>,
     field: &Field,
 ) -> Result<Option<Arc<Class>>> {
@@ -709,7 +711,12 @@ async fn check_access(
         }
     } else if same_runtime_package(caller, class)? {
         return Ok(None);
-    } else if flags.contains(FieldAccessFlags::PROTECTED) && is_subclass_or_same(caller, class)? {
+    } else if flags.contains(FieldAccessFlags::PROTECTED)
+        && is_subclass_or_same(caller, class)?
+        && (flags.contains(FieldAccessFlags::STATIC)
+            || is_subclass_or_same(target, caller)?
+            || is_subclass_or_same(caller, target)?)
+    {
         return Ok((!flags.contains(FieldAccessFlags::STATIC)).then(|| caller.clone()));
     }
     Err(IllegalAccessError(

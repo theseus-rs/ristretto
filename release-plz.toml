@@ -10,10 +10,12 @@ release_always = false
 name = "ristretto_java"
 changelog_update = true
 changelog_include = [
+    "ristretto_appletviewer",
     "ristretto_classfile",
     "ristretto_classloader",
     "ristretto_compiler",
     "ristretto_gc",
+    "ristretto_gui",
     "ristretto_intrinsics",
     "ristretto_jar",
     "ristretto_jarsigner",
@@ -21,6 +23,7 @@ changelog_include = [
     "ristretto_javac",
     "ristretto_javadoc",
     "ristretto_javap",
+    "ristretto_javaws",
     "ristretto_jdb",
     "ristretto_jdeprscan",
     "ristretto_jdeps",

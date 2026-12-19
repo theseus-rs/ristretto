@@ -5,7 +5,7 @@ import { disconnectNetwork } from './offline';
 test('selects Java 8, 11, 17, 21, and 25 compilers and runtimes', async ({ page, browserName }) => {
   const downloaded: string[] = [];
   page.on('request', (request) => {
-    if (request.url().endsWith('.zip')) downloaded.push(request.url());
+    if (/-jdk-\d+\.zip$/.test(request.url())) downloaded.push(request.url());
   });
   await page.goto('./');
   const picker = page.getByLabel('Java version');

@@ -1,0 +1,68 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "A Java AppletViewer library and CLI supporting AWT/Swing applets and LiveConnect."
+edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_appletviewer/"
+keywords = ["java", "applet", "appletviewer", "awt", "swing"]
+license.workspace = true
+name = "ristretto_appletviewer"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "CFC5464F-F464-4F7F-89F0-F68EC1EA305F"
+path-guid = "9FF83BEE-3D8F-4235-B6C0-4D6077852540"
+license = false
+eula = false
+
+[lib]
+name = "ristretto_appletviewer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "appletviewer"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+indexmap = { workspace = true }
+parking_lot = { workspace = true }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
+ristretto_classloader = { path = "../ristretto_classloader", version = "0.37.0", default-features = false }
+ristretto_compiler = { path = "../ristretto_compiler", version = "0.37.0" }
+ristretto_types = { path = "../ristretto_types", version = "0.37.0" }
+ristretto_vm = { path = "../ristretto_vm", version = "0.37.0", default-features = false }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"], optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+ristretto_jarsigner = { path = "../ristretto_jarsigner", version = "0.37.0", default-features = false }
+zip = { workspace = true, features = ["deflate"] }
+
+[target.'cfg(all(not(target_family = "wasm"), target_endian = "little", not(target_os = "dragonfly"), not(any(target_arch = "mips", target_arch = "mips64"))))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+[target.'cfg(all(not(target_family = "wasm"), any(target_endian = "big", target_os = "dragonfly", target_arch = "mips", target_arch = "mips64")))'.dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default = ["cli", "gui", "audio", "tls-rustls-ring"]
+cli = ["dep:tracing-subscriber"]
+gui = ["ristretto_vm/gui"]
+audio = ["ristretto_vm/audio"]
+tls-native-tls = ["ristretto_vm/tls-native-tls"]
+tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]
+tls-rustls-ring = ["ristretto_vm/tls-rustls-ring"]
+url = ["ristretto_vm/url", "ristretto_classloader/url"]

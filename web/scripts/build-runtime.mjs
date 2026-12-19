@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -13,10 +14,11 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { transpileBytes } from '@bytecodealliance/jco-transpile';
-import { zipSync } from 'fflate';
+import { unzipSync, zipSync } from 'fflate';
 import { licenses } from './licenses.mjs';
 import jdks from '../jdks.json' with { type: 'json' };
-import { buildLanguages } from './build-languages.mjs';
+import { buildJpc } from './build-jpc.mjs';
+import { buildLanguages, fetchArtifactBytes } from './build-languages.mjs';
 import { validateManifestAssets } from './manifest-assets.mjs';
 import { optimizeRunner } from './optimize-runner.mjs';
 import { wasiReleaseDirectory } from './wasi-release.mjs';
@@ -110,9 +112,9 @@ for (const { major, version } of jdks) {
       '--module-path',
       join(jdk, 'jmods'),
       '--add-modules',
-      'java.base,java.compiler,jdk.compiler,jdk.zipfs,jdk.jshell' +
+      'java.base,java.compiler,jdk.compiler,jdk.zipfs,jdk.jshell,java.desktop' +
         (major === 25
-          ? ',java.desktop,java.management,java.logging,java.scripting,java.sql,jdk.unsupported'
+          ? ',java.management,java.logging,java.scripting,java.sql,jdk.unsupported'
           : ''),
       // Ristretto reads uncompressed jimage entries. Compress the transport archive instead.
       '--endian',
@@ -200,6 +202,81 @@ const scriptAssets = await buildLanguages(
 );
 manifest.languages = scriptAssets.manifest;
 notices.push(...scriptAssets.notices);
+
+const jpcAsset = await buildJpc(root, scriptJavaHome, asset);
+manifest.apps = { jpc: jpcAsset.entry };
+notices.push(...jpcAsset.notices);
+
+// Bundle compact open-source TrueType fonts (Liberation / DejaVu) for browser Swing/Java2D text.
+const fontCandidates = [
+  ['/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf', 'LiberationSans-Regular.ttf'],
+  ['/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf', 'LiberationSans-Bold.ttf'],
+  ['/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf', 'LiberationMono-Regular.ttf'],
+  [
+    '/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf',
+    'LiberationSerif-Regular.ttf',
+  ],
+  ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 'DejaVuSans.ttf'],
+  ['/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', 'DejaVuSansMono.ttf'],
+];
+const DEJAVU_LGC_ENTRY = {
+  file: 'dejavu-lgc-fonts-ttf-2.37.zip',
+  url: 'https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-lgc-fonts-ttf-2.37.zip',
+  sha256: 'bc73bd1c64299a95951fd8c1d493d391ded78cef5b9d3dd3df5859e1f85f5ec6',
+  files: [
+    ['dejavu-lgc-fonts-ttf-2.37/ttf/DejaVuLGCSans.ttf', 'DejaVuLGCSans.ttf'],
+    ['dejavu-lgc-fonts-ttf-2.37/ttf/DejaVuLGCSans-Bold.ttf', 'DejaVuLGCSans-Bold.ttf'],
+    ['dejavu-lgc-fonts-ttf-2.37/ttf/DejaVuLGCSansMono.ttf', 'DejaVuLGCSansMono.ttf'],
+    ['dejavu-lgc-fonts-ttf-2.37/ttf/DejaVuLGCSerif.ttf', 'DejaVuLGCSerif.ttf'],
+  ],
+  licenseEntry: 'dejavu-lgc-fonts-ttf-2.37/LICENSE',
+};
+const fontEntries = {};
+for (const [srcPath, entryName] of fontCandidates) {
+  if (existsSync(srcPath) && Object.keys(fontEntries).length < 4) {
+    fontEntries[entryName] = [
+      new Uint8Array(readFileSync(srcPath)),
+      { mtime: new Date('2026-01-01T00:00:00Z') },
+    ];
+  }
+}
+let fontNotice =
+  '\n=== Bundled TrueType Fonts ===\nLiberation Fonts (SIL Open Font License 1.1) / DejaVu Fonts (Bitstream Vera / Arev permissive license).';
+if (Object.keys(fontEntries).length === 0) {
+  // On macOS/Windows or minimal Linux hosts without system Liberation/DejaVu packages, fetch
+  // and verify the pinned DejaVu LGC TrueType release so X11FontManager always has fonts.
+  const fontCacheDir = process.env.PLAYGROUND_FONT_CACHE ?? join(homedir(), '.ristretto', 'fonts');
+  mkdirSync(fontCacheDir, { recursive: true });
+  const cachedZip = join(fontCacheDir, DEJAVU_LGC_ENTRY.file);
+  const hashBytes = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  let zipBytes = existsSync(cachedZip) ? readFileSync(cachedZip) : undefined;
+  if (!zipBytes || hashBytes(zipBytes) !== DEJAVU_LGC_ENTRY.sha256) {
+    zipBytes = await fetchArtifactBytes(DEJAVU_LGC_ENTRY);
+    if (hashBytes(zipBytes) !== DEJAVU_LGC_ENTRY.sha256) {
+      throw new Error(`Checksum mismatch: ${DEJAVU_LGC_ENTRY.file}`);
+    }
+    const tmpPath = `${cachedZip}.tmp-${process.pid}`;
+    writeFileSync(tmpPath, zipBytes);
+    renameSync(tmpPath, cachedZip);
+  }
+  const unzipped = unzipSync(new Uint8Array(zipBytes));
+  for (const [archivePath, entryName] of DEJAVU_LGC_ENTRY.files) {
+    const data = unzipped[archivePath];
+    if (!data) {
+      throw new Error(`Missing ${archivePath} in ${DEJAVU_LGC_ENTRY.file}`);
+    }
+    fontEntries[entryName] = [data, { mtime: new Date('2026-01-01T00:00:00Z') }];
+  }
+  const licenseBytes = unzipped[DEJAVU_LGC_ENTRY.licenseEntry];
+  if (licenseBytes) {
+    fontNotice = `\n=== DejaVu Fonts 2.37 ===\nSource: ${DEJAVU_LGC_ENTRY.url}\n\n${Buffer.from(licenseBytes).toString('utf8')}`;
+  }
+}
+if (Object.keys(fontEntries).length === 0) {
+  throw new Error('No TrueType fonts were bundled for browser Swing/Java2D rendering.');
+}
+manifest.files['fonts.zip'] = asset('fonts.zip', zipSync(fontEntries, { level: 6 }));
+notices.push(fontNotice);
 writeFileSync(
   join(assets, 'THIRD_PARTY_LICENSES.txt'),
   licenses(root, playground) + notices.join('\n\n') + '\n',

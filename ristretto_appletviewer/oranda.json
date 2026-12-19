@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto appletviewer"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_appletviewer",
+          "binstall": "cargo binstall ristretto_appletviewer"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

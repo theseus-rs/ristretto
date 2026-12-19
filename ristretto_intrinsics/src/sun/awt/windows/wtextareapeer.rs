@@ -1,7 +1,9 @@
+use crate::sun::awt::windows::wobjectpeer::{
+    Win32AwtState, Win32WidgetKind, create_child_peer, paint_widget, peer_hwnd,
+};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -11,14 +13,15 @@ use std::sync::Arc;
     Any
 )]
 pub fn create<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _parent = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextAreaPeer.create(Lsun/awt/windows/WComponentPeer;)V".to_string(),
-    )
-    .into())
+    let parent = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let hwnd = create_child_peer(vm.as_ref(), &this, &parent, Win32WidgetKind::TextArea)?;
+    paint_widget(vm.as_ref(), hwnd);
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -26,16 +29,39 @@ pub fn create<T: Thread + 'static>(
     Any
 )]
 pub fn replace_range<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _end = parameters.pop_int()?;
-    let _start = parameters.pop_int()?;
-    let _text = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextAreaPeer.replaceRange(Ljava/lang/String;II)V".to_string(),
-    )
-    .into())
+    let end = parameters.pop_int()?;
+    let start = parameters.pop_int()?;
+    let text_val = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let replacement = if text_val.is_null() {
+        String::new()
+    } else {
+        text_val.as_string()?
+    };
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            let chars: Vec<char> = w.label.chars().collect();
+            let s = usize::try_from(start.max(0)).unwrap_or(0).min(chars.len());
+            let e = usize::try_from(end.max(0))
+                .unwrap_or(0)
+                .min(chars.len())
+                .max(s);
+            let mut updated = String::new();
+            updated.extend(chars.iter().take(s));
+            updated.push_str(&replacement);
+            updated.extend(chars.iter().skip(e));
+            w.label = updated;
+        }
+        paint_widget(vm.as_ref(), hwnd);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -44,26 +70,19 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_create() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = create(thread, Parameters::new(vec![Value::Object(None)]));
+    async fn test_wtextareapeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(
-            "sun/awt/windows/WTextAreaPeer.create(Lsun/awt/windows/WComponentPeer;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_replace_range() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = replace_range(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Int(0), Value::Int(0)]),
+            create(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
         assert_eq!(
-            "sun/awt/windows/WTextAreaPeer.replaceRange(Ljava/lang/String;II)V",
-            result.unwrap_err().to_string()
+            replace_range(
+                thread,
+                Parameters::new(vec![Value::Object(None), Value::Int(0), Value::Int(0)]),
+            )?,
+            None
         );
+        Ok(())
     }
 }

@@ -1,7 +1,6 @@
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -12,7 +11,7 @@ pub fn finalize_impl<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _p_data = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError("java.awt.Cursor.finalizeImpl(J)V".to_string()).into())
+    Ok(None)
 }
 
 #[intrinsic_method("java/awt/Cursor.initIDs()V", Any)]
@@ -28,13 +27,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_finalize_impl() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = finalize_impl(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "java.awt.Cursor.finalizeImpl(J)V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_finalize_impl() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = finalize_impl(thread, Parameters::new(vec![Value::Long(0)]))?;
+        assert_eq!(result, None);
+        Ok(())
     }
 
     #[tokio::test]

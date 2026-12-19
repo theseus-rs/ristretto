@@ -6,6 +6,7 @@ use crate::intrinsic_methods::MethodRegistry;
 use crate::{Thread, VM};
 use ristretto_classloader::{Class, Method};
 use ristretto_gc::GarbageCollector;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Borrowed read-only VM subsystems needed during JIT inlining without holding an `Arc<VM>`.
@@ -53,9 +54,12 @@ pub(super) struct VmInlineProvider<'a> {
     root_is_clinit_ptr: Option<usize>,
     pub(super) by_ptr: ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
-    /// Profile-guided monomorphic/bimorphic concrete targets keyed by
+    /// Profile-guided monomorphic/bimorphic/trimorphic concrete targets keyed by
     /// `(caller_owner_ptr, cp_index, bci)`.
     speculative_by_site: ahash::AHashMap<(usize, u16, usize), Vec<SpeculativeTarget>>,
+    /// Profiled megamorphic virtual/interface call sites `(caller_owner_ptr, bci)` so Tier-2
+    /// checks `CallIc::mega_ptr` on the very first branch.
+    megamorphic_sites: ahash::AHashSet<(usize, usize)>,
 }
 
 fn register_inline_owner(
@@ -191,7 +195,7 @@ fn is_bootstrap_loader(class: &Class) -> bool {
 fn is_builtin_loader(class: &Class) -> bool {
     match class.class_loader() {
         Ok(None) => true,
-        Ok(Some(loader)) => loader.loader_type().is_some(),
+        Ok(Some(loader)) => loader.loader_type().is_some() || loader.name() == "jar",
         Err(_) => false,
     }
 }
@@ -217,6 +221,34 @@ fn method_descriptor_is_bootstrap_only(method: &Method) -> bool {
         }
     };
     method.parameters().iter().all(check_ty) && method.return_type().is_none_or(check_ty)
+}
+
+/// Checks JVMS §5.4.4 accessibility of a resolved method before inlining.
+///
+/// For non-static cross-package `protected` methods, requires `referenced_class` (`T`) to be
+/// assignable to `caller_class` (`D`) so verified receivers cannot violate JVMS §4.10.1.8;
+/// superclass symbolic references (`D <: T`) defer to the VM slow path.
+fn is_resolved_method_accessible_for_inline(
+    caller_class: &Arc<Class>,
+    referenced_class: &Arc<Class>,
+    declaring: &Arc<Class>,
+    method: &Arc<Method>,
+) -> bool {
+    if method.is_private() {
+        return Arc::ptr_eq(caller_class, declaring);
+    }
+    if method.is_public()
+        || caller_class
+            .same_runtime_package(declaring)
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    method
+        .access_flags()
+        .contains(ristretto_classfile::MethodAccessFlags::PROTECTED)
+        && cha::is_class_assignable_to(caller_class, declaring)
+        && (method.is_static() || cha::is_class_assignable_to(referenced_class, caller_class))
 }
 
 fn can_inline_target_method(
@@ -257,19 +289,6 @@ fn can_inline_target_method(
     {
         return false;
     }
-    let decl_same_pkg = caller_class
-        .same_runtime_package(declaring)
-        .unwrap_or(false);
-    let accessible = if method.is_private() {
-        Arc::ptr_eq(caller_class, declaring)
-    } else if method.is_public() {
-        true
-    } else {
-        decl_same_pkg
-    };
-    if !accessible {
-        return false;
-    }
     ctx.method_registry
         .method(declaring.name(), method.name(), method.descriptor())
         .is_none()
@@ -282,6 +301,13 @@ fn collect_observed_tids(
     is_root: bool,
     bci: u32,
 ) -> Vec<u32> {
+    if ctx
+        .compiler
+        .is_some_and(|c| c.is_call_site_megamorphic(cache_key(cur_method), bci))
+        || (is_root && old_fn.is_some_and(|old| old.ic_table().is_call_site_megamorphic_at(bci)))
+    {
+        return Vec::new();
+    }
     let mut tids: Vec<u32> = Vec::with_capacity(4);
     let mut push_unique = |tid: u32| {
         if tid != 0 && !tids.contains(&tid) {
@@ -315,6 +341,7 @@ fn preload_speculative_and_cha_targets(
     cur_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
     cur_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
+    is_tier2: bool,
     depth: usize,
     max_depth: usize,
     max_methods: usize,
@@ -326,9 +353,21 @@ fn preload_speculative_and_cha_targets(
     by_ptr: &mut ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: &mut ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
     visited_methods: &mut ahash::AHashSet<usize>,
-    worklist: &mut Vec<(Arc<crate::fast_jit::CompiledClassOwner>, Arc<Method>, usize)>,
+    worklist: &mut VecDeque<(Arc<crate::fast_jit::CompiledClassOwner>, Arc<Method>, usize)>,
     speculative_by_site: &mut ahash::AHashMap<(usize, u16, usize), Vec<SpeculativeTarget>>,
+    megamorphic_sites: &mut ahash::AHashSet<(usize, usize)>,
 ) {
+    // JVMS §5.4.4: verify accessibility on the resolved method before preloading or
+    // devirtualizing overrides (e.g., a public override of an inaccessible protected base method).
+    if !is_resolved_method_accessible_for_inline(
+        &cur_owner.class,
+        target_class,
+        &resolved.declaring_class,
+        &resolved.method,
+    ) {
+        return;
+    }
+
     // 1. Preload CHA single-implementation concrete target (virtual or interface).
     if let Some(c) = ctx.compiler {
         let cha_target = if is_interface {
@@ -345,21 +384,37 @@ fn preload_speculative_and_cha_targets(
                 && visited_methods.insert(cache_key(&cha_rm.method))
                 && let Some(decl_owner) = by_name.get(cha_rm.declaring_class.name()).cloned()
             {
-                worklist.push((decl_owner, cha_rm.method, depth + 1));
+                worklist.push_back((decl_owner, cha_rm.method, depth + 1));
             }
             return;
         }
     }
 
-    // 2. Otherwise collect profile-guided monomorphic/bimorphic concrete receiver classes.
-    let tids = collect_observed_tids(
-        ctx,
-        cur_method,
-        old_fn,
-        depth == 0,
-        u32::try_from(bci).unwrap_or(0),
-    );
-    if tids.is_empty() || tids.len() > 2 {
+    if !is_tier2 {
+        return;
+    }
+
+    let bci_u32 = u32::try_from(bci).unwrap_or(0);
+    if ctx
+        .compiler
+        .is_some_and(|c| c.is_call_site_megamorphic(cache_key(cur_method), bci_u32))
+        || (depth == 0
+            && old_fn.is_some_and(|old| old.ic_table().is_call_site_megamorphic_at(bci_u32)))
+    {
+        megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
+        return;
+    }
+
+    // 2. Otherwise collect profile-guided concrete receiver classes (up to 4 so subclasses
+    //    inheriting the same base method can be grouped into one shared inlined body).
+    if depth > 3 {
+        return;
+    }
+    let tids = collect_observed_tids(ctx, cur_method, old_fn, depth == 0, bci_u32);
+    if tids.is_empty() || tids.len() > 4 {
+        if tids.len() > 4 {
+            megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
+        }
         return;
     }
     let mut specs = Vec::with_capacity(tids.len());
@@ -400,7 +455,7 @@ fn preload_speculative_and_cha_targets(
             && visited_methods.len() < max_methods
             && visited_methods.insert(cache_key(&selected.method))
         {
-            worklist.push((decl_owner.clone(), selected.method.clone(), depth + 1));
+            worklist.push_back((decl_owner.clone(), selected.method.clone(), depth + 1));
         }
         specs.push(SpeculativeTarget {
             expected_type_id: tid,
@@ -424,12 +479,13 @@ pub(super) async fn preload_inline_provider<'a>(
     root_method: &Arc<Method>,
     root_compile_id: u64,
 ) -> VmInlineProvider<'a> {
-    const PRELOAD_MAX_DEPTH: usize = 5;
-    const PRELOAD_MAX_METHODS: usize = 64;
+    const PRELOAD_MAX_DEPTH: usize = 3;
+    const PRELOAD_MAX_METHODS: usize = 32;
 
     let mut by_ptr = ahash::AHashMap::default();
     let mut by_name = ahash::AHashMap::default();
     let mut speculative_by_site = ahash::AHashMap::default();
+    let mut megamorphic_sites = ahash::AHashSet::default();
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
 
     let root_is_builtin = is_builtin_loader(&root_owner.class);
@@ -442,10 +498,10 @@ pub(super) async fn preload_inline_provider<'a>(
     if root_is_builtin {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
-        let mut worklist = vec![(root_owner.clone(), root_method.clone(), 0usize)];
+        let mut worklist = VecDeque::from([(root_owner.clone(), root_method.clone(), 0usize)]);
 
-        while let Some((cur_owner, cur_method, depth)) = worklist.pop() {
-            if depth > PRELOAD_MAX_DEPTH || visited_methods.len() >= PRELOAD_MAX_METHODS {
+        while let Some((cur_owner, cur_method, depth)) = worklist.pop_front() {
+            if depth > PRELOAD_MAX_DEPTH {
                 continue;
             }
             let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
@@ -568,6 +624,7 @@ pub(super) async fn preload_inline_provider<'a>(
                             &cur_owner,
                             &cur_method,
                             None,
+                            false,
                             depth,
                             PRELOAD_MAX_DEPTH,
                             PRELOAD_MAX_METHODS,
@@ -581,6 +638,7 @@ pub(super) async fn preload_inline_provider<'a>(
                             &mut visited_methods,
                             &mut worklist,
                             &mut speculative_by_site,
+                            &mut megamorphic_sites,
                         );
                     }
                     if !is_interface
@@ -593,7 +651,7 @@ pub(super) async fn preload_inline_provider<'a>(
                         if let Some(decl_owner) =
                             by_name.get(resolved.declaring_class.name()).cloned()
                         {
-                            worklist.push((decl_owner, resolved.method, depth + 1));
+                            worklist.push_back((decl_owner, resolved.method, depth + 1));
                         }
                     }
                 }
@@ -612,6 +670,7 @@ pub(super) async fn preload_inline_provider<'a>(
         by_ptr,
         by_name,
         speculative_by_site,
+        megamorphic_sites,
     }
 }
 
@@ -636,15 +695,16 @@ pub(super) fn build_sync_inline_provider<'a>(
     let mut by_ptr = ahash::AHashMap::default();
     let mut by_name = ahash::AHashMap::default();
     let mut speculative_by_site = ahash::AHashMap::default();
+    let mut megamorphic_sites = ahash::AHashSet::default();
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
 
     if is_builtin_loader(&root_owner.class) {
         let mut visited_methods = ahash::AHashSet::default();
         visited_methods.insert(cache_key(root_method));
-        let mut worklist = vec![(root_owner.clone(), root_method.clone(), 0usize)];
+        let mut worklist = VecDeque::from([(root_owner.clone(), root_method.clone(), 0usize)]);
 
-        while let Some((cur_owner, cur_method, depth)) = worklist.pop() {
-            if depth > PRELOAD_MAX_DEPTH || visited_methods.len() >= PRELOAD_MAX_METHODS {
+        while let Some((cur_owner, cur_method, depth)) = worklist.pop_front() {
+            if depth > PRELOAD_MAX_DEPTH {
                 continue;
             }
             let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
@@ -761,6 +821,7 @@ pub(super) fn build_sync_inline_provider<'a>(
                             &cur_owner,
                             &cur_method,
                             old_fn,
+                            true,
                             depth,
                             PRELOAD_MAX_DEPTH,
                             PRELOAD_MAX_METHODS,
@@ -774,6 +835,7 @@ pub(super) fn build_sync_inline_provider<'a>(
                             &mut visited_methods,
                             &mut worklist,
                             &mut speculative_by_site,
+                            &mut megamorphic_sites,
                         );
                     }
                     if !is_interface
@@ -786,7 +848,7 @@ pub(super) fn build_sync_inline_provider<'a>(
                         if let Some(decl_owner) =
                             by_name.get(resolved.declaring_class.name()).cloned()
                         {
-                            worklist.push((decl_owner, resolved.method, depth + 1));
+                            worklist.push_back((decl_owner, resolved.method, depth + 1));
                         }
                     }
                 }
@@ -805,6 +867,7 @@ pub(super) fn build_sync_inline_provider<'a>(
         by_ptr,
         by_name,
         speculative_by_site,
+        megamorphic_sites,
     }
 }
 
@@ -894,6 +957,14 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let Ok(resolved) = resolved else {
             return false;
         };
+        if !is_resolved_method_accessible_for_inline(
+            caller_class,
+            referenced_class,
+            &resolved.declaring_class,
+            &resolved.method,
+        ) {
+            return false;
+        }
 
         let (target, callee_kind) = match invoke_kind {
             ristretto_jit::fast::FAST_INVOKE_STATIC => {
@@ -961,6 +1032,9 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                 }) else {
                     return false;
                 };
+                if !cha_target.method.is_public() {
+                    return false;
+                }
                 (
                     cha_target,
                     ristretto_jit::fast::InlineCalleeKind::ChaSpeculative,
@@ -1018,7 +1092,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             return 0;
         };
         let mut count = 0usize;
-        for spec in targets.iter().take(2) {
+        for spec in targets.iter().take(4) {
             let declaring_ptr = Arc::as_ptr(&spec.declaring_owner) as usize;
             let method_ptr = Arc::as_ptr(&spec.method) as usize;
             let owner: Option<Arc<dyn std::any::Any + Send + Sync>> = Some(Arc::new((
@@ -1040,6 +1114,15 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
 
     fn is_tier2(&self) -> bool {
         self.is_tier2
+    }
+
+    fn is_call_site_megamorphic(
+        &self,
+        caller_class_ptr: usize,
+        _caller_scope_id: usize,
+        bci: usize,
+    ) -> bool {
+        self.megamorphic_sites.contains(&(caller_class_ptr, bci))
     }
 
     fn is_object_init_noop(&self, caller_class_ptr: usize) -> bool {
@@ -1112,12 +1195,21 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let slot = declaring_class.field_storage_slot(&field).ok()?;
         let storage = declaring_class.static_storage(slot).ok()?;
         let cell_ptr = storage.raw_cell_ptr() as usize;
+        let is_volatile = flags.contains(ristretto_classfile::FieldAccessFlags::VOLATILE);
+        let is_final = flags.contains(ristretto_classfile::FieldAccessFlags::FINAL);
+        let constant_bits = (is_final
+            && !is_volatile
+            && !compiling_own_clinit
+            && matches!(declaring_class.is_initialized(), Ok(true))
+            && matches!(field.field_type(), ristretto_classfile::FieldType::Base(_)))
+        .then(|| storage.load_raw(false));
         let declaring_ptr = self.owner_ptr_for_class(caller_class_ptr, &declaring_class);
         let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new((storage, declaring_class));
         Some(ristretto_jit::fast::ResolvedStaticField {
             cell_ptr,
-            is_volatile: flags.contains(ristretto_classfile::FieldAccessFlags::VOLATILE),
-            is_final: flags.contains(ristretto_classfile::FieldAccessFlags::FINAL),
+            is_volatile,
+            is_final,
+            constant_bits,
             declaring_class_ptr: declaring_ptr,
             owner: Some(owner),
         })
@@ -1293,9 +1385,13 @@ impl VmInlineProvider<'_> {
         let accessible = Arc::ptr_eq(caller_class, &declaring_class)
             || flags.contains(ristretto_classfile::FieldAccessFlags::PUBLIC)
             || (!flags.contains(ristretto_classfile::FieldAccessFlags::PRIVATE)
-                && caller_class
+                && (caller_class
                     .same_runtime_package(&declaring_class)
-                    .unwrap_or(false));
+                    .unwrap_or(false)
+                    || (flags.contains(ristretto_classfile::FieldAccessFlags::PROTECTED)
+                        && cha::is_class_assignable_to(caller_class, &declaring_class)
+                        && (flags.contains(ristretto_classfile::FieldAccessFlags::STATIC)
+                            || cha::is_class_assignable_to(referenced_class, caller_class)))));
         if !accessible {
             return None;
         }
@@ -1384,6 +1480,556 @@ mod tests {
         let failed = build_class("test/Failed", None, false)?;
         failed.fail_initialization("boom".to_owned())?;
         assert!(!has_trivial_init_chain(&failed));
+        Ok(())
+    }
+
+    fn build_hierarchy_class<const NF: usize, const NM: usize>(
+        name: &str,
+        parent: Option<Arc<Class>>,
+        fields_spec: &[(&str, FieldAccessFlags)],
+        methods_spec: &[(&str, &str, ristretto_classfile::MethodAccessFlags)],
+        extra_field_refs: &[(&str, &str, &str); NF],
+        extra_method_refs: &[(&str, &str, &str); NM],
+    ) -> ristretto_classloader::Result<(Arc<Class>, [u16; NF], [u16; NM])> {
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class(name)?;
+        let super_class = if let Some(p) = &parent {
+            pool.add_class(p.name())?
+        } else {
+            0
+        };
+        let mut fields = Vec::with_capacity(fields_spec.len());
+        for &(fname, flags) in fields_spec {
+            let name_index = pool.add_utf8(fname)?;
+            let descriptor_index = pool.add_utf8("I")?;
+            fields.push(Field {
+                access_flags: flags,
+                name_index,
+                descriptor_index,
+                field_type: ristretto_classfile::FieldType::Base(
+                    ristretto_classfile::BaseType::Int,
+                ),
+                attributes: vec![],
+            });
+        }
+        let code_attr_name = pool.add_utf8("Code")?;
+        let mut methods = Vec::with_capacity(methods_spec.len());
+        for &(mname, mdesc, flags) in methods_spec {
+            let name_index = pool.add_utf8(mname)?;
+            let descriptor_index = pool.add_utf8(mdesc)?;
+            let attributes = if flags.contains(ristretto_classfile::MethodAccessFlags::ABSTRACT) {
+                vec![]
+            } else {
+                vec![Attribute::Code {
+                    name_index: code_attr_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![
+                        ristretto_classfile::attributes::Instruction::Iconst_1,
+                        ristretto_classfile::attributes::Instruction::Ireturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }]
+            };
+            methods.push(ristretto_classfile::Method {
+                access_flags: flags,
+                name_index,
+                descriptor_index,
+                attributes,
+            });
+        }
+        let mut field_cp_indices = [0u16; NF];
+        for (dst, &(owner, fname, fdesc)) in
+            field_cp_indices.iter_mut().zip(extra_field_refs.iter())
+        {
+            let class_index = pool.add_class(owner)?;
+            *dst = pool.add_field_ref(class_index, fname, fdesc)?;
+        }
+        let mut method_cp_indices = [0u16; NM];
+        for (dst, &(owner, mname, mdesc)) in
+            method_cp_indices.iter_mut().zip(extra_method_refs.iter())
+        {
+            let class_index = pool.add_class(owner)?;
+            *dst = pool.add_method_ref(class_index, mname, mdesc)?;
+        }
+        let has_abstract = methods_spec
+            .iter()
+            .any(|(_, _, flags)| flags.contains(ristretto_classfile::MethodAccessFlags::ABSTRACT));
+        let mut access_flags = ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER;
+        if has_abstract {
+            access_flags |= ClassAccessFlags::ABSTRACT;
+        }
+        let class = Class::from(
+            None,
+            ClassFile {
+                version: ristretto_classfile::JAVA_21,
+                access_flags,
+                constant_pool: pool,
+                this_class,
+                super_class,
+                fields,
+                methods,
+                ..Default::default()
+            },
+        )?;
+        if let Some(p) = parent {
+            class.set_parent(Some(p))?;
+        }
+        class.finalize_field_layout()?;
+        let _ = class.begin_initialization(1)?;
+        class.complete_initialization()?;
+        Ok((class, field_cp_indices, method_cp_indices))
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises full JVMS 5.4.4 protected field folding and CHA/method inlining matrix"
+    )]
+    fn jvms_5_4_4_protected_field_and_method_inlining_rules() -> crate::Result<()> {
+        use ristretto_classfile::MethodAccessFlags;
+        use ristretto_jit::fast::InlineProvider;
+
+        let (base, _, _) = build_hierarchy_class(
+            "pkga/Base",
+            None,
+            &[
+                ("protInst", FieldAccessFlags::PROTECTED),
+                (
+                    "protStat",
+                    FieldAccessFlags::PROTECTED | FieldAccessFlags::STATIC,
+                ),
+            ],
+            &[
+                (
+                    "protFinal",
+                    "()I",
+                    MethodAccessFlags::PROTECTED | MethodAccessFlags::FINAL,
+                ),
+                ("protVirtual", "()I", MethodAccessFlags::PROTECTED),
+                ("protWidened", "()I", MethodAccessFlags::PROTECTED),
+                (
+                    "protStatic",
+                    "()I",
+                    MethodAccessFlags::PROTECTED | MethodAccessFlags::STATIC,
+                ),
+            ],
+            &[],
+            &[],
+        )?;
+        let (sub, sub_fields, sub_calls) = build_hierarchy_class(
+            "pkgb/Sub",
+            Some(base.clone()),
+            &[],
+            &[
+                ("protVirtual", "()I", MethodAccessFlags::PROTECTED),
+                ("protWidened", "()I", MethodAccessFlags::PUBLIC),
+            ],
+            &[
+                ("pkgb/Sub", "protInst", "I"),
+                ("pkgc/GrandSub", "protInst", "I"),
+                ("pkga/Base", "protInst", "I"),
+                ("pkgc/Sibling", "protInst", "I"),
+                ("pkgb/SamePkgSibling", "protInst", "I"),
+                ("pkga/Base", "protStat", "I"),
+                ("pkgb/Sub", "protStat", "I"),
+                ("pkgc/Sibling", "protStat", "I"),
+            ],
+            &[
+                ("pkgb/Sub", "protFinal", "()I"),
+                ("pkgc/GrandSub", "protFinal", "()I"),
+                ("pkga/Base", "protFinal", "()I"),
+                ("pkgc/Sibling", "protFinal", "()I"),
+                ("pkgb/SamePkgSibling", "protFinal", "()I"),
+                ("pkga/Base", "protStatic", "()I"),
+                ("pkgb/Sub", "protStatic", "()I"),
+                ("pkgc/Sibling", "protStatic", "()I"),
+            ],
+        )?;
+        let (grand_sub, _, _) =
+            build_hierarchy_class("pkgc/GrandSub", Some(sub.clone()), &[], &[], &[], &[])?;
+        let (sibling, _, _) =
+            build_hierarchy_class("pkgc/Sibling", Some(base.clone()), &[], &[], &[], &[])?;
+        let (same_pkg_sibling, _, _) = build_hierarchy_class(
+            "pkgb/SamePkgSibling",
+            Some(base.clone()),
+            &[],
+            &[],
+            &[],
+            &[],
+        )?;
+        let (same_pkg, peer_fields, peer_calls) = build_hierarchy_class(
+            "pkga/SamePkg",
+            None,
+            &[],
+            &[],
+            &[
+                ("pkga/Base", "protInst", "I"),
+                ("pkga/Base", "protStat", "I"),
+            ],
+            &[
+                ("pkga/Base", "protFinal", "()I"),
+                ("pkga/Base", "protStatic", "()I"),
+            ],
+        )?;
+        let (unrelated, outsider_fields, outsider_calls) = build_hierarchy_class(
+            "pkgc/Unrelated",
+            None,
+            &[],
+            &[],
+            &[
+                ("pkga/Base", "protInst", "I"),
+                ("pkga/Base", "protStat", "I"),
+            ],
+            &[
+                ("pkga/Base", "protFinal", "()I"),
+                ("pkga/Base", "protWidened", "()I"),
+                ("pkga/Base", "protStatic", "()I"),
+            ],
+        )?;
+
+        let gc = GarbageCollector::new();
+        let method_registry = MethodRegistry::new(&ristretto_classfile::JAVA_21)?;
+        let reg_vm_cache = crate::reg_vm::RegVmCache::default();
+        let compiler = Compiler::new(false, false);
+        if let Some(c) = &compiler {
+            let mut cha = c
+                .cha
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for cls in [
+                &base,
+                &sub,
+                &grand_sub,
+                &sibling,
+                &same_pkg_sibling,
+                &same_pkg,
+                &unrelated,
+            ] {
+                cha.record_linked(cls);
+            }
+        }
+        let mut by_ptr = ahash::AHashMap::default();
+        let mut by_name = ahash::AHashMap::default();
+        for cls in [
+            &base,
+            &sub,
+            &grand_sub,
+            &sibling,
+            &same_pkg_sibling,
+            &same_pkg,
+            &unrelated,
+        ] {
+            register_inline_class(cls, &mut by_ptr, &mut by_name);
+        }
+        let sub_ptr = by_name
+            .get("pkgb/Sub")
+            .map_or(0, |o| Arc::as_ptr(o) as usize);
+        let same_pkg_ptr = by_name
+            .get("pkga/SamePkg")
+            .map_or(0, |o| Arc::as_ptr(o) as usize);
+        let unrel_ptr = by_name
+            .get("pkgc/Unrelated")
+            .map_or(0, |o| Arc::as_ptr(o) as usize);
+
+        let provider = VmInlineProvider {
+            ctx: InlineContext {
+                compiler: compiler.as_ref(),
+                gc: &gc,
+                method_registry: &method_registry,
+                reg_vm_cache: &reg_vm_cache,
+                verify_mode: ristretto_classfile::VerifyMode::None,
+                finalization_enabled: false,
+                can_redefine_classes: false,
+            },
+            allow_inlining: true,
+            is_tier2: true,
+            root_method_key: 1,
+            root_compile_id: 1,
+            root_is_clinit_ptr: None,
+            by_ptr,
+            by_name,
+            speculative_by_site: ahash::AHashMap::default(),
+            megamorphic_sites: ahash::AHashSet::default(),
+        };
+
+        let [
+            inst_via_sub,
+            inst_via_grand,
+            inst_via_base,
+            inst_via_other_pkg_sib,
+            inst_via_same_pkg_sib,
+            stat_via_base,
+            stat_via_sub,
+            stat_via_sibling,
+        ] = sub_fields;
+        let [
+            call_via_sub,
+            call_via_grand,
+            call_via_base,
+            call_via_other_pkg_sib,
+            call_via_same_pkg_sib,
+            static_call_via_base,
+            static_call_via_sub,
+            static_call_via_sibling,
+        ] = sub_calls;
+        let [peer_inst_field, peer_static_field] = peer_fields;
+        let [peer_final_call, peer_static_call] = peer_calls;
+        let [outsider_inst_field, outsider_static_field] = outsider_fields;
+        let [
+            outsider_final_call,
+            outsider_widened_call,
+            outsider_static_call,
+        ] = outsider_calls;
+
+        // Cross-package subclass instance field folding: T <: D allowed; D <: T and siblings deferred/denied.
+        assert!(
+            provider
+                .resolve_instance_field(sub_ptr, inst_via_sub)
+                .is_some()
+        );
+        assert!(
+            provider
+                .resolve_instance_field(sub_ptr, inst_via_grand)
+                .is_some()
+        );
+        assert!(
+            provider
+                .resolve_instance_field(sub_ptr, inst_via_base)
+                .is_none()
+        );
+        assert!(
+            provider
+                .resolve_instance_field(sub_ptr, inst_via_other_pkg_sib)
+                .is_none()
+        );
+        assert!(
+            provider
+                .resolve_instance_field(sub_ptr, inst_via_same_pkg_sib)
+                .is_none()
+        );
+
+        // Cross-package subclass static field folding: allowed via Base, Sub, or Sibling.
+        assert!(
+            provider
+                .resolve_static_field(sub_ptr, stat_via_base)
+                .is_some()
+        );
+        assert!(
+            provider
+                .resolve_static_field(sub_ptr, stat_via_sub)
+                .is_some()
+        );
+        assert!(
+            provider
+                .resolve_static_field(sub_ptr, stat_via_sibling)
+                .is_some()
+        );
+
+        // Same-package non-subclass field folding: allowed.
+        assert!(
+            provider
+                .resolve_instance_field(same_pkg_ptr, peer_inst_field)
+                .is_some()
+        );
+        assert!(
+            provider
+                .resolve_static_field(same_pkg_ptr, peer_static_field)
+                .is_some()
+        );
+
+        // Unrelated cross-package class field folding: denied.
+        assert!(
+            provider
+                .resolve_instance_field(unrel_ptr, outsider_inst_field)
+                .is_none()
+        );
+        assert!(
+            provider
+                .resolve_static_field(unrel_ptr, outsider_static_field)
+                .is_none()
+        );
+
+        let can_inline = |caller_ptr: usize, kind: u32, cp_idx: u16| -> bool {
+            let mut called = false;
+            let ok =
+                provider.with_inline_callee(caller_ptr, kind, cp_idx, &mut |_, _, _, _, _, _| {
+                    called = true;
+                });
+            ok && called
+        };
+
+        // Cross-package subclass protected instance methods: T <: D allowed; Base & siblings denied.
+        assert!(can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            call_via_sub
+        ));
+        assert!(can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            call_via_grand
+        ));
+        assert!(!can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            call_via_base
+        ));
+        assert!(!can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            call_via_other_pkg_sib
+        ));
+        assert!(!can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            call_via_same_pkg_sib
+        ));
+
+        // Cross-package subclass protected static methods: allowed via Base, Sub, or Sibling.
+        assert!(can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_STATIC,
+            static_call_via_base
+        ));
+        assert!(can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_STATIC,
+            static_call_via_sub
+        ));
+        assert!(can_inline(
+            sub_ptr,
+            ristretto_jit::fast::FAST_INVOKE_STATIC,
+            static_call_via_sibling
+        ));
+
+        // Same-package non-subclass: allowed for final/static protected methods.
+        assert!(can_inline(
+            same_pkg_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            peer_final_call
+        ));
+        assert!(can_inline(
+            same_pkg_ptr,
+            ristretto_jit::fast::FAST_INVOKE_STATIC,
+            peer_static_call
+        ));
+
+        // Unrelated cross-package class: denied even when CHA would devirtualize to a public override!
+        assert!(!can_inline(
+            unrel_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            outsider_final_call
+        ));
+        assert!(!can_inline(
+            unrel_ptr,
+            ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+            outsider_widened_call
+        ));
+        assert!(!can_inline(
+            unrel_ptr,
+            ristretto_jit::fast::FAST_INVOKE_STATIC,
+            outsider_static_call
+        ));
+
+        // Also test CHA single-target devirtualization specifically when Base is abstract and
+        // Sub provides the sole public concrete override of a protected base method.
+        let (abs_base, _, _) = build_hierarchy_class(
+            "pkgd/AbsBase",
+            None,
+            &[],
+            &[(
+                "secret",
+                "()I",
+                MethodAccessFlags::PROTECTED | MethodAccessFlags::ABSTRACT,
+            )],
+            &[],
+            &[],
+        )?;
+        let (pub_impl, _, _) = build_hierarchy_class(
+            "pkge/PubImpl",
+            Some(abs_base.clone()),
+            &[],
+            &[("secret", "()I", MethodAccessFlags::PUBLIC)],
+            &[],
+            &[],
+        )?;
+        let (cha_unrel, _, cha_unrel_calls) = build_hierarchy_class(
+            "pkgf/Outsider",
+            None,
+            &[],
+            &[],
+            &[],
+            &[("pkgd/AbsBase", "secret", "()I")],
+        )?;
+        let (cha_same_pkg, _, cha_peer_calls) = build_hierarchy_class(
+            "pkgd/Peer",
+            None,
+            &[],
+            &[],
+            &[],
+            &[("pkgd/AbsBase", "secret", "()I")],
+        )?;
+        if let Some(c) = &compiler {
+            let mut cha = c
+                .cha
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cha.record_linked(&abs_base);
+            cha.record_linked(&pub_impl);
+            cha.record_linked(&cha_unrel);
+            cha.record_linked(&cha_same_pkg);
+        }
+        let mut cha_by_ptr = ahash::AHashMap::default();
+        let mut cha_by_name = ahash::AHashMap::default();
+        for cls in [&abs_base, &pub_impl, &cha_unrel, &cha_same_pkg] {
+            register_inline_class(cls, &mut cha_by_ptr, &mut cha_by_name);
+        }
+        let cha_unrel_ptr = cha_by_name
+            .get("pkgf/Outsider")
+            .map_or(0, |o| Arc::as_ptr(o) as usize);
+        let cha_peer_ptr = cha_by_name
+            .get("pkgd/Peer")
+            .map_or(0, |o| Arc::as_ptr(o) as usize);
+        let cha_provider = VmInlineProvider {
+            ctx: InlineContext {
+                compiler: compiler.as_ref(),
+                gc: &gc,
+                method_registry: &method_registry,
+                reg_vm_cache: &reg_vm_cache,
+                verify_mode: ristretto_classfile::VerifyMode::None,
+                finalization_enabled: false,
+                can_redefine_classes: false,
+            },
+            allow_inlining: true,
+            is_tier2: true,
+            root_method_key: 2,
+            root_compile_id: 2,
+            root_is_clinit_ptr: None,
+            by_ptr: cha_by_ptr,
+            by_name: cha_by_name,
+            speculative_by_site: ahash::AHashMap::default(),
+            megamorphic_sites: ahash::AHashSet::default(),
+        };
+        let can_inline_cha = |caller_ptr: usize, cp_idx: u16| -> bool {
+            let mut called = false;
+            let ok = cha_provider.with_inline_callee(
+                caller_ptr,
+                ristretto_jit::fast::FAST_INVOKE_VIRTUAL,
+                cp_idx,
+                &mut |_, _, _, _, _, _| {
+                    called = true;
+                },
+            );
+            ok && called
+        };
+        let [cha_peer_cp] = cha_peer_calls;
+        let [cha_unrel_cp] = cha_unrel_calls;
+        // Same-package caller CAN CHA-devirtualize AbsBase.secret -> PubImpl.secret.
+        assert!(can_inline_cha(cha_peer_ptr, cha_peer_cp));
+        // Cross-package unrelated caller MUST NOT CHA-devirtualize AbsBase.secret -> PubImpl.secret!
+        assert!(!can_inline_cha(cha_unrel_ptr, cha_unrel_cp));
         Ok(())
     }
 }

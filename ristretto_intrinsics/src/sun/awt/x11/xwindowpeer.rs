@@ -1,7 +1,7 @@
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
+use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -11,41 +11,18 @@ pub fn get_jvm_pid<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/X11/XWindowPeer.getJvmPID()I".to_string()).into())
+    #[cfg(not(target_family = "wasm"))]
+    let pid = i32::try_from(std::process::id()).unwrap_or(1);
+    #[cfg(target_family = "wasm")]
+    let pid = 1;
+    Ok(Some(Value::Int(pid)))
 }
 
 #[intrinsic_method("sun/awt/X11/XWindowPeer.getLocalHostname()Ljava/lang/String;", Any)]
-pub fn get_local_hostname<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_local_hostname<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XWindowPeer.getLocalHostname()Ljava/lang/String;".to_string(),
-    )
-    .into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_get_jvm_pid() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_jvm_pid(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11/XWindowPeer.getJvmPID()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_local_hostname() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_local_hostname(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11/XWindowPeer.getLocalHostname()Ljava/lang/String;",
-            result.unwrap_err().to_string()
-        );
-    }
+    let host = "localhost".to_object(&thread).await?;
+    Ok(Some(host))
 }

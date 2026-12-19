@@ -119,5 +119,26 @@ export function createRuntimeLoader({
     );
   }
 
-  return { loadRuntime };
+  /** Fetch and SHA-256 verify an optional bundled desktop application asset (such as JPC + DOOM). */
+  async function loadAppAsset(
+    appId: string,
+    onProgress: (progress: Progress) => void,
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    const entry = manifest.apps?.[appId];
+    if (!entry) throw new Error(`Missing bundled app asset: ${appId}`);
+    const report = (size: number) => onProgress({ loaded: size, total: entry.size });
+    let asset = retained.get(entry.sha256);
+    if (!asset) {
+      asset = fetchAsset(entry, report).catch((error) => {
+        retained.delete(entry.sha256);
+        throw error;
+      });
+      retained.set(entry.sha256, asset);
+    }
+    const bytes = await asset;
+    report(bytes.length);
+    return bytes;
+  }
+
+  return { loadRuntime, loadAppAsset };
 }

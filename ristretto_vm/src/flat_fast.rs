@@ -107,6 +107,13 @@ pub(crate) fn try_inflate_monitor_sync(href: HeapRef) -> bool {
     unsafe { GcObject::try_inflate_header_sync(href.0) }
 }
 
+/// Deflates an uncontended inflated monitor header (`10 -> 00`) while holding its heavy `Monitor`.
+#[inline]
+pub(crate) fn try_deflate_monitor_sync(href: HeapRef) {
+    // SAFETY: `href` is a live non-null flat object whose heavy `Monitor` is currently held.
+    unsafe { GcObject::try_deflate_header_sync(href.0) }
+}
+
 /// Borrows the pinned [`Class`] for a live non-null flat [`HeapRef`] with zero atomic ops.
 #[inline]
 #[must_use]

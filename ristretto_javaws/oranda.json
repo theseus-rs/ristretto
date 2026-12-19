@@ -1,0 +1,18 @@
+{
+  "project": {
+    "name": "ristretto javaws"
+  },
+  "components": {
+    "artifacts": {
+      "package_managers": {
+        "preferred": {
+          "cargo": "cargo install ristretto_javaws",
+          "binstall": "cargo binstall ristretto_javaws"
+        }
+      }
+    },
+    "changelog": {
+      "read_changelog_file": false
+    }
+  }
+}

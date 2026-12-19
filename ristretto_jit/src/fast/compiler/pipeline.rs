@@ -6,11 +6,12 @@ use super::dispatch::{
 };
 use super::ea;
 use super::{
-    ENABLE_VERIFIER, EmitCtx, FastCompiler, IcCursors, InlineCalleeKind, InlinePlanEntry,
-    InlineProvider, LeafShadowMeta, NoInline, PendingExceptionDispatch, PrecountState, ShadowState,
-    TailCallTarget, ThrowPolicy, VirtualObject, call_target_info, class_has_final_instance_fields,
-    classify_intrinsic, emit_inline_thin_monitorenter, emit_inline_thin_monitorexit,
-    inline_instruction_budget, method_inline_key,
+    ENABLE_VERIFIER, EmitCtx, FastCompiler, FastHelpers, GuardedTarget, IcCursors,
+    InlineCalleeKind, InlinePlanEntry, InlineProvider, LeafShadowMeta, NoInline,
+    PendingExceptionDispatch, PrecountState, ShadowState, TailCallTarget, ThrowPolicy,
+    VirtualObject, call_target_info, class_has_final_instance_fields, classify_intrinsic,
+    emit_inline_thin_monitorenter, emit_inline_thin_monitorexit, inline_instruction_budget,
+    method_inline_key,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod, UnsupportedTargetISA};
 use crate::Result;
@@ -30,20 +31,394 @@ use cranelift::codegen::ir::{BlockArg, MemFlagsData, StackSlotData, StackSlotKin
 use cranelift::codegen::isa::TargetIsa;
 use cranelift::codegen::settings::Flags;
 use cranelift::prelude::*;
-use ristretto_classfile::attributes::{Attribute, Instruction};
+use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instruction};
 use ristretto_classfile::{
     BaseType, ClassAccessFlags, ClassFile, Constant, FieldType, Method, MethodAccessFlags,
 };
 use std::any::Any;
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-fn extract_inline_code(
-    method: &Method,
-) -> Option<(
-    &[Instruction],
-    &[ristretto_classfile::attributes::ExceptionTableEntry],
-)> {
+/// Per-scope bytecode reachability and hot/cold region classification shared between
+/// `precount_method` and `emit_bytecode_loop` so IC slot counts and dead-branch pruning stay in
+/// exact lockstep.
+pub(super) struct BytecodeAnalysis {
+    /// Whether instruction index `i` is reachable from entry (including via exception handlers)
+    /// after folding compile-time constant `static final` primitive branches.
+    pub(super) reachable: Vec<bool>,
+    /// Whether instruction index `i` is on a hot path: reachable without entering a `catch`
+    /// handler AND able to reach a normal `*return` instruction (not a cold `athrow`-only tail).
+    pub(super) is_hot: Vec<bool>,
+    /// Whether instruction index `i` can reach a normal `*return` instruction (`false` = cold
+    /// `athrow`-only error tail that can never return normally).
+    pub(super) reaches_return: Vec<bool>,
+    /// For a conditional branch immediately preceded by a constant-folded `getstatic` with no
+    /// other incoming CFG edges, `Some(true)` means always taken and `Some(false)` means always
+    /// fallthrough.
+    pub(super) folded_branch: Vec<Option<bool>>,
+    /// Map from bytecode offset `bci` to instruction index for fast reachability lookup.
+    pc_to_idx: AHashMap<usize, usize>,
+    /// Count of reachable instructions (`reachable[i] == true`).
+    pub(super) live_insns: usize,
+    /// Count of hot instructions (`is_hot[i] == true`).
+    pub(super) hot_insns: usize,
+    /// Whether at least one reachable normal `*return` instruction exists.
+    pub(super) has_reachable_return: bool,
+}
+
+impl BytecodeAnalysis {
+    #[inline]
+    pub(super) fn is_pc_reachable(&self, pc: usize) -> bool {
+        self.pc_to_idx
+            .get(&pc)
+            .is_some_and(|&idx| self.reachable[idx])
+    }
+}
+
+fn has_fallthrough(ins: &Instruction) -> bool {
+    !matches!(
+        ins,
+        Instruction::Goto(_)
+            | Instruction::Goto_w(_)
+            | Instruction::Tableswitch { .. }
+            | Instruction::Lookupswitch { .. }
+            | Instruction::Ret(_)
+            | Instruction::Ret_w(_)
+            | Instruction::Return
+            | Instruction::Ireturn
+            | Instruction::Lreturn
+            | Instruction::Freturn
+            | Instruction::Dreturn
+            | Instruction::Areturn
+            | Instruction::Athrow
+    )
+}
+
+fn is_normal_return(ins: &Instruction) -> bool {
+    matches!(
+        ins,
+        Instruction::Return
+            | Instruction::Ireturn
+            | Instruction::Lreturn
+            | Instruction::Freturn
+            | Instruction::Dreturn
+            | Instruction::Areturn
+    )
+}
+
+fn eval_const_zero_branch(ins: &Instruction, bits: u64) -> Option<(i32, bool)> {
+    let val = bits as i32;
+    match *ins {
+        Instruction::Ifeq(off) => Some((i32::from(off), val == 0)),
+        Instruction::Ifne(off) => Some((i32::from(off), val != 0)),
+        Instruction::Iflt(off) => Some((i32::from(off), val < 0)),
+        Instruction::Ifge(off) => Some((i32::from(off), val >= 0)),
+        Instruction::Ifgt(off) => Some((i32::from(off), val > 0)),
+        Instruction::Ifle(off) => Some((i32::from(off), val <= 0)),
+        _ => None,
+    }
+}
+
+pub(super) fn analyze_bytecode(
+    instructions: &[Instruction],
+    exception_table: &[ExceptionTableEntry],
+    declaring_class_ptr: usize,
+    inliner: &dyn InlineProvider,
+    prune_dead_branches: bool,
+) -> BytecodeAnalysis {
+    let n = instructions.len();
+    let mut pc_to_idx: AHashMap<usize, usize> = AHashMap::with_capacity(n);
+    let mut idx_to_pc: Vec<usize> = Vec::with_capacity(n);
+    for (idx, (bci, _)) in Instruction::with_offsets(instructions).enumerate() {
+        pc_to_idx.insert(bci, idx);
+        idx_to_pc.push(bci);
+    }
+
+    let mut incoming_targets: AHashSet<usize> = AHashSet::default();
+    incoming_targets.insert(0);
+    for (idx, ins) in instructions.iter().enumerate() {
+        let bci = idx_to_pc[idx];
+        for off in ins.branch_offsets() {
+            if let Ok(target_pc) = usize::try_from(bci as i64 + i64::from(off)) {
+                incoming_targets.insert(target_pc);
+            }
+        }
+    }
+    for entry in exception_table {
+        incoming_targets.insert(usize::from(entry.handler_pc));
+    }
+
+    let mut folded_branch: Vec<Option<bool>> = vec![None; n];
+    let mut is_const_getstatic: Vec<bool> = vec![false; n];
+    if prune_dead_branches {
+        let mut prev_const_bits: Option<u64> = None;
+        for (idx, ins) in instructions.iter().enumerate() {
+            if let Some(bits) = prev_const_bits
+                && !incoming_targets.contains(&idx_to_pc[idx])
+                && let Some((_, taken)) = eval_const_zero_branch(ins, bits)
+            {
+                folded_branch[idx] = Some(taken);
+            }
+            prev_const_bits = if let Instruction::Getstatic(cp_idx) = *ins
+                && let Some(resolved) = inliner.resolve_static_field(declaring_class_ptr, cp_idx)
+                && let Some(bits) = resolved.constant_bits
+            {
+                is_const_getstatic[idx] = true;
+                Some(bits)
+            } else {
+                None
+            };
+        }
+    }
+
+    // Build per-instruction normal CFG successors (after constant-branch folding).
+    let mut normal_succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, ins) in instructions.iter().enumerate() {
+        let bci = idx_to_pc[idx];
+        if let Some(taken) = folded_branch[idx] {
+            if taken {
+                if let Some(off) = ins.branch_offsets().next()
+                    && let Ok(target_pc) = usize::try_from(bci as i64 + i64::from(off))
+                    && let Some(&t_idx) = pc_to_idx.get(&target_pc)
+                {
+                    normal_succs[idx].push(t_idx);
+                }
+            } else if idx + 1 < n {
+                normal_succs[idx].push(idx + 1);
+            }
+            continue;
+        }
+        for off in ins.branch_offsets() {
+            if let Ok(target_pc) = usize::try_from(bci as i64 + i64::from(off))
+                && let Some(&t_idx) = pc_to_idx.get(&target_pc)
+                && !normal_succs[idx].contains(&t_idx)
+            {
+                normal_succs[idx].push(t_idx);
+            }
+        }
+        if has_fallthrough(ins) && idx + 1 < n && !normal_succs[idx].contains(&(idx + 1)) {
+            normal_succs[idx].push(idx + 1);
+        }
+    }
+
+    // Pass 1: reachability WITHOUT exception-handler edges (identifies normal non-catch paths).
+    let mut reachable_normal = vec![false; n];
+    if n > 0 {
+        let mut stack = vec![0usize];
+        reachable_normal[0] = true;
+        while let Some(idx) = stack.pop() {
+            for &succ in &normal_succs[idx] {
+                if !reachable_normal[succ] {
+                    reachable_normal[succ] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+
+    // Pass 2: full reachability INCLUDING exception-handler edges from reachable throwing insns.
+    let mut reachable = reachable_normal.clone();
+    if !exception_table.is_empty() && n > 0 {
+        let mut stack: Vec<usize> = (0..n).filter(|&i| reachable[i]).collect();
+        while let Some(idx) = stack.pop() {
+            for &succ in &normal_succs[idx] {
+                if !reachable[succ] {
+                    reachable[succ] = true;
+                    stack.push(succ);
+                }
+            }
+            if !is_const_getstatic[idx]
+                && let Ok(bci_u16) = u16::try_from(idx_to_pc[idx])
+            {
+                for entry in exception_table {
+                    if entry.range_pc.contains(&bci_u16)
+                        && let Some(&h_idx) = pc_to_idx.get(&usize::from(entry.handler_pc))
+                        && !reachable[h_idx]
+                    {
+                        reachable[h_idx] = true;
+                        stack.push(h_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: backward fixpoint identifying instructions that can reach a normal `*return`
+    // (excludes cold uncaught `athrow`-only tails such as bounds/limit/precondition failures).
+    let mut reaches_return = vec![false; n];
+    let mut has_reachable_return = false;
+    for (idx, ins) in instructions.iter().enumerate() {
+        if reachable[idx] && is_normal_return(ins) {
+            reaches_return[idx] = true;
+            has_reachable_return = true;
+        }
+    }
+    if has_reachable_return {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for idx in (0..n).rev() {
+                if !reachable[idx] || reaches_return[idx] {
+                    continue;
+                }
+                let mut can_ret = normal_succs[idx].iter().any(|&s| reaches_return[s]);
+                if !can_ret
+                    && !exception_table.is_empty()
+                    && !is_const_getstatic[idx]
+                    && let Ok(bci_u16) = u16::try_from(idx_to_pc[idx])
+                {
+                    can_ret = exception_table.iter().any(|entry| {
+                        entry.range_pc.contains(&bci_u16)
+                            && pc_to_idx
+                                .get(&usize::from(entry.handler_pc))
+                                .is_some_and(|&h| reaches_return[h])
+                    });
+                }
+                if can_ret {
+                    reaches_return[idx] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut is_hot = vec![false; n];
+    let mut live_insns = 0usize;
+    let mut hot_insns = 0usize;
+    for i in 0..n {
+        if reachable[i] {
+            live_insns += 1;
+            if reachable_normal[i] && reaches_return[i] {
+                is_hot[i] = true;
+                hot_insns += 1;
+            }
+        }
+    }
+
+    BytecodeAnalysis {
+        reachable,
+        is_hot,
+        reaches_return,
+        folded_branch,
+        pc_to_idx,
+        live_insns,
+        hot_insns,
+        has_reachable_return,
+    }
+}
+
+/// Collects all local variable slots written by any `*store*` or `iinc` instruction in
+/// `instructions`. Parameter slots absent from this set are read-only for the entire method and
+/// can be bound as immutable Cranelift SSA values without unsealed-block phi nodes.
+pub(super) fn written_local_slots(instructions: &[Instruction]) -> AHashSet<usize> {
+    let mut written = AHashSet::default();
+    for ins in instructions {
+        match *ins {
+            Instruction::Istore(i)
+            | Instruction::Fstore(i)
+            | Instruction::Astore(i)
+            | Instruction::Iinc(i, _) => {
+                written.insert(usize::from(i));
+            }
+            Instruction::Istore_w(i)
+            | Instruction::Fstore_w(i)
+            | Instruction::Astore_w(i)
+            | Instruction::Iinc_w(i, _) => {
+                written.insert(usize::from(i));
+            }
+            Instruction::Lstore(i) | Instruction::Dstore(i) => {
+                let idx = usize::from(i);
+                written.insert(idx);
+                written.insert(idx + 1);
+            }
+            Instruction::Lstore_w(i) | Instruction::Dstore_w(i) => {
+                let idx = usize::from(i);
+                written.insert(idx);
+                written.insert(idx + 1);
+            }
+            Instruction::Istore_0 | Instruction::Fstore_0 | Instruction::Astore_0 => {
+                written.insert(0);
+            }
+            Instruction::Istore_1 | Instruction::Fstore_1 | Instruction::Astore_1 => {
+                written.insert(1);
+            }
+            Instruction::Istore_2 | Instruction::Fstore_2 | Instruction::Astore_2 => {
+                written.insert(2);
+            }
+            Instruction::Istore_3 | Instruction::Fstore_3 | Instruction::Astore_3 => {
+                written.insert(3);
+            }
+            Instruction::Lstore_0 | Instruction::Dstore_0 => {
+                written.insert(0);
+                written.insert(1);
+            }
+            Instruction::Lstore_1 | Instruction::Dstore_1 => {
+                written.insert(1);
+                written.insert(2);
+            }
+            Instruction::Lstore_2 | Instruction::Dstore_2 => {
+                written.insert(2);
+                written.insert(3);
+            }
+            Instruction::Lstore_3 | Instruction::Dstore_3 => {
+                written.insert(3);
+                written.insert(4);
+            }
+            _ => {}
+        }
+    }
+    written
+}
+
+/// Returns `true` if any bytecode branch or exception handler targets `bci == 0`.
+pub(super) fn has_branch_to_zero(
+    instructions: &[Instruction],
+    exception_table: &[ExceptionTableEntry],
+) -> bool {
+    if exception_table.iter().any(|e| e.handler_pc == 0) {
+        return true;
+    }
+    for (bci, ins) in Instruction::with_offsets(instructions) {
+        for off in ins.branch_offsets() {
+            if bci as i64 + i64::from(off) == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if a callee is a tiny, pure leaf accessor (e.g. `return this.x;`, synthetic
+/// `access$000`, `getX86Count`) whose inlined machine code is smaller than a `CallIc` dispatch.
+fn is_trivial_accessor(
+    callee_code: &[Instruction],
+    callee_exc_table: &[ExceptionTableEntry],
+    callee_analysis: &BytecodeAnalysis,
+) -> bool {
+    callee_exc_table.is_empty()
+        && callee_analysis.has_reachable_return
+        && callee_analysis.hot_insns <= 8
+        && callee_analysis.live_insns <= 12
+        && !callee_code.iter().any(|ins| {
+            matches!(
+                ins,
+                Instruction::Monitorenter
+                    | Instruction::Monitorexit
+                    | Instruction::New(_)
+                    | Instruction::Newarray(_)
+                    | Instruction::Anewarray(_)
+                    | Instruction::Multianewarray(_, _)
+                    | Instruction::Invokedynamic(_)
+                    | Instruction::Invokevirtual(_)
+                    | Instruction::Invokespecial(_)
+                    | Instruction::Invokestatic(_)
+                    | Instruction::Invokeinterface(_, _)
+            ) || ins.branch_offsets().any(|off| off <= 0)
+        })
+}
+
+fn extract_inline_code(method: &Method) -> Option<(&[Instruction], &[ExceptionTableEntry])> {
     method.attributes.iter().find_map(|attr| {
         if let Attribute::Code {
             code,
@@ -139,7 +514,26 @@ fn precount_speculative_call(
     kind_code: u32,
     cp_idx: u16,
 ) -> Result<Option<usize>> {
-    let mut guarded_targets: Vec<(u32, usize, u32)> = Vec::new();
+    if !state.is_tier2 || depth > 3 {
+        return Ok(None);
+    }
+    let max_targets: usize = match depth {
+        0 => 3,
+        1 => 2,
+        _ => 1,
+    };
+    let spec_size_cap: usize = match depth {
+        0 => 72,
+        1 => 48,
+        2 => 36,
+        _ => 20,
+    };
+    let mut guarded_targets: Vec<GuardedTarget> = Vec::new();
+    // Group concrete receiver `type_id`s that resolve to the exact same `(class, method)` into
+    // one shared `GuardedTarget` so subclasses inheriting an identical base-class implementation
+    // emit a single inlined body instead of N duplicate copies.
+    let mut target_by_method: AHashMap<(usize, usize), usize> = AHashMap::default();
+    let mut seen_tids: AHashSet<u32> = AHashSet::default();
     let mut spec_max_shadow: Option<usize> = None;
     let mut spec_err: Option<crate::Error> = None;
     let mut attempt_spec = |expected_tid: u32,
@@ -148,11 +542,17 @@ fn precount_speculative_call(
                             callee_class_ptr: usize,
                             callee_method_ptr: usize,
                             owner: Option<Arc<dyn Any + Send + Sync>>| {
-        if spec_err.is_some()
-            || expected_tid == 0
-            || guarded_targets.len() >= 2
-            || guarded_targets.iter().any(|&(t, _, _)| t == expected_tid)
-        {
+        if spec_err.is_some() || expected_tid == 0 || !seen_tids.insert(expected_tid) {
+            return;
+        }
+        let target_key = (callee_class_ptr, callee_method_ptr);
+        if let Some(&existing_idx) = target_by_method.get(&target_key) {
+            guarded_targets[existing_idx]
+                .expected_type_ids
+                .push(expected_tid);
+            return;
+        }
+        if guarded_targets.len() >= max_targets {
             return;
         }
         let callee_key = method_inline_key(callee_class_ptr, callee_method);
@@ -171,28 +571,36 @@ fn precount_speculative_call(
         let Some((callee_code, callee_exc_table)) = extract_inline_code(callee_method) else {
             return;
         };
-        if !callee_exc_table.is_empty()
-            || callee_code.len() > inline_instruction_budget(depth)
-            || state.total_inlined_instructions + callee_code.len()
-                > state.max_total_inline_instructions
-            || callee_code
-                .iter()
-                .any(|i| matches!(i, Instruction::Monitorenter | Instruction::Monitorexit))
+        if callee_code
+            .iter()
+            .any(|i| matches!(i, Instruction::Monitorenter | Instruction::Monitorexit))
         {
             return;
         }
-        let has_return = callee_code.iter().any(|i| {
-            matches!(
-                i,
-                Instruction::Return
-                    | Instruction::Ireturn
-                    | Instruction::Lreturn
-                    | Instruction::Freturn
-                    | Instruction::Dreturn
-                    | Instruction::Areturn
-            )
-        });
-        if !has_return {
+        let callee_analysis = analyze_bytecode(
+            callee_code,
+            callee_exc_table,
+            callee_class_ptr,
+            inliner,
+            true,
+        );
+        let trivial = is_trivial_accessor(callee_code, callee_exc_table, &callee_analysis);
+        let size_limit = inline_instruction_budget(depth, state.is_tier2).min(spec_size_cap);
+        let insn_charge = if trivial {
+            1
+        } else {
+            callee_analysis.hot_insns
+        };
+        let total_cap = if trivial {
+            state.max_total_inline_instructions + 64
+        } else {
+            state.max_total_inline_instructions
+        };
+        if !callee_analysis.has_reachable_return
+            || callee_analysis.live_insns > 320
+            || (!trivial && callee_analysis.hot_insns > size_limit)
+            || state.total_inlined_instructions + insn_charge > total_cap
+        {
             return;
         }
         let child_scope_id = state.next_scope_id;
@@ -206,7 +614,7 @@ fn precount_speculative_call(
             method_ptr: callee_method_ptr,
         });
         let saved_inlined_insns = state.total_inlined_instructions;
-        state.total_inlined_instructions += callee_code.len();
+        state.total_inlined_instructions += insn_charge;
         *active_methods.entry(callee_key).or_insert(0) += 1;
         let res = precount_method(
             state,
@@ -221,6 +629,7 @@ fn precount_speculative_call(
             callee_method,
             callee_class_ptr,
             false,
+            Some(callee_analysis),
         );
         if let Some(cnt) = active_methods.get_mut(&callee_key) {
             *cnt -= 1;
@@ -238,7 +647,13 @@ fn precount_speculative_call(
         };
         match res {
             Ok(child_shadow) if child_shadow.saturating_add(extra_sync_roots) <= child_budget => {
-                guarded_targets.push((expected_tid, child_scope_id, child_inline_frame_id));
+                let idx = guarded_targets.len();
+                guarded_targets.push(GuardedTarget {
+                    expected_type_ids: vec![expected_tid],
+                    child_scope_id,
+                    child_inline_frame_id,
+                });
+                target_by_method.insert(target_key, idx);
                 if let Some(o) = owner {
                     state.retained_owners.push(o);
                 }
@@ -291,6 +706,7 @@ fn precount_method(
     method: &Method,
     declaring_class_ptr: usize,
     allow_tce: bool,
+    precomputed_analysis: Option<BytecodeAnalysis>,
 ) -> Result<usize> {
     let Some((max_stack, max_locals, instructions, exception_table)) =
         method.attributes.iter().find_map(|attr| {
@@ -311,6 +727,16 @@ fn precount_method(
         return Err(InternalError("No Code attribute found".to_owned()));
     };
 
+    let analysis = precomputed_analysis.unwrap_or_else(|| {
+        analyze_bytecode(
+            instructions,
+            exception_table,
+            declaring_class_ptr,
+            inliner,
+            allow_tce || scope_id > 0,
+        )
+    });
+
     let constant_pool = &class_file.constant_pool;
     let method_name_str = constant_pool
         .try_get_utf8(method.name_index)
@@ -327,15 +753,19 @@ fn precount_method(
     if is_sync {
         state.has_monitors = true;
     }
+    if !exception_table.is_empty() {
+        state.has_exception_handlers = true;
+    }
     let root_ret_type = if allow_tce
         && scope_id == 0
         && !is_sync
         && exception_table.is_empty()
-        && !instructions.iter().any(|i| {
-            matches!(
-                i,
-                Instruction::Monitorenter | Instruction::Monitorexit | Instruction::Athrow
-            )
+        && !instructions.iter().enumerate().any(|(i, ins)| {
+            analysis.reachable[i]
+                && matches!(
+                    ins,
+                    Instruction::Monitorenter | Instruction::Monitorexit | Instruction::Athrow
+                )
         }) {
         constant_pool
             .try_get_utf8(method.descriptor_index)
@@ -350,16 +780,28 @@ fn precount_method(
     let mut max_child_shadow = 0usize;
 
     for (ins_idx, (bci, ins)) in Instruction::with_offsets(instructions).enumerate() {
-        if ins.branch_offsets().any(|offset| offset <= 0) {
+        if !analysis.reachable[ins_idx] {
+            continue;
+        }
+        let is_hot = analysis.is_hot[ins_idx];
+        if ins.branch_offsets().any(|offset| offset <= 0)
+            && analysis.folded_branch[ins_idx] != Some(false)
+        {
             state.has_loops = true;
         }
         match ins {
             Instruction::New(_) | Instruction::Anewarray(_) => {
                 state.alloc_count += 1;
                 state.has_allocs = true;
+                if is_hot {
+                    state.has_hot_allocs = true;
+                }
             }
             Instruction::Newarray(_) => {
                 state.has_allocs = true;
+                if is_hot {
+                    state.has_hot_allocs = true;
+                }
             }
             Instruction::Getfield(idx) => {
                 state.field_count += 1;
@@ -368,6 +810,9 @@ fn precount_method(
                     .is_none()
                 {
                     state.has_unfolded_ic_slow = true;
+                    if is_hot {
+                        state.has_hot_unfolded_ic_slow = true;
+                    }
                 }
             }
             Instruction::Putfield(idx) => {
@@ -376,6 +821,9 @@ fn precount_method(
                     .is_ok_and(|d| matches!(d.as_bytes().first(), Some(b'L' | b'[')))
                 {
                     state.has_ref_stores = true;
+                    if is_hot {
+                        state.has_hot_ref_stores = true;
+                    }
                 }
                 let folded = inliner
                     .resolve_instance_field(declaring_class_ptr, *idx)
@@ -386,6 +834,9 @@ fn precount_method(
                     });
                 if !folded {
                     state.has_unfolded_ic_slow = true;
+                    if is_hot {
+                        state.has_hot_unfolded_ic_slow = true;
+                    }
                 }
             }
             Instruction::Getstatic(idx) => {
@@ -395,6 +846,9 @@ fn precount_method(
                     .is_none()
                 {
                     state.has_unfolded_ic_slow = true;
+                    if is_hot {
+                        state.has_hot_unfolded_ic_slow = true;
+                    }
                 }
             }
             Instruction::Putstatic(idx) => {
@@ -404,6 +858,10 @@ fn precount_method(
                 if is_ref {
                     state.has_ref_stores = true;
                     state.has_unfolded_ic_slow = true;
+                    if is_hot {
+                        state.has_hot_ref_stores = true;
+                        state.has_hot_unfolded_ic_slow = true;
+                    }
                 } else {
                     let folded = inliner
                         .resolve_static_field(declaring_class_ptr, *idx)
@@ -414,13 +872,25 @@ fn precount_method(
                         });
                     if !folded {
                         state.has_unfolded_ic_slow = true;
+                        if is_hot {
+                            state.has_hot_unfolded_ic_slow = true;
+                        }
                     }
                 }
             }
-            Instruction::Checkcast(_) | Instruction::Instanceof(_) => state.type_check_count += 1,
+            Instruction::Checkcast(_) | Instruction::Instanceof(_) => {
+                state.type_check_count += 1;
+                if is_hot {
+                    state.hot_type_check_count += 1;
+                }
+            }
             Instruction::Aastore => {
                 state.aastore_count += 1;
                 state.has_ref_stores = true;
+                if is_hot {
+                    state.hot_aastore_count += 1;
+                    state.has_hot_ref_stores = true;
+                }
             }
             Instruction::Monitorenter | Instruction::Monitorexit => {
                 state.has_monitors = true;
@@ -434,6 +904,9 @@ fn precount_method(
                         | Constant::Double(_)
                 ) {
                     state.ldc_count += 1;
+                    if is_hot {
+                        state.hot_ldc_count += 1;
+                    }
                 }
             }
             Instruction::Ldc_w(idx) => {
@@ -445,10 +918,16 @@ fn precount_method(
                         | Constant::Double(_)
                 ) {
                     state.ldc_count += 1;
+                    if is_hot {
+                        state.hot_ldc_count += 1;
+                    }
                 }
             }
             Instruction::Multianewarray(_, dims) => {
                 state.has_allocs = true;
+                if is_hot {
+                    state.has_hot_allocs = true;
+                }
                 let d = usize::from(*dims);
                 self_max_call_args = self_max_call_args.max(d);
                 state.max_call_args = state.max_call_args.max(d);
@@ -456,6 +935,9 @@ fn precount_method(
             Instruction::Invokedynamic(cp_idx) => {
                 state.indy_count += 1;
                 state.has_allocs = true;
+                if is_hot {
+                    state.has_hot_allocs = true;
+                }
                 let (_, nat_idx) = constant_pool.try_get_invoke_dynamic(*cp_idx)?;
                 let (_, desc_idx) = constant_pool.try_get_name_and_type(*nat_idx)?;
                 let desc = constant_pool.try_get_utf8(*desc_idx)?;
@@ -486,6 +968,7 @@ fn precount_method(
                         state.tail_self_call_bcis.insert(bci);
                         state.has_loops = true;
                         state.call_count += 1;
+                        state.hot_call_count += 1;
                         let (ps, _) = call_signature(constant_pool, target)?;
                         let nargs = ps.len() + usize::from(has_recv);
                         self_max_call_args = self_max_call_args.max(nargs);
@@ -500,7 +983,8 @@ fn precount_method(
                         )
                         .is_some();
                     let inlined_shadow = if !is_vector_inline
-                        && depth < state.max_inline_depth
+                        && is_hot
+                        && depth < state.max_inline_depth + 2
                         && let Some(child_budget) = remaining_shadow_budget
                             .checked_sub(base_self_roots + self_max_call_args)
                         && child_budget > 0
@@ -536,51 +1020,50 @@ fn precount_method(
                                 return;
                             }
                             let Some((callee_code, callee_exc_table)) =
-                                callee_method.attributes.iter().find_map(|attr| {
-                                    if let Attribute::Code {
-                                        code,
-                                        exception_table,
-                                        ..
-                                    } = attr
-                                    {
-                                        Some((code, exception_table))
-                                    } else {
-                                        None
-                                    }
-                                })
+                                extract_inline_code(callee_method)
                             else {
                                 return;
                             };
+                            if callee_code.iter().any(|i| {
+                                matches!(i, Instruction::Monitorenter | Instruction::Monitorexit)
+                            }) {
+                                return;
+                            }
+                            let callee_analysis = analyze_bytecode(
+                                callee_code,
+                                callee_exc_table,
+                                callee_class_ptr,
+                                inliner,
+                                true,
+                            );
+                            let trivial = is_trivial_accessor(
+                                callee_code,
+                                callee_exc_table,
+                                &callee_analysis,
+                            );
+                            if !trivial && depth >= state.max_inline_depth {
+                                return;
+                            }
                             let size_limit = if self_rec_allowed {
                                 48
                             } else {
-                                inline_instruction_budget(depth)
+                                inline_instruction_budget(depth, state.is_tier2)
                             };
-                            if !callee_exc_table.is_empty()
-                                || callee_code.len() > size_limit
-                                || state.total_inlined_instructions + callee_code.len()
-                                    > state.max_total_inline_instructions
-                                || callee_code.iter().any(|i| {
-                                    matches!(
-                                        i,
-                                        Instruction::Monitorenter | Instruction::Monitorexit
-                                    )
-                                })
+                            let insn_charge = if trivial {
+                                1
+                            } else {
+                                callee_analysis.hot_insns
+                            };
+                            let total_cap = if trivial {
+                                state.max_total_inline_instructions + 64
+                            } else {
+                                state.max_total_inline_instructions
+                            };
+                            if !callee_analysis.has_reachable_return
+                                || callee_analysis.live_insns > 384
+                                || (!trivial && callee_analysis.hot_insns > size_limit)
+                                || state.total_inlined_instructions + insn_charge > total_cap
                             {
-                                return;
-                            }
-                            let has_return = callee_code.iter().any(|i| {
-                                matches!(
-                                    i,
-                                    Instruction::Return
-                                        | Instruction::Ireturn
-                                        | Instruction::Lreturn
-                                        | Instruction::Freturn
-                                        | Instruction::Dreturn
-                                        | Instruction::Areturn
-                                )
-                            });
-                            if !has_return {
                                 return;
                             }
                             let child_scope_id = state.next_scope_id;
@@ -594,7 +1077,7 @@ fn precount_method(
                                 method_ptr: callee_method_ptr,
                             });
                             let saved_inlined_insns = state.total_inlined_instructions;
-                            state.total_inlined_instructions += callee_code.len();
+                            state.total_inlined_instructions += insn_charge;
                             *active_methods.entry(callee_key).or_insert(0) += 1;
                             let res = precount_method(
                                 state,
@@ -609,6 +1092,7 @@ fn precount_method(
                                 callee_method,
                                 callee_class_ptr,
                                 false,
+                                Some(callee_analysis),
                             );
                             if let Some(cnt) = active_methods.get_mut(&callee_key) {
                                 *cnt -= 1;
@@ -664,6 +1148,7 @@ fn precount_method(
                         if found_uncond && uncond_shadow.is_some() {
                             uncond_shadow
                         } else if !found_uncond
+                            && depth < state.max_inline_depth
                             && matches!(
                                 target,
                                 CallTarget::Virtual(_) | CallTarget::Interface(_, _)
@@ -693,18 +1178,37 @@ fn precount_method(
                     if let Some(child_shadow) = inlined_shadow {
                         max_child_shadow = max_child_shadow.max(child_shadow);
                     }
-                    // Retired compiled frames can still reach an inline site after class
-                    // redefinition. Reserve the same slow-call arguments and IC as a regular call.
-                    state.call_count += 1;
-                    let (ps, _) = call_signature(constant_pool, target)?;
-                    let nargs = ps.len() + usize::from(has_recv);
-                    self_max_call_args = self_max_call_args.max(nargs);
-                    state.max_call_args = state.max_call_args.max(nargs);
+                    let plan_entry = state.inline_plan.get(&(scope_id, bci));
+                    let is_direct_inlined = matches!(
+                        plan_entry,
+                        Some(InlinePlanEntry::Unconditional {
+                            kind: InlineCalleeKind::Direct,
+                            ..
+                        })
+                    );
+                    let is_inlined = plan_entry.is_some();
+                    if !is_direct_inlined {
+                        // Only `athrow`-only tails (`!reaches_return`) lower directly to
+                        // `emit_slow_invoke` with a null `CallIc`; recoverable `catch` handlers
+                        // keep full `CallIc` slots (with cold block layout) so TLB/cache misses
+                        // dispatch natively without trapping to async `jit_fast_invoke_slow`.
+                        if analysis.reaches_return[ins_idx] {
+                            state.call_count += 1;
+                            if is_hot && !is_inlined {
+                                state.hot_call_count += 1;
+                            }
+                        }
+                        let (ps, _) = call_signature(constant_pool, target)?;
+                        let nargs = ps.len() + usize::from(has_recv);
+                        self_max_call_args = self_max_call_args.max(nargs);
+                        state.max_call_args = state.max_call_args.max(nargs);
+                    }
                 }
             }
         }
     }
 
+    state.scope_analyses.insert(scope_id, analysis);
     Ok(base_self_roots + self_max_call_args + max_child_shadow)
 }
 
@@ -1116,6 +1620,111 @@ impl FastCompiler {
     }
 }
 
+pub(super) fn emit_exception_dispatches(
+    builder: &mut FunctionBuilder<'_>,
+    ctx_ptr: Value,
+    class_ptr: Value,
+    helpers: &FastHelpers,
+    shadow: &ShadowState,
+    locals: &LocalVariables,
+    exception_table: &[ExceptionTableEntry],
+    blocks: &AHashMap<usize, Block>,
+    pending_dispatches: Vec<PendingExceptionDispatch>,
+    mut on_unmatched: impl FnMut(&mut FunctionBuilder<'_>),
+) -> Result<()> {
+    for disp in pending_dispatches {
+        builder.switch_to_block(disp.dispatch_block);
+        builder.set_cold_block(disp.dispatch_block);
+        // Host errors (`Error::Exit`, runtime shutdown, etc.) store `HOST_ERROR_SENTINEL`
+        // rather than a Java Throwable pointer and must unwind past all Java handlers,
+        // including `finally` (`catch_type == 0`).
+        let pending = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            FastJitContext::PENDING_EXCEPTION_OFFSET,
+        );
+        let is_host_error = builder.ins().icmp_imm_u(
+            IntCC::Equal,
+            pending,
+            i64::try_from(FastJitContext::HOST_ERROR_SENTINEL).unwrap_or(1),
+        );
+        let host_unwind_block = builder.create_block();
+        let java_dispatch_block = builder.create_block();
+        builder.ins().brif(
+            is_host_error,
+            host_unwind_block,
+            &[],
+            java_dispatch_block,
+            &[],
+        );
+
+        builder.switch_to_block(host_unwind_block);
+        on_unmatched(builder);
+
+        builder.switch_to_block(java_dispatch_block);
+        let pc_u16 = u16::try_from(disp.bci).unwrap_or(u16::MAX);
+        let mut matched_catch_all = false;
+        for entry in exception_table {
+            if !entry.range_pc.contains(&pc_u16) {
+                continue;
+            }
+            let handler_pc = usize::from(entry.handler_pc);
+            let Some(&handler_block) = blocks.get(&handler_pc) else {
+                return Err(InvalidBlockAddress(handler_pc));
+            };
+            if entry.catch_type == 0 {
+                let leaf_prev = shadow.spill_and_link(builder, locals, &[], &[], disp.bci)?;
+                let call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
+                let exc = builder.inst_results(call)[0];
+                shadow.unlink_if_leaf(builder, leaf_prev);
+                builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
+                matched_catch_all = true;
+                break;
+            }
+            let leaf_prev = shadow.spill_and_link(builder, locals, &[], &[], disp.bci)?;
+            let catch_idx = builder
+                .ins()
+                .iconst(types::I32, i64::from(entry.catch_type));
+            let call = builder
+                .ins()
+                .call(helpers.exception_matches, &[ctx_ptr, class_ptr, catch_idx]);
+            let is_match = builder.inst_results(call)[0];
+            shadow.unlink_if_leaf(builder, leaf_prev);
+            // A negative return value signals that resolving the catch class threw an error
+            // (e.g. `NoClassDefFoundError`, `IllegalAccessError`, `OutOfMemoryError`, or a host
+            // error); propagate that error immediately out of this scope without consulting any
+            // subsequent handlers (including catch-all `finally` blocks), matching the interpreter.
+            let is_err = builder.ins().icmp_imm_s(IntCC::SignedLessThan, is_match, 0);
+            let check_match = builder.create_block();
+            let take_block = builder.create_block();
+            let next_entry = builder.create_block();
+            builder.set_cold_block(check_match);
+            builder.set_cold_block(take_block);
+            builder.set_cold_block(next_entry);
+            builder
+                .ins()
+                .brif(is_err, host_unwind_block, &[], check_match, &[]);
+
+            builder.switch_to_block(check_match);
+            builder
+                .ins()
+                .brif(is_match, take_block, &[], next_entry, &[]);
+
+            builder.switch_to_block(take_block);
+            let take_call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
+            let exc = builder.inst_results(take_call)[0];
+            builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
+
+            builder.switch_to_block(next_entry);
+        }
+        if !matched_catch_all {
+            on_unmatched(builder);
+        }
+    }
+    Ok(())
+}
+
 fn compile_to_ir_and_code(
     target_isa: &dyn TargetIsa,
     helper_decls: &HelperDecls,
@@ -1205,6 +1814,7 @@ fn compile_to_ir_and_code(
         method,
         declaring_class_ptr,
         osr_entry.is_none(),
+        None,
     )?;
 
     // Pass 2: intraprocedural escape analysis (Lock Elision + Scalar Replacement) over the planned
@@ -1256,6 +1866,7 @@ fn compile_to_ir_and_code(
     }
     let max_call_args = precount.max_call_args;
     let inline_plan = precount.inline_plan;
+    let scope_analyses = precount.scope_analyses;
 
     let ptr_type = target_isa.pointer_type();
     let call_conv = target_isa.default_call_conv();
@@ -1335,6 +1946,11 @@ fn compile_to_ir_and_code(
         .ok_or_else(|| InternalError("missing FastJitContext parameter".to_owned()))?;
 
     // Declare and initialize Java local variables from incoming fast ABI parameters (or OSR locals).
+    let has_tail_self_call = osr_entry.is_none()
+        && !precount.tail_self_call_bcis.is_empty()
+        && precount.call_count == precount.tail_self_call_bcis.len()
+        && precount.indy_count == 0;
+    let written_locals = written_local_slots(instructions);
     let mut locals = LocalVariables::new();
     let mut raw_entry_args = Vec::new();
     let mut param_slots: Vec<(usize, StackType)> = Vec::new();
@@ -1364,9 +1980,13 @@ fn compile_to_ir_and_code(
                 locals_ptr,
                 (slot_idx * 8) as i32,
             );
-            let var = locals.declare(&mut builder, slot_idx, stack_ty);
             let typed = decode_raw_to_stack_type(&mut builder, stack_ty, raw_u64);
-            builder.def_var(var, typed);
+            if written_locals.contains(&slot_idx) {
+                let var = locals.declare(&mut builder, slot_idx, stack_ty);
+                builder.def_var(var, typed);
+            } else {
+                locals.declare_immutable(slot_idx, stack_ty, typed);
+            }
             param_slots.push((slot_idx, stack_ty));
         }
     } else {
@@ -1394,16 +2014,20 @@ fn compile_to_ir_and_code(
                 )
             };
             raw_entry_args.push(raw_u64);
-            let var = locals.declare(&mut builder, local_idx, kind);
             let typed = decode_raw_to_stack_type(&mut builder, kind, raw_u64);
-            builder.def_var(var, typed);
+            if !has_tail_self_call && !written_locals.contains(&local_idx) {
+                locals.declare_immutable(local_idx, kind, typed);
+            } else {
+                let var = locals.declare(&mut builder, local_idx, kind);
+                builder.def_var(var, typed);
+            }
             param_slots.push((local_idx, kind));
             local_idx += if kind.is_category_two() { 2 } else { 1 };
         }
     }
     for ins in instructions {
         if let Some((index, ft)) = ins.local_type()? {
-            locals.declare(&mut builder, index, field_type_to_stack_type(&ft));
+            locals.ensure_declared(&mut builder, index, field_type_to_stack_type(&ft));
         }
     }
 
@@ -1440,23 +2064,23 @@ fn compile_to_ir_and_code(
     let depth_cost = frame_depth_cost(shadow_capacity, max_call_args);
     let has_calls = precount.call_count > 0 || precount.indy_count > 0;
     let is_leaf_frame = osr_entry.is_none()
-        && depth_cost == 1
+        && depth_cost <= 2
+        && shadow_capacity <= 24
         && !is_synchronized
-        && exception_table.is_empty()
         && !precount.has_loops
-        && !precount.has_allocs
+        && !precount.has_hot_allocs
         && !precount.has_monitors
-        && precount.call_count == 0
+        && precount.hot_call_count == 0
         && precount.indy_count == 0
-        && precount.ldc_count == 0
-        && precount.type_check_count == 0
-        && precount.aastore_count == 0
-        && !precount.has_unfolded_ic_slow
+        && precount.hot_ldc_count == 0
+        && precount.hot_type_check_count == 0
+        && precount.hot_aastore_count == 0
+        && !precount.has_hot_unfolded_ic_slow
         && class_name != "jdk/internal/vm/vector/VectorSupport";
 
     // Compute backward reference liveness and allocate ShadowFrame on native stack.
     // Leaf frames skip prologue shadow-frame allocation/linking completely on the hot path and
-    // lazily materialize/link a minimal `FastShadowFrame` only inside cold throw / SATB blocks.
+    // lazily materialize/link a minimal `FastShadowFrame` only inside cold throw / catch / SATB paths.
     let ref_local_indices = locals.reference_indices();
     let liveness = ReferenceLiveness::new(instructions, exception_table, ref_local_indices)?;
     let class_ptr = builder.ins().iconst(ptr_type, declaring_class_ptr as i64);
@@ -1466,8 +2090,8 @@ fn compile_to_ir_and_code(
         .iconst(ptr_type, Arc::as_ptr(&ic_table) as usize as i64);
     let (frame_slot, roots_slot, leaf_meta) = if is_leaf_frame {
         (
-            Cell::new(None),
-            Cell::new(None),
+            Rc::new(Cell::new(None)),
+            Rc::new(Cell::new(None)),
             Some(LeafShadowMeta {
                 ctx_ptr,
                 class_ptr,
@@ -1488,7 +2112,7 @@ fn compile_to_ir_and_code(
                 3,
             ))
         });
-        (Cell::new(Some(sf)), Cell::new(rs), None)
+        (Rc::new(Cell::new(Some(sf))), Rc::new(Cell::new(rs)), None)
     };
     let mut shadow = ShadowState {
         liveness,
@@ -1511,7 +2135,7 @@ fn compile_to_ir_and_code(
 
     // Load immutable GC context fields conditionally: load the `readonly` safepoint flag pointer
     // only when the method (or an inlined callee) contains a backward branch, and load GC barrier
-    // context fields only when reference stores exist.
+    // context fields only when hot-path reference stores exist (cold-path stores load lazily).
     let safepoint_flag_ptr = precount.has_loops.then(|| {
         builder.ins().load(
             ptr_type,
@@ -1520,7 +2144,7 @@ fn compile_to_ir_and_code(
             FastJitContext::SAFEPOINT_FLAG_OFFSET,
         )
     });
-    let (satb_active_ptr, card_table_bias, arena_base, arena_len) = if precount.has_ref_stores {
+    let (satb_active_ptr, card_table_bias, arena_base, arena_len) = if precount.has_hot_ref_stores {
         let ro = MemFlagsData::trusted().with_readonly(true);
         (
             Some(
@@ -1583,6 +2207,8 @@ fn compile_to_ir_and_code(
         builder
             .ins()
             .brif(overflowed, overflow_block, &[], prologue_ok, &[]);
+        builder.seal_block(overflow_block);
+        builder.seal_block(prologue_ok);
 
         builder.switch_to_block(overflow_block);
         let bci_zero = builder.ins().iconst(types::I32, 0);
@@ -1610,7 +2236,6 @@ fn compile_to_ir_and_code(
             FastJitContext::SHADOW_FRAME_TOP_OFFSET,
         );
         let zero_cnt = builder.ins().iconst(types::I64, 0);
-        let zero_u32 = builder.ins().iconst(types::I32, 0);
         let slots_addr = if let Some(rs) = shadow.ensure_roots_slot(&mut builder) {
             builder.ins().stack_addr(ptr_type, rs, 0)
         } else {
@@ -1641,14 +2266,12 @@ fn compile_to_ir_and_code(
             sf,
             FastShadowFrame::IC_TABLE_PTR_OFFSET,
         );
-        builder
-            .ins()
-            .stack_store(ptr_type, zero_u32, sf, FastShadowFrame::CURRENT_BCI_OFFSET);
+        // Zero both `current_bci` and `inline_frame_id` in a single 64-bit store.
         builder.ins().stack_store(
-            ptr_type,
-            zero_u32,
+            types::I64,
+            zero_cnt,
             sf,
-            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
+            FastShadowFrame::CURRENT_BCI_OFFSET,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -1665,21 +2288,17 @@ fn compile_to_ir_and_code(
     // Only eliminate tail self-recursion when the method contains no other observable calls;
     // otherwise a callee (such as `StackWalker`, `Thread.getStackTrace`, or an exception
     // constructor) could observe the missing recursive stack frames.
-    let tail_call = (osr_entry.is_none()
-        && !precount.tail_self_call_bcis.is_empty()
-        && precount.call_count == precount.tail_self_call_bcis.len()
-        && precount.indy_count == 0)
-        .then(|| {
-            let depth_var = builder.declare_var(types::I32);
-            let zero_d = builder.ins().iconst(types::I32, 0);
-            builder.def_var(depth_var, zero_d);
-            TailCallTarget {
-                loop_block: block_zero,
-                param_slots: param_slots.clone(),
-                depth_var,
-                tail_bcis: precount.tail_self_call_bcis,
-            }
-        });
+    let tail_call = has_tail_self_call.then(|| {
+        let depth_var = builder.declare_var(types::I32);
+        let zero_d = builder.ins().iconst(types::I32, 0);
+        builder.def_var(depth_var, zero_d);
+        TailCallTarget {
+            loop_block: block_zero,
+            param_slots: param_slots.clone(),
+            depth_var,
+            tail_bcis: precount.tail_self_call_bcis,
+        }
+    });
     let entry_jump_target = if let Some((osr_bci, _)) = osr_entry {
         let Some(&osr_block) = blocks.get(&osr_bci) else {
             return Err(InvalidBlockAddress(osr_bci));
@@ -1783,6 +2402,12 @@ fn compile_to_ir_and_code(
         }
         None
     };
+    if !has_tail_self_call
+        && osr_entry.is_none()
+        && !has_branch_to_zero(instructions, exception_table)
+    {
+        builder.seal_block(block_zero);
+    }
     builder.switch_to_block(block_zero);
 
     let mut stack = OperandStack::with_capacity(max_stack);
@@ -1804,6 +2429,24 @@ fn compile_to_ir_and_code(
     // Every non-static JVM method is guaranteed to have a non-null receiver (`this`) at entry.
     if !is_static && let Some(&this_val) = raw_entry_args.first() {
         initial_elision.record_non_null(this_val);
+    }
+    // Primitive `byte[]` and `boolean[]` parameters are final array types: record exact `type_id`
+    // so `bastore` skips its runtime `boolean[]`-masking check.
+    let param_arg_offset = usize::from(!is_static);
+    for (idx, ft) in param_types.iter().enumerate() {
+        if let Some(&arg_val) = raw_entry_args.get(idx + param_arg_offset) {
+            match ft {
+                FieldType::Array(inner) if matches!(**inner, FieldType::Base(BaseType::Byte)) => {
+                    initial_elision.record_type_id(arg_val, heap.type_id_byte_array);
+                }
+                FieldType::Array(inner)
+                    if matches!(**inner, FieldType::Base(BaseType::Boolean)) =>
+                {
+                    initial_elision.record_type_id(arg_val, heap.type_id_boolean_array);
+                }
+                _ => {}
+            }
+        }
     }
     {
         let mut emit = EmitCtx {
@@ -1838,7 +2481,7 @@ fn compile_to_ir_and_code(
             call_args_slot,
             direct_sigs,
             pending_dispatches: &mut pending_dispatches,
-            throw_policy: ThrowPolicy::Local,
+            throw_policy: ThrowPolicy::Local { fallback: None },
             ic_table: &ic_table,
             method_kind_flags,
             emit_final_freeze,
@@ -1850,9 +2493,12 @@ fn compile_to_ir_and_code(
             deopt_chain: &[],
             inliner,
             inline_plan: &inline_plan,
+            scope_analyses: &scope_analyses,
             ea_plan: &ea_plan,
             virtual_objs: &virtual_objs,
             barrier_elision: initial_elision,
+            in_cold_bytecode: false,
+            in_throw_only_bytecode: false,
         };
         emit_bytecode_loop(
             &mut emit,
@@ -1870,93 +2516,21 @@ fn compile_to_ir_and_code(
     }
 
     // Emit all exception dispatch blocks for covered throwing instructions.
-    for disp in pending_dispatches {
-        builder.switch_to_block(disp.dispatch_block);
-        builder.set_cold_block(disp.dispatch_block);
-        // Host errors (`Error::Exit`, runtime shutdown, etc.) store `HOST_ERROR_SENTINEL`
-        // rather than a Java Throwable pointer and must unwind past all Java handlers,
-        // including `finally` (`catch_type == 0`).
-        let pending = builder.ins().load(
-            types::I64,
-            MemFlagsData::trusted(),
-            ctx_ptr,
-            FastJitContext::PENDING_EXCEPTION_OFFSET,
-        );
-        let is_host_error = builder.ins().icmp_imm_u(
-            IntCC::Equal,
-            pending,
-            i64::try_from(FastJitContext::HOST_ERROR_SENTINEL).unwrap_or(1),
-        );
-        let host_unwind_block = builder.create_block();
-        let java_dispatch_block = builder.create_block();
-        builder.ins().brif(
-            is_host_error,
-            host_unwind_block,
-            &[],
-            java_dispatch_block,
-            &[],
-        );
-
-        builder.switch_to_block(host_unwind_block);
-        let zero = builder.ins().iconst(types::I64, 0);
-        builder.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
-
-        builder.switch_to_block(java_dispatch_block);
-        let pc_u16 = u16::try_from(disp.bci).unwrap_or(u16::MAX);
-        let mut matched_catch_all = false;
-        for entry in exception_table {
-            if !entry.range_pc.contains(&pc_u16) {
-                continue;
-            }
-            let handler_pc = usize::from(entry.handler_pc);
-            let Some(&handler_block) = blocks.get(&handler_pc) else {
-                return Err(InvalidBlockAddress(handler_pc));
-            };
-            if entry.catch_type == 0 {
-                shadow.spill(&mut builder, &locals, &[], &[], disp.bci)?;
-                let call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
-                let exc = builder.inst_results(call)[0];
-                builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
-                matched_catch_all = true;
-                break;
-            }
-            shadow.spill(&mut builder, &locals, &[], &[], disp.bci)?;
-            let catch_idx = builder
-                .ins()
-                .iconst(types::I32, i64::from(entry.catch_type));
-            let call = builder
-                .ins()
-                .call(helpers.exception_matches, &[ctx_ptr, class_ptr, catch_idx]);
-            let is_match = builder.inst_results(call)[0];
-            // A negative return value signals that resolving the catch class threw an error
-            // (e.g. `NoClassDefFoundError`, `IllegalAccessError`, `OutOfMemoryError`, or a host
-            // error); propagate that error immediately out of this method without consulting any
-            // subsequent handlers (including catch-all `finally` blocks), matching the interpreter.
-            let is_err = builder.ins().icmp_imm_s(IntCC::SignedLessThan, is_match, 0);
-            let check_match = builder.create_block();
-            let take_block = builder.create_block();
-            let next_entry = builder.create_block();
-            builder
-                .ins()
-                .brif(is_err, host_unwind_block, &[], check_match, &[]);
-
-            builder.switch_to_block(check_match);
-            builder
-                .ins()
-                .brif(is_match, take_block, &[], next_entry, &[]);
-
-            builder.switch_to_block(take_block);
-            let take_call = builder.ins().call(helpers.take_exception, &[ctx_ptr]);
-            let exc = builder.inst_results(take_call)[0];
-            builder.ins().jump(handler_block, &[BlockArg::Value(exc)]);
-
-            builder.switch_to_block(next_entry);
-        }
-        if !matched_catch_all {
-            let zero = builder.ins().iconst(types::I64, 0);
-            builder.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
-        }
-    }
+    emit_exception_dispatches(
+        &mut builder,
+        ctx_ptr,
+        class_ptr,
+        &helpers,
+        &shadow,
+        &locals,
+        exception_table,
+        &blocks,
+        pending_dispatches,
+        |b| {
+            let zero = b.ins().iconst(types::I64, 0);
+            b.ins().jump(epilogue_block, &[BlockArg::Value(zero)]);
+        },
+    )?;
 
     // Emit shared epilogue block.
     builder.switch_to_block(epilogue_block);

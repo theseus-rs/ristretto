@@ -45,14 +45,33 @@ const jshellHelp = `
     <p>Standard input is closed. External dependencies, GUI, networking, and subprocesses are unavailable. Some Java APIs may be unsupported.</p>
   </section>`;
 
-export function siteHelp(product: 'playground' | 'jshell') {
+const desktopHelp = `
+  <section class="help-section">
+    <h3>AWT, Swing, Applets &amp; JNLP</h3>
+    <p>Run unmodified OpenJDK AWT, Swing, Java2D, Applets (with <code>netscape.javascript.JSObject</code> LiveConnect), and Java Web Start (<code>.jnlp</code> + <code>javax.jnlp.*</code>) directly in your browser using Ristretto WebAssembly.</p>
+    <p>Pick a built-in preset or drag and drop local <code>.jar</code>, <code>.jnlp</code>, <code>.html</code>, or <code>.java</code> files onto the desktop workspace.</p>
+  </section>
+  <section class="help-section">
+    <h3>Privacy &amp; Sandbox</h3>
+    <p>Strict local-only execution is enabled by default—your code and files stay on your device. Enable <b>Allow remote URL fetch</b> only when you explicitly want to load CORS-enabled remote <code>.jnlp</code> or <code>&lt;applet&gt;</code> codebases.</p>
+  </section>
+  <section class="help-section">
+    <h3>Interactive controls</h3>
+    <p>Drag window titlebars to move floating AWT/Swing windows, click to focus and interact, type directly into focused text fields, and use the collapsible Console drawer to inspect stdout/stderr output.</p>
+  </section>`;
+
+export function siteHelp(product: 'playground' | 'jshell' | 'desktop') {
+  const eyebrow =
+    product === 'playground' ? 'Playground' : product === 'jshell' ? 'JShell' : 'Desktop';
+  const content =
+    product === 'playground' ? playgroundHelp : product === 'jshell' ? jshellHelp : desktopHelp;
   return `<details class="header-help">
     <summary aria-label="Good to know" title="Good to know" aria-controls="site-help">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9a2.5 2.5 0 1 1 4 2c-1 .7-1.5 1-1.5 2.5" stroke-linecap="round"/><circle cx="12" cy="17" r=".9" fill="currentColor" stroke="none"/></svg>
     </summary>
     <section id="site-help" class="help-card" aria-labelledby="help-title">
-      <div class="help-heading"><div><span class="help-eyebrow">${product === 'playground' ? 'Playground' : 'JShell'} guide</span><h2 id="help-title">Good to know</h2></div><button id="close-help" class="help-close" type="button" aria-label="Close guide"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 12"/></svg></button></div>
-      <div class="help-content">${product === 'playground' ? playgroundHelp : jshellHelp}</div>
+      <div class="help-heading"><div><span class="help-eyebrow">${eyebrow} guide</span><h2 id="help-title">Good to know</h2></div><button id="close-help" class="help-close" type="button" aria-label="Close guide"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 12"/></svg></button></div>
+      <div class="help-content">${content}</div>
       <a class="help-notices" href="${import.meta.env.BASE_URL}notices.html" target="_blank" rel="noreferrer">Third-party notices <span aria-hidden="true">↗</span></a>
     </section>
   </details>`;

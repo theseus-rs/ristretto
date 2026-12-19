@@ -85,6 +85,8 @@ pub(super) fn emit_bytecode_loop(
     let mut block_exit_facts: AHashMap<usize, ImmutableFacts> = AHashMap::default();
     let mut edge_non_null: AHashMap<usize, Value> = AHashMap::default();
 
+    let analysis = emit.scope_analyses.get(&emit.scope_id);
+
     // Detect pure counted inner loops eligible for pre-loop range-check versioning (`header_pc > 0`).
     let versioned_loops: Vec<VersionedCountedLoop> = detect_versioned_counted_loops(
         &cfg,
@@ -97,7 +99,14 @@ pub(super) fn emit_bytecode_loop(
         emit.method_kind_flags,
     )
     .into_iter()
-    .filter(|vl| vl.header_pc > 0)
+    .filter(|vl| {
+        vl.header_pc > 0
+            && analysis.is_none_or(|a| {
+                a.is_pc_reachable(vl.header_pc)
+                    && vl.loop_block_pcs.iter().all(|&pc| a.is_pc_reachable(pc))
+                    && !(vl.start_ins_idx..vl.end_ins_idx).any(|i| a.folded_branch[i].is_some())
+            })
+    })
     .collect();
 
     let mut header_guards: AHashMap<usize, Block> = AHashMap::default();
@@ -143,7 +152,13 @@ pub(super) fn emit_bytecode_loop(
         .map(|(pc, _)| pc)
         .collect();
 
-    for (bci, instruction) in Instruction::with_offsets(instructions) {
+    for (ins_idx, (bci, instruction)) in Instruction::with_offsets(instructions).enumerate() {
+        if let Some(a) = analysis
+            && !a.reachable[ins_idx]
+        {
+            block_is_terminated = true;
+            continue;
+        }
         if let Some(&block) = blocks.get(&bci) {
             if bci != 0 {
                 block_exit_facts.insert(cur_block_pc, emit.barrier_elision.snapshot_immutable());
@@ -160,6 +175,9 @@ pub(super) fn emit_bytecode_loop(
                     builder.ins().jump(target, &args);
                 }
                 builder.switch_to_block(block);
+                if analysis.is_some_and(|a| !a.is_hot[ins_idx]) {
+                    builder.set_cold_block(block);
+                }
                 stack.reset(builder)?;
                 let dom_facts = cfg
                     .idom_pc(bci)
@@ -194,6 +212,10 @@ pub(super) fn emit_bytecode_loop(
             continue;
         }
 
+        let folded_taken = analysis.and_then(|a| a.folded_branch[ins_idx]);
+        emit.in_cold_bytecode = analysis.is_some_and(|a| !a.is_hot[ins_idx]);
+        emit.in_throw_only_bytecode = analysis.is_some_and(|a| !a.reaches_return[ins_idx]);
+
         // Propagate single-predecessor `ifnull` / `ifnonnull` non-null edge facts.
         match instruction {
             Instruction::Ifnull(_) => {
@@ -215,38 +237,61 @@ pub(super) fn emit_bytecode_loop(
             _ => {}
         }
 
-        // Redirect any backward branches (loops!) through a strip-mined safepoint trampoline.
+        // Redirect any reachable backward branches (loops!) through a strip-mined safepoint trampoline.
         let mut redirected: Vec<(usize, Block)> = Vec::new();
-        for offset in instruction.branch_offsets() {
-            if offset <= 0 {
-                let target_pc = usize::try_from(i64::try_from(bci)? + i64::from(offset))?;
-                if redirected.iter().any(|(pc, _)| *pc == target_pc) {
-                    continue;
-                }
-                let Some(&real_block) = working_blocks.get(&target_pc) else {
-                    return Err(InvalidBlockAddress(target_pc));
-                };
-                let trampoline = builder.create_block();
-                let Some(stack_sig) = block_stack_params.get(&target_pc) else {
-                    return Err(InvalidBlockAddress(target_pc));
-                };
-                let mut ref_param_indices = Vec::new();
-                for (idx, &(ty, is_ref)) in stack_sig.iter().enumerate() {
-                    builder.append_block_param(trampoline, ty);
-                    if is_ref {
-                        ref_param_indices.push(idx);
+        if folded_taken != Some(false) {
+            for offset in instruction.branch_offsets() {
+                if offset <= 0 {
+                    let target_pc = usize::try_from(i64::try_from(bci)? + i64::from(offset))?;
+                    if redirected.iter().any(|(pc, _)| *pc == target_pc) {
+                        continue;
                     }
+                    let Some(&real_block) = working_blocks.get(&target_pc) else {
+                        return Err(InvalidBlockAddress(target_pc));
+                    };
+                    let trampoline = builder.create_block();
+                    let Some(stack_sig) = block_stack_params.get(&target_pc) else {
+                        return Err(InvalidBlockAddress(target_pc));
+                    };
+                    let mut ref_param_indices = Vec::new();
+                    for (idx, &(ty, is_ref)) in stack_sig.iter().enumerate() {
+                        builder.append_block_param(trampoline, ty);
+                        if is_ref {
+                            ref_param_indices.push(idx);
+                        }
+                    }
+                    working_blocks.insert(target_pc, trampoline);
+                    redirected.push((target_pc, real_block));
+                    pending_safepoints.push(PendingSafepoint {
+                        trampoline,
+                        target_pc,
+                        real_block,
+                        stack_param_count: stack_sig.len(),
+                        ref_param_indices,
+                    });
                 }
-                working_blocks.insert(target_pc, trampoline);
-                redirected.push((target_pc, real_block));
-                pending_safepoints.push(PendingSafepoint {
-                    trampoline,
-                    target_pc,
-                    real_block,
-                    stack_param_count: stack_sig.len(),
-                    ref_param_indices,
-                });
             }
+        }
+
+        if let Some(taken) = folded_taken {
+            let _ = stack.pop_int(builder)?;
+            let target_pc = if taken {
+                let off = instruction.branch_offsets().next().ok_or_else(|| {
+                    InternalError("folded branch missing target offset".to_owned())
+                })?;
+                usize::try_from(i64::try_from(bci)? + i64::from(off))?
+            } else {
+                bci + instruction.byte_len(bci)
+            };
+            if let Some(&target_block) = working_blocks.get(&target_pc) {
+                let args = stack.as_block_arguments();
+                builder.ins().jump(target_block, &args);
+                block_is_terminated = true;
+            }
+            for (pc, real_block) in redirected {
+                working_blocks.insert(pc, real_block);
+            }
+            continue;
         }
 
         emit_instruction(
@@ -295,6 +340,8 @@ pub(super) fn emit_bytecode_loop(
         let mut fast_stack = OperandStack::with_capacity(stack.capacity());
         fast_stack.mark_references(fast_ref_params);
         let mut fast_terminated = false;
+        emit.in_cold_bytecode = false;
+        emit.in_throw_only_bytecode = false;
         emit.rce_elided_bcis = vl.elided_bcis;
 
         for ins_idx in vl.start_ins_idx..vl.end_ins_idx {

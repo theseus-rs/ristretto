@@ -7,7 +7,6 @@ use super::face::FontFace;
 use super::scaler::StrikeMetricsData;
 use ristretto_classloader::{Object, Reference, Value};
 use ristretto_types::{Result, Thread, VM};
-#[cfg(not(target_family = "wasm"))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,7 +38,6 @@ pub(crate) async fn read_font_bytes_from_font2d<T: Thread + 'static>(
             .filter(|s| !s.is_empty())
     };
 
-    #[cfg(not(target_family = "wasm"))]
     if let Some(path_str) = plat_name.as_deref() {
         let path = Path::new(path_str);
         if let Some(bytes) = engine.load_file_bytes(path) {
