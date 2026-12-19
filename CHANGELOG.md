@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `ristretto_java` - [0.37.0](https://github.com/theseus-rs/ristretto/compare/v0.36.0...v0.37.0) - 2026-12-19
+
+### Added
+- *(jni)* add full JNI support for Java 8-25 LTS, conformance suite, and examples
+- *(security)* implement full Java SecurityManager support and conformance suite
+- *(fuzz)* expand fuzz targets to standalone tooling crates and harden parsers
+- *(jarsigner)* add ristretto_jarsigner library and jarsigner CLI
+- *(compiler)* add pure-Rust ristretto_compiler crate, playground selector, conformance suite, and full JDK 25 benchmarks
+- *(jdeprscan)* add ristretto_jdeprscan library and jdeprscan CLI
+- *(jnativescan)* add ristretto_jnativescan library and jnativescan CLI
+- *(keytool)* add ristretto_keytool library and keytool CLI
+- *(lsp)* add pure-Rust ristretto_lsp crate and wire into Java web playground
+- *(serialver)* add ristretto_serialver library and serialver CLI
+- *(gc)* Green Tea page marking, SIMD scanning, GEN_MIXED reuse, adaptive pacing, and verification
+- *(jit)* add polymorphic inline caches, invokedynamic, and synchronized fast paths
+
+### Fixed
+- *(jni)* harden JNI/JVMTI memory safety, spec conformance, CheckJNI, and test coverage
+- wire heap/stack/metaspace flags and resolve runtime bugs
+- *(release)* harden asset uploads against rate limits and fix crate metadata
+- restore JDK 25 benchmarks and cross-platform CI
+- *(types,intrinsics)* use per-handle leases for async file I/O and flush before timestamp updates
+- *(intrinsics)* support standard file descriptors across io and nio intrinsics
+- *(ci)* stabilize ARM GC stress, runtime downloads and cross-platform checks
+- *(verifier,linking)* preserve verification errors, enforce loading constraints, and defer reflection attribute validation
+- *(jmm,gc,jni,jit)* enforce Unsafe/static memory ordering, final freeze fences, SoftReference OOM clearing, jweak phantom semantics, and JIT catch error propagation
+- *(reflect,invoke,io)* fix reflection, MethodHandle, mmap, and I/O conformance issues
+- stabilize native sound loading and CI tests
+- *(vm,intrinsics,classfile)* resolve runtime, I/O, reflection, RMI, and lazy classfile xfails
+- *(jpms)* enforce bytecode module access and populate boot ModuleReferenceImpl
+- *(rmi)* register rmi intrinsic library and fix platform classloader fallback
+- restore native conformance and concurrent GC checks
+- resolve P0 memory-safety and soundness issues across GC, native memory, and primitive arrays
+- *(jit)* shared JITModule arena, GC-detached compilation, CallIc/final-field fixes, and Windows ABI hardening
+- *(ci)* resolve RISC-V dependencies, macOS timeouts and VM benchmark failures
+- *(vm)* support custom ClassLoader unloading and JVMS 5.3.4 loader constraints
+- remove all test ignore.txt files and fix failing compatibility tests
+- *(gc)* accurate mutator stall telemetry, stress workloads, and wasm32-wasip3 benchmarks
+
+### Other
+- ristretto-v0.37.0
+- *(startup)* Stage 5 — Native CDS Archive and WASI Wizer Snapshot Entrypoint
+- Merge pull request #1331 from theseus-rs/perf/stage3-register-bytecode-vm
+- Merge pull request #1329 from theseus-rs/perf/stage2-lazy-loading-and-startup
+- Merge pull request #1328 from theseus-rs/perf/stage1-tier1-jit-and-borrowed-intrinsics
+- *(vm)* implement Stage 3 pure-Rust register bytecode VM for WASI, -Xint, and Tier-0 profiling
+- *(startup,classloader,intrinsics)* Stage 2 lazy loading, static intrinsic registry, and startup benchmarks
+- *(jit,vm)* Stage 1 borrowed sync-intrinsic ABI and Tier-1 Cranelift optimizations
+- *(jit)* eliminate Phase 1 FFI cliffs with generic sync-intrinsic bridge and add AWFY + SciMark 2.0 suite
+- Implement class unloading, weak StringPool, and OOM-safe managed allocation
+- Merge pull request #1317 from theseus-rs/ci/jni-ffm-sanitizers-and-fuzz
+- Merge pull request #1325 from theseus-rs/fix/main-actions-dec9
+- Merge pull request #1319 from theseus-rs/fix/reflection-methodhandle-io
+- avoid eager Drop error and value construction in Option combinators
+- *(jni,ffm)* add ASan/TSan sanitizer workflow and FFI fuzz targets
+- Merge pull request #1316 from theseus-rs/refactor/split-monolithic-hotspots
+- *(vm,intrinsics)* split monolithic jit, pkcs11, methodhandle, managed_files, and native_call modules
+- Merge pull request #1318 from theseus-rs/fix/jpms-enforcement-metadata
+- *(deps)* remove anyhow and update workspace dependencies
+- Merge pull request #1293 from theseus-rs/feat/expand-fuzz-targets
+- align default Java major version, refresh docs, and remove dead GC artifacts
+- *(release)* fix v0.37.0 crate metadata, site docs, and advisory ignores
+- update Cargo.toml dependencies
+- Merge pull request #1332 from theseus-rs/perf/stage4-tier2-jit-deopt-and-ea
+- *(jit)* Stage 4 — Tier-2 JIT, CHA, Escape Analysis, Deopt, and OSR
+- Merge pull request #1327 from theseus-rs/perf/jit-phase1-and-standard-benchmarks
+- *(vm)* optimize synchronous interpreter dispatch and frame execution
+- Merge pull request #1314 from theseus-rs/fix/classloader-unloading-and-loader-constraints
+- Merge pull request #1310 from theseus-rs/docs/cli-tools-and-conformance
+- *(tools)* document jarsigner, jdeprscan, jnativescan, keytool, and serialver and add conformance suites
+- Merge pull request #1307 from theseus-rs/feat/security-manager
+- Merge pull request #1301 from theseus-rs/fix/jit-infra-windows-abi
+- Merge pull request #1294 from theseus-rs/fix/p0-memory-safety
+- expand Java 8-25 conformance suite across JVMS, APIs, native C, desktop, and CLI tools
+- Merge pull request #1300 from theseus-rs/fix/honest-gc-benchmarks
+
 ## `ristretto_java` - [0.37.0](https://github.com/theseus-rs/ristretto/compare/v0.36.0...v0.37.0) - 2026-12-18
 
 ### Added
