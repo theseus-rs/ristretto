@@ -223,12 +223,12 @@ pub async fn get_native_glyph_outline<T: Thread + 'static>(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn registered_mac_font_maps_utf16_and_rasterizes_a_scaled_strike() -> Result<()> {
-        use ristretto_classloader::Reference;
+    async fn load_test_mac_font(
+        vm: &Arc<ristretto_vm::VM>,
+        thread: &Arc<ristretto_vm::Thread>,
+    ) -> Result<Value> {
         use ristretto_types::JavaObject;
 
-        let (vm, thread) = crate::test::thread().await?;
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/RistrettoTestFont.ttf");
         let manager = vm
@@ -243,11 +243,11 @@ mod tests {
             "loadNativeDirFonts(Ljava/lang/String;)V",
             &[
                 manager.clone(),
-                path.to_string_lossy().as_ref().to_object(&thread).await?,
+                path.to_string_lossy().as_ref().to_object(thread).await?,
             ],
         )
         .await?;
-        let name = "RistrettoTestFont".to_object(&thread).await?;
+        let name = "RistrettoTestFont".to_object(thread).await?;
         let registered = vm
             .try_invoke(
                 "sun/font/SunFontManager",
@@ -259,13 +259,20 @@ mod tests {
             registered.as_object_ref()?.value("fullName")?.as_string()?,
             "RistrettoTestFont"
         );
-        let font = vm
-            .try_invoke(
-                "sun/font/CFont",
-                "createNativeFont(Ljava/lang/String;I)J",
-                &[name, 0.into()],
-            )
-            .await?;
+        vm.try_invoke(
+            "sun/font/CFont",
+            "createNativeFont(Ljava/lang/String;I)J",
+            &[name, 0.into()],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn registered_mac_font_maps_utf16_and_rasterizes_a_scaled_strike() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let font = load_test_mac_font(&vm, &thread).await?;
         let gc = vm.garbage_collector();
         let chars = Value::new_object(
             gc,

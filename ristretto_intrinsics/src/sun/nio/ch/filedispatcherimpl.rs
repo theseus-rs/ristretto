@@ -1172,7 +1172,7 @@ pub async fn transfer_from0<T: Thread + 'static>(
 }
 
 #[cfg(all(test, unix, not(target_os = "linux")))]
-pub async fn transfer_from0<T: Thread + 'static>(
+async fn transfer_from0<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,
 ) -> Result<Option<Value>> {
