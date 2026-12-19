@@ -3,14 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::face::extract_face_metadata;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 use super::{AA_LCD_HBGR, AA_LCD_HRGB, AA_LCD_VBGR, AA_LCD_VRGB, AA_OFF, AA_ON};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_family = "wasm"))]
 use std::sync::OnceLock;
-use swash::FontDataRef;
-#[cfg(not(target_family = "wasm"))]
-use swash::FontRef;
+use swash::{FontDataRef, FontRef};
 
 /// Parsed metadata for a font face discovered on disk.
 #[expect(clippy::struct_excessive_bools)]
@@ -40,30 +37,21 @@ impl OsFontCatalog {
     /// Scans standard OS font directories and indexes all `.ttf`, `.otf`, and `.ttc` faces.
     #[must_use]
     pub(crate) fn scan(java_home: Option<&Path>) -> Self {
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = java_home;
-            Self::default()
+        static GLOBAL_OS_FONTS: OnceLock<Vec<DiscoveredFace>> = OnceLock::new();
+        let mut faces = GLOBAL_OS_FONTS
+            .get_or_init(|| scan_font_roots(os_font_roots()))
+            .clone();
+        if let Some(home) = java_home {
+            let extra_roots = vec![
+                home.join("lib").join("fonts"),
+                home.join("jre").join("lib").join("fonts"),
+            ];
+            faces.extend(scan_font_roots(extra_roots));
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            static GLOBAL_OS_FONTS: OnceLock<Vec<DiscoveredFace>> = OnceLock::new();
-            let mut faces = GLOBAL_OS_FONTS
-                .get_or_init(|| scan_font_roots(os_font_roots()))
-                .clone();
-            if let Some(home) = java_home {
-                let extra_roots = vec![
-                    home.join("lib").join("fonts"),
-                    home.join("jre").join("lib").join("fonts"),
-                ];
-                faces.extend(scan_font_roots(extra_roots));
-            }
-            Self { faces }
-        }
+        Self { faces }
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn scan_font_roots(roots: Vec<PathBuf>) -> Vec<DiscoveredFace> {
     let mut faces = Vec::new();
     let mut seen_paths = ahash::AHashSet::new();
@@ -103,7 +91,6 @@ fn scan_font_roots(roots: Vec<PathBuf>) -> Vec<DiscoveredFace> {
     faces
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn os_font_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "macos")]
@@ -114,10 +101,14 @@ fn os_font_roots() -> Vec<PathBuf> {
             roots.push(home.join("Library").join("Fonts"));
         }
     }
-    #[cfg(all(target_family = "unix", not(target_os = "macos")))]
+    #[cfg(any(
+        all(target_family = "unix", not(target_os = "macos")),
+        target_family = "wasm"
+    ))]
     {
         roots.push(PathBuf::from("/usr/share/fonts"));
         roots.push(PathBuf::from("/usr/local/share/fonts"));
+        #[cfg(not(target_family = "wasm"))]
         if let Some(home) = dirs::home_dir() {
             roots.push(home.join(".local").join("share").join("fonts"));
             roots.push(home.join(".fonts"));
@@ -144,7 +135,6 @@ fn os_font_roots() -> Vec<PathBuf> {
 /// Parses all face metadata entries from a font file (`.ttf`, `.otf`, `.ttc`, `.otc`) on disk
 /// by reading only the SFNT/TTC table directories and metadata tables (`OS/2`, `head`, `name`,
 /// `post`), avoiding loading large glyph tables into memory during catalog discovery.
-#[cfg(not(target_family = "wasm"))]
 #[expect(clippy::too_many_lines)]
 #[must_use]
 pub(crate) fn inspect_font_file(path: &Path) -> Vec<DiscoveredFace> {
@@ -362,7 +352,6 @@ pub(super) fn normalize_font_name(name: &str) -> String {
         .collect()
 }
 
-#[cfg(not(target_family = "wasm"))]
 pub(super) fn score_named_match(
     face: &DiscoveredFace,
     query: &str,
@@ -464,21 +453,48 @@ pub(crate) fn parse_xlfd(xlfd: &str) -> (String, i32) {
     }
 }
 
+/// Parsed Linux `FontConfig` rendering hints and generic family preference lists.
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+#[derive(Clone, Debug)]
+pub(crate) struct FontConfigSettings {
+    /// `SunHints.INTVAL_TEXT_ANTIALIAS_*` (`1=OFF, 2=ON, 4=LCD_HRGB, 5=LCD_HBGR, 6=LCD_VRGB, 7=LCD_VBGR`).
+    pub aa_hint: i32,
+    /// Whether `FontConfig` enables hinting (default `true`).
+    pub hinting: bool,
+    /// `FontConfig` hint style (`"hintnone"`, `"hintslight"`, `"hintmedium"`, `"hintfull"`).
+    pub hint_style: String,
+    /// Preferred family names for `sans-serif` / `Dialog` in priority order.
+    pub prefer_sans: Vec<String>,
+    /// Preferred family names for `serif` in priority order.
+    pub prefer_serif: Vec<String>,
+    /// Preferred family names for `monospace` in priority order.
+    pub prefer_mono: Vec<String>,
+}
+
+/// Parses Linux `FontConfig` XML files (cached per process) to detect antialiasing, subpixel
+/// RGBA order, hinting, and preferred `sans-serif`/`serif`/`monospace` families.
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+#[must_use]
+pub(crate) fn detect_fontconfig_settings() -> &'static FontConfigSettings {
+    static CACHED: OnceLock<FontConfigSettings> = OnceLock::new();
+    CACHED.get_or_init(load_fontconfig_settings)
+}
+
 /// Parses Linux `FontConfig` XML files to detect antialiasing and subpixel RGBA settings.
 ///
 /// Returns a `SunHints.INTVAL_TEXT_ANTIALIAS_*` constant (`1=OFF, 2=ON, 4=LCD_HRGB, 5=LCD_HBGR,
 /// 6=LCD_VRGB, 7=LCD_VBGR`), or `2` (`ON`) when no explicit override is configured.
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 #[must_use]
 pub(crate) fn detect_fontconfig_aa_hint() -> i32 {
-    let mut paths = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        paths.push(home.join(".config").join("fontconfig").join("fonts.conf"));
-        paths.push(home.join(".fonts.conf"));
-    }
-    paths.push(PathBuf::from("/etc/fonts/local.conf"));
+    detect_fontconfig_settings().aa_hint
+}
+
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+fn load_fontconfig_settings() -> FontConfigSettings {
+    let mut conf_files: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/etc/fonts/conf.d") {
-        let mut conf_files: Vec<PathBuf> = entries
+        conf_files = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
@@ -487,37 +503,188 @@ pub(crate) fn detect_fontconfig_aa_hint() -> i32 {
             })
             .collect();
         conf_files.sort();
-        paths.extend(conf_files);
     }
 
+    #[cfg_attr(target_family = "wasm", expect(unused_mut))]
+    let mut override_paths: Vec<PathBuf> = vec![PathBuf::from("/etc/fonts/local.conf")];
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(home) = dirs::home_dir() {
+        override_paths.push(home.join(".config").join("fontconfig").join("fonts.conf"));
+        override_paths.push(home.join(".fonts.conf"));
+    }
+
+    // Apply <edit> rules in precedence order (conf.d ascending, then local.conf, then user conf).
     let mut antialias: Option<bool> = None;
     let mut rgba: Option<i32> = None;
+    let mut hinting: Option<bool> = None;
+    let mut hint_style: Option<String> = None;
+    let mut prefer_sans = Vec::new();
+    let mut prefer_serif = Vec::new();
+    let mut prefer_mono = Vec::new();
 
-    for path in paths {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+    // Parse user & local alias <prefer> rules first so user preferences rank ahead of system defaults.
+    for path in override_paths.iter().rev() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            parse_fontconfig_alias_xml(
+                &content,
+                &mut prefer_sans,
+                &mut prefer_serif,
+                &mut prefer_mono,
+            );
+        }
+    }
+    for path in &conf_files {
+        let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
         parse_fontconfig_aa_xml(&content, &mut antialias, &mut rgba);
+        parse_fontconfig_hint_xml(&content, &mut hinting, &mut hint_style);
+        parse_fontconfig_alias_xml(
+            &content,
+            &mut prefer_sans,
+            &mut prefer_serif,
+            &mut prefer_mono,
+        );
+    }
+    for path in &override_paths {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        parse_fontconfig_aa_xml(&content, &mut antialias, &mut rgba);
+        parse_fontconfig_hint_xml(&content, &mut hinting, &mut hint_style);
     }
 
-    match (antialias, rgba) {
+    let aa_hint = match (antialias, rgba) {
         (Some(false), _) => AA_OFF,
         (_, Some(lcd)) => lcd,
         _ => AA_ON,
+    };
+    FontConfigSettings {
+        aa_hint,
+        hinting: hinting.unwrap_or(true),
+        hint_style: hint_style.unwrap_or_else(|| "hintslight".to_string()),
+        prefer_sans,
+        prefer_serif,
+        prefer_mono,
     }
 }
 
-#[cfg(target_family = "unix")]
-fn parse_fontconfig_aa_xml(xml: &str, antialias: &mut Option<bool>, rgba: &mut Option<i32>) {
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+fn for_each_unconditional_edit(xml_lower: &str, mut f: impl FnMut(&str)) {
+    let mut scan_edits = |section: &str| {
+        let mut rest = section;
+        while let Some(edit_pos) = rest.find("<edit") {
+            rest = rest.get(edit_pos..).unwrap_or("");
+            let Some(end_pos) = rest.find("</edit>") else {
+                break;
+            };
+            let block = rest.get(..end_pos).unwrap_or("");
+            rest = rest.get(end_pos + 7..).unwrap_or("");
+            f(block);
+        }
+    };
+    if xml_lower.contains("<match") {
+        let mut rest = xml_lower;
+        while let Some(match_pos) = rest.find("<match") {
+            rest = rest.get(match_pos..).unwrap_or("");
+            let Some(end_pos) = rest.find("</match>") else {
+                break;
+            };
+            let block = rest.get(..end_pos).unwrap_or("");
+            rest = rest.get(end_pos + 8..).unwrap_or("");
+            // Skip font/language/size-conditional rules like 20-unhint-small-dejavu-sans.conf.
+            if block.contains("<test") {
+                continue;
+            }
+            scan_edits(block);
+        }
+    } else {
+        scan_edits(xml_lower);
+    }
+}
+
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+fn parse_fontconfig_hint_xml(
+    xml: &str,
+    hinting: &mut Option<bool>,
+    hint_style: &mut Option<String>,
+) {
     let lower = xml.to_ascii_lowercase();
-    let mut rest = lower.as_str();
-    while let Some(edit_pos) = rest.find("<edit") {
-        rest = rest.get(edit_pos..).unwrap_or("");
-        let Some(end_pos) = rest.find("</edit>") else {
+    for_each_unconditional_edit(&lower, |block| {
+        if block.contains("name=\"hinting\"") || block.contains("name='hinting'") {
+            if block.contains("<bool>false</bool>") {
+                *hinting = Some(false);
+            } else if block.contains("<bool>true</bool>") {
+                *hinting = Some(true);
+            }
+        } else if block.contains("name=\"hintstyle\"") || block.contains("name='hintstyle'") {
+            for style in ["hintnone", "hintslight", "hintmedium", "hintfull"] {
+                if block.contains(&format!("<const>{style}</const>")) {
+                    *hint_style = Some(style.to_string());
+                    break;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+fn parse_fontconfig_alias_xml(
+    xml: &str,
+    prefer_sans: &mut Vec<String>,
+    prefer_serif: &mut Vec<String>,
+    prefer_mono: &mut Vec<String>,
+) {
+    let mut rest = xml;
+    while let Some(alias_pos) = rest.find("<alias") {
+        rest = rest.get(alias_pos..).unwrap_or("");
+        let Some(end_pos) = rest.find("</alias>") else {
             break;
         };
         let block = rest.get(..end_pos).unwrap_or("");
-        rest = rest.get(end_pos + 7..).unwrap_or("");
+        rest = rest.get(end_pos + 8..).unwrap_or("");
+
+        // Only consider <alias><family>generic</family><prefer>...</prefer></alias>.
+        let Some(prefer_pos) = block.find("<prefer>") else {
+            continue;
+        };
+        let Some(prefer_end) = block.find("</prefer>") else {
+            continue;
+        };
+        if prefer_end <= prefer_pos {
+            continue;
+        }
+        let header = block.get(..prefer_pos).unwrap_or("");
+        let target_list = if header.contains("<family>sans-serif</family>")
+            || header.contains("<family>sans</family>")
+        {
+            prefer_sans as &mut Vec<String>
+        } else if header.contains("<family>serif</family>") {
+            prefer_serif as &mut Vec<String>
+        } else if header.contains("<family>monospace</family>") {
+            prefer_mono as &mut Vec<String>
+        } else {
+            continue;
+        };
+        let mut pref = block.get(prefer_pos + 8..prefer_end).unwrap_or("");
+        while let Some(fstart) = pref.find("<family>") {
+            pref = pref.get(fstart + 8..).unwrap_or("");
+            let Some(fend) = pref.find("</family>") else {
+                break;
+            };
+            let fam = pref.get(..fend).unwrap_or("").trim();
+            pref = pref.get(fend + 9..).unwrap_or("");
+            if !fam.is_empty() && !target_list.iter().any(|s| s.eq_ignore_ascii_case(fam)) {
+                target_list.push(fam.to_string());
+            }
+        }
+    }
+}
+
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
+fn parse_fontconfig_aa_xml(xml: &str, antialias: &mut Option<bool>, rgba: &mut Option<i32>) {
+    let lower = xml.to_ascii_lowercase();
+    for_each_unconditional_edit(&lower, |block| {
         if block.contains("name=\"antialias\"") || block.contains("name='antialias'") {
             if block.contains("<bool>false</bool>") {
                 *antialias = Some(false);
@@ -537,7 +704,7 @@ fn parse_fontconfig_aa_xml(xml: &str, antialias: &mut Option<bool>, rgba: &mut O
                 *rgba = Some(AA_ON);
             }
         }
-    }
+    });
 }
 
 #[cfg(test)]

@@ -39,8 +39,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            // SAFETY: `ic_ptr` points to a pinned `CallIc` owned by the compiled function's IC table.
-            let ic = unsafe { &*ic_ptr };
+            // SAFETY: when non-null, `ic_ptr` points to a pinned `CallIc` owned by `ic_table`
+            // (null is passed by compact cold-bytecode slow calls that skip `CallIc` allocation).
+            let ic_opt = (!ic_ptr.is_null()).then(|| unsafe { &*ic_ptr });
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let raw_args_slice = if nargs > 0 {
@@ -53,7 +54,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             // Fast synchronous dispatch for `CallIc::MEGAMORPHIC` virtual/interface sites (>4
             // receiver classes): looks up `(ic_addr, recv_tid) -> fn_ptr` directly without
             // entering `run_async_gc_safe`, `block_in_place`, or `FastStackSyncGuard`.
-            if ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+            if let Some(ic) = ic_opt
+                && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
                 && let Some(&raw_recv) = raw_args_slice.first()
                 && raw_recv != 0
             {
@@ -377,7 +379,9 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
 
             match resolved_res {
                 Ok(InvokeSlowOutcome::NoopInit) => {
-                    let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::NoopInit);
+                    if let Some(ic) = ic_opt {
+                        let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::NoopInit);
+                    }
                     0
                 }
                 Ok(InvokeSlowOutcome::FastDirect {
@@ -390,7 +394,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     // resolvers never publish torn `(pic_type_ids[i], pic_fn_ptrs[i])` pairs and a
                     // concurrent class redefinition (`FastIcTable::reset_calls`) never gets
                     // overwritten with a stale target.
-                    if cache_in_ic {
+                    if cache_in_ic && let Some(ic) = ic_opt {
                         let ic_target =
                             if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
                                 || devirtualizable
@@ -465,62 +469,69 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     devirtualizable,
                     mark_slow_only,
                 }) => {
-                    if let Some(callee_fn) = promoted_callee {
-                        let fn_ptr = callee_fn.entry_point_addr();
-                        let ic_target =
-                            if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
-                                || devirtualizable
-                            {
-                                Some(CallIcTarget::DirectFast {
-                                    fn_ptr,
-                                    owner: callee_fn.clone(),
-                                })
-                            } else if recv_tid != 0 {
-                                Some(CallIcTarget::PolymorphicFast {
-                                    expected_type_id: recv_tid,
-                                    fn_ptr,
-                                    owner: callee_fn.clone(),
-                                })
-                            } else {
-                                None
-                            };
-                        if let Some(target) = ic_target {
-                            let populated = ic_table.try_populate_call(ic, call_epoch, target);
-                            if populated
+                    if let Some(ic) = ic_opt {
+                        if let Some(callee_fn) = promoted_callee {
+                            let fn_ptr = callee_fn.entry_point_addr();
+                            let ic_target =
+                                if matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
+                                    || devirtualizable
+                                {
+                                    Some(CallIcTarget::DirectFast {
+                                        fn_ptr,
+                                        owner: callee_fn.clone(),
+                                    })
+                                } else if recv_tid != 0 {
+                                    Some(CallIcTarget::PolymorphicFast {
+                                        expected_type_id: recv_tid,
+                                        fn_ptr,
+                                        owner: callee_fn.clone(),
+                                    })
+                                } else {
+                                    None
+                                };
+                            if let Some(target) = ic_target {
+                                let populated = ic_table.try_populate_call(ic, call_epoch, target);
+                                if populated
+                                    && !devirtualizable
+                                    && recv_tid != 0
+                                    && matches!(
+                                        invoke_kind,
+                                        InvokeKind::Virtual | InvokeKind::Interface
+                                    )
+                                    && root_caller_class_ptr != 0
+                                    && root_caller_method_ptr != 0
+                                    && let Some(c) = vm_ctx.vm.compiler()
+                                {
+                                    // SAFETY: retained by `ic_table.owners`.
+                                    let root_owner = unsafe {
+                                        arc_owner_from_ptr(root_caller_class_ptr as *const u8)
+                                    };
+                                    // SAFETY: retained by `ic_table.owners`.
+                                    let root_method =
+                                        unsafe { arc_method_from_ptr(root_caller_method_ptr) };
+                                    c.maybe_enqueue_tier2_from_ic(
+                                        vm_ctx.vm,
+                                        &root_owner.class,
+                                        &root_method,
+                                    );
+                                }
+                            }
+                            if recv_tid != 0
                                 && !devirtualizable
-                                && recv_tid != 0
                                 && matches!(
                                     invoke_kind,
                                     InvokeKind::Virtual | InvokeKind::Interface
                                 )
-                                && root_caller_class_ptr != 0
-                                && root_caller_method_ptr != 0
-                                && let Some(c) = vm_ctx.vm.compiler()
+                                && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
                             {
-                                // SAFETY: retained by `ic_table.owners`.
-                                let root_owner = unsafe {
-                                    arc_owner_from_ptr(root_caller_class_ptr as *const u8)
-                                };
-                                // SAFETY: retained by `ic_table.owners`.
-                                let root_method =
-                                    unsafe { arc_method_from_ptr(root_caller_method_ptr) };
-                                c.maybe_enqueue_tier2_from_ic(
-                                    vm_ctx.vm,
-                                    &root_owner.class,
-                                    &root_method,
+                                let _ = ic_table.insert_megamorphic(
+                                    call_epoch, ic, recv_tid, fn_ptr, callee_fn,
                                 );
                             }
+                        } else if mark_slow_only {
+                            let _ =
+                                ic_table.try_populate_call(ic, call_epoch, CallIcTarget::SlowOnly);
                         }
-                        if recv_tid != 0
-                            && !devirtualizable
-                            && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
-                            && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
-                        {
-                            let _ = ic_table
-                                .insert_megamorphic(call_epoch, ic, recv_tid, fn_ptr, callee_fn);
-                        }
-                    } else if mark_slow_only {
-                        let _ = ic_table.try_populate_call(ic, call_epoch, CallIcTarget::SlowOnly);
                     }
                     encode_opt_value(result, ret_type.as_ref()) as i64
                 }

@@ -51,6 +51,9 @@ pub fn load<T: Thread + 'static>(
     let is_static = is_builtin && !intrinsic;
     let loader_id = crate::native_library::extract_loader_id(&native_library_value);
     let vm = thread.vm()?;
+    if !intrinsic {
+        crate::sandbox::check_native_library(vm.as_ref(), &name)?;
+    }
     let libs = crate::native_library::libraries(vm.as_ref())?;
     let mut load_result = None;
     let tid = thread.id();
@@ -105,6 +108,9 @@ pub fn load_0_early_java_11<T: Thread + 'static>(
     let is_static = is_builtin && !intrinsic;
     let loader_id = crate::native_library::extract_loader_id(&native_library_value);
     let vm = thread.vm()?;
+    if !intrinsic {
+        crate::sandbox::check_native_library(vm.as_ref(), &name)?;
+    }
     let libs = crate::native_library::libraries(vm.as_ref())?;
     let mut load_result = None;
     let tid = thread.id();

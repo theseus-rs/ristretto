@@ -12,8 +12,12 @@ generational Immix GC**, a **Cranelift fast-path JIT**, and **client-side WebAss
 Ristretto WebAssembly—no installation and no execution server required.
 
 [Open JShell](https://theseus-rs.github.io/ristretto/jshell/) to evaluate expressions, define
-variables and methods, and experiment with Java in a persistent interactive session. Switch between
-both pages with the dropdown beside the Ristretto name.
+variables and methods, and experiment with Java in a persistent interactive session.
+
+[Open Desktop](https://theseus-rs.github.io/ristretto/desktop/) to run full AWT, Swing (including
+the SwingSet showcase), Applets (with `netscape.javascript.JSObject` LiveConnect), and JNLP / Java
+Web Start applications directly on an interactive browser canvas. Switch between all three pages
+with the dropdown beside the Ristretto name.
 
 ### Why Ristretto?
 
@@ -33,7 +37,7 @@ Benchmarked on a 64 MiB bounded heap against all six reclaiming OpenJDK 25 HotSp
 and across 19 standard compute and OOP workloads from Are We Fast Yet and NIST SciMark 2.0
 ([standard benchmark report](https://github.com/theseus-rs/ristretto/blob/main/benchmarks/standard/PERFORMANCE.md)).
 
-Verified by **1,665 specification-anchored differential conformance cases** across **75 suites**
+Verified by **1,667 specification-anchored differential conformance cases** across **75 suites**
 (JVMS Chapters 1–7 & JIT, JLS, Core SE APIs, Standard Modules / JPMS, JNI, and JDK CLI Tools)
 comparing both interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
 ([conformance suite](https://github.com/theseus-rs/ristretto/blob/main/docs/conformance/README.md)).

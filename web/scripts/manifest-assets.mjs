@@ -28,6 +28,9 @@ export function collectManifestAssets(manifest) {
       record(archive, `languages.${target}.archives[${index}]`);
     }
   }
+  for (const [appId, entry] of Object.entries(manifest.apps ?? {})) {
+    record(entry, `apps.${appId}`);
+  }
   return [...byFile.values()];
 }
 

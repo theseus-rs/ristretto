@@ -93,8 +93,13 @@ pub(super) fn emit_array_load(
         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
         let ok_block = builder.create_block();
         let oob_block = builder.create_block();
+        if emit.in_cold_bytecode {
+            builder.set_cold_block(ok_block);
+        }
         builder.set_cold_block(oob_block);
         builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+        builder.seal_block(ok_block);
+        builder.seal_block(oob_block);
 
         builder.switch_to_block(oob_block);
         let leaf_prev = emit
@@ -216,8 +221,13 @@ pub(super) fn emit_prim_array_store(
         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
         let ok_block = builder.create_block();
         let oob_block = builder.create_block();
+        if emit.in_cold_bytecode {
+            builder.set_cold_block(ok_block);
+        }
         builder.set_cold_block(oob_block);
         builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+        builder.seal_block(ok_block);
+        builder.seal_block(oob_block);
 
         builder.switch_to_block(oob_block);
         let leaf_prev = emit
@@ -317,10 +327,15 @@ pub(super) fn emit_aastore(
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
     let bounds_ok = builder.create_block();
     let oob_block = builder.create_block();
+    if emit.in_cold_bytecode {
+        builder.set_cold_block(bounds_ok);
+    }
     builder.set_cold_block(oob_block);
     builder
         .ins()
         .brif(in_bounds, bounds_ok, &[], oob_block, &[]);
+    builder.seal_block(bounds_ok);
+    builder.seal_block(oob_block);
 
     builder.switch_to_block(oob_block);
     let leaf_prev = emit
@@ -336,6 +351,20 @@ pub(super) fn emit_aastore(
 
     builder.switch_to_block(bounds_ok);
     let ic_ptr = emit.next_aastore_ic(builder)?;
+    if emit.in_throw_only_bytecode {
+        let leaf_prev = emit
+            .shadow
+            .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        builder.ins().call(
+            emit.helpers.aastore_slow,
+            &[emit.ctx_ptr, bci_v, arr, index, val, ic_ptr],
+        );
+        emit.shadow.unlink_if_leaf(builder, leaf_prev);
+        emit.emit_pending_exception_check(builder, bci);
+        emit.barrier_elision.on_safepoint_or_call();
+        return Ok(());
+    }
     // Fast store check: `val == null`, `arr.type_id == Object[]`, or cached `(arr_tid, val_tid)`.
     let store_fast = builder.create_block();
     let type_check = builder.create_block();
@@ -414,16 +443,19 @@ pub(super) fn emit_aastore(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
-    emit.shadow
-        .spill(builder, locals, &refs, &[arr, val], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     builder.ins().call(
         emit.helpers.aastore_slow,
         &[emit.ctx_ptr, bci_v, arr, index, val, ic_ptr],
     );
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[]);
 
+    builder.seal_block(done_block);
     builder.switch_to_block(done_block);
     emit.barrier_elision.on_safepoint_or_call();
     Ok(())
@@ -465,6 +497,30 @@ pub(super) fn emit_new(
 
     let refs = stack_live_refs(stack);
     let ic_ptr = emit.next_alloc_ic(builder)?;
+    if emit.in_throw_only_bytecode {
+        let leaf_prev = emit
+            .shadow
+            .spill_and_link(builder, locals, &refs, &[], bci)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+        let call = builder.ins().call(
+            emit.helpers.alloc_object_slow,
+            &[
+                emit.ctx_ptr,
+                bci_v,
+                emit.class_ptr,
+                cp_v,
+                ic_ptr,
+                emit.ic_table_ptr,
+            ],
+        );
+        let obj = builder.inst_results(call)[0];
+        emit.shadow.unlink_if_leaf(builder, leaf_prev);
+        emit.emit_pending_exception_check(builder, bci);
+        emit.barrier_elision.on_safepoint_or_call();
+        emit.barrier_elision.record_fresh_young(obj);
+        return stack.push_object(builder, obj);
+    }
     let alloc_info = emit
         .inliner
         .resolve_alloc_info(emit.declaring_class_ptr, cp_idx);
@@ -500,7 +556,9 @@ pub(super) fn emit_new(
         );
 
         builder.switch_to_block(slow_block);
-        emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+        let leaf_prev = emit
+            .shadow
+            .spill_and_link(builder, locals, &refs, &[], bci)?;
         let bci_v = builder.ins().iconst(types::I32, bci as i64);
         let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
         let call = builder.ins().call(
@@ -515,9 +573,11 @@ pub(super) fn emit_new(
             ],
         );
         let obj = builder.inst_results(call)[0];
+        emit.shadow.unlink_if_leaf(builder, leaf_prev);
         emit.emit_pending_exception_check(builder, bci);
         builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
+        builder.seal_block(done_block);
         builder.switch_to_block(done_block);
         let result = builder.block_params(done_block)[0];
         emit.barrier_elision.on_safepoint_or_call();
@@ -571,7 +631,9 @@ pub(super) fn emit_new(
     );
 
     builder.switch_to_block(slow_block);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
     let call = builder.ins().call(
@@ -586,9 +648,11 @@ pub(super) fn emit_new(
         ],
     );
     let obj = builder.inst_results(call)[0];
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
+    builder.seal_block(done_block);
     builder.switch_to_block(done_block);
     let result = builder.block_params(done_block)[0];
     emit.barrier_elision.on_safepoint_or_call();
@@ -619,6 +683,25 @@ pub(super) fn emit_newarray(
         ArrayType::Long => (emit.heap.type_id_long_array, 3i64),
         ArrayType::Double => (emit.heap.type_id_double_array, 3i64),
     };
+    if emit.in_throw_only_bytecode {
+        let leaf_prev = emit
+            .shadow
+            .spill_and_link(builder, locals, &refs, &[], bci)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        let code_v = builder.ins().iconst(types::I32, i64::from(atype.code()));
+        let call = builder.ins().call(
+            emit.helpers.newarray_slow,
+            &[emit.ctx_ptr, bci_v, code_v, count],
+        );
+        let obj = builder.inst_results(call)[0];
+        emit.shadow.unlink_if_leaf(builder, leaf_prev);
+        emit.emit_pending_exception_check(builder, bci);
+        emit.barrier_elision.on_safepoint_or_call();
+        emit.barrier_elision.record_non_null(obj);
+        emit.barrier_elision.record_array_length(obj, count);
+        emit.barrier_elision.record_type_id(obj, type_id_const);
+        return stack.push_object(builder, obj);
+    }
     let max_inline_elems =
         (emit.heap.max_immix_object_size - emit.heap.header_size) >> (shift as u32);
 
@@ -654,7 +737,9 @@ pub(super) fn emit_newarray(
     );
 
     builder.switch_to_block(slow_block);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let code_v = builder.ins().iconst(types::I32, i64::from(atype.code()));
     let call = builder.ins().call(
@@ -662,9 +747,11 @@ pub(super) fn emit_newarray(
         &[emit.ctx_ptr, bci_v, code_v, count],
     );
     let obj = builder.inst_results(call)[0];
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
+    builder.seal_block(done_block);
     builder.switch_to_block(done_block);
     let result = builder.block_params(done_block)[0];
     emit.barrier_elision.on_safepoint_or_call();
@@ -685,6 +772,32 @@ pub(super) fn emit_anewarray(
     let count = stack.pop_int(builder)?;
     let refs = stack_live_refs(stack);
     let ic_ptr = emit.next_alloc_ic(builder)?;
+    if emit.in_throw_only_bytecode {
+        let leaf_prev = emit
+            .shadow
+            .spill_and_link(builder, locals, &refs, &[], bci)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+        let call = builder.ins().call(
+            emit.helpers.anewarray_slow,
+            &[
+                emit.ctx_ptr,
+                bci_v,
+                emit.class_ptr,
+                cp_v,
+                count,
+                ic_ptr,
+                emit.ic_table_ptr,
+            ],
+        );
+        let obj = builder.inst_results(call)[0];
+        emit.shadow.unlink_if_leaf(builder, leaf_prev);
+        emit.emit_pending_exception_check(builder, bci);
+        emit.barrier_elision.on_safepoint_or_call();
+        emit.barrier_elision.record_non_null(obj);
+        emit.barrier_elision.record_array_length(obj, count);
+        return stack.push_object(builder, obj);
+    }
     let max_inline_elems = (emit.heap.max_immix_object_size - emit.heap.header_size) >> 3;
 
     let state = builder
@@ -726,7 +839,9 @@ pub(super) fn emit_anewarray(
     );
 
     builder.switch_to_block(slow_block);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
     let call = builder.ins().call(
@@ -742,9 +857,11 @@ pub(super) fn emit_anewarray(
         ],
     );
     let obj = builder.inst_results(call)[0];
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
+    builder.seal_block(done_block);
     builder.switch_to_block(done_block);
     let result = builder.block_params(done_block)[0];
     emit.barrier_elision.on_safepoint_or_call();
@@ -777,7 +894,9 @@ pub(super) fn emit_multianewarray(
             .stack_store(ptr_type, *d, slot, (i * 4) as i32);
     }
     let refs = stack_live_refs(stack);
-    emit.shadow.spill(builder, locals, &refs, &[], bci)?;
+    let leaf_prev = emit
+        .shadow
+        .spill_and_link(builder, locals, &refs, &[], bci)?;
     let dims_ptr = builder.ins().stack_addr(ptr_type, slot, 0);
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
@@ -794,6 +913,7 @@ pub(super) fn emit_multianewarray(
         ],
     );
     let obj = builder.inst_results(call)[0];
+    emit.shadow.unlink_if_leaf(builder, leaf_prev);
     emit.emit_pending_exception_check(builder, bci);
     emit.barrier_elision.on_safepoint_or_call();
     emit.barrier_elision.record_non_null(obj);

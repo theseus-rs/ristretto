@@ -31,6 +31,12 @@ pub enum JavaError {
     /// - [ArrayStoreException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/ArrayStoreException.html)
     #[error("{0}")]
     ArrayStoreException(String),
+    /// `AWTError`
+    ///
+    /// # References
+    /// - [AWTError](https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/AWTError.html)
+    #[error("{0}")]
+    AwtError(String),
     /// `BindException`
     ///
     /// # References
@@ -100,6 +106,12 @@ pub enum JavaError {
     /// - [FileNotFoundException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/io/FileNotFoundException.html)
     #[error("{0}")]
     FileNotFoundException(String),
+    /// `HeadlessException`
+    ///
+    /// # References
+    /// - [HeadlessException](https://docs.oracle.com/en/java/javase/25/docs/api/java.desktop/java/awt/HeadlessException.html)
+    #[error("{0}")]
+    HeadlessException(String),
     /// `IllegalAccessError`
     ///
     /// # References
@@ -247,6 +259,12 @@ pub enum JavaError {
     /// - [RuntimeException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/RuntimeException.html)
     #[error("{0}")]
     RuntimeException(String),
+    /// `SecurityException`
+    ///
+    /// # References
+    /// - [SecurityException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/SecurityException.html)
+    #[error("{0}")]
+    SecurityException(String),
     /// `SocketException`
     ///
     /// # References
@@ -329,6 +347,7 @@ impl JavaError {
             Self::ConnectionResetException(_) => "sun.net.ConnectionResetException",
             Self::ExceptionInInitializerError(_) => "java.lang.ExceptionInInitializerError",
             Self::FileNotFoundException(_) => "java.io.FileNotFoundException",
+            Self::HeadlessException(_) => "java.awt.HeadlessException",
             Self::IllegalAccessError(_) => "java.lang.IllegalAccessError",
             Self::IllegalAccessException(_) => "java.lang.IllegalAccessException",
             Self::InaccessibleObjectException(_) => "java.lang.reflect.InaccessibleObjectException",
@@ -351,11 +370,13 @@ impl JavaError {
             Self::NoSuchFieldError(_) => "java.lang.NoSuchFieldError",
             Self::NoSuchMethodError(_) => "java.lang.NoSuchMethodError",
             Self::ArrayStoreException(_) => "java.lang.ArrayStoreException",
+            Self::AwtError(_) => "java.awt.AWTError",
             Self::NegativeArraySizeException(_) => "java.lang.NegativeArraySizeException",
             Self::NullPointerException(_) => "java.lang.NullPointerException",
             Self::OutOfMemoryError(_) => "java.lang.OutOfMemoryError",
             Self::ProtocolException(_) => "java.net.ProtocolException",
             Self::RuntimeException(_) => "java.lang.RuntimeException",
+            Self::SecurityException(_) => "java.lang.SecurityException",
             Self::SocketException(_) => "java.net.SocketException",
             Self::SocketTimeoutException(_) => "java.net.SocketTimeoutException",
             Self::StackOverflowError(_) => "java.lang.StackOverflowError",

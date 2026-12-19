@@ -16,6 +16,7 @@ import { transpileBytes } from '@bytecodealliance/jco-transpile';
 import { zipSync } from 'fflate';
 import { licenses } from './licenses.mjs';
 import jdks from '../jdks.json' with { type: 'json' };
+import { buildJpc } from './build-jpc.mjs';
 import { buildLanguages } from './build-languages.mjs';
 import { validateManifestAssets } from './manifest-assets.mjs';
 import { optimizeRunner } from './optimize-runner.mjs';
@@ -110,9 +111,9 @@ for (const { major, version } of jdks) {
       '--module-path',
       join(jdk, 'jmods'),
       '--add-modules',
-      'java.base,java.compiler,jdk.compiler,jdk.zipfs,jdk.jshell' +
+      'java.base,java.compiler,jdk.compiler,jdk.zipfs,jdk.jshell,java.desktop' +
         (major === 25
-          ? ',java.desktop,java.management,java.logging,java.scripting,java.sql,jdk.unsupported'
+          ? ',java.management,java.logging,java.scripting,java.sql,jdk.unsupported'
           : ''),
       // Ristretto reads uncompressed jimage entries. Compress the transport archive instead.
       '--endian',
@@ -200,6 +201,38 @@ const scriptAssets = await buildLanguages(
 );
 manifest.languages = scriptAssets.manifest;
 notices.push(...scriptAssets.notices);
+
+const jpcAsset = await buildJpc(root, scriptJavaHome, asset);
+manifest.apps = { jpc: jpcAsset.entry };
+notices.push(...jpcAsset.notices);
+
+// Bundle compact open-source TrueType fonts (Liberation / DejaVu) for browser Swing/Java2D text.
+const fontCandidates = [
+  ['/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf', 'LiberationSans-Regular.ttf'],
+  ['/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf', 'LiberationSans-Bold.ttf'],
+  ['/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf', 'LiberationMono-Regular.ttf'],
+  [
+    '/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf',
+    'LiberationSerif-Regular.ttf',
+  ],
+  ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 'DejaVuSans.ttf'],
+  ['/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf', 'DejaVuSansMono.ttf'],
+];
+const fontEntries = {};
+for (const [srcPath, entryName] of fontCandidates) {
+  if (existsSync(srcPath) && Object.keys(fontEntries).length < 4) {
+    fontEntries[entryName] = [
+      new Uint8Array(readFileSync(srcPath)),
+      { mtime: new Date('2026-01-01T00:00:00Z') },
+    ];
+  }
+}
+if (Object.keys(fontEntries).length > 0) {
+  manifest.files['fonts.zip'] = asset('fonts.zip', zipSync(fontEntries, { level: 6 }));
+  notices.push(
+    '\n=== Bundled TrueType Fonts ===\nLiberation Fonts (SIL Open Font License 1.1) / DejaVu Fonts (Bitstream Vera / Arev permissive license).',
+  );
+}
 writeFileSync(
   join(assets, 'THIRD_PARTY_LICENSES.txt'),
   licenses(root, playground) + notices.join('\n\n') + '\n',

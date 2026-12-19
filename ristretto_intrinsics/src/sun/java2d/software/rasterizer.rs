@@ -32,6 +32,15 @@ pub(crate) struct Edge {
     pub dir: i32,
 }
 
+#[derive(Clone, Copy)]
+struct ActiveEdge {
+    x0: f32,
+    y0: f32,
+    y1: f32,
+    inv_slope: f32,
+    dir: i32,
+}
+
 /// Stateful path-to-span scanline converter backing `sun.java2d.pipe.ShapeSpanIterator`,
 /// `FillPath`, `FillParallelogram`, and `JulesPathBuf`.
 #[expect(clippy::struct_excessive_bools)]
@@ -262,7 +271,12 @@ impl ShapeSpanIteratorState {
             y_end = y_start.saturating_add(max_rows);
         }
 
-        let mut crossings: Vec<(f32, i32)> = Vec::new();
+        // Sort edges by top y so each scanline only inspects currently active edges.
+        self.edges.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0));
+        let mut active: Vec<ActiveEdge> = Vec::with_capacity(self.edges.len().min(64));
+        let mut edge_idx = 0usize;
+        let mut crossings: Vec<(f32, i32)> = Vec::with_capacity(16);
+        let mut row_spans: Vec<(i32, i32)> = Vec::with_capacity(8);
         let mut box_min_x = i32::MAX;
         let mut box_min_y = i32::MAX;
         let mut box_max_x = i32::MIN;
@@ -271,20 +285,33 @@ impl ShapeSpanIteratorState {
         for y in y_start..y_end {
             #[expect(clippy::cast_precision_loss)]
             let sy = y as f32 + 0.5;
-            crossings.clear();
-            for e in &self.edges {
-                if e.y0 <= sy && sy < e.y1 {
-                    let t = (sy - e.y0) / (e.y1 - e.y0);
-                    let x = t.mul_add(e.x1 - e.x0, e.x0);
-                    crossings.push((x, e.dir));
+            while let Some(e) = self.edges.get(edge_idx) {
+                if e.y0 > sy {
+                    break;
                 }
+                if sy < e.y1 {
+                    active.push(ActiveEdge {
+                        x0: e.x0,
+                        y0: e.y0,
+                        y1: e.y1,
+                        inv_slope: (e.x1 - e.x0) / (e.y1 - e.y0),
+                        dir: e.dir,
+                    });
+                }
+                edge_idx += 1;
             }
-            if crossings.len() < 2 {
+            active.retain(|e| sy < e.y1);
+            if active.len() < 2 {
                 continue;
             }
-            crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+            crossings.clear();
+            for e in &active {
+                let x = (sy - e.y0).mul_add(e.inv_slope, e.x0);
+                crossings.push((x, e.dir));
+            }
+            crossings.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
-            let mut row_spans: Vec<(i32, i32)> = Vec::new();
+            row_spans.clear();
             if self.rule == WIND_EVEN_ODD {
                 let mut i = 0usize;
                 while i + 1 < crossings.len() {
@@ -328,7 +355,7 @@ impl ShapeSpanIteratorState {
                 }
             }
 
-            for (ix0, ix1) in row_spans {
+            for &(ix0, ix1) in &row_spans {
                 box_min_x = box_min_x.min(ix0);
                 box_max_x = box_max_x.max(ix1);
                 box_min_y = box_min_y.min(y);

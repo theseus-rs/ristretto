@@ -31,10 +31,12 @@ resolution, an end-to-end Spring Boot + PostgreSQL showcase, and `javax.sound` a
 | [`sqlite_jdbc`](sqlite_jdbc/README.md) | Resolve `org.xerial:sqlite-jdbc` via `ristretto_resolver` and run in-memory SQLite CRUD via JDBC + JNI | `cargo run --release -p sqlite_jdbc` |
 | [`spring_boot`](spring_boot/README.md) | Run a Spring Boot 4.2.0 REST CRUD API + Java `HttpClient` in two isolated Ristretto VMs backed by embedded PostgreSQL 19.0.0 | `cargo run --release -p spring_boot` |
 
-### Audio & MIDI (`ristretto_vm` + `java.desktop`)
+### GUI, Audio & MIDI (`ristretto_vm` + `java.desktop`)
 
 | Example | Description | Quick Run |
 |---|---|---|
+| [`swingset`](swingset/README.md) | Clean-room Ristretto SwingSet showcase supporting Desktop Swing, AppletViewer (`--applet`), and JNLP Web Start (`--jnlp`) | `cargo run --release -p swingset` |
+| [`jpc`](jpc/README.md) | Pure-Java JPC x86 PC emulator booting FreeDOS and Shareware DOOM v1.9 (`--doom`, downloaded locally on first run) | `cargo run --release -p jpc -- --doom` |
 | [`sound_midi`](sound_midi/README.md) | Play a MIDI file (`entertainer.mid`) via `javax.sound.midi` | `cargo run -p sound_midi` |
 | [`sound_wav`](sound_wav/README.md) | Play a WAV file (`test.wav`) via `javax.sound.sampled` | `cargo run -p sound_wav` |
 
@@ -80,11 +82,11 @@ cargo test --profile release-tests \
   -p write_class
 ```
 
-Run the network-dependent tests (`runtime_class_loader`, `resolver`, `sqlite_jdbc`, and `spring_boot`), which are marked
+Run the network-dependent tests (`runtime_class_loader`, `resolver`, `sqlite_jdbc`, `spring_boot`, and `jpc`), which are marked
 `#[ignore = "requires network access"]`:
 
 ```shell
-cargo test --profile release-tests -p runtime_class_loader -p resolver -p sqlite_jdbc -p spring_boot -- --ignored
+cargo test --profile release-tests -p runtime_class_loader -p resolver -p sqlite_jdbc -p spring_boot -p jpc -- --ignored
 ```
 
 ## Runtime Caching and Pre-Installed JDKs
@@ -108,5 +110,5 @@ environment variables (checked in order):
 All example crates compile under workspace checks for both native targets and WebAssembly
 (`wasm32-unknown-unknown` and `wasm32-wasip3`). The `ristretto_vm` examples automatically switch to
 a single-threaded Tokio runtime (`#[tokio::main(flavor = "current_thread")]`) on `wasm` targets.
-[`resolver`](resolver/README.md), [`jni_native`](jni_native/README.md), [`jni_rs`](jni_rs/README.md), [`sqlite_jdbc`](sqlite_jdbc/README.md), and [`spring_boot`](spring_boot/README.md) compile to no-op stubs on `wasm` because dynamic JNI shared libraries target native hosts and `ristretto_resolver`
-expects callers on WebAssembly to register a custom `Transport` (and `postgresql_embedded` targets native hosts).
+[`resolver`](resolver/README.md), [`jni_native`](jni_native/README.md), [`jni_rs`](jni_rs/README.md), [`sqlite_jdbc`](sqlite_jdbc/README.md), [`spring_boot`](spring_boot/README.md), and [`jpc`](jpc/README.md) compile to no-op stubs on `wasm` because dynamic JNI shared libraries target native hosts and `ristretto_resolver`
+expects callers on WebAssembly to register a custom `Transport` (and `postgresql_embedded` / JPC asset downloads target native hosts; JPC is also built into the browser desktop).

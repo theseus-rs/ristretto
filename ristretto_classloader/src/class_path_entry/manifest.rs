@@ -183,30 +183,35 @@ const fn is_utf8_continuation(b: u8) -> bool {
 fn flush_header(
     key: &str,
     value: &str,
+    in_main_section: bool,
     attributes: &mut AttributeMap,
     sections: &mut SectionMap,
     current_section: &mut Option<String>,
 ) {
-    if key.eq_ignore_ascii_case("Name") {
+    if in_main_section {
+        attributes.insert(key.to_string(), value.to_string());
+    } else if key.eq_ignore_ascii_case("Name") {
         let name = value.to_string();
         sections.entry(name.clone()).or_default();
         *current_section = Some(name);
-    } else if let Some(section) = current_section.as_deref() {
-        if let Some(section_map) = sections.get_mut(section) {
-            section_map.insert(key.to_string(), value.to_string());
-        }
-    } else {
-        attributes.insert(key.to_string(), value.to_string());
+    } else if let Some(section) = current_section.as_deref()
+        && let Some(section_map) = sections.get_mut(section)
+    {
+        section_map.insert(key.to_string(), value.to_string());
     }
 }
 
 /// Parse a manifest from its string representation in a single pass.
 ///
 /// Handles continuation lines (lines starting with a single space), both `\r\n` and `\n` line
-/// endings, and multiple named sections.
+/// endings, and multiple named sections. Per the JAR Manifest specification and `OpenJDK`'s
+/// `java.util.jar.Manifest`, headers before the first blank line belong to the main section
+/// (even if a `Name:` header appears there); named individual sections only begin after a
+/// blank line separates them from the main section.
 fn parse_manifest(input: &str) -> Manifest {
     let mut attributes = AttributeMap::default();
     let mut sections = SectionMap::default();
+    let mut in_main_section = true;
     let mut current_section: Option<String> = None;
 
     // Pending key borrows directly from `input`, avoiding an allocation.
@@ -227,6 +232,7 @@ fn parse_manifest(input: &str) -> Manifest {
             flush_header(
                 key,
                 &pending_value,
+                in_main_section,
                 &mut attributes,
                 &mut sections,
                 &mut current_section,
@@ -235,6 +241,13 @@ fn parse_manifest(input: &str) -> Manifest {
         }
 
         if line.is_empty() {
+            if in_main_section {
+                if !attributes.is_empty() {
+                    in_main_section = false;
+                }
+            } else {
+                current_section = None;
+            }
             continue;
         }
 
@@ -250,6 +263,7 @@ fn parse_manifest(input: &str) -> Manifest {
         flush_header(
             key,
             &pending_value,
+            in_main_section,
             &mut attributes,
             &mut sections,
             &mut current_section,
@@ -1110,6 +1124,56 @@ mod tests {
         assert_eq!(
             Some(long_digest.as_str()),
             reparsed.section_attribute("com/example/Test.class", SHA_256_DIGEST)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_name_in_main_section_before_blank_line() -> Result<()> {
+        // Matches JPCApplication.jar's manifest where `Name:` precedes `Main-Class:` with no blank line.
+        let input = indoc! {"
+            Manifest-Version: 1.0
+            Name: JPC Application
+            Main-Class: org.jpc.j2se.JPCApplication
+            Default-Args: -fda mem:resources/images/floppy.img
+
+            Name: com/example/Entry.class
+            SHA-256-Digest: deadbeef
+        "};
+        let manifest = Manifest::from_str(input)?;
+        assert_eq!(Some("1.0"), manifest.attribute(MANIFEST_VERSION));
+        assert_eq!(Some("JPC Application"), manifest.attribute("Name"));
+        assert_eq!(
+            Some("org.jpc.j2se.JPCApplication"),
+            manifest.attribute(MAIN_CLASS)
+        );
+        assert_eq!(
+            Some("-fda mem:resources/images/floppy.img"),
+            manifest.attribute("Default-Args")
+        );
+        assert_eq!(1, manifest.sections.len());
+        assert_eq!(
+            Some("deadbeef"),
+            manifest.section_attribute("com/example/Entry.class", SHA_256_DIGEST)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unnamed_section_after_blank_line_does_not_overwrite_main() -> Result<()> {
+        let input = indoc! {"
+            Manifest-Version: 1.0
+            Main-Class: com.example.Main
+
+            Main-Class: com.example.Bogus
+            Name: com/example/Entry.class
+            Sealed: true
+        "};
+        let manifest = Manifest::from_str(input)?;
+        assert_eq!(Some("com.example.Main"), manifest.attribute(MAIN_CLASS));
+        assert_eq!(
+            Some("true"),
+            manifest.section_attribute("com/example/Entry.class", SEALED)
         );
         Ok(())
     }

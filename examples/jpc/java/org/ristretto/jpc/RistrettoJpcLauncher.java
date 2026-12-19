@@ -1,0 +1,493 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) Ristretto Contributors
+ *
+ * Licensed under the MIT License (GPL-2.0-compatible when compiled locally against JPC).
+ */
+package org.ristretto.jpc;
+
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Font;
+import java.awt.Graphics2D;
+import java.awt.GridBagLayout;
+import java.awt.event.ActionEvent;
+import java.awt.event.ActionListener;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.awt.image.BufferedImage;
+import java.util.Calendar;
+import javax.swing.BorderFactory;
+import javax.swing.JButton;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JPanel;
+import javax.swing.SwingUtilities;
+import javax.swing.WindowConstants;
+import org.jpc.emulator.PC;
+import org.jpc.emulator.pci.peripheral.DefaultVGACard;
+import org.jpc.emulator.pci.peripheral.VGACard;
+import org.jpc.emulator.peripheral.Keyboard;
+import org.jpc.j2se.PCMonitor;
+import org.jpc.j2se.VirtualClock;
+
+/**
+ * Lightweight Swing launcher for the pure-Java JPC x86 PC emulator running FreeDOS and
+ * Shareware DOOM v1.9 on Ristretto (native Java 25+ and Browser Desktop WASM).
+ */
+public final class RistrettoJpcLauncher {
+    private static final String DEFAULT_FDA = "mem:resources/images/floppy.img";
+    private static final String DEFAULT_HDA = "mem:resources/images/dosgames.img";
+
+    private final PC pc;
+    private final DefaultVGACard vga;
+    private final Keyboard keyboard;
+    private final PCMonitor monitor;
+    private final JFrame frame;
+    private final JLabel statusLabel;
+    private final JLabel speedLabel;
+    private final JButton pauseButton;
+    private final boolean autoLaunchDoom;
+
+    private volatile boolean running;
+    private volatile boolean paused;
+    private volatile int doomStage;
+    private volatile boolean doomRequested;
+    private volatile long totalInstructions;
+    private Thread execThread;
+    private Thread displayThread;
+
+    private RistrettoJpcLauncher(String fda, String hda, boolean autoDoom) throws Exception {
+        this.autoLaunchDoom = autoDoom;
+        this.doomRequested = autoDoom;
+        this.doomStage = 0;
+
+        String[] jpcArgs = new String[] {
+            "-fda", fda,
+            "-hda", hda,
+            "-boot", "fda"
+        };
+        this.pc = new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
+        this.vga = (DefaultVGACard) pc.getComponent(VGACard.class);
+        this.keyboard = (Keyboard) pc.getComponent(Keyboard.class);
+        this.monitor = new PCMonitor(pc);
+
+        String title = autoDoom
+            ? "JPC x86 — DOOM Shareware v1.9"
+            : "JPC x86 — FreeDOS & DOS Games";
+        this.frame = new JFrame(title);
+        this.frame.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+
+        JPanel toolbar = new JPanel(new BorderLayout(8, 0));
+        toolbar.setBackground(new Color(0x1E293B));
+        toolbar.setBorder(BorderFactory.createEmptyBorder(4, 8, 4, 8));
+
+        JPanel leftControls = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        leftControls.setOpaque(false);
+
+        JButton doomBtn = makeToolbarButton("Launch DOOM");
+        doomBtn.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                requestDoomLaunch();
+            }
+        });
+        leftControls.add(doomBtn);
+
+        this.pauseButton = makeToolbarButton("Pause");
+        this.pauseButton.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                togglePause();
+            }
+        });
+        leftControls.add(this.pauseButton);
+
+        JButton resetBtn = makeToolbarButton("Reset");
+        resetBtn.addActionListener(new ActionListener() {
+            @Override
+            public void actionPerformed(ActionEvent e) {
+                resetMachine();
+            }
+        });
+        leftControls.add(resetBtn);
+
+        this.statusLabel = new JLabel(autoDoom
+            ? "Booting FreeDOS -> C:\\DOOM\\DOOM.EXE..."
+            : "Booting FreeDOS (C:\\DOOM, DUKE1, KEEN1, PRINCE)...");
+        this.statusLabel.setForeground(new Color(0xE2E8F0));
+        this.statusLabel.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
+
+        this.speedLabel = new JLabel("0.0 MHz");
+        this.speedLabel.setForeground(new Color(0x94A3B8));
+        this.speedLabel.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+
+        toolbar.add(leftControls, BorderLayout.WEST);
+        toolbar.add(this.statusLabel, BorderLayout.CENTER);
+        toolbar.add(this.speedLabel, BorderLayout.EAST);
+
+        JPanel screenHost = new JPanel(new GridBagLayout());
+        screenHost.setBackground(Color.BLACK);
+        screenHost.add(this.monitor);
+
+        this.monitor.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                monitor.requestFocusInWindow();
+            }
+        });
+
+        this.frame.getContentPane().setLayout(new BorderLayout());
+        this.frame.getContentPane().add(toolbar, BorderLayout.NORTH);
+        this.frame.getContentPane().add(screenHost, BorderLayout.CENTER);
+        this.frame.setSize(736, 444);
+        this.frame.setLocation(24, 20);
+        this.frame.setVisible(true);
+        this.monitor.requestFocusInWindow();
+    }
+
+    private static JButton makeToolbarButton(String label) {
+        JButton btn = new JButton(label);
+        btn.setFocusable(false);
+        btn.setFont(new Font(Font.SANS_SERIF, Font.BOLD, 11));
+        return btn;
+    }
+
+    private void setStatus(final String text) {
+        SwingUtilities.invokeLater(new Runnable() {
+            @Override
+            public void run() {
+                statusLabel.setText(text);
+            }
+        });
+    }
+
+    private void setSpeedText(final String text) {
+        SwingUtilities.invokeLater(new Runnable() {
+            @Override
+            public void run() {
+                speedLabel.setText(text);
+            }
+        });
+    }
+
+    private void requestDoomLaunch() {
+        doomRequested = true;
+        if (doomStage == 0) {
+            String screen = decodeScreen(pc.getScreenText());
+            if (screen.contains("C:\\DOOM>")) {
+                doomStage = 3;
+                typeCommand(pc, keyboard, "doom\n");
+                setStatus("Launching DOOM v1.9 Shareware...");
+            } else if (screen.contains("C:\\>")) {
+                doomStage = 2;
+                typeCommand(pc, keyboard, "cd doom\n");
+                setStatus("Entering C:\\DOOM...");
+            } else if (screen.contains("A:\\>")) {
+                doomStage = 1;
+                typeCommand(pc, keyboard, "c:\n");
+                setStatus("Switching to C:\\...");
+            } else {
+                setStatus("Waiting for DOS prompt to launch DOOM...");
+            }
+        }
+        monitor.requestFocusInWindow();
+    }
+
+    private void togglePause() {
+        paused = !paused;
+        pauseButton.setText(paused ? "Resume" : "Pause");
+        if (!paused) {
+            monitor.requestFocusInWindow();
+        }
+    }
+
+    private void resetMachine() {
+        stop();
+        pc.reset();
+        doomStage = 0;
+        doomRequested = autoLaunchDoom;
+        paused = false;
+        pauseButton.setText("Pause");
+        setStatus("Resetting PC...");
+        start();
+        monitor.requestFocusInWindow();
+    }
+
+    public synchronized void start() {
+        if (running) {
+            return;
+        }
+        running = true;
+
+        execThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                pc.start();
+                try {
+                    long markTime = System.currentTimeMillis();
+                    long markInstr = 0;
+                    while (running) {
+                        if (paused) {
+                            try {
+                                Thread.sleep(50);
+                            } catch (InterruptedException ignored) {}
+                            markTime = System.currentTimeMillis();
+                            markInstr = totalInstructions;
+                            continue;
+                        }
+                        int executed = pc.execute();
+                        totalInstructions += executed;
+                        long now = System.currentTimeMillis();
+                        long dt = now - markTime;
+                        if (dt >= 1000) {
+                            long delta = totalInstructions - markInstr;
+                            double mhz = (delta * 1000.0) / dt / 1_000_000.0;
+                            setSpeedText(String.format("%.2f MHz", mhz));
+                            markTime = now;
+                            markInstr = totalInstructions;
+                        }
+                    }
+                } finally {
+                    pc.stop();
+                }
+            }
+        }, "JPC Execute");
+        execThread.start();
+
+        displayThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int lastW = -1;
+                int lastH = -1;
+                boolean initialPaintDone = false;
+                boolean dosReadyShown = false;
+                boolean doomGraphicsShown = false;
+                while (running) {
+                    try {
+                        Thread.sleep(doomGraphicsShown ? 50 : 100);
+                    } catch (InterruptedException ignored) {}
+                    if (!running) {
+                        break;
+                    }
+                    vga.prepareUpdate();
+                    vga.updateDisplay();
+                    Dimension d = vga.getDisplaySize();
+                    boolean sizeChanged = (d.width != lastW || d.height != lastH);
+                    boolean dirty = (vga.getXMax() > vga.getXMin() && vga.getYMax() > vga.getYMin());
+                    if (sizeChanged || dirty || !initialPaintDone) {
+                        lastW = d.width;
+                        lastH = d.height;
+                        initialPaintDone = true;
+                        monitor.repaint();
+                    }
+
+                    if (!doomGraphicsShown && d.width == 640 && d.height == 400 && doomStage >= 3) {
+                        doomGraphicsShown = true;
+                        setStatus("DOOM v1.9 — Arrows: Move | Ctrl: Fire | Space: Open | Alt: Strafe");
+                    } else if (doomRequested && doomStage < 3) {
+                        String screen = decodeScreen(pc.getScreenText());
+                        if (doomStage == 0 && screen.contains("A:\\>")) {
+                            doomStage = 1;
+                            setStatus("FreeDOS ready — switching to C:\\...");
+                            typeCommand(pc, keyboard, "c:\n");
+                        } else if (doomStage == 1 && screen.contains("C:\\>")) {
+                            doomStage = 2;
+                            setStatus("Opening C:\\DOOM...");
+                            typeCommand(pc, keyboard, "cd doom\n");
+                        } else if (doomStage == 2 && screen.contains("C:\\DOOM>")) {
+                            doomStage = 3;
+                            setStatus("Starting DOOM v1.9 Shareware...");
+                            typeCommand(pc, keyboard, "doom\n");
+                        }
+                    } else if (!dosReadyShown && !doomRequested) {
+                        String screen = decodeScreen(pc.getScreenText());
+                        if (screen.contains("A:\\>")) {
+                            dosReadyShown = true;
+                            setStatus("FreeDOS ready — click Launch DOOM or type C: / DIR");
+                        }
+                    }
+                }
+            }
+        }, "JPC Display Updater");
+        displayThread.start();
+    }
+
+    public synchronized void stop() {
+        running = false;
+        if (execThread != null) {
+            execThread.interrupt();
+            try {
+                execThread.join(2000);
+            } catch (InterruptedException ignored) {}
+            execThread = null;
+        }
+        if (displayThread != null) {
+            displayThread.interrupt();
+            try {
+                displayThread.join(2000);
+            } catch (InterruptedException ignored) {}
+            displayThread = null;
+        }
+    }
+
+    public static String decodeScreen(String raw) {
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (ch == '\n') {
+                sb.append('\n');
+            } else {
+                int lo = ch & 0xFF;
+                sb.append((lo >= 32 && lo < 127) ? (char) lo : ' ');
+            }
+        }
+        return sb.toString();
+    }
+
+    public static void typeCommand(PC pc, Keyboard kbd, String cmd) {
+        for (int i = 0; i < cmd.length(); i++) {
+            char c = cmd.charAt(i);
+            if (c == ':') {
+                kbd.keyPressed((byte) 0x2A);
+                kbd.keyPressed((byte) 0x27);
+                kbd.keyReleased((byte) 0x27);
+                kbd.keyReleased((byte) 0x2A);
+            } else if (c == '\\') {
+                kbd.keyPressed((byte) 0x2B);
+                kbd.keyReleased((byte) 0x2B);
+            } else {
+                String s = String.valueOf(c);
+                pc.sendKeysDown(s);
+                pc.sendKeysUp(s);
+            }
+        }
+    }
+
+    private static int runHeadlessTest(String fda, String hda, boolean runDoom, String screenshotPath)
+            throws Exception {
+        long t0 = System.currentTimeMillis();
+        long lastPoll = t0;
+        String[] jpcArgs = new String[] {
+            "-fda", fda,
+            "-hda", hda,
+            "-boot", "fda"
+        };
+        PC pc = new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
+        DefaultVGACard vga = (DefaultVGACard) pc.getComponent(VGACard.class);
+        Keyboard kbd = (Keyboard) pc.getComponent(Keyboard.class);
+        PCMonitor monitor = new PCMonitor(pc);
+        pc.start();
+
+        int stage = 0;
+        long totalInstr = 0;
+        long timeoutMs = runDoom ? 240_000L : 90_000L;
+        boolean passed = false;
+
+        for (int iter = 0; iter < 1_000_000; iter++) {
+            totalInstr += pc.execute();
+            if ((iter & 31) != 0) {
+                continue;
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastPoll < 250) {
+                continue;
+            }
+            lastPoll = now;
+            vga.prepareUpdate();
+            vga.updateDisplay();
+            Dimension d = vga.getDisplaySize();
+            String screen = decodeScreen(pc.getScreenText());
+            if (stage == 0 && screen.contains("A:\\>")) {
+                System.out.println("FreeDOS prompt reached in " + (now - t0)
+                    + "ms (instr=" + totalInstr + ")");
+                stage = 1;
+                typeCommand(pc, kbd, runDoom ? "c:\n" : "dir c:\n");
+            } else if (!runDoom && stage == 1 && screen.contains("DOOM")) {
+                passed = true;
+                break;
+            } else if (runDoom && stage == 1 && screen.contains("C:\\>")) {
+                stage = 2;
+                typeCommand(pc, kbd, "cd doom\n");
+            } else if (runDoom && stage == 2 && screen.contains("C:\\DOOM>")) {
+                stage = 3;
+                System.out.println("Launching DOOM.EXE at " + (now - t0) + "ms...");
+                typeCommand(pc, kbd, "doom\n");
+            } else if (runDoom && stage == 3 && d.width == 640 && d.height == 400) {
+                // Execute additional cycles so DOOM paints the title screen after switching to Mode 13h
+                long doomRenderUntil = System.currentTimeMillis() + 5000;
+                for (int k = 0; k < 25_000 && System.currentTimeMillis() < doomRenderUntil; k++) {
+                    totalInstr += pc.execute();
+                }
+                vga.prepareUpdate();
+                vga.updateDisplay();
+                monitor.setSize(d);
+                BufferedImage img = new BufferedImage(d.width, d.height, BufferedImage.TYPE_INT_RGB);
+                Graphics2D g2 = img.createGraphics();
+                vga.paintPCMonitor(g2, monitor);
+                g2.dispose();
+                int nonBlack = 0;
+                for (int y = 0; y < d.height; y++) {
+                    for (int x = 0; x < d.width; x++) {
+                        if ((img.getRGB(x, y) & 0xFFFFFF) != 0) {
+                            nonBlack++;
+                        }
+                    }
+                }
+                if (screenshotPath != null) {
+                    javax.imageio.ImageIO.write(img, "png", new java.io.File(screenshotPath));
+                }
+                System.out.println("DOOM VGA frame rendered: " + d.width + "x" + d.height
+                    + " (nonBlack=" + nonBlack + ") in " + (System.currentTimeMillis() - t0) + "ms");
+                passed = nonBlack > 50_000;
+                break;
+            }
+            if (now - t0 > timeoutMs) {
+                System.err.println("Headless JPC test timed out (stage=" + stage + ", instr=" + totalInstr + ")");
+                for (String line : screen.split("\n")) {
+                    if (!line.trim().isEmpty()) {
+                        System.err.println("  " + line.replaceAll("\\s+$", ""));
+                    }
+                }
+                break;
+            }
+        }
+
+        pc.stop();
+        return passed ? 0 : 1;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String fda = DEFAULT_FDA;
+        String hda = DEFAULT_HDA;
+        String screenshotPath = null;
+        boolean autoDoom = false;
+        boolean headlessTest = false;
+
+        for (int i = 0; i < args.length; i++) {
+            String arg = args[i];
+            if ("--doom".equals(arg)) {
+                autoDoom = true;
+            } else if ("--headless-test".equals(arg)) {
+                headlessTest = true;
+            } else if ("--fda".equals(arg) && i + 1 < args.length) {
+                fda = args[++i];
+            } else if ("--hda".equals(arg) && i + 1 < args.length) {
+                hda = args[++i];
+            } else if ("--screenshot".equals(arg) && i + 1 < args.length) {
+                screenshotPath = args[++i];
+            }
+        }
+
+        if (headlessTest) {
+            System.exit(runHeadlessTest(fda, hda, autoDoom, screenshotPath));
+            return;
+        }
+
+        RistrettoJpcLauncher launcher = new RistrettoJpcLauncher(fda, hda, autoDoom);
+        launcher.start();
+    }
+}

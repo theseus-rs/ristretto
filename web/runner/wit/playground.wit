@@ -1,6 +1,25 @@
 package ristretto:playground;
 
 world playground {
+    record gui-frame {
+        window: u64,
+        window-width: u32,
+        window-height: u32,
+        x: s32,
+        y: s32,
+        width: u32,
+        height: u32,
+        rgba: list<u8>,
+    }
+
+    record gui-audio {
+        kind: string,
+        sample-rate: u32,
+        channels: u16,
+        pcm: list<f32>,
+        midi: list<u8>,
+    }
+
     /// Accept a request when the reactor is idle.
     export start-request: func(request: string) -> bool;
     /// Drive the request until completion or its cooperative time slice.
@@ -10,4 +29,19 @@ world playground {
     export lsp-init: func(java-version: u16) -> string;
     /// Handle one JSON-RPC 2.0 LSP message and return a JSON array of outgoing messages.
     export lsp-message: func(message: string) -> string;
+
+    /// Stage a local or uploaded file under `/workspace/<path>` for GUI / Applet / JNLP sessions.
+    export gui-stage-file: func(path: string, data: list<u8>) -> string;
+    /// Start an interactive AWT / Swing / Applet / JNLP session described by JSON `request`.
+    export gui-start: func(request: string) -> string;
+    /// Cooperatively drive the active GUI session and return JSON status, windows, console, and host requests.
+    export gui-poll: func() -> string;
+    /// Push a JSON-encoded `DisplayEvent` (mouse, key, focus, move, resize, close, clipboard) into the GUI backend.
+    export gui-push-event: func(event-json: string);
+    /// Drain dirty RGBA8 pixel patches since the last call.
+    export gui-take-frames: func() -> list<gui-frame>;
+    /// Drain queued PCM/MIDI audio packets since the last call.
+    export gui-take-audio: func() -> list<gui-audio>;
+    /// Stop and dispose the active GUI session.
+    export gui-stop: func();
 }

@@ -501,7 +501,6 @@ async fn check_method_access(
         || (flags.contains(MethodAccessFlags::PROTECTED)
             && is_subclass_or_same(caller, declaring_class)?
             && (method.is_static()
-                || caller.same_runtime_package(target_class)?
                 || is_subclass_or_same(target_class, caller)?
                 || is_subclass_or_same(caller, target_class)?))
     {

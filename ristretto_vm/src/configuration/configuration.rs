@@ -10,8 +10,8 @@ pub use ristretto_classfile::VerifyMode;
 use ristretto_classloader::{ClassPath, ClassPathEntry};
 use ristretto_gc::GarbageCollector;
 pub use ristretto_types::{
-    AssertionConfiguration, JavaAgent, JdwpOptions, JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec,
-    NativeAgent,
+    AssertionConfiguration, DisplayBackend, JavaAgent, JdwpOptions, JdwpTransport, JvmtiAgentKind,
+    JvmtiAgentSpec, NativeAgent, SandboxPolicy,
 };
 use std::fmt::Debug;
 use std::io::{Read, Write};
@@ -72,6 +72,9 @@ pub struct Configuration {
     pub(super) stdin_redirected: bool,
     pub(super) stdout_redirected: bool,
     pub(super) stderr_redirected: bool,
+    // Display backend and sandbox policy
+    pub(super) display_backend: Option<Arc<dyn DisplayBackend>>,
+    pub(super) sandbox_policy: Arc<SandboxPolicy>,
 }
 
 impl Configuration {
@@ -473,6 +476,18 @@ impl Configuration {
     #[must_use]
     pub fn is_stderr_redirected(&self) -> bool {
         self.stderr_redirected
+    }
+
+    /// Returns the attached display backend, if configured.
+    #[must_use]
+    pub fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
+        self.display_backend.clone()
+    }
+
+    /// Returns the VM-level sandbox policy.
+    #[must_use]
+    pub fn sandbox_policy(&self) -> &Arc<SandboxPolicy> {
+        &self.sandbox_policy
     }
 }
 

@@ -11,18 +11,18 @@ pub mod cstrike;
 pub mod cstrikedisposer;
 pub(crate) mod engine;
 pub mod filefontstrike;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod fontconfigmanager;
 pub mod freetypefontscaler;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod nativefont;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod nativestrike;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod nativestrikedisposer;
 pub mod nullfontscaler;
 pub mod strikecache;
 pub mod sunfontmanager;
 pub mod sunlayoutengine;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod x11textrenderer;

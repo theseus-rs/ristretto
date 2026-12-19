@@ -275,6 +275,12 @@ impl Thread {
         if !monitor.try_acquire(logical_id)? {
             return Ok(false);
         }
+        // Re-verify inflated header after acquiring heavy monitor in case a concurrent uncontended
+        // exit deflated `10 -> 00` and another thread grabbed a thin lock (`00 -> 01`) in between.
+        if !flat_fast::try_inflate_monitor_sync(href) {
+            let _ = monitor.release(logical_id);
+            return Ok(false);
+        }
         let serial = self
             .explicit_monitors
             .next_serial
@@ -330,7 +336,11 @@ impl Thread {
         };
         if let Some(mut entry) = removed {
             let result = if let Some(monitor) = entry.monitor.take() {
-                monitor.release(logical_id).map(|_| ())
+                monitor
+                    .release_and_try_deflate(logical_id, || {
+                        flat_fast::try_deflate_monitor_sync(href);
+                    })
+                    .map(|_| ())
             } else {
                 Ok(())
             };
@@ -340,7 +350,11 @@ impl Thread {
         // Not held in this thread's explicit ledger; release through registry to preserve exact
         // `IllegalMonitorStateException` or re-entrant synchronized-method monitor semantics.
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.release(logical_id).map(|_| ())
+        monitor
+            .release_and_try_deflate(logical_id, || {
+                flat_fast::try_deflate_monitor_sync(href);
+            })
+            .map(|_| ())
     }
 
     /// Synchronous uncontended fast path for monitor acquisition (`monitorenter` / `ACC_SYNCHRONIZED`).
@@ -358,6 +372,10 @@ impl Thread {
         let monitor = vm.monitor_registry().monitor(id);
         let logical_id = self.logical_thread_id();
         if !monitor.try_acquire(logical_id)? {
+            return Ok(false);
+        }
+        if !reference.try_inflate_monitor_sync() {
+            let _ = monitor.release(logical_id);
             return Ok(false);
         }
         let serial = self
@@ -402,11 +420,26 @@ impl Thread {
         let monitor = vm.monitor_registry().monitor(id);
         let logical_id = self.logical_thread_id();
         let mut entries = Vec::with_capacity(depth as usize);
-        for _ in 0..depth {
-            if !monitor.try_acquire(logical_id)? {
-                return Err(InternalError(
-                    "failed to inflate uncontended thin lock into heavy monitor".to_owned(),
-                ));
+        for entry_idx in 0..depth {
+            let mut spins = 0u32;
+            while !monitor.try_acquire(logical_id)? {
+                if entry_idx > 0 {
+                    return Err(InternalError(
+                        "failed to inflate uncontended thin lock into heavy monitor".to_owned(),
+                    ));
+                }
+                // A previous releaser may still be between `try_deflate_monitor_sync()` and
+                // `add_permits(1)`, or a concurrent heavy acquirer may transiently hold the
+                // semaphore before observing our `01`/`11` thin-lock header in
+                // `try_inflate_monitor_sync()` and releasing it. Because our header remains
+                // `01`/`11` until after this loop succeeds, those transient holders never block
+                // and must release promptly.
+                spins = spins.saturating_add(1);
+                if spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
             }
             let serial = self
                 .explicit_monitors
@@ -444,18 +477,25 @@ impl Thread {
             })
             .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
         let logical_id = self.logical_thread_id();
-        if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
-            let track_time = ristretto_types::VM::metrics(&*vm)
-                .thread_contention_monitoring_enabled
-                .load(Ordering::Relaxed);
-            let _status = BlockedStatus::new(
-                self.carrier_object().await,
-                &self.metrics,
-                track_time,
-                id,
-                Value::Object(Some(object.rooted_clone())),
-            );
-            monitor.acquire(logical_id).await?;
+        loop {
+            reference.inflate_monitor_async().await;
+            if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
+                let track_time = ristretto_types::VM::metrics(&*vm)
+                    .thread_contention_monitoring_enabled
+                    .load(Ordering::Relaxed);
+                let _status = BlockedStatus::new(
+                    self.carrier_object().await,
+                    &self.metrics,
+                    track_time,
+                    id,
+                    Value::Object(Some(object.rooted_clone())),
+                );
+                monitor.acquire(logical_id).await?;
+            }
+            if reference.try_inflate_monitor_sync() {
+                break;
+            }
+            let _ = monitor.release(logical_id);
         }
         // Frame depth 0 corresponds to the current top Java frame where `monitorenter` ran.
         let frame_depth = 0;
@@ -499,15 +539,22 @@ impl Thread {
             })
             .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
         let logical_id = self.logical_thread_id();
-        if !monitor.try_acquire(logical_id)? {
-            let _status = BlockedStatus::new(
-                self.carrier_object().await,
-                &self.metrics,
-                track_time,
-                id,
-                Value::Object(Some(object.rooted_clone())),
-            );
-            monitor.acquire(logical_id).await?;
+        loop {
+            reference.inflate_monitor_async().await;
+            if !monitor.try_acquire(logical_id)? {
+                let _status = BlockedStatus::new(
+                    self.carrier_object().await,
+                    &self.metrics,
+                    track_time,
+                    id,
+                    Value::Object(Some(object.rooted_clone())),
+                );
+                monitor.acquire(logical_id).await?;
+            }
+            if reference.try_inflate_monitor_sync() {
+                break;
+            }
+            let _ = monitor.release(logical_id);
         }
         self.explicit_monitors.state.lock().held.push(HeldMonitor {
             serial,
@@ -532,7 +579,9 @@ impl Thread {
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.release(self.logical_thread_id())?;
+        monitor.release_and_try_deflate(self.logical_thread_id(), || {
+            reference.try_deflate_monitor_sync();
+        })?;
         let entry = {
             let mut state = self.explicit_monitors.state.lock();
             state

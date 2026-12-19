@@ -174,16 +174,24 @@ pub struct FastJitContext {
     pub object_array_type_id: u32,
     pub call_depth: u32,
     pub vector_tids: *const FastVectorTypeIds,
-    /// Raw `ObjectHeader` pointer of the single monitor currently held via uncontended thin-lock
-    /// by this thread (`0` if none). Always inflated before leaving JIT or blocking.
+    /// Raw `ObjectHeader` pointer of the most recently acquired uncontended thin-lock monitor
+    /// held by this thread (`0` if none). Always inflated before leaving JIT or blocking.
     pub thin_lock_obj: u64,
     /// Re-entrant acquisition depth of `thin_lock_obj` (`>= 1` while `thin_lock_obj != 0`).
     pub thin_lock_depth: u32,
+    /// Number of outer thin-lock entries pushed into `thin_lock_prev_*` (`0..=THIN_LOCK_PREV_SLOTS`).
+    pub thin_lock_prev_len: u32,
+    /// Saved outer thin-lock object pointers (LIFO stack below `thin_lock_obj`).
+    pub thin_lock_prev_objs: [u64; Self::THIN_LOCK_PREV_SLOTS],
+    /// Saved outer thin-lock re-entrant depths matching `thin_lock_prev_objs`.
+    pub thin_lock_prev_depths: [u32; Self::THIN_LOCK_PREV_SLOTS],
     /// Reserved alignment padding.
     pub thin_lock_pad: u32,
 }
 
 impl FastJitContext {
+    /// Number of overflow thin-lock slots below the top-of-stack slot (total 8 nested distinct locks).
+    pub const THIN_LOCK_PREV_SLOTS: usize = 7;
     /// Sentinel value stored in [`Self::pending_exception`] when a non-Java host error (such as
     /// `System.exit` or runtime shutdown) must unwind straight out of JIT frames without being
     /// intercepted by Java `catch` or `finally` (`catch_type == 0`) handlers.
@@ -204,6 +212,9 @@ impl FastJitContext {
     pub const VECTOR_TIDS_OFFSET: i32 = offset_of!(Self, vector_tids) as i32;
     pub const THIN_LOCK_OBJ_OFFSET: i32 = offset_of!(Self, thin_lock_obj) as i32;
     pub const THIN_LOCK_DEPTH_OFFSET: i32 = offset_of!(Self, thin_lock_depth) as i32;
+    pub const THIN_LOCK_PREV_LEN_OFFSET: i32 = offset_of!(Self, thin_lock_prev_len) as i32;
+    pub const THIN_LOCK_PREV_OBJS_OFFSET: i32 = offset_of!(Self, thin_lock_prev_objs) as i32;
+    pub const THIN_LOCK_PREV_DEPTHS_OFFSET: i32 = offset_of!(Self, thin_lock_prev_depths) as i32;
 }
 
 /// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.
@@ -495,68 +506,93 @@ impl CallIcMegaEntry {
 
 const _: () = assert!(CallIcMegaEntry::SIZE == 16);
 
-/// Immutable power-of-two open-addressed dispatch table for [`CallIc::MEGAMORPHIC`] virtual and
-/// interface sites.
+/// Immutable single-allocation power-of-two open-addressed dispatch table for
+/// [`CallIc::MEGAMORPHIC`] virtual and interface sites.
 ///
-/// Retained in `FastIcTable::owners` and published atomically via [`CallIc::mega_ptr`] so
-/// megamorphic call sites dispatch inline in Cranelift JIT code (2 `readonly` table probes +
-/// `call_indirect`) with zero FFI and zero locks.
-#[repr(C)]
+/// Layout of the contiguous `entries` buffer (`table_addr()` stored in [`CallIc::mega_ptr`]):
+/// - `entries[0]`: 16-byte header with `tid = mask`, `pad = len`, `fn_ptr = 0`.
+/// - `entries[1..=cap]`: `cap` (power of two) open-addressed [`CallIcMegaEntry`] slots.
+///
+/// Retained in `FastIcTable::owners` so megamorphic call sites probe inline in Cranelift JIT code
+/// with ONE single base pointer (`mega_ptr + 16 + (idx << 4)`), zero secondary pointer indirection,
+/// zero FFI, and zero locks.
 #[derive(Debug)]
 pub struct CallIcMega {
-    pub mask: u32,
-    pub len: u32,
-    pub entries_ptr: *const CallIcMegaEntry,
-    _entries: Box<[CallIcMegaEntry]>,
+    entries: Box<[CallIcMegaEntry]>,
 }
 
-// SAFETY: `entries_ptr` points into the immutable heap allocation owned by `_entries`.
-unsafe impl Send for CallIcMega {}
-// SAFETY: `CallIcMega` is strictly read-only after construction.
-unsafe impl Sync for CallIcMega {}
-
 impl CallIcMega {
-    pub const MASK_OFFSET: i32 = offset_of!(Self, mask) as i32;
-    pub const ENTRIES_PTR_OFFSET: i32 = offset_of!(Self, entries_ptr) as i32;
+    /// Byte offset of `mask: u32` inside the contiguous `entries` buffer (`entries[0].tid`).
+    pub const MASK_OFFSET: i32 = CallIcMegaEntry::TID_OFFSET;
+    /// Byte offset of `entries[1]` (hash slot 0) from `table_addr()`.
+    pub const ENTRIES_OFFSET: i32 = CallIcMegaEntry::SIZE as i32;
 
-    /// Builds an immutable open-addressed table (load factor <= 25%) from `(tid, fn_ptr)` pairs.
+    /// Computes the unmasked 2-cycle bucket hash for `tid` (mirrored in Cranelift IR in
+    /// `compiler::calls`). Dense sequential Immix `type_id`s distribute collision-free.
+    #[inline]
+    #[must_use]
+    pub const fn hash_tid(tid: u32) -> u32 {
+        tid ^ (tid >> 8)
+    }
+
+    /// Returns the raw base pointer of the contiguous `[header, slots...]` allocation stored in
+    /// [`CallIc::mega_ptr`].
+    #[inline]
+    #[must_use]
+    pub fn table_addr(&self) -> usize {
+        self.entries.as_ptr() as usize
+    }
+
+    /// Builds an immutable single-allocation open-addressed table (load factor <= 25%) from
+    /// `(tid, fn_ptr)` pairs.
+    ///
+    /// Guarantees at least one empty (`tid == 0`) sentinel slot so inline linear probing always
+    /// terminates without bounds checks.
     #[must_use]
     pub fn build(items: &[(u32, usize)]) -> Arc<Self> {
-        let cap = items
-            .len()
+        let valid_count = items
+            .iter()
+            .filter(|&&(tid, fn_ptr)| tid != 0 && fn_ptr != 0)
+            .count();
+        let cap = valid_count
             .saturating_mul(4)
             .checked_next_power_of_two()
             .unwrap_or(16)
             .max(16);
         let mask = cap - 1;
-        let mut table = vec![CallIcMegaEntry::default(); cap].into_boxed_slice();
+        let max_entries = u32::try_from(cap - 1).unwrap_or(u32::MAX);
+        let mut table = vec![CallIcMegaEntry::default(); cap + 1].into_boxed_slice();
         let mut count = 0u32;
         for &(tid, fn_ptr) in items {
             if tid == 0 || fn_ptr == 0 {
                 continue;
             }
-            let mut idx = (tid as usize) & mask;
+            let mut idx = (Self::hash_tid(tid) as usize) & mask;
             for _ in 0..cap {
-                if let Some(slot) = table.get_mut(idx)
-                    && (slot.tid == 0 || slot.tid == tid)
-                {
-                    if slot.tid == 0 {
-                        count = count.saturating_add(1);
+                if let Some(slot) = table.get_mut(idx + 1) {
+                    if slot.tid == tid {
+                        slot.fn_ptr = fn_ptr;
+                        break;
                     }
-                    slot.tid = tid;
-                    slot.fn_ptr = fn_ptr;
-                    break;
+                    if slot.tid == 0 {
+                        if count >= max_entries {
+                            break;
+                        }
+                        count = count.saturating_add(1);
+                        slot.tid = tid;
+                        slot.fn_ptr = fn_ptr;
+                        break;
+                    }
                 }
                 idx = (idx + 1) & mask;
             }
         }
-        let entries_ptr = table.as_ptr();
-        Arc::new(Self {
-            mask: mask as u32,
-            len: count,
-            entries_ptr,
-            _entries: table,
-        })
+        if let Some(header) = table.first_mut() {
+            header.tid = mask as u32;
+            header.pad = count;
+            header.fn_ptr = 0;
+        }
+        Arc::new(Self { entries: table })
     }
 }
 
@@ -646,23 +682,42 @@ impl CallIc {
             .collect()
     }
 
+    fn reset_locked(&self) {
+        self.mega_ptr.store(0, Ordering::Release);
+        self.pic_ptr.store(0, Ordering::Release);
+        self.pic_count.store(0, Ordering::Release);
+        self.state.store(Self::UNRESOLVED, Ordering::Release);
+    }
+
     /// Resets this call site back to [`Self::UNRESOLVED`] and clears published PIC/megamorphic
     /// table pointers (used after class redefinition or native-method prefix updates).
     pub fn reset(&self) {
-        while self
+        let _lock = CallIcLockGuard::acquire(self);
+        self.reset_locked();
+        // Existing `fn_ptr`, `CallIcPic`, and `CallIcMega` objects remain retained in
+        // `FastIcTable::owners` so any in-flight reader completes safely.
+    }
+}
+
+struct CallIcLockGuard<'a>(&'a CallIc);
+
+impl<'a> CallIcLockGuard<'a> {
+    #[inline]
+    fn acquire(ic: &'a CallIc) -> Self {
+        while ic
             .lock
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             std::hint::spin_loop();
         }
-        self.state.store(Self::UNRESOLVED, Ordering::Release);
-        self.pic_count.store(0, Ordering::Release);
-        self.pic_ptr.store(0, Ordering::Release);
-        self.mega_ptr.store(0, Ordering::Release);
-        // Existing `fn_ptr`, `CallIcPic`, and `CallIcMega` objects remain retained in
-        // `FastIcTable::owners` so any in-flight reader completes safely.
-        self.lock.store(0, Ordering::Release);
+        Self(ic)
+    }
+}
+
+impl Drop for CallIcLockGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock.store(0, Ordering::Release);
     }
 }
 
@@ -875,7 +930,7 @@ impl CallIcPopulateGuard<'_> {
                         }
                     }
                     let mega = CallIcMega::build(&items);
-                    let mega_addr = Arc::as_ptr(&mega) as usize;
+                    let mega_addr = mega.table_addr();
                     self.table.retain_owner(mega);
                     self.ic.mega_ptr.store(mega_addr, Ordering::Release);
                     self.ic.state.store(CallIc::MEGAMORPHIC, Ordering::Release);
@@ -1106,13 +1161,42 @@ impl FastIcTable {
         Vec::new()
     }
 
-    /// Returns `true` if any root-method virtual/interface [`CallIc`] slot has populated PIC entries
-    /// (a strong signal that Tier-2 profile-guided speculative inlining will accelerate this method).
+    /// Returns `true` if root-method call site `bci` has already observed more than 3 concrete
+    /// receiver classes (megamorphic or 4-entry PIC) so Tier-2 should keep fast `CallIc` dispatch
+    /// instead of speculative guarded inlining.
+    #[must_use]
+    pub fn is_call_site_megamorphic_at(&self, bci: u32) -> bool {
+        let Some(locs) = self.call_site_locations.get() else {
+            return false;
+        };
+        for (idx, &(scope_id, site_bci)) in locs.iter().enumerate() {
+            if scope_id == 0
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+            {
+                let st = ic.state_value();
+                return st == CallIc::MEGAMORPHIC;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if this Tier-1 function has populated polymorphic call sites, unfolded
+    /// runtime `FieldIc`/`StaticIc` slots, or `CONSTRUCT_FAST` indy sites that will benefit from
+    /// Tier-2 profile-guided specialization, constant folding, and deeper inlining.
     #[must_use]
     pub fn has_populated_pic_sites(&self) -> bool {
         self.calls
             .iter()
-            .any(|ic| ic.state_value() == CallIc::POLYMORPHIC_FAST && ic.pic_len() <= 2)
+            .any(|ic| ic.state_value() == CallIc::POLYMORPHIC_FAST && ic.pic_len() <= 4)
+            || self
+                .fields
+                .iter()
+                .any(|ic| ic.state.load(Ordering::Acquire) != FieldIc::UNRESOLVED)
+            || self
+                .statics
+                .iter()
+                .any(|ic| ic.state.load(Ordering::Acquire) != StaticIc::UNRESOLVED)
             || self
                 .indys
                 .iter()
@@ -1180,7 +1264,7 @@ impl FastIcTable {
                 .collect()
         };
         let mega = CallIcMega::build(&items);
-        let mega_addr = Arc::as_ptr(&mega) as usize;
+        let mega_addr = mega.table_addr();
         self.retain_owner(mega);
         ic.mega_ptr.store(mega_addr, Ordering::Release);
         true
@@ -1246,47 +1330,203 @@ impl FastIcTable {
         guard.commit(target)
     }
 
-    /// Resets any `DIRECT_FAST`, `POLYMORPHIC_FAST`, or `MEGAMORPHIC` call IC slot pointing at
-    /// `old_fn_ptr` back to `UNRESOLVED` so already-compiled callers transparently re-link to a
-    /// newly promoted Tier-2 function without disturbing `CallIc::INLINED` slots.
+    /// Removes any `DIRECT_FAST`, `POLYMORPHIC_FAST`, or `MEGAMORPHIC` entry pointing at
+    /// `old_fn_ptr` without disturbing unrelated receiver classes cached at polymorphic or
+    /// megamorphic sites (and without disturbing `CallIc::INLINED` slots).
     pub fn invalidate_target_addr(&self, old_fn_ptr: usize) {
+        self.replace_or_invalidate_target_addr(old_fn_ptr, None);
+    }
+
+    /// Patches any `DIRECT_FAST`, `POLYMORPHIC_FAST`, or `MEGAMORPHIC` entry pointing at
+    /// `old_fn_ptr` in place to dispatch directly to `new_fn_ptr` (retaining `new_owner`),
+    /// avoiding IC resets and megamorphic table wipes during Tier-2 promotions.
+    pub fn replace_target_addr(
+        &self,
+        old_fn_ptr: usize,
+        new_fn_ptr: usize,
+        new_owner: &Arc<dyn Any + Send + Sync>,
+    ) {
+        if new_fn_ptr == 0 || new_fn_ptr == old_fn_ptr {
+            return;
+        }
+        self.replace_or_invalidate_target_addr(old_fn_ptr, Some((new_fn_ptr, new_owner)));
+    }
+
+    fn update_megamorphic_locked(
+        &self,
+        ic: &CallIc,
+        old_fn_ptr: usize,
+        replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
+    ) {
+        let ic_addr = std::ptr::from_ref(ic) as usize;
+        let items: Option<Vec<(u32, usize)>> = {
+            let mut guard = self
+                .megamorphic
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut changed = false;
+            if let Some((new_fn_ptr, _)) = replacement {
+                for (&(addr, _), fn_ptr) in guard.iter_mut() {
+                    if addr == ic_addr && *fn_ptr == old_fn_ptr {
+                        *fn_ptr = new_fn_ptr;
+                        changed = true;
+                    }
+                }
+            } else {
+                guard.retain(|&(addr, _), &mut fn_ptr| {
+                    if addr == ic_addr && fn_ptr == old_fn_ptr {
+                        changed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            changed.then(|| {
+                guard
+                    .iter()
+                    .filter_map(|(&(addr, tid), &f)| (addr == ic_addr).then_some((tid, f)))
+                    .collect()
+            })
+        };
+        let Some(items) = items else {
+            return;
+        };
+        if items.is_empty() {
+            ic.reset_locked();
+            return;
+        }
+        if let Some((_, new_owner)) = replacement {
+            self.retain_owner(Arc::clone(new_owner));
+        }
+        let mega = CallIcMega::build(&items);
+        let mega_addr = mega.table_addr();
+        self.retain_owner(mega);
+        ic.mega_ptr.store(mega_addr, Ordering::Release);
+    }
+
+    fn update_polymorphic_locked(
+        &self,
+        ic: &CallIc,
+        old_fn_ptr: usize,
+        replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
+    ) {
+        let cur_pic_addr = ic.pic_ptr.load(Ordering::Acquire);
+        if cur_pic_addr == 0 {
+            return;
+        }
+        let cur_count = (ic.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
+        // SAFETY: `cur_pic_addr` is an immutable `Arc<CallIcPic>` retained in `owners`.
+        let cur_pic = unsafe { &*(cur_pic_addr as *const CallIcPic) };
+        let mut next_pic = CallIcPic::default();
+        let mut next_count = 0usize;
+        let mut changed = false;
+        for (&tid, &f) in cur_pic.tids.iter().zip(cur_pic.fns.iter()).take(cur_count) {
+            if f == old_fn_ptr {
+                changed = true;
+                if let Some((new_fn_ptr, _)) = replacement
+                    && let (Some(t_slot), Some(f_slot)) = (
+                        next_pic.tids.get_mut(next_count),
+                        next_pic.fns.get_mut(next_count),
+                    )
+                {
+                    *t_slot = tid;
+                    *f_slot = new_fn_ptr;
+                    next_count += 1;
+                }
+            } else if let (Some(t_slot), Some(f_slot)) = (
+                next_pic.tids.get_mut(next_count),
+                next_pic.fns.get_mut(next_count),
+            ) {
+                *t_slot = tid;
+                *f_slot = f;
+                next_count += 1;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if next_count == 0 {
+            ic.reset_locked();
+            return;
+        }
+        if let Some((_, new_owner)) = replacement {
+            self.retain_owner(Arc::clone(new_owner));
+        }
+        let arc_pic = Arc::new(next_pic);
+        let next_pic_addr = Arc::as_ptr(&arc_pic) as usize;
+        self.retain_owner(arc_pic);
+        ic.pic_ptr.store(next_pic_addr, Ordering::Release);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "next_count <= PIC_ENTRIES (4) always fits in u32"
+        )]
+        ic.pic_count.store(next_count as u32, Ordering::Release);
+    }
+
+    fn replace_or_invalidate_target_addr(
+        &self,
+        old_fn_ptr: usize,
+        replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
+    ) {
         if old_fn_ptr == 0 {
             return;
         }
+        let has_mega_match = {
+            let guard = self
+                .megamorphic
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            !guard.is_empty() && guard.values().any(|&f| f == old_fn_ptr)
+        };
         for ic in &self.calls {
             let state = ic.state.load(Ordering::Acquire);
             match state {
                 CallIc::DIRECT_FAST => {
-                    if ic.fn_ptr.load(Ordering::Acquire) == old_fn_ptr {
-                        ic.reset();
+                    if ic.fn_ptr.load(Ordering::Acquire) != old_fn_ptr {
+                        continue;
+                    }
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    if ic.state.load(Ordering::Acquire) == CallIc::DIRECT_FAST
+                        && ic.fn_ptr.load(Ordering::Acquire) == old_fn_ptr
+                    {
+                        if let Some((new_fn_ptr, new_owner)) = replacement {
+                            self.retain_owner(Arc::clone(new_owner));
+                            ic.fn_ptr.store(new_fn_ptr, Ordering::Release);
+                        } else {
+                            ic.reset_locked();
+                        }
                     }
                 }
                 CallIc::POLYMORPHIC_FAST => {
                     let pic_addr = ic.pic_ptr.load(Ordering::Acquire);
-                    if pic_addr != 0 {
-                        let count =
-                            (ic.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
-                        // SAFETY: `pic_addr` is an immutable `Arc<CallIcPic>` retained in `owners`.
-                        let pic = unsafe { &*(pic_addr as *const CallIcPic) };
-                        if pic.fns.iter().take(count).any(|&f| f == old_fn_ptr) {
-                            ic.reset();
+                    if pic_addr == 0 {
+                        continue;
+                    }
+                    let count = (ic.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
+                    // SAFETY: `pic_addr` is an immutable `Arc<CallIcPic>` retained in `owners`.
+                    let pic = unsafe { &*(pic_addr as *const CallIcPic) };
+                    if !pic.fns.iter().take(count).any(|&f| f == old_fn_ptr) {
+                        continue;
+                    }
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    match ic.state.load(Ordering::Acquire) {
+                        CallIc::POLYMORPHIC_FAST => {
+                            self.update_polymorphic_locked(ic, old_fn_ptr, replacement);
                         }
+                        CallIc::MEGAMORPHIC => {
+                            self.update_megamorphic_locked(ic, old_fn_ptr, replacement);
+                        }
+                        _ => {}
                     }
                 }
                 CallIc::MEGAMORPHIC => {
-                    let ic_addr = std::ptr::from_ref(ic) as usize;
-                    let has_old = self
-                        .megamorphic
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .iter()
-                        .any(|(&(addr, _), &f)| addr == ic_addr && f == old_fn_ptr);
-                    if has_old {
-                        self.megamorphic
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .retain(|&(addr, _), _| addr != ic_addr);
-                        ic.reset();
+                    if !has_mega_match {
+                        continue;
+                    }
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    if ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC {
+                        self.update_megamorphic_locked(ic, old_fn_ptr, replacement);
                     }
                 }
                 _ => {}

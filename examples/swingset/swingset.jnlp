@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<jnlp spec="6.0+" href="swingset.jnlp" version="1.0">
+  <information>
+    <title>Ristretto SwingSet</title>
+    <vendor>Ristretto Project</vendor>
+    <description kind="short">Clean-room Swing showcase for the Ristretto JVM</description>
+    <offline-allowed/>
+  </information>
+  <resources>
+    <java version="1.8+"/>
+    <property name="ristretto.swingset.mode" value="jnlp"/>
+  </resources>
+  <application-desc main-class="org.ristretto.swingset.RistrettoSwingSet">
+    <argument>--jnlp</argument>
+  </application-desc>
+</jnlp>

@@ -1,13 +1,107 @@
 use crate::sun::java2d::software::{Java2DState, Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
-use ristretto_classloader::{Reference, Value};
+use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, Reference, Value};
 use ristretto_macros::intrinsic_method;
-use ristretto_types::{Parameters, Result, Thread, VM};
+use ristretto_types::{Parameters, Rect, Result, Thread, VM};
 use std::sync::Arc;
+
+fn fill_spans_from_vec(
+    dst_desc: &SurfaceDesc,
+    ctx: &Sg2dDrawContext,
+    spans: &[[i32; 4]],
+) -> Result<()> {
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for &[x0, y0, x1, y1] in spans {
+        min_x = min_x.min(x0);
+        min_y = min_y.min(y0);
+        max_x = max_x.max(x1);
+        max_y = max_y.max(y1);
+    }
+    let dst_w = i32::try_from(dst_desc.width).unwrap_or(i32::MAX);
+    let dst_h = i32::try_from(dst_desc.height).unwrap_or(i32::MAX);
+    let rx0 = min_x.max(0).max(ctx.clip.lox);
+    let ry0 = min_y.max(0).max(ctx.clip.loy);
+    let rx1 = max_x.min(dst_w).min(ctx.clip.hix);
+    let ry1 = max_y.min(dst_h).min(ctx.clip.hiy);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return Ok(());
+    }
+    let dirty = Rect::new(
+        rx0,
+        ry0,
+        (rx1 - rx0).cast_unsigned(),
+        (ry1 - ry0).cast_unsigned(),
+    );
+    dst_desc.with_writer_dirty(Some(dirty), |writer| {
+        for &[x0, y0, x1, y1] in spans {
+            writer.fill_rect_clipped(
+                &ctx.clip,
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                ctx.color_argb,
+                ctx.composite,
+            );
+        }
+    })
+}
+
+pub(crate) fn fill_spans_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        _,
+        BorrowedValue::Object(sg2d_opt),
+        BorrowedValue::Object(dest_opt),
+        BorrowedValue::Int(_pixel),
+        BorrowedValue::Long(p_iterator),
+        BorrowedValue::Object(si_opt),
+    ] = *args
+    else {
+        return Ok(None);
+    };
+    if p_iterator == 0 && si_opt.is_some() {
+        // Custom Java SpanIterator needs async Java callback into nextSpan([I)Z.
+        return Ok(None);
+    }
+    let (Some(sg2d_b), Some(dest_b)) = (sg2d_opt, dest_opt) else {
+        return Ok(Some(BorrowedReturn::Void));
+    };
+    let sg2d = Value::Object(Some(BorrowedObject::to_rooted(sg2d_b)));
+    let dest = Value::Object(Some(BorrowedObject::to_rooted(dest_b)));
+    let vm = thread.vm()?;
+    let Some(dst_desc) = SurfaceDesc::from_surface_data(vm.as_ref(), &dest)? else {
+        return Ok(Some(BorrowedReturn::Void));
+    };
+    let ctx = Sg2dDrawContext::from_sg2d(&sg2d, None)?;
+    if ctx.clip.is_empty() {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    if p_iterator != 0 {
+        let mut spans: Vec<[i32; 4]> = Vec::new();
+        let state = Java2DState::for_vm(vm.as_ref())?;
+        if let Some(st) = state.span_iterators.write().get_mut(&p_iterator) {
+            while let Some(span) = st.next_span() {
+                spans.push(span);
+            }
+        }
+        fill_spans_from_vec(&dst_desc, &ctx, &spans)?;
+    }
+    Ok(Some(BorrowedReturn::Void))
+}
 
 #[intrinsic_method(
     "sun/java2d/loops/FillSpans.FillSpans(Lsun/java2d/SunGraphics2D;Lsun/java2d/SurfaceData;IJLsun/java2d/pipe/SpanIterator;)V",
-    Any
+    Any,
+    fast_sync = fill_spans_fast
 )]
 pub async fn fill_spans<T: Thread + 'static>(
     thread: Arc<T>,
@@ -71,19 +165,7 @@ pub async fn fill_spans<T: Thread + 'static>(
         }
     }
 
-    dst_desc.with_writer(|writer| {
-        for [x0, y0, x1, y1] in spans {
-            writer.fill_rect_clipped(
-                &ctx.clip,
-                x0,
-                y0,
-                x1 - x0,
-                y1 - y0,
-                ctx.color_argb,
-                ctx.composite,
-            );
-        }
-    })?;
+    fill_spans_from_vec(&dst_desc, &ctx, &spans)?;
     Ok(None)
 }
 

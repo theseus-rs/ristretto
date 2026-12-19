@@ -1,8 +1,8 @@
 use crate::sun::font::engine::FontEngine;
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
@@ -34,7 +34,7 @@ pub fn free_native_scaler_context<T: Thread + 'static>(
     free_native_scaler_context_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/NativeStrikeDisposer.freeNativeScalerContext(J)V",
     GreaterThanOrEqual(JAVA_11)

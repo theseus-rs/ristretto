@@ -12,8 +12,8 @@
     "test": "playwright test",
     "test:unit": "node --import tsx --test tests/*.test.ts",
     "test:shell": "node --import tsx scripts/smoke-jshell.mjs",
-    "format": "prettier --write shared playground jshell scripts tests *.ts *.json *.md public/*.html",
-    "format:check": "prettier --check shared playground jshell scripts tests *.ts *.json *.md public/*.html",
+    "format": "prettier --write shared playground jshell desktop scripts tests *.ts *.json *.md public/*.html",
+    "format:check": "prettier --check shared playground jshell desktop scripts tests *.ts *.json *.md public/*.html",
     "test:languages": "node --import tsx scripts/smoke-languages.mjs"
   },
   "dependencies": {

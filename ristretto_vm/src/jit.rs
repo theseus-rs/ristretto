@@ -9,7 +9,7 @@
         target_os = "solaris"
     ))
 ))]
-mod cha;
+pub(crate) mod cha;
 #[cfg(all(
     not(target_family = "wasm"),
     target_endian = "little",
@@ -140,6 +140,7 @@ use inliner::{
 ))]
 use policy::{
     can_redefine_classes, is_daemon_blocking_method, is_jdk_class_name, log_fast_jit_outcome,
+    log_fast_jit_symbol,
 };
 use ristretto_classloader::Class;
 #[cfg(all(
@@ -1232,6 +1233,30 @@ impl Compiler {
         drop(retired);
     }
 
+    /// Queries the VM's CHA registry for a linked class matching `name` and `predicate`.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn find_linked_class(
+        &self,
+        name: &str,
+        predicate: impl Fn(&Class) -> bool,
+    ) -> Option<Arc<Class>> {
+        let cha = self
+            .cha
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cha.find_linked_class(name, predicate)
+    }
+
     /// Queries CHA for a unique concrete `invokevirtual` target across `base` and all linked
     /// subclasses, registering `dependent_method_key` (and `compile_id`) atomically under the CHA lock.
     #[cfg(all(
@@ -1347,6 +1372,27 @@ impl Compiler {
         arr.into_iter().filter(|&tid| tid != 0).collect()
     }
 
+    /// Returns `true` if `(method_ptr, bci)` has already been observed as megamorphic (more than 3
+    /// distinct concrete receiver classes) so Tier-2 avoids speculative guarded inlining.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) fn is_call_site_megamorphic(&self, method_ptr: usize, bci: u32) -> bool {
+        let Some(entry) = self.observed_call_receivers.get(&(method_ptr, bci)) else {
+            return false;
+        };
+        let arr = *entry.value();
+        arr[0] == u32::MAX
+    }
+
     /// Handles a Register-VM deoptimization trap for `method_ptr`, evicting the deoptimized
     /// compiled function, redirecting caller `CallIc`s, and preventing infinite deopt loops.
     #[cfg(all(
@@ -1388,7 +1434,7 @@ impl Compiler {
             self.fast_cache.remove(&method_ptr).map(|(_, v)| v)
         };
         if let Some(old_entry) = removed {
-            self.retire_replaced_entry(&mut retired, method_ptr, old_entry, true);
+            self.retire_replaced_entry(&mut retired, method_ptr, old_entry, true, None);
         }
         drop(retired);
     }
@@ -1488,6 +1534,7 @@ impl Compiler {
         const MAX_TIER2_ATTEMPTS: u8 = 2;
         if self.interpreted
             || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+            || old_fn.tier() >= 2
             || !class.is_linked()
             || can_redefine_classes(vm)
             || !old_fn.ic_table().has_populated_pic_sites()
@@ -1532,7 +1579,7 @@ impl Compiler {
                 return;
             }
             if slot.is_none() {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(64);
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(512);
                 let _ = std::thread::Builder::new()
                     .name("ristretto-jit-t2".to_owned())
                     .stack_size(8 * 1024 * 1024)
@@ -1596,6 +1643,7 @@ impl Compiler {
         method_key: usize,
         prev_entry: FastCacheEntry,
         reset_self_calls: bool,
+        replacement: Option<&Arc<ristretto_jit::fast::FastFunction>>,
     ) {
         let Some(prev_fn) = prev_entry.function else {
             return;
@@ -1604,12 +1652,29 @@ impl Compiler {
         if reset_self_calls {
             prev_fn.ic_table().reset_calls();
         }
-        for (_, _, _, existing) in retired.iter() {
-            existing.ic_table().invalidate_target_addr(old_addr);
-        }
-        for entry in self.fast_cache.iter() {
-            if let Some(func) = &entry.value().function {
-                func.ic_table().invalidate_target_addr(old_addr);
+        if let Some(new_fn) = replacement {
+            let new_addr = new_fn.entry_point_addr();
+            let cloned_fn = Arc::clone(new_fn);
+            let new_owner: Arc<dyn std::any::Any + Send + Sync> = cloned_fn;
+            for (_, _, _, existing) in retired.iter() {
+                existing
+                    .ic_table()
+                    .replace_target_addr(old_addr, new_addr, &new_owner);
+            }
+            for entry in self.fast_cache.iter() {
+                if let Some(func) = &entry.value().function {
+                    func.ic_table()
+                        .replace_target_addr(old_addr, new_addr, &new_owner);
+                }
+            }
+        } else {
+            for (_, _, _, existing) in retired.iter() {
+                existing.ic_table().invalidate_target_addr(old_addr);
+            }
+            for entry in self.fast_cache.iter() {
+                if let Some(func) = &entry.value().function {
+                    func.ic_table().invalidate_target_addr(old_addr);
+                }
             }
         }
         retired.push((
@@ -1634,6 +1699,10 @@ impl Compiler {
             target_os = "solaris"
         ))
     ))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synchronous Tier-2 compilation, publication, and caller IC patching pipeline"
+    )]
     fn compile_tier2_sync(
         &self,
         ctx: InlineContext<'_>,
@@ -1709,6 +1778,13 @@ impl Compiler {
         function
             .ic_table()
             .retain_owner(Arc::new((root_owner, method.clone())));
+        log_fast_jit_symbol(
+            "T2",
+            class,
+            method,
+            function.entry_point_addr(),
+            function.code_bytes(),
+        );
         let tier2_fn = Arc::new(function);
 
         let mut retired = self
@@ -1732,11 +1808,11 @@ impl Compiler {
             FastCacheEntry {
                 declaring_class_ptr: Arc::as_ptr(class) as usize,
                 inlined_class_ptrs,
-                function: Some(tier2_fn),
+                function: Some(Arc::clone(&tier2_fn)),
             },
         );
         if let Some(prev_entry) = prev {
-            self.retire_replaced_entry(&mut retired, key, prev_entry, false);
+            self.retire_replaced_entry(&mut retired, key, prev_entry, false, Some(&tier2_fn));
         }
         drop(retired);
     }
@@ -2194,6 +2270,13 @@ impl Compiler {
                     Ok(function.code_bytes()),
                     started.elapsed(),
                 );
+                log_fast_jit_symbol(
+                    "T1",
+                    class,
+                    method,
+                    function.entry_point_addr(),
+                    function.code_bytes(),
+                );
                 log_fast_jit_outcome(class, method, None);
                 (Some(Arc::new(function)), inlined_ptrs)
             }
@@ -2292,10 +2375,18 @@ impl Compiler {
             ristretto_jit::fast::FastValueKind::Void,
             crate::fast_jit::field_type_to_fast_kind,
         );
+        let cname = class.name();
+        let mname = method.name();
+        let may_touch_monitors = cname == "java/lang/Object"
+            || (cname == "java/lang/Thread" && mname == "holdsLock")
+            || matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
+            || cname.starts_with("java/lang/management/")
+            || cname.starts_with("sun/management/");
         let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
             intrinsic,
             arg_kinds: arg_kinds.clone().into_boxed_slice(),
             ret_type,
+            may_touch_monitors,
         });
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();

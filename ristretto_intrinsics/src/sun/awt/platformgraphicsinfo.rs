@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::sun::awt::display_state::AwtDisplayState;
 #[cfg(target_os = "macos")]
 use ristretto_classfile::JAVA_17;
 #[cfg(target_os = "windows")]
@@ -23,19 +25,21 @@ use std::sync::Arc;
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn is_in_aqua_session<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(AwtDisplayState::is_headful(vm.as_ref()))))
 }
 
 #[cfg(target_os = "windows")]
 #[intrinsic_method("sun/awt/PlatformGraphicsInfo.hasDisplays0()Z", Equal(JAVA_25))]
 pub fn has_displays0<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Ok(Some(Value::from(false)))
+    let vm = thread.vm()?;
+    Ok(Some(Value::from(AwtDisplayState::is_headful(vm.as_ref()))))
 }
 
 #[cfg(all(

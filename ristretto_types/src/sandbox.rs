@@ -1,0 +1,458 @@
+//! VM-enforced sandbox policy for Applets and JNLP applications across all JDK versions
+//! (including JDK 24/25 where `java.lang.SecurityManager` was permanently disabled by JEP 486).
+
+use crate::{JavaError, Result};
+use ristretto_gc::sync::RwLock;
+use std::path::{Path, PathBuf};
+
+/// Security execution mode for a Ristretto VM instance.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum SandboxMode {
+    /// Standard unrestricted JVM execution (default for CLI `java` and embedded VMs).
+    #[default]
+    Unrestricted,
+    /// Sandboxed execution for untrusted Applets and JNLP applications without
+    /// `<all-permissions/>`.
+    Sandboxed,
+    /// Trusted execution for signed Applets / JNLP applications with verified
+    /// `<all-permissions/>` or explicit user approval.
+    Trusted,
+}
+
+/// Safe system properties readable by sandboxed Applets and JNLP applications per the Java
+/// Applet & JNLP security specifications.
+const SANDBOX_READABLE_PROPERTIES: &[&str] = &[
+    "java.version",
+    "java.vendor",
+    "java.vendor.url",
+    "java.class.version",
+    "os.name",
+    "os.version",
+    "os.arch",
+    "file.separator",
+    "path.separator",
+    "line.separator",
+    "java.specification.version",
+    "java.specification.vendor",
+    "java.specification.name",
+    "java.vm.specification.version",
+    "java.vm.specification.vendor",
+    "java.vm.specification.name",
+    "java.vm.version",
+    "java.vm.vendor",
+    "java.vm.name",
+    "java.awt.headless",
+    "awt.toolkit",
+    "swing.defaultlaf",
+    "file.encoding",
+    "user.language",
+    "user.country",
+    "user.timezone",
+];
+
+/// VM-level sandbox policy enforced directly at the intrinsic boundary.
+///
+/// Unlike `java.lang.SecurityManager` (removed in JDK 24/25 by JEP 486), this policy enforces
+/// filesystem, network, process-execution, native-library, clipboard, `Robot`, property, and
+/// `System.exit` restrictions uniformly on JDK 8, 11, 17, 21, and 25.
+#[derive(Debug)]
+#[expect(clippy::struct_excessive_bools)]
+pub struct SandboxPolicy {
+    mode: SandboxMode,
+    codebase_host: Option<String>,
+    codebase_port: Option<u16>,
+    allowed_read_paths: RwLock<Vec<PathBuf>>,
+    allowed_write_paths: RwLock<Vec<PathBuf>>,
+    allow_exit: bool,
+    allow_exec: bool,
+    allow_native_load: bool,
+    allow_clipboard: bool,
+    allow_robot: bool,
+    allow_print: bool,
+}
+
+impl Default for SandboxPolicy {
+    fn default() -> Self {
+        Self::unrestricted()
+    }
+}
+
+impl SandboxPolicy {
+    /// Creates an unrestricted policy (all operations permitted).
+    #[must_use]
+    pub fn unrestricted() -> Self {
+        Self {
+            mode: SandboxMode::Unrestricted,
+            codebase_host: None,
+            codebase_port: None,
+            allowed_read_paths: RwLock::new(Vec::new()),
+            allowed_write_paths: RwLock::new(Vec::new()),
+            allow_exit: true,
+            allow_exec: true,
+            allow_native_load: true,
+            allow_clipboard: true,
+            allow_robot: true,
+            allow_print: true,
+        }
+    }
+
+    /// Creates a strict sandbox policy suitable for untrusted Applets and JNLP applications.
+    #[must_use]
+    pub fn sandboxed(codebase_host: Option<String>, codebase_port: Option<u16>) -> Self {
+        Self {
+            mode: SandboxMode::Sandboxed,
+            codebase_host,
+            codebase_port,
+            allowed_read_paths: RwLock::new(Vec::new()),
+            allowed_write_paths: RwLock::new(Vec::new()),
+            allow_exit: false,
+            allow_exec: false,
+            allow_native_load: false,
+            allow_clipboard: false,
+            allow_robot: false,
+            allow_print: true,
+        }
+    }
+
+    /// Creates a trusted policy for verified signed Applets / JNLP `<all-permissions/>` apps.
+    #[must_use]
+    pub fn trusted(allow_exit: bool) -> Self {
+        Self {
+            mode: SandboxMode::Trusted,
+            codebase_host: None,
+            codebase_port: None,
+            allowed_read_paths: RwLock::new(Vec::new()),
+            allowed_write_paths: RwLock::new(Vec::new()),
+            allow_exit,
+            allow_exec: true,
+            allow_native_load: true,
+            allow_clipboard: true,
+            allow_robot: true,
+            allow_print: true,
+        }
+    }
+
+    /// Returns the active [`SandboxMode`].
+    #[must_use]
+    pub const fn mode(&self) -> SandboxMode {
+        self.mode
+    }
+
+    /// Returns `true` when strict sandbox restrictions are active.
+    #[must_use]
+    pub const fn is_sandboxed(&self) -> bool {
+        matches!(self.mode, SandboxMode::Sandboxed)
+    }
+
+    /// Grants read access to a specific file or directory (e.g., JDK home, cache, or user-picked
+    /// file via `FileOpenService`).
+    pub fn allow_read_path(&self, path: impl Into<PathBuf>) {
+        self.allowed_read_paths.write().push(path.into());
+    }
+
+    /// Grants read and write access to a specific file or directory (e.g., user-picked file via
+    /// `FileSaveService` or app-scoped `PersistenceService` directory).
+    pub fn allow_write_path(&self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        self.allowed_read_paths.write().push(path.clone());
+        self.allowed_write_paths.write().push(path);
+    }
+
+    /// Checks whether reading `path` is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_file_read(&self, path: &Path) -> Result<()> {
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        let normalized = normalize_path(path);
+        if normalized == Path::new("/dev/urandom") || normalized == Path::new("/dev/random") {
+            return Ok(());
+        }
+        if path_is_allowed(path, &self.allowed_read_paths.read()) {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException(format!(
+            "Sandbox denied file read access: {}",
+            path.display()
+        ))
+        .into())
+    }
+
+    /// Checks whether writing to `path` is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_file_write(&self, path: &Path) -> Result<()> {
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        if path_is_allowed(path, &self.allowed_write_paths.read()) {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException(format!(
+            "Sandbox denied file write access: {}",
+            path.display()
+        ))
+        .into())
+    }
+
+    /// Checks whether deleting `path` is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_file_delete(&self, path: &Path) -> Result<()> {
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        if path_is_allowed(path, &self.allowed_write_paths.read()) {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException(format!(
+            "Sandbox denied file delete access: {}",
+            path.display()
+        ))
+        .into())
+    }
+
+    /// Checks whether connecting to `(host, port)` is permitted (only codebase origin in sandbox).
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_network_connect(&self, host: &str, port: u16) -> Result<()> {
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        if let Some(allowed_host) = &self.codebase_host {
+            let host_matches = host.eq_ignore_ascii_case(allowed_host);
+            let port_matches = self.codebase_port.is_none_or(|p| p == port);
+            if host_matches && port_matches {
+                return Ok(());
+            }
+        }
+        Err(JavaError::SecurityException(format!(
+            "Sandbox denied network connection to {host}:{port}"
+        ))
+        .into())
+    }
+
+    /// Checks whether binding/listening on a local network port is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_network_listen(&self, port: u16) -> Result<()> {
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException(format!("Sandbox denied listening on port {port}")).into())
+    }
+
+    /// Checks whether spawning an external OS subprocess is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_exec(&self, command: &str) -> Result<()> {
+        if self.allow_exec {
+            return Ok(());
+        }
+        Err(
+            JavaError::SecurityException(format!("Sandbox denied subprocess execution: {command}"))
+                .into(),
+        )
+    }
+
+    /// Checks whether loading a native JNI library is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_native_library(&self, library: &str) -> Result<()> {
+        if self.allow_native_load {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException(format!(
+            "Sandbox denied loading native library: {library}"
+        ))
+        .into())
+    }
+
+    /// Checks whether calling `System.exit` / `Runtime.halt` is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_exit(&self, status: i32) -> Result<()> {
+        if self.allow_exit {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException(format!("Sandbox denied System.exit({status})")).into())
+    }
+
+    /// Checks whether reading a system property is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_property_read(&self, key: &str) -> Result<()> {
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        if SANDBOX_READABLE_PROPERTIES.contains(&key)
+            || key.starts_with("jnlp.")
+            || key.starts_with("javaws.")
+        {
+            return Ok(());
+        }
+        Err(
+            JavaError::SecurityException(format!("Sandbox denied reading system property '{key}'"))
+                .into(),
+        )
+    }
+
+    /// Checks whether mutating a system property is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_property_write(&self, key: &str) -> Result<()> {
+        if !self.is_sandboxed() {
+            return Ok(());
+        }
+        if key.starts_with("jnlp.") {
+            return Ok(());
+        }
+        Err(
+            JavaError::SecurityException(format!("Sandbox denied writing system property '{key}'"))
+                .into(),
+        )
+    }
+
+    /// Checks whether raw AWT `Robot` input/capture is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_robot(&self) -> Result<()> {
+        if self.allow_robot {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException("Sandbox denied java.awt.Robot access".to_string()).into())
+    }
+
+    /// Checks whether direct AWT system clipboard access is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_clipboard(&self) -> Result<()> {
+        if self.allow_clipboard {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException(
+            "Sandbox denied direct system clipboard access".to_string(),
+        )
+        .into())
+    }
+
+    /// Checks whether printing is permitted.
+    ///
+    /// # Errors
+    /// Returns [`JavaError::SecurityException`] if denied by the sandbox.
+    pub fn check_print(&self) -> Result<()> {
+        if self.allow_print {
+            return Ok(());
+        }
+        Err(JavaError::SecurityException("Sandbox denied print access".to_string()).into())
+    }
+}
+
+fn path_is_allowed(candidate: &Path, allowed: &[PathBuf]) -> bool {
+    let normalized = normalize_path(candidate);
+    allowed.iter().any(|root| {
+        let normalized_root = normalize_path(root);
+        normalized == normalized_root || normalized.starts_with(&normalized_root)
+    })
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unrestricted_allows_all() {
+        let policy = SandboxPolicy::unrestricted();
+        assert!(!policy.is_sandboxed());
+        assert!(policy.check_file_read(Path::new("/etc/passwd")).is_ok());
+        assert!(policy.check_file_write(Path::new("/tmp/a")).is_ok());
+        assert!(policy.check_network_connect("example.com", 443).is_ok());
+        assert!(policy.check_exec("sh").is_ok());
+        assert!(policy.check_native_library("foo").is_ok());
+        assert!(policy.check_exit(0).is_ok());
+        assert!(policy.check_robot().is_ok());
+        assert!(policy.check_clipboard().is_ok());
+    }
+
+    #[test]
+    fn test_sandboxed_restricts_and_grants() {
+        let policy = SandboxPolicy::sandboxed(Some("example.com".to_string()), Some(443));
+        assert!(policy.is_sandboxed());
+        assert!(policy.check_file_read(Path::new("/etc/passwd")).is_err());
+        assert!(policy.check_file_read(Path::new("/dev/urandom")).is_ok());
+        assert!(
+            policy
+                .check_file_read(Path::new("/dev/../etc/passwd"))
+                .is_err()
+        );
+        policy.allow_read_path("/opt/jdk");
+        assert!(
+            policy
+                .check_file_read(Path::new("/opt/jdk/lib/modules"))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_file_read(Path::new("/opt/jdk/../etc/passwd"))
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_file_write(Path::new("/opt/jdk/lib/modules"))
+                .is_err()
+        );
+
+        policy.allow_write_path("/tmp/jnlp-persist");
+        assert!(
+            policy
+                .check_file_write(Path::new("/tmp/jnlp-persist/data"))
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_file_delete(Path::new("/tmp/jnlp-persist/data"))
+                .is_ok()
+        );
+
+        assert!(policy.check_network_connect("example.com", 443).is_ok());
+        assert!(policy.check_network_connect("example.com", 80).is_err());
+        assert!(policy.check_network_connect("evil.com", 443).is_err());
+        assert!(policy.check_network_listen(8080).is_err());
+        assert!(policy.check_exec("ls").is_err());
+        assert!(policy.check_native_library("libc.so").is_err());
+        assert!(policy.check_exit(1).is_err());
+        assert!(policy.check_property_read("java.version").is_ok());
+        assert!(policy.check_property_read("jnlp.custom").is_ok());
+        assert!(policy.check_property_read("user.home").is_err());
+        assert!(policy.check_robot().is_err());
+        assert!(policy.check_clipboard().is_err());
+    }
+}

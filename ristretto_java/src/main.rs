@@ -39,18 +39,28 @@ use tracing::debug;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<()> {
-    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    #[cfg(all(not(target_family = "wasm"), feature = "gui"))]
     {
-        // musl reports only the currently mapped part of the initial thread's stack.
-        // A spawned thread has known bounds for the VM's native stack checks.
-        std::thread::Builder::new()
-            .name("main".to_owned())
-            .spawn(launch)?
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        // Lazily runs the OS native event loop on the main thread if (and only if) the JVM opens
+        // a headful AWT/Swing window; CLI programs incur zero GUI initialization overhead.
+        // Also gives Linux musl a worker thread with well-defined stack bounds.
+        ristretto_vm::run_with_gui(|backend| launch(Some(backend)))
     }
-    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
-    launch()
+    #[cfg(not(all(not(target_family = "wasm"), feature = "gui")))]
+    {
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        {
+            // musl reports only the currently mapped part of the initial thread's stack.
+            // A spawned thread has known bounds for the VM's native stack checks.
+            std::thread::Builder::new()
+                .name("main".to_owned())
+                .spawn(|| launch(None))?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+        launch(None)
+    }
 }
 
 #[cfg(any(
@@ -65,13 +75,13 @@ fn main() -> Result<()> {
     clippy::exit,
     reason = "CLI launcher terminates with the JVM exit code"
 )]
-async fn launch() -> Result<()> {
+async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Result<()> {
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
     logging::initialize()?;
     startup_trace!("[cli] initialization");
     let mut vm_holder = None;
-    match common_main(cli, &mut vm_holder).await {
+    match common_main_with_display(cli, &mut vm_holder, display_backend).await {
         Ok(()) => {}
         Err(Error::Exit(code)) => {
             let _ = std::io::stdout().flush();
@@ -95,14 +105,14 @@ async fn launch() -> Result<()> {
     clippy::exit,
     reason = "CLI launcher terminates with the JVM exit code"
 )]
-async fn launch() -> Result<()> {
+async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Result<()> {
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
     startup_trace!("[cli] argument parse");
     logging::initialize()?;
     startup_trace!("[cli] logging initialize");
     let mut vm_holder = None;
-    match common_main(cli, &mut vm_holder).await {
+    match common_main_with_display(cli, &mut vm_holder, display_backend).await {
         Ok(()) => {}
         Err(Error::Exit(code)) => {
             let _ = std::io::stdout().flush();
@@ -159,7 +169,16 @@ fn configure_memory_and_gc(
     configuration_builder.garbage_collector(garbage_collector)
 }
 
-async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Result<()> {
+#[cfg(test)]
+async fn common_main(cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Result<()> {
+    common_main_with_display(cli, vm_holder, None).await
+}
+
+async fn common_main_with_display(
+    mut cli: Arguments,
+    vm_holder: &mut Option<Arc<VM>>,
+    display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>,
+) -> Result<()> {
     if cli.help {
         Arguments::command().print_help()?;
         return Ok(());
@@ -183,6 +202,9 @@ async fn common_main(mut cli: Arguments, vm_holder: &mut Option<Arc<VM>>) -> Res
 
     debug!("ristretto/{VERSION}/{OS}/{ARCH}");
     let mut configuration_builder = ConfigurationBuilder::new();
+    if let Some(backend) = display_backend {
+        configuration_builder = configuration_builder.display_backend(backend);
+    }
     if let Some(class_path) = &cli.classpath {
         configuration_builder = configuration_builder.class_path(launcher_class_path(class_path));
     }
