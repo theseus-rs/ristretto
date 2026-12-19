@@ -1808,7 +1808,7 @@ async fn java8_socket_operations_report_sctp_unavailable() -> Result<()> {
             IntrinsicMethod::Async(call) => call(thread.clone(), parameters).await,
         };
         assert!(
-            matches!(result, Err(Error::JavaError(JavaError::UnsupportedOperationException(ref message))) if message.contains("SCTP")),
+            matches!(&result, Err(Error::JavaError(JavaError::UnsupportedOperationException(message))) if message.contains("SCTP")),
             "{name}: {result:?}"
         );
         checked.push(name);
