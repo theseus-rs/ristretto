@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `ristretto_java` - [0.37.1](https://github.com/theseus-rs/ristretto/compare/v0.37.0...v0.37.1) - 2026-12-19
+
+### Other
+- *(release)* fix v0.37.0 crate metadata, site docs, and advisory ignores
+
 ## `ristretto_java` - [0.37.0](https://github.com/theseus-rs/ristretto/compare/v0.36.0...v0.37.0) - 2026-12-18
 
 ### Added
