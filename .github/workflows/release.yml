@@ -321,7 +321,6 @@ jobs:
     runs-on: "ubuntu-latest"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      PLAN: ${{ needs.plan.outputs.val }}
       GITHUB_USER: "axo bot"
       GITHUB_EMAIL: "admin+bot@axo.dev"
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
@@ -331,13 +330,18 @@ jobs:
           persist-credentials: true
           repository: "theseus-rs/homebrew-tap"
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      # Download the plan manifest to a file instead of passing it via env (large plans exceed ARG_MAX/MAX_ARG_STRLEN).
+      - name: Fetch plan manifest
+        uses: actions/download-artifact@v8
+        with:
+          name: artifacts-plan-dist-manifest
+          path: ${{ runner.temp }}/plan-manifest
       # So we have access to the formula
       - name: Fetch homebrew formulae
         uses: actions/download-artifact@v8
         with:
-          pattern: artifacts-*
+          name: artifacts-build-global
           path: Formula/
-          merge-multiple: true
       # This is extra complex because you can make your Formula name not match your app name
       # so we need to find releases with a *.rb file, and publish with that filename.
       - name: Commit formula files
@@ -360,7 +364,7 @@ jobs:
             if ! git diff --cached --quiet -- "Formula/${filename}"; then
               git commit -m "${name} ${version}"
             fi
-          done < <(echo "$PLAN" | jq --compact-output '.releases[] | select([.artifacts[] | endswith(".rb")] | any)')
+          done < <(jq --compact-output '.releases[] | select([.artifacts[] | endswith(".rb")] | any)' "${{ runner.temp }}/plan-manifest/plan-dist-manifest.json")
           git push
 
   announce:

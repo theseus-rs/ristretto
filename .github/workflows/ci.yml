@@ -79,6 +79,8 @@ jobs:
     name: Release builds
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: [ checks ]
+    permissions:
+      contents: write
     uses: ./.github/workflows/release-post-announce.yml
     with:
       dry_run: true

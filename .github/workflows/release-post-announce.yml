@@ -1,5 +1,8 @@
 name: Publish
 
+permissions:
+  contents: write
+
 on:
   workflow_call:
     inputs:
@@ -8,6 +11,21 @@ on:
         required: false
         type: string
       dry_run:
+        default: false
+        required: false
+        type: boolean
+      release_tag:
+        default: ""
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published release tag to build and upload cross-platform java archives for (for example, v0.37.0)
+        required: true
+        type: string
+      dry_run:
+        description: Build archives without uploading to GitHub Releases
         default: false
         required: false
         type: boolean
@@ -96,6 +114,8 @@ jobs:
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_tag }}
 
       - name: Install Rust
         if: ${{ !matrix.cross && !matrix.build_std }}
@@ -165,6 +185,7 @@ jobs:
           locked: true
           no-default-features: ${{ env.JAVA_NO_DEFAULT_FEATURES }}
           package: ristretto_java
+          ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || '' }}
           tar: all
           target: ${{ matrix.target }}
           zip: windows
@@ -179,6 +200,7 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           RUSTFLAGS: ${{ matrix.rustflags }}
           TARGET: ${{ matrix.target }}
         run: |
@@ -195,13 +217,17 @@ jobs:
           sha256sum "${archive}.tar.gz" > "${archive}.sha256"
 
           if [[ "${DRY_RUN}" != "true" ]]; then
-            case "${GITHUB_REF}" in
-              refs/tags/*) tag="${GITHUB_REF#refs/tags/}" ;;
-              *)
-                echo "Release ref must be a tag: ${GITHUB_REF}" >&2
-                exit 1
-                ;;
-            esac
+            if [[ -n "${RELEASE_TAG}" ]]; then
+              tag="${RELEASE_TAG}"
+            else
+              case "${GITHUB_REF}" in
+                refs/tags/*) tag="${GITHUB_REF#refs/tags/}" ;;
+                *)
+                  echo "Release ref must be a tag: ${GITHUB_REF}" >&2
+                  exit 1
+                  ;;
+              esac
+            fi
             python3 .github/scripts/upload_release_assets.py \
               --repo "$GITHUB_REPOSITORY" \
               --tag "${tag}" \
