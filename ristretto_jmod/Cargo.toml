@@ -33,7 +33,7 @@ workspace = true
 indexmap = { workspace = true }
 jiff = { workspace = true }
 regex = { workspace = true }
-ristretto_classfile = { path = "../ristretto_classfile", version = "0.36.0" }
+ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 walkdir = { workspace = true }

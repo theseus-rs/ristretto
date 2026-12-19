@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## `ristretto_java` - [0.37.0](https://github.com/theseus-rs/ristretto/compare/v0.36.0...v0.37.0) - 2026-12-18
+
+### Added
+- *(jni)* add full JNI support for Java 8-25 LTS, conformance suite, and examples
+- *(compiler)* add pure-Rust ristretto_compiler crate, playground selector, conformance suite, and full JDK 25 benchmarks
+- *(classfile)* add compute_stack_maps and optimize StackMapTable generation
+- add compute_stack_map API for StackMapTable generation
+- *(classfile)* add Java 28 and Java 29 class file support
+- *(security)* implement full Java SecurityManager support and conformance suite
+- *(classloader)* verify Corretto SHA-256 checksums, update LTS versions, and stream extraction
+- *(lsp)* add pure-Rust ristretto_lsp crate and wire into Java web playground
+- *(gc,jit)* generational heuristics, JIT write-barrier elimination, and fine-grained incremental tracing (P2)
+- *(gc)* Green Tea page marking, SIMD scanning, GEN_MIXED reuse, adaptive pacing, and verification
+- *(gc)* add non-moving old-gen line recycling and Miri/Loom/TSan CI
+- *(fuzz)* expand fuzz targets to standalone tooling crates and harden parsers
+- *(jarsigner)* add ristretto_jarsigner library and jarsigner CLI
+- *(jdeprscan)* add ristretto_jdeprscan library and jdeprscan CLI
+- *(jit)* add polymorphic inline caches, invokedynamic, and synchronized fast paths
+- *(jnativescan)* add ristretto_jnativescan library and jnativescan CLI
+- *(keytool)* add ristretto_keytool library and keytool CLI
+- *(serialver)* add ristretto_serialver library and serialver CLI
+
+### Fixed
+- *(jni)* harden JNI/JVMTI memory safety, spec conformance, CheckJNI, and test coverage
+- wire heap/stack/metaspace flags and resolve runtime bugs
+- *(release)* harden asset uploads against rate limits and fix crate metadata
+- *(verifier,linking)* preserve verification errors, enforce loading constraints, and defer reflection attribute validation
+- *(vm,intrinsics,classfile)* resolve runtime, I/O, reflection, RMI, and lazy classfile xfails
+- restore JDK 25 benchmarks and cross-platform CI
+- *(classloader)* enforce Acquire ordering on flat reference field reads
+- *(ci)* stabilize ARM GC stress, runtime downloads and cross-platform checks
+- *(jmm,gc,jni,jit)* enforce Unsafe/static memory ordering, final freeze fences, SoftReference OOM clearing, jweak phantom semantics, and JIT catch error propagation
+- *(vm)* support custom ClassLoader unloading and JVMS 5.3.4 loader constraints
+- *(jpms)* enforce bytecode module access and populate boot ModuleReferenceImpl
+- resolve P0 memory-safety and soundness issues across GC, native memory, and primitive arrays
+- remove all test ignore.txt files and fix failing compatibility tests
+- stabilize native sound loading and CI tests
+- restore native conformance and concurrent GC checks
+- *(gc)* accurate mutator stall telemetry, stress workloads, and wasm32-wasip3 benchmarks
+- *(types,intrinsics)* use per-handle leases for async file I/O and flush before timestamp updates
+- *(intrinsics)* support standard file descriptors across io and nio intrinsics
+- *(reflect,invoke,io)* fix reflection, MethodHandle, mmap, and I/O conformance issues
+- *(rmi)* register rmi intrinsic library and fix platform classloader fallback
+- *(jit)* shared JITModule arena, GC-detached compilation, CallIc/final-field fixes, and Windows ABI hardening
+- *(ci)* resolve RISC-V dependencies, macOS timeouts and VM benchmark failures
+
+### Other
+- *(startup)* Stage 5 — Native CDS Archive and WASI Wizer Snapshot Entrypoint
+- *(startup,classloader,intrinsics)* Stage 2 lazy loading, static intrinsic registry, and startup benchmarks
+- avoid eager Drop error and value construction in Option combinators
+- *(deps)* remove anyhow and update workspace dependencies
+- *(jit,vm)* Stage 1 borrowed sync-intrinsic ABI and Tier-1 Cranelift optimizations
+- *(jit)* eliminate Phase 1 FFI cliffs with generic sync-intrinsic bridge and add AWFY + SciMark 2.0 suite
+- *(vm)* optimize synchronous interpreter dispatch and frame execution
+- Implement class unloading, weak StringPool, and OOM-safe managed allocation
+- align default Java major version, refresh docs, and remove dead GC artifacts
+- *(jni,ffm)* add ASan/TSan sanitizer workflow and FFI fuzz targets
+- *(vm)* implement Stage 3 pure-Rust register bytecode VM for WASI, -Xint, and Tier-0 profiling
+- *(vm,intrinsics)* split monolithic jit, pkcs11, methodhandle, managed_files, and native_call modules
+- update Cargo.toml dependencies
+- *(jit)* Stage 4 — Tier-2 JIT, CHA, Escape Analysis, Deopt, and OSR
+- *(tools)* document jarsigner, jdeprscan, jnativescan, keytool, and serialver and add conformance suites
+- expand Java 8-25 conformance suite across JVMS, APIs, native C, desktop, and CLI tools
+
 ## `ristretto_java` - [0.36.0](https://github.com/theseus-rs/ristretto/compare/v0.35.0...v0.36.0) - 2026-12-06
 
 ### Added
