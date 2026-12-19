@@ -35,7 +35,6 @@ allow = [
 # Keep ignored IDs synchronized with the `cargo audit` step in `.github/workflows/checks.yml`.
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2024-0384", reason = "Unmaintained instant is a wasm32-non-WASI dependency of fastrand 1.9 (pulled in via wstd -> futures-lite 1.13 for WASI); never compiled into WASI binaries, and no patched fastrand 1.x release is available." },
     { id = "RUSTSEC-2026-0192", reason = "Unmaintained ttf-parser is required by Plotters for interpreter benchmark PNG charts; no patched version is available." },
 ]
 

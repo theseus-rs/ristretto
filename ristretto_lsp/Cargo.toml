@@ -3,6 +3,7 @@ authors.workspace = true
 categories.workspace = true
 description = "A pure-Rust Java Language Server Protocol (LSP 3.17) library and CLI powered by ristretto_compiler."
 edition.workspace = true
+homepage = "https://theseus-rs.github.io/ristretto/ristretto_lsp/"
 keywords = ["java", "lsp", "language-server", "ide", "compiler"]
 license.workspace = true
 name = "ristretto_lsp"

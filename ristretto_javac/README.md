@@ -43,7 +43,7 @@ To depend only on the pure-Rust compiler without compiling or linking `ristretto
 
 ```toml
 [dependencies]
-ristretto_javac = { version = "0.36.0", default-features = false, features = ["ristretto", "tls-rustls-ring"] }
+ristretto_javac = { version = "0.37.0", default-features = false, features = ["ristretto", "tls-rustls-ring"] }
 ```
 
 To depend only on the OpenJDK compiler hosted in `ristretto_vm` without compiling
@@ -51,7 +51,7 @@ To depend only on the OpenJDK compiler hosted in `ristretto_vm` without compilin
 
 ```toml
 [dependencies]
-ristretto_javac = { version = "0.36.0", default-features = false, features = ["openjdk", "tls-rustls-ring"] }
+ristretto_javac = { version = "0.37.0", default-features = false, features = ["openjdk", "tls-rustls-ring"] }
 ```
 
 ## CLI
