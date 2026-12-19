@@ -369,6 +369,13 @@ evidence = ["Test.java#main"]
 expect = "Access from another named module requires readability and the applicable export of the declaring class's package."
 
 [[case]]
+id = "JVMS.5.4.4.PROTECTED"
+spec = ["s5_4_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Protected members are accessible in the same run-time package and to subclasses subject to symbolic target and receiver rules; unrelated classes, sibling symbolic references, and cross-loader same-name packages fail with IllegalAccessError or VerifyError."
+
+[[case]]
 id = "JVMS.5.4.5"
 spec = ["s5_4_5"]
 java = "$all"

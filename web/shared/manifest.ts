@@ -22,6 +22,7 @@ export type RuntimeManifest = {
   files: Record<string, Asset>;
   jdks: Record<string, JdkManifestEntry>;
   languages: Record<ScriptTarget, LanguageManifestEntry>;
+  apps?: Record<string, Asset>;
 };
 
 export function languageArchiveKey(index: number, file: string): string {

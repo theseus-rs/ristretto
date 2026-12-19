@@ -1,19 +1,42 @@
+use crate::sun::awt::display_state::AwtDisplayState;
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_17;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::Equal;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
+use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
+
+async fn display_string_impl<T: Thread + 'static>(thread: Arc<T>) -> Result<Option<Value>> {
+    let display = ":0".to_object(&thread).await?;
+    Ok(Some(display))
+}
+
+fn num_screens_impl<T: Thread + 'static>(thread: &Arc<T>) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let count = AwtDisplayState::backend(vm.as_ref()).map_or(1, |b| b.screens().len().max(1));
+    Ok(Some(Value::Int(i32::try_from(count).unwrap_or(1))))
+}
+
+async fn xinerama_center_point_impl<T: Thread + 'static>(thread: Arc<T>) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let screen = AwtDisplayState::primary_screen(vm.as_ref());
+    let cx = screen.x + screen.width.cast_signed() / 2;
+    let cy = screen.y + screen.height.cast_signed() / 2;
+    let point = thread
+        .object("java/awt/Point", "II", &[Value::Int(cx), Value::Int(cy)])
+        .await?;
+    Ok(Some(point))
+}
 
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.checkShmExt()I",
@@ -23,10 +46,7 @@ pub fn check_shm_ext<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.checkShmExt()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(-1)))
 }
 
 #[intrinsic_method(
@@ -37,24 +57,18 @@ pub fn get_default_screen_num<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.getDefaultScreenNum()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(0)))
 }
 
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.getDisplayString()Ljava/lang/String;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_display_string<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_display_string<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.getDisplayString()Ljava/lang/String;".to_string(),
-    )
-    .into())
+    display_string_impl(thread).await
 }
 
 #[intrinsic_method(
@@ -62,27 +76,21 @@ pub fn get_display_string<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn get_num_screens<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.getNumScreens()I".to_string(),
-    )
-    .into())
+    num_screens_impl(&thread)
 }
 
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.getXineramaCenterPoint()Ljava/awt/Point;",
     LessThanOrEqual(JAVA_8)
 )]
-pub fn get_xinerama_center_point<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_xinerama_center_point<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.getXineramaCenterPoint()Ljava/awt/Point;".to_string(),
-    )
-    .into())
+    xinerama_center_point_impl(thread).await
 }
 
 #[intrinsic_method(
@@ -90,14 +98,13 @@ pub fn get_xinerama_center_point<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn init_display<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _glx_requested = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.initDisplay(Z)V".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let _ = AwtDisplayState::for_vm(vm.as_ref())?;
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11GraphicsEnvironment.initGLX()Z", LessThanOrEqual(JAVA_8))]
@@ -105,10 +112,7 @@ pub fn init_glx<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun.awt.X11GraphicsEnvironment.initGLX()Z".to_string())
-            .into(),
-    )
+    Ok(Some(Value::from(false)))
 }
 
 #[intrinsic_method(
@@ -121,10 +125,7 @@ pub fn init_x_render<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let _ignore_linux_version = parameters.pop_bool()?;
     let _verbose = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.initXRender(ZZ)Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
 #[intrinsic_method(
@@ -135,25 +136,24 @@ pub fn p_running_xinerama<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.awt.X11GraphicsEnvironment.pRunningXinerama()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.initNativeData()V",
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn init_native_data<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let _ = AwtDisplayState::for_vm(vm.as_ref())?;
     Ok(None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.checkShmExt()I",
     GreaterThanOrEqual(JAVA_11)
@@ -162,13 +162,10 @@ pub fn check_shm_ext_linux_ge_v11<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.checkShmExt()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(-1)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.getDefaultScreenNum()I",
     GreaterThanOrEqual(JAVA_11)
@@ -177,74 +174,61 @@ pub fn get_default_screen_num_linux_ge_v11<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.getDefaultScreenNum()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(0)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.getDisplayString()Ljava/lang/String;",
     GreaterThanOrEqual(JAVA_11)
 )]
-pub fn get_display_string_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_display_string_linux_ge_v11<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.getDisplayString()Ljava/lang/String;".to_string(),
-    )
-    .into())
+    display_string_impl(thread).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.getNumScreens()I",
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn get_num_screens_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.getNumScreens()I".to_string(),
-    )
-    .into())
+    num_screens_impl(&thread)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.getXineramaCenterPoint()Ljava/awt/Point;",
     Equal(JAVA_11)
 )]
-pub fn get_xinerama_center_point_linux_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn get_xinerama_center_point_linux_v11<T: Thread + 'static>(
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.getXineramaCenterPoint()Ljava/awt/Point;".to_string(),
-    )
-    .into())
+    xinerama_center_point_impl(thread).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.initDisplay(Z)V",
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn init_display_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _glx_requested = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.initDisplay(Z)V".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let _ = AwtDisplayState::for_vm(vm.as_ref())?;
+    Ok(None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.initGLX()Z",
     GreaterThanOrEqual(JAVA_11)
@@ -253,16 +237,10 @@ pub fn init_glx_linux_ge_v11<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11GraphicsEnvironment.initGLX()Z".to_string())
-            .into(),
-    )
+    Ok(Some(Value::from(false)))
 }
 
-#[cfg(target_os = "linux")]
-pub use init_native_data as init_native_data_linux_ge_v17;
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.initXRender(ZZ)Z",
     GreaterThanOrEqual(JAVA_11)
@@ -273,13 +251,10 @@ pub fn init_xrender_linux_ge_v11<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let _ignore_linux_version = parameters.pop_bool()?;
     let _verbose = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.initXRender(ZZ)Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/awt/X11GraphicsEnvironment.pRunningXinerama()Z",
     GreaterThanOrEqual(JAVA_11)
@@ -288,10 +263,7 @@ pub fn p_running_xinerama_linux_ge_v11<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11GraphicsEnvironment.pRunningXinerama()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
 #[cfg(test)]
@@ -299,215 +271,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_check_shm_ext() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = check_shm_ext(thread, Parameters::default());
+    async fn test_x11_ge_basic() -> Result<()> {
+        let (_vm, thread) = crate::test::java8_thread().await?;
         assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.checkShmExt()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_default_screen_num() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_default_screen_num(thread, Parameters::default());
-        assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.getDefaultScreenNum()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_display_string() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_display_string(thread, Parameters::default());
-        assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.getDisplayString()Ljava/lang/String;",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_num_screens() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_num_screens(thread, Parameters::default());
-        assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.getNumScreens()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_xinerama_center_point() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = get_xinerama_center_point(thread, Parameters::default());
-        assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.getXineramaCenterPoint()Ljava/awt/Point;",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_init_display() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = init_display(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.initDisplay(Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_init_glx() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = init_glx(thread, Parameters::default());
-        assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.initGLX()Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_init_x_render() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = init_x_render(
-            thread,
-            Parameters::new(vec![Value::from(false), Value::from(false)]),
+            get_default_screen_num(thread.clone(), Parameters::default())?,
+            Some(Value::Int(0))
         );
         assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.initXRender(ZZ)Z",
-            result.unwrap_err().to_string()
+            get_num_screens(thread.clone(), Parameters::default())?,
+            Some(Value::Int(1))
         );
-    }
-
-    #[tokio::test]
-    async fn test_p_running_xinerama() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = p_running_xinerama(thread, Parameters::default());
         assert_eq!(
-            "sun.awt.X11GraphicsEnvironment.pRunningXinerama()Z",
-            result.unwrap_err().to_string()
+            init_glx(thread.clone(), Parameters::default())?,
+            Some(Value::from(false))
         );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_native_data() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = init_native_data(thread, Parameters::default())?;
-        assert_eq!(result, None);
+        assert_eq!(
+            get_display_string(thread, Parameters::default())
+                .await?
+                .expect("display")
+                .as_string()?,
+            ":0"
+        );
         Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_check_shm_ext_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = check_shm_ext_linux_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.checkShmExt()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_get_default_screen_num_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_default_screen_num_linux_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.getDefaultScreenNum()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_get_display_string_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_display_string_linux_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.getDisplayString()Ljava/lang/String;",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_get_num_screens_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_num_screens_linux_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.getNumScreens()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_get_xinerama_center_point_linux_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_xinerama_center_point_linux_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.getXineramaCenterPoint()Ljava/awt/Point;",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_display_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_display_linux_ge_v11(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.initDisplay(Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_glx_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_glx_linux_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.initGLX()Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_native_data_linux_ge_v17() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
-        let result = init_native_data_linux_ge_v17(thread, Parameters::default())?;
-        assert_eq!(result, None);
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_xrender_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_xrender_linux_ge_v11(
-            thread,
-            Parameters::new(vec![Value::from(false), Value::from(false)]),
-        );
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.initXRender(ZZ)Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_p_running_xinerama_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = p_running_xinerama_linux_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/X11GraphicsEnvironment.pRunningXinerama()Z",
-            result.unwrap_err().to_string()
-        );
     }
 }

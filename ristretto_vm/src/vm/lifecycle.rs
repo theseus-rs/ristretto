@@ -486,6 +486,26 @@ impl VM {
         Err(crate::Error::Exit(status))
     }
 
+    /// Drives cooperative background Java tasks (such as `AWT-XAWT` and `AWT-EventQueue-0`) for
+    /// `duration` inside this VM's `LocalScheduler`. Required on WASI where spawned Java threads
+    /// only make progress while the VM's `LocalSet` is actively being polled.
+    pub async fn pump_background_tasks(&self, duration: std::time::Duration) {
+        self.local_scheduler
+            .run(async {
+                tokio::time::sleep(duration).await;
+            })
+            .await;
+    }
+
+    /// Indefinitely drives cooperative background Java tasks inside this VM's `LocalScheduler`
+    /// without allocating periodic wake timers. Intended for hosts that bound each turn externally
+    /// (such as the browser GUI `drive_for_status` loop).
+    pub async fn drive_background_tasks(&self) -> ! {
+        loop {
+            self.local_scheduler.run(std::future::pending::<()>()).await;
+        }
+    }
+
     /// Drives cooperative non-daemon tasks to completion, then cancels daemon tasks.
     /// # Errors
     /// Reserved for consistency with native task joining.

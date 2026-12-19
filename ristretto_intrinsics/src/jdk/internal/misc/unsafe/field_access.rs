@@ -6,7 +6,9 @@ use crate::foreign_memory;
 use crate::java::lang::class::get_class_no_init;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThan, GreaterThanOrEqual};
 use ristretto_classfile::{BaseType, FieldAccessFlags, JAVA_11};
-use ristretto_classloader::{FlatReference, FlatReferenceMut, Value};
+use ristretto_classloader::{
+    BorrowedObject, BorrowedReturn, BorrowedValue, FlatReference, FlatReferenceMut, GcObject, Value,
+};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{ArrayIndexOutOfBoundsException, NullPointerException};
@@ -49,7 +51,217 @@ impl MemoryOrder {
     }
 }
 
-#[expect(clippy::too_many_lines)]
+#[inline]
+fn value_to_borrowed_return(value: Value) -> BorrowedReturn {
+    match value {
+        Value::Int(v) => BorrowedReturn::Int(v),
+        Value::Long(v) => BorrowedReturn::Long(v),
+        Value::Float(v) => BorrowedReturn::Float(v),
+        Value::Double(v) => BorrowedReturn::Double(v),
+        Value::Object(Some(obj)) => BorrowedReturn::Object(obj),
+        Value::Object(None) => BorrowedReturn::Null,
+        Value::Unused => BorrowedReturn::Void,
+    }
+}
+
+#[inline]
+fn read_native_memory_borrowed<T: Thread + 'static>(
+    thread: &T,
+    offset_long: i64,
+    base_type: Option<BaseType>,
+    load_ord: Ordering,
+) -> Result<BorrowedReturn> {
+    let Some(base_type) = base_type else {
+        return Err(
+            NullPointerException(Some("getReferenceType: Invalid reference".to_string())).into(),
+        );
+    };
+    let vm = thread.vm()?;
+    let native_mem = vm.native_memory();
+    let value = match base_type {
+        BaseType::Boolean | BaseType::Byte => {
+            foreign_memory::read_i8_ordered(native_mem, offset_long, load_ord)?
+                .map(|v| BorrowedReturn::Int(i32::from(v)))
+        }
+        BaseType::Char => {
+            foreign_memory::read_i16_ordered(native_mem, offset_long, load_ord)?.map(|v| {
+                #[expect(clippy::cast_sign_loss)]
+                BorrowedReturn::Int(i32::from(v as u16))
+            })
+        }
+        BaseType::Short => foreign_memory::read_i16_ordered(native_mem, offset_long, load_ord)?
+            .map(|v| BorrowedReturn::Int(i32::from(v))),
+        BaseType::Int => foreign_memory::read_i32_ordered(native_mem, offset_long, load_ord)?
+            .map(BorrowedReturn::Int),
+        BaseType::Long => foreign_memory::read_i64_ordered(native_mem, offset_long, load_ord)?
+            .map(BorrowedReturn::Long),
+        BaseType::Float => foreign_memory::read_f32_ordered(native_mem, offset_long, load_ord)?
+            .map(BorrowedReturn::Float),
+        BaseType::Double => foreign_memory::read_f64_ordered(native_mem, offset_long, load_ord)?
+            .map(BorrowedReturn::Double),
+    };
+    if let Some(value) = value {
+        return Ok(value);
+    }
+    Ok(match base_type {
+        BaseType::Boolean | BaseType::Byte | BaseType::Char | BaseType::Int | BaseType::Short => {
+            BorrowedReturn::Int(i32::try_from(offset_long)?)
+        }
+        BaseType::Long => BorrowedReturn::Long(offset_long),
+        BaseType::Float => BorrowedReturn::Float(0.0),
+        BaseType::Double => BorrowedReturn::Double(0.0),
+    })
+}
+
+fn read_primitive_array_sync(
+    reference: &GcObject,
+    byte_len: usize,
+    offset: usize,
+    base_type: Option<BaseType>,
+    order: MemoryOrder,
+) -> Result<Value> {
+    let Some(base_type) = base_type else {
+        return Err(InternalError(
+            "getReferenceType: Invalid base type".to_string(),
+        ));
+    };
+    if offset >= byte_len {
+        return Err(ArrayIndexOutOfBoundsException {
+            index: i32::try_from(offset)?,
+            length: byte_len,
+        }
+        .into());
+    }
+    let load_ord = order.load_ordering();
+    let atomic_unaligned = order.atomic_unaligned();
+    let invalid = || InternalError("getReferenceType: Invalid primitive array type".to_string());
+    match base_type {
+        BaseType::Boolean => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<1>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::from(bytes[0] != 0))
+        }
+        BaseType::Byte => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<1>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::Int(i32::from(i8::from_ne_bytes(bytes))))
+        }
+        BaseType::Char => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<2>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::Int(i32::from(u16::from_ne_bytes(bytes))))
+        }
+        BaseType::Short => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<2>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::Int(i32::from(i16::from_ne_bytes(bytes))))
+        }
+        BaseType::Int => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<4>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::Int(i32::from_ne_bytes(bytes)))
+        }
+        BaseType::Float => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<4>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::Float(f32::from_bits(u32::from_ne_bytes(bytes))))
+        }
+        BaseType::Long => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<8>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::Long(i64::from_ne_bytes(bytes)))
+        }
+        BaseType::Double => {
+            let bytes = reference
+                .read_primitive_bytes_ordered::<8>(offset, load_ord, atomic_unaligned)?
+                .ok_or_else(invalid)?;
+            Ok(Value::Double(f64::from_bits(u64::from_ne_bytes(bytes))))
+        }
+    }
+}
+
+fn get_non_static_sync(
+    reference: &GcObject,
+    offset: usize,
+    base_type: Option<BaseType>,
+    order: MemoryOrder,
+) -> Result<Value> {
+    if let Some(byte_len) = reference.primitive_array_byte_len() {
+        return read_primitive_array_sync(reference, byte_len, offset, base_type, order);
+    }
+    let load_ord = order.load_ordering();
+    {
+        let guard = reference.as_reference()?;
+        match &guard {
+            FlatReference::Array(object_array) => {
+                let offset = offset / REFERENCE_SIZE;
+                let Some(value) = object_array.get_ordered(offset, load_ord) else {
+                    return Err(ArrayIndexOutOfBoundsException {
+                        index: i32::try_from(offset)?,
+                        length: object_array.len(),
+                    }
+                    .into());
+                };
+                Ok(value)
+            }
+            FlatReference::Object(object) => {
+                let class = object.class();
+                let value = object
+                    .value_at_slot_ordered(offset, load_ord)
+                    .map_err(|error| {
+                        InternalError(format!(
+                            "Unsafe get field failed for {} offset {offset}: {error}",
+                            class.name()
+                        ))
+                    })?;
+                Ok(read_field_as(value, base_type))
+            }
+            _ => Err(InternalError(
+                "getReferenceType: Invalid primitive array type".to_string(),
+            )),
+        }
+    }
+}
+
+#[inline]
+fn get_reference_type_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+    base_type: Option<BaseType>,
+    order: MemoryOrder,
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        _,
+        BorrowedValue::Object(base_opt),
+        BorrowedValue::Long(offset_long),
+    ] = *args
+    else {
+        return Ok(None);
+    };
+    let Some(base_borrowed) = base_opt else {
+        return Ok(Some(read_native_memory_borrowed(
+            thread.as_ref(),
+            offset_long,
+            base_type,
+            order.load_ordering(),
+        )?));
+    };
+    if offset_long & STATIC_FIELD_OFFSET_MASK != 0 {
+        return Ok(None);
+    }
+    let offset = usize::try_from(offset_long)?;
+    let reference = base_borrowed.to_rooted();
+    let value = get_non_static_sync(&reference, offset, base_type, order)?;
+    Ok(Some(value_to_borrowed_return(value)))
+}
+
 async fn get_reference_type<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -59,54 +271,13 @@ async fn get_reference_type<T: Thread + 'static>(
     let offset_long = parameters.pop_long()?;
     let load_ord = order.load_ordering();
     let Some(reference) = parameters.pop_reference()? else {
-        let Some(base_type) = base_type else {
-            return Err(NullPointerException(Some(
-                "getReferenceType: Invalid reference".to_string(),
-            ))
-            .into());
-        };
-        // Null base object: try to read from native memory first.
-        // Fall back to returning a default value if address is not in any managed allocation.
-        let vm = thread.vm()?;
-        let native_mem = vm.native_memory();
-        let value = match base_type {
-            BaseType::Boolean | BaseType::Byte => {
-                foreign_memory::read_i8_ordered(native_mem, offset_long, load_ord)?
-                    .map(|v| Value::Int(i32::from(v)))
-            }
-            BaseType::Char => foreign_memory::read_i16_ordered(native_mem, offset_long, load_ord)?
-                .map(|v| {
-                    #[expect(clippy::cast_sign_loss)]
-                    Value::Int(i32::from(v as u16))
-                }),
-            BaseType::Short => foreign_memory::read_i16_ordered(native_mem, offset_long, load_ord)?
-                .map(|v| Value::Int(i32::from(v))),
-            BaseType::Int => {
-                foreign_memory::read_i32_ordered(native_mem, offset_long, load_ord)?.map(Value::Int)
-            }
-            BaseType::Long => foreign_memory::read_i64_ordered(native_mem, offset_long, load_ord)?
-                .map(Value::Long),
-            BaseType::Float => foreign_memory::read_f32_ordered(native_mem, offset_long, load_ord)?
-                .map(Value::Float),
-            BaseType::Double => {
-                foreign_memory::read_f64_ordered(native_mem, offset_long, load_ord)?
-                    .map(Value::Double)
-            }
-        };
-        if let Some(value) = value {
-            return Ok(Some(value));
-        }
-        // Address not in native memory; return the offset as value
-        // (backward-compatible behavior for JDK internal calls)
-        let value = match base_type {
-            BaseType::Boolean
-            | BaseType::Byte
-            | BaseType::Char
-            | BaseType::Int
-            | BaseType::Short => Value::Int(i32::try_from(offset_long)?),
-            BaseType::Long => Value::Long(offset_long),
-            BaseType::Float => Value::Float(0.0),
-            BaseType::Double => Value::Double(0.0),
+        let ret = read_native_memory_borrowed(thread.as_ref(), offset_long, base_type, load_ord)?;
+        let value = match ret {
+            BorrowedReturn::Int(v) => Value::Int(v),
+            BorrowedReturn::Long(v) => Value::Long(v),
+            BorrowedReturn::Float(v) => Value::Float(v),
+            BorrowedReturn::Double(v) => Value::Double(v),
+            _ => Value::Int(0),
         };
         return Ok(Some(value));
     };
@@ -127,196 +298,23 @@ async fn get_reference_type<T: Thread + 'static>(
             storage.load_ordered(field_ord)?,
             base_type,
         )))
-    } else if let Some(byte_len) = reference.primitive_array_byte_len() {
-        let Some(base_type) = base_type else {
-            return Err(InternalError(
-                "getReferenceType: Invalid base type".to_string(),
-            ));
-        };
-        if offset >= byte_len {
-            return Err(ArrayIndexOutOfBoundsException {
-                index: i32::try_from(offset)?,
-                length: byte_len,
-            }
-            .into());
-        }
-        let atomic_unaligned = order.atomic_unaligned();
-        let value = match base_type {
-            BaseType::Boolean => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<1>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::from(bytes[0] != 0)
-            }
-            BaseType::Byte => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<1>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::Int(i32::from(i8::from_ne_bytes(bytes)))
-            }
-            BaseType::Char => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<2>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::Int(i32::from(u16::from_ne_bytes(bytes)))
-            }
-            BaseType::Short => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<2>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::Int(i32::from(i16::from_ne_bytes(bytes)))
-            }
-            BaseType::Int => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<4>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::Int(i32::from_ne_bytes(bytes))
-            }
-            BaseType::Float => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<4>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::Float(f32::from_bits(u32::from_ne_bytes(bytes)))
-            }
-            BaseType::Long => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<8>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::Long(i64::from_ne_bytes(bytes))
-            }
-            BaseType::Double => {
-                let bytes = reference
-                    .read_primitive_bytes_ordered::<8>(offset, load_ord, atomic_unaligned)?
-                    .ok_or_else(|| {
-                        InternalError("getReferenceType: Invalid primitive array type".to_string())
-                    })?;
-                Value::Double(f64::from_bits(u64::from_ne_bytes(bytes)))
-            }
-        };
-        Ok(Some(value))
     } else {
-        let guard = reference.as_reference()?;
-        match &guard {
-            FlatReference::Array(object_array) => {
-                let offset = offset / REFERENCE_SIZE;
-                let Some(value) = object_array.get_ordered(offset, load_ord) else {
-                    return Err(ArrayIndexOutOfBoundsException {
-                        index: i32::try_from(offset)?,
-                        length: object_array.len(),
-                    }
-                    .into());
-                };
-                Ok(Some(value))
-            }
-            FlatReference::Object(object) => {
-                let class = object.class();
-                let value = object
-                    .value_at_slot_ordered(offset, load_ord)
-                    .map_err(|error| {
-                        InternalError(format!(
-                            "Unsafe get field failed for {} offset {offset}: {error}",
-                            class.name()
-                        ))
-                    })?;
-                Ok(Some(read_field_as(value, base_type)))
-            }
-            _ => Err(InternalError(
-                "getReferenceType: Invalid primitive array type".to_string(),
-            )),
-        }
+        Ok(Some(get_non_static_sync(
+            &reference, offset, base_type, order,
+        )?))
     }
 }
 
 #[expect(clippy::too_many_lines)]
-async fn put_reference_type<T: Thread + 'static>(
-    thread: Arc<T>,
-    mut parameters: Parameters,
+fn put_non_static_sync(
+    reference: &GcObject,
+    offset: usize,
     base_type: Option<BaseType>,
+    value: Value,
     order: MemoryOrder,
-) -> Result<Option<Value>> {
-    let value = parameters.pop()?;
-    // validate the value type
-    match (&base_type, &value) {
-        (
-            Some(
-                BaseType::Boolean
-                | BaseType::Byte
-                | BaseType::Char
-                | BaseType::Int
-                | BaseType::Short,
-            ),
-            Value::Int(_),
-        )
-        | (Some(BaseType::Long), Value::Long(_))
-        | (Some(BaseType::Float), Value::Float(_))
-        | (Some(BaseType::Double), Value::Double(_))
-        | (None, Value::Object(_)) => {}
-        _ => {
-            return Err(InternalError(
-                "putReferenceType: Invalid value type".to_string(),
-            ));
-        }
-    }
-    let offset_long = parameters.pop_long()?;
+) -> Result<()> {
     let store_ord = order.store_ordering();
-    let Some(reference) = parameters.pop_reference()? else {
-        // Null base object indicates native memory operation
-        let vm = thread.vm()?;
-        let native_mem = vm.native_memory();
-        #[expect(clippy::cast_possible_truncation)]
-        match (base_type, &value) {
-            (Some(BaseType::Byte | BaseType::Boolean), Value::Int(v)) => {
-                foreign_memory::write_i8_ordered(native_mem, offset_long, *v as i8, store_ord)?;
-            }
-            (Some(BaseType::Short | BaseType::Char), Value::Int(v)) => {
-                foreign_memory::write_i16_ordered(native_mem, offset_long, *v as i16, store_ord)?;
-            }
-            (Some(BaseType::Int), Value::Int(v)) => {
-                foreign_memory::write_i32_ordered(native_mem, offset_long, *v, store_ord)?;
-            }
-            (Some(BaseType::Long), Value::Long(v)) => {
-                foreign_memory::write_i64_ordered(native_mem, offset_long, *v, store_ord)?;
-            }
-            (Some(BaseType::Float), Value::Float(v)) => {
-                foreign_memory::write_f32_ordered(native_mem, offset_long, *v, store_ord)?;
-            }
-            (Some(BaseType::Double), Value::Double(v)) => {
-                foreign_memory::write_f64_ordered(native_mem, offset_long, *v, store_ord)?;
-            }
-            _ => {}
-        }
-        return Ok(None);
-    };
-
-    let is_static = offset_long & STATIC_FIELD_OFFSET_MASK != 0;
-    let offset = usize::try_from(offset_long & !STATIC_FIELD_OFFSET_MASK)?;
-
-    if is_static {
-        let mirror = Value::Object(Some(reference.clone()));
-        let class = get_class_no_init(&*thread, &mirror).await?;
-        let (field, storage) = class.static_field_value(offset)?;
-        let value = checked_field_word(&field, value)?;
-        let field_ord = if field.access_flags().contains(FieldAccessFlags::VOLATILE) {
-            Ordering::SeqCst
-        } else {
-            store_ord
-        };
-        storage.store_ordered(value, field_ord)?;
-    } else if let Some(byte_len) = reference.primitive_array_byte_len() {
+    if let Some(byte_len) = reference.primitive_array_byte_len() {
         let check_bounds = |width: usize| -> Result<()> {
             if offset.checked_add(width).is_none_or(|end| end > byte_len) {
                 return Err(ArrayIndexOutOfBoundsException {
@@ -437,13 +435,275 @@ async fn put_reference_type<T: Thread + 'static>(
             }
         }
     }
+    Ok(())
+}
+
+#[inline]
+fn put_reference_type_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+    base_type: Option<BaseType>,
+    order: MemoryOrder,
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        _,
+        BorrowedValue::Object(base_opt),
+        BorrowedValue::Long(offset_long),
+        value_cell,
+    ] = *args
+    else {
+        return Ok(None);
+    };
+    let store_ord = order.store_ordering();
+    let Some(base_borrowed) = base_opt else {
+        let vm = thread.vm()?;
+        let native_mem = vm.native_memory();
+        #[expect(clippy::cast_possible_truncation)]
+        match (base_type, value_cell) {
+            (Some(BaseType::Byte | BaseType::Boolean), BorrowedValue::Int(v)) => {
+                foreign_memory::write_i8_ordered(native_mem, offset_long, v as i8, store_ord)?;
+            }
+            (Some(BaseType::Short | BaseType::Char), BorrowedValue::Int(v)) => {
+                foreign_memory::write_i16_ordered(native_mem, offset_long, v as i16, store_ord)?;
+            }
+            (Some(BaseType::Int), BorrowedValue::Int(v)) => {
+                foreign_memory::write_i32_ordered(native_mem, offset_long, v, store_ord)?;
+            }
+            (Some(BaseType::Long), BorrowedValue::Long(v)) => {
+                foreign_memory::write_i64_ordered(native_mem, offset_long, v, store_ord)?;
+            }
+            (Some(BaseType::Float), BorrowedValue::Float(v)) => {
+                foreign_memory::write_f32_ordered(native_mem, offset_long, v, store_ord)?;
+            }
+            (Some(BaseType::Double), BorrowedValue::Double(v)) => {
+                foreign_memory::write_f64_ordered(native_mem, offset_long, v, store_ord)?;
+            }
+            (None, BorrowedValue::Object(_)) => {}
+            _ => {
+                return Err(InternalError(
+                    "putReferenceType: Invalid value type".to_string(),
+                ));
+            }
+        }
+        return Ok(Some(BorrowedReturn::Void));
+    };
+    if offset_long & STATIC_FIELD_OFFSET_MASK != 0 {
+        return Ok(None);
+    }
+    let value = match (base_type, value_cell) {
+        (
+            Some(
+                BaseType::Boolean
+                | BaseType::Byte
+                | BaseType::Char
+                | BaseType::Int
+                | BaseType::Short,
+            ),
+            BorrowedValue::Int(v),
+        ) => Value::Int(v),
+        (Some(BaseType::Long), BorrowedValue::Long(v)) => Value::Long(v),
+        (Some(BaseType::Float), BorrowedValue::Float(v)) => Value::Float(v),
+        (Some(BaseType::Double), BorrowedValue::Double(v)) => Value::Double(v),
+        (None, BorrowedValue::Object(obj)) => Value::Object(obj.map(BorrowedObject::to_rooted)),
+        _ => {
+            return Err(InternalError(
+                "putReferenceType: Invalid value type".to_string(),
+            ));
+        }
+    };
+    let offset = usize::try_from(offset_long)?;
+    let reference = base_borrowed.to_rooted();
+    put_non_static_sync(&reference, offset, base_type, value, order)?;
+    Ok(Some(BorrowedReturn::Void))
+}
+
+async fn put_reference_type<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
+    base_type: Option<BaseType>,
+    order: MemoryOrder,
+) -> Result<Option<Value>> {
+    let value = parameters.pop()?;
+    match (&base_type, &value) {
+        (
+            Some(
+                BaseType::Boolean
+                | BaseType::Byte
+                | BaseType::Char
+                | BaseType::Int
+                | BaseType::Short,
+            ),
+            Value::Int(_),
+        )
+        | (Some(BaseType::Long), Value::Long(_))
+        | (Some(BaseType::Float), Value::Float(_))
+        | (Some(BaseType::Double), Value::Double(_))
+        | (None, Value::Object(_)) => {}
+        _ => {
+            return Err(InternalError(
+                "putReferenceType: Invalid value type".to_string(),
+            ));
+        }
+    }
+    let offset_long = parameters.pop_long()?;
+    let store_ord = order.store_ordering();
+    let Some(reference) = parameters.pop_reference()? else {
+        let vm = thread.vm()?;
+        let native_mem = vm.native_memory();
+        #[expect(clippy::cast_possible_truncation)]
+        match (base_type, &value) {
+            (Some(BaseType::Byte | BaseType::Boolean), Value::Int(v)) => {
+                foreign_memory::write_i8_ordered(native_mem, offset_long, *v as i8, store_ord)?;
+            }
+            (Some(BaseType::Short | BaseType::Char), Value::Int(v)) => {
+                foreign_memory::write_i16_ordered(native_mem, offset_long, *v as i16, store_ord)?;
+            }
+            (Some(BaseType::Int), Value::Int(v)) => {
+                foreign_memory::write_i32_ordered(native_mem, offset_long, *v, store_ord)?;
+            }
+            (Some(BaseType::Long), Value::Long(v)) => {
+                foreign_memory::write_i64_ordered(native_mem, offset_long, *v, store_ord)?;
+            }
+            (Some(BaseType::Float), Value::Float(v)) => {
+                foreign_memory::write_f32_ordered(native_mem, offset_long, *v, store_ord)?;
+            }
+            (Some(BaseType::Double), Value::Double(v)) => {
+                foreign_memory::write_f64_ordered(native_mem, offset_long, *v, store_ord)?;
+            }
+            _ => {}
+        }
+        return Ok(None);
+    };
+
+    let is_static = offset_long & STATIC_FIELD_OFFSET_MASK != 0;
+    let offset = usize::try_from(offset_long & !STATIC_FIELD_OFFSET_MASK)?;
+
+    if is_static {
+        let mirror = Value::Object(Some(reference.clone()));
+        let class = get_class_no_init(&*thread, &mirror).await?;
+        let (field, storage) = class.static_field_value(offset)?;
+        let value = checked_field_word(&field, value)?;
+        let field_ord = if field.access_flags().contains(FieldAccessFlags::VOLATILE) {
+            Ordering::SeqCst
+        } else {
+            store_ord
+        };
+        storage.store_ordered(value, field_ord)?;
+    } else {
+        put_non_static_sync(&reference, offset, base_type, value, order)?;
+    }
 
     Ok(None)
 }
 
+macro_rules! define_unsafe_fast_getters {
+    ($($fn_name:ident => ($base_type:expr, $order:expr)),* $(,)?) => {
+        $(
+            pub(crate) fn $fn_name<T: Thread + 'static>(
+                thread: &Arc<T>,
+                args: &[BorrowedValue<'_>],
+            ) -> Result<Option<BorrowedReturn>> {
+                get_reference_type_fast(thread, args, $base_type, $order)
+            }
+        )*
+    };
+}
+
+macro_rules! define_unsafe_fast_putters {
+    ($($fn_name:ident => ($base_type:expr, $order:expr)),* $(,)?) => {
+        $(
+            pub(crate) fn $fn_name<T: Thread + 'static>(
+                thread: &Arc<T>,
+                args: &[BorrowedValue<'_>],
+            ) -> Result<Option<BorrowedReturn>> {
+                put_reference_type_fast(thread, args, $base_type, $order)
+            }
+        )*
+    };
+}
+
+define_unsafe_fast_getters! {
+    get_boolean_fast => (Some(BaseType::Boolean), MemoryOrder::Plain),
+    get_boolean_volatile_fast => (Some(BaseType::Boolean), MemoryOrder::Volatile),
+    get_boolean_acquire_fast => (Some(BaseType::Boolean), MemoryOrder::Acquire),
+    get_boolean_opaque_fast => (Some(BaseType::Boolean), MemoryOrder::Opaque),
+    get_byte_fast => (Some(BaseType::Byte), MemoryOrder::Plain),
+    get_byte_volatile_fast => (Some(BaseType::Byte), MemoryOrder::Volatile),
+    get_byte_acquire_fast => (Some(BaseType::Byte), MemoryOrder::Acquire),
+    get_byte_opaque_fast => (Some(BaseType::Byte), MemoryOrder::Opaque),
+    get_char_fast => (Some(BaseType::Char), MemoryOrder::Plain),
+    get_char_volatile_fast => (Some(BaseType::Char), MemoryOrder::Volatile),
+    get_char_acquire_fast => (Some(BaseType::Char), MemoryOrder::Acquire),
+    get_char_opaque_fast => (Some(BaseType::Char), MemoryOrder::Opaque),
+    get_double_fast => (Some(BaseType::Double), MemoryOrder::Plain),
+    get_double_volatile_fast => (Some(BaseType::Double), MemoryOrder::Volatile),
+    get_double_acquire_fast => (Some(BaseType::Double), MemoryOrder::Acquire),
+    get_double_opaque_fast => (Some(BaseType::Double), MemoryOrder::Opaque),
+    get_float_fast => (Some(BaseType::Float), MemoryOrder::Plain),
+    get_float_volatile_fast => (Some(BaseType::Float), MemoryOrder::Volatile),
+    get_float_acquire_fast => (Some(BaseType::Float), MemoryOrder::Acquire),
+    get_float_opaque_fast => (Some(BaseType::Float), MemoryOrder::Opaque),
+    get_int_fast => (Some(BaseType::Int), MemoryOrder::Plain),
+    get_int_volatile_fast => (Some(BaseType::Int), MemoryOrder::Volatile),
+    get_int_acquire_fast => (Some(BaseType::Int), MemoryOrder::Acquire),
+    get_int_opaque_fast => (Some(BaseType::Int), MemoryOrder::Opaque),
+    get_long_fast => (Some(BaseType::Long), MemoryOrder::Plain),
+    get_long_volatile_fast => (Some(BaseType::Long), MemoryOrder::Volatile),
+    get_long_acquire_fast => (Some(BaseType::Long), MemoryOrder::Acquire),
+    get_long_opaque_fast => (Some(BaseType::Long), MemoryOrder::Opaque),
+    get_reference_fast => (None, MemoryOrder::Plain),
+    get_reference_volatile_fast => (None, MemoryOrder::Volatile),
+    get_reference_acquire_fast => (None, MemoryOrder::Acquire),
+    get_reference_opaque_fast => (None, MemoryOrder::Opaque),
+    get_short_fast => (Some(BaseType::Short), MemoryOrder::Plain),
+    get_short_volatile_fast => (Some(BaseType::Short), MemoryOrder::Volatile),
+    get_short_acquire_fast => (Some(BaseType::Short), MemoryOrder::Acquire),
+    get_short_opaque_fast => (Some(BaseType::Short), MemoryOrder::Opaque),
+}
+
+define_unsafe_fast_putters! {
+    put_boolean_fast => (Some(BaseType::Boolean), MemoryOrder::Plain),
+    put_boolean_volatile_fast => (Some(BaseType::Boolean), MemoryOrder::Volatile),
+    put_boolean_release_fast => (Some(BaseType::Boolean), MemoryOrder::Release),
+    put_boolean_opaque_fast => (Some(BaseType::Boolean), MemoryOrder::Opaque),
+    put_byte_fast => (Some(BaseType::Byte), MemoryOrder::Plain),
+    put_byte_volatile_fast => (Some(BaseType::Byte), MemoryOrder::Volatile),
+    put_byte_release_fast => (Some(BaseType::Byte), MemoryOrder::Release),
+    put_byte_opaque_fast => (Some(BaseType::Byte), MemoryOrder::Opaque),
+    put_char_fast => (Some(BaseType::Char), MemoryOrder::Plain),
+    put_char_volatile_fast => (Some(BaseType::Char), MemoryOrder::Volatile),
+    put_char_release_fast => (Some(BaseType::Char), MemoryOrder::Release),
+    put_char_opaque_fast => (Some(BaseType::Char), MemoryOrder::Opaque),
+    put_double_fast => (Some(BaseType::Double), MemoryOrder::Plain),
+    put_double_volatile_fast => (Some(BaseType::Double), MemoryOrder::Volatile),
+    put_double_release_fast => (Some(BaseType::Double), MemoryOrder::Release),
+    put_double_opaque_fast => (Some(BaseType::Double), MemoryOrder::Opaque),
+    put_float_fast => (Some(BaseType::Float), MemoryOrder::Plain),
+    put_float_volatile_fast => (Some(BaseType::Float), MemoryOrder::Volatile),
+    put_float_release_fast => (Some(BaseType::Float), MemoryOrder::Release),
+    put_float_opaque_fast => (Some(BaseType::Float), MemoryOrder::Opaque),
+    put_int_fast => (Some(BaseType::Int), MemoryOrder::Plain),
+    put_int_volatile_fast => (Some(BaseType::Int), MemoryOrder::Volatile),
+    put_int_release_fast => (Some(BaseType::Int), MemoryOrder::Release),
+    put_int_opaque_fast => (Some(BaseType::Int), MemoryOrder::Opaque),
+    put_long_fast => (Some(BaseType::Long), MemoryOrder::Plain),
+    put_long_volatile_fast => (Some(BaseType::Long), MemoryOrder::Volatile),
+    put_long_release_fast => (Some(BaseType::Long), MemoryOrder::Release),
+    put_long_opaque_fast => (Some(BaseType::Long), MemoryOrder::Opaque),
+    put_reference_fast => (None, MemoryOrder::Plain),
+    put_reference_volatile_fast => (None, MemoryOrder::Volatile),
+    put_reference_release_fast => (None, MemoryOrder::Release),
+    put_reference_opaque_fast => (None, MemoryOrder::Opaque),
+    put_short_fast => (Some(BaseType::Short), MemoryOrder::Plain),
+    put_short_volatile_fast => (Some(BaseType::Short), MemoryOrder::Volatile),
+    put_short_release_fast => (Some(BaseType::Short), MemoryOrder::Release),
+    put_short_opaque_fast => (Some(BaseType::Short), MemoryOrder::Opaque),
+}
+
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getBoolean(Ljava/lang/Object;J)Z",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_boolean_fast
 )]
 pub async fn get_boolean<T: Thread + 'static>(
     thread: Arc<T>,
@@ -460,7 +720,8 @@ pub async fn get_boolean<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getBooleanVolatile(Ljava/lang/Object;J)Z",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_boolean_volatile_fast
 )]
 pub async fn get_boolean_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -477,7 +738,8 @@ pub async fn get_boolean_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getBooleanAcquire(Ljava/lang/Object;J)Z",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_boolean_acquire_fast
 )]
 pub async fn get_boolean_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -494,7 +756,8 @@ pub async fn get_boolean_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getBooleanOpaque(Ljava/lang/Object;J)Z",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_boolean_opaque_fast
 )]
 pub async fn get_boolean_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -511,7 +774,8 @@ pub async fn get_boolean_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getByte(Ljava/lang/Object;J)B",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_byte_fast
 )]
 pub async fn get_byte<T: Thread + 'static>(
     thread: Arc<T>,
@@ -522,7 +786,8 @@ pub async fn get_byte<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getByteVolatile(Ljava/lang/Object;J)B",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_byte_volatile_fast
 )]
 pub async fn get_byte_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -539,7 +804,8 @@ pub async fn get_byte_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getByteAcquire(Ljava/lang/Object;J)B",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_byte_acquire_fast
 )]
 pub async fn get_byte_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -556,7 +822,8 @@ pub async fn get_byte_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getByteOpaque(Ljava/lang/Object;J)B",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_byte_opaque_fast
 )]
 pub async fn get_byte_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -573,7 +840,8 @@ pub async fn get_byte_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getChar(Ljava/lang/Object;J)C",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_char_fast
 )]
 pub async fn get_char<T: Thread + 'static>(
     thread: Arc<T>,
@@ -584,7 +852,8 @@ pub async fn get_char<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getCharVolatile(Ljava/lang/Object;J)C",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_char_volatile_fast
 )]
 pub async fn get_char_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -601,7 +870,8 @@ pub async fn get_char_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getCharAcquire(Ljava/lang/Object;J)C",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_char_acquire_fast
 )]
 pub async fn get_char_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -618,7 +888,8 @@ pub async fn get_char_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getCharOpaque(Ljava/lang/Object;J)C",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_char_opaque_fast
 )]
 pub async fn get_char_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -635,7 +906,8 @@ pub async fn get_char_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getDouble(Ljava/lang/Object;J)D",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_double_fast
 )]
 pub async fn get_double<T: Thread + 'static>(
     thread: Arc<T>,
@@ -652,7 +924,8 @@ pub async fn get_double<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getDoubleVolatile(Ljava/lang/Object;J)D",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_double_volatile_fast
 )]
 pub async fn get_double_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -669,7 +942,8 @@ pub async fn get_double_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getDoubleAcquire(Ljava/lang/Object;J)D",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_double_acquire_fast
 )]
 pub async fn get_double_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -686,7 +960,8 @@ pub async fn get_double_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getDoubleOpaque(Ljava/lang/Object;J)D",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_double_opaque_fast
 )]
 pub async fn get_double_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -703,7 +978,8 @@ pub async fn get_double_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getFloat(Ljava/lang/Object;J)F",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_float_fast
 )]
 pub async fn get_float<T: Thread + 'static>(
     thread: Arc<T>,
@@ -720,7 +996,8 @@ pub async fn get_float<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getFloatVolatile(Ljava/lang/Object;J)F",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_float_volatile_fast
 )]
 pub async fn get_float_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -737,7 +1014,8 @@ pub async fn get_float_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getFloatAcquire(Ljava/lang/Object;J)F",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_float_acquire_fast
 )]
 pub async fn get_float_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -754,7 +1032,8 @@ pub async fn get_float_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getFloatOpaque(Ljava/lang/Object;J)F",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_float_opaque_fast
 )]
 pub async fn get_float_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -771,7 +1050,8 @@ pub async fn get_float_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getInt(Ljava/lang/Object;J)I",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_int_fast
 )]
 pub async fn get_int<T: Thread + 'static>(
     thread: Arc<T>,
@@ -782,7 +1062,8 @@ pub async fn get_int<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getIntVolatile(Ljava/lang/Object;J)I",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_int_volatile_fast
 )]
 pub async fn get_int_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -799,7 +1080,8 @@ pub async fn get_int_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getIntAcquire(Ljava/lang/Object;J)I",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_int_acquire_fast
 )]
 pub async fn get_int_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -816,7 +1098,8 @@ pub async fn get_int_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getIntOpaque(Ljava/lang/Object;J)I",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_int_opaque_fast
 )]
 pub async fn get_int_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -827,7 +1110,8 @@ pub async fn get_int_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getLong(Ljava/lang/Object;J)J",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_long_fast
 )]
 pub async fn get_long<T: Thread + 'static>(
     thread: Arc<T>,
@@ -838,7 +1122,8 @@ pub async fn get_long<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getLongVolatile(Ljava/lang/Object;J)J",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_long_volatile_fast
 )]
 pub async fn get_long_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -855,7 +1140,8 @@ pub async fn get_long_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getLongAcquire(Ljava/lang/Object;J)J",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_long_acquire_fast
 )]
 pub async fn get_long_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -872,7 +1158,8 @@ pub async fn get_long_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getLongOpaque(Ljava/lang/Object;J)J",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_long_opaque_fast
 )]
 pub async fn get_long_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -889,7 +1176,8 @@ pub async fn get_long_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getObject(Ljava/lang/Object;J)Ljava/lang/Object;",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = get_reference_fast
 )]
 pub async fn get_object<T: Thread + 'static>(
     thread: Arc<T>,
@@ -900,7 +1188,8 @@ pub async fn get_object<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getObjectVolatile(Ljava/lang/Object;J)Ljava/lang/Object;",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = get_reference_volatile_fast
 )]
 pub async fn get_object_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -911,7 +1200,8 @@ pub async fn get_object_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getObjectAcquire(Ljava/lang/Object;J)Ljava/lang/Object;",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = get_reference_acquire_fast
 )]
 pub async fn get_object_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -922,7 +1212,8 @@ pub async fn get_object_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getObjectOpaque(Ljava/lang/Object;J)Ljava/lang/Object;",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = get_reference_opaque_fast
 )]
 pub async fn get_object_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -933,7 +1224,8 @@ pub async fn get_object_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getReference(Ljava/lang/Object;J)Ljava/lang/Object;",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = get_reference_fast
 )]
 pub async fn get_reference<T: Thread + 'static>(
     thread: Arc<T>,
@@ -944,7 +1236,8 @@ pub async fn get_reference<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getReferenceVolatile(Ljava/lang/Object;J)Ljava/lang/Object;",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = get_reference_volatile_fast
 )]
 pub async fn get_reference_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -955,7 +1248,8 @@ pub async fn get_reference_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getReferenceAcquire(Ljava/lang/Object;J)Ljava/lang/Object;",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = get_reference_acquire_fast
 )]
 pub async fn get_reference_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -966,7 +1260,8 @@ pub async fn get_reference_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getReferenceOpaque(Ljava/lang/Object;J)Ljava/lang/Object;",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = get_reference_opaque_fast
 )]
 pub async fn get_reference_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -977,7 +1272,8 @@ pub async fn get_reference_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getShort(Ljava/lang/Object;J)S",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_short_fast
 )]
 pub async fn get_short<T: Thread + 'static>(
     thread: Arc<T>,
@@ -994,7 +1290,8 @@ pub async fn get_short<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getShortVolatile(Ljava/lang/Object;J)S",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_short_volatile_fast
 )]
 pub async fn get_short_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1011,7 +1308,8 @@ pub async fn get_short_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getShortAcquire(Ljava/lang/Object;J)S",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_short_acquire_fast
 )]
 pub async fn get_short_acquire<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1028,7 +1326,8 @@ pub async fn get_short_acquire<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.getShortOpaque(Ljava/lang/Object;J)S",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = get_short_opaque_fast
 )]
 pub async fn get_short_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1045,7 +1344,8 @@ pub async fn get_short_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putBoolean(Ljava/lang/Object;JZ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_boolean_fast
 )]
 pub async fn put_boolean<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1062,7 +1362,8 @@ pub async fn put_boolean<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putBooleanVolatile(Ljava/lang/Object;JZ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_boolean_volatile_fast
 )]
 pub async fn put_boolean_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1079,7 +1380,8 @@ pub async fn put_boolean_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putBooleanRelease(Ljava/lang/Object;JZ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_boolean_release_fast
 )]
 pub async fn put_boolean_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1096,7 +1398,8 @@ pub async fn put_boolean_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putBooleanOpaque(Ljava/lang/Object;JZ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_boolean_opaque_fast
 )]
 pub async fn put_boolean_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1113,7 +1416,8 @@ pub async fn put_boolean_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putByte(Ljava/lang/Object;JB)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_byte_fast
 )]
 pub async fn put_byte<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1124,7 +1428,8 @@ pub async fn put_byte<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putByteVolatile(Ljava/lang/Object;JB)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_byte_volatile_fast
 )]
 pub async fn put_byte_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1141,7 +1446,8 @@ pub async fn put_byte_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putByteRelease(Ljava/lang/Object;JB)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_byte_release_fast
 )]
 pub async fn put_byte_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1158,7 +1464,8 @@ pub async fn put_byte_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putByteOpaque(Ljava/lang/Object;JB)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_byte_opaque_fast
 )]
 pub async fn put_byte_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1175,7 +1482,8 @@ pub async fn put_byte_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putChar(Ljava/lang/Object;JC)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_char_fast
 )]
 pub async fn put_char<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1186,7 +1494,8 @@ pub async fn put_char<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putCharVolatile(Ljava/lang/Object;JC)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_char_volatile_fast
 )]
 pub async fn put_char_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1203,7 +1512,8 @@ pub async fn put_char_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putCharRelease(Ljava/lang/Object;JC)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_char_release_fast
 )]
 pub async fn put_char_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1220,7 +1530,8 @@ pub async fn put_char_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putCharOpaque(Ljava/lang/Object;JC)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_char_opaque_fast
 )]
 pub async fn put_char_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1237,7 +1548,8 @@ pub async fn put_char_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putDouble(Ljava/lang/Object;JD)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_double_fast
 )]
 pub async fn put_double<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1254,7 +1566,8 @@ pub async fn put_double<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putDoubleVolatile(Ljava/lang/Object;JD)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_double_volatile_fast
 )]
 pub async fn put_double_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1271,7 +1584,8 @@ pub async fn put_double_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putDoubleRelease(Ljava/lang/Object;JD)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_double_release_fast
 )]
 pub async fn put_double_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1288,7 +1602,8 @@ pub async fn put_double_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putDoubleOpaque(Ljava/lang/Object;JD)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_double_opaque_fast
 )]
 pub async fn put_double_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1305,7 +1620,8 @@ pub async fn put_double_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putFloat(Ljava/lang/Object;JF)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_float_fast
 )]
 pub async fn put_float<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1322,7 +1638,8 @@ pub async fn put_float<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putFloatVolatile(Ljava/lang/Object;JF)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_float_volatile_fast
 )]
 pub async fn put_float_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1339,7 +1656,8 @@ pub async fn put_float_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putFloatRelease(Ljava/lang/Object;JF)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_float_release_fast
 )]
 pub async fn put_float_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1356,7 +1674,8 @@ pub async fn put_float_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putFloatOpaque(Ljava/lang/Object;JF)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_float_opaque_fast
 )]
 pub async fn put_float_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1373,7 +1692,8 @@ pub async fn put_float_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putInt(Ljava/lang/Object;JI)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_int_fast
 )]
 pub async fn put_int<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1384,7 +1704,8 @@ pub async fn put_int<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putIntVolatile(Ljava/lang/Object;JI)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_int_volatile_fast
 )]
 pub async fn put_int_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1401,7 +1722,8 @@ pub async fn put_int_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putIntRelease(Ljava/lang/Object;JI)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_int_release_fast
 )]
 pub async fn put_int_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1418,7 +1740,8 @@ pub async fn put_int_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putIntOpaque(Ljava/lang/Object;JI)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_int_opaque_fast
 )]
 pub async fn put_int_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1429,7 +1752,8 @@ pub async fn put_int_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putLong(Ljava/lang/Object;JJ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_long_fast
 )]
 pub async fn put_long<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1440,7 +1764,8 @@ pub async fn put_long<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putLongVolatile(Ljava/lang/Object;JJ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_long_volatile_fast
 )]
 pub async fn put_long_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1457,7 +1782,8 @@ pub async fn put_long_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putLongRelease(Ljava/lang/Object;JJ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_long_release_fast
 )]
 pub async fn put_long_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1474,7 +1800,8 @@ pub async fn put_long_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putLongOpaque(Ljava/lang/Object;JJ)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_long_opaque_fast
 )]
 pub async fn put_long_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1491,7 +1818,8 @@ pub async fn put_long_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putObject(Ljava/lang/Object;JLjava/lang/Object;)V",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = put_reference_fast
 )]
 pub async fn put_object<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1502,7 +1830,8 @@ pub async fn put_object<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putObjectVolatile(Ljava/lang/Object;JLjava/lang/Object;)V",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = put_reference_volatile_fast
 )]
 pub async fn put_object_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1513,7 +1842,8 @@ pub async fn put_object_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putObjectRelease(Ljava/lang/Object;JLjava/lang/Object;)V",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = put_reference_release_fast
 )]
 pub async fn put_object_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1524,7 +1854,8 @@ pub async fn put_object_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putObjectOpaque(Ljava/lang/Object;JLjava/lang/Object;)V",
-    Equal(JAVA_11)
+    Equal(JAVA_11),
+    fast_sync = put_reference_opaque_fast
 )]
 pub async fn put_object_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1535,7 +1866,8 @@ pub async fn put_object_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putReference(Ljava/lang/Object;JLjava/lang/Object;)V",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = put_reference_fast
 )]
 pub async fn put_reference<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1546,7 +1878,8 @@ pub async fn put_reference<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putReferenceVolatile(Ljava/lang/Object;JLjava/lang/Object;)V",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = put_reference_volatile_fast
 )]
 pub async fn put_reference_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1557,7 +1890,8 @@ pub async fn put_reference_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putReferenceRelease(Ljava/lang/Object;JLjava/lang/Object;)V",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = put_reference_release_fast
 )]
 pub async fn put_reference_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1568,7 +1902,8 @@ pub async fn put_reference_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putReferenceOpaque(Ljava/lang/Object;JLjava/lang/Object;)V",
-    GreaterThan(JAVA_11)
+    GreaterThan(JAVA_11),
+    fast_sync = put_reference_opaque_fast
 )]
 pub async fn put_reference_opaque<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1579,7 +1914,8 @@ pub async fn put_reference_opaque<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putShort(Ljava/lang/Object;JS)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_short_fast
 )]
 pub async fn put_short<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1596,7 +1932,8 @@ pub async fn put_short<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putShortVolatile(Ljava/lang/Object;JS)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_short_volatile_fast
 )]
 pub async fn put_short_volatile<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1613,7 +1950,8 @@ pub async fn put_short_volatile<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putShortRelease(Ljava/lang/Object;JS)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_short_release_fast
 )]
 pub async fn put_short_release<T: Thread + 'static>(
     thread: Arc<T>,
@@ -1630,7 +1968,8 @@ pub async fn put_short_release<T: Thread + 'static>(
 
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.putShortOpaque(Ljava/lang/Object;JS)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = put_short_opaque_fast
 )]
 pub async fn put_short_opaque<T: Thread + 'static>(
     thread: Arc<T>,

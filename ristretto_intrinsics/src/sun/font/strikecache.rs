@@ -141,14 +141,16 @@ pub(crate) fn write_glyph_info<V: VM + ?Sized>(
     Ok(addr)
 }
 
-/// Reads a `GlyphInfo` struct from VM native memory.
+/// Reads a `GlyphInfo` struct from VM native memory without heap allocation.
 #[must_use]
 pub(crate) fn read_glyph_info<V: VM + ?Sized>(vm: &V, addr: i64) -> Option<GlyphInfoData> {
     if addr == 0 {
         return None;
     }
     let header_size = glyph_info_size();
-    let bytes = vm.native_memory().try_read_bytes(addr, header_size)?;
+    let mut stack = [0u8; 24 + 2 * size_of::<usize>()];
+    let bytes = stack.get_mut(..header_size)?;
+    vm.native_memory().try_read_into(addr, bytes)?;
     let advance_x = f32::from_ne_bytes(bytes.get(0..4)?.try_into().ok()?);
     let advance_y = f32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?);
     let width = u16::from_ne_bytes(bytes.get(8..10)?.try_into().ok()?);
@@ -180,6 +182,32 @@ pub(crate) fn read_glyph_pixels<V: VM + ?Sized>(vm: &V, info: &GlyphInfoData) ->
     }
     let len = usize::from(info.row_bytes).checked_mul(usize::from(info.height))?;
     vm.native_memory().try_read_bytes(info.image_ptr, len)
+}
+
+/// Reads the raw pixel buffer referenced by a `GlyphInfoData` record into `buf` (reusing its
+/// allocation across glyphs in a `GlyphList`). Returns `true` if pixel bytes were populated.
+pub(crate) fn read_glyph_pixels_into<V: VM + ?Sized>(
+    vm: &V,
+    info: &GlyphInfoData,
+    buf: &mut Vec<u8>,
+) -> bool {
+    buf.clear();
+    if info.image_ptr == 0 || info.width == 0 || info.height == 0 || info.row_bytes == 0 {
+        return false;
+    }
+    let Some(len) = usize::from(info.row_bytes).checked_mul(usize::from(info.height)) else {
+        return false;
+    };
+    buf.resize(len, 0);
+    if vm
+        .native_memory()
+        .try_read_into(info.image_ptr, buf)
+        .is_none()
+    {
+        buf.clear();
+        return false;
+    }
+    true
 }
 
 /// Clears the `cellInfo` field in a `GlyphInfo` record without freeing the glyph itself.

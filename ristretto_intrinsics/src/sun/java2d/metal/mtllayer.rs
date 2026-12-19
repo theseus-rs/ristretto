@@ -1,8 +1,11 @@
+use crate::sun::java2d::pipe::buffered_pipeline::{
+    blit_layer_texture, create_layer, set_layer_insets, set_layer_opaque, set_layer_scale,
+    validate_layer,
+};
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::{JAVA_17, JAVA_21};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -12,14 +15,13 @@ use std::sync::Arc;
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn blit_texture<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _layer_ptr = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun.java2d.metal.MTLLayer.blitTexture(J)V".to_string())
-            .into(),
-    )
+    let layer_ptr = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    blit_layer_texture(vm.as_ref(), layer_ptr);
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -27,13 +29,13 @@ pub fn blit_texture<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn native_create_layer<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.metal.MTLLayer.nativeCreateLayer()J".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    let ptr = create_layer(vm.as_ref())?;
+    Ok(Some(Value::Long(ptr)))
 }
 
 #[intrinsic_method(
@@ -41,16 +43,15 @@ pub fn native_create_layer<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn native_set_insets<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _left = parameters.pop_int()?;
-    let _top = parameters.pop_int()?;
-    let _layer_ptr = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.metal.MTLLayer.nativeSetInsets(JII)V".to_string(),
-    )
-    .into())
+    let left = parameters.pop_int()?;
+    let top = parameters.pop_int()?;
+    let layer_ptr = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    set_layer_insets(vm.as_ref(), layer_ptr, top, left);
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -58,15 +59,14 @@ pub fn native_set_insets<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_21)
 )]
 pub fn native_set_opaque<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _opaque = parameters.pop_bool()?;
-    let _layer_ptr = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.metal.MTLLayer.nativeSetOpaque(JZ)V".to_string(),
-    )
-    .into())
+    let is_opaque = parameters.pop_bool()?;
+    let layer_ptr = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    set_layer_opaque(vm.as_ref(), layer_ptr, is_opaque);
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -74,15 +74,14 @@ pub fn native_set_opaque<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn native_set_scale<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _scale = parameters.pop_double()?;
-    let _layer_ptr = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.metal.MTLLayer.nativeSetScale(JD)V".to_string(),
-    )
-    .into())
+    let scale = parameters.pop_double()?;
+    let layer_ptr = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    set_layer_scale(vm.as_ref(), layer_ptr, scale);
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -90,15 +89,14 @@ pub fn native_set_scale<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_17)
 )]
 pub fn validate<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _mtlsd = parameters.pop_reference()?;
-    let _layer_ptr = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.metal.MTLLayer.validate(JLsun/java2d/metal/MTLSurfaceData;)V".to_string(),
-    )
-    .into())
+    let surface_data = parameters.pop()?;
+    let layer_ptr = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    validate_layer(vm.as_ref(), layer_ptr, &surface_data)?;
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -106,74 +104,45 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_blit_texture() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = blit_texture(thread, Parameters::new(vec![Value::Long(0)]));
+    async fn test_mtl_layer_lifecycle() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let Some(Value::Long(layer)) = native_create_layer(thread.clone(), Parameters::default())?
+        else {
+            panic!("expected layer handle");
+        };
+        assert_ne!(layer, 0);
         assert_eq!(
-            "sun.java2d.metal.MTLLayer.blitTexture(J)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_native_create_layer() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_create_layer(thread, Parameters::default());
-        assert_eq!(
-            "sun.java2d.metal.MTLLayer.nativeCreateLayer()J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_native_set_insets() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_set_insets(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Int(0), Value::Int(0)]),
+            native_set_insets(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(layer), Value::Int(28), Value::Int(0)]),
+            )?,
+            None
         );
         assert_eq!(
-            "sun.java2d.metal.MTLLayer.nativeSetInsets(JII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_native_set_opaque() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_set_opaque(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::from(false)]),
+            native_set_scale(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(layer), Value::Double(2.0)]),
+            )?,
+            None
         );
         assert_eq!(
-            "sun.java2d.metal.MTLLayer.nativeSetOpaque(JZ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_native_set_scale() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_set_scale(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Double(0.0)]),
+            native_set_opaque(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(layer), Value::from(true)]),
+            )?,
+            None
         );
         assert_eq!(
-            "sun.java2d.metal.MTLLayer.nativeSetScale(JD)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_validate() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = validate(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Object(None)]),
+            validate(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(layer), Value::Object(None)]),
+            )?,
+            None
         );
         assert_eq!(
-            "sun.java2d.metal.MTLLayer.validate(JLsun/java2d/metal/MTLSurfaceData;)V",
-            result.unwrap_err().to_string()
+            blit_texture(thread, Parameters::new(vec![Value::Long(layer)]))?,
+            None
         );
+        Ok(())
     }
 }

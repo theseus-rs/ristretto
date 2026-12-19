@@ -21,6 +21,7 @@ pub fn load_0<T: Thread + 'static>(
     }
     let name = name_value.as_string()?;
     let vm = thread.vm()?;
+    crate::sandbox::check_native_library(vm.as_ref(), &name)?;
     let Ok(handle) = crate::native_library::libraries(vm.as_ref())?.load_raw(&name) else {
         return Ok(Some(Value::from(false)));
     };

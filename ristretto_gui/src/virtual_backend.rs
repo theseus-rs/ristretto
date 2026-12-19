@@ -1,0 +1,1418 @@
+//! Pure-Rust software framebuffer compositor and virtual [`DisplayBackend`].
+//!
+//! Serves three roles:
+//! 1. Deterministic headless-virtual display backend for automated pixel & input tests.
+//! 2. Shared backing framebuffer, window table, event queue, and `Robot` compositor for
+//!    [`crate::HostBridgeDisplayBackend`] (WASI browser canvas).
+//! 3. Shared thread-safe framebuffer & event queue underlying [`crate::NativeDisplayBackend`]
+//!    (`winit` + `wgpu`).
+
+use crate::keycodes;
+use ahash::AHashMap;
+use parking_lot::{Condvar, Mutex, RwLock};
+use portable_atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use ristretto_types::{
+    AudioBridge, ClipboardData, CursorKind, DEFAULT_SYSTEM_COLORS, DesktopAction, DisplayBackend,
+    DisplayEvent, FileDialogRequest, JsBridge, Modifiers, MouseButton, Rect, Result, ScreenInfo,
+    SelectedFile, TrayIconConfig, WindowConfig, WindowGeometry, WindowId, WindowKind, WindowState,
+};
+use std::any::Any;
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Default background color used for newly created opaque window surfaces (`#EEEEEE`).
+const DEFAULT_OPAQUE_BG: u32 = 0xFF_EE_EE_EE;
+
+/// Callback invoked when Java requests a file chooser dialog on a virtual/embedded backend.
+pub type FileDialogHandler =
+    Arc<dyn Fn(FileDialogRequest) -> Result<Option<Vec<SelectedFile>>> + Send + Sync>;
+
+/// Callback invoked when Java triggers a [`DesktopAction`].
+pub type DesktopActionHandler = Arc<dyn Fn(DesktopAction) -> Result<bool> + Send + Sync>;
+
+/// Callback invoked when Java saves bytes via a host download handler.
+pub type SaveFileHandler = Arc<dyn Fn(&str, &[u8]) -> Result<bool> + Send + Sync>;
+
+/// Callback invoked whenever [`DisplayBackend::flush`] is called.
+pub type FlushCallback = Arc<dyn Fn(Option<WindowId>) + Send + Sync>;
+
+/// Metadata snapshot of a managed window (used by native sync & WASI scene synchronization).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "snapshot mirrors independent AWT/OS boolean window attributes"
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowMetaSnapshot {
+    /// Window identifier.
+    pub id: WindowId,
+    /// Title text.
+    pub title: String,
+    /// X position.
+    pub x: i32,
+    /// Y position.
+    pub y: i32,
+    /// Client width in pixels.
+    pub width: u32,
+    /// Client height in pixels.
+    pub height: u32,
+    /// Visibility flag.
+    pub visible: bool,
+    /// Native decoration flag.
+    pub decorated: bool,
+    /// Resizable flag.
+    pub resizable: bool,
+    /// Always-on-top flag.
+    pub always_on_top: bool,
+    /// Modal flag.
+    pub modal: bool,
+    /// Transparent surface flag.
+    pub transparent: bool,
+    /// Current focus state.
+    pub focused: bool,
+    /// Extended window state.
+    pub state: WindowState,
+    /// Active cursor.
+    pub cursor: CursorKind,
+    /// Opacity (`0.0..=1.0`).
+    pub opacity: f32,
+    /// Window kind.
+    pub kind: WindowKind,
+    /// Parent window, if any.
+    pub parent: Option<WindowId>,
+    /// Stacking index (`0` = bottom).
+    pub z_index: usize,
+}
+
+/// Dirty RGBA8 pixel patch extracted from a window for GPU upload or browser canvas transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowFrameUpdate {
+    /// Target window.
+    pub window: WindowId,
+    /// Full current window width.
+    pub window_width: u32,
+    /// Full current window height.
+    pub window_height: u32,
+    /// Dirty rectangle in window client coordinates.
+    pub dirty_rect: Rect,
+    /// Tightly packed RGBA8 bytes (`dirty_rect.width * dirty_rect.height * 4`).
+    pub rgba: Vec<u8>,
+    /// Monotonic surface generation counter.
+    pub generation: u64,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "window state tracks independent AWT/OS boolean window flags"
+)]
+#[derive(Debug)]
+struct VirtualWindow {
+    id: WindowId,
+    title: String,
+    geometry: WindowGeometry,
+    visible: bool,
+    decorated: bool,
+    resizable: bool,
+    always_on_top: bool,
+    modal: bool,
+    transparent: bool,
+    state: WindowState,
+    cursor: CursorKind,
+    opacity: f32,
+    kind: WindowKind,
+    parent: Option<WindowId>,
+    min_size: Option<(u32, u32)>,
+    max_size: Option<(u32, u32)>,
+    icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// Row-major `0xAARRGGBB` pixel buffer (`geometry.width * geometry.height`).
+    pixels: Vec<u32>,
+    dirty: Option<Rect>,
+    generation: u64,
+}
+
+impl VirtualWindow {
+    fn new(id: WindowId, config: WindowConfig, scale_factor: f64) -> Self {
+        let width = config.width.max(1);
+        let height = config.height.max(1);
+        let fill = if config.transparent {
+            0x00_00_00_00
+        } else {
+            DEFAULT_OPAQUE_BG
+        };
+        Self {
+            id,
+            title: config.title,
+            geometry: WindowGeometry {
+                x: config.x,
+                y: config.y,
+                width,
+                height,
+                inset_top: 0,
+                inset_left: 0,
+                inset_bottom: 0,
+                inset_right: 0,
+                scale_factor,
+            },
+            visible: config.visible,
+            decorated: config.decorated,
+            resizable: config.resizable,
+            always_on_top: config.always_on_top,
+            modal: config.modal,
+            transparent: config.transparent,
+            state: WindowState::Normal,
+            cursor: CursorKind::Default,
+            opacity: 1.0,
+            kind: config.kind,
+            parent: config.parent,
+            min_size: None,
+            max_size: None,
+            icon_rgba: None,
+            pixels: vec![fill; (width as usize).saturating_mul(height as usize)],
+            dirty: Some(Rect::new(0, 0, width, height)),
+            generation: 1,
+        }
+    }
+
+    fn resize(&mut self, new_width: u32, new_height: u32) {
+        let new_width = new_width.max(1);
+        let new_height = new_height.max(1);
+        if self.geometry.width == new_width && self.geometry.height == new_height {
+            return;
+        }
+        let fill = if self.transparent {
+            0x00_00_00_00
+        } else {
+            DEFAULT_OPAQUE_BG
+        };
+        let old_w = self.geometry.width as usize;
+        let old_h = self.geometry.height as usize;
+        let nw = new_width as usize;
+        let nh = new_height as usize;
+        let mut next = vec![fill; nw.saturating_mul(nh)];
+        let copy_w = old_w.min(nw);
+        let copy_h = old_h.min(nh);
+        for row in 0..copy_h {
+            let src_off = row * old_w;
+            let dst_off = row * nw;
+            if let (Some(src_row), Some(dst_row)) = (
+                self.pixels.get(src_off..src_off + copy_w),
+                next.get_mut(dst_off..dst_off + copy_w),
+            ) {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+        self.pixels = next;
+        self.geometry.width = new_width;
+        self.geometry.height = new_height;
+        self.mark_dirty(None);
+    }
+
+    fn mark_dirty(&mut self, rect: Option<Rect>) {
+        let full = Rect::new(0, 0, self.geometry.width, self.geometry.height);
+        let clamped = match rect {
+            None => full,
+            Some(r) => clamp_rect(r, self.geometry.width, self.geometry.height),
+        };
+        if !clamped.is_empty() {
+            self.dirty = Some(self.dirty.map_or(clamped, |prev| prev.union(clamped)));
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn take_dirty_rgba(&mut self) -> Option<WindowFrameUpdate> {
+        let dirty_rect = self.dirty.take()?;
+        let clamped = clamp_rect(dirty_rect, self.geometry.width, self.geometry.height);
+        if clamped.is_empty() {
+            return None;
+        }
+        let stride = self.geometry.width as usize;
+        let origin_x = usize::try_from(clamped.x.max(0)).unwrap_or(0);
+        let origin_y = usize::try_from(clamped.y.max(0)).unwrap_or(0);
+        let patch_width = clamped.width as usize;
+        let patch_height = clamped.height as usize;
+        let mut rgba = Vec::with_capacity(patch_width * patch_height * 4);
+        for row in origin_y..(origin_y + patch_height) {
+            let row_start = row * stride + origin_x;
+            let row_end = (row_start + patch_width).min(self.pixels.len());
+            let Some(pixel_row) = self.pixels.get(row_start..row_end) else {
+                continue;
+            };
+            for &argb in pixel_row {
+                let alpha = if self.transparent {
+                    ((argb >> 24) & 0xFF) as u8
+                } else {
+                    0xFF
+                };
+                let red = ((argb >> 16) & 0xFF) as u8;
+                let green = ((argb >> 8) & 0xFF) as u8;
+                let blue = (argb & 0xFF) as u8;
+                rgba.extend_from_slice(&[red, green, blue, alpha]);
+            }
+        }
+        Some(WindowFrameUpdate {
+            window: self.id,
+            window_width: self.geometry.width,
+            window_height: self.geometry.height,
+            dirty_rect: clamped,
+            rgba,
+            generation: self.generation,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct TrayEntry {
+    config: TrayIconConfig,
+    last_notification: Option<(String, String)>,
+}
+
+/// Pure-Rust virtual software-composited [`DisplayBackend`].
+pub struct VirtualDisplayBackend {
+    screens: RwLock<Vec<ScreenInfo>>,
+    windows: RwLock<AHashMap<WindowId, VirtualWindow>>,
+    z_order: RwLock<Vec<WindowId>>,
+    focused: RwLock<Option<WindowId>>,
+    next_window_id: AtomicU64,
+    next_tray_id: AtomicU64,
+    events: Mutex<VecDeque<DisplayEvent>>,
+    events_cv: Condvar,
+    events_notify: Arc<tokio::sync::Notify>,
+    pointer_x: AtomicI32,
+    pointer_y: AtomicI32,
+    modifiers: AtomicU32,
+    clipboard: RwLock<Option<ClipboardData>>,
+    trays: RwLock<AHashMap<u64, TrayEntry>>,
+    taskbar_badge: RwLock<Option<String>>,
+    taskbar_progress: RwLock<Option<i32>>,
+    system_colors: RwLock<[u32; 26]>,
+    beep_count: AtomicU64,
+    file_dialog_handler: RwLock<Option<FileDialogHandler>>,
+    desktop_action_handler: RwLock<Option<DesktopActionHandler>>,
+    save_file_handler: RwLock<Option<SaveFileHandler>>,
+    js_bridge: RwLock<Option<Arc<dyn JsBridge>>>,
+    audio_bridge: RwLock<Option<Arc<dyn AudioBridge>>>,
+    flush_callback: RwLock<Option<FlushCallback>>,
+}
+
+impl fmt::Debug for VirtualDisplayBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VirtualDisplayBackend")
+            .field("screens", &self.screens.read().len())
+            .field("windows", &self.windows.read().len())
+            .field("focused", &*self.focused.read())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for VirtualDisplayBackend {
+    fn default() -> Self {
+        Self::new(1280, 800)
+    }
+}
+
+impl VirtualDisplayBackend {
+    /// Creates a new virtual display backend with a single primary screen of `width x height`.
+    #[must_use]
+    pub fn new(width: u32, height: u32) -> Self {
+        Self::with_screens(vec![ScreenInfo {
+            width: width.max(1),
+            height: height.max(1),
+            ..ScreenInfo::default()
+        }])
+    }
+
+    /// Creates a new virtual display backend with explicit monitor geometry.
+    #[must_use]
+    pub fn with_screens(screens: Vec<ScreenInfo>) -> Self {
+        let screens = if screens.is_empty() {
+            vec![ScreenInfo::default()]
+        } else {
+            screens
+        };
+        Self {
+            screens: RwLock::new(screens),
+            windows: RwLock::new(AHashMap::new()),
+            z_order: RwLock::new(Vec::new()),
+            focused: RwLock::new(None),
+            // Start at 100 so synthetic handles never collide with small sentinel constants.
+            next_window_id: AtomicU64::new(100),
+            next_tray_id: AtomicU64::new(1),
+            events: Mutex::new(VecDeque::new()),
+            events_cv: Condvar::new(),
+            events_notify: Arc::new(tokio::sync::Notify::new()),
+            pointer_x: AtomicI32::new(0),
+            pointer_y: AtomicI32::new(0),
+            modifiers: AtomicU32::new(0),
+            clipboard: RwLock::new(None),
+            trays: RwLock::new(AHashMap::new()),
+            taskbar_badge: RwLock::new(None),
+            taskbar_progress: RwLock::new(None),
+            system_colors: RwLock::new(DEFAULT_SYSTEM_COLORS),
+            beep_count: AtomicU64::new(0),
+            file_dialog_handler: RwLock::new(None),
+            desktop_action_handler: RwLock::new(None),
+            save_file_handler: RwLock::new(None),
+            js_bridge: RwLock::new(None),
+            audio_bridge: RwLock::new(None),
+            flush_callback: RwLock::new(None),
+        }
+    }
+
+    /// Replaces the monitor layout (e.g., when a browser viewport or host monitor resizes).
+    pub fn set_screens(&self, screens: Vec<ScreenInfo>) {
+        if !screens.is_empty() {
+            *self.screens.write() = screens;
+        }
+    }
+
+    /// Registers a custom file dialog handler.
+    pub fn set_file_dialog_handler(&self, handler: FileDialogHandler) {
+        *self.file_dialog_handler.write() = Some(handler);
+    }
+
+    /// Registers a custom desktop action handler.
+    pub fn set_desktop_action_handler(&self, handler: DesktopActionHandler) {
+        *self.desktop_action_handler.write() = Some(handler);
+    }
+
+    /// Registers a custom file save handler.
+    pub fn set_save_file_handler(&self, handler: SaveFileHandler) {
+        *self.save_file_handler.write() = Some(handler);
+    }
+
+    /// Attaches a `LiveConnect` [`JsBridge`].
+    pub fn set_js_bridge(&self, bridge: Arc<dyn JsBridge>) {
+        *self.js_bridge.write() = Some(bridge);
+    }
+
+    /// Attaches a host [`AudioBridge`].
+    pub fn set_audio_bridge(&self, bridge: Arc<dyn AudioBridge>) {
+        *self.audio_bridge.write() = Some(bridge);
+    }
+
+    /// Registers a callback fired whenever [`DisplayBackend::flush`] is invoked.
+    pub fn set_flush_callback(&self, cb: FlushCallback) {
+        *self.flush_callback.write() = Some(cb);
+    }
+
+    /// Updates the 26-entry AWT `SystemColor` palette.
+    pub fn set_system_colors(&self, colors: [u32; 26]) {
+        *self.system_colors.write() = colors;
+    }
+
+    /// Returns how many times [`DisplayBackend::beep`] has been triggered.
+    #[must_use]
+    pub fn beep_count(&self) -> u64 {
+        self.beep_count.load(Ordering::Relaxed)
+    }
+
+    /// Updates window client size/scale directly from the host (without re-emitting a host move
+    /// command) and posts a [`DisplayEvent::WindowResized`] + [`DisplayEvent::WindowExposed`].
+    pub fn notify_host_resize(&self, window: WindowId, width: u32, height: u32, scale_factor: f64) {
+        let mut windows = self.windows.write();
+        if let Some(win) = windows.get_mut(&window) {
+            win.geometry.scale_factor = scale_factor;
+            win.resize(width, height);
+            let w = win.geometry.width;
+            let h = win.geometry.height;
+            drop(windows);
+            self.push_event(DisplayEvent::WindowResized {
+                window,
+                width: w,
+                height: h,
+                scale_factor,
+            });
+            self.push_event(DisplayEvent::WindowExposed {
+                window,
+                rect: Rect::new(0, 0, w, h),
+            });
+        }
+    }
+
+    /// Updates window decoration insets reported by the native host OS.
+    pub fn set_window_insets(
+        &self,
+        window: WindowId,
+        top: i32,
+        left: i32,
+        bottom: i32,
+        right: i32,
+    ) {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.geometry.inset_top = top;
+            win.geometry.inset_left = left;
+            win.geometry.inset_bottom = bottom;
+            win.geometry.inset_right = right;
+        }
+    }
+
+    /// Updates window outer position reported by the native host OS and queues a move event.
+    pub fn notify_host_move(&self, window: WindowId, x: i32, y: i32) {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.geometry.x = x;
+            win.geometry.y = y;
+        }
+        self.push_event(DisplayEvent::WindowMoved { window, x, y });
+    }
+
+    /// Returns a cloned copy of `window`'s ARGB framebuffer `(width, height, pixels)`.
+    #[must_use]
+    pub fn snapshot_window(&self, window: WindowId) -> Option<(u32, u32, Vec<u32>)> {
+        let windows = self.windows.read();
+        let win = windows.get(&window)?;
+        Some((win.geometry.width, win.geometry.height, win.pixels.clone()))
+    }
+
+    /// Counts how many pixels in `window` differ from its initial background fill (useful for
+    /// verifying that AWT/Swing components actually painted content in tests).
+    #[must_use]
+    pub fn window_painted_pixel_count(&self, window: WindowId) -> usize {
+        let windows = self.windows.read();
+        let Some(win) = windows.get(&window) else {
+            return 0;
+        };
+        let bg = if win.transparent {
+            0x00_00_00_00
+        } else {
+            DEFAULT_OPAQUE_BG
+        };
+        win.pixels.iter().filter(|&&p| p != bg).count()
+    }
+
+    /// Returns metadata for all open windows in bottom-to-top z-order.
+    #[must_use]
+    pub fn all_window_snapshots(&self) -> Vec<WindowMetaSnapshot> {
+        let z = self.z_order.read();
+        let windows = self.windows.read();
+        let focused = *self.focused.read();
+        z.iter()
+            .enumerate()
+            .filter_map(|(z_index, id)| {
+                let w = windows.get(id)?;
+                Some(WindowMetaSnapshot {
+                    id: w.id,
+                    title: w.title.clone(),
+                    x: w.geometry.x,
+                    y: w.geometry.y,
+                    width: w.geometry.width,
+                    height: w.geometry.height,
+                    visible: w.visible,
+                    decorated: w.decorated,
+                    resizable: w.resizable,
+                    always_on_top: w.always_on_top,
+                    modal: w.modal,
+                    transparent: w.transparent,
+                    focused: focused == Some(w.id),
+                    state: w.state,
+                    cursor: w.cursor,
+                    opacity: w.opacity,
+                    kind: w.kind,
+                    parent: w.parent,
+                    z_index,
+                })
+            })
+            .collect()
+    }
+
+    /// Returns `true` if `window` exists and is currently visible.
+    #[must_use]
+    pub fn is_window_visible(&self, window: WindowId) -> bool {
+        self.windows.read().get(&window).is_some_and(|w| w.visible)
+    }
+
+    /// Extracts dirty pixels for `window` into `out` in little-endian `[B, G, R, A]` order
+    /// (matching `0xAARRGGBB` `u32` byte layout for fast GPU texture upload with a `.bgra`
+    /// shader swizzle). Returns `(window_width, window_height, dirty_rect)` if any pixels were
+    /// copied, or `None` if nothing changed and `force_full` is `false`.
+    pub fn take_dirty_bgra_patch(
+        &self,
+        window: WindowId,
+        force_full: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<(u32, u32, Rect)> {
+        let mut windows = self.windows.write();
+        let win = windows.get_mut(&window)?;
+        let fb_w = win.geometry.width.max(1);
+        let fb_h = win.geometry.height.max(1);
+        let dirty = if force_full {
+            win.dirty = None;
+            Rect::new(0, 0, fb_w, fb_h)
+        } else {
+            let rect = win.dirty.take()?;
+            clamp_rect(rect, fb_w, fb_h)
+        };
+        if dirty.is_empty() {
+            return None;
+        }
+        let stride = fb_w as usize;
+        let ox = usize::try_from(dirty.x.max(0)).unwrap_or(0);
+        let oy = usize::try_from(dirty.y.max(0)).unwrap_or(0);
+        let pw = dirty.width as usize;
+        let ph = dirty.height as usize;
+        let byte_len = pw.saturating_mul(ph).saturating_mul(4);
+        out.clear();
+        out.reserve(byte_len);
+        let force_opaque = !win.transparent;
+        for row in oy..(oy + ph) {
+            let start = row * stride + ox;
+            let end = (start + pw).min(win.pixels.len());
+            if let Some(slice) = win.pixels.get(start..end) {
+                if force_opaque {
+                    for &argb in slice {
+                        out.extend_from_slice(&(argb | 0xFF00_0000).to_le_bytes());
+                    }
+                } else {
+                    for &argb in slice {
+                        out.extend_from_slice(&argb.to_le_bytes());
+                    }
+                }
+            }
+        }
+        Some((fb_w, fb_h, dirty))
+    }
+
+    /// Returns `true` if any window currently has a dirty region waiting to be drained.
+    #[must_use]
+    pub fn has_dirty_frames(&self) -> bool {
+        self.windows.read().values().any(|w| w.dirty.is_some())
+    }
+
+    /// Extracts dirty RGBA8 pixel updates for all windows that changed since the last call.
+    pub fn take_dirty_frames(&self) -> Vec<WindowFrameUpdate> {
+        let z = self.z_order.read().clone();
+        let mut windows = self.windows.write();
+        let mut updates = Vec::new();
+        for id in z {
+            if let Some(win) = windows.get_mut(&id)
+                && let Some(update) = win.take_dirty_rgba()
+            {
+                updates.push(update);
+            }
+        }
+        updates
+    }
+
+    /// Forces every visible window to be marked fully dirty (e.g., after reconnecting a client).
+    pub fn invalidate_all(&self) {
+        for win in self.windows.write().values_mut() {
+            win.mark_dirty(None);
+        }
+    }
+
+    /// Convenience helper for automated tests: injects move + press + release at `(x, y)`.
+    pub fn inject_click(&self, window: WindowId, x: i32, y: i32, button: MouseButton) {
+        let (sx, sy) = self.to_screen_coords(window, x, y);
+        let now = monotonic_millis();
+        self.pointer_x.store(sx, Ordering::Relaxed);
+        self.pointer_y.store(sy, Ordering::Relaxed);
+        self.push_event(DisplayEvent::MouseMoved {
+            window,
+            x,
+            y,
+            screen_x: sx,
+            screen_y: sy,
+            modifiers: Modifiers::empty(),
+            timestamp_ms: now,
+        });
+        self.push_event(DisplayEvent::MousePressed {
+            window,
+            x,
+            y,
+            screen_x: sx,
+            screen_y: sy,
+            button,
+            click_count: 1,
+            modifiers: button.to_modifier_bit(),
+            timestamp_ms: now + 1,
+        });
+        self.push_event(DisplayEvent::MouseReleased {
+            window,
+            x,
+            y,
+            screen_x: sx,
+            screen_y: sy,
+            button,
+            click_count: 1,
+            modifiers: Modifiers::empty(),
+            timestamp_ms: now + 2,
+        });
+    }
+
+    /// Convenience helper for automated tests: types a UTF-8 string into `window`.
+    pub fn inject_type_text(&self, window: WindowId, text: &str) {
+        let mut now = monotonic_millis();
+        for ch in text.chars() {
+            let vk_code = keycodes::char_to_vk(ch);
+            let shifted = ch.is_ascii_uppercase();
+            let mods = if shifted {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::empty()
+            };
+            let raw = keycodes::vk_to_x11_keycode(vk_code);
+            self.push_event(DisplayEvent::KeyPressed {
+                window,
+                key_code: vk_code,
+                key_location: keycodes::vk::LOCATION_STANDARD,
+                key_char: Some(ch),
+                raw_code: raw,
+                modifiers: mods,
+                timestamp_ms: now,
+            });
+            self.push_event(DisplayEvent::KeyTyped {
+                window,
+                ch,
+                modifiers: mods,
+                timestamp_ms: now + 1,
+            });
+            self.push_event(DisplayEvent::KeyReleased {
+                window,
+                key_code: vk_code,
+                key_location: keycodes::vk::LOCATION_STANDARD,
+                key_char: Some(ch),
+                raw_code: raw,
+                modifiers: mods,
+                timestamp_ms: now + 2,
+            });
+            now += 3;
+        }
+    }
+
+    fn to_screen_coords(&self, window: WindowId, x: i32, y: i32) -> (i32, i32) {
+        self.geometry(window)
+            .map_or((x, y), |g| (g.x + g.inset_left + x, g.y + g.inset_top + y))
+    }
+}
+
+impl DisplayBackend for VirtualDisplayBackend {
+    fn is_headful(&self) -> bool {
+        true
+    }
+
+    fn screens(&self) -> Vec<ScreenInfo> {
+        self.screens.read().clone()
+    }
+
+    fn create_window(&self, config: WindowConfig) -> Result<WindowId> {
+        let id = WindowId(self.next_window_id.fetch_add(1, Ordering::Relaxed));
+        let scale = self.screens.read().first().map_or(1.0, |s| s.scale_factor);
+        let visible = config.visible;
+        let is_popup = config.kind == WindowKind::Popup;
+        let width = config.width.max(1);
+        let height = config.height.max(1);
+        let win = VirtualWindow::new(id, config, scale);
+        self.windows.write().insert(id, win);
+        self.z_order.write().push(id);
+        if visible {
+            if !is_popup {
+                *self.focused.write() = Some(id);
+                self.push_event(DisplayEvent::WindowFocused {
+                    window: id,
+                    focused: true,
+                });
+            }
+            self.push_event(DisplayEvent::WindowExposed {
+                window: id,
+                rect: Rect::new(0, 0, width, height),
+            });
+        }
+        Ok(id)
+    }
+
+    fn destroy_window(&self, window: WindowId) -> Result<()> {
+        self.windows.write().remove(&window);
+        self.z_order.write().retain(|&id| id != window);
+        let mut focused = self.focused.write();
+        if *focused == Some(window) {
+            *focused = self.z_order.read().last().copied();
+        }
+        Ok(())
+    }
+
+    fn set_visible(&self, window: WindowId, visible: bool) -> Result<()> {
+        let (changed_to_visible, is_popup, width, height) = {
+            let mut windows = self.windows.write();
+            let Some(win) = windows.get_mut(&window) else {
+                return Ok(());
+            };
+            let was = win.visible;
+            win.visible = visible;
+            if visible {
+                win.mark_dirty(None);
+            }
+            (
+                !was && visible,
+                win.kind == WindowKind::Popup,
+                win.geometry.width,
+                win.geometry.height,
+            )
+        };
+        if changed_to_visible {
+            {
+                let mut z = self.z_order.write();
+                z.retain(|&id| id != window);
+                z.push(window);
+            }
+            if !is_popup {
+                *self.focused.write() = Some(window);
+                self.push_event(DisplayEvent::WindowFocused {
+                    window,
+                    focused: true,
+                });
+            }
+            self.push_event(DisplayEvent::WindowExposed {
+                window,
+                rect: Rect::new(0, 0, width, height),
+            });
+        }
+        Ok(())
+    }
+
+    fn set_bounds(&self, window: WindowId, x: i32, y: i32, width: u32, height: u32) -> Result<()> {
+        let (moved, resized, scale, final_w, final_h) = {
+            let mut windows = self.windows.write();
+            let Some(win) = windows.get_mut(&window) else {
+                return Ok(());
+            };
+            let moved = win.geometry.x != x || win.geometry.y != y;
+            win.geometry.x = x;
+            win.geometry.y = y;
+            let resized =
+                win.geometry.width != width.max(1) || win.geometry.height != height.max(1);
+            if resized {
+                win.resize(width, height);
+            }
+            (
+                moved,
+                resized,
+                win.geometry.scale_factor,
+                win.geometry.width,
+                win.geometry.height,
+            )
+        };
+        if moved {
+            self.push_event(DisplayEvent::WindowMoved { window, x, y });
+        }
+        if resized {
+            self.push_event(DisplayEvent::WindowResized {
+                window,
+                width: final_w,
+                height: final_h,
+                scale_factor: scale,
+            });
+            self.push_event(DisplayEvent::WindowExposed {
+                window,
+                rect: Rect::new(0, 0, final_w, final_h),
+            });
+        }
+        Ok(())
+    }
+
+    fn geometry(&self, window: WindowId) -> Option<WindowGeometry> {
+        self.windows.read().get(&window).map(|w| w.geometry)
+    }
+
+    fn set_title(&self, window: WindowId, title: &str) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.title = title.to_string();
+        }
+        Ok(())
+    }
+
+    fn set_resizable(&self, window: WindowId, resizable: bool) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.resizable = resizable;
+        }
+        Ok(())
+    }
+
+    fn set_decorated(&self, window: WindowId, decorated: bool) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.decorated = decorated;
+        }
+        Ok(())
+    }
+
+    fn set_always_on_top(&self, window: WindowId, always_on_top: bool) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.always_on_top = always_on_top;
+        }
+        Ok(())
+    }
+
+    fn set_state(&self, window: WindowId, state: WindowState) -> Result<()> {
+        let changed = {
+            let mut windows = self.windows.write();
+            if let Some(win) = windows.get_mut(&window) {
+                let changed = win.state != state;
+                win.state = state;
+                if matches!(state, WindowState::MaximizedBoth | WindowState::Fullscreen)
+                    && let Some(screen) = self.screens.read().first().cloned()
+                {
+                    win.geometry.x = screen.x;
+                    win.geometry.y = screen.y;
+                    win.resize(screen.width, screen.height);
+                }
+                changed
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.push_event(DisplayEvent::WindowStateChanged { window, state });
+        }
+        Ok(())
+    }
+
+    fn state(&self, window: WindowId) -> WindowState {
+        self.windows
+            .read()
+            .get(&window)
+            .map_or(WindowState::Normal, |w| w.state)
+    }
+
+    fn set_min_max_size(
+        &self,
+        window: WindowId,
+        min: Option<(u32, u32)>,
+        max: Option<(u32, u32)>,
+    ) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.min_size = min;
+            win.max_size = max;
+        }
+        Ok(())
+    }
+
+    fn set_icon(&self, window: WindowId, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.icon_rgba = Some((width, height, rgba.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn set_cursor(&self, window: WindowId, cursor: CursorKind) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.cursor = cursor;
+        }
+        Ok(())
+    }
+
+    fn set_opacity(&self, window: WindowId, opacity: f32) -> Result<()> {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.opacity = opacity.clamp(0.0, 1.0);
+            win.mark_dirty(None);
+        }
+        Ok(())
+    }
+
+    fn focus_window(&self, window: WindowId) -> Result<()> {
+        let prev = {
+            let mut focused = self.focused.write();
+            let prev = *focused;
+            *focused = Some(window);
+            prev
+        };
+        if prev != Some(window) {
+            if let Some(old) = prev {
+                self.push_event(DisplayEvent::WindowFocused {
+                    window: old,
+                    focused: false,
+                });
+            }
+            self.push_event(DisplayEvent::WindowFocused {
+                window,
+                focused: true,
+            });
+        }
+        Ok(())
+    }
+
+    fn to_front(&self, window: WindowId) -> Result<()> {
+        let mut z = self.z_order.write();
+        if let Some(pos) = z.iter().position(|&id| id == window) {
+            z.remove(pos);
+            z.push(window);
+        }
+        Ok(())
+    }
+
+    fn to_back(&self, window: WindowId) -> Result<()> {
+        let mut z = self.z_order.write();
+        if let Some(pos) = z.iter().position(|&id| id == window) {
+            z.remove(pos);
+            z.insert(0, window);
+        }
+        Ok(())
+    }
+
+    fn focused_window(&self) -> Option<WindowId> {
+        *self.focused.read()
+    }
+
+    fn window_list(&self) -> Vec<WindowId> {
+        self.z_order.read().clone()
+    }
+
+    fn with_surface_mut(&self, window: WindowId, f: &mut dyn FnMut(&mut [u32], u32, u32)) -> bool {
+        self.with_surface_mut_dirty(window, None, f)
+    }
+
+    fn with_surface_mut_dirty(
+        &self,
+        window: WindowId,
+        dirty: Option<Rect>,
+        f: &mut dyn FnMut(&mut [u32], u32, u32),
+    ) -> bool {
+        let mut windows = self.windows.write();
+        let Some(win) = windows.get_mut(&window) else {
+            return false;
+        };
+        let w = win.geometry.width;
+        let h = win.geometry.height;
+        f(&mut win.pixels, w, h);
+        win.mark_dirty(dirty);
+        true
+    }
+
+    fn with_surface(&self, window: WindowId, f: &mut dyn FnMut(&[u32], u32, u32)) -> bool {
+        let windows = self.windows.read();
+        let Some(win) = windows.get(&window) else {
+            return false;
+        };
+        f(&win.pixels, win.geometry.width, win.geometry.height);
+        true
+    }
+
+    fn mark_dirty(&self, window: WindowId, rect: Option<Rect>) {
+        if let Some(win) = self.windows.write().get_mut(&window) {
+            win.mark_dirty(rect);
+        }
+    }
+
+    fn flush(&self, window: Option<WindowId>) {
+        let callback = self.flush_callback.read().clone();
+        if let Some(cb) = callback {
+            cb(window);
+        }
+    }
+
+    fn poll_event(&self) -> Option<DisplayEvent> {
+        self.events.lock().pop_front()
+    }
+
+    fn wait_event(&self, timeout_ms: u64) -> Option<DisplayEvent> {
+        let mut queue = self.events.lock();
+        if let Some(ev) = queue.pop_front() {
+            return Some(ev);
+        }
+        if timeout_ms == 0 {
+            return None;
+        }
+        let _ = self
+            .events_cv
+            .wait_for(&mut queue, Duration::from_millis(timeout_ms));
+        queue.pop_front()
+    }
+
+    fn push_event(&self, event: DisplayEvent) {
+        match &event {
+            DisplayEvent::MouseMoved {
+                screen_x,
+                screen_y,
+                modifiers,
+                ..
+            }
+            | DisplayEvent::MouseEntered {
+                screen_x,
+                screen_y,
+                modifiers,
+                ..
+            }
+            | DisplayEvent::MouseExited {
+                screen_x,
+                screen_y,
+                modifiers,
+                ..
+            }
+            | DisplayEvent::MousePressed {
+                screen_x,
+                screen_y,
+                modifiers,
+                ..
+            }
+            | DisplayEvent::MouseReleased {
+                screen_x,
+                screen_y,
+                modifiers,
+                ..
+            }
+            | DisplayEvent::MouseWheel {
+                screen_x,
+                screen_y,
+                modifiers,
+                ..
+            } => {
+                self.pointer_x.store(*screen_x, Ordering::Relaxed);
+                self.pointer_y.store(*screen_y, Ordering::Relaxed);
+                self.modifiers.store(modifiers.bits(), Ordering::Relaxed);
+            }
+            DisplayEvent::KeyPressed { modifiers, .. }
+            | DisplayEvent::KeyReleased { modifiers, .. }
+            | DisplayEvent::KeyTyped { modifiers, .. } => {
+                self.modifiers.store(modifiers.bits(), Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        {
+            let mut queue = self.events.lock();
+            // Coalesce consecutive MouseMoved events for the same window & modifier state so
+            // high-polling-rate pointers never build up an input backlog.
+            if let DisplayEvent::MouseMoved {
+                window: new_win,
+                modifiers: new_mods,
+                ..
+            } = event
+                && let Some(DisplayEvent::MouseMoved {
+                    window: prev_win,
+                    modifiers: prev_mods,
+                    ..
+                }) = queue.back()
+                && *prev_win == new_win
+                && *prev_mods == new_mods
+                && let Some(last) = queue.back_mut()
+            {
+                *last = event;
+            } else {
+                queue.push_back(event);
+            }
+        }
+        self.events_cv.notify_all();
+        self.events_notify.notify_waiters();
+    }
+
+    fn wakeup(&self) {
+        self.events.lock().push_back(DisplayEvent::Wakeup);
+        self.events_cv.notify_all();
+        self.events_notify.notify_waiters();
+    }
+
+    fn event_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.events_notify.clone())
+    }
+
+    fn pointer_position(&self) -> (i32, i32) {
+        (
+            self.pointer_x.load(Ordering::Relaxed),
+            self.pointer_y.load(Ordering::Relaxed),
+        )
+    }
+
+    fn modifier_state(&self) -> Modifiers {
+        Modifiers::from_bits_truncate(self.modifiers.load(Ordering::Relaxed))
+    }
+
+    fn set_pointer_position(&self, x: i32, y: i32) -> Result<()> {
+        self.pointer_x.store(x, Ordering::Relaxed);
+        self.pointer_y.store(y, Ordering::Relaxed);
+        // Find topmost visible window under (x, y) and emit MouseMoved.
+        let z = self.z_order.read().clone();
+        let windows = self.windows.read();
+        for id in z.into_iter().rev() {
+            if let Some(win) = windows.get(&id)
+                && win.visible
+            {
+                let rx = x - win.geometry.x - win.geometry.inset_left;
+                let ry = y - win.geometry.y - win.geometry.inset_top;
+                if rx >= 0
+                    && ry >= 0
+                    && rx < win.geometry.width.cast_signed()
+                    && ry < win.geometry.height.cast_signed()
+                {
+                    let mods = self.modifier_state();
+                    drop(windows);
+                    self.push_event(DisplayEvent::MouseMoved {
+                        window: id,
+                        x: rx,
+                        y: ry,
+                        screen_x: x,
+                        screen_y: y,
+                        modifiers: mods,
+                        timestamp_ms: monotonic_millis(),
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn capture_screen(&self, rect: Rect) -> Result<Vec<u32>> {
+        let rw = rect.width as usize;
+        let rh = rect.height as usize;
+        let bg = self
+            .system_colors
+            .read()
+            .first()
+            .copied()
+            .unwrap_or(DEFAULT_OPAQUE_BG);
+        let mut out = vec![bg; rw.saturating_mul(rh)];
+        if rect.is_empty() {
+            return Ok(out);
+        }
+        let z = self.z_order.read().clone();
+        let windows = self.windows.read();
+        for id in z {
+            let Some(win) = windows.get(&id) else {
+                continue;
+            };
+            if !win.visible || win.state == WindowState::Iconified {
+                continue;
+            }
+            let wx = win.geometry.x + win.geometry.inset_left;
+            let wy = win.geometry.y + win.geometry.inset_top;
+            let ww = win.geometry.width as usize;
+            let wh = win.geometry.height as usize;
+            let x0 = rect.x.max(wx);
+            let y0 = rect.y.max(wy);
+            let x1 = (rect.x + rect.width.cast_signed()).min(wx + win.geometry.width.cast_signed());
+            let y1 =
+                (rect.y + rect.height.cast_signed()).min(wy + win.geometry.height.cast_signed());
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            for sy in y0..y1 {
+                let dst_y = usize::try_from(sy - rect.y).unwrap_or(0);
+                let src_y = usize::try_from(sy - wy).unwrap_or(0);
+                if src_y >= wh || dst_y >= rh {
+                    continue;
+                }
+                for sx in x0..x1 {
+                    let dst_x = usize::try_from(sx - rect.x).unwrap_or(0);
+                    let src_x = usize::try_from(sx - wx).unwrap_or(0);
+                    if src_x >= ww || dst_x >= rw {
+                        continue;
+                    }
+                    let Some(&source_pixel) = win.pixels.get(src_y * ww + src_x) else {
+                        continue;
+                    };
+                    let Some(dst_pixel) = out.get_mut(dst_y * rw + dst_x) else {
+                        continue;
+                    };
+                    *dst_pixel = if win.transparent || win.opacity < 0.999 {
+                        blend_argb(*dst_pixel, source_pixel, win.opacity)
+                    } else {
+                        source_pixel | 0xFF00_0000
+                    };
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn beep(&self) {
+        self.beep_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn clipboard_get(&self) -> Option<ClipboardData> {
+        self.clipboard.read().clone()
+    }
+
+    fn clipboard_set(&self, data: ClipboardData) -> Result<()> {
+        *self.clipboard.write() = Some(data);
+        Ok(())
+    }
+
+    fn show_file_dialog(&self, request: FileDialogRequest) -> Result<Option<Vec<SelectedFile>>> {
+        let handler = self.file_dialog_handler.read().clone();
+        if let Some(handler) = handler {
+            return handler(request);
+        }
+        Ok(None)
+    }
+
+    fn save_file_bytes(&self, filename: &str, bytes: &[u8]) -> Result<bool> {
+        let handler = self.save_file_handler.read().clone();
+        if let Some(handler) = handler {
+            return handler(filename, bytes);
+        }
+        Ok(false)
+    }
+
+    fn desktop_action(&self, action: DesktopAction) -> Result<bool> {
+        let handler = self.desktop_action_handler.read().clone();
+        if let Some(handler) = handler {
+            return handler(action);
+        }
+        Ok(false)
+    }
+
+    fn tray_add(&self, mut config: TrayIconConfig) -> Result<u64> {
+        let id = self.next_tray_id.fetch_add(1, Ordering::Relaxed);
+        config.id = id;
+        self.trays.write().insert(
+            id,
+            TrayEntry {
+                config,
+                last_notification: None,
+            },
+        );
+        Ok(id)
+    }
+
+    fn tray_update(&self, config: TrayIconConfig) -> Result<()> {
+        if let Some(entry) = self.trays.write().get_mut(&config.id) {
+            entry.config = config;
+        }
+        Ok(())
+    }
+
+    fn tray_remove(&self, id: u64) -> Result<()> {
+        self.trays.write().remove(&id);
+        Ok(())
+    }
+
+    fn tray_notify(&self, id: u64, caption: &str, text: &str) -> Result<()> {
+        if let Some(entry) = self.trays.write().get_mut(&id) {
+            entry.last_notification = Some((caption.to_string(), text.to_string()));
+        }
+        Ok(())
+    }
+
+    fn taskbar_set_badge(&self, badge: Option<&str>) -> Result<()> {
+        *self.taskbar_badge.write() = badge.map(str::to_string);
+        Ok(())
+    }
+
+    fn taskbar_set_progress(&self, value: Option<i32>) -> Result<()> {
+        *self.taskbar_progress.write() = value;
+        Ok(())
+    }
+
+    fn system_colors(&self) -> [u32; 26] {
+        *self.system_colors.read()
+    }
+
+    fn js_bridge(&self) -> Option<Arc<dyn JsBridge>> {
+        self.js_bridge.read().clone()
+    }
+
+    fn audio_bridge(&self) -> Option<Arc<dyn AudioBridge>> {
+        self.audio_bridge.read().clone()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn clamp_rect(rect: Rect, max_w: u32, max_h: u32) -> Rect {
+    let x0 = rect.x.max(0);
+    let y0 = rect.y.max(0);
+    let x1 = (i64::from(rect.x) + i64::from(rect.width)).min(i64::from(max_w));
+    let y1 = (i64::from(rect.y) + i64::from(rect.height)).min(i64::from(max_h));
+    if x1 <= i64::from(x0) || y1 <= i64::from(y0) {
+        return Rect::default();
+    }
+    Rect::new(
+        x0,
+        y0,
+        u32::try_from(x1 - i64::from(x0)).unwrap_or(0),
+        u32::try_from(y1 - i64::from(y0)).unwrap_or(0),
+    )
+}
+
+fn blend_argb(dst: u32, src: u32, opacity: f32) -> u32 {
+    let sa = (f32::from(((src >> 24) & 0xFF) as u8) * opacity.clamp(0.0, 1.0)) / 255.0;
+    let inv = 1.0 - sa;
+    let sr = f32::from(((src >> 16) & 0xFF) as u8);
+    let sg = f32::from(((src >> 8) & 0xFF) as u8);
+    let sb = f32::from((src & 0xFF) as u8);
+    let dr = f32::from(((dst >> 16) & 0xFF) as u8);
+    let dg = f32::from(((dst >> 8) & 0xFF) as u8);
+    let db = f32::from((dst & 0xFF) as u8);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let r = dr.mul_add(inv, sr * sa).round().clamp(0.0, 255.0) as u32;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let g = dg.mul_add(inv, sg * sa).round().clamp(0.0, 255.0) as u32;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let b = db.mul_add(inv, sb * sa).round().clamp(0.0, 255.0) as u32;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+pub(crate) fn monotonic_millis() -> i64 {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+        )
+        .unwrap_or(0)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        COUNTER.fetch_add(1, Ordering::Relaxed).cast_signed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_virtual_window_lifecycle_and_compositor() -> Result<()> {
+        let backend = VirtualDisplayBackend::new(800, 600);
+        let id = backend.create_window(WindowConfig {
+            title: "Test Frame".to_string(),
+            x: 10,
+            y: 20,
+            width: 100,
+            height: 80,
+            visible: true,
+            ..WindowConfig::default()
+        })?;
+        assert!(backend.is_headful());
+        assert_eq!(backend.window_list(), vec![id]);
+        assert_eq!(backend.focused_window(), Some(id));
+
+        // Paint a solid red rectangle into the window surface.
+        assert!(backend.with_surface_mut(id, &mut |pixels, w, _h| {
+            for y in 0..10usize {
+                for x in 0..10usize {
+                    if let Some(pixel) = pixels.get_mut(y * (w as usize) + x) {
+                        *pixel = 0xFF_FF_00_00;
+                    }
+                }
+            }
+        }));
+        assert_eq!(backend.window_painted_pixel_count(id), 100);
+
+        let screen = backend.capture_screen(Rect::new(10, 20, 20, 20))?;
+        assert_eq!(screen.first().copied(), Some(0xFF_FF_00_00));
+        assert_eq!(screen.get(15).copied(), Some(DEFAULT_OPAQUE_BG));
+
+        let frames = backend.take_dirty_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            frames.first().and_then(|frame| frame.rgba.get(0..4)),
+            Some([0xFF, 0x00, 0x00, 0xFF].as_slice())
+        );
+
+        backend.inject_click(id, 5, 5, MouseButton::Left);
+        let mut saw_press = false;
+        while let Some(ev) = backend.poll_event() {
+            if matches!(ev, DisplayEvent::MousePressed { x: 5, y: 5, .. }) {
+                saw_press = true;
+            }
+        }
+        assert!(saw_press);
+
+        backend.destroy_window(id)?;
+        assert_eq!(backend.window_list(), Vec::new());
+        Ok(())
+    }
+}

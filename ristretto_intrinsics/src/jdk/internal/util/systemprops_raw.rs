@@ -146,6 +146,27 @@ pub async fn vm_properties<T: Thread + 'static>(
     // Propagate `--illegal-native-access` and `--enable-native-access` runtime arguments into
     // `jdk.module.*` system properties so `ModuleBootstrap` observes them directly.
     properties::apply_native_access_properties(&*vm, &mut system_properties);
+    if crate::sun::awt::display_state::AwtDisplayState::is_headful(&*vm) {
+        system_properties
+            .entry("java.awt.headless".to_string())
+            .or_insert_with(|| "false".to_string());
+        system_properties
+            .entry("sun.java2d.opengl".to_string())
+            .or_insert_with(|| "false".to_string());
+        system_properties
+            .entry("sun.java2d.xrender".to_string())
+            .or_insert_with(|| "false".to_string());
+        system_properties
+            .entry("sun.java2d.d3d".to_string())
+            .or_insert_with(|| "false".to_string());
+        system_properties
+            .entry("sun.java2d.metal".to_string())
+            .or_insert_with(|| "false".to_string());
+    } else if vm.display_backend().is_some() {
+        system_properties
+            .entry("java.awt.headless".to_string())
+            .or_insert_with(|| "true".to_string());
+    }
     #[cfg(target_os = "windows")]
     let boot_library_path = java_home.join("bin");
     #[cfg(not(target_os = "windows"))]

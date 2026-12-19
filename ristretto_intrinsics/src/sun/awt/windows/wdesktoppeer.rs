@@ -1,23 +1,61 @@
+use crate::sun::awt::display_state::AwtDisplayState;
 use ristretto_classfile::JAVA_11;
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{DesktopAction, JavaObject, Parameters, Result, Thread};
+use std::path::Path;
 use std::sync::Arc;
 
 #[intrinsic_method(
     "sun/awt/windows/WDesktopPeer.ShellExecute(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
     Any
 )]
-pub fn shell_execute<T: Thread + 'static>(
-    _thread: Arc<T>,
+pub async fn shell_execute<T: Thread + 'static>(
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _verb_j = parameters.pop_reference()?;
-    let _file_or_uri_j = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/windows/WDesktopPeer.ShellExecute(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".to_string()).into())
+    let verb_val = parameters.pop()?;
+    let target_val = parameters.pop()?;
+    if target_val.is_null() {
+        let err = "Target path or URI is null".to_object(&thread).await?;
+        return Ok(Some(err));
+    }
+    let target = target_val.as_string()?;
+    let verb = if verb_val.is_null() {
+        "open".to_string()
+    } else {
+        verb_val.as_string()?
+    };
+    let action = match verb.to_ascii_lowercase().as_str() {
+        "edit" => DesktopAction::Edit(target),
+        "print" => DesktopAction::Print(target),
+        "mail" => DesktopAction::Mail(target),
+        "browse" => DesktopAction::Browse(target),
+        _ => {
+            if target.starts_with("mailto:") {
+                DesktopAction::Mail(target)
+            } else if target.starts_with("http://") || target.starts_with("https://") {
+                DesktopAction::Browse(target)
+            } else {
+                DesktopAction::Open(target)
+            }
+        }
+    };
+    let vm = thread.vm()?;
+    let ok = if let Some(backend) = AwtDisplayState::backend(vm.as_ref()) {
+        backend.desktop_action(action)?
+    } else {
+        false
+    };
+    if ok {
+        Ok(Some(Value::Object(None)))
+    } else {
+        let msg = "Desktop action unsupported or failed"
+            .to_object(&thread)
+            .await?;
+        Ok(Some(msg))
+    }
 }
 
 #[intrinsic_method(
@@ -28,10 +66,8 @@ pub fn get_default_browser<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDesktopPeer.getDefaultBrowser()Ljava/lang/String;".to_string(),
-    )
-    .into())
+    // Returning null directs WDesktopPeer.launchUriInBrowser to fall back to ShellExecute(uri, "open").
+    Ok(Some(Value::Object(None)))
 }
 
 #[intrinsic_method("sun/awt/windows/WDesktopPeer.init()V", GreaterThanOrEqual(JAVA_11))]
@@ -39,7 +75,7 @@ pub fn init<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/windows/WDesktopPeer.init()V".to_string()).into())
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -47,14 +83,25 @@ pub fn init<T: Thread + 'static>(
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn move_to_trash<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _jpath = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDesktopPeer.moveToTrash(Ljava/lang/String;)Z".to_string(),
-    )
-    .into())
+    let jpath = parameters.pop()?;
+    if jpath.is_null() {
+        return Ok(Some(Value::from(false)));
+    }
+    let path_str = jpath.as_string()?;
+    let path = Path::new(&path_str);
+    let vm = thread.vm()?;
+    crate::sandbox::check_file_delete(vm.as_ref(), path)?;
+    let removed = if path.is_dir() {
+        std::fs::remove_dir_all(path).is_ok()
+    } else if path.exists() {
+        std::fs::remove_file(path).is_ok()
+    } else {
+        false
+    };
+    Ok(Some(Value::from(removed)))
 }
 
 #[intrinsic_method(
@@ -66,10 +113,7 @@ pub fn set_sudden_termination_enabled<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _enabled = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDesktopPeer.setSuddenTerminationEnabled(Z)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -78,60 +122,32 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_shell_execute() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = shell_execute(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+    async fn test_wdesktoppeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(init(thread.clone(), Parameters::default())?, None);
+        assert_eq!(
+            get_default_browser(thread.clone(), Parameters::default())?,
+            Some(Value::Object(None))
         );
         assert_eq!(
-            "sun/awt/windows/WDesktopPeer.ShellExecute(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
-            result.unwrap_err().to_string()
+            set_sudden_termination_enabled(
+                thread.clone(),
+                Parameters::new(vec![Value::from(true)]),
+            )?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_default_browser() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_default_browser(thread, Parameters::default());
         assert_eq!(
-            "sun/awt/windows/WDesktopPeer.getDefaultBrowser()Ljava/lang/String;",
-            result.unwrap_err().to_string()
+            move_to_trash(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            Some(Value::from(false))
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_init() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WDesktopPeer.init()V",
-            result.unwrap_err().to_string()
+        assert!(
+            shell_execute(
+                thread,
+                Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+            )
+            .await?
+            .is_some()
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_move_to_trash() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = move_to_trash(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/awt/windows/WDesktopPeer.moveToTrash(Ljava/lang/String;)Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_sudden_termination_enabled() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result =
-            set_sudden_termination_enabled(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/windows/WDesktopPeer.setSuddenTerminationEnabled(Z)V",
-            result.unwrap_err().to_string()
-        );
+        Ok(())
     }
 }

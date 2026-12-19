@@ -6,6 +6,7 @@ inventory = true
 
 [spec]
 jvms2 = "https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-2.html"
+jvms5 = "https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html"
 jvms6 = "https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html"
 jls15 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html"
 
@@ -57,3 +58,10 @@ spec = ["jvms2", "jvms6"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Exception handler catch-class resolution failures (e.g. IllegalAccessError) propagate out of hot JIT frames past subsequent catch handlers instead of being swallowed as non-matches."
+
+[[case]]
+id = "JVMS.JIT.PROTECTED_ACCESS_INLINING"
+spec = ["jvms5", "jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot JIT inlining, CHA devirtualization and invalidation, polymorphic dispatch, and field folding preserve JVMS 5.4.4 protected accessibility semantics across package boundaries."

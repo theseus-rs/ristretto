@@ -1,34 +1,41 @@
+use crate::sun::lwawt::macosx::lwctoolkit::MacOsAwtState;
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method("sun/lwawt/macosx/CCheckboxMenuItem.nativeSetIsCheckbox(J)V", Any)]
 pub fn native_set_is_checkbox<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _model_ptr = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.lwawt.macosx.CCheckboxMenuItem.nativeSetIsCheckbox(J)V".to_string(),
-    )
-    .into())
+    let model_ptr = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    if let Some(mac) = MacOsAwtState::try_for_vm(vm.as_ref())
+        && let Some(item) = mac.menus.write().get_mut(&model_ptr)
+    {
+        item.is_checkbox = true;
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/lwawt/macosx/CCheckboxMenuItem.nativeSetState(JZ)V", Any)]
 pub fn native_set_state<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _state = parameters.pop_bool()?;
-    let _model_ptr = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.lwawt.macosx.CCheckboxMenuItem.nativeSetState(JZ)V".to_string(),
-    )
-    .into())
+    let state = parameters.pop_bool()?;
+    let model_ptr = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    let vm = thread.vm()?;
+    if let Some(mac) = MacOsAwtState::try_for_vm(vm.as_ref())
+        && let Some(item) = mac.menus.write().get_mut(&model_ptr)
+    {
+        item.checked = state;
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -36,25 +43,19 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_native_set_is_checkbox() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_set_is_checkbox(thread, Parameters::new(vec![Value::Long(0)]));
+    async fn test_checkbox_menu_item() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(
-            "sun.lwawt.macosx.CCheckboxMenuItem.nativeSetIsCheckbox(J)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_native_set_state() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_set_state(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::from(false)]),
+            native_set_is_checkbox(thread.clone(), Parameters::new(vec![Value::Long(0)]))?,
+            None
         );
         assert_eq!(
-            "sun.lwawt.macosx.CCheckboxMenuItem.nativeSetState(JZ)V",
-            result.unwrap_err().to_string()
+            native_set_state(
+                thread,
+                Parameters::new(vec![Value::Long(0), Value::from(true)]),
+            )?,
+            None
         );
+        Ok(())
     }
 }

@@ -2,7 +2,7 @@ use crate::sun::java2d::software::{Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::{Parameters, Result, Thread};
+use ristretto_types::{Parameters, Rect, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -32,7 +32,22 @@ pub fn fill_rect<T: Thread + 'static>(
     if ctx.clip.is_empty() {
         return Ok(None);
     }
-    dst_desc.with_writer(|writer| {
+    let dst_max_x = i32::try_from(dst_desc.width).unwrap_or(i32::MAX);
+    let dst_max_y = i32::try_from(dst_desc.height).unwrap_or(i32::MAX);
+    let dx0 = x.max(0).max(ctx.clip.lox);
+    let dy0 = y.max(0).max(ctx.clip.loy);
+    let dx1 = x.saturating_add(w).min(dst_max_x).min(ctx.clip.hix);
+    let dy1 = y.saturating_add(h).min(dst_max_y).min(ctx.clip.hiy);
+    if dx0 >= dx1 || dy0 >= dy1 {
+        return Ok(None);
+    }
+    let dirty = Rect::new(
+        dx0,
+        dy0,
+        (dx1 - dx0).cast_unsigned(),
+        (dy1 - dy0).cast_unsigned(),
+    );
+    dst_desc.with_writer_dirty(Some(dirty), |writer| {
         writer.fill_rect_clipped(&ctx.clip, x, y, w, h, ctx.color_argb, ctx.composite);
     })?;
     Ok(None)

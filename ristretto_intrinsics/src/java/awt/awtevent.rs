@@ -1,7 +1,6 @@
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -23,10 +22,8 @@ pub fn native_set_source<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _peer = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "java.awt.AWTEvent.nativeSetSource(Ljava/awt/peer/ComponentPeer;)V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop_reference().ok();
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -42,12 +39,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_native_set_source() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_set_source(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "java.awt.AWTEvent.nativeSetSource(Ljava/awt/peer/ComponentPeer;)V",
-            result.unwrap_err().to_string()
-        );
+    async fn test_native_set_source() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let result = native_set_source(thread, Parameters::new(vec![Value::Object(None)]))?;
+        assert_eq!(result, None);
+        Ok(())
     }
 }

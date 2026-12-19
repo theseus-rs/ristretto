@@ -1,7 +1,6 @@
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -11,11 +10,9 @@ pub fn can_convert<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _ch = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDefaultFontCharset.canConvert(C)Z".to_string(),
-    )
-    .into())
+    let ch = parameters.pop_int()?;
+    let _this = parameters.pop().ok();
+    Ok(Some(Value::from((0..=0xFFFF).contains(&ch))))
 }
 
 #[intrinsic_method("sun/awt/windows/WDefaultFontCharset.initIDs()V", Any)]
@@ -23,10 +20,7 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDefaultFontCharset.initIDs()V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -34,22 +28,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_can_convert() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = can_convert(thread, Parameters::new(vec![Value::Int(0)]));
+    async fn test_wdefaultfontcharset_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(init_ids(thread.clone(), Parameters::default())?, None);
         assert_eq!(
-            "sun/awt/windows/WDefaultFontCharset.canConvert(C)Z",
-            result.unwrap_err().to_string()
+            can_convert(thread, Parameters::new(vec![Value::Int(i32::from(b'A'))]))?,
+            Some(Value::from(true))
         );
-    }
-
-    #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WDefaultFontCharset.initIDs()V",
-            result.unwrap_err().to_string()
-        );
+        Ok(())
     }
 }

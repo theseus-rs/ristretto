@@ -164,6 +164,41 @@ pub async fn length_0<T: Thread + 'static>(
     randomaccessfile::length_0(thread, parameters).await
 }
 
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
+fn map_open_error(path: &str, error: &std::io::Error) -> ristretto_types::Error {
+    #[cfg(not(target_os = "windows"))]
+    {
+        match error.kind() {
+            ErrorKind::NotFound => {
+                FileNotFoundException([path, " (No such file or directory)"].concat())
+            }
+            ErrorKind::IsADirectory => FileNotFoundException([path, " (Is a directory)"].concat()),
+            ErrorKind::PermissionDenied => {
+                AccessControlException(["Access denied: ", path].concat())
+            }
+            ErrorKind::InvalidInput => {
+                IllegalArgumentException(["Invalid file path: ", path].concat())
+            }
+            ErrorKind::InvalidFilename => IoException(["Invalid filename: ", path].concat()),
+            _ => IoException(format!("IO error opening file '{path}': {error}")),
+        }
+        .into()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        FileNotFoundException(
+            [
+                path,
+                " (",
+                &crate::java::io::filesystem::open_error_message(error),
+                ")",
+            ]
+            .concat(),
+        )
+        .into()
+    }
+}
+
 #[intrinsic_method("java/io/FileInputStream.open0(Ljava/lang/String;)V", Any)]
 pub async fn open_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -196,6 +231,8 @@ pub async fn open_0<T: Thread + 'static>(
     {
         let file_result;
         let resolved_path = resolve_path(&thread, &path)?;
+        let vm_check = thread.vm()?;
+        crate::sandbox::check_file_read(vm_check.as_ref(), &resolved_path)?;
 
         #[cfg(target_os = "wasi")]
         {
@@ -234,43 +271,7 @@ pub async fn open_0<T: Thread + 'static>(
                 filedescriptor::set_file_descriptor(vm.as_ref(), &mut file_descriptor, fd)?;
                 Ok(None)
             }
-            Err(error) => {
-                #[cfg(not(target_os = "windows"))]
-                {
-                    let error = match error.kind() {
-                        ErrorKind::NotFound => {
-                            FileNotFoundException([&path, " (No such file or directory)"].concat())
-                        }
-                        ErrorKind::IsADirectory => {
-                            FileNotFoundException([&path, " (Is a directory)"].concat())
-                        }
-                        ErrorKind::PermissionDenied => {
-                            AccessControlException(["Access denied: ", &path].concat())
-                        }
-                        ErrorKind::InvalidInput => {
-                            IllegalArgumentException(["Invalid file path: ", &path].concat())
-                        }
-                        ErrorKind::InvalidFilename => {
-                            IoException(["Invalid filename: ", &path].concat())
-                        }
-                        _ => IoException(format!("IO error opening file '{path}': {error}")),
-                    };
-                    Err(error.into())
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    Err(FileNotFoundException(
-                        [
-                            &path,
-                            " (",
-                            &crate::java::io::filesystem::open_error_message(&error),
-                            ")",
-                        ]
-                        .concat(),
-                    )
-                    .into())
-                }
-            }
+            Err(error) => Err(map_open_error(&path, &error)),
         }
     }
 }

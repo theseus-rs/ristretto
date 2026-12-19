@@ -3,6 +3,8 @@
 //! The component receives JSON requests and reads a Java runtime mounted at /jdk.
 //! stdout carries JSON events; Java output is encoded as bytes so split UTF-8 writes survive.
 
+mod gui;
+
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
 use ristretto_compiler::{
     ClassPathIndex, ColorMode, Compiler as RistrettoCompiler, CompilerOptions, DebugInfo,
@@ -853,7 +855,7 @@ struct ReloadEntry {
 }
 
 #[cfg(target_family = "wasm")]
-mod wasm_state {
+pub(crate) mod wasm_state {
     #[cfg(target_feature = "atomics")]
     compile_error!("playground wasm state requires single-threaded wasm (without atomics)");
 
@@ -863,7 +865,7 @@ mod wasm_state {
     /// component export invocation (`__wasm_task_hook`), which would otherwise drop active
     /// request futures and cached VM sessions between `start_request`, `poll_request`, and
     /// subsequent requests.
-    pub(super) struct WasmGlobal<T>(T);
+    pub(crate) struct WasmGlobal<T>(T);
 
     #[expect(
         unsafe_code,
@@ -874,11 +876,11 @@ mod wasm_state {
     unsafe impl<T> Sync for WasmGlobal<T> {}
 
     impl<T> WasmGlobal<T> {
-        pub(super) const fn new(value: T) -> Self {
+        pub(crate) const fn new(value: T) -> Self {
             Self(value)
         }
 
-        pub(super) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        pub(crate) fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
             f(&self.0)
         }
     }
@@ -1234,6 +1236,86 @@ mod component {
 
         fn lsp_message(message: String) -> String {
             super::lsp_handle_message(&message)
+        }
+
+        fn gui_stage_file(path: String, data: Vec<u8>) -> String {
+            match super::gui::stage_file(&path, &data) {
+                Ok(()) => String::new(),
+                Err(message) => message,
+            }
+        }
+
+        fn gui_start(request: String) -> String {
+            match super::gui::start_gui(&request) {
+                Ok(()) => String::new(),
+                Err(message) => message,
+            }
+        }
+
+        fn gui_poll() -> String {
+            with_runtime(|runtime| match runtime {
+                Ok(runtime) => super::gui::poll_gui(runtime),
+                Err(error) => serde_json::json!({
+                    "running": false,
+                    "error": error.to_string(),
+                    "windows": [],
+                    "console": [],
+                    "hostRequests": [],
+                })
+                .to_string(),
+            })
+        }
+
+        fn gui_push_event(event_json: String) {
+            super::gui::push_event_json(&event_json);
+        }
+
+        fn gui_take_frames() -> Vec<GuiFrame> {
+            super::gui::take_frames()
+                .into_iter()
+                .map(|f| GuiFrame {
+                    window: f.window.0,
+                    window_width: f.window_width,
+                    window_height: f.window_height,
+                    x: f.dirty_rect.x,
+                    y: f.dirty_rect.y,
+                    width: f.dirty_rect.width,
+                    height: f.dirty_rect.height,
+                    rgba: f.rgba,
+                })
+                .collect()
+        }
+
+        fn gui_take_audio() -> Vec<GuiAudio> {
+            super::gui::take_audio()
+                .into_iter()
+                .filter_map(|chunk| match chunk {
+                    ristretto_gui::AudioChunk::Pcm {
+                        sample_rate,
+                        channels,
+                        samples,
+                        ..
+                    } => Some(GuiAudio {
+                        kind: "pcm".to_string(),
+                        sample_rate,
+                        channels,
+                        pcm: samples,
+                        midi: Vec::new(),
+                    }),
+                    ristretto_gui::AudioChunk::Midi { message } => Some(GuiAudio {
+                        kind: "midi".to_string(),
+                        sample_rate: 0,
+                        channels: 0,
+                        pcm: Vec::new(),
+                        midi: message,
+                    }),
+                    ristretto_gui::AudioChunk::CloseStream { .. } => None,
+                })
+                .collect()
+        }
+
+        fn gui_stop() {
+            super::gui::stop_gui();
         }
     }
     fn report_busy(request: &str) {

@@ -546,6 +546,9 @@ pub(crate) async fn execute_fast(
         vector_tids,
         thin_lock_obj: 0,
         thin_lock_depth: 0,
+        thin_lock_prev_len: 0,
+        thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+        thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
         thin_lock_pad: 0,
     };
 
@@ -693,6 +696,9 @@ pub(crate) async fn execute_fast_osr(
         vector_tids,
         thin_lock_obj: 0,
         thin_lock_depth: 0,
+        thin_lock_prev_len: 0,
+        thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+        thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
         thin_lock_pad: 0,
     };
 

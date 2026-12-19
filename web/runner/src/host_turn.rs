@@ -27,8 +27,27 @@ pub(super) fn runtime() -> std::io::Result<Runtime> {
 
 pub(super) fn drive<F: Future + ?Sized>(
     runtime: &Runtime,
-    mut request: Pin<&mut F>,
+    request: Pin<&mut F>,
 ) -> Poll<F::Output> {
+    drive_for(runtime, request, Duration::from_millis(4))
+}
+
+pub(super) fn drive_for<F: Future + ?Sized>(
+    runtime: &Runtime,
+    request: Pin<&mut F>,
+    max_turn: Duration,
+) -> Poll<F::Output> {
+    drive_for_status(runtime, request, max_turn).0
+}
+
+/// Drives `request` up to `max_turn` or until the Tokio scheduler parks idle.
+/// Returns `(poll_result, was_idle)` where `was_idle` is `true` when no tasks remained
+/// immediately runnable (all background tasks are waiting on timers or input events).
+pub(super) fn drive_for_status<F: Future + ?Sized>(
+    runtime: &Runtime,
+    mut request: Pin<&mut F>,
+    max_turn: Duration,
+) -> (Poll<F::Output>, bool) {
     struct Turn;
     impl Drop for Turn {
         fn drop(&mut self) {
@@ -40,15 +59,18 @@ pub(super) fn drive<F: Future + ?Sized>(
     let start = Instant::now();
     let mut polled = false;
     runtime.block_on(poll_fn(|cx| {
-        if polled && (IDLE.replace(false) || start.elapsed() >= Duration::from_millis(4)) {
-            return Poll::Ready(Poll::Pending);
+        if polled {
+            let idle = IDLE.replace(false);
+            if idle || start.elapsed() >= max_turn {
+                return Poll::Ready((Poll::Pending, idle));
+            }
         }
         if !polled {
             DRIVER.set(Some(cx.waker().clone()));
             polled = true;
         }
         match request.as_mut().poll(cx) {
-            Poll::Ready(value) => Poll::Ready(Poll::Ready(value)),
+            Poll::Ready(value) => Poll::Ready((Poll::Ready(value), true)),
             Poll::Pending => Poll::Pending,
         }
     }))

@@ -23,6 +23,7 @@ pub fn invoke_native_dispose<T: Thread + 'static>(
         DISPOSE_BUFIMG_SD => {
             if let Ok(state) = Java2DState::for_vm(vm.as_ref()) {
                 state.surfaces.write().remove(&data_pointer);
+                state.remove_surface_object(data_pointer);
             }
         }
         DISPOSE_SHAPE_SPAN_ITER => {

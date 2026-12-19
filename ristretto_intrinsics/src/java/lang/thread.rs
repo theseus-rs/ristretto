@@ -686,7 +686,7 @@ pub async fn set_scoped_value_cache<T: Thread + 'static>(
 
 #[intrinsic_method("java/lang/Thread.sleep(J)V", LessThanOrEqual(JAVA_17))]
 pub async fn sleep<T: Thread + 'static>(
-    #[cfg_attr(target_family = "wasm", expect(unused_variables))] thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let millis = parameters.pop_long()?;
@@ -698,35 +698,29 @@ pub async fn sleep<T: Thread + 'static>(
     let millis = u64::try_from(millis)?;
     let duration = Duration::from_millis(millis);
 
-    #[cfg(target_family = "wasm")]
-    std::thread::sleep(duration);
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let carrier_object = thread.carrier_object().await;
-        let track_time = thread.vm().is_ok_and(|vm| {
-            vm.metrics()
-                .thread_contention_monitoring_enabled
-                .load(std::sync::atomic::Ordering::Relaxed)
-        });
-        let started_at = if track_time {
-            ristretto_types::metrics::monotonic_now()
-        } else {
-            None
-        };
-        let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
-        let interrupted = thread.sleep(duration).await;
-        let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
-        let elapsed_ns = started_at.map_or(0, |s| {
-            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
-        });
-        thread.metrics().record_waited(elapsed_ns, track_time);
-        thread.poll_thread_control().await?;
-        if interrupted {
-            let _ = thread.is_interrupted(true);
-            clear_thread_interrupted_flag(&carrier_object);
-            return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
-        }
+    let carrier_object = thread.carrier_object().await;
+    let track_time = thread.vm().is_ok_and(|vm| {
+        vm.metrics()
+            .thread_contention_monitoring_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let started_at = if track_time {
+        ristretto_types::metrics::monotonic_now()
+    } else {
+        None
+    };
+    let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
+    let interrupted = thread.sleep(duration).await;
+    let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
+    let elapsed_ns = started_at.map_or(0, |s| {
+        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
+    thread.metrics().record_waited(elapsed_ns, track_time);
+    thread.poll_thread_control().await?;
+    if interrupted {
+        let _ = thread.is_interrupted(true);
+        clear_thread_interrupted_flag(&carrier_object);
+        return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
     }
 
     Ok(None)
@@ -743,7 +737,7 @@ pub async fn sleep_0<T: Thread + 'static>(
 
 #[intrinsic_method("java/lang/Thread.sleepNanos0(J)V", GreaterThanOrEqual(JAVA_25))]
 pub async fn sleep_nanos_0<T: Thread + 'static>(
-    #[cfg_attr(target_family = "wasm", expect(unused_variables))] thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let nanos = parameters.pop_long()?;
@@ -755,35 +749,29 @@ pub async fn sleep_nanos_0<T: Thread + 'static>(
     let nanos = u64::try_from(nanos)?;
     let duration = Duration::from_nanos(nanos);
 
-    #[cfg(target_family = "wasm")]
-    std::thread::sleep(duration);
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let carrier_object = thread.carrier_object().await;
-        let track_time = thread.vm().is_ok_and(|vm| {
-            vm.metrics()
-                .thread_contention_monitoring_enabled
-                .load(std::sync::atomic::Ordering::Relaxed)
-        });
-        let started_at = if track_time {
-            ristretto_types::metrics::monotonic_now()
-        } else {
-            None
-        };
-        let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
-        let interrupted = thread.sleep(duration).await;
-        let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
-        let elapsed_ns = started_at.map_or(0, |s| {
-            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
-        });
-        thread.metrics().record_waited(elapsed_ns, track_time);
-        thread.poll_thread_control().await?;
-        if interrupted {
-            let _ = thread.is_interrupted(true);
-            clear_thread_interrupted_flag(&carrier_object);
-            return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
-        }
+    let carrier_object = thread.carrier_object().await;
+    let track_time = thread.vm().is_ok_and(|vm| {
+        vm.metrics()
+            .thread_contention_monitoring_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    });
+    let started_at = if track_time {
+        ristretto_types::metrics::monotonic_now()
+    } else {
+        None
+    };
+    let _ = set_thread_status(&carrier_object, ThreadState::TIMED_WAITING);
+    let interrupted = thread.sleep(duration).await;
+    let _ = set_thread_status(&carrier_object, ThreadState::RUNNABLE);
+    let elapsed_ns = started_at.map_or(0, |s| {
+        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    });
+    thread.metrics().record_waited(elapsed_ns, track_time);
+    thread.poll_thread_control().await?;
+    if interrupted {
+        let _ = thread.is_interrupted(true);
+        clear_thread_interrupted_flag(&carrier_object);
+        return Err(JavaError::InterruptedException("sleep interrupted".to_string()).into());
     }
 
     Ok(None)

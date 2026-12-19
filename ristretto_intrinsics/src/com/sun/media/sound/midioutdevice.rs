@@ -238,7 +238,18 @@ pub fn n_send_long_message<T: ristretto_types::Thread + 'static>(
         }
     }
     #[cfg(target_os = "wasi")]
-    let _ = (thread, length, data, handle_id);
+    {
+        let _ = handle_id;
+        if let Ok(vm) = thread.vm()
+            && let Some(bridge) = vm.display_backend().and_then(|b| b.audio_bridge())
+            && let Ok(bytes) = data.as_bytes()
+        {
+            let end = usize::try_from(length.max(0)).unwrap_or(0).min(bytes.len());
+            if let Some(message) = bytes.get(..end) {
+                bridge.send_midi(message);
+            }
+        }
+    }
 
     Ok(None)
 }
@@ -298,7 +309,17 @@ pub fn n_send_short_message<T: ristretto_types::Thread + 'static>(
         }
     }
     #[cfg(target_os = "wasi")]
-    let _ = (thread, packed_msg, handle_id);
+    {
+        let _ = handle_id;
+        if let Ok(vm) = thread.vm()
+            && let Some(bridge) = vm.display_backend().and_then(|b| b.audio_bridge())
+        {
+            let status = (packed_msg.cast_unsigned() & 0xFF) as u8;
+            let data1 = ((packed_msg.cast_unsigned() >> 8) & 0xFF) as u8;
+            let data2 = ((packed_msg.cast_unsigned() >> 16) & 0xFF) as u8;
+            bridge.send_midi(&[status, data1, data2]);
+        }
+    }
 
     Ok(None)
 }

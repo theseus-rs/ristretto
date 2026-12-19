@@ -11,6 +11,10 @@ pub struct LocalVariables {
     // A JVM slot may be reused for unrelated types. Keep distinct SSA variables
     // even when the machine types coincide (reference and long both use I64).
     variables: AHashMap<(usize, StackType), Variable>,
+    // Read-only parameter/local slots that are never written by any `*store` or `iinc`
+    // instruction in the method: returning their exact entry SSA `Value` directly avoids
+    // spurious unsealed-block phis and preserves `BarrierElisionState` facts across blocks.
+    immutable: AHashMap<(usize, StackType), Value>,
 }
 
 impl LocalVariables {
@@ -29,6 +33,7 @@ impl LocalVariables {
     pub fn new() -> Self {
         Self {
             variables: AHashMap::default(),
+            immutable: AHashMap::default(),
         }
     }
 
@@ -36,10 +41,32 @@ impl LocalVariables {
         let mut indices = self
             .variables
             .keys()
+            .chain(self.immutable.keys())
             .filter_map(|(index, kind)| (*kind == StackType::Reference).then_some(*index))
             .collect::<Vec<_>>();
         indices.sort_unstable();
+        indices.dedup();
         indices
+    }
+
+    /// Declares a read-only SSA value for `(index, kind)` that is never written after entry.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn declare_immutable(&mut self, index: usize, kind: StackType, value: Value) {
+        self.immutable.insert((index, kind), value);
+    }
+
+    /// Declares a mutable SSA variable for `(index, kind)` unless it is already declared as
+    /// immutable.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn ensure_declared(
+        &mut self,
+        function_builder: &mut FunctionBuilder<'_>,
+        index: usize,
+        kind: StackType,
+    ) {
+        if !self.immutable.contains_key(&(index, kind)) {
+            let _ = self.declare(function_builder, index, kind);
+        }
     }
 
     /// Declare one typed use of a Java local slot. Zero initialization gives
@@ -71,6 +98,9 @@ impl LocalVariables {
         index: usize,
     ) -> Result<Value> {
         let kind = expected_type.into();
+        if let Some(&value) = self.immutable.get(&(index, kind)) {
+            return Ok(value);
+        }
         let Some(&variable) = self.variables.get(&(index, kind)) else {
             return Err(InvalidLocalVariableIndex(index));
         };
@@ -253,6 +283,9 @@ impl LocalVariables {
             FastValueKind::Double => StackType::Primitive(types::F64),
             FastValueKind::Object => StackType::Reference,
         };
+        if let Some(&value) = self.immutable.get(&(index, stack_type)) {
+            return Some(value);
+        }
         let variable = *self.variables.get(&(index, stack_type))?;
         function_builder.try_use_var(variable).ok()
     }

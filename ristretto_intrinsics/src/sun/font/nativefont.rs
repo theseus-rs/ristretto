@@ -4,9 +4,9 @@ use crate::sun::font::engine::{
 };
 use crate::sun::font::strikecache;
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
@@ -194,7 +194,7 @@ pub fn have_bitmap_fonts<T: Thread + 'static>(
     have_bitmap_fonts_impl(parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method("sun/font/NativeFont.countGlyphs([BI)I", GreaterThanOrEqual(JAVA_11))]
 pub fn count_glyphs_linux_ge_v11<T: Thread + 'static>(
     thread: Arc<T>,
@@ -203,7 +203,7 @@ pub fn count_glyphs_linux_ge_v11<T: Thread + 'static>(
     count_glyphs_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method("sun/font/NativeFont.fontExists([B)Z", GreaterThanOrEqual(JAVA_11))]
 pub fn font_exists_linux_ge_v11<T: Thread + 'static>(
     thread: Arc<T>,
@@ -212,7 +212,7 @@ pub fn font_exists_linux_ge_v11<T: Thread + 'static>(
     font_exists_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/NativeFont.getFontMetrics(J)Lsun/font/StrikeMetrics;",
     GreaterThanOrEqual(JAVA_11)
@@ -224,7 +224,7 @@ pub async fn get_font_metrics_linux_ge_v11<T: Thread + 'static>(
     get_font_metrics_impl(&thread, parameters).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/NativeFont.getGlyphAdvance(JI)F",
     GreaterThanOrEqual(JAVA_11)
@@ -236,7 +236,7 @@ pub fn get_glyph_advance_linux_ge_v11<T: Thread + 'static>(
     get_glyph_advance_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method("sun/font/NativeFont.getGlyphImage(JI)J", GreaterThanOrEqual(JAVA_11))]
 pub fn get_glyph_image_linux_ge_v11<T: Thread + 'static>(
     thread: Arc<T>,
@@ -245,7 +245,7 @@ pub fn get_glyph_image_linux_ge_v11<T: Thread + 'static>(
     get_glyph_image_impl(&thread, parameters, true)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/NativeFont.getGlyphImageNoDefault(JI)J",
     GreaterThanOrEqual(JAVA_11)
@@ -257,7 +257,7 @@ pub fn get_glyph_image_no_default_linux_ge_v11<T: Thread + 'static>(
     get_glyph_image_impl(&thread, parameters, false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/NativeFont.haveBitmapFonts([B)Z",
     GreaterThanOrEqual(JAVA_11)

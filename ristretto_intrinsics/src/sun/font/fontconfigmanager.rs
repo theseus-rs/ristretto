@@ -1,10 +1,11 @@
 use crate::sun::font::engine::{
-    DiscoveredFace, FontEngine, detect_fontconfig_aa_hint, inspect_font_file,
+    DiscoveredFace, FontEngine, detect_fontconfig_aa_hint, detect_fontconfig_settings,
+    inspect_font_file,
 };
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::{Object, Reference, Value};
@@ -19,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Synthetic fontconfig version reported to `sun.font.FcFontConfiguration`.
-const FONTCONFIG_VERSION: i32 = 21400;
+///
+/// Matches modern `FontConfig` 2.15 so older cached `~/.java/fonts/*/fcinfo-*.properties` files
+/// generated with earlier fallback rankings are refreshed automatically.
+const FONTCONFIG_VERSION: i32 = 21500;
 
 /// Number of cache directory slots allocated in `FontConfigManager$FontConfigInfo.cacheDirs`.
 const FONTCONFIG_CACHE_DIR_SLOTS: usize = 4;
@@ -72,6 +76,7 @@ fn candidate_font_roots(java_home: &Path) -> Vec<PathBuf> {
         PathBuf::from("/usr/share/fonts"),
         PathBuf::from("/usr/local/share/fonts"),
     ];
+    #[cfg(not(target_family = "wasm"))]
     if let Some(home) = dirs::home_dir() {
         roots.push(home.join(".local").join("share").join("fonts"));
         roots.push(home.join(".fonts"));
@@ -120,6 +125,22 @@ fn collect_font_files(java_home: &Path) -> Vec<PathBuf> {
     }
 }
 
+fn fontconfig_preference_bonus(face: &DiscoveredFace, kind: FontFamilyKind) -> i32 {
+    let fc_settings = detect_fontconfig_settings();
+    let preferred_families: &[String] = match kind {
+        FontFamilyKind::Sans => &fc_settings.prefer_sans,
+        FontFamilyKind::Serif => &fc_settings.prefer_serif,
+        FontFamilyKind::Monospace => &fc_settings.prefer_mono,
+    };
+    preferred_families
+        .iter()
+        .position(|fam| fam.eq_ignore_ascii_case(&face.family_name))
+        .map_or(0, |rank| {
+            let bonus = 240i32.saturating_sub(i32::try_from(rank).unwrap_or(100).saturating_mul(2));
+            bonus.max(70)
+        })
+}
+
 fn score_face(face: &DiscoveredFace, kind: FontFamilyKind, style: i32) -> i32 {
     let file_name = face
         .path
@@ -131,7 +152,7 @@ fn score_face(face: &DiscoveredFace, kind: FontFamilyKind, style: i32) -> i32 {
     let want_italic = (style & 2) != 0;
     let is_variable = file_name.contains('[');
 
-    let mut score = 0i32;
+    let mut score = fontconfig_preference_bonus(face, kind);
 
     if face
         .path
@@ -144,6 +165,7 @@ fn score_face(face: &DiscoveredFace, kind: FontFamilyKind, style: i32) -> i32 {
     if !is_variable {
         score += 20;
     }
+
     if file_name.contains("dejavu") {
         score += 50;
     } else if file_name.contains("liberation") {
@@ -195,12 +217,14 @@ fn score_face(face: &DiscoveredFace, kind: FontFamilyKind, style: i32) -> i32 {
         score -= 25;
     }
 
+    for penalty in ["powerline", "symbol", "emoji", "math"] {
+        if file_name.contains(penalty) {
+            score -= 220;
+        }
+    }
     for penalty in [
         "condensed",
         "narrow",
-        "math",
-        "symbol",
-        "emoji",
         "fallback",
         "arabic",
         "hebrew",
@@ -442,7 +466,7 @@ pub fn get_font_config_version<T: Thread + 'static>(
     Ok(Some(Value::Int(FONTCONFIG_VERSION)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/FontConfigManager.getFontConfig(Ljava/lang/String;Lsun/font/FontConfigManager$FontConfigInfo;[Lsun/font/FontConfigManager$FcCompFont;Z)V",
     GreaterThanOrEqual(JAVA_11)
@@ -454,7 +478,7 @@ pub async fn get_font_config_linux_ge_v11<T: Thread + 'static>(
     populate_font_config(thread, parameters).await
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/FontConfigManager.getFontConfigAASettings(Ljava/lang/String;Ljava/lang/String;)I",
     GreaterThanOrEqual(JAVA_11)
@@ -466,7 +490,7 @@ pub fn get_font_config_aasettings_linux_ge_v11<T: Thread + 'static>(
     get_font_config_aa_settings_impl(parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/FontConfigManager.getFontConfigVersion()I",
     GreaterThanOrEqual(JAVA_11)

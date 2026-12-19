@@ -358,6 +358,90 @@ impl ManagedBuffer {
         }
     }
 
+    /// Fast fixed-size read for 1, 2, 4, or 8 bytes avoiding intermediate buffers and loops on the
+    /// common naturally aligned single-word path.
+    #[inline]
+    fn read_fixed_ordered<const N: usize>(
+        &self,
+        offset: usize,
+        ordering: Ordering,
+    ) -> Option<[u8; N]> {
+        match self {
+            Self::Heap { blocks, len }
+                if matches!(N, 1 | 2 | 4 | 8) && offset.is_multiple_of(N) =>
+            {
+                let end = offset.checked_add(N)?;
+                if end > *len {
+                    return None;
+                }
+                let load_ord = match ordering {
+                    Ordering::SeqCst => Ordering::SeqCst,
+                    Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+                    _ => Ordering::Relaxed,
+                };
+                let page = offset / PAGE_SIZE;
+                let page_off = offset % PAGE_SIZE;
+                let word = blocks.get(page)?.0.get(page_off / 8)?.load(load_ord);
+                let lane = page_off & 7;
+                let word_bytes = word.to_ne_bytes();
+                let mut out = [0u8; N];
+                out.copy_from_slice(word_bytes.get(lane..lane + N)?);
+                Some(out)
+            }
+            _ => {
+                let mut out = [0u8; N];
+                self.copy_to_ordered(offset, &mut out, ordering)?;
+                Some(out)
+            }
+        }
+    }
+
+    /// Fast fixed-size write for 1, 2, 4, or 8 bytes avoiding outer chunk loops on the common
+    /// naturally aligned single-word path.
+    #[inline]
+    fn write_fixed_ordered<const N: usize>(
+        &self,
+        offset: usize,
+        data: [u8; N],
+        ordering: Ordering,
+    ) -> Option<()> {
+        match self {
+            Self::Heap { blocks, len }
+                if matches!(N, 1 | 2 | 4 | 8) && offset.is_multiple_of(N) =>
+            {
+                let end = offset.checked_add(N)?;
+                if end > *len {
+                    return None;
+                }
+                let store_ord = match ordering {
+                    Ordering::SeqCst => Ordering::SeqCst,
+                    Ordering::Release | Ordering::AcqRel => Ordering::Release,
+                    _ => Ordering::Relaxed,
+                };
+                let page = offset / PAGE_SIZE;
+                let page_off = offset % PAGE_SIZE;
+                let atom = blocks.get(page)?.0.get(page_off / 8)?;
+                if N == 8 {
+                    let word = <[u8; 8]>::try_from(data.as_slice()).ok()?;
+                    atom.store(u64::from_ne_bytes(word), store_ord);
+                    return Some(());
+                }
+                let lane = page_off & 7;
+                let mut cur = atom.load(Ordering::Relaxed);
+                loop {
+                    let mut bytes = cur.to_ne_bytes();
+                    bytes.get_mut(lane..lane + N)?.copy_from_slice(&data);
+                    let next = u64::from_ne_bytes(bytes);
+                    match atom.compare_exchange_weak(cur, next, store_ord, Ordering::Relaxed) {
+                        Ok(_) => return Some(()),
+                        Err(observed) => cur = observed,
+                    }
+                }
+            }
+            _ => self.copy_from_ordered(offset, &data, ordering),
+        }
+    }
+
     fn read_with<F, R>(&self, offset: usize, len: usize, f: F) -> Option<R>
     where
         F: FnOnce(&[u8]) -> R,
@@ -550,6 +634,35 @@ impl ManagedBuffer {
         let destination = self.0.get_mut(offset..end)?;
         destination.fill(value);
         Some(())
+    }
+
+    #[inline]
+    fn read_fixed_ordered<const N: usize>(
+        &self,
+        offset: usize,
+        ordering: Ordering,
+    ) -> Option<[u8; N]> {
+        let end = offset.checked_add(N)?;
+        let src = self.0.get(offset..end)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(src);
+        match ordering {
+            Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst => {
+                std::sync::atomic::fence(ordering);
+            }
+            _ => {}
+        }
+        Some(out)
+    }
+
+    #[inline]
+    fn write_fixed_ordered<const N: usize>(
+        &mut self,
+        offset: usize,
+        data: [u8; N],
+        ordering: Ordering,
+    ) -> Option<()> {
+        self.copy_from_ordered(offset, &data, ordering)
     }
 
     fn read_with<F, R>(&self, offset: usize, len: usize, f: F) -> Option<R>
@@ -1119,6 +1232,84 @@ impl NativeMemory {
         NativeAccessResult::Unmanaged
     }
 
+    /// Reads a fixed-size `[u8; N]` value with the requested atomic memory [`Ordering`],
+    /// atomically distinguishing live managed hits, partially out-of-bounds accesses, freed
+    /// managed ranges, and truly unmanaged addresses.
+    #[inline]
+    pub fn read_fixed_ordered<const N: usize>(
+        &self,
+        address: i64,
+        ordering: Ordering,
+    ) -> NativeAccessResult<[u8; N]> {
+        if N == 0 {
+            return NativeAccessResult::Managed([0u8; N]);
+        }
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let offset = offset_from_base(address, base);
+            let buf = buf_lock.read();
+            if let Some(value) = buf.read_fixed_ordered::<N>(offset, ordering) {
+                return NativeAccessResult::Managed(value);
+            }
+        }
+        match self.classify_miss_locked(&guard, address, N) {
+            NativeAccessResult::OutOfBounds => NativeAccessResult::OutOfBounds,
+            NativeAccessResult::Freed => NativeAccessResult::Freed,
+            NativeAccessResult::Unmanaged | NativeAccessResult::Managed(()) => {
+                NativeAccessResult::Unmanaged
+            }
+        }
+    }
+
+    /// Writes a fixed-size `[u8; N]` value with the requested atomic memory [`Ordering`],
+    /// atomically distinguishing active, OOB, freed, and unmanaged address ranges.
+    #[inline]
+    pub fn write_fixed_ordered<const N: usize>(
+        &self,
+        address: i64,
+        data: [u8; N],
+        ordering: Ordering,
+    ) -> NativeAccessResult<()> {
+        if N == 0 {
+            return NativeAccessResult::Managed(());
+        }
+        let guard = self.memory.read();
+        if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
+            let offset = offset_from_base(address, base);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if matches!(N, 1 | 2 | 4 | 8) && offset.is_multiple_of(N) {
+                    let buf = buf_lock.read();
+                    if buf
+                        .write_fixed_ordered::<N>(offset, data, ordering)
+                        .is_some()
+                    {
+                        return NativeAccessResult::Managed(());
+                    }
+                } else {
+                    let buf = buf_lock.write();
+                    if buf
+                        .write_fixed_ordered::<N>(offset, data, ordering)
+                        .is_some()
+                    {
+                        return NativeAccessResult::Managed(());
+                    }
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                let mut buf = buf_lock.write();
+                if buf
+                    .write_fixed_ordered::<N>(offset, data, ordering)
+                    .is_some()
+                {
+                    return NativeAccessResult::Managed(());
+                }
+            }
+        }
+        self.classify_miss_locked(&guard, address, N)
+    }
+
     /// Reads `len` bytes through closure `f`, atomically distinguishing live managed hits,
     /// partially out-of-bounds accesses, freed managed ranges, and truly unmanaged addresses.
     pub fn read_with_status<F, R>(&self, address: i64, len: usize, f: F) -> NativeAccessResult<R>
@@ -1345,6 +1536,27 @@ impl NativeMemory {
         bytes.resize(len, 0);
         buf.copy_to(offset, &mut bytes)?;
         Some(bytes)
+    }
+
+    /// Tries to read `dst.len()` bytes starting at `address` directly into `dst` without
+    /// allocating.
+    ///
+    /// # Returns
+    ///
+    /// `None` if the requested range does not fall completely within a live allocation.
+    pub fn try_read_into(&self, address: i64, dst: &mut [u8]) -> Option<()> {
+        if dst.is_empty() {
+            return Some(());
+        }
+        let guard = self.memory.read();
+        let (&base, buf_lock) = guard.range(..=address).next_back()?;
+        let offset = offset_from_base(address, base);
+        let buf = buf_lock.read();
+        let end = offset.checked_add(dst.len())?;
+        if end > buf.len() {
+            return None;
+        }
+        buf.copy_to(offset, dst)
     }
 
     /// Returns the number of bytes from `address` to the end of its allocation.

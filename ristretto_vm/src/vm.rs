@@ -27,7 +27,9 @@ use ristretto_gc::{ClassUnloadingHook, GarbageCollector, ObjectHeader, Statistic
 #[cfg(not(target_family = "wasm"))]
 use ristretto_types::handles::SocketHandle;
 use ristretto_types::handles::{FileHandleManager, HandleManager, MemberHandle, ThreadHandle};
-use ristretto_types::{NativeMemory, ResourceManager, StringFactory};
+use ristretto_types::{
+    DisplayBackend, NativeMemory, ResourceManager, SandboxPolicy, StringFactory,
+};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -78,6 +80,10 @@ pub struct VM {
     native_memory: NativeMemory,
     /// Per-VM type-erased resource storage for intrinsic subsystems.
     resource_manager: ResourceManager,
+    /// Optional headful or virtual display backend for AWT/Swing.
+    display_backend: Option<Arc<dyn DisplayBackend>>,
+    /// VM-level sandbox policy for Applets and JNLP applications.
+    sandbox_policy: Arc<SandboxPolicy>,
     /// Per-VM telemetry and management metrics.
     metrics: Arc<ristretto_types::VmMetrics>,
     /// The next thread ID
@@ -110,6 +116,11 @@ pub struct VM {
     object_array_type_id: std::sync::atomic::AtomicU32,
     /// Cached `java.lang.Class` mirrors for primitive array type IDs `1..=8`.
     primitive_array_mirrors: [OnceLock<PinnedGcObject>; 9],
+    /// HotSpot-style `-XX:+OmitStackTraceInFastThrow` stackless exception singletons for hot
+    /// built-in JIT exceptions (`0` = NPE, `1` = AIOOBE, `2` = `ArithmeticException`).
+    fast_throw_exceptions: [OnceLock<(PinnedGcObject, usize)>; 3],
+    /// Per-kind JIT fast-throw counters gating promotion to stackless fast-throw singletons.
+    fast_throw_counts: [std::sync::atomic::AtomicU32; 3],
     /// Lazily populated 128-bit Vector API `type_id` and field-offset table for fast JIT SIMD.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -182,6 +193,9 @@ impl Drop for VM {
             registry.release_heap_roots();
         }
         for slot in &mut self.primitive_array_mirrors {
+            let _ = slot.take();
+        }
+        for slot in &mut self.fast_throw_exceptions {
             let _ = slot.take();
         }
         self.garbage_collector.release_vm_roots();
@@ -485,6 +499,18 @@ impl VM {
         self.garbage_collector.statistics().unwrap_or_default()
     }
 
+    /// Returns the attached display backend, if configured.
+    #[must_use]
+    pub fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
+        self.display_backend.clone()
+    }
+
+    /// Returns the VM-level sandbox policy.
+    #[must_use]
+    pub fn sandbox_policy(&self) -> &Arc<SandboxPolicy> {
+        &self.sandbox_policy
+    }
+
     /// Get the method registry
     pub fn method_registry(&self) -> &MethodRegistry {
         &self.method_registry
@@ -702,6 +728,38 @@ impl VM {
         if let Some(slot) = self.primitive_array_mirrors.get(tid as usize) {
             let _ = slot.set(PinnedGcObject::new(mirror.clone()));
         }
+    }
+
+    /// Returns the pinned raw header address of the cached stackless fast-throw singleton for
+    /// `kind` (`0` = NPE, `1` = AIOOBE, `2` = `ArithmeticException`), if promoted.
+    #[inline]
+    pub(crate) fn fast_throw_exception_ptr(&self, kind: usize) -> Option<usize> {
+        self.fast_throw_exceptions
+            .get(kind)
+            .and_then(OnceLock::get)
+            .map(|(_, ptr)| *ptr)
+    }
+
+    /// Increments and returns the prior JIT fast-throw count for `kind`.
+    #[inline]
+    pub(crate) fn increment_fast_throw_count(&self, kind: usize) -> u32 {
+        self.fast_throw_counts
+            .get(kind)
+            .map_or(0, |c| c.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Caches a VM-pinned stackless fast-throw exception singleton for `kind` and returns its
+    /// stable raw header pointer.
+    #[inline]
+    pub(crate) fn cache_fast_throw_exception(&self, kind: usize, exc: GcObject) -> usize {
+        let ptr = exc.header_ptr() as usize;
+        if let Some(slot) = self.fast_throw_exceptions.get(kind) {
+            let _ = slot.set((PinnedGcObject::new(exc), ptr));
+            if let Some((_, cached_ptr)) = slot.get() {
+                return *cached_ptr;
+            }
+        }
+        ptr
     }
 
     #[cfg(all(
@@ -1247,6 +1305,14 @@ impl ristretto_types::VM for VM {
 
     fn resource_manager(&self) -> &ResourceManager {
         &self.resource_manager
+    }
+
+    fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
+        self.display_backend.clone()
+    }
+
+    fn sandbox_policy(&self) -> Option<&Arc<SandboxPolicy>> {
+        Some(&self.sandbox_policy)
     }
 
     fn metrics(&self) -> &ristretto_types::VmMetrics {

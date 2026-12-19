@@ -659,8 +659,8 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
 
     #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
     {
-        let audio = thread
-            .vm()?
+        let vm = thread.vm()?;
+        let audio = vm
             .resource_manager()
             .get_or_init(super::audio_state::AudioState::new)?;
         let handles = audio.audio_handles();
@@ -670,7 +670,20 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
         {
             let start = offset as usize;
             let end = (offset + len) as usize;
-            if end <= bytes.len() {
+            if end <= bytes.len()
+                && let Some(pcm_bytes) = bytes.get(start..end)
+            {
+                if let Some(bridge) = vm.display_backend().and_then(|b| b.audio_bridge()) {
+                    let samples = decode_pcm_to_f32(pcm_bytes, handle.sample_size_bits);
+                    if !samples.is_empty() {
+                        bridge.write_pcm(handle_id, handle.sample_rate, handle.channels, &samples);
+                    }
+                    handle.byte_position.fetch_add(
+                        i64::try_from(pcm_bytes.len()).unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
+                    return Ok(Some(Value::Int(len)));
+                }
                 let mut buf = handle.buffer.lock().map_err(|_| {
                     ristretto_types::Error::InternalError("buffer lock poisoned".into())
                 })?;
@@ -697,6 +710,33 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
             .get_or_init(super::audio_state::AudioState::new)?;
         let written = wasm_write_audio(&audio, handle_id, &data, offset, len);
         Ok(Some(Value::Int(written)))
+    }
+}
+
+/// Converts raw little-endian PCM bytes into interleaved `[-1.0, 1.0]` `f32` samples.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+#[expect(clippy::cast_precision_loss)]
+fn decode_pcm_to_f32(pcm_bytes: &[u8], sample_size_bits: u32) -> Vec<f32> {
+    match sample_size_bits {
+        8 => pcm_bytes
+            .iter()
+            .map(|&b| (f32::from(b) - 128.0) / 128.0)
+            .collect(),
+        24 => pcm_bytes
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[b0, b1, b2]| {
+                let s = i32::from_le_bytes([0, b0, b1, b2]) >> 8;
+                s as f32 / 8_388_608.0
+            })
+            .collect(),
+        _ => pcm_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[b0, b1]| f32::from(i16::from_le_bytes([b0, b1])) / 32768.0)
+            .collect(),
     }
 }
 

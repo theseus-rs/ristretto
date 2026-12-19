@@ -141,6 +141,20 @@ pub use ristretto_classloader::{
     Class, ClassLoader, ClassPath, ClassPathEntry, DEFAULT_JAVA_VERSION, Memory, Object, Reference,
     Value,
 };
-pub use ristretto_types::{Error, JavaError, Parameters, Result, RustValue, ValueConversion};
+#[cfg(feature = "gui")]
+pub use ristretto_gui::{
+    HostBridgeDisplayBackend, VirtualDisplayBackend, detect_headful_environment,
+};
+#[cfg(all(feature = "gui", not(target_family = "wasm")))]
+pub use ristretto_gui::{
+    NativeDisplayBackend, NativeGuiHandle, run_with_native_gui as run_with_gui,
+};
+pub use ristretto_types::{
+    AudioBridge, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent, Error,
+    FileDialogMode, FileDialogRequest, HeadlessDisplayBackend, JavaError, JsBridge, JsValue,
+    Modifiers, MouseButton, Parameters, Rect, Result, RustValue, SandboxMode, SandboxPolicy,
+    ScreenInfo, ScreenInsets, SelectedFile, TrayIconConfig, ValueConversion, WindowConfig,
+    WindowGeometry, WindowId, WindowKind, WindowState,
+};
 pub use thread::Thread;
 pub use vm::VM;

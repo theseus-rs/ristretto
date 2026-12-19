@@ -15,3 +15,8 @@ export function loadRuntime(
 ) {
   return loader.loadRuntime(version, onProgress, target);
 }
+
+/** Fetch and verify a bundled desktop application archive (e.g. JPC + FreeDOS + Shareware DOOM). */
+export function loadAppAsset(appId: string, onProgress: (progress: Progress) => void) {
+  return loader.loadAppAsset(appId, onProgress);
+}

@@ -11,15 +11,16 @@
 [![Semantic Versioning](https://img.shields.io/badge/%E2%9A%99%EF%B8%8F_SemVer-2.0.0-blue)](https://semver.org/spec/v2.0.0.html)
 
 **An embeddable, memory-safe [Java Virtual Machine](https://docs.oracle.com/javase/specs/jvms/se25/html/)
-and JDK toolchain (`java`, `javac`, `javadoc`, `javap`, `jar`, `jarsigner`, `jdb`, `jdeprscan`,
-`jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jnativescan`, `jshell`, `keytool`, `serialver`)
-written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, a **zero-STW generational Immix
-garbage collector**, a **Cranelift fast-path JIT**, and **client-side
-WebAssembly (`wasm32-wasip3`)** execution.
+and JDK toolchain (`appletviewer`, `java`, `javac`, `javadoc`, `javap`, `javaws`, `jar`, `jarsigner`,
+`jdb`, `jdeprscan`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jnativescan`, `jshell`, `keytool`,
+`serialver`) written in Rust**—supporting **Java 8, 11, 17, 21, and 25**, **headful AWT, Swing,
+Java2D, Applets, and JNLP**, a **zero-STW generational Immix garbage collector**, a **Cranelift
+fast-path JIT**, and **client-side WebAssembly (`wasm32-wasip3`)** execution.
 
 > **Try it in your browser (zero server, 100% client-side WebAssembly):**
 > [JVM Playground](https://theseus-rs.github.io/ristretto/playground/) (Java 8–25, Kotlin, Groovy,
 > Scala 2 & 3, Clojure) · [Interactive JShell](https://theseus-rs.github.io/ristretto/jshell/) ·
+> [Browser Desktop](https://theseus-rs.github.io/ristretto/desktop/) (AWT, Swing, SwingSet, Applets &amp; JNLP) ·
 > [CLI & Docs](https://theseus-rs.github.io/ristretto/)
 
 ## Why Ristretto?
@@ -44,7 +45,7 @@ WebAssembly (`wasm32-wasip3`)** execution.
 | **In-Process Rust / Tokio Embedding**            | Native (`ristretto_vm` crate) + full JNI   | Via C JNI                             | Via C JNI / Native Image  | No                         |
 | **Client-Side Browser / WASI (`wasm32-wasip3`)** | Yes (Java, Kotlin, Groovy, Scala, Clojure) | No                                    | Experimental (Web Image)  | Yes (browser)              |
 | **GC Pause Model**                               | Zero-STW generational Immix                | Serial, Parallel, G1, ZGC, Shenandoah | HotSpot GCs / Serial (NI) | Browser JS GC              |
-| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,665 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
+| **Mature Ecosystem & Peak C2 Throughput**        | Growing (1,667 conformance tests)          | Industry standard                     | Industry standard         | Broad browser Java         |
 
 ## Performance Highlights
 
@@ -103,13 +104,13 @@ comparing both the **interpreter** and **JIT** directly against matching OpenJDK
 
 | Conformance Layer             | Suites |     Cases | Scope                                                                                                                                                                                                                                                               |
 |-------------------------------|-------:|----------:|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| **JVMS (Chapters 1–7 & JIT)** |      8 | **1,032** | Class file parsing & verification, linking, loading, all opcodes & instructions, JIT runtime                                                                                                                                                                        |
+| **JVMS (Chapters 1–7 & JIT)** |      8 | **1,034** | Class file parsing & verification, linking, loading, all opcodes & instructions, JIT runtime                                                                                                                                                                        |
 | **JLS**                       |      7 |   **112** | Execution, expressions & statements, finalization, Java Memory Model, generics & types, lambdas/method refs, records/sealed/pattern matching                                                                                                                        |
 | **Core SE APIs**              |     24 |   **333** | `java.lang`, `java.math`, `java.util`, Concurrency, `VarHandle`, `MethodHandle`, Reflection, Foreign Function & Memory (FFM), Vector API, I/O, NIO, Net, `SecurityManager`, Security/Crypto, Intrinsics                                                             |
 | **Standard Modules & JPMS**   |     15 |    **87** | JPMS, `java.beans`, `java.compiler`, `java.desktop` (headless & sound), `java.instrument`, `jdk.jfr`, `java.management`, `java.logging`, `java.naming`, `java.rmi`, `java.scripting`, `java.sql`, `java.xml`, `java.net.http`                                       |
 | **JNI (Java 8–25)**           |      5 |    **26** | `JNI_OnLoad`, symbol mangling, `RegisterNatives`, JEP 472 native access (unnamed & named modules), ClassLoader isolation, classes/objects/reflection, fields/methods/ABI, UTF-16/MUTF-8 strings, arrays/critical pinning, references/exceptions/monitors/NIO direct buffers, concurrent native OS threads, `GetModule`, `IsVirtualThread`, `GetStringUTFLengthAsLong` |
 | **JDK CLI Tools**             |     16 |    **75** | `jar`, `jarsigner`, `javac`, `javadoc`, `javap`, `jdb`, `jdeprscan`, `jdeps`, `jfr`, `jimage`, `jlink`, `jmod`, `jnativescan`, `jshell`, `keytool`, `serialver`                                                                                                       |
-| **Total**                     | **75** | **1,665** | Verified across JDK 8, 11, 17, 21, and 25 (`int`, `jit`, and `cli`)                                                                                                                                                                                                 |
+| **Total**                     | **75** | **1,667** | Verified across JDK 8, 11, 17, 21, and 25 (`int`, `jit`, and `cli`)                                                                                                                                                                                                 |
 
 See [docs/conformance/README.md](docs/conformance/README.md) to run the conformance harness or
 generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecard`).
@@ -119,7 +120,9 @@ generate the per-suite scorecard (`python3 docs/conformance/matrix.py --scorecar
 Try the [JVM playground](https://theseus-rs.github.io/ristretto/playground/) to compile and run
 Java, Kotlin, Groovy, Scala, and Clojure entirely in your browser, without installing a JDK.
 [JShell](https://theseus-rs.github.io/ristretto/jshell/) evaluates Java snippets, expressions, and
-methods in a persistent interactive session.
+methods in a persistent interactive session, and the
+[Browser Desktop](https://theseus-rs.github.io/ristretto/desktop/) runs interactive AWT, Swing,
+SwingSet, Applets (with LiveConnect `JSObject`), and JNLP Web Start apps directly on HTML5 Canvas.
 
 The Ristretto `java` runtime can be installed using the following methods:
 
@@ -225,7 +228,8 @@ println!("{disassembly}");
 See [`examples/`](examples/README.md) for runnable Rust examples covering class file reading and
 writing, class loading, embedded JVM execution, file and in-memory Java compilation, bidirectional
 `jni-rs` interop, SQLite JDBC CRUD via JNI, Maven dependency resolution, a Spring Boot + embedded
-PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
+PostgreSQL showcase, `javax.sound` audio/MIDI playback, and the clean-room
+[`swingset`](examples/swingset/README.md) showcase (Desktop Swing, `--applet`, and `--jnlp` modes).
 
 ## Features
 
@@ -248,6 +252,13 @@ PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
     - `jar` (`ristretto_jar`), `jarsigner` JAR signer and verifier (`ristretto_jarsigner`),
       `keytool` key and certificate manager (`ristretto_keytool`), `jmod` (`ristretto_jmod`),
       `jimage` (`ristretto_jimage`), and `jlink` custom runtime image linker (`ristretto_jlink`).
+    - `appletviewer` (`ristretto_appletviewer`) for AWT/Swing applets (`<applet>`/`<object>`/`<embed>`,
+      LiveConnect `netscape.javascript.JSObject`, sandboxed execution) and `javaws` (`ristretto_javaws`)
+      for JSR-56 Java Web Start (`.jnlp` parser, local cache, offline mode, and all 10 `javax.jnlp.*`
+      services).
+- Headful **AWT, Swing, and Java2D** across Java 8–25 via a pure-Rust `DisplayBackend` (`ristretto_gui`)
+  with native `winit` + `wgpu` window presentation on Linux, macOS, and Windows, an offscreen virtual
+  framebuffer for headless testing, and a non-blocking WASI host bridge for browser HTML5 Canvas + Web Audio.
 - Interpreter support for all Java bytecodes including `invokedynamic`, JPMS modules, `VarHandle`,
   `MethodHandle`, and Foreign Function & Memory (FFM).
 - Full `SecurityManager`, `AccessController`, dynamic `ProtectionDomain`, `Policy`, and signed JAR
@@ -278,17 +289,16 @@ PostgreSQL showcase, and `javax.sound` audio/MIDI playback.
 
 ### Runtime Native Methods
 
-Ristretto provides Rust implementations for all core and headless JDK native subsystems across
+Ristretto provides Rust implementations for all core and desktop JDK native subsystems across
 Java 8–25 (including `java.base`, I/O, NIO, networking, FFM, JMX, JFR, instrumentation, Attach/JDI,
-OS security providers, `javax.sound`, and headless Java2D/fonts/ImageIO/LCMS). Calling an
-unsupported native method throws `java.lang.UnsatisfiedLinkError`. The unsupported subsystems are:
+OS security providers, `javax.sound`, and headful/headless `java.desktop` AWT, Swing, Java2D,
+fonts/shaping, ImageIO, and LCMS). Calling an unsupported native method throws
+`java.lang.UnsatisfiedLinkError`. The remaining limitations are:
 
-- **Headed desktop & GUI (`java.desktop`):** Native AWT/Swing windowing peers (X11, Win32, macOS
-  Cocoa), hardware-accelerated and window-system Java2D pipelines (OpenGL, Metal, Direct3D, GDI,
-  X11, XRender, Quartz), native Swing Look & Feels (GTK, Aqua) and Windows Accessibility, macOS
-  desktop integration (`com.apple.eawt` / `com.apple.eio`), and native Win32/Cocoa printing and
-  print dialogs. *(Headless Java2D software rendering, font shaping/rasterization, ICC color
-  management, ImageIO, `javax.sound`, and Unix/macOS CUPS printing are supported.)*
+- **Hardware-specific Java2D pipelines:** Window-system and offscreen Java2D rendering uses
+  Ristretto's pure-Rust software rasterizer presented via `wgpu` (native) or HTML5 Canvas (browser)
+  rather than legacy OpenGL/Metal/Direct3D/XRender/GDI native driver pipelines, and OS-native
+  accessibility bridges (`JAWT`/screen readers) are not bridged to platform assistive frameworks.
 - **JVMCI / HotSpot compiler internals:** `jdk.vm.ci.runtime.JVMCI` (Ristretto uses Cranelift
   rather than HotSpot/Graal JVMCI).
 - **JNI native downcalls & Invocation API hooks:** Dynamic JNI native method dispatch targets

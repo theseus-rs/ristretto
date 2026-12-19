@@ -309,44 +309,54 @@ impl Thread {
             (monitor, track_time)
         };
         let logical_id = self.logical_thread_id();
-        if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
-            struct SyncBlockedGuard<'a> {
-                carrier: Value,
-                metrics: &'a ristretto_types::ThreadMetrics,
-                track_time: bool,
-                started_at: Option<std::time::Instant>,
-            }
-            impl Drop for SyncBlockedGuard<'_> {
-                fn drop(&mut self) {
-                    let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
-                        &self.carrier,
-                        ristretto_intrinsics::java::lang::thread::ThreadState::RUNNABLE,
-                    );
-                    self.metrics.clear_waiting_monitor();
-                    let elapsed_ns = self.started_at.map_or(0, |s| {
-                        u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
-                    });
-                    self.metrics.record_blocked(elapsed_ns, self.track_time);
+        loop {
+            owner.inflate_monitor_async().await;
+            if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
+                struct SyncBlockedGuard<'a> {
+                    carrier: Value,
+                    metrics: &'a ristretto_types::ThreadMetrics,
+                    track_time: bool,
+                    started_at: Option<std::time::Instant>,
                 }
+                impl Drop for SyncBlockedGuard<'_> {
+                    fn drop(&mut self) {
+                        let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
+                            &self.carrier,
+                            ristretto_intrinsics::java::lang::thread::ThreadState::RUNNABLE,
+                        );
+                        self.metrics.clear_waiting_monitor();
+                        let elapsed_ns = self.started_at.map_or(0, |s| {
+                            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                        });
+                        self.metrics.record_blocked(elapsed_ns, self.track_time);
+                    }
+                }
+                let carrier = self.carrier_object().await;
+                let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
+                    &carrier,
+                    ristretto_intrinsics::java::lang::thread::ThreadState::BLOCKED,
+                );
+                self.metrics.set_waiting_monitor(
+                    id,
+                    Value::Object(Some(owner.rooted_clone())),
+                    true,
+                );
+                let _guard = SyncBlockedGuard {
+                    carrier,
+                    metrics: &self.metrics,
+                    track_time,
+                    started_at: if track_time {
+                        ristretto_types::metrics::monotonic_now()
+                    } else {
+                        None
+                    },
+                };
+                monitor.acquire(logical_id).await?;
             }
-            let carrier = self.carrier_object().await;
-            let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
-                &carrier,
-                ristretto_intrinsics::java::lang::thread::ThreadState::BLOCKED,
-            );
-            self.metrics
-                .set_waiting_monitor(id, Value::Object(Some(owner.rooted_clone())), true);
-            let _guard = SyncBlockedGuard {
-                carrier,
-                metrics: &self.metrics,
-                track_time,
-                started_at: if track_time {
-                    ristretto_types::metrics::monotonic_now()
-                } else {
-                    None
-                },
-            };
-            monitor.acquire(logical_id).await?;
+            if owner.try_inflate_monitor_sync() {
+                break;
+            }
+            let _ = monitor.release(logical_id);
         }
         Ok(MonitorGuard::held(
             id,

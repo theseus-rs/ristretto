@@ -2,9 +2,9 @@ use crate::sun::font::engine::{
     AA_OFF, FM_OFF, FontEngine, IDENTITY_2X2, NULL_SCALER_CONTEXT_HANDLE, ScalerContext,
 };
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
@@ -105,7 +105,7 @@ pub fn get_max_glyph<T: Thread + 'static>(
     get_max_glyph_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/NativeStrike.createNullScalerContext()J",
     GreaterThanOrEqual(JAVA_11)
@@ -117,7 +117,7 @@ pub fn create_null_scaler_context_linux_ge_v11<T: Thread + 'static>(
     Ok(Some(create_null_scaler_context_impl(parameters)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/font/NativeStrike.createScalerContext([BID)J",
     GreaterThanOrEqual(JAVA_11)
@@ -129,7 +129,7 @@ pub fn create_scaler_context_linux_ge_v11<T: Thread + 'static>(
     create_scaler_context_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method("sun/font/NativeStrike.getMaxGlyph(J)I", GreaterThanOrEqual(JAVA_11))]
 pub fn get_max_glyph_linux_ge_v11<T: Thread + 'static>(
     thread: Arc<T>,

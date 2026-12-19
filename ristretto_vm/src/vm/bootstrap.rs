@@ -123,6 +123,38 @@ impl VM {
                 }));
 
                 let allow_foreign_host_access = configuration.allows_foreign_host_memory();
+                let explicit_headless = configuration
+                    .system_properties()
+                    .get("java.awt.headless")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                let display_backend = configuration.display_backend().or_else(|| {
+                    if explicit_headless {
+                        return None;
+                    }
+                    #[cfg(feature = "gui")]
+                    {
+                        if ristretto_gui::detect_headful_environment() {
+                            return Some(ristretto_gui::default_display_backend());
+                        }
+                    }
+                    None
+                });
+                let sandbox_policy = configuration.sandbox_policy().clone();
+                if sandbox_policy.is_sandboxed() {
+                    sandbox_policy.allow_read_path(&java_home);
+                    for entry in configuration.class_path().iter() {
+                        let path = PathBuf::from(entry.name());
+                        if path.exists() {
+                            sandbox_policy.allow_read_path(path);
+                        }
+                    }
+                    for entry in configuration.bootstrap_class_path().iter() {
+                        let path = PathBuf::from(entry.name());
+                        if path.exists() {
+                            sandbox_policy.allow_read_path(path);
+                        }
+                    }
+                }
                 #[cfg(not(target_family = "wasm"))]
                 let check_jni = configuration.check_jni();
                 let vm = Arc::new_cyclic(|vm| Self {
@@ -149,6 +181,8 @@ impl VM {
                         allow_foreign_host_access,
                     ),
                     resource_manager: ResourceManager::new(),
+                    display_backend,
+                    sandbox_policy,
                     metrics,
                     thread_handles: HandleManager::new(),
                     file_handles: FileHandleManager::default(),
@@ -164,6 +198,10 @@ impl VM {
                     reg_vm_cache: Arc::new(crate::reg_vm::RegVmCache::new()),
                     object_array_type_id: std::sync::atomic::AtomicU32::new(0),
                     primitive_array_mirrors: std::array::from_fn(|_| OnceLock::new()),
+                    fast_throw_exceptions: std::array::from_fn(|_| OnceLock::new()),
+                    fast_throw_counts: std::array::from_fn(|_| {
+                        std::sync::atomic::AtomicU32::new(0)
+                    }),
                     #[cfg(all(
                         not(target_family = "wasm"),
                         target_endian = "little",
