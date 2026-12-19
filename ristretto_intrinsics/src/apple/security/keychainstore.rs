@@ -1503,7 +1503,7 @@ mod tests {
             "expected system root certificates"
         );
         for entry in &scanned.trusted_certs {
-            assert!(!entry.alias.is_empty());
+            assert_ne!(entry.alias, "");
             assert_eq!(entry.der.first(), Some(&0x30));
             if !entry.trust_tokens.is_empty() {
                 assert_eq!(entry.trust_tokens.last(), Some(&None));
@@ -1511,6 +1511,10 @@ mod tests {
         }
         // Parsing every system certificate is expensive in debug builds.
         scanned.trusted_certs.truncate(3);
+        #[expect(
+            clippy::needless_collect,
+            reason = "scanned is moved into install_keychain_entries before checking expected_der"
+        )]
         let expected_der: Vec<_> = scanned
             .trusted_certs
             .iter()
