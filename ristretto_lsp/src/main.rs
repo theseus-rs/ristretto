@@ -58,6 +58,7 @@ fn main() -> ExitCode {
         source_path: cli.source_path.clone(),
         resolve_dependencies: cli.resolve_dependencies,
         in_memory_only: false,
+        inspections: None,
     };
 
     let mut options = CompilerOptions {

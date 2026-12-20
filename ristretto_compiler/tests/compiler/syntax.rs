@@ -8,7 +8,7 @@ fn lexical(cases: &mut Corpus) {
             "binary",
             "0b1010__0101",
             "0b10_2",
-            "J0001 illegal underscore || J0002 ';' expected",
+            "J0001 illegal underscore || J0010 ';' expected",
         ),
         ("octal", "0_7", "0_9", "J0200 integer number too large: 0_9"),
         (
@@ -39,13 +39,13 @@ fn lexical(cases: &mut Corpus) {
             "exponent",
             "3.1e+3",
             "3.1e+",
-            "J0001 malformed floating-point literal || J0200 malformed floating-point literal: 3.1e+",
+            "J0001 malformed floating-point literal",
         ),
         (
             "hex-float",
             "0x1.0p4",
             "0x1.0",
-            "J0200 malformed floating-point literal: 0x1.0 || J0001 malformed floating-point literal: hex float requires binary exponent 'p'",
+            "J0001 malformed floating-point literal: hex float requires binary exponent 'p'",
         ),
         (
             "precision",
@@ -103,7 +103,7 @@ fn lexical(cases: &mut Corpus) {
             "unit",
             "/* frozen */",
             "/* frozen",
-            "J0001 unclosed comment || J0002 '}' expected",
+            "J0001 unclosed comment || J0011 '}' expected",
         ),
         (
             "line",
@@ -115,7 +115,7 @@ fn lexical(cases: &mut Corpus) {
             "doc",
             "/** {@code tag} */",
             "/** {@code tag} ",
-            "J0001 unclosed comment || J0002 '}' expected",
+            "J0001 unclosed comment || J0011 '}' expected",
         ),
         (
             "markdown",
@@ -127,7 +127,7 @@ fn lexical(cases: &mut Corpus) {
             "translation",
             r"cl\u0061ss Nested {}",
             r"cl\u00x1ss Nested {}",
-            "J0100 cannot find symbol || J0001 illegal character: '\\' || J0001 illegal unicode escape || J0100 cannot find symbol || J0002 ';' expected",
+            "J0001 illegal character: '\\' || J0001 illegal unicode escape",
         ),
     ] {
         cases.pair(
@@ -280,7 +280,7 @@ fn grammar(cases: &mut Corpus) {
             "class Probe { void f(){try{} catch(# e){} } }",
             "RuntimeException | Error",
             "RuntimeException |",
-            "J0100 cannot find symbol || J0002 identifier expected",
+            "J0002 identifier expected",
         ),
         (
             "do",
@@ -294,7 +294,7 @@ fn grammar(cases: &mut Corpus) {
             "class Probe { void f(int[] a){for(int i # a){} } }",
             ":",
             "=",
-            "J0200 incompatible types: int[] cannot be converted to int || J0002 ';' expected",
+            "J0010 ';' expected",
         ),
         (
             "record",
@@ -315,21 +315,21 @@ fn grammar(cases: &mut Corpus) {
             "class Probe { void f(int i){ #; } }",
             "i++",
             "i + 1",
-            "J0002 not a statement",
+            "J0013 not a statement",
         ),
         (
             "array-ref",
             "class Probe { java.util.function.IntFunction<int[]> f = #; }",
             "int[]::new",
             "int[]::",
-            "J0002 identifier expected || J0201 invalid method reference: cannot find matching method <error> in java.lang.Object",
+            "J0002 identifier expected",
         ),
         (
             "switch",
             "class Probe { int f(int a){return switch(a){case 0 -> 1; default # 2;};} }",
             "->",
             ":",
-            "J0300 switch expression completes without providing a value || J0002 different case kinds used in the switch || J0002 not a statement",
+            "J0002 different case kinds used in the switch",
         ),
         (
             "type-params",
@@ -350,7 +350,7 @@ fn grammar(cases: &mut Corpus) {
             "class Probe { Runnable r = new Runnable(){ # }; }",
             "public void run(){}",
             "public void run(}",
-            "J0202 <anonymous Runnable> is not abstract and does not override abstract method run() in java.lang.Runnable || J0203 missing method body, or declare abstract || J0002 type expected || J0002 ';' expected || J0002 class, interface, enum, or record expected",
+            "J0002 type expected || J0010 ';' expected || J0002 class, interface, enum, or record expected",
         ),
     ] {
         cases.pair(&format!("grammar/{name}"), template, good, bad, diagnostic);

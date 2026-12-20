@@ -393,6 +393,13 @@ impl ClassType {
         }) || self.owner.as_deref().is_some_and(Self::contains_type_var)
     }
 
+    /// Return `true` if any type argument or enclosing owner contains [`Type::Error`].
+    #[must_use]
+    pub fn contains_error(&self) -> bool {
+        self.args.iter().any(TypeArg::contains_error)
+            || self.owner.as_deref().is_some_and(Self::contains_error)
+    }
+
     /// Substitute type variables within this class type's type arguments and enclosing owner.
     #[must_use]
     pub fn substitute(&self, map: &AHashMap<Symbol, Type>) -> Self {
@@ -462,6 +469,18 @@ impl PartialEq for TypeArg {
 }
 
 impl TypeArg {
+    /// Return `true` if this type argument contains [`Type::Error`].
+    #[must_use]
+    pub fn contains_error(&self) -> bool {
+        match self {
+            Self::Exact(t) => t.contains_error(),
+            Self::Wildcard { upper, lower } => {
+                upper.as_deref().is_some_and(Type::contains_error)
+                    || lower.as_deref().is_some_and(Type::contains_error)
+            }
+        }
+    }
+
     /// Unbounded wildcard `?`.
     #[must_use]
     pub const fn unbounded() -> Self {
@@ -715,6 +734,23 @@ impl Type {
     #[must_use]
     pub const fn is_error(&self) -> bool {
         matches!(self, Self::Error)
+    }
+
+    /// Return `true` if this type or any nested component (array element, generic type argument,
+    /// wildcard bound, enclosing owner, intersection bound, or type-variable bound) is [`Self::Error`].
+    #[must_use]
+    pub fn contains_error(&self) -> bool {
+        match self {
+            Self::Error => true,
+            Self::Array(elem) => elem.contains_error(),
+            Self::Class(c) => c.contains_error(),
+            Self::Intersection(bounds) => bounds.iter().any(Self::contains_error),
+            Self::TypeVar(tv) => {
+                tv.upper_bound.contains_error()
+                    || tv.lower_bound.as_deref().is_some_and(Self::contains_error)
+            }
+            Self::Primitive(_) | Self::Void | Self::Null => false,
+        }
     }
 
     /// Return `true` if this type or any nested component contains a [`TypeVar`].

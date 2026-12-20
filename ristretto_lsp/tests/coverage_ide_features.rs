@@ -34,7 +34,8 @@ use std::sync::{Arc, OnceLock};
 fn shared_classpath() -> Option<Arc<ClassPathIndex>> {
     static CP: OnceLock<Option<Arc<ClassPathIndex>>> = OnceLock::new();
     CP.get_or_init(|| {
-        let jdk_home = ristretto_test_util::jdk::find_openjdk_25_home(&["javac"], &["lib/modules"]);
+        let jdk_home =
+            ristretto_test_util::jdk::require_openjdk_25_home(&["javac"], &["lib/modules"]);
         let opts = CompilerOptions {
             java_home: jdk_home,
             source_version: SourceVersion::Java25,
@@ -861,7 +862,8 @@ public class NeedsImports {
     assert!(narrow_titles.contains("Import 'java.util.HashMap'"));
     assert!(!narrow_titles.contains("Organize imports"));
 
-    // No-package file auto-import (`java.math.BigDecimal`, non-preferred vs java.util.*).
+    // No-package file auto-import (`java.math.BigDecimal` is unambiguous -> preferred)
+    // alongside the lazy generative `Create class` quick-fix (non-preferred).
     let nopkg_actions = send_request(
         &mut server,
         12,
@@ -878,7 +880,20 @@ public class NeedsImports {
             .any(|a| a.get("title").and_then(Value::as_str)
                 == Some("Import 'java.math.BigDecimal'")
                 && a.get("kind") == Some(&json!(CodeActionKind::QUICKFIX))
-                && a.get("isPreferred") == Some(&json!(false))),
+                && a.get("isPreferred") == Some(&json!(true))
+                && a.get("diagnostics")
+                    .and_then(Value::as_array)
+                    .is_some_and(|d| !d.is_empty())),
+        "nopkg_actions={nopkg_actions:?}"
+    );
+    assert!(
+        result_array(&nopkg_actions)
+            .iter()
+            .any(
+                |a| a.get("title").and_then(Value::as_str) == Some("Create class `BigDecimal`")
+                    && a.get("kind") == Some(&json!(CodeActionKind::QUICKFIX))
+                    && a.get("isPreferred") == Some(&json!(false))
+            ),
         "nopkg_actions={nopkg_actions:?}"
     );
 

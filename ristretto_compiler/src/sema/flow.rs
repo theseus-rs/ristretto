@@ -370,7 +370,7 @@ fn check_class_members_flow(
             }
         }
         static_analyzer.verify_effectively_final_captures();
-        if static_alive && !is_iface_or_annot {
+        if static_alive && !is_iface_or_annot && !static_analyzer.saw_error_stmt {
             for (id, name, span) in static_field_ids {
                 if !static_analyzer.da.contains(id) {
                     static_analyzer.diagnostics.push(
@@ -389,7 +389,14 @@ fn check_class_members_flow(
     }
 
     // 3. Analyze instance field initializers and instance `{ ... }` blocks in source order.
-    let (inst_init_da, inst_init_du, inst_init_written, inst_init_reported, inst_init_alive) = {
+    let (
+        inst_init_da,
+        inst_init_du,
+        inst_init_written,
+        inst_init_reported,
+        inst_init_alive,
+        inst_had_error,
+    ) = {
         let mut inst_analyzer = FlowAnalyzer::new(
             internal_name,
             arena,
@@ -461,7 +468,14 @@ fn check_class_members_flow(
                 pure_du.insert(id);
             }
         }
-        (pure_da, pure_du, written, reported, inst_alive)
+        (
+            pure_da,
+            pure_du,
+            written,
+            reported,
+            inst_alive,
+            inst_analyzer.saw_error_stmt,
+        )
     };
 
     // 4. Default constructor checks when no explicit constructor is declared (normal classes and enums).
@@ -469,7 +483,7 @@ fn check_class_members_flow(
         let cls_sym = Symbol::intern(internal_name);
         if let Some(cls) = symbols.get_class_sym(cls_sym) {
             check_default_constructor_throws(cls_sym, cls.name_span, sema, symbols, diagnostics);
-            if inst_init_alive {
+            if inst_init_alive && !inst_had_error {
                 for (idx, (name, span)) in blank_instance_finals.iter().enumerate() {
                     if !inst_init_da.contains(idx) {
                         diagnostics.push(
@@ -493,8 +507,25 @@ fn check_class_members_flow(
         match member {
             MemberDecl::Method(m) => {
                 if let Some(body) = &m.body {
-                    let is_void = matches!(m.return_type, TypeRef::Void(_));
                     let allowed = sema.member_throws.get(&m.span).cloned().unwrap_or_default();
+                    let (throws_span, has_throws) = if let Some(last) = m.throws.last() {
+                        let end = last.span().range.end;
+                        (
+                            Span::new(last.span().file, crate::span::TextRange::new(end, end)),
+                            true,
+                        )
+                    } else {
+                        (
+                            Span::new(
+                                body.span.file,
+                                crate::span::TextRange::new(
+                                    body.span.range.start,
+                                    body.span.range.start,
+                                ),
+                            ),
+                            false,
+                        )
+                    };
                     let mut analyzer = FlowAnalyzer::new(
                         internal_name,
                         arena,
@@ -504,7 +535,9 @@ fn check_class_members_flow(
                         diagnostics,
                         allowed,
                     )
-                    .with_enclosing_span(m.name.span);
+                    .with_enclosing_span(m.name.span)
+                    .with_enclosing_method(m.name.span)
+                    .with_throws_insert(throws_span, has_throws);
                     for p in &m.params {
                         analyzer.declare_var(
                             p.name.name,
@@ -522,7 +555,15 @@ fn check_class_members_flow(
                         let _ = analyzer.suppressed_warnings.pop();
                     }
                     analyzer.verify_effectively_final_captures();
-                    if !is_void && completes_normally && !analyzer.saw_error_stmt {
+                    let is_void_or_error =
+                        matches!(m.return_type, TypeRef::Void(_) | TypeRef::Error(_))
+                            || symbols.get_class(internal_name).is_some_and(|cls| {
+                                cls.methods
+                                    .iter()
+                                    .find(|ms| ms.span == m.name.span)
+                                    .is_some_and(|ms| ms.return_type.contains_error())
+                            });
+                    if !is_void_or_error && completes_normally && !analyzer.saw_error_stmt {
                         let end = body.span.range.end;
                         let closing_span = Span::new(
                             body.span.file,
@@ -530,7 +571,7 @@ fn check_class_members_flow(
                         );
                         let ret_str = format_type_ref(&m.return_type);
                         let mut diag = Diagnostic::error(
-                            DiagnosticCode::REACHABILITY,
+                            DiagnosticCode::MISSING_RETURN,
                             closing_span,
                             "missing return statement",
                         )
@@ -550,6 +591,24 @@ fn check_class_members_flow(
             }
             MemberDecl::Constructor(c) => {
                 let allowed = sema.member_throws.get(&c.span).cloned().unwrap_or_default();
+                let (throws_span, has_throws) = if let Some(last) = c.throws.last() {
+                    let end = last.span().range.end;
+                    (
+                        Span::new(last.span().file, crate::span::TextRange::new(end, end)),
+                        true,
+                    )
+                } else {
+                    (
+                        Span::new(
+                            c.body.span.file,
+                            crate::span::TextRange::new(
+                                c.body.span.range.start,
+                                c.body.span.range.start,
+                            ),
+                        ),
+                        false,
+                    )
+                };
                 let mut analyzer = FlowAnalyzer::new(
                     internal_name,
                     arena,
@@ -559,7 +618,8 @@ fn check_class_members_flow(
                     diagnostics,
                     allowed,
                 )
-                .with_enclosing_span(c.name.span);
+                .with_enclosing_span(c.name.span)
+                .with_throws_insert(throws_span, has_throws);
                 let mut delegates_to_this = false;
                 let mut has_explicit_call = false;
                 for &stmt_id in arena.stmt_list(c.body.stmts) {
@@ -653,7 +713,12 @@ fn check_class_members_flow(
                     let _ = analyzer.suppressed_warnings.pop();
                 }
                 analyzer.verify_effectively_final_captures();
-                if completes_normally && inst_init_alive && !delegates_to_this {
+                if completes_normally
+                    && inst_init_alive
+                    && !delegates_to_this
+                    && !analyzer.saw_error_stmt
+                    && !inst_had_error
+                {
                     let end = c.body.span.range.end;
                     let closing_span = Span::new(
                         c.body.span.file,
@@ -1095,6 +1160,15 @@ struct FlowAnalyzer<'a> {
     /// Set when an error-recovery statement (`Stmt::Error`) was encountered in the active body,
     /// suppressing cascading missing-return and definite-assignment diagnostics.
     saw_error_stmt: bool,
+    /// Insertion span right before the active method/constructor `{` and whether a `throws` clause
+    /// already exists, used to attach `add throws ...` quick-fix suggestions.
+    throws_insert: Option<(Span, bool)>,
+    /// Name span of the active enclosing method declaration (used to verify `@Override` `throws`
+    /// compatibility before suggesting `add throws ...`).
+    enclosing_method_span: Option<Span>,
+    /// Span of the innermost statement currently being analyzed, used for multi-edit `try`/`catch`
+    /// wrapping quick-fix suggestions.
+    current_stmt_span: Option<Span>,
 }
 
 pub(super) fn binding_pattern_span(arm: &SwitchArm) -> Option<Span> {
@@ -1195,6 +1269,9 @@ impl<'a> FlowAnalyzer<'a> {
             ctor_blank_finals: Vec::new(),
             suppressed_warnings: Vec::new(),
             saw_error_stmt: false,
+            throws_insert: None,
+            enclosing_method_span: None,
+            current_stmt_span: None,
         }
     }
 
@@ -1320,6 +1397,16 @@ impl<'a> FlowAnalyzer<'a> {
         self
     }
 
+    fn with_throws_insert(mut self, span: Span, has_throws: bool) -> Self {
+        self.throws_insert = Some((span, has_throws));
+        self
+    }
+
+    fn with_enclosing_method(mut self, span: Span) -> Self {
+        self.enclosing_method_span = Some(span);
+        self
+    }
+
     fn is_lint_active(&self, category: &str) -> bool {
         self.lint.is_enabled(category)
             && !self
@@ -1416,12 +1503,23 @@ impl<'a> FlowAnalyzer<'a> {
                         var.name
                     ),
                 };
-                let mut diag = Diagnostic::error(DiagnosticCode::FLOW, span, msg).with_help(
+                let mut diag = Diagnostic::error(DiagnosticCode::NOT_EFFECTIVELY_FINAL, span, msg)
+                    .with_detail_info(crate::diagnostic::DiagnosticDetail::NotEffectivelyFinal {
+                        var_name: var.name.to_string(),
+                        decl_span: var.decl_span,
+                    })
+                    .with_help(
                     format!(
                         "avoid reassigning `{}` after initialization, or copy it into a separate `final` variable before capturing it",
                         var.name
                     ),
                 );
+                if kind == CaptureKind::TryResource {
+                    diag = diag.with_ide_message(format!(
+                        "variable `{}` used as a try-with-resources resource must be final or effectively final",
+                        var.name
+                    ));
+                }
                 if !var.decl_span.file.is_synthetic() && var.decl_span != span {
                     diag =
                         diag.with_label(Label::secondary(var.decl_span, "variable declared here"));
@@ -1489,6 +1587,10 @@ impl<'a> FlowAnalyzer<'a> {
         self.record_thrown_exception_with_origin(exc_ty, span, None);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Checked exception propagation handles deferred scopes, try/catch matching, method/constructor throws quick-fixes, and wrap-in-try/catch suggestions"
+    )]
     fn record_thrown_exception_with_origin(
         &mut self,
         exc_ty: &Type,
@@ -1536,14 +1638,81 @@ impl<'a> FlowAnalyzer<'a> {
                             "catch `{exc_ty}` in a `try`/`catch` block or declare `throws {exc_ty}` on the enclosing method or constructor"
                         )
                     };
+                    let exc_str = exc_ty.to_string();
+                    let short_exc = short_exception_name(self.symbols, span.file, &exc_str);
                     let mut diag = Diagnostic::error(
-                        DiagnosticCode::EXCEPTION,
+                        DiagnosticCode::UNHANDLED_EXCEPTION,
                         span,
                         format!(
-                            "unreported exception {exc_ty}; must be caught or declared to be thrown"
+                            "unreported exception {exc_str}; must be caught or declared to be thrown"
                         ),
                     )
+                    .with_detail_info(crate::diagnostic::DiagnosticDetail::UnhandledException {
+                        exception: exc_str.clone(),
+                        in_lambda: *is_lambda,
+                    })
                     .with_help(help);
+                    let can_add_throws = self.enclosing_method_span.is_none_or(|m_span| {
+                        override_allows_checked_exception(
+                            self.symbols,
+                            &self.current_class,
+                            m_span,
+                            exc_ty,
+                        )
+                    });
+                    if !*is_lambda
+                        && can_add_throws
+                        && let Some((ins_span, has_throws)) = self.throws_insert
+                        && !ins_span.file.is_synthetic()
+                    {
+                        let replacement = if has_throws {
+                            format!(", {short_exc}")
+                        } else {
+                            format!("throws {short_exc} ")
+                        };
+                        diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                            ins_span,
+                            replacement,
+                            format!("add `throws {short_exc}` to declaration"),
+                            crate::diagnostic::Applicability::MachineApplicable,
+                        ));
+                    }
+                    if let Some(stmt_span) = self.current_stmt_span
+                        && !stmt_span.file.is_synthetic()
+                        && stmt_span.file == span.file
+                        && stmt_span.range.end > stmt_span.range.start
+                    {
+                        let start_ins = Span::new(
+                            stmt_span.file,
+                            crate::span::TextRange::new(
+                                stmt_span.range.start,
+                                stmt_span.range.start,
+                            ),
+                        );
+                        let end_ins = Span::new(
+                            stmt_span.file,
+                            crate::span::TextRange::new(stmt_span.range.end, stmt_span.range.end),
+                        );
+                        let catch_var = ["e", "ex", "exc", "e1", "e2", "e3"]
+                            .into_iter()
+                            .find(|cand| !self.vars.iter().any(|v| v.name.as_str() == *cand))
+                            .unwrap_or("ex_");
+                        if let Some(sugg) = crate::diagnostic::Suggestion::multi(
+                            vec![
+                                crate::diagnostic::SuggestionEdit::new(start_ins, "try { "),
+                                crate::diagnostic::SuggestionEdit::new(
+                                    end_ins,
+                                    format!(
+                                        " }} catch ({short_exc} {catch_var}) {{ throw new RuntimeException({catch_var}); }}"
+                                    ),
+                                ),
+                            ],
+                            format!("surround with `try`/`catch ({short_exc})`"),
+                            crate::diagnostic::Applicability::HasPlaceholders,
+                        ) {
+                            diag = diag.with_suggestion(sugg);
+                        }
+                    }
                     if let Some(note) = origin {
                         diag = diag.with_note(note);
                     }
@@ -1554,7 +1723,7 @@ impl<'a> FlowAnalyzer<'a> {
                     {
                         diag = diag.with_label(Label::secondary(
                             enc_span,
-                            format!("enclosing declaration does not declare `throws {exc_ty}`"),
+                            format!("enclosing declaration does not declare `throws {exc_str}`"),
                         ));
                     }
                     self.diagnostics.push(diag);
@@ -1652,13 +1821,21 @@ impl<'a> FlowAnalyzer<'a> {
                 if !reported_unreachable {
                     let stmt_span = self.arena.stmt_span(stmt_id);
                     let mut diag = Diagnostic::error(
-                        DiagnosticCode::REACHABILITY,
+                        DiagnosticCode::UNREACHABLE_STATEMENT,
                         stmt_span,
                         "unreachable statement",
                     )
                     .with_help(
                         "remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop",
                     );
+                    if !stmt_span.file.is_synthetic() {
+                        diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                            stmt_span,
+                            "",
+                            "remove unreachable statement",
+                            crate::diagnostic::Applicability::MaybeIncorrect,
+                        ));
+                    }
                     if let Some(div_span) = last_diverging_span
                         && !div_span.file.is_synthetic()
                         && div_span != stmt_span
@@ -1683,7 +1860,21 @@ impl<'a> FlowAnalyzer<'a> {
 
     fn check_stmt_id(&mut self, stmt_id: StmtId) -> bool {
         let stmt = self.arena.stmt(stmt_id);
-        self.check_stmt(stmt)
+        let prev_stmt = self.current_stmt_span;
+        match stmt {
+            Stmt::Block(_) => {}
+            // Explicit constructor calls (`super(...)`/`this(...)`) cannot be wrapped in `try`,
+            // and wrapping a `LocalVar` declaration would put the variable out of scope for later lines.
+            Stmt::ExplicitConstructorCall(_) | Stmt::LocalVar(_, _) => {
+                self.current_stmt_span = None;
+            }
+            _ => {
+                self.current_stmt_span = Some(stmt.span());
+            }
+        }
+        let alive = self.check_stmt(stmt);
+        self.current_stmt_span = prev_stmt;
+        alive
     }
 
     /// Analyze a reachable statement and return `true` if it can complete normally.
@@ -2116,6 +2307,8 @@ impl<'a> FlowAnalyzer<'a> {
                     thrown_in_try: Vec::new(),
                 });
                 self.try_written_stack.push(VarSet::empty());
+                let prev_saw_error = self.saw_error_stmt;
+                self.saw_error_stmt = false;
 
                 // Check resources inside the `TryCatch` scope so both initializers and `close()`
                 // exceptions can be caught by this `try`'s `catch` clauses (JLS §14.20.3).
@@ -2142,6 +2335,8 @@ impl<'a> FlowAnalyzer<'a> {
                 }
 
                 let try_alive = self.check_block(&t.body, true);
+                let try_had_error = self.saw_error_stmt;
+                self.saw_error_stmt = prev_saw_error || try_had_error;
                 let try_da = self.da.clone();
                 let try_du = self.du.clone();
 
@@ -2215,13 +2410,21 @@ impl<'a> FlowAnalyzer<'a> {
                             })
                         {
                             let mut diag = Diagnostic::error(
-                                DiagnosticCode::EXCEPTION,
+                                DiagnosticCode::UNREACHABLE_CATCH,
                                 c.ty.span(),
                                 format!("exception {alt} has already been caught"),
                             )
                             .with_help(
                                 "place more specific `catch` clauses before broader supertype `catch` clauses, or remove the duplicate",
                             );
+                            if !c.span.file.is_synthetic() && !is_multi_catch {
+                                diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                                    c.span,
+                                    "",
+                                    "remove redundant `catch` clause",
+                                    crate::diagnostic::Applicability::MaybeIncorrect,
+                                ));
+                            }
                             if !prev_span.file.is_synthetic() && *prev_span != c.ty.span() {
                                 diag = diag.with_label(Label::secondary(
                                     *prev_span,
@@ -2229,7 +2432,8 @@ impl<'a> FlowAnalyzer<'a> {
                                 ));
                             }
                             self.diagnostics.push(diag);
-                        } else if is_checked_exception(self.symbols, alt)
+                        } else if !try_had_error
+                            && is_checked_exception(self.symbols, alt)
                             && !is_subtype(
                                 self.symbols,
                                 &Type::class("java/lang/RuntimeException"),
@@ -2240,16 +2444,28 @@ impl<'a> FlowAnalyzer<'a> {
                                     || is_subtype(self.symbols, ex, alt)
                             })
                         {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    DiagnosticCode::EXCEPTION,
-                                    c.ty.span(),
-                                    format!("exception {alt} is never thrown in body of corresponding try statement"),
-                                )
-                                .with_help(
-                                    "remove this `catch` clause if the `try` block cannot throw that checked exception",
-                                ),
+                            let mut diag = Diagnostic::error(
+                                DiagnosticCode::UNREACHABLE_CATCH,
+                                c.ty.span(),
+                                format!("exception {alt} is never thrown in body of corresponding try statement"),
+                            )
+                            .with_help(
+                                "remove this `catch` clause if the `try` block cannot throw that checked exception",
                             );
+                            if !c.span.file.is_synthetic()
+                                && !is_multi_catch
+                                && (t.catches.len() > 1
+                                    || t.finally.is_some()
+                                    || !t.resources.is_empty())
+                            {
+                                diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                                    c.span,
+                                    "",
+                                    "remove unreachable `catch` clause",
+                                    crate::diagnostic::Applicability::MaybeIncorrect,
+                                ));
+                            }
+                            self.diagnostics.push(diag);
                         }
                     }
                     if self.sema.precise_rethrow_params.contains(&c.name.span) {
@@ -3434,12 +3650,17 @@ impl<'a> FlowAnalyzer<'a> {
     fn check_expr_inner(&mut self, expr_id: ExprId) {
         let expr = self.arena.expr(expr_id);
         let expr_span = expr.span;
+        if self.sema.get_type(expr_id).contains_error() {
+            self.saw_error_stmt = true;
+        }
         match &expr.kind {
+            ExprKind::Error => {
+                self.saw_error_stmt = true;
+            }
             ExprKind::Literal(_)
             | ExprKind::This(_)
             | ExprKind::Super(_)
-            | ExprKind::ClassLiteral(_)
-            | ExprKind::Error => {}
+            | ExprKind::ClassLiteral(_) => {}
             ExprKind::Ident(_) => match self.sema.get_resolution(expr_id) {
                 Some(Resolution::Local { decl_span, .. }) => {
                     self.check_local_read(*decl_span, expr_span);
@@ -3610,6 +3831,9 @@ impl<'a> FlowAnalyzer<'a> {
                 let saved_pending_inst = self.pending_inst_init.take();
                 let saved_guard_limit = self.guard_var_limit.take();
                 let saved_kind = self.inner_capture_kind;
+                let saved_stmt_span = self.current_stmt_span.take();
+                let saved_throws_insert = self.throws_insert.take();
+                let saved_enclosing_method = self.enclosing_method_span.take();
 
                 let saved_saw_error = self.saw_error_stmt;
                 self.saw_error_stmt = false;
@@ -3673,7 +3897,7 @@ impl<'a> FlowAnalyzer<'a> {
                             );
                             self.diagnostics.push(
                                 Diagnostic::error(
-                                    DiagnosticCode::REACHABILITY,
+                                    DiagnosticCode::MISSING_RETURN,
                                     closing_span,
                                     "missing return statement",
                                 )
@@ -3686,6 +3910,9 @@ impl<'a> FlowAnalyzer<'a> {
                 let _ = self.exc_scopes.pop();
                 self.scope_depth -= 1;
                 self.inner_capture_kind = saved_kind;
+                self.current_stmt_span = saved_stmt_span;
+                self.throws_insert = saved_throws_insert;
+                self.enclosing_method_span = saved_enclosing_method;
                 self.guard_var_limit = saved_guard_limit;
                 self.pending_inst_init = saved_pending_inst;
                 self.ctor_blank_finals = saved_ctor_finals;
@@ -3762,6 +3989,9 @@ impl<'a> FlowAnalyzer<'a> {
         let saved_reported_already =
             std::mem::replace(&mut self.reported_already_assigned, VarSet::empty());
         let saved_kind = self.inner_capture_kind;
+        let saved_stmt_span = self.current_stmt_span.take();
+        let saved_throws_insert = self.throws_insert.take();
+        let saved_enclosing_method = self.enclosing_method_span.take();
 
         self.scope_depth += 1;
         self.inner_capture_kind = CaptureKind::InnerClass;
@@ -4098,7 +4328,7 @@ impl<'a> FlowAnalyzer<'a> {
                             );
                             let ret_str = format_type_ref(&m.return_type);
                             let mut diag = Diagnostic::error(
-                                DiagnosticCode::REACHABILITY,
+                                DiagnosticCode::MISSING_RETURN,
                                 closing_span,
                                 "missing return statement",
                             )
@@ -4241,6 +4471,9 @@ impl<'a> FlowAnalyzer<'a> {
 
         self.scope_depth -= 1;
         self.inner_capture_kind = saved_kind;
+        self.current_stmt_span = saved_stmt_span;
+        self.throws_insert = saved_throws_insert;
+        self.enclosing_method_span = saved_enclosing_method;
         self.reported_already_assigned = saved_reported_already;
         self.reachable_writes = saved_reachable_writes;
         self.guard_var_limit = saved_guard_limit;
@@ -4357,6 +4590,91 @@ fn intersect_all_throws(symbols: &SymbolTable, lists: &[Vec<Type>]) -> Vec<Type>
         }
     }
     out
+}
+
+fn override_allows_checked_exception(
+    symbols: &SymbolTable,
+    class_name: &str,
+    method_span: Span,
+    exc_ty: &Type,
+) -> bool {
+    let Some(cls) = symbols.get_class(class_name) else {
+        return true;
+    };
+    let Some(ms) = cls.methods.iter().find(|m| m.span == method_span) else {
+        return true;
+    };
+    if ms.is_static() || ms.is_private() || ms.is_constructor() {
+        return true;
+    }
+    let erased_params: Vec<Type> = ms.params.iter().map(Type::erasure).collect();
+    let mut visited = AHashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    if let Some(Type::Class(sc)) = &cls.super_class {
+        queue.push_back(sc.internal_name);
+    }
+    for iface in &cls.interfaces {
+        if let Type::Class(ic) = iface {
+            queue.push_back(ic.internal_name);
+        }
+    }
+    while let Some(sym) = queue.pop_front() {
+        if !visited.insert(sym) {
+            continue;
+        }
+        let Some(sup) = symbols.get_class_sym(sym) else {
+            continue;
+        };
+        for sup_m in &sup.methods {
+            if sup_m.name == ms.name
+                && !sup_m.is_static()
+                && !sup_m.is_private()
+                && !sup_m.is_constructor()
+                && sup_m.params.len() == erased_params.len()
+                && sup_m
+                    .params
+                    .iter()
+                    .zip(&erased_params)
+                    .all(|(a, b)| a.erasure() == *b)
+                && !is_exception_covered(symbols, exc_ty, &sup_m.throws)
+            {
+                return false;
+            }
+        }
+        if let Some(Type::Class(sc)) = &sup.super_class {
+            queue.push_back(sc.internal_name);
+        }
+        for iface in &sup.interfaces {
+            if let Type::Class(ic) = iface {
+                queue.push_back(ic.internal_name);
+            }
+        }
+    }
+    true
+}
+
+fn short_exception_name(symbols: &SymbolTable, file: crate::span::FileId, fqn: &str) -> String {
+    if let Some(simple) = fqn.strip_prefix("java.lang.")
+        && !simple.contains('.')
+    {
+        return simple.to_string();
+    }
+    let internal = fqn.replace('.', "/");
+    if let Some(sc) = symbols.import_scopes.get(&file) {
+        if let Some((simple, _)) = sc
+            .single_types
+            .iter()
+            .find(|(_, target)| *target == &internal)
+        {
+            return simple.clone();
+        }
+        if let Some((pkg, simple)) = internal.rsplit_once('/')
+            && (pkg == sc.package || sc.on_demand_packages.iter().any(|p| p == pkg))
+        {
+            return simple.to_string();
+        }
+    }
+    fqn.to_string()
 }
 
 fn format_type_ref(ty: &TypeRef) -> String {

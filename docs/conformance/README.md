@@ -27,6 +27,15 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/jls/lambdas_methods.toml` ↔ `tests/conformance/jls/lambdas_methods/`
 - `docs/conformance/jls/modern_features.toml` ↔ `tests/conformance/jls/modern_features/`
 
+**Compiler Clean-Room JLS/JVMS Layer (`compiler/`)**
+- `docs/conformance/compiler/lexical_and_syntax.toml` ↔ `tests/conformance/compiler/lexical_and_syntax/`
+- `docs/conformance/compiler/types_and_generics.toml` ↔ `tests/conformance/compiler/types_and_generics/`
+- `docs/conformance/compiler/names_and_modules.toml` ↔ `tests/conformance/compiler/names_and_modules/`
+- `docs/conformance/compiler/classes_interfaces_hierarchy.toml` ↔ `tests/conformance/compiler/classes_interfaces_hierarchy/`
+- `docs/conformance/compiler/expressions_and_overloads.toml` ↔ `tests/conformance/compiler/expressions_and_overloads/`
+- `docs/conformance/compiler/flow_and_exceptions.toml` ↔ `tests/conformance/compiler/flow_and_exceptions/`
+- `docs/conformance/compiler/binary_compat_and_abi.toml` ↔ `tests/conformance/compiler/binary_compat_and_abi/`
+
 **Core SE API Layer (`api/`)**
 - `docs/conformance/api/lang/runtime.toml` ↔ `tests/conformance/api/lang/runtime/`
 - `docs/conformance/api/lang/object_wrappers.toml` ↔ `tests/conformance/api/lang/object_wrappers/`

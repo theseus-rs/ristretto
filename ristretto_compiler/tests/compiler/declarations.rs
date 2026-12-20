@@ -162,7 +162,7 @@ pub(super) fn generate(cases: &mut Corpus) {
             "class Probe { @Override public String #(){return null;} }",
             "toString",
             "display",
-            "J0202 method does not override or implement a method from a supertype",
+            "J0231 method does not override or implement a method from a supertype",
         ),
         (
             "inner",
@@ -176,7 +176,7 @@ pub(super) fn generate(cases: &mut Corpus) {
             "class Parent { Parent(String note){} } class Probe extends Parent { Probe(){super(#);} }",
             r#""x""#,
             "",
-            "J0201 no suitable constructor found for Parent()",
+            "J0220 cannot apply `Parent()` to any overload",
         ),
         (
             "this-cycle",
@@ -267,21 +267,21 @@ pub(super) fn generate(cases: &mut Corpus) {
             "import java.util.*; import java.sql.*; class Probe { # d; }",
             "java.util.Date",
             "Date",
-            "J0100 reference to Date is ambiguous",
+            "J0114 reference to Date is ambiguous",
         ),
         (
             "static-import",
             "import static java.lang.Math.#; class Probe { double x=PI; }",
             "PI",
             "E",
-            "J0100 cannot find symbol",
+            "J0111 cannot resolve symbol `PI`",
         ),
         (
             "shadow",
             "class Probe { int x; void f(){int x=1; #=2;} }",
             "this.x",
             "this.y",
-            "J0100 cannot find symbol",
+            "J0111 cannot resolve field `y` in `Probe`",
         ),
     ] {
         cases.pair(

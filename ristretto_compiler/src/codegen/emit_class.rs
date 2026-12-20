@@ -1077,7 +1077,27 @@ fn emit_class_with_members(
                 Symbol::intern(&bridge.name),
                 Symbol::intern(&bridge.bridge_descriptor),
             )) {
-                cf_methods.push(emit_bridge_method(&mut cp, cls, bridge, table, options)?);
+                let mut bm = emit_bridge_method(&mut cp, cls, bridge, table, options)?;
+                // Copy ABI metadata (`Exceptions`, `MethodParameters`, annotations) from the
+                // target method onto its bridge, matching `OpenJDK javac`.
+                let target_name_idx = cp.utf8(&bridge.name)?;
+                let target_desc_idx = cp.utf8(&bridge.target_descriptor)?;
+                if let Some(target_m) = cf_methods.iter().find(|m| {
+                    m.name_index == target_name_idx && m.descriptor_index == target_desc_idx
+                }) {
+                    for attr in &target_m.attributes {
+                        if matches!(
+                            attr,
+                            Attribute::Exceptions { .. }
+                                | Attribute::MethodParameters { .. }
+                                | Attribute::RuntimeVisibleAnnotations { .. }
+                                | Attribute::RuntimeInvisibleAnnotations { .. }
+                        ) {
+                            bm.attributes.push(attr.clone());
+                        }
+                    }
+                }
+                cf_methods.push(bm);
             }
         }
     }
@@ -3416,6 +3436,15 @@ fn emit_record_object_method(
     method
         .attributes
         .push(code.finish(cp, &method, options.debug_info)?);
+    if name == "equals" && options.parameters {
+        method.attributes.push(Attribute::MethodParameters {
+            name_index: cp.utf8("MethodParameters")?,
+            parameters: vec![MethodParameter {
+                name_index: cp.utf8("o")?,
+                access_flags: MethodParameterAccessFlags::MANDATED,
+            }],
+        });
+    }
     Ok(method)
 }
 
@@ -3485,7 +3514,8 @@ fn emit_bridge_method(
     options: &CompilerOptions,
 ) -> Result<Method> {
     let mut method = Method {
-        access_flags: MethodAccessFlags::from_bits_truncate(bridge.access_flags)
+        access_flags: (MethodAccessFlags::from_bits_truncate(bridge.access_flags)
+            & !MethodAccessFlags::VARARGS)
             | MethodAccessFlags::BRIDGE
             | MethodAccessFlags::SYNTHETIC,
         name_index: cp.utf8(&bridge.name)?,

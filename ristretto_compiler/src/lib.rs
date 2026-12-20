@@ -130,8 +130,9 @@ pub mod workspace;
 pub use classpath::ClassPathIndex;
 pub use codegen::EmittedClass;
 pub use diagnostic::{
-    Applicability, ColorMode, Diagnostic, DiagnosticBag, DiagnosticCode, ErrorFormat, Label,
-    Severity, Suggestion, render_diagnostics,
+    Applicability, ColorMode, Diagnostic, DiagnosticBag, DiagnosticCode, DiagnosticDetail,
+    ErrorFormat, Label, OverloadCandidateInfo, Severity, Suggestion, SuggestionEdit, UnusedKind,
+    render_diagnostics,
 };
 pub use driver::{AnnotationProcessorHost, CompileOutput, Compiler, SourceUnit};
 pub use error::{Error, Result};

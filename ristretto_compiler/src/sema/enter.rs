@@ -92,6 +92,8 @@ pub(crate) fn enter_modules<U: std::borrow::Borrow<CompilationUnit>>(
                         name: mod_name,
                         file_id,
                         span: mdecl.name.span,
+                        body_close_offset: (mdecl.span.range.end > mdecl.span.range.start)
+                            .then(|| mdecl.span.range.end.saturating_sub(1)),
                         requires,
                         transitive: mdecl
                             .directives
@@ -354,15 +356,27 @@ pub(crate) fn enter_scoped_types<U: std::borrow::Borrow<CompilationUnit> + Sync>
     // while retaining unresolved paths whose prefix is a named-package class so Sub-pass 2a can
     // refine inherited nested imports (e.g. `import p.Sub.Inherited.*;`).
     let refine_scope = |(_, scope): &mut (crate::span::FileId, ImportScope)| {
-        scope.single_types.retain(|_, raw_internal| {
+        let mut poisoned = Vec::new();
+        scope.single_types.retain(|simple, raw_internal| {
             if !raw_internal.contains('/') {
+                poisoned.push(simple.clone());
                 return false;
             }
             if resolve_dotted_in_place(table, raw_internal) {
-                return raw_internal.contains('/');
+                if raw_internal.contains('/') {
+                    return true;
+                }
+                poisoned.push(simple.clone());
+                return false;
+            }
+            if !has_named_package_class_prefix(table, raw_internal) {
+                poisoned.push(simple.clone());
             }
             true
         });
+        for name in poisoned {
+            scope.poisoned_imports.insert(name);
+        }
         for pairs in scope.single_statics.values_mut() {
             pairs.retain_mut(|(owner, _)| {
                 if !owner.contains('/') {
@@ -3474,7 +3488,7 @@ fn resolve_type_ref_full(
                         let b_dot = b.replace(['/', '$'], ".");
                         diagnostics.push(
                             Diagnostic::error(
-                                DiagnosticCode::UNRESOLVED,
+                                DiagnosticCode::AMBIGUOUS_REFERENCE,
                                 *span,
                                 format!("reference to {} is ambiguous", names.join(".")),
                             )
@@ -3486,21 +3500,43 @@ fn resolve_type_ref_full(
                         return Type::Error;
                     }
                     TypeNameResolution::NotFound => {
-                        let (help, suggestion) = suggest_unresolved_type_info(
+                        if let [only] = names.as_slice()
+                            && table
+                                .import_scopes
+                                .get(&file_id)
+                                .is_some_and(|sc| sc.poisoned_imports.contains(*only))
+                        {
+                            return Type::Error;
+                        }
+                        let sugg_span = if let [only] = segments.as_slice() {
+                            only.name.span
+                        } else {
+                            *span
+                        };
+                        let (help, suggestions) = suggest_unresolved_type_infos(
                             &names,
-                            *span,
+                            sugg_span,
                             enclosing_class,
                             file_id,
                             table,
                         );
+                        let joined = names.join(".");
+                        let qualifier = names
+                            .split_last()
+                            .filter(|(_, init)| !init.is_empty())
+                            .map(|(_, init)| init.join("."));
                         let mut diag = Diagnostic::error(
-                            DiagnosticCode::UNRESOLVED,
+                            DiagnosticCode::UNRESOLVED_TYPE,
                             *span,
                             "cannot find symbol".to_string(),
                         )
-                        .with_detail(format!("symbol:   class {}", names.join(".")))
+                        .with_detail_info(crate::diagnostic::DiagnosticDetail::UnresolvedType {
+                            name: joined.clone(),
+                            qualifier,
+                        })
+                        .with_detail(format!("symbol:   class {joined}"))
                         .with_help(help);
-                        if let Some(sugg) = suggestion {
+                        for sugg in suggestions {
                             diag = diag.with_suggestion(sugg);
                         }
                         diagnostics.push(diag);
@@ -4372,9 +4408,12 @@ pub(crate) fn validate_class_type_args(
     });
     let mut wildcard_params = smallvec::SmallVec::<[Symbol; 2]>::new();
     for (tp, arg) in cls.type_params.iter().zip(resolved_args.iter()) {
+        if arg.contains_error() {
+            return;
+        }
         match arg {
             TypeArg::Exact(t) => {
-                if t.is_error() || matches!(t, Type::Primitive(_) | Type::Void) {
+                if matches!(t, Type::Primitive(_) | Type::Void) {
                     return;
                 }
                 theta.insert(tp.name, t.clone());
@@ -4591,6 +4630,7 @@ pub fn validate_imports<U: std::borrow::Borrow<CompilationUnit> + Sync>(
         Vec<(crate::span::FileId, String, String, String)>,
         Vec<(crate::span::FileId, String, String)>,
         Vec<(crate::span::FileId, String, String)>,
+        Vec<(crate::span::FileId, String)>,
         DiagnosticBag,
     );
 
@@ -4601,6 +4641,7 @@ pub fn validate_imports<U: std::borrow::Borrow<CompilationUnit> + Sync>(
             Vec::new();
         let mut on_demand_class_updates: Vec<(crate::span::FileId, String, String)> = Vec::new();
         let mut static_on_demand_updates: Vec<(crate::span::FileId, String, String)> = Vec::new();
+        let mut poisoned_single_types: Vec<(crate::span::FileId, String)> = Vec::new();
         let mut bag = DiagnosticBag::new();
         let no_modules = table.file_modules.is_empty();
         let unit_pkg = unit
@@ -4670,6 +4711,7 @@ pub fn validate_imports<U: std::borrow::Borrow<CompilationUnit> + Sync>(
                         continue;
                     }
                     if let Some((prefix, simple)) = imported.rsplit_once('/') {
+                        poisoned_single_types.push((unit.file_id, simple.to_string()));
                         if let Some(owner_internal) = resolve_import_type_path(table, prefix) {
                             bag.push(
                                 Diagnostic::error(
@@ -4722,6 +4764,7 @@ pub fn validate_imports<U: std::borrow::Borrow<CompilationUnit> + Sync>(
                             );
                         }
                     } else {
+                        poisoned_single_types.push((unit.file_id, imported.clone()));
                         bag.push(
                             Diagnostic::error(
                                 DiagnosticCode::UNRESOLVED,
@@ -4965,6 +5008,7 @@ pub fn validate_imports<U: std::borrow::Borrow<CompilationUnit> + Sync>(
                             static_on_demand_updates.push((unit.file_id, imported, name));
                         }
                     } else {
+                        poisoned_single_types.push((unit.file_id, imported));
                         bag.push(
                             Diagnostic::error(
                                 DiagnosticCode::UNRESOLVED,
@@ -5040,6 +5084,7 @@ pub fn validate_imports<U: std::borrow::Borrow<CompilationUnit> + Sync>(
             static_owner_updates,
             on_demand_class_updates,
             static_on_demand_updates,
+            poisoned_single_types,
             bag,
         )
     };
@@ -5061,10 +5106,16 @@ pub fn validate_imports<U: std::borrow::Borrow<CompilationUnit> + Sync>(
         static_owner_updates,
         on_demand_class_updates,
         static_on_demand_updates,
+        poisoned_single_types,
         bag,
     ) in batches
     {
         diagnostics.extend(bag.into_vec());
+        for (fid, simple) in poisoned_single_types {
+            if let Some(sc) = table.import_scopes.get_mut(&fid) {
+                sc.poisoned_imports.insert(simple);
+            }
+        }
         for (fid, simple, nested) in single_type_updates {
             if let Some(sc) = table.import_scopes.get_mut(&fid) {
                 sc.single_types.insert(simple, nested);
@@ -8939,17 +8990,20 @@ fn detect_inheritance_cycles(table: &SymbolTable, diagnostics: &mut DiagnosticBa
 
 fn primitive_type_arg_diag(span: crate::span::Span, ty: &Type) -> Diagnostic {
     let disp = ty.to_string();
-    let mut diag = Diagnostic::error(DiagnosticCode::TYPE_MISMATCH, span, "unexpected type")
+    let mut diag = Diagnostic::error(DiagnosticCode::PRIMITIVE_TYPE_ARG, span, "unexpected type")
+        .with_ide_message(format!(
+            "primitive type `{disp}` cannot be used as a generic type argument"
+        ))
         .with_detail("required: reference")
         .with_detail(format!("found:    {disp}"))
         .with_help(primitive_type_arg_help(ty));
     if let Some(wrapper) = boxed_wrapper_suggestion(&disp) {
-        diag = diag.with_suggestion(Suggestion {
+        diag = diag.with_suggestion(Suggestion::new(
             span,
-            replacement: wrapper.to_string(),
-            message: format!("use `{wrapper}` instead of `{disp}`"),
-            applicability: Applicability::MachineApplicable,
-        });
+            wrapper,
+            format!("use `{wrapper}` instead of `{disp}`"),
+            Applicability::MachineApplicable,
+        ));
     }
     diag
 }
@@ -8967,6 +9021,7 @@ pub(crate) fn make_import_suggestion(
     file_id: crate::span::FileId,
     table: &SymbolTable,
     fqn: &str,
+    applicability: Applicability,
 ) -> Option<Suggestion> {
     if file_id.is_synthetic() {
         return None;
@@ -8980,12 +9035,12 @@ pub(crate) fn make_import_suggestion(
     } else {
         format!("import {fqn};\n")
     };
-    Some(Suggestion {
-        span: crate::span::Span::new(file_id, TextRange::new(offset, offset)),
+    Some(Suggestion::new(
+        crate::span::Span::new(file_id, TextRange::new(offset, offset)),
         replacement,
-        message: format!("add `import {fqn};`"),
-        applicability: Applicability::MachineApplicable,
-    })
+        format!("Import '{fqn}'"),
+        applicability,
+    ))
 }
 
 pub(crate) fn suggest_unresolved_type_help(
@@ -8994,7 +9049,7 @@ pub(crate) fn suggest_unresolved_type_help(
     file_id: crate::span::FileId,
     table: &SymbolTable,
 ) -> String {
-    suggest_unresolved_type_info(
+    suggest_unresolved_type_infos(
         names,
         crate::span::Span::SYNTHETIC,
         enclosing_class,
@@ -9011,19 +9066,44 @@ pub(crate) fn suggest_unresolved_type_info(
     file_id: crate::span::FileId,
     table: &SymbolTable,
 ) -> (String, Option<Suggestion>) {
+    let (help, mut suggs) =
+        suggest_unresolved_type_infos(names, span, enclosing_class, file_id, table);
+    (help, suggs.drain(..).next())
+}
+
+/// Collect unified auto-import candidates (common JDK types, workspace classes, and full classpath
+/// index) or Damerau-Levenshtein typo fixes for an unresolved type name.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Aggregates common JDK imports, workspace classes, classpath index candidates, and typo suggestions"
+)]
+pub(crate) fn suggest_unresolved_type_infos(
+    names: &[&str],
+    span: crate::span::Span,
+    enclosing_class: &str,
+    file_id: crate::span::FileId,
+    table: &SymbolTable,
+) -> (String, Vec<Suggestion>) {
     if let [simple] = names {
-        if let Some(fqn) = suggest_common_jdk_import(simple) {
-            return (
-                format!("consider importing `{fqn}`: `import {fqn};`"),
-                make_import_suggestion(file_id, table, fqn),
-            );
-        }
+        let mut import_fqns: Vec<String> = Vec::new();
+        let existing_imports = table.import_scopes.get(&file_id);
+        let cur_pkg = existing_imports.map_or("", |s| s.package.as_str());
+        let already_imported = |fqn: &str| {
+            let internal = fqn.replace('.', "/");
+            existing_imports.is_some_and(|sc| sc.single_types.values().any(|v| v == &internal))
+        };
+
+        let has_common_jdk = if let Some(fqn) = suggest_common_jdk_import(simple)
+            && !already_imported(fqn)
+        {
+            import_fqns.push(fqn.to_string());
+            true
+        } else {
+            false
+        };
+
         // Search workspace source classes in other packages for an exact simple-name match.
-        let cur_pkg = table
-            .import_scopes
-            .get(&file_id)
-            .map_or("", |s| s.package.as_str());
-        let mut ws_match: Option<String> = None;
+        let mut ws_matches: Vec<String> = Vec::new();
         for cls in table.source_classes_iter() {
             if cls.enclosing_class.is_none()
                 && cls.simple_name == *simple
@@ -9032,14 +9112,71 @@ pub(crate) fn suggest_unresolved_type_info(
                 && table.visible_type(file_id, cls.internal_name.as_str(), enclosing_class)
             {
                 let fqn = cls.internal_name.replace('/', ".");
-                if ws_match.as_ref().is_none_or(|prev| fqn < *prev) {
-                    ws_match = Some(fqn);
+                if !already_imported(&fqn) && !import_fqns.contains(&fqn) {
+                    ws_matches.push(fqn);
                 }
             }
         }
-        if let Some(fqn) = ws_match {
-            let sugg = make_import_suggestion(file_id, table, &fqn);
-            return (format!("consider importing `{fqn}`: `import {fqn};`"), sugg);
+        ws_matches.sort();
+        ws_matches.dedup();
+        import_fqns.extend(ws_matches);
+
+        // Search the full JDK + user classpath index for any other exact public class match
+        // (e.g. `HttpClient`, `ReentrantLock`, third-party JAR classes) when the identifier looks
+        // like a type name.
+        if import_fqns.len() < 5 && simple.chars().next().is_some_and(char::is_uppercase) {
+            let mut cp_matches: Vec<String> = table
+                .classpath
+                .search_classes_by_simple_name(simple, true, 8)
+                .into_iter()
+                .filter(|internal| {
+                    internal.contains('/')
+                        && !internal.starts_with("java/lang/")
+                        && !internal.contains('$')
+                        && table.visible_type(file_id, internal, enclosing_class)
+                })
+                .map(|internal| internal.replace('/', "."))
+                .filter(|fqn| !already_imported(fqn) && !import_fqns.contains(fqn))
+                .collect();
+            cp_matches.sort_by(|a, b| {
+                let rank = |s: &str| -> u8 {
+                    if s.starts_with("java.util.") {
+                        0
+                    } else if s.starts_with("java.") {
+                        1
+                    } else if s.starts_with("javax.") {
+                        2
+                    } else {
+                        3
+                    }
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            });
+            cp_matches.dedup();
+            for fqn in cp_matches {
+                if import_fqns.len() >= 5 {
+                    break;
+                }
+                import_fqns.push(fqn);
+            }
+        }
+
+        if let Some(first_fqn) = import_fqns.first() {
+            let help = format!("consider importing `{first_fqn}`: `import {first_fqn};`");
+            let single_candidate = import_fqns.len() == 1;
+            let suggs: Vec<Suggestion> = import_fqns
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, fqn)| {
+                    let applicability = if idx == 0 && (single_candidate || has_common_jdk) {
+                        Applicability::MachineApplicable
+                    } else {
+                        Applicability::MaybeIncorrect
+                    };
+                    make_import_suggestion(file_id, table, fqn, applicability)
+                })
+                .collect();
+            return (help, suggs);
         }
         let mut candidates: Vec<&str> = Vec::new();
         if let Some(sc) = table.import_scopes.get(&file_id) {
@@ -9097,18 +9234,23 @@ pub(crate) fn suggest_unresolved_type_info(
             "Void",
         ]);
         if let Some(best) = suggest_similar_name(simple, candidates) {
-            let sugg = (!span.file.is_synthetic()).then(|| Suggestion {
-                span,
-                replacement: best.to_string(),
-                message: format!("rename to `{best}`"),
-                applicability: Applicability::MaybeIncorrect,
-            });
-            return (format!("did you mean `{best}`?"), sugg);
+            let suggs = (!span.file.is_synthetic())
+                .then(|| {
+                    Suggestion::new(
+                        span,
+                        best,
+                        format!("rename to `{best}`"),
+                        Applicability::MaybeIncorrect,
+                    )
+                })
+                .into_iter()
+                .collect();
+            return (format!("did you mean `{best}`?"), suggs);
         }
     }
     (
         "check the type name spelling, add an `import`, or verify the dependency is on `--class-path`"
             .to_string(),
-        None,
+        Vec::new(),
     )
 }

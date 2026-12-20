@@ -126,7 +126,7 @@ fn reachability_missing_return_across_control_flow() {
             4 errors
         "},
         indoc! {"
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
              --> MissingRet.java:3:5
               |
             3 |     }
@@ -138,7 +138,7 @@ fn reachability_missing_return_across_control_flow() {
               |
               = help: ensure every control-flow path returns a value of type `int` or throws an exception
 
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
              --> MissingRet.java:6:5
               |
             6 |     }
@@ -150,7 +150,7 @@ fn reachability_missing_return_across_control_flow() {
               |
               = help: ensure every control-flow path returns a value of type `int` or throws an exception
 
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
               --> MissingRet.java:11:5
                |
             11 |     }
@@ -162,7 +162,7 @@ fn reachability_missing_return_across_control_flow() {
                |
                = help: ensure every control-flow path returns a value of type `int` or throws an exception
 
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
               --> MissingRet.java:17:5
                |
             17 |     }
@@ -233,7 +233,7 @@ fn reachability_unreachable_after_return_throw_loops_and_false_guards() {
             6 errors
         "},
         indoc! {"
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
              --> Unreach.java:4:9
               |
             4 |         int a = 2;
@@ -244,8 +244,10 @@ fn reachability_unreachable_after_return_throw_loops_and_false_guards() {
               |         --------- any code following this statement is unreachable
               |
               = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            4 |         
+              |         ~
 
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
              --> Unreach.java:8:9
               |
             8 |         int b = 3;
@@ -256,8 +258,10 @@ fn reachability_unreachable_after_return_throw_loops_and_false_guards() {
               |         ----------------------------- any code following this statement is unreachable
               |
               = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            8 |         
+              |         ~
 
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
               --> Unreach.java:12:9
                |
             12 |         int c = 4;
@@ -268,8 +272,10 @@ fn reachability_unreachable_after_return_throw_loops_and_false_guards() {
                |         --------------- any code following this statement is unreachable
                |
                = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            12 |         
+               |         ~
 
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
               --> Unreach.java:16:9
                |
             16 |         int d = 5;
@@ -280,6 +286,8 @@ fn reachability_unreachable_after_return_throw_loops_and_false_guards() {
                |         ----------- any code following this statement is unreachable
                |
                = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            16 |         
+               |         ~
 
             error[J0301]: unreachable statement
               --> Unreach.java:19:23
@@ -346,7 +354,7 @@ fn reachability_unreachable_after_if_else_both_returning_and_break() {
             2 errors
         "},
         indoc! {"
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
              --> UnreachBranch.java:8:9
               |
             8 |         return 3;
@@ -359,8 +367,10 @@ fn reachability_unreachable_after_if_else_both_returning_and_break() {
               | |_________- any code following this statement is unreachable
               |
               = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            8 |         
+              |         ~
 
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
               --> UnreachBranch.java:13:13
                |
             13 |             int dead = 0;
@@ -371,6 +381,8 @@ fn reachability_unreachable_after_if_else_both_returning_and_break() {
                |             ------ any code following this statement is unreachable
                |
                = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            13 |             
+               |             ~
 
             error: aborting due to 2 previous errors
         "},
@@ -409,7 +421,7 @@ fn reachability_unreachable_after_continue_and_try_finally() {
             2 errors
         "},
         indoc! {"
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
              --> UnreachLoopTry.java:5:13
               |
             5 |             int dead = 1;
@@ -420,8 +432,10 @@ fn reachability_unreachable_after_continue_and_try_finally() {
               |             --------- any code following this statement is unreachable
               |
               = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            5 |             
+              |             ~
 
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
               --> UnreachLoopTry.java:14:9
                |
             14 |         return 3;
@@ -434,6 +448,8 @@ fn reachability_unreachable_after_continue_and_try_finally() {
                | |_________- any code following this statement is unreachable
                |
                = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            14 |         
+               |         ~
 
             error: aborting due to 2 previous errors
         "},
@@ -821,7 +837,7 @@ fn reachability_missing_return_in_loops_and_else_if_and_try_finally() {
             4 errors
         "},
         indoc! {"
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
              --> MissingRetMore.java:6:5
               |
             6 |     }
@@ -833,7 +849,7 @@ fn reachability_missing_return_in_loops_and_else_if_and_try_finally() {
               |
               = help: ensure every control-flow path returns a value of type `int` or throws an exception
 
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
               --> MissingRetMore.java:11:5
                |
             11 |     }
@@ -845,7 +861,7 @@ fn reachability_missing_return_in_loops_and_else_if_and_try_finally() {
                |
                = help: ensure every control-flow path returns a value of type `int` or throws an exception
 
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
               --> MissingRetMore.java:15:5
                |
             15 |     }
@@ -857,7 +873,7 @@ fn reachability_missing_return_in_loops_and_else_if_and_try_finally() {
                |
                = help: ensure every control-flow path returns a value of type `int` or throws an exception
 
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
               --> MissingRetMore.java:20:5
                |
             20 |     }
@@ -905,7 +921,7 @@ fn reachability_unreachable_after_try_catch_all_returning_and_for_false() {
             2 errors
         "},
         indoc! {"
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
              --> UnreachMore.java:8:9
               |
             8 |         int dead = 3;
@@ -918,6 +934,8 @@ fn reachability_unreachable_after_try_catch_all_returning_and_for_false() {
               | |_________- any code following this statement is unreachable
               |
               = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            8 |         
+              |         ~
 
             error[J0301]: unreachable statement
               --> UnreachMore.java:11:25
@@ -1145,7 +1163,7 @@ fn guidance_secondary_labels_uninitialized_blank_final_and_lambda_capture() {
               |
               = help: remove `final` from `once` if it needs multiple assignments, or ensure it is assigned at most once
 
-            error[J0300]: local variables referenced from a lambda expression must be final or effectively final
+            error[J0312]: variable `mut` used in lambda/inner class must be final or effectively final
               --> FlowHints.java:9:47
                |
              9 |         Runnable r = () -> System.out.println(mut);

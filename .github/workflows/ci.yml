@@ -262,7 +262,7 @@ jobs:
           cargo test --profile release-tests --workspace --exclude ristretto_playground --tests --target wasm32-wasip3 -- --test-threads=1
 
       - name: Install JDK 25 for tool parity coverage
-        if: ${{ matrix.platform == 'macos-arm' }}
+        if: ${{ matrix.platform != 'wasm32' }}
         uses: actions/setup-java@v5
         with:
           distribution: corretto
@@ -377,6 +377,15 @@ jobs:
           RUST_LOG: info
         run: |
           cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
+
+      - name: Standalone compiler and LSP feature checks (linux-x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
+        env:
+          CARGO_TERM_COLOR: always
+          RUST_BACKTRACE: 1
+        run: |
+          cargo test --profile release-tests -p ristretto_javac --no-default-features --features ristretto,tls-rustls-ring
+          cargo test --profile release-tests -p ristretto_lsp --no-default-features
 
       # The runtime download tests exercise shared external services. Run them once instead of
       # concurrently on every matrix target, which can trigger GitHub's secondary rate limit.

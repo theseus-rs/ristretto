@@ -1047,11 +1047,7 @@ fn version_ct_sym_multi_release_api_gating() {
             ^
               symbol:   class Gatherer
               location: package java.util.stream
-            Api21.java:3: error: cannot find symbol
-                Gatherer<?, ?, ?> g;
-                ^
-              symbol:   class Gatherer
-            2 errors
+            1 error
         "},
         indoc! {"
             error[J0100]: cannot find symbol
@@ -1064,16 +1060,7 @@ fn version_ct_sym_multi_release_api_gating() {
               = note: location: package java.util.stream
               = help: check the class name spelling or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
-             --> Api21.java:3:5
-              |
-            3 |     Gatherer<?, ?, ?> g;
-              |     ^^^^^^^^^^^^^^^^^
-              |
-              = note: symbol:   class Gatherer
-              = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
-
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }

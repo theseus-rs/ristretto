@@ -97,7 +97,7 @@ fn hierarchy_extend_interface_final_enum_and_implement_class() {
             6 errors
         "},
         indoc! {"
-            error[J0202]: ExtIface is not abstract and does not override abstract method run() in java.lang.Runnable
+            error[J0230]: ExtIface is not abstract and does not override abstract method run() in java.lang.Runnable
              --> BadSuper.java:2:7
               |
             2 | class ExtIface extends Runnable {}
@@ -468,7 +468,7 @@ fn override_unimplemented_abstract_methods() {
             2 errors
         "},
         indoc! {"
-            error[J0202]: Concrete is not abstract and does not override abstract method mustImpl() in AbsBase
+            error[J0230]: Concrete is not abstract and does not override abstract method mustImpl() in AbsBase
              --> UnimplAbs.java:4:7
               |
             4 | class Concrete extends AbsBase {}
@@ -484,7 +484,7 @@ fn override_unimplemented_abstract_methods() {
               | +         throw new UnsupportedOperationException();
               | +     }
 
-            error[J0202]: BadRunnable is not abstract and does not override abstract method run() in java.lang.Runnable
+            error[J0230]: BadRunnable is not abstract and does not override abstract method run() in java.lang.Runnable
              --> UnimplAbs.java:5:7
               |
             5 | class BadRunnable implements Runnable {}
@@ -741,7 +741,7 @@ fn hierarchy_transitive_unimplemented_abstract_and_generic_interface() {
             3 errors
         "},
         indoc! {"
-            error[J0202]: ImplB is not abstract and does not override abstract method first() in A
+            error[J0230]: ImplB is not abstract and does not override abstract method first() in A
              --> TransitiveAbs.java:7:7
               |
             7 | class ImplB implements B {}
@@ -757,7 +757,7 @@ fn hierarchy_transitive_unimplemented_abstract_and_generic_interface() {
               | +         throw new UnsupportedOperationException();
               | +     }
 
-            error[J0202]: ImplB is not abstract and does not override abstract method second() in B
+            error[J0230]: ImplB is not abstract and does not override abstract method second() in B
              --> TransitiveAbs.java:7:7
               |
             7 | class ImplB implements B {}
@@ -773,7 +773,7 @@ fn hierarchy_transitive_unimplemented_abstract_and_generic_interface() {
               | +         throw new UnsupportedOperationException();
               | +     }
 
-            error[J0202]: BadComp is not abstract and does not override abstract method compareTo(java.lang.String) in java.lang.Comparable
+            error[J0230]: BadComp is not abstract and does not override abstract method compareTo(java.lang.String) in java.lang.Comparable
              --> TransitiveAbs.java:8:7
               |
             8 | class BadComp implements Comparable<String> {}

@@ -67,6 +67,10 @@ pub struct LspConfig {
     /// When `true`, closing a document removes it from the in-memory workspace instead of reloading from disk.
     #[serde(default)]
     pub in_memory_only: bool,
+    /// Enable extended Eclipse ECJ / `IntelliJ` IDE inspections (`unused`, `null`,
+    /// `constant-condition`, `resource-leak`). Defaults to enabled (`true`) in LSP mode.
+    #[serde(default)]
+    pub inspections: Option<bool>,
 }
 
 /// Discovered workspace metadata returned by a native project loader during `initialize`.
@@ -117,10 +121,13 @@ impl LspServer {
     ///
     /// Returns an error if the classpath/JDK index cannot be initialized.
     pub fn new(
-        options: CompilerOptions,
+        mut options: CompilerOptions,
         vfs: Arc<dyn VirtualFileSystem>,
         config: LspConfig,
     ) -> Result<Self> {
+        if config.inspections != Some(false) && !options.lint.none {
+            options.lint.enable_ide_inspections();
+        }
         let workspace = Workspace::new(options, Arc::clone(&vfs))?;
         Ok(Self {
             config,
@@ -138,10 +145,13 @@ impl LspServer {
     /// Create an in-memory [`LspServer`] reusing a pre-built [`ClassPathIndex`] (ideal for WASM).
     #[must_use]
     pub fn with_classpath(
-        options: CompilerOptions,
+        mut options: CompilerOptions,
         classpath: Arc<ClassPathIndex>,
         mut config: LspConfig,
     ) -> Self {
+        if config.inspections != Some(false) && !options.lint.none {
+            options.lint.enable_ide_inspections();
+        }
         config.in_memory_only = true;
         let vfs: Arc<dyn VirtualFileSystem> = Arc::new(MemoryFileSystem::new());
         let workspace = Workspace::with_classpath(options, classpath);
@@ -843,6 +853,10 @@ impl LspServer {
         if incoming.in_memory_only {
             self.config.in_memory_only = true;
         }
+        if incoming.inspections.is_some() && incoming.inspections != self.config.inspections {
+            self.config.inspections = incoming.inspections;
+            changed = true;
+        }
         changed
     }
 
@@ -868,6 +882,21 @@ impl LspServer {
         }
         if !self.config.source_path.is_empty() {
             options.source_path.clone_from(&self.config.source_path);
+        }
+        match self.config.inspections {
+            Some(false) => {
+                options
+                    .lint
+                    .enabled
+                    .retain(|c| !ristretto_compiler::LintOptions::is_ide_category(c));
+                if !options.lint.disabled.iter().any(|c| c == "ide") {
+                    options.lint.disabled.push("ide".to_string());
+                }
+            }
+            Some(true) | None if !options.lint.none => {
+                options.lint.enable_ide_inspections();
+            }
+            _ => {}
         }
 
         let existing: Vec<(PathBuf, Arc<str>)> = self

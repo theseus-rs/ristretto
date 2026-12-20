@@ -28,7 +28,7 @@ impl Parser<'_> {
                     "statement expected",
                     "provide a valid statement or remove the unexpected token",
                 );
-                let _ = self.bump();
+                self.sync_to_next_stmt();
                 stmts.push(self.alloc_stmt(Stmt::Error(err_span)));
             }
         }
@@ -331,7 +331,10 @@ impl Parser<'_> {
     fn parse_for_stmt(&mut self) -> StmtId {
         let start = self.current_span();
         let _ = self.expect(TokenKind::KwFor);
-        let _ = self.expect(TokenKind::LParen);
+        let open_paren = self.current_span();
+        if !self.expect(TokenKind::LParen) {
+            return self.alloc_stmt(Stmt::Error(start.merge(self.prev_span())));
+        }
 
         // Speculatively check for enhanced for-each: `for (Mods Type name[][] : iterable)`
         if self.is_enhanced_for_start() {
@@ -348,7 +351,7 @@ impl Parser<'_> {
             }
             let _ = self.expect(TokenKind::Colon);
             let iterable = self.parse_expr();
-            let _ = self.expect(TokenKind::RParen);
+            let _ = self.expect_closing(TokenKind::RParen, open_paren);
             if !self.version.supports_generics() {
                 self.version_error(start, "for-each loops", "5");
             }
@@ -394,7 +397,7 @@ impl Parser<'_> {
             }
         }
         let update = self.arena.alloc_expr_list(&update_buf);
-        let _ = self.expect(TokenKind::RParen);
+        let _ = self.expect_closing(TokenKind::RParen, open_paren);
         let body = self.parse_stmt();
         let span = start.merge(self.prev_span());
         self.alloc_stmt(Stmt::For(Box::new(ForStmt {
@@ -483,11 +486,14 @@ impl Parser<'_> {
             let _ = self.expect(TokenKind::RParen);
         }
 
+        let body_opened = self.at(TokenKind::LBrace);
         let body = self.parse_block();
         let mut catches = Vec::new();
         while self.eat(TokenKind::KwCatch) {
             let c_start = self.prev_span();
-            let _ = self.expect(TokenKind::LParen);
+            if !self.expect(TokenKind::LParen) {
+                break;
+            }
             let modifiers = self.parse_variable_modifiers();
             let first_ty = self.parse_class_or_interface_type();
             let ty = if self.at(TokenKind::Pipe) {
@@ -520,7 +526,7 @@ impl Parser<'_> {
 
         let finally = self.eat(TokenKind::KwFinally).then(|| self.parse_block());
 
-        if resources.is_empty() && catches.is_empty() && finally.is_none() {
+        if body_opened && resources.is_empty() && catches.is_empty() && finally.is_none() {
             self.error_at_with_help(
                 start,
                 "'try' without 'catch', 'finally' or resource declarations",
@@ -563,7 +569,15 @@ impl Parser<'_> {
         let _ = self.expect(TokenKind::LParen);
         let selector = self.parse_expr();
         let _ = self.expect(TokenKind::RParen);
-        let _ = self.expect(TokenKind::LBrace);
+        let open_span = self.current_span();
+        if !self.expect(TokenKind::LBrace) {
+            return SwitchBlock {
+                selector,
+                arms: Vec::new(),
+                is_rule_style: false,
+                span: start.merge(self.prev_span()),
+            };
+        }
 
         let mut arms = Vec::new();
         let mut is_rule_style = false;
@@ -626,7 +640,7 @@ impl Parser<'_> {
                     "'case' or 'default' expected",
                     "add a `case <value>:` / `case <value> ->` or `default` branch inside the `switch` body",
                 );
-                let _ = self.bump();
+                self.sync_to_switch_label();
                 continue;
             }
 
@@ -681,7 +695,7 @@ impl Parser<'_> {
                     let pos_before = self.pos;
                     stmts.push(self.parse_block_stmt());
                     if self.pos == pos_before {
-                        let _ = self.bump();
+                        self.sync_to_next_stmt();
                     }
                 }
                 let stmts = self.arena.alloc_stmt_list(&stmts);
@@ -694,7 +708,7 @@ impl Parser<'_> {
             }
         }
 
-        let _ = self.expect(TokenKind::RBrace);
+        let _ = self.expect_closing(TokenKind::RBrace, open_span);
         SwitchBlock {
             selector,
             arms,

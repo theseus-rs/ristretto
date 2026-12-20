@@ -497,6 +497,10 @@ fn implicitly_final_constant_change_invalidates_reader() {
             if n == 200 {
                 assert_eq!(
                     analysis.diagnostics(id)[0].code,
+                    DiagnosticCode::INCOMPATIBLE_TYPES
+                );
+                assert_eq!(
+                    analysis.diagnostics(id)[0].code.family(),
                     DiagnosticCode::TYPE_MISMATCH
                 );
             }

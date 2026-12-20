@@ -829,6 +829,9 @@ pub struct ImportScope {
     pub is_compact_source: bool,
     /// Byte offset and whether a leading newline is required when inserting a new `import` statement.
     pub import_insert_pos: (u32, bool),
+    /// Simple names from single-type imports known to be unresolvable (reported at the `import`
+    /// declaration) so downstream references to the same simple name do not cascade `cannot find symbol`.
+    pub poisoned_imports: ahash::AHashSet<String>,
 }
 
 /// Detailed reason a class is not accessible across JPMS module boundaries.
@@ -842,6 +845,7 @@ pub(crate) enum ModuleAccessError {
         owner_module: String,
         package: String,
         requester_module_span: Option<Span>,
+        requester_insert_offset: Option<u32>,
     },
     /// Owner module does not export the package to the requester.
     PackageNotExported {
@@ -849,6 +853,7 @@ pub(crate) enum ModuleAccessError {
         owner_module: String,
         package: String,
         owner_module_span: Option<Span>,
+        owner_insert_offset: Option<u32>,
     },
 }
 
@@ -861,6 +866,9 @@ pub struct SourceModuleInfo {
     pub file_id: FileId,
     /// Span of the module name.
     pub span: Span,
+    /// Byte offset immediately before the closing `}` of the `module { ... }` block, for inserting
+    /// `requires`/`exports` directives via quick-fix suggestions.
+    pub body_close_offset: Option<u32>,
     /// Direct `requires` targets declared by this module.
     pub requires: Vec<String>,
     /// Dependencies re-exported to modules reading this module.
@@ -1472,6 +1480,12 @@ impl UnitSema {
         } else {
             self.resolutions.get(idx as usize)
         }
+    }
+
+    /// Slice of all recorded expression [`Resolution`]s in this unit.
+    #[must_use]
+    pub(crate) fn resolutions_slice(&self) -> &[Resolution] {
+        &self.resolutions
     }
 
     /// Record a compile-time constant value for `id`.
@@ -2335,12 +2349,13 @@ impl SymbolTable {
             let pkg = name.rsplit_once('/').map_or("", |(p, _)| p);
             if !self.reads_module(requester, owner) {
                 let req_str = requester.unwrap_or("").to_string();
-                let req_span = self.source_modules.get(&req_str).map(|m| m.span);
+                let req_mod = self.source_modules.get(&req_str);
                 return Err(ModuleAccessError::ModuleNotRead {
                     requester: req_str,
                     owner_module: owner.clone(),
                     package: pkg.to_string(),
-                    requester_module_span: req_span,
+                    requester_module_span: req_mod.map(|m| m.span),
+                    requester_insert_offset: req_mod.and_then(|m| m.body_close_offset),
                 });
             }
             let exported = (!self.source_modules.contains_key(owner)
@@ -2354,12 +2369,13 @@ impl SymbolTable {
                         to.is_empty() || requester.is_some_and(|r| to.iter().any(|m| m == r))
                     });
             if !exported {
-                let owner_span = self.source_modules.get(owner).map(|m| m.span);
+                let owner_mod = self.source_modules.get(owner);
                 return Err(ModuleAccessError::PackageNotExported {
                     requester: requester.map(ToString::to_string),
                     owner_module: owner.clone(),
                     package: pkg.to_string(),
-                    owner_module_span: owner_span,
+                    owner_module_span: owner_mod.map(|m| m.span),
+                    owner_insert_offset: owner_mod.and_then(|m| m.body_close_offset),
                 });
             }
             return Ok(());
@@ -2380,12 +2396,13 @@ impl SymbolTable {
         let pkg = name.rsplit_once('/').map_or("", |(p, _)| p);
         if !self.reads_module(requester, &owner) {
             let req_str = requester.unwrap_or("").to_string();
-            let req_span = self.source_modules.get(&req_str).map(|m| m.span);
+            let req_mod = self.source_modules.get(&req_str);
             return Err(ModuleAccessError::ModuleNotRead {
                 requester: req_str,
                 owner_module: owner,
                 package: pkg.to_string(),
-                requester_module_span: req_span,
+                requester_module_span: req_mod.map(|m| m.span),
+                requester_insert_offset: req_mod.and_then(|m| m.body_close_offset),
             });
         }
         if !self.classpath.exported_to(&owner, pkg, requester) {
@@ -2394,6 +2411,7 @@ impl SymbolTable {
                 owner_module: owner,
                 package: pkg.to_string(),
                 owner_module_span: None,
+                owner_insert_offset: None,
             });
         }
         Ok(())
@@ -2437,12 +2455,13 @@ impl SymbolTable {
         }
         if !self.reads_module(requester, &owner) {
             let req_str = requester.unwrap_or("").to_string();
-            let req_span = self.source_modules.get(&req_str).map(|m| m.span);
+            let req_mod = self.source_modules.get(&req_str);
             return Err(ModuleAccessError::ModuleNotRead {
                 requester: req_str,
                 owner_module: owner,
                 package: package.to_string(),
-                requester_module_span: req_span,
+                requester_module_span: req_mod.map(|m| m.span),
+                requester_insert_offset: req_mod.and_then(|m| m.body_close_offset),
             });
         }
         let exported = (!self.source_modules.contains_key(&owner)
@@ -2456,12 +2475,13 @@ impl SymbolTable {
                     to.is_empty() || requester.is_some_and(|r| to.iter().any(|m| m == r))
                 });
         if !exported {
-            let owner_span = self.source_modules.get(&owner).map(|m| m.span);
+            let owner_mod = self.source_modules.get(&owner);
             return Err(ModuleAccessError::PackageNotExported {
                 requester: requester.map(ToString::to_string),
                 owner_module: owner,
                 package: package.to_string(),
-                owner_module_span: owner_span,
+                owner_module_span: owner_mod.map(|m| m.span),
+                owner_insert_offset: owner_mod.and_then(|m| m.body_close_offset),
             });
         }
         Ok(())
@@ -2488,7 +2508,7 @@ impl SymbolTable {
         if !self.reads_module(requester, &owner_mod.name) {
             let req = requester.unwrap_or("");
             let mut diag = Diagnostic::error(
-                DiagnosticCode::ACCESS,
+                DiagnosticCode::MODULE_ACCESS,
                 span,
                 format!("{display_name} is not visible"),
             )
@@ -2507,6 +2527,20 @@ impl SymbolTable {
                     req_mod.span,
                     format!("module `{req}` declared here"),
                 ));
+                if let Some(insert_off) = req_mod.body_close_offset {
+                    diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                        Span::new(
+                            req_mod.span.file,
+                            crate::span::TextRange::new(insert_off, insert_off),
+                        ),
+                        format!("    requires {};\n", owner_mod.name),
+                        format!(
+                            "add `requires {};` to `{req}`'s `module-info.java`",
+                            owner_mod.name
+                        ),
+                        crate::diagnostic::Applicability::MachineApplicable,
+                    ));
+                }
             }
             return Some(diag);
         }
@@ -2520,7 +2554,7 @@ impl SymbolTable {
             let target = requester.unwrap_or("ALL-UNNAMED");
             let to_clause = requester.map_or_else(String::new, |r| format!(" to module {r}"));
             let mut diag = Diagnostic::error(
-                DiagnosticCode::ACCESS,
+                DiagnosticCode::MODULE_ACCESS,
                 span,
                 format!("{display_name} is not visible"),
             )
@@ -2537,6 +2571,20 @@ impl SymbolTable {
                     owner_mod.span,
                     format!("module `{}` declared here", owner_mod.name),
                 ));
+                if let Some(insert_off) = owner_mod.body_close_offset {
+                    diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                        Span::new(
+                            owner_mod.span.file,
+                            crate::span::TextRange::new(insert_off, insert_off),
+                        ),
+                        format!("    exports {pkg_dot};\n"),
+                        format!(
+                            "add `exports {pkg_dot};` to `{}`'s `module-info.java`",
+                            owner_mod.name
+                        ),
+                        crate::diagnostic::Applicability::MachineApplicable,
+                    ));
+                }
             }
             return Some(diag);
         }
@@ -2550,7 +2598,7 @@ impl SymbolTable {
         span: Span,
     ) -> Diagnostic {
         let invisible = Diagnostic::error(
-            DiagnosticCode::ACCESS,
+            DiagnosticCode::MODULE_ACCESS,
             span,
             format!("{display_name} is not visible"),
         );
@@ -2560,6 +2608,7 @@ impl SymbolTable {
                 owner_module,
                 package,
                 requester_module_span,
+                requester_insert_offset,
             } => {
                 let pkg_dot = package.replace('/', ".");
                 let mut diag = invisible
@@ -2576,6 +2625,17 @@ impl SymbolTable {
                         ms,
                         format!("module `{requester}` declared here"),
                     ));
+                    if let Some(insert_off) = requester_insert_offset {
+                        diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                            Span::new(
+                                ms.file,
+                                crate::span::TextRange::new(insert_off, insert_off),
+                            ),
+                            format!("    requires {owner_module};\n"),
+                            format!("add `requires {owner_module};` to `{requester}`'s `module-info.java`"),
+                            crate::diagnostic::Applicability::MachineApplicable,
+                        ));
+                    }
                 }
                 diag
             }
@@ -2584,6 +2644,7 @@ impl SymbolTable {
                 owner_module,
                 package,
                 owner_module_span,
+                owner_insert_offset,
             } => {
                 let pkg_dot = package.replace('/', ".");
                 let target = requester.as_deref().unwrap_or("ALL-UNNAMED");
@@ -2604,6 +2665,17 @@ impl SymbolTable {
                         ms,
                         format!("module `{owner_module}` declared here"),
                     ));
+                    if let Some(insert_off) = owner_insert_offset {
+                        diag = diag.with_suggestion(crate::diagnostic::Suggestion::new(
+                            Span::new(
+                                ms.file,
+                                crate::span::TextRange::new(insert_off, insert_off),
+                            ),
+                            format!("    exports {pkg_dot};\n"),
+                            format!("add `exports {pkg_dot};` to `{owner_module}`'s `module-info.java`"),
+                            crate::diagnostic::Applicability::MachineApplicable,
+                        ));
+                    }
                 }
                 diag
             }
@@ -4593,6 +4665,7 @@ mod tests {
             name: name.to_string(),
             file_id: FileId(0),
             span: Span::SYNTHETIC,
+            body_close_offset: None,
             requires: requires.into_iter().map(str::to_string).collect(),
             transitive: transitive.into_iter().map(str::to_string).collect(),
             exports: AHashMap::new(),
@@ -4623,6 +4696,7 @@ mod tests {
                 owner_module: "mod.x".to_string(),
                 package: "p/q".to_string(),
                 requester_module_span: Some(non_synth),
+                requester_insert_offset: Some(4),
             },
             "p.q.Foo",
             non_synth,
@@ -4634,6 +4708,7 @@ mod tests {
                 owner_module: "mod.x".to_string(),
                 package: "p/q".to_string(),
                 owner_module_span: Some(non_synth),
+                owner_insert_offset: Some(4),
             },
             "p.q.Foo",
             non_synth,

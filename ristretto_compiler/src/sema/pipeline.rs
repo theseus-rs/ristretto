@@ -1,5 +1,5 @@
 use super::env::{SymbolTable, UnitSema};
-use super::{check, enter, flow, hierarchy_check};
+use super::{check, enter, flow, hierarchy_check, inspections};
 use crate::ast::CompilationUnit;
 use crate::classpath::ClassPathIndex;
 use crate::diagnostic::DiagnosticBag;
@@ -388,6 +388,7 @@ pub(crate) fn check_single_unit(
         options.deprecation,
     );
     flow::check_flow_with_lint(unit, file, &sema, scope, &options.lint, &mut bag);
+    inspections::check_inspections(unit, file, &sema, scope, &options.lint, &mut bag);
     (sema, bag)
 }
 
@@ -643,6 +644,7 @@ fn analyze_inner(
         let (sema, mut bag) =
             check::check_unit_with_lint(unit, file, scope, version, lint, deprecation);
         flow::check_flow_with_lint(unit, file, &sema, scope, lint, &mut bag);
+        inspections::check_inspections(unit, file, &sema, scope, lint, &mut bag);
         (sema, bag)
     };
 
@@ -726,6 +728,7 @@ fn analyze_scope<U: std::borrow::Borrow<CompilationUnit> + Sync>(
                             deprecation,
                         );
                         flow::check_flow_with_lint(unit, file, &sema, &symbols, lint, &mut bag);
+                        inspections::check_inspections(unit, file, &sema, &symbols, lint, &mut bag);
                         (sema, bag)
                     })
                     .collect()
@@ -745,6 +748,7 @@ fn analyze_scope<U: std::borrow::Borrow<CompilationUnit> + Sync>(
                         deprecation,
                     );
                     flow::check_flow_with_lint(unit, file, &sema, &symbols, lint, &mut bag);
+                    inspections::check_inspections(unit, file, &sema, &symbols, lint, &mut bag);
                     (sema, bag)
                 })
                 .collect()
@@ -760,6 +764,7 @@ fn analyze_scope<U: std::borrow::Borrow<CompilationUnit> + Sync>(
             let (sema, mut bag) =
                 check::check_unit_with_lint(unit, file, &symbols, version, lint, deprecation);
             flow::check_flow_with_lint(unit, file, &sema, &symbols, lint, &mut bag);
+            inspections::check_inspections(unit, file, &sema, &symbols, lint, &mut bag);
             (sema, bag)
         })
         .collect();

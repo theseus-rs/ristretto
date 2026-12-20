@@ -62,12 +62,12 @@ fn language_boundaries() {
         (5, "varargs", "class Gate {void send(String... parts){}}"),
         (
             5,
-            "J0200 incompatible types: int cannot be converted to java.lang.Object",
+            "J0210 incompatible types: required `java.lang.Object`, provided `int`",
             "class Gate {Object f(int n){return n;}}",
         ),
         (
             5,
-            "J0200 incompatible types: java.lang.Integer cannot be converted to int",
+            "J0210 incompatible types: required `int`, provided `java.lang.Integer`",
             "class Gate {int f(Integer x){return x;}}",
         ),
         (

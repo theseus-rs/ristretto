@@ -553,13 +553,15 @@ fn driver_compile_files_fast_exit_errors_and_exact_multiline_diagnostics() {
     };
     assert_eq!(r_cnt, 1);
     let expected_annotated = indoc! {r#"
-        error[J0200]: incompatible types: java.lang.String cannot be converted to int
+        error[J0210]: incompatible types: required `int`, provided `java.lang.String`
          --> __PATH__:2:13
           |
         2 |     int x = "oops";
           |             ^^^^^^
           |
           = help: parse the string with `Integer.parseInt(...)`
+        2 |     int x = Integer.parseInt("oops");
+          |             +++++++++++++++++      +
 
         error: aborting due to 1 previous error
     "#}

@@ -23,9 +23,11 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 // Use the file-compilation example, isolated from checked-in .class files and CLASSPATH.
 const HELLO_WORLD: &str = include_str!("../../examples/compiler/HelloWorld.java");
 
-#[cfg(feature = "openjdk")]
+#[cfg(all(feature = "ristretto", feature = "openjdk"))]
+const MODES: &[(&str, bool)] = &[("ristretto", false), ("int", true), ("jit", false)];
+#[cfg(all(not(feature = "ristretto"), feature = "openjdk"))]
 const MODES: &[(&str, bool)] = &[("int", true), ("jit", false)];
-#[cfg(not(feature = "openjdk"))]
+#[cfg(all(feature = "ristretto", not(feature = "openjdk")))]
 const MODES: &[(&str, bool)] = &[("ristretto", false)];
 
 struct Fixture {
@@ -89,14 +91,19 @@ impl Fixture {
     }
 }
 
-async fn new_compiler(interpreted: bool) -> Result<Compiler> {
+async fn new_compiler(mode: &str, interpreted: bool) -> Result<Compiler> {
     let builder = Compiler::builder();
+    #[cfg(feature = "ristretto")]
+    if mode == "ristretto" {
+        let _ = interpreted;
+        return Ok(builder.backend(CompilerBackend::Ristretto).build().await?);
+    }
     #[cfg(feature = "openjdk")]
     let builder = builder
         .backend(CompilerBackend::OpenJdk)
         .interpreted(interpreted);
     #[cfg(not(feature = "openjdk"))]
-    let _ = interpreted;
+    let _ = (mode, interpreted);
     Ok(builder.build().await?)
 }
 
@@ -114,7 +121,7 @@ fn bench_initialization(criterion: &mut Criterion, executor: &tokio::runtime::Ru
         group.bench_with_input(mode, &interpreted, |bencher, &interpreted| {
             bencher.iter(|| {
                 executor.block_on(async {
-                    let compiler = new_compiler(interpreted)
+                    let compiler = new_compiler(mode, interpreted)
                         .await
                         .expect("compiler initialization must succeed");
                     compiler
@@ -176,7 +183,7 @@ fn bench_compiler(criterion: &mut Criterion) -> Result {
                 bencher.iter_custom(|iterations| {
                     fixture.measure(iterations, || {
                         executor.block_on(async {
-                            let compiler = new_compiler(interpreted)
+                            let compiler = new_compiler(mode, interpreted)
                                 .await
                                 .expect("compiler initialization must succeed");
                             compiler
@@ -198,7 +205,7 @@ fn bench_compiler(criterion: &mut Criterion) -> Result {
         // lifetime of retained Java allocations. javac still recompiles the file each time.
         group.bench_function(BenchmarkId::new("hello_world_warm", mode), |bencher| {
             let compiler = executor
-                .block_on(new_compiler(interpreted))
+                .block_on(new_compiler(mode, interpreted))
                 .expect("compiler initialization must succeed");
             // Also checked by cargo test --bench compiler, outside the timed iterations.
             assert_compiler_backend(&compiler, mode, interpreted);

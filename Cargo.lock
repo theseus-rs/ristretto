@@ -5236,6 +5236,7 @@ dependencies = [
  "clap",
  "dirs 7.0.0",
  "lsp-types",
+ "ristretto_classfile",
  "ristretto_compiler",
  "ristretto_pom",
  "ristretto_resolver",

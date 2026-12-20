@@ -214,7 +214,7 @@ fn system_modules_require_resolution() {
         .compile_sources(std::slice::from_ref(&unit));
     assert_error(
         result,
-        "error[J0102]: jdk.incubator.vector.IntVector is not visible",
+        "error[J0120]: jdk.incubator.vector.IntVector is not visible",
     );
     opts.add_modules.push("jdk.incubator.vector".into());
     Compiler::new(opts)
@@ -239,7 +239,7 @@ fn explicit_empty_sourcepath_disables_classpath_sources() {
         opts.color_mode = ColorMode::Never;
         assert_error(
             Compiler::new(opts).expect("compiler").compile_files(),
-            "error[J0100]: cannot find symbol",
+            "error[J0110]: cannot resolve type `Dep`",
         );
         assert!(!dir.join("Dep.class").exists());
     }
@@ -540,15 +540,15 @@ fn java14_rejects_boxing_and_unboxing() {
         &[
             (
                 "class Main { Object x = 1; }",
-                "error[J0200]: incompatible types: int cannot be converted to java.lang.Object",
+                "error[J0210]: incompatible types: required `java.lang.Object`, provided `int`",
             ),
             (
                 "class Main { int f(Integer x){return x;} }",
-                "error[J0200]: incompatible types: java.lang.Integer cannot be converted to int",
+                "error[J0210]: incompatible types: required `int`, provided `java.lang.Integer`",
             ),
             (
                 "class Main { void f(Object x){} void g(){ f(1); } }",
-                "error[J0201]: no suitable method found for f(int)",
+                "error[J0220]: cannot apply `f(int)` to any overload",
             ),
             (
                 "class Main { int f(Integer i){ return (int) i; } }",

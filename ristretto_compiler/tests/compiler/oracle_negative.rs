@@ -35,7 +35,7 @@ fn oracle_negative_lexical_and_syntax_errors() {
               |
               = help: close the string literal with `"` on the same line, or use a text block (`"""..."""`) for multi-line strings
 
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> Unclosed.java:2:30
               |
             2 |     String s = "unterminated;
@@ -66,7 +66,7 @@ fn oracle_negative_lexical_and_syntax_errors() {
             1 error
         "},
         indoc! {"
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> MissingSemi.java:2:15
               |
             2 |     int x = 42
@@ -194,13 +194,15 @@ fn oracle_negative_types_symbols_hierarchy_and_flow() {
             1 error
         "#},
         indoc! {r#"
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> Mismatch.java:2:13
               |
             2 |     int x = "nope";
               |             ^^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            2 |     int x = Integer.parseInt("nope");
+              |             +++++++++++++++++      +
 
             error: aborting due to 1 previous error
         "#},
@@ -226,7 +228,7 @@ fn oracle_negative_types_symbols_hierarchy_and_flow() {
             1 error
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0111]: cannot resolve symbol `doesNotExist`
              --> Unresolved.java:3:17
               |
             3 |         int y = doesNotExist + 1;
@@ -368,7 +370,7 @@ fn oracle_negative_types_symbols_hierarchy_and_flow() {
             1 error
         "},
         indoc! {"
-            error[J0301]: missing return statement
+            error[J0320]: missing return statement
              --> MissingReturn.java:4:5
               |
             4 |     }
@@ -404,7 +406,7 @@ fn oracle_negative_types_symbols_hierarchy_and_flow() {
             1 error
         "},
         indoc! {"
-            error[J0301]: unreachable statement
+            error[J0321]: unreachable statement
              --> Unreachable.java:4:9
               |
             4 |         int dead = 2;
@@ -415,6 +417,8 @@ fn oracle_negative_types_symbols_hierarchy_and_flow() {
               |         --------- any code following this statement is unreachable
               |
               = help: remove the unreachable code or check the preceding `return`, `throw`, `break`, `continue`, or infinite loop
+            4 |         
+              |         ~
 
             error: aborting due to 1 previous error
         "},
@@ -519,13 +523,15 @@ fn oracle_error_formats_classic_and_annotated_plain_and_colored() {
     assert_eq!(
         annotated_plain,
         indoc! {r#"
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> Bad.java:2:13
               |
             2 |     int x = "hello";
               |             ^^^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            2 |     int x = Integer.parseInt("hello");
+              |             +++++++++++++++++       +
 
             error: aborting due to 1 previous error
         "#}
@@ -536,13 +542,15 @@ fn oracle_error_formats_classic_and_annotated_plain_and_colored() {
     assert_eq!(
         annotated_color,
         indoc! {"
-            \x1b[1m\x1b[31merror[J0200]\x1b[0m\x1b[1m: incompatible types: java.lang.String cannot be converted to int\x1b[0m
+            \x1b[1m\x1b[31merror[J0210]\x1b[0m\x1b[1m: incompatible types: required `int`, provided `java.lang.String`\x1b[0m
              \x1b[1m\x1b[34m-->\x1b[0m Bad.java:2:13
               \x1b[1m\x1b[34m|\x1b[0m
             \x1b[1m\x1b[34m2 |\x1b[0m     int x = \"hello\";
               \x1b[1m\x1b[34m|\x1b[0m             \x1b[1m\x1b[31m^^^^^^^\x1b[0m
               \x1b[1m\x1b[34m|\x1b[0m
               \x1b[1m\x1b[34m=\x1b[0m \x1b[1m\x1b[32mhelp\x1b[0m: parse the string with `Integer.parseInt(...)`
+            \x1b[1m\x1b[34m2 |\x1b[0m     int x = Integer.parseInt(\"hello\");
+              \x1b[1m\x1b[34m|\x1b[0m             \x1b[1m\x1b[32m+++++++++++++++++       +\x1b[0m
 
             \x1b[1m\x1b[31merror\x1b[0m\x1b[1m: aborting due to 1 previous error\x1b[0m
         "}

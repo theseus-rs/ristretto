@@ -33,7 +33,7 @@ fn overload_wrong_argument_count_and_types() {
             3 errors
         "#},
         indoc! {r#"
-            error[J0201]: no suitable method found for f()
+            error[J0220]: cannot apply `f()` to any overload
              --> BadCall.java:5:9
               |
             5 |         f();
@@ -43,7 +43,7 @@ fn overload_wrong_argument_count_and_types() {
               = note: candidate `f(java.lang.String, int)` is not applicable: actual and formal argument lists differ in length (expected 2, found 0)
               = help: available overloads: `f(int)`, `f(java.lang.String, int)`
 
-            error[J0201]: no suitable method found for f(java.lang.String)
+            error[J0220]: cannot apply `f(java.lang.String)` to any overload
              --> BadCall.java:6:9
               |
             6 |         f("onlyOne");
@@ -53,7 +53,7 @@ fn overload_wrong_argument_count_and_types() {
               = note: candidate `f(java.lang.String, int)` is not applicable: actual and formal argument lists differ in length (expected 2, found 1)
               = help: available overloads: `f(int)`, `f(java.lang.String, int)`
 
-            error[J0201]: no suitable method found for f(int, int, int)
+            error[J0220]: cannot apply `f(int, int, int)` to any overload
              --> BadCall.java:7:9
               |
             7 |         f(1, 2, 3);
@@ -87,7 +87,7 @@ fn overload_no_suitable_constructor() {
             1 error
         "#},
         indoc! {r#"
-            error[J0201]: no suitable constructor found for BadCtor(java.lang.String)
+            error[J0220]: cannot apply `BadCtor(java.lang.String)` to any overload
              --> BadCtor.java:4:9
               |
             4 |         new BadCtor("wrong");
@@ -166,7 +166,7 @@ fn overload_static_instance_and_bound_method_ref_errors() {
             3 errors
         "#},
         indoc! {r#"
-            error[J0201]: no suitable method found for max(java.lang.String, java.lang.String)
+            error[J0220]: cannot apply `max(java.lang.String, java.lang.String)` to any overload
              --> OverloadMore.java:4:22
               |
             4 |         int a = Math.max("a", "b");
@@ -178,7 +178,7 @@ fn overload_static_instance_and_bound_method_ref_errors() {
               = note: candidate `max(double, double)` is not applicable: argument #1 mismatch (`java.lang.String` cannot be converted to `double`)
               = help: available overloads: `max(int, int)`, `max(long, long)`, `max(float, float)`, ...
 
-            error[J0201]: no suitable method found for substring(int, int, int)
+            error[J0220]: cannot apply `substring(int, int, int)` to any overload
              --> OverloadMore.java:5:22
               |
             5 |         String b = s.substring(1, 2, 3);
@@ -261,7 +261,7 @@ fn overload_explicit_super_and_this_constructor_mismatch() {
             2 errors
         "#},
         indoc! {r#"
-            error[J0201]: no suitable constructor found for Base(java.lang.String)
+            error[J0220]: cannot apply `Base(java.lang.String)` to any overload
              --> BadSuperThisCtor.java:6:9
               |
             6 |         super("wrong");
@@ -278,7 +278,7 @@ fn overload_explicit_super_and_this_constructor_mismatch() {
               = note: candidate `Base(int)` is not applicable: argument #1 mismatch (`java.lang.String` cannot be converted to `int`)
               = help: expected signature: `Base(int)`
 
-            error[J0201]: no suitable constructor found for BadSuperThisCtor(int, int)
+            error[J0220]: cannot apply `BadSuperThisCtor(int, int)` to any overload
              --> BadSuperThisCtor.java:9:9
               |
             9 |         this(1, 2);
@@ -312,7 +312,7 @@ fn overload_missing_no_arg_constructor_when_explicit_ctor_declared() {
             1 error
         "},
         indoc! {"
-            error[J0201]: no suitable constructor found for NoDefaultCtor()
+            error[J0220]: cannot apply `NoDefaultCtor()` to any overload
              --> NoDefaultCtor.java:4:9
               |
             4 |         new NoDefaultCtor();
@@ -349,7 +349,7 @@ fn overload_varargs_incompatible_element_type() {
             1 error
         "#},
         indoc! {r#"
-            error[J0201]: no suitable method found for sum(int, java.lang.String)
+            error[J0220]: cannot apply `sum(int, java.lang.String)` to any overload
              --> BadVarargs.java:4:9
               |
             4 |         sum(1, "bad");
@@ -427,7 +427,7 @@ fn overload_inherited_overloads_none_applicable() {
             2 errors
         "},
         indoc! {"
-            error[J0201]: no suitable method found for accept(boolean)
+            error[J0220]: cannot apply `accept(boolean)` to any overload
              --> BadInheritedOverload.java:7:9
               |
             7 |         accept(true);
@@ -437,7 +437,7 @@ fn overload_inherited_overloads_none_applicable() {
               = note: candidate `accept(int)` is not applicable: argument #1 mismatch (`boolean` cannot be converted to `int`)
               = help: available overloads: `accept(java.lang.String)`, `accept(int)`
 
-            error[J0201]: no suitable method found for accept(int, int)
+            error[J0220]: cannot apply `accept(int, int)` to any overload
              --> BadInheritedOverload.java:8:9
               |
             8 |         accept(1, 2);

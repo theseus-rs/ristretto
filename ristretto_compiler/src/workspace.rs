@@ -35,16 +35,19 @@ pub struct TextEdit {
     pub new_text: String,
 }
 
-/// An LSP quick-fix code action derived from a diagnostic's structured [`crate::Suggestion`].
+/// An LSP quick-fix code action derived from a diagnostic's structured [`crate::Suggestion`]
+/// or computed lazily from [`crate::DiagnosticDetail`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodeAction {
     /// Human-readable quick-fix title shown in an IDE.
     pub title: String,
     /// Diagnostic code addressed by this action.
     pub diagnostic_code: DiagnosticCode,
+    /// Primary span of the diagnostic addressed by this action.
+    pub diagnostic_span: Span,
     /// Applicability / safety confidence level.
     pub applicability: Applicability,
-    /// Source edits to apply when the user accepts the action.
+    /// Source edits to apply atomically when the user accepts the action (same-file or cross-file).
     pub edits: Vec<TextEdit>,
 }
 
@@ -502,6 +505,7 @@ impl Workspace {
                 );
                 let unit_semas = prev.entries.iter().map(|e| Arc::clone(&e.sema)).collect();
                 return Analysis {
+                    source_version: self.options.source_version,
                     files: source_files,
                     units,
                     tokens,
@@ -634,6 +638,7 @@ impl Workspace {
         });
 
         Analysis {
+            source_version: self.options.source_version,
             files: source_files,
             units,
             tokens,
@@ -707,6 +712,7 @@ impl Workspace {
 /// `hover_at`, `completions_at`, `references`, `document_symbols`, `semantic_tokens`).
 #[derive(Debug)]
 pub struct Analysis {
+    source_version: crate::SourceVersion,
     files: Vec<Arc<SourceFile>>,
     units: Vec<Arc<CompilationUnit>>,
     tokens: Vec<Arc<TokenStream>>,
@@ -852,33 +858,319 @@ impl Analysis {
     /// Return LSP quick-fix [`CodeAction`]s for diagnostics overlapping `offset` in `file`.
     #[must_use]
     pub fn code_actions_at(&self, file: FileId, offset: TextSize) -> Vec<CodeAction> {
+        self.code_actions_in_range(file, TextRange::new(offset, offset))
+    }
+
+    /// Return LSP quick-fix [`CodeAction`]s (both compiler-attached multi-edit [`crate::Suggestion`]s
+    /// and lazy generative IntelliJ/Eclipse-style quick fixes) for diagnostics overlapping `range` in `file`.
+    #[must_use]
+    pub fn code_actions_in_range(&self, file: FileId, range: TextRange) -> Vec<CodeAction> {
         let mut actions = Vec::new();
+        let mut seen: AHashSet<(String, Span)> = AHashSet::new();
         for diag in &self.diagnostics {
             if diag.span.file != file {
                 continue;
             }
-            let touches = diag.span.range.contains(offset)
-                || offset == diag.span.range.start
-                || offset == diag.span.range.end;
-            if !touches {
+            if !(diag.span.range.start <= range.end && range.start <= diag.span.range.end) {
                 continue;
             }
             for sugg in &diag.suggestions {
-                if sugg.span.file.is_synthetic() {
+                let edits: Vec<TextEdit> = sugg
+                    .all_edits()
+                    .filter(|e| !e.span.file.is_synthetic())
+                    .map(|e| TextEdit {
+                        span: e.span,
+                        new_text: e.replacement,
+                    })
+                    .collect();
+                if edits.is_empty() {
                     continue;
                 }
-                actions.push(CodeAction {
-                    title: sugg.message.clone(),
-                    diagnostic_code: diag.code,
-                    applicability: sugg.applicability,
-                    edits: vec![TextEdit {
-                        span: sugg.span,
-                        new_text: sugg.replacement.clone(),
-                    }],
-                });
+                if seen.insert((sugg.message.clone(), diag.span)) {
+                    actions.push(CodeAction {
+                        title: sugg.message.clone(),
+                        diagnostic_code: diag.code,
+                        diagnostic_span: diag.span,
+                        applicability: sugg.applicability,
+                        edits,
+                    });
+                }
+            }
+            for action in self.generative_code_actions_for_diag(file, diag) {
+                if seen.insert((action.title.clone(), diag.span)) {
+                    actions.push(action);
+                }
             }
         }
         actions
+    }
+
+    /// Lazily construct heavier IntelliJ/Eclipse-style generative quick fixes (create local variable,
+    /// field, parameter, method, or class; change method return type; copy into effectively-final
+    /// local) on demand from structured [`crate::DiagnosticDetail`], incurring zero batch compile cost.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Handles all generative quick-fix patterns cleanly in one place"
+    )]
+    fn generative_code_actions_for_diag(&self, file: FileId, diag: &Diagnostic) -> Vec<CodeAction> {
+        use crate::diagnostic::DiagnosticDetail;
+
+        let Some(detail) = &diag.detail else {
+            return Vec::new();
+        };
+        let Some(unit) = self.unit(file) else {
+            return Vec::new();
+        };
+        let sf_text = self.file(file).map_or("", |f| f.text.as_str());
+        let mut out = Vec::new();
+
+        match detail {
+            DiagnosticDetail::UnresolvedVariable {
+                name,
+                expected_type,
+                owner: None,
+            } if !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c == '_') =>
+            {
+                let ty = sanitize_generated_type(expected_type.as_deref().unwrap_or("Object"));
+                let default_val = default_value_for_type(&ty);
+                if let Some(ctx) =
+                    find_enclosing_member_context(unit, sf_text, diag.span.range.start)
+                {
+                    if let Some(stmt_span) = ctx.stmt_span
+                        && (!ctx.in_explicit_ctor_call
+                            || self.source_version.supports_flexible_constructors())
+                    {
+                        out.push(CodeAction {
+                            title: format!("Create local variable `{name}`"),
+                            diagnostic_code: diag.code,
+                            diagnostic_span: diag.span,
+                            applicability: Applicability::HasPlaceholders,
+                            edits: vec![TextEdit {
+                                span: Span::new(
+                                    file,
+                                    TextRange::new(stmt_span.start, stmt_span.start),
+                                ),
+                                new_text: format!("{ty} {name} = {default_val};\n        "),
+                            }],
+                        });
+                    }
+                    let can_add_field = match ctx.container_kind {
+                        ContainerKind::Interface | ContainerKind::Annotation => false,
+                        ContainerKind::Record => ctx.is_static,
+                        ContainerKind::Class
+                        | ContainerKind::Enum
+                        | ContainerKind::CompactSourceFile => true,
+                    };
+                    if can_add_field && let Some(class_insert) = ctx.class_body_end {
+                        let static_kw = if ctx.is_static { "static " } else { "" };
+                        let new_text = if ctx.container_kind == ContainerKind::CompactSourceFile {
+                            format!("\nprivate {static_kw}{ty} {name};\n")
+                        } else {
+                            format!("    private {static_kw}{ty} {name};\n")
+                        };
+                        out.push(CodeAction {
+                            title: format!("Create field `{name}`"),
+                            diagnostic_code: diag.code,
+                            diagnostic_span: diag.span,
+                            applicability: Applicability::HasPlaceholders,
+                            edits: vec![TextEdit {
+                                span: Span::new(file, TextRange::new(class_insert, class_insert)),
+                                new_text,
+                            }],
+                        });
+                    }
+                    if let Some(param_insert) = ctx.param_insert {
+                        let (offset, new_text) = match param_insert {
+                            ParamInsert::Empty(off) => (off, format!("{ty} {name}")),
+                            ParamInsert::Append(off) => (off, format!(", {ty} {name}")),
+                            ParamInsert::BeforeVarargs(off) => (off, format!("{ty} {name}, ")),
+                        };
+                        out.push(CodeAction {
+                            title: format!("Add parameter `{ty} {name}`"),
+                            diagnostic_code: diag.code,
+                            diagnostic_span: diag.span,
+                            applicability: Applicability::HasPlaceholders,
+                            edits: vec![TextEdit {
+                                span: Span::new(file, TextRange::new(offset, offset)),
+                                new_text,
+                            }],
+                        });
+                    }
+                }
+            }
+            DiagnosticDetail::UnresolvedMethod {
+                name,
+                arg_types,
+                receiver_type: None,
+                expected_return,
+            } if !name.is_empty() => {
+                if let Some(ctx) =
+                    find_enclosing_member_context(unit, sf_text, diag.span.range.start)
+                    && let Some(class_insert) = ctx.class_body_end
+                {
+                    let (vis_kw, static_kw) = if ctx.container_kind == ContainerKind::Interface
+                        && !self.source_version.supports_modules()
+                    {
+                        if ctx.is_static {
+                            ("static ", "")
+                        } else {
+                            ("default ", "")
+                        }
+                    } else {
+                        ("private ", if ctx.is_static { "static " } else { "" })
+                    };
+                    let ret = expected_return
+                        .as_deref()
+                        .map_or_else(|| "void".to_string(), sanitize_generated_type);
+                    let params: String = arg_types
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| format!("{} arg{i}", sanitize_generated_type(t)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let indent = if ctx.container_kind == ContainerKind::CompactSourceFile {
+                        ""
+                    } else {
+                        "    "
+                    };
+                    let body = if ret == "void" {
+                        format!("\n{indent}}}")
+                    } else {
+                        format!(
+                            "\n{indent}    throw new UnsupportedOperationException();\n{indent}}}"
+                        )
+                    };
+                    out.push(CodeAction {
+                        title: format!("Create method `{name}({params})`"),
+                        diagnostic_code: diag.code,
+                        diagnostic_span: diag.span,
+                        applicability: Applicability::HasPlaceholders,
+                        edits: vec![TextEdit {
+                            span: Span::new(file, TextRange::new(class_insert, class_insert)),
+                            new_text: format!(
+                                "\n{indent}{vis_kw}{static_kw}{ret} {name}({params}) {{{body}\n"
+                            ),
+                        }],
+                    });
+                }
+            }
+            DiagnosticDetail::UnresolvedType {
+                name,
+                qualifier: None,
+            } if !matches!(unit.kind, CompilationUnitKind::CompactSourceFile(_))
+                && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                let insert_pos = unit.span.range.end;
+                let is_annotation =
+                    sf_text.as_bytes().get(diag.span.range.start as usize) == Some(&b'@');
+                let (title, decl_kw) = if is_annotation {
+                    (format!("Create annotation `{name}`"), "@interface")
+                } else {
+                    (format!("Create class `{name}`"), "class")
+                };
+                out.push(CodeAction {
+                    title,
+                    diagnostic_code: diag.code,
+                    diagnostic_span: diag.span,
+                    applicability: Applicability::HasPlaceholders,
+                    edits: vec![TextEdit {
+                        span: Span::new(file, TextRange::new(insert_pos, insert_pos)),
+                        new_text: format!("\n{decl_kw} {name} {{\n}}\n"),
+                    }],
+                });
+            }
+            DiagnosticDetail::IncompatibleTypes {
+                found, expr_span, ..
+            } if found != "void"
+                && !found.starts_with('<')
+                && !found.contains("<error>")
+                && !found.contains("capture#")
+                && !found.contains(" & ") =>
+            {
+                if let Some(ctx) =
+                    find_enclosing_member_context(unit, sf_text, expr_span.range.start)
+                    && ctx.in_return_stmt
+                    && let Some(ret_span) = ctx.return_type_span
+                    && !ret_span.file.is_synthetic()
+                {
+                    let short_found = shorten_java_lang(found);
+                    out.push(CodeAction {
+                        title: format!("Change method return type to `{short_found}`"),
+                        diagnostic_code: diag.code,
+                        diagnostic_span: diag.span,
+                        applicability: Applicability::MaybeIncorrect,
+                        edits: vec![TextEdit {
+                            span: ret_span,
+                            new_text: short_found,
+                        }],
+                    });
+                }
+            }
+            DiagnosticDetail::NotEffectivelyFinal { var_name, .. } => {
+                if let Some(ctx) =
+                    find_enclosing_member_context(unit, sf_text, diag.span.range.start)
+                    && let Some(stmt_span) = ctx.stmt_span
+                {
+                    let copy_name = format!("final{var_name}");
+                    let decl_ty = if self.source_version.supports_var() {
+                        "var".to_string()
+                    } else {
+                        self.type_at(file, diag.span.range.start).map_or_else(
+                            || "Object".to_string(),
+                            |t| sanitize_generated_type(&t.to_string()),
+                        )
+                    };
+                    let mut use_spans: Vec<Span> = self
+                        .diagnostics
+                        .iter()
+                        .filter(|d| {
+                            d.span.file == file
+                                && d.span.range.start >= stmt_span.start
+                                && d.span.range.end <= stmt_span.end
+                                && matches!(
+                                    &d.detail,
+                                    Some(DiagnosticDetail::NotEffectivelyFinal { var_name: v, .. })
+                                        if v == var_name
+                                )
+                        })
+                        .map(|d| d.span)
+                        .collect();
+                    if !use_spans.contains(&diag.span) {
+                        use_spans.push(diag.span);
+                    }
+                    use_spans.sort_by_key(|s| (s.range.start, s.range.end));
+                    use_spans.dedup();
+                    let mut edits = Vec::with_capacity(1 + use_spans.len());
+                    edits.push(TextEdit {
+                        span: Span::new(file, TextRange::new(stmt_span.start, stmt_span.start)),
+                        new_text: format!("{decl_ty} {copy_name} = {var_name};\n        "),
+                    });
+                    for sp in use_spans {
+                        edits.push(TextEdit {
+                            span: sp,
+                            new_text: copy_name.clone(),
+                        });
+                    }
+                    out.push(CodeAction {
+                        title: format!(
+                            "Copy `{var_name}` into effectively-final variable `{copy_name}`"
+                        ),
+                        diagnostic_code: diag.code,
+                        diagnostic_span: diag.span,
+                        applicability: Applicability::MaybeIncorrect,
+                        edits,
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        out
     }
 
     /// Return the resolved [`Type`] of the smallest expression at `offset` in `file`.
@@ -2590,4 +2882,387 @@ fn walk_unit_exprs<'a>(unit: &'a CompilationUnit, f: &mut impl FnMut(&'a Expr)) 
     for expr in unit.arena.exprs.iter().rev() {
         f(expr);
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ContainerKind {
+    Class,
+    Interface,
+    Enum,
+    Record,
+    Annotation,
+    CompactSourceFile,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ParamInsert {
+    Empty(TextSize),
+    Append(TextSize),
+    BeforeVarargs(TextSize),
+}
+
+struct EnclosingMemberContext {
+    container_kind: ContainerKind,
+    class_body_end: Option<TextSize>,
+    is_static: bool,
+    stmt_span: Option<TextRange>,
+    in_explicit_ctor_call: bool,
+    param_insert: Option<ParamInsert>,
+    return_type_span: Option<Span>,
+    in_return_stmt: bool,
+}
+
+fn sanitize_generated_type(ty: &str) -> String {
+    if ty.is_empty()
+        || ty.starts_with('<')
+        || ty.contains("<error>")
+        || ty.contains("capture#")
+        || ty.contains(" & ")
+    {
+        return "Object".to_string();
+    }
+    shorten_java_lang(ty)
+}
+
+fn shorten_java_lang(ty: &str) -> String {
+    if let Some(rest) = ty.strip_prefix("java.lang.")
+        && !rest.contains('.')
+    {
+        return rest.to_string();
+    }
+    ty.to_string()
+}
+
+fn default_value_for_type(ty: &str) -> &'static str {
+    match ty {
+        "boolean" => "false",
+        "byte" | "short" | "int" => "0",
+        "long" => "0L",
+        "float" => "0.0f",
+        "double" => "0.0",
+        "char" => "'\\0'",
+        _ => "null",
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Locates enclosing class, method/constructor/initializer body, statement start, and parameter insertion point"
+)]
+fn find_enclosing_member_context(
+    unit: &CompilationUnit,
+    source: &str,
+    offset: TextSize,
+) -> Option<EnclosingMemberContext> {
+    fn search_members(
+        arena: &AstArena,
+        source: &str,
+        members: &[MemberDecl],
+        class_span: Span,
+        container_kind: ContainerKind,
+        offset: TextSize,
+    ) -> Option<EnclosingMemberContext> {
+        let class_body_end = if container_kind == ContainerKind::CompactSourceFile {
+            Some(class_span.range.end)
+        } else {
+            (class_span.range.end > class_span.range.start)
+                .then(|| class_span.range.end.saturating_sub(1))
+        };
+        for member in members {
+            match member {
+                MemberDecl::Type(nested) => {
+                    if nested.span().range.contains(offset)
+                        && let Some(found) = search_type(arena, source, nested, offset)
+                    {
+                        return Some(found);
+                    }
+                }
+                MemberDecl::Method(m) => {
+                    if let Some(body) = &m.body
+                        && body.span.range.contains(offset)
+                    {
+                        let stmt_ctx = find_enclosing_stmt(arena, body, offset);
+                        let param_insert = find_param_insert_offset(
+                            source,
+                            m.name.span.range.end,
+                            body.span.range.start,
+                            &m.params,
+                        );
+                        return Some(EnclosingMemberContext {
+                            container_kind,
+                            class_body_end,
+                            is_static: m.modifiers.flags.contains(ModifierFlags::STATIC),
+                            stmt_span: stmt_ctx.stmt_span,
+                            in_explicit_ctor_call: stmt_ctx.in_explicit_ctor_call,
+                            param_insert,
+                            return_type_span: Some(m.return_type.span()),
+                            in_return_stmt: stmt_ctx.in_return_stmt,
+                        });
+                    }
+                }
+                MemberDecl::Constructor(c) => {
+                    if c.body.span.range.contains(offset) {
+                        let stmt_ctx = find_enclosing_stmt(arena, &c.body, offset);
+                        let param_insert = find_param_insert_offset(
+                            source,
+                            c.name.span.range.end,
+                            c.body.span.range.start,
+                            &c.params,
+                        );
+                        return Some(EnclosingMemberContext {
+                            container_kind,
+                            class_body_end,
+                            is_static: false,
+                            stmt_span: stmt_ctx.stmt_span,
+                            in_explicit_ctor_call: stmt_ctx.in_explicit_ctor_call,
+                            param_insert,
+                            return_type_span: None,
+                            in_return_stmt: stmt_ctx.in_return_stmt,
+                        });
+                    }
+                }
+                MemberDecl::Initializer {
+                    is_static, block, ..
+                } if block.span.range.contains(offset) => {
+                    let stmt_ctx = find_enclosing_stmt(arena, block, offset);
+                    return Some(EnclosingMemberContext {
+                        container_kind,
+                        class_body_end,
+                        is_static: *is_static,
+                        stmt_span: stmt_ctx.stmt_span,
+                        in_explicit_ctor_call: stmt_ctx.in_explicit_ctor_call,
+                        param_insert: None,
+                        return_type_span: None,
+                        in_return_stmt: stmt_ctx.in_return_stmt,
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn search_type(
+        arena: &AstArena,
+        source: &str,
+        decl: &TypeDecl,
+        offset: TextSize,
+    ) -> Option<EnclosingMemberContext> {
+        let (kind, members) = match decl {
+            TypeDecl::Class(c) => (ContainerKind::Class, c.members.as_slice()),
+            TypeDecl::Interface(i) => (ContainerKind::Interface, i.members.as_slice()),
+            TypeDecl::Enum(e) => (ContainerKind::Enum, e.members.as_slice()),
+            TypeDecl::Record(r) => (ContainerKind::Record, r.members.as_slice()),
+            TypeDecl::Annotation(a) => (ContainerKind::Annotation, a.members.as_slice()),
+            TypeDecl::Error(_) => return None,
+        };
+        search_members(arena, source, members, decl.span(), kind, offset)
+    }
+
+    match &unit.kind {
+        CompilationUnitKind::Ordinary(types) => types
+            .iter()
+            .find_map(|decl| search_type(&unit.arena, source, decl, offset)),
+        CompilationUnitKind::CompactSourceFile(members) => search_members(
+            &unit.arena,
+            source,
+            members,
+            unit.span,
+            ContainerKind::CompactSourceFile,
+            offset,
+        ),
+        CompilationUnitKind::Modular(_) => None,
+    }
+}
+
+fn find_param_insert_offset(
+    source: &str,
+    name_end: TextSize,
+    body_start: TextSize,
+    params: &[Param],
+) -> Option<ParamInsert> {
+    if let Some(last) = params.last() {
+        if last.is_varargs {
+            return Some(ParamInsert::BeforeVarargs(last.span.range.start));
+        }
+        return Some(ParamInsert::Append(last.span.range.end));
+    }
+    let slice = source.get(name_end as usize..body_start as usize)?;
+    let rparen = slice.find(')')?;
+    let offset = name_end.checked_add(TextSize::try_from(rparen).ok()?)?;
+    Some(ParamInsert::Empty(offset))
+}
+
+#[derive(Clone, Copy, Default)]
+struct StmtContext {
+    stmt_span: Option<TextRange>,
+    in_return_stmt: bool,
+    in_explicit_ctor_call: bool,
+}
+
+fn expr_offset_in_nested_body(arena: &AstArena, expr_id: ExprId, offset: TextSize) -> bool {
+    let expr = arena.expr(expr_id);
+    if !expr.span.range.contains(offset) {
+        return false;
+    }
+    match &expr.kind {
+        ExprKind::Lambda(_) => true,
+        ExprKind::NewClass(nc) if nc.anonymous_body.is_some() => true,
+        ExprKind::Paren(inner)
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. } => expr_offset_in_nested_body(arena, *inner, offset),
+        ExprKind::Binary { left, right, .. } => {
+            expr_offset_in_nested_body(arena, *left, offset)
+                || expr_offset_in_nested_body(arena, *right, offset)
+        }
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_offset_in_nested_body(arena, *cond, offset)
+                || expr_offset_in_nested_body(arena, *then_expr, offset)
+                || expr_offset_in_nested_body(arena, *else_expr, offset)
+        }
+        ExprKind::MethodCall(call_id) => {
+            let call = arena.method_call(*call_id);
+            call.receiver
+                .is_some_and(|r| expr_offset_in_nested_body(arena, r, offset))
+                || arena
+                    .expr_list(call.args)
+                    .iter()
+                    .any(|&a| expr_offset_in_nested_body(arena, a, offset))
+        }
+        ExprKind::NewClass(nc) => {
+            nc.qualifier
+                .is_some_and(|q| expr_offset_in_nested_body(arena, q, offset))
+                || arena
+                    .expr_list(nc.args)
+                    .iter()
+                    .any(|&a| expr_offset_in_nested_body(arena, a, offset))
+        }
+        ExprKind::Assign { target, value, .. } => {
+            expr_offset_in_nested_body(arena, *target, offset)
+                || expr_offset_in_nested_body(arena, *value, offset)
+        }
+        ExprKind::FieldAccess { receiver, .. } => {
+            expr_offset_in_nested_body(arena, *receiver, offset)
+        }
+        ExprKind::ArrayAccess { array, index } => {
+            expr_offset_in_nested_body(arena, *array, offset)
+                || expr_offset_in_nested_body(arena, *index, offset)
+        }
+        _ => false,
+    }
+}
+
+fn descend_if_block(
+    arena: &AstArena,
+    stmt_id: crate::ast::StmtId,
+    offset: TextSize,
+) -> Option<StmtContext> {
+    if let Stmt::Block(b) = arena.stmt(stmt_id)
+        && b.span.range.contains(offset)
+    {
+        return Some(find_enclosing_stmt(arena, b, offset));
+    }
+    None
+}
+
+fn find_enclosing_stmt_in_stmt(
+    arena: &AstArena,
+    stmt_id: crate::ast::StmtId,
+    offset: TextSize,
+) -> Option<StmtContext> {
+    let stmt = arena.stmt(stmt_id);
+    let span = stmt.span();
+    if !span.range.contains(offset) {
+        return None;
+    }
+    let fallback = StmtContext {
+        stmt_span: Some(span.range),
+        in_return_stmt: false,
+        in_explicit_ctor_call: false,
+    };
+    match stmt {
+        Stmt::Block(inner) => Some(find_enclosing_stmt(arena, inner, offset)),
+        Stmt::Return { value, .. } => {
+            let nested = value.is_some_and(|v| expr_offset_in_nested_body(arena, v, offset));
+            Some(StmtContext {
+                in_return_stmt: !nested,
+                ..fallback
+            })
+        }
+        Stmt::ExplicitConstructorCall(_) => Some(StmtContext {
+            in_explicit_ctor_call: true,
+            ..fallback
+        }),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => descend_if_block(arena, *then_branch, offset)
+            .or_else(|| {
+                let eb = (*else_branch)?;
+                match arena.stmt(eb) {
+                    Stmt::Block(b) if b.span.range.contains(offset) => {
+                        Some(find_enclosing_stmt(arena, b, offset))
+                    }
+                    Stmt::If { .. } if arena.stmt_span(eb).range.contains(offset) => {
+                        find_enclosing_stmt_in_stmt(arena, eb, offset)
+                    }
+                    _ => None,
+                }
+            })
+            .or(Some(fallback)),
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            descend_if_block(arena, *body, offset).or(Some(fallback))
+        }
+        Stmt::For(f) => descend_if_block(arena, f.body, offset).or(Some(fallback)),
+        Stmt::EnhancedFor(ef) => descend_if_block(arena, ef.body, offset).or(Some(fallback)),
+        Stmt::Try(t) => std::iter::once(&t.body)
+            .chain(t.catches.iter().map(|c| &c.body))
+            .chain(t.finally.as_ref())
+            .find(|block| block.span.range.contains(offset))
+            .map(|block| find_enclosing_stmt(arena, block, offset))
+            .or(Some(fallback)),
+        Stmt::Synchronized(sync) if sync.body.span.range.contains(offset) => {
+            Some(find_enclosing_stmt(arena, &sync.body, offset))
+        }
+        Stmt::Switch(sw) => {
+            for arm in &sw.arms {
+                match &arm.body {
+                    crate::ast::SwitchArmBody::Block(b) if b.span.range.contains(offset) => {
+                        return Some(find_enclosing_stmt(arena, b, offset));
+                    }
+                    crate::ast::SwitchArmBody::Stmts(list) => {
+                        for &sid in arena.stmt_list(*list) {
+                            if let Some(found) = find_enclosing_stmt_in_stmt(arena, sid, offset) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(fallback)
+        }
+        Stmt::Labeled { stmt: inner, .. } => {
+            find_enclosing_stmt_in_stmt(arena, *inner, offset).or(Some(fallback))
+        }
+        _ => Some(fallback),
+    }
+}
+
+fn find_enclosing_stmt(
+    arena: &AstArena,
+    block: &crate::ast::Block,
+    offset: TextSize,
+) -> StmtContext {
+    for &stmt_id in arena.stmt_list(block.stmts) {
+        if let Some(found) = find_enclosing_stmt_in_stmt(arena, stmt_id, offset) {
+            return found;
+        }
+    }
+    StmtContext::default()
 }

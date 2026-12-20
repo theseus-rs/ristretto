@@ -231,6 +231,9 @@ pub fn execute_tool_case(exec: &ToolExecution<'_>) -> std::result::Result<(), St
             ));
         }
         verify_tool_assertions(exec, ristretto_work.path(), &r_stdout, &r_stderr)?;
+        if exec.tool == "javac" && r_out.exit_code == Some(0) {
+            verify_javac_emitted_classes(exec, ristretto_work.path(), None)?;
+        }
         return Ok(());
     }
 
@@ -298,6 +301,112 @@ pub fn execute_tool_case(exec: &ToolExecution<'_>) -> std::result::Result<(), St
         ));
     }
     verify_tool_assertions(exec, ristretto_work.path(), &r_stdout, &r_stderr)?;
+    if exec.tool == "javac" && r_out.exit_code == Some(0) {
+        verify_javac_emitted_classes(exec, ristretto_work.path(), Some(ref_work.path()))?;
+    }
+    Ok(())
+}
+
+fn collect_emitted_class_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_emitted_class_files(root, &path, out);
+        } else if path.extension().is_some_and(|ext| ext == "class")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            let name = rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .strip_suffix(".class")
+                .unwrap_or_default()
+                .replace('/', ".");
+            out.push((name, path));
+        }
+    }
+}
+
+/// Verify every `.class` file emitted by `ristretto_javac` via `ClassFile::verify()`, and when
+/// an emitted top-level class defines a `main` entry point, execute it under host `java -Xverify:all`
+/// (differentially against `ref_work` when available) so `tools/javac` proves real bytecode parity
+/// instead of exit-code-only checks.
+fn verify_javac_emitted_classes(
+    exec: &ToolExecution<'_>,
+    ristretto_work: &Path,
+    ref_work: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let mut classes = Vec::new();
+    collect_emitted_class_files(ristretto_work, ristretto_work, &mut classes);
+    classes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut main_class: Option<String> = None;
+    for (binary_name, path) in &classes {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("failed to read emitted class {}: {e}", path.display()))?;
+        let cf = ristretto_classfile::ClassFile::from_bytes(bytes.as_slice())
+            .map_err(|e| format!("failed to parse emitted class {binary_name}: {e}"))?;
+        cf.verify().map_err(|e| {
+            format!("ClassFile::verify failed for emitted class {binary_name}: {e}")
+        })?;
+
+        if main_class.is_none() && binary_name != "module-info" && !binary_name.contains('$') {
+            let has_main = cf.methods.iter().any(|m| {
+                let name = cf
+                    .constant_pool
+                    .try_get_utf8(m.name_index)
+                    .map_or_default(ristretto_classloader::JavaStr::to_rust_string);
+                let desc = cf
+                    .constant_pool
+                    .try_get_utf8(m.descriptor_index)
+                    .map_or_default(ristretto_classloader::JavaStr::to_rust_string);
+                name == "main" && (desc == "([Ljava/lang/String;)V" || desc == "()V")
+            });
+            if has_main {
+                main_class = Some(binary_name.clone());
+            }
+        }
+    }
+
+    if let Some(main_cls) = main_class {
+        let mut r_java = java::command(exec.java_home, "java");
+        r_java
+            .arg("-Xverify:all")
+            .arg("-cp")
+            .arg(ristretto_work)
+            .arg(&main_cls)
+            .current_dir(ristretto_work);
+        let r_run = process::run(&mut r_java, exec.timeout)
+            .map_err(|e| format!("failed to run java -Xverify:all on {main_cls}: {e}"))?;
+        if r_run.exit_code != Some(0) {
+            return Err(format!(
+                "java -Xverify:all failed on Ristretto-compiled {main_cls} (exit {:?})\nstdout: {}\nstderr: {}",
+                r_run.exit_code, r_run.stdout, r_run.stderr
+            ));
+        }
+
+        if let Some(ref_dir) = ref_work {
+            let mut o_java = java::command(exec.java_home, "java");
+            o_java
+                .arg("-Xverify:all")
+                .arg("-cp")
+                .arg(ref_dir)
+                .arg(&main_cls)
+                .current_dir(ref_dir);
+            let o_run = process::run(&mut o_java, exec.timeout)
+                .map_err(|e| format!("failed to run reference java on {main_cls}: {e}"))?;
+            if o_run.exit_code != r_run.exit_code
+                || o_run.stdout.replace("\r\n", "\n") != r_run.stdout.replace("\r\n", "\n")
+            {
+                return Err(format!(
+                    "javac runtime parity mismatch for {main_cls}:\nexpected exit {:?} stdout: {:?}\nactual   exit {:?} stdout: {:?}",
+                    o_run.exit_code, o_run.stdout, r_run.exit_code, r_run.stdout
+                ));
+            }
+        }
+    }
     Ok(())
 }
 

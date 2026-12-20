@@ -33,7 +33,7 @@ fn unresolved_class_in_field_and_local() {
             2 errors
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `NoSuchType`
              --> UnresClass.java:2:5
               |
             2 |     NoSuchType field;
@@ -42,7 +42,7 @@ fn unresolved_class_in_field_and_local() {
               = note: symbol:   class NoSuchType
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostType`
              --> UnresClass.java:4:9
               |
             4 |         GhostType local = null;
@@ -75,7 +75,7 @@ fn unresolved_local_variable() {
             1 error
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0111]: cannot resolve symbol `missingVar`
              --> UnresVar.java:3:16
               |
             3 |         return missingVar + 1;
@@ -125,7 +125,7 @@ fn unresolved_static_and_instance_field() {
               = note: location: class java.lang.String
               = help: check the field name and visibility on `java.lang.String`
 
-            error[J0100]: cannot find symbol
+            error[J0111]: cannot resolve field `noSuchInst` in `java.lang.String`
              --> UnresField.java:4:19
               |
             4 |         int b = s.noSuchInst;
@@ -171,7 +171,7 @@ fn unresolved_unqualified_static_and_instance_method() {
             3 errors
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0112]: cannot resolve method `nope()`
              --> UnresMethod.java:3:9
               |
             3 |         nope();
@@ -798,7 +798,7 @@ fn unresolved_types_in_cast_instanceof_new_array_and_catch() {
             6 errors
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostCast`
              --> MissingExprTypes.java:3:21
               |
             3 |         Object a = (GhostCast) o;
@@ -807,7 +807,7 @@ fn unresolved_types_in_cast_instanceof_new_array_and_catch() {
               = note: symbol:   class GhostCast
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostInst`
              --> MissingExprTypes.java:4:34
               |
             4 |         boolean b = o instanceof GhostInst;
@@ -816,7 +816,7 @@ fn unresolved_types_in_cast_instanceof_new_array_and_catch() {
               = note: symbol:   class GhostInst
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostNew`
              --> MissingExprTypes.java:5:24
               |
             5 |         Object c = new GhostNew();
@@ -825,7 +825,7 @@ fn unresolved_types_in_cast_instanceof_new_array_and_catch() {
               = note: symbol:   class GhostNew
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostArr`
              --> MissingExprTypes.java:6:24
               |
             6 |         Object d = new GhostArr[2];
@@ -834,7 +834,7 @@ fn unresolved_types_in_cast_instanceof_new_array_and_catch() {
               = note: symbol:   class GhostArr
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostLit`
              --> MissingExprTypes.java:7:22
               |
             7 |         Class<?> e = GhostLit.class;
@@ -843,7 +843,7 @@ fn unresolved_types_in_cast_instanceof_new_array_and_catch() {
               = note: symbol:   class GhostLit
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostEx`
              --> MissingExprTypes.java:9:18
               |
             9 |         } catch (GhostEx ex) {
@@ -898,7 +898,7 @@ fn unresolved_types_in_header_extends_implements_bound_and_throws() {
             6 errors
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostBound`
              --> MissingHeader.java:1:38
               |
             1 | public class MissingHeader<T extends GhostBound>
@@ -907,7 +907,7 @@ fn unresolved_types_in_header_extends_implements_bound_and_throws() {
               = note: symbol:   class GhostBound
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostBase`
              --> MissingHeader.java:2:17
               |
             2 |         extends GhostBase
@@ -916,7 +916,7 @@ fn unresolved_types_in_header_extends_implements_bound_and_throws() {
               = note: symbol:   class GhostBase
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostIface`
              --> MissingHeader.java:3:20
               |
             3 |         implements GhostIface {
@@ -925,7 +925,7 @@ fn unresolved_types_in_header_extends_implements_bound_and_throws() {
               = note: symbol:   class GhostIface
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostRet`
              --> MissingHeader.java:4:5
               |
             4 |     GhostRet m(GhostParam p) throws GhostThrows {
@@ -934,7 +934,7 @@ fn unresolved_types_in_header_extends_implements_bound_and_throws() {
               = note: symbol:   class GhostRet
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostParam`
              --> MissingHeader.java:4:16
               |
             4 |     GhostRet m(GhostParam p) throws GhostThrows {
@@ -943,7 +943,7 @@ fn unresolved_types_in_header_extends_implements_bound_and_throws() {
               = note: symbol:   class GhostParam
               = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
 
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `GhostThrows`
              --> MissingHeader.java:4:37
               |
             4 |     GhostRet m(GhostParam p) throws GhostThrows {
@@ -1266,7 +1266,7 @@ fn guidance_fuzzy_did_you_mean_variable_field_method_and_type() {
             4 errors
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `Strng`
              --> Typos.java:3:5
               |
             3 |     Strng label;
@@ -1277,7 +1277,7 @@ fn guidance_fuzzy_did_you_mean_variable_field_method_and_type() {
             3 |     String label;
               |     ~~~~~~
 
-            error[J0100]: cannot find symbol
+            error[J0111]: cannot resolve symbol `couter`
              --> Typos.java:6:17
               |
             6 |         int a = couter;
@@ -1288,7 +1288,7 @@ fn guidance_fuzzy_did_you_mean_variable_field_method_and_type() {
             6 |         int a = counter;
               |                 ~~~~~~~
 
-            error[J0100]: cannot find symbol
+            error[J0111]: cannot resolve field `vlaue` in `Typos`
              --> Typos.java:7:22
               |
             7 |         int b = this.vlaue;
@@ -1361,7 +1361,7 @@ fn guidance_missing_common_jdk_import_field_method_confusion_and_private_label()
             5 errors
         "},
         indoc! {"
-            error[J0100]: cannot find symbol
+            error[J0110]: cannot resolve type `List`
              --> Hints.java:6:5
               |
             6 |     List<String> items;
@@ -1369,9 +1369,12 @@ fn guidance_missing_common_jdk_import_field_method_confusion_and_private_label()
               |
               = note: symbol:   class List
               = help: consider importing `java.util.List`: `import java.util.List;`
+              = help: Import 'java.util.List'
               | + import java.util.List;
+              = help: Import 'java.awt.List'
+              | + import java.awt.List;
 
-            error[J0100]: cannot find symbol
+            error[J0111]: cannot resolve field `length` in `java.lang.String`
              --> Hints.java:8:19
               |
             8 |         int n = s.length;
@@ -1380,6 +1383,8 @@ fn guidance_missing_common_jdk_import_field_method_confusion_and_private_label()
               = note: symbol:   variable length
               = note: location: type java.lang.String
               = help: there is a method named `length(...)` on `java.lang.String`; did you forget `()`?
+            8 |         int n = s.length();
+              |                         ++
 
             error[J0100]: cannot find symbol
              --> Hints.java:9:22
@@ -1403,7 +1408,7 @@ fn guidance_missing_common_jdk_import_field_method_confusion_and_private_label()
                |
                = help: widen `hidden`'s visibility in `Secret` or expose a getter/setter method
 
-            error[J0100]: cannot find symbol
+            error[J0111]: cannot resolve symbol `Arrays`
               --> Hints.java:11:20
                |
             11 |         Object a = Arrays.asList(s);

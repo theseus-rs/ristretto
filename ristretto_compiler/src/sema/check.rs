@@ -12,7 +12,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{
     Applicability, Diagnostic, DiagnosticBag, DiagnosticCode, Label, Suggestion,
-    boxed_wrapper_suggestion, parse_string_hint, suggest_common_jdk_import, suggest_similar_name,
+    boxed_wrapper_suggestion, parse_string_hint, suggest_similar_name,
 };
 use crate::intern::Symbol;
 use crate::sema::const_eval::{
@@ -72,6 +72,7 @@ pub fn check_unit_with_lint(
     let lint_enabled = lint.any_enabled() || deprecation;
     let mut checker = BodyChecker {
         file_id: unit.file_id,
+        source: file.text.as_str(),
         arena: &unit.arena,
         table,
         version,
@@ -112,6 +113,8 @@ pub fn check_unit_with_lint(
         lambda_ret_override: None,
         member_context: MemberContext::Other,
         last_call_throws: Vec::new(),
+        stmt_expr_id: None,
+        static_call_recv: false,
     };
 
     let pkg = unit
@@ -253,6 +256,7 @@ enum MemberContext {
 )]
 struct BodyChecker<'a> {
     file_id: FileId,
+    source: &'a str,
     arena: &'a AstArena,
     table: &'a SymbolTable,
     version: SourceVersion,
@@ -299,6 +303,11 @@ struct BodyChecker<'a> {
     lambda_ret_override: Option<Type>,
     member_context: MemberContext,
     last_call_throws: Vec<Type>,
+    /// Expression ID of the active top-level `Stmt::Expr` (used to avoid suggesting invalid
+    /// statement-position quick fixes such as removing `()` from `x();`).
+    stmt_expr_id: Option<ExprId>,
+    /// True while resolving a method call on a type receiver (`ClassName.foo(...)`).
+    static_call_recv: bool,
 }
 
 struct MethodRefSignature {
@@ -550,6 +559,47 @@ impl BodyChecker<'_> {
     fn resolve_local_or_type_ref(&mut self, ty_ref: &TypeRef) -> Type {
         self.check_type_annotations(ty_ref);
         self.resolve_local_type(ty_ref)
+    }
+
+    /// Resolve a member header type reference that was already resolved and diagnosed in Phase 2
+    /// (`enter::resolve_headers`) for non-local classes, routing any duplicate diagnostics to a
+    /// temporary scratch bag so Phase 4 never re-emits Phase 2 header errors.
+    fn resolve_header_type_ref(&mut self, ty_ref: &TypeRef, already_diagnosed: bool) -> Type {
+        self.check_type_annotations(ty_ref);
+        if !already_diagnosed {
+            return self.resolve_local_type(ty_ref);
+        }
+        let saved_len = self.diagnostics.items().len();
+        let ty = self.resolve_local_type(ty_ref);
+        self.diagnostics.truncate(saved_len);
+        ty
+    }
+
+    fn is_poisoned_import(&self, simple: &str) -> bool {
+        self.table
+            .import_scopes
+            .get(&self.file_id)
+            .is_some_and(|sc| sc.poisoned_imports.contains(simple))
+    }
+
+    fn class_has_error_supertype(&self, internal_name: &str) -> bool {
+        let mut cur = Some(Symbol::intern(internal_name));
+        let mut depth = 0usize;
+        while let Some(sym) = cur
+            && depth < 32
+        {
+            depth += 1;
+            let Some(cls) = self.table.get_class_sym(sym) else {
+                break;
+            };
+            if cls.super_class.as_ref().is_some_and(Type::contains_error)
+                || cls.interfaces.iter().any(Type::contains_error)
+            {
+                return true;
+            }
+            cur = cls.enclosing_class;
+        }
+        false
     }
 
     fn resolve_targs(&mut self, targs: &[TypeRef]) -> (Vec<TypeArg>, Vec<Span>, bool) {
@@ -889,7 +939,7 @@ impl BodyChecker<'_> {
                             let b_dot = b.replace(['/', '$'], ".");
                             self.diagnostics.push(
                                 Diagnostic::error(
-                                    DiagnosticCode::UNRESOLVED,
+                                    DiagnosticCode::AMBIGUOUS_REFERENCE,
                                     *span,
                                     format!("reference to {} is ambiguous", names.join(".")),
                                 )
@@ -901,21 +951,40 @@ impl BodyChecker<'_> {
                             return Type::Error;
                         }
                         crate::sema::enter::TypeNameResolution::NotFound => {
-                            let (help, sugg) = crate::sema::enter::suggest_unresolved_type_info(
+                            if let [only] = names.as_slice()
+                                && self.is_poisoned_import(only)
+                            {
+                                return Type::Error;
+                            }
+                            let sugg_span = if let [only] = segments.as_slice() {
+                                only.name.span
+                            } else {
+                                *span
+                            };
+                            let (help, suggs) = crate::sema::enter::suggest_unresolved_type_infos(
                                 &names,
-                                *span,
+                                sugg_span,
                                 &self.current_class,
                                 self.file_id,
                                 self.table,
                             );
+                            let joined = names.join(".");
+                            let qualifier = names
+                                .split_last()
+                                .filter(|(_, init)| !init.is_empty())
+                                .map(|(_, init)| init.join("."));
                             let mut diag = Diagnostic::error(
-                                DiagnosticCode::UNRESOLVED,
+                                DiagnosticCode::UNRESOLVED_TYPE,
                                 *span,
                                 "cannot find symbol".to_string(),
                             )
-                            .with_detail(format!("symbol:   class {}", names.join(".")))
+                            .with_detail_info(crate::diagnostic::DiagnosticDetail::UnresolvedType {
+                                name: joined.clone(),
+                                qualifier,
+                            })
+                            .with_detail(format!("symbol:   class {joined}"))
                             .with_help(help);
-                            if let Some(s) = sugg {
+                            for s in suggs {
                                 diag = diag.with_suggestion(s);
                             }
                             self.diagnostics.push(diag);
@@ -1819,6 +1888,7 @@ impl BodyChecker<'_> {
                     && cls.kind == ClassKind::Class
                     && !cls.source_modifiers.contains(ModifierFlags::STATIC)
             });
+        let header_already_diagnosed = !inherit_enclosing_locals;
         for member in members {
             match member {
                 MemberDecl::Field(f) => {
@@ -1832,7 +1902,7 @@ impl BodyChecker<'_> {
                     self.member_context = MemberContext::FieldInit { is_static };
                     self.check_typed_annotations(&f.modifiers.annotations, "FIELD", &f.ty, 0);
                     let ann_state = self.push_decl_annotations(&f.modifiers.annotations);
-                    let base_ty = self.resolve_local_or_type_ref(&f.ty);
+                    let base_ty = self.resolve_header_type_ref(&f.ty, header_already_diagnosed);
                     self.check_raw_type_warning(&f.ty, &base_ty);
                     for decl in &f.declarators {
                         let mut ty = base_ty.clone();
@@ -1895,6 +1965,7 @@ impl BodyChecker<'_> {
                         self.tv_scope.clone()
                     };
                     if !m.type_params.is_empty() {
+                        let saved_len = self.diagnostics.items().len();
                         crate::sema::enter::resolve_method_type_params(
                             &m.type_params,
                             internal_name,
@@ -1903,6 +1974,9 @@ impl BodyChecker<'_> {
                             self.table,
                             self.diagnostics,
                         );
+                        if header_already_diagnosed {
+                            self.diagnostics.truncate(saved_len);
+                        }
                     }
                     self.check_typed_annotations(
                         &m.modifiers.annotations,
@@ -1938,11 +2012,14 @@ impl BodyChecker<'_> {
                             let resolved_throws: Vec<Type> = m
                                 .throws
                                 .iter()
-                                .map(|tr| self.resolve_local_or_type_ref(tr))
+                                .map(|tr| {
+                                    self.resolve_header_type_ref(tr, header_already_diagnosed)
+                                })
                                 .collect();
                             self.sema.member_throws.insert(m.span, resolved_throws);
                         }
-                        let mut ret_ty = self.resolve_local_or_type_ref(&m.return_type);
+                        let mut ret_ty =
+                            self.resolve_header_type_ref(&m.return_type, header_already_diagnosed);
                         self.check_raw_type_warning(&m.return_type, &ret_ty);
                         for _ in 0..m.extra_return_dims {
                             ret_ty = Type::Array(Arc::new(ret_ty));
@@ -1950,7 +2027,8 @@ impl BodyChecker<'_> {
                         self.return_type = ret_ty;
                         self.push_scope();
                         for p in &m.params {
-                            let mut p_ty = self.resolve_local_or_type_ref(&p.ty);
+                            let mut p_ty =
+                                self.resolve_header_type_ref(&p.ty, header_already_diagnosed);
                             self.check_raw_type_warning(&p.ty, &p_ty);
                             for _ in 0..p.extra_dims {
                                 p_ty = Type::Array(Arc::new(p_ty));
@@ -1993,6 +2071,7 @@ impl BodyChecker<'_> {
                     self.member_context = MemberContext::Constructor;
                     let saved_tv = self.tv_scope.clone();
                     if !c.type_params.is_empty() {
+                        let saved_len = self.diagnostics.items().len();
                         crate::sema::enter::resolve_method_type_params(
                             &c.type_params,
                             internal_name,
@@ -2001,6 +2080,9 @@ impl BodyChecker<'_> {
                             self.table,
                             self.diagnostics,
                         );
+                        if header_already_diagnosed {
+                            self.diagnostics.truncate(saved_len);
+                        }
                     }
                     self.check_annotations_for_target(&c.modifiers.annotations, "CONSTRUCTOR");
                     self.check_constructor_modifiers(&c.modifiers);
@@ -2012,7 +2094,7 @@ impl BodyChecker<'_> {
                         let resolved_throws: Vec<Type> = c
                             .throws
                             .iter()
-                            .map(|tr| self.resolve_local_or_type_ref(tr))
+                            .map(|tr| self.resolve_header_type_ref(tr, header_already_diagnosed))
                             .collect();
                         self.sema.member_throws.insert(c.span, resolved_throws);
                     }
@@ -2064,7 +2146,8 @@ impl BodyChecker<'_> {
                     }
                     self.push_scope();
                     for p in &c.params {
-                        let mut p_ty = self.resolve_local_or_type_ref(&p.ty);
+                        let mut p_ty =
+                            self.resolve_header_type_ref(&p.ty, header_already_diagnosed);
                         self.check_raw_type_warning(&p.ty, &p_ty);
                         for _ in 0..p.extra_dims {
                             p_ty = Type::Array(Arc::new(p_ty));
@@ -3171,20 +3254,29 @@ impl BodyChecker<'_> {
             self.table,
         )
         .and_then(|name| self.table.get_class(&name)) else {
-            let (help, sugg) = crate::sema::enter::suggest_unresolved_type_info(
+            let (help, suggs) = crate::sema::enter::suggest_unresolved_type_infos(
                 &segments,
                 ann.name.span,
                 &self.current_class,
                 self.file_id,
                 self.table,
             );
+            let dotted = ann.name.to_dotted();
+            let qualifier = segments
+                .split_last()
+                .filter(|(_, init)| !init.is_empty())
+                .map(|(_, init)| init.join("."));
             let mut diag = Diagnostic::error(
-                DiagnosticCode::UNRESOLVED,
+                DiagnosticCode::UNRESOLVED_TYPE,
                 ann.span,
-                format!("cannot find symbol: class {}", ann.name.to_dotted()),
+                format!("cannot find symbol: class {dotted}"),
             )
+            .with_detail_info(crate::diagnostic::DiagnosticDetail::UnresolvedType {
+                name: dotted,
+                qualifier,
+            })
             .with_help(help);
-            if let Some(s) = sugg {
+            for s in suggs {
                 diag = diag.with_suggestion(s);
             }
             self.diagnostics.push(diag);
@@ -3836,12 +3928,11 @@ impl BodyChecker<'_> {
             Stmt::LocalVar(id, _) => self.check_local_var(self.arena.local_var(*id)),
             Stmt::Expr(expr, _) => {
                 let kind = &self.arena.expr(*expr).kind;
-                let is_recovery_error = matches!(kind, ExprKind::Error)
-                    || matches!(kind, ExprKind::FieldAccess { name, .. } if name.name == "<error>");
+                let is_recovery_error = expr_contains_error(self.arena, *expr);
                 if !is_statement_expression(kind) && !is_recovery_error {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            DiagnosticCode::SYNTAX,
+                            DiagnosticCode::INVALID_STATEMENT,
                             self.arena.expr_span(*expr),
                             "not a statement",
                         )
@@ -3851,7 +3942,9 @@ impl BodyChecker<'_> {
                     );
                 }
                 let exp = matches!(kind, ExprKind::MethodCall(_)).then_some(Type::Void);
+                let prev_stmt_expr = self.stmt_expr_id.replace(*expr);
                 let _ = self.check_expr(*expr, exp.as_ref());
+                self.stmt_expr_id = prev_stmt_expr;
             }
             Stmt::If {
                 cond,
@@ -4341,6 +4434,12 @@ impl BodyChecker<'_> {
                             stmt.span(),
                             "call to super not allowed in enum constructor",
                         ));
+                        return;
+                    }
+                    if cls.super_class.as_ref().is_some_and(Type::contains_error) {
+                        for &arg in self.arena.expr_list(call.args) {
+                            let _ = self.check_expr(arg, Some(&Type::Error));
+                        }
                         return;
                     }
                     cls.super_class
@@ -5277,11 +5376,12 @@ impl BodyChecker<'_> {
                     "add a `default` branch or cover all remaining enum constants / sealed subtypes"
                         .to_string()
                 } else {
-                    let formatted = missing
-                        .iter()
-                        .map(|m| format!("`{m}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let mut preview: Vec<String> =
+                        missing.iter().take(6).map(|m| format!("`{m}`")).collect();
+                    if missing.len() > 6 {
+                        preview.push("`...`".to_string());
+                    }
+                    let formatted = preview.join(", ");
                     format!("add missing case(s): {formatted} (or add a `default` branch)")
                 };
                 let mut diag = Diagnostic::error(
@@ -5302,13 +5402,15 @@ impl BodyChecker<'_> {
                     let arrow_style = !is_classic;
                     let mut cases_text = String::new();
                     for item in &missing {
-                        if item == "..." {
-                            continue;
-                        }
                         if arrow_style {
                             let _ = write!(
                                 cases_text,
                                 "\n    case {item} -> throw new UnsupportedOperationException();"
+                            );
+                        } else if is_expr {
+                            let _ = write!(
+                                cases_text,
+                                "\n    case {item}:\n        throw new UnsupportedOperationException();"
                             );
                         } else {
                             let _ = write!(cases_text, "\n    case {item}:\n        break;");
@@ -5316,12 +5418,12 @@ impl BodyChecker<'_> {
                     }
                     if !cases_text.is_empty() {
                         cases_text.push('\n');
-                        diag = diag.with_suggestion(Suggestion {
-                            span: Span::new(sw.span.file, TextRange::new(insert_off, insert_off)),
-                            replacement: cases_text,
-                            message: "add the missing switch cases".to_string(),
-                            applicability: Applicability::HasPlaceholders,
-                        });
+                        diag = diag.with_suggestion(Suggestion::new(
+                            Span::new(sw.span.file, TextRange::new(insert_off, insert_off)),
+                            cases_text,
+                            "add the missing switch cases",
+                            Applicability::HasPlaceholders,
+                        ));
                     }
                 }
                 self.diagnostics.push(diag);
@@ -6195,7 +6297,7 @@ impl BodyChecker<'_> {
                 };
                 Type::class_of(&boxed_or_void)
             }
-            ExprKind::Ident(ident) => self.check_ident(expr, &ident.name, allow_package),
+            ExprKind::Ident(ident) => self.check_ident(expr, &ident.name, allow_package, expected),
             ExprKind::FieldAccess { receiver, name } => {
                 self.check_field_access(expr, *receiver, &name.name, name.span, allow_package)
             }
@@ -6409,18 +6511,33 @@ impl BodyChecker<'_> {
                                 && !expr.span.file.is_synthetic()
                                 && inner_span.range.start > expr.span.range.start
                             {
-                                diag = diag.with_suggestion(Suggestion {
-                                    span: Span::new(
+                                let is_ident_byte =
+                                    |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+                                let needs_space = expr.span.range.start > 0
+                                    && self
+                                        .source
+                                        .as_bytes()
+                                        .get(expr.span.range.start as usize - 1)
+                                        .copied()
+                                        .is_some_and(is_ident_byte)
+                                    && self
+                                        .source
+                                        .as_bytes()
+                                        .get(inner_span.range.start as usize)
+                                        .copied()
+                                        .is_some_and(is_ident_byte);
+                                diag = diag.with_suggestion(Suggestion::new(
+                                    Span::new(
                                         expr.span.file,
                                         TextRange::new(
                                             expr.span.range.start,
                                             inner_span.range.start,
                                         ),
                                     ),
-                                    replacement: String::new(),
-                                    message: format!("remove redundant cast to `{target}`"),
-                                    applicability: Applicability::MachineApplicable,
-                                });
+                                    if needs_space { " " } else { "" },
+                                    format!("remove redundant cast to `{target}`"),
+                                    Applicability::MachineApplicable,
+                                ));
                             }
                             self.diagnostics.push(diag);
                         }
@@ -6911,7 +7028,13 @@ impl BodyChecker<'_> {
         clippy::too_many_lines,
         reason = "Resolves identifier across locals, class/enclosing fields, static imports, types, and packages per JLS §6.5"
     )]
-    fn check_ident(&mut self, expr: &Expr, name: &str, allow_package: bool) -> Type {
+    fn check_ident(
+        &mut self,
+        expr: &Expr,
+        name: &str,
+        allow_package: bool,
+        expected: Option<&Type>,
+    ) -> Type {
         if name == "<error>" {
             return Type::Error;
         }
@@ -7294,12 +7417,26 @@ impl BodyChecker<'_> {
             return Type::Error;
         }
 
-        let (help, sugg) = self.suggest_unresolved_ident_info(name, expr.span);
-        let mut diag =
-            Diagnostic::error(DiagnosticCode::UNRESOLVED, expr.span, "cannot find symbol")
-                .with_detail(format!("symbol:   variable {name}"))
-                .with_help(help);
-        if let Some(s) = sugg {
+        if self.is_poisoned_import(name) || self.class_has_error_supertype(&self.current_class) {
+            return Type::Error;
+        }
+
+        let (help, suggs) = self.suggest_unresolved_ident_infos(name, expr.span);
+        let mut diag = Diagnostic::error(
+            DiagnosticCode::UNRESOLVED_VARIABLE,
+            expr.span,
+            "cannot find symbol",
+        )
+        .with_detail_info(crate::diagnostic::DiagnosticDetail::UnresolvedVariable {
+            name: name.to_string(),
+            expected_type: expected
+                .filter(|t| !t.contains_error() && **t != Type::Void)
+                .map(ToString::to_string),
+            owner: None,
+        })
+        .with_detail(format!("symbol:   variable {name}"))
+        .with_help(help);
+        for s in suggs {
             diag = diag.with_suggestion(s);
         }
         self.diagnostics.push(diag);
@@ -7592,12 +7729,12 @@ impl BodyChecker<'_> {
             if suggest_similar_name(name, ["length"]).is_some() {
                 (
                     "did you mean `length`?".to_string(),
-                    Some(Suggestion {
-                        span: name_span,
-                        replacement: "length".to_string(),
-                        message: "rename to `length`".to_string(),
-                        applicability: Applicability::MaybeIncorrect,
-                    }),
+                    Some(Suggestion::new(
+                        name_span,
+                        "length",
+                        "rename to `length`",
+                        Applicability::MaybeIncorrect,
+                    )),
                 )
             } else {
                 ("arrays only expose the `.length` field".to_string(), None)
@@ -7610,11 +7747,19 @@ impl BodyChecker<'_> {
                 None,
             )
         };
-        let mut diag =
-            Diagnostic::error(DiagnosticCode::UNRESOLVED, name_span, "cannot find symbol")
-                .with_detail(format!("symbol:   variable {name}"))
-                .with_detail(format!("location: type {recv_ty}"))
-                .with_help(help);
+        let mut diag = Diagnostic::error(
+            DiagnosticCode::UNRESOLVED_VARIABLE,
+            name_span,
+            "cannot find symbol",
+        )
+        .with_detail_info(crate::diagnostic::DiagnosticDetail::UnresolvedVariable {
+            name: name.to_string(),
+            expected_type: None,
+            owner: Some(recv_ty.to_string()),
+        })
+        .with_detail(format!("symbol:   variable {name}"))
+        .with_detail(format!("location: type {recv_ty}"))
+        .with_help(help);
         if let Some(s) = sugg {
             diag = diag.with_suggestion(s);
         }
@@ -7630,20 +7775,23 @@ impl BodyChecker<'_> {
                 if matches!(r, Type::Primitive(_) | Type::Void) {
                     let r_str = r.to_string();
                     let mut diag = Diagnostic::error(
-                        DiagnosticCode::TYPE_MISMATCH,
+                        DiagnosticCode::PRIMITIVE_TYPE_ARG,
                         t.span(),
                         "unexpected type",
                     )
+                    .with_ide_message(format!(
+                        "primitive type `{r_str}` cannot be used as a generic type argument"
+                    ))
                     .with_detail("required: reference")
                     .with_detail(format!("found:    {r_str}"))
                     .with_help(primitive_arg_help(&r));
                     if let Some(wrapper) = boxed_wrapper_suggestion(&r_str) {
-                        diag = diag.with_suggestion(Suggestion {
-                            span: t.span(),
-                            replacement: wrapper.to_string(),
-                            message: format!("use `{wrapper}` instead of `{r_str}`"),
-                            applicability: Applicability::MachineApplicable,
-                        });
+                        diag = diag.with_suggestion(Suggestion::new(
+                            t.span(),
+                            wrapper,
+                            format!("use `{wrapper}` instead of `{r_str}`"),
+                            Applicability::MachineApplicable,
+                        ));
                     }
                     self.diagnostics.push(diag);
                     Type::Error
@@ -7674,7 +7822,7 @@ impl BodyChecker<'_> {
                 let _ = self.check_expr_inner(recv, None, true);
             }
             for &a in args {
-                let _ = self.check_expr(a, None);
+                let _ = self.check_expr(a, Some(&Type::Error));
             }
             return Type::Error;
         }
@@ -7683,7 +7831,10 @@ impl BodyChecker<'_> {
         if let Some(recv) = receiver {
             let recv_ty = self.check_expr_inner(recv, None, true);
             if let Some(&Resolution::Package(pkg)) = self.sema.get_resolution(recv) {
-                let arg_tys: Vec<Type> = args.iter().map(|&a| self.check_expr(a, None)).collect();
+                let arg_tys: Vec<Type> = args
+                    .iter()
+                    .map(|&a| self.check_expr(a, Some(&Type::Error)))
+                    .collect();
                 let arg_str = format_type_list(&arg_tys);
                 self.diagnostics.push(
                     Diagnostic::error(DiagnosticCode::UNRESOLVED, name_span, "cannot find symbol")
@@ -7693,15 +7844,15 @@ impl BodyChecker<'_> {
                 );
                 return Type::Error;
             }
-            if recv_ty.is_error() {
+            if recv_ty.contains_error() {
                 for &a in args {
-                    let _ = self.check_expr(a, None);
+                    let _ = self.check_expr(a, Some(&Type::Error));
                 }
                 return Type::Error;
             }
             if matches!(recv_ty, Type::Primitive(_) | Type::Void | Type::Null) {
                 for &a in args {
-                    let _ = self.check_expr(a, None);
+                    let _ = self.check_expr(a, Some(&Type::Error));
                 }
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -7748,7 +7899,9 @@ impl BodyChecker<'_> {
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| ClassType::simple("java/lang/Object"));
-                self.resolve_call_ext(
+                let prev_static = self.static_call_recv;
+                self.static_call_recv = is_static_recv;
+                let res = self.resolve_call_ext(
                     &owner_ct,
                     name,
                     &resolved_targs,
@@ -7757,7 +7910,9 @@ impl BodyChecker<'_> {
                     name_span,
                     false,
                     is_super_recv,
-                )
+                );
+                self.static_call_recv = prev_static;
+                res
             } else {
                 // Intersection type / multi-bound TypeVar: filter accessibility per bound BEFORE
                 // merging abstract methods across bounds so inaccessible methods never shadow or
@@ -7782,11 +7937,17 @@ impl BodyChecker<'_> {
                     },
                 );
                 if combined.is_empty() {
-                    let arg_tys: Vec<Type> =
-                        args.iter().map(|&a| self.check_expr(a, None)).collect();
+                    let arg_tys: Vec<Type> = args
+                        .iter()
+                        .map(|&a| self.check_expr(a, Some(&Type::Error)))
+                        .collect();
                     let arg_str = format_type_list(&arg_tys);
-                    let (help, sugg) =
-                        self.suggest_unresolved_method_info_for_owners(&owner_cts, name, name_span);
+                    let (help, sugg) = self.suggest_unresolved_method_info_for_owners(
+                        &owner_cts,
+                        name,
+                        name_span,
+                        is_static_recv,
+                    );
                     let mut diag = Diagnostic::error(
                         DiagnosticCode::UNRESOLVED,
                         name_span,
@@ -8161,13 +8322,51 @@ impl BodyChecker<'_> {
             }
         }
 
-        let arg_tys: Vec<Type> = args.iter().map(|&a| self.check_expr(a, None)).collect();
-        let arg_str = format_type_list(&arg_tys);
-        let (help, sugg) = self.suggest_unresolved_unqualified_method_info(name, name_span);
-        let mut diag =
-            Diagnostic::error(DiagnosticCode::UNRESOLVED, name_span, "cannot find symbol")
-                .with_detail(format!("symbol:   method {name}({arg_str})"))
-                .with_help(help);
+        let arg_tys: Vec<Type> = args
+            .iter()
+            .map(|&a| self.check_expr(a, Some(&Type::Error)))
+            .collect();
+        if self.class_has_error_supertype(&self.current_class) {
+            return Type::Error;
+        }
+        let arg_display: Vec<String> = args
+            .iter()
+            .zip(arg_tys.iter())
+            .map(|(&a, t)| {
+                if t.contains_error() {
+                    match self.arena.expr(a).kind {
+                        ExprKind::Lambda(_) => "<lambda>".to_string(),
+                        ExprKind::MethodRef(_) => "<method reference>".to_string(),
+                        _ => "Object".to_string(),
+                    }
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect();
+        let arg_str = arg_display.join(", ");
+        let (help, sugg) = self.suggest_unresolved_unqualified_method_info(
+            name,
+            name_span,
+            expr.span,
+            args.is_empty(),
+            self.stmt_expr_id == Some(expr.id),
+        );
+        let mut diag = Diagnostic::error(
+            DiagnosticCode::UNRESOLVED_METHOD,
+            name_span,
+            "cannot find symbol",
+        )
+        .with_detail_info(crate::diagnostic::DiagnosticDetail::UnresolvedMethod {
+            name: name.to_string(),
+            arg_types: arg_display,
+            receiver_type: None,
+            expected_return: expected
+                .filter(|t| !t.contains_error())
+                .map(ToString::to_string),
+        })
+        .with_detail(format!("symbol:   method {name}({arg_str})"))
+        .with_help(help);
         if let Some(s) = sugg {
             diag = diag.with_suggestion(s);
         }
@@ -8212,7 +8411,7 @@ impl BodyChecker<'_> {
     ) -> Option<(Resolution, Type)> {
         if name == "<error>" {
             for &a in args {
-                let _ = self.check_expr(a, None);
+                let _ = self.check_expr(a, Some(&Type::Error));
             }
             return None;
         }
@@ -8250,7 +8449,10 @@ impl BodyChecker<'_> {
             candidates = accessible;
         }
         if candidates.is_empty() {
-            let arg_tys: Vec<Type> = args.iter().map(|&a| self.check_expr(a, None)).collect();
+            let arg_tys: Vec<Type> = args
+                .iter()
+                .map(|&a| self.check_expr(a, Some(&Type::Error)))
+                .collect();
             let arg_str = format_type_list(&arg_tys);
             if let Some(inacc) = inaccessible
                 .iter()
@@ -8274,6 +8476,7 @@ impl BodyChecker<'_> {
                     std::slice::from_ref(owner),
                     name,
                     span,
+                    self.static_call_recv,
                 );
                 let mut diag =
                     Diagnostic::error(DiagnosticCode::UNRESOLVED, span, "cannot find symbol")
@@ -9785,17 +9988,26 @@ impl BodyChecker<'_> {
         // Fallback: check any unchecked poly arguments with `Type::Error` expected so they don't
         // emit redundant "lambda expression not expected here" cascades on overload failure.
         let mut final_arg_types: Vec<Type> = Vec::with_capacity(args.len());
+        let mut poly_arg_had_error = false;
         for (i, arg_opt) in initial_arg_types.iter().enumerate() {
             if let Some(ty) = arg_opt {
                 final_arg_types.push(ty.clone());
             } else if let Some(&arg_expr) = args.get(i) {
+                let diag_before = self.diagnostics.error_count();
                 final_arg_types.push(self.check_expr(arg_expr, Some(&Type::Error)));
+                if self.diagnostics.error_count() > diag_before {
+                    poly_arg_had_error = true;
+                }
             }
         }
-        // Suppress cascading overload diagnostics when an argument already failed type checking.
+        // Suppress cascading overload diagnostics when an argument or explicit type argument
+        // already failed type checking (only counting poly args that actually emitted an error,
+        // since `check_expr(..., Some(&Type::Error))` returns `Type::Error` even for valid lambdas).
         if initial_arg_types
             .iter()
-            .any(|o| o.as_ref().is_some_and(Type::is_error))
+            .any(|o| o.as_ref().is_some_and(Type::contains_error))
+            || poly_arg_had_error
+            || explicit_targs.iter().any(Type::contains_error)
         {
             return None;
         }
@@ -9832,11 +10044,20 @@ impl BodyChecker<'_> {
         } else {
             format!("no suitable method found for {display_name}({arg_types_str})")
         };
-        let mut diag = Diagnostic::error(DiagnosticCode::OVERLOAD, span, msg).with_help(help);
+        let mut diag =
+            Diagnostic::error(DiagnosticCode::NO_SUITABLE_METHOD, span, msg).with_help(help);
+        let mut cand_infos = Vec::new();
         let single_candidate = candidates.len() == 1;
         for cand in candidates.iter().take(4) {
             let (reason, offending_arg) =
                 self.explain_overload_candidate(cand, explicit_targs, args, &final_arg_types);
+            cand_infos.push(crate::diagnostic::OverloadCandidateInfo {
+                signature: format_candidate_sig(cand),
+                reason: reason.clone(),
+                arg_index: None,
+                expected_type: None,
+                provided_type: None,
+            });
             diag = diag.with_note(reason);
             if single_candidate {
                 if let Some((arg_span, arg_msg)) = offending_arg
@@ -9853,6 +10074,11 @@ impl BodyChecker<'_> {
                 }
             }
         }
+        diag = diag.with_detail_info(crate::diagnostic::DiagnosticDetail::OverloadMismatch {
+            name: display_name.to_string(),
+            arg_types: final_arg_types.iter().map(ToString::to_string).collect(),
+            candidates: cand_infos,
+        });
         if candidates.len() > 4 {
             let rem = candidates.len() - 4;
             diag = diag.with_note(format!(
@@ -10933,7 +11159,7 @@ impl BodyChecker<'_> {
         };
         if target_ty.is_error() {
             for &a in args {
-                let _ = self.check_expr(a, None);
+                let _ = self.check_expr(a, Some(&Type::Error));
             }
             return Type::Error;
         }
@@ -12157,12 +12383,16 @@ impl BodyChecker<'_> {
                 {
                     self.diagnostics.push(
                         Diagnostic::error(
-                            DiagnosticCode::EXCEPTION,
+                            DiagnosticCode::UNHANDLED_EXCEPTION,
                             expr.span,
                             format!(
                                 "unreported exception {ex}; must be caught or declared to be thrown"
                             ),
                         )
+                        .with_detail_info(crate::diagnostic::DiagnosticDetail::UnhandledException {
+                            exception: ex.to_string(),
+                            in_lambda: true,
+                        })
                         .with_help(format!(
                             "wrap the call in a lambda with a `try`/`catch ({ex} e)` block, or use a functional interface whose method declares `throws {ex}`"
                         )),
@@ -12249,6 +12479,7 @@ impl BodyChecker<'_> {
                     std::slice::from_ref(&owner_ct),
                     name,
                     name_span,
+                    false,
                 )
             } else {
                 (
@@ -12340,7 +12571,7 @@ impl BodyChecker<'_> {
         }
 
         let inner_ty = self.check_expr(inner, None);
-        if inner_ty.is_error() {
+        if inner_ty.contains_error() {
             return Type::Error;
         }
         let prim = self.operand_primitive(&inner_ty);
@@ -12443,7 +12674,7 @@ impl BodyChecker<'_> {
             self.check_expr(right, None)
         };
 
-        if lt.is_error() || rt.is_error() {
+        if lt.contains_error() || rt.contains_error() {
             return Type::Error;
         }
 
@@ -13059,7 +13290,7 @@ impl BodyChecker<'_> {
     }
 
     fn check_assignable(&mut self, target: &Type, source: &Type, value_expr_id: ExprId) {
-        if target.is_error() || source.is_error() {
+        if target.contains_error() || source.contains_error() {
             return;
         }
         if self.assignment_conversion(target, source) {
@@ -13076,26 +13307,56 @@ impl BodyChecker<'_> {
             return;
         }
         let value_expr = self.arena.expr(value_expr_id);
-        self.diagnostics.push(
-            Diagnostic::error(
-                DiagnosticCode::TYPE_MISMATCH,
-                value_expr.span,
-                format!("incompatible types: {source} cannot be converted to {target}"),
-            )
-            .with_help(incompatible_types_help(target, source, true)),
+        let target_str = target.to_string();
+        let source_str = source.to_string();
+        let mut diag = Diagnostic::error(
+            DiagnosticCode::INCOMPATIBLE_TYPES,
+            value_expr.span,
+            format!("incompatible types: {source_str} cannot be converted to {target_str}"),
+        )
+        .with_detail_info(crate::diagnostic::DiagnosticDetail::IncompatibleTypes {
+            expected: target_str,
+            found: source_str,
+            expr_span: value_expr.span,
+        })
+        .with_help(incompatible_types_help(target, source, true));
+        let needs_cast_parens = matches!(
+            value_expr.kind,
+            ExprKind::Binary { .. }
+                | ExprKind::Conditional { .. }
+                | ExprKind::Assign { .. }
+                | ExprKind::InstanceOf(_)
+                | ExprKind::Lambda(_)
+                | ExprKind::Switch(_)
         );
+        if let Some(sugg) = incompatible_types_suggestion(
+            self.table,
+            target,
+            source,
+            value_expr.span,
+            needs_cast_parens,
+        ) {
+            diag = diag.with_suggestion(sugg);
+        }
+        self.diagnostics.push(diag);
     }
 
     fn check_boolean(&mut self, ty: &Type, span: Span) {
-        if ty.is_error() || self.operand_primitive(ty) == Some(PrimitiveKind::Boolean) {
+        if ty.contains_error() || self.operand_primitive(ty) == Some(PrimitiveKind::Boolean) {
             return;
         }
+        let ty_str = ty.to_string();
         self.diagnostics.push(
             Diagnostic::error(
-                DiagnosticCode::TYPE_MISMATCH,
+                DiagnosticCode::INCOMPATIBLE_TYPES,
                 span,
-                format!("incompatible types: {ty} cannot be converted to boolean"),
+                format!("incompatible types: {ty_str} cannot be converted to boolean"),
             )
+            .with_detail_info(crate::diagnostic::DiagnosticDetail::IncompatibleTypes {
+                expected: "boolean".to_string(),
+                found: ty_str,
+                expr_span: span,
+            })
             .with_help(
                 "conditions must evaluate to `boolean`; compare values explicitly (e.g., `x != 0` or `obj != null`)",
             ),
@@ -13165,11 +13426,11 @@ impl BodyChecker<'_> {
         out
     }
 
-    fn suggest_unresolved_ident_info(
-        &self,
-        name: &str,
-        span: Span,
-    ) -> (String, Option<Suggestion>) {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Collects local, field, static-import, type-import, and method-call-parens suggestions in priority order"
+    )]
+    fn suggest_unresolved_ident_infos(&self, name: &str, span: Span) -> (String, Vec<Suggestion>) {
         let mut candidates: Vec<&str> = Vec::new();
         candidates.extend(
             self.locals
@@ -13195,6 +13456,7 @@ impl BodyChecker<'_> {
             for f in &cls.fields {
                 let fn_str = f.name.as_str();
                 if !fn_str.contains('$')
+                    && (!self.in_static_context || f.is_static())
                     && self.is_member_accessible(&f.owner, f.access_flags, false)
                 {
                     candidates.push(fn_str);
@@ -13207,67 +13469,69 @@ impl BodyChecker<'_> {
             }
         }
         if let Some(suggestion) = suggest_similar_name(name, candidates.iter().copied()) {
-            let sugg = (!span.file.is_synthetic()).then(|| Suggestion {
-                span,
-                replacement: suggestion.to_string(),
-                message: format!("rename to `{suggestion}`"),
-                applicability: Applicability::MaybeIncorrect,
-            });
-            return (format!("did you mean `{suggestion}`?"), sugg);
-        }
-        if let Some(fqn) = suggest_common_jdk_import(name) {
-            return (
-                format!("consider importing `{fqn}`: `import {fqn};`"),
-                crate::sema::enter::make_import_suggestion(self.file_id, self.table, fqn),
-            );
-        }
-        // Check workspace classes in other packages when identifier looks like a type name.
-        if name.chars().next().is_some_and(char::is_uppercase) {
-            let cur_pkg = self
-                .table
-                .import_scopes
-                .get(&self.file_id)
-                .map_or("", |s| s.package.as_str());
-            let mut ws_match: Option<String> = None;
-            for cls in self.table.source_classes_iter() {
-                if cls.enclosing_class.is_none()
-                    && cls.simple_name == name
-                    && !cls.package.is_empty()
-                    && cls.package.as_str() != cur_pkg
-                    && self.table.visible_type(
-                        self.file_id,
-                        cls.internal_name.as_str(),
-                        &self.current_class,
+            let suggs = (!span.file.is_synthetic())
+                .then(|| {
+                    Suggestion::new(
+                        span,
+                        suggestion,
+                        format!("rename to `{suggestion}`"),
+                        Applicability::MaybeIncorrect,
                     )
+                })
+                .into_iter()
+                .collect();
+            return (format!("did you mean `{suggestion}`?"), suggs);
+        }
+        if name.chars().next().is_some_and(char::is_uppercase) {
+            let (help, suggs) = crate::sema::enter::suggest_unresolved_type_infos(
+                &[name],
+                span,
+                &self.current_class,
+                self.file_id,
+                self.table,
+            );
+            if !suggs.is_empty() {
+                return (help, suggs);
+            }
+        }
+        let mut has_any_method = false;
+        let mut has_zero_arg_method = false;
+        for cls in &owner_classes {
+            for m in &cls.methods {
+                if !m.is_constructor()
+                    && !m.is_bridge_or_synthetic()
+                    && m.name.as_str() == name
+                    && (!self.in_static_context || m.is_static())
+                    && self.is_member_accessible(&m.owner, m.access_flags, false)
                 {
-                    let fqn = cls.internal_name.replace('/', ".");
-                    if ws_match.as_ref().is_none_or(|prev| fqn < *prev) {
-                        ws_match = Some(fqn);
+                    has_any_method = true;
+                    if m.params.is_empty() || (m.is_varargs() && m.params.len() == 1) {
+                        has_zero_arg_method = true;
                     }
                 }
             }
-            if let Some(fqn) = ws_match {
-                let sugg =
-                    crate::sema::enter::make_import_suggestion(self.file_id, self.table, &fqn);
-                return (format!("consider importing `{fqn}`: `import {fqn};`"), sugg);
-            }
         }
-        for cls in &owner_classes {
-            if cls.methods.iter().any(|m| {
-                !m.is_constructor()
-                    && !m.is_bridge_or_synthetic()
-                    && m.name.as_str() == name
-                    && self.is_member_accessible(&m.owner, m.access_flags, false)
-            }) {
-                return (
-                    format!("there is a method named `{name}(...)` in scope; did you forget `()`?"),
-                    None,
-                );
-            }
+        if has_any_method {
+            let suggs = (has_zero_arg_method && !span.file.is_synthetic())
+                .then(|| {
+                    let end = Span::new(span.file, TextRange::new(span.range.end, span.range.end));
+                    Suggestion::new(
+                        end,
+                        "()",
+                        format!("add `()` to call `{name}()`"),
+                        Applicability::MaybeIncorrect,
+                    )
+                })
+                .into_iter()
+                .collect();
+            return (
+                format!("there is a method named `{name}(...)` in scope; did you forget `()`?"),
+                suggs,
+            );
         }
         (
             format!("declare `{name}` as a local variable, parameter, or field before using it"),
-            None,
+            Vec::new(),
         )
     }
 
@@ -13292,25 +13556,45 @@ impl BodyChecker<'_> {
             }
         }
         if let Some(suggestion) = suggest_similar_name(name, candidates.iter().copied()) {
-            let sugg = (!span.file.is_synthetic()).then(|| Suggestion {
-                span,
-                replacement: suggestion.to_string(),
-                message: format!("rename to `{suggestion}`"),
-                applicability: Applicability::MaybeIncorrect,
+            let sugg = (!span.file.is_synthetic()).then(|| {
+                Suggestion::new(
+                    span,
+                    suggestion,
+                    format!("rename to `{suggestion}`"),
+                    Applicability::MaybeIncorrect,
+                )
             });
             return (format!("did you mean `{suggestion}`?"), sugg);
         }
-        let has_matching_method = self.table.collect_methods(owner_ct, name).iter().any(|c| {
-            (!static_only || c.symbol.is_static())
-                && self.is_member_accessible(&c.symbol.owner, c.symbol.access_flags, false)
+        let matching_methods: Vec<_> = self
+            .table
+            .collect_methods(owner_ct, name)
+            .into_iter()
+            .filter(|c| {
+                (!static_only || c.symbol.is_static())
+                    && self.is_member_accessible(&c.symbol.owner, c.symbol.access_flags, false)
+            })
+            .collect();
+        let has_matching_method = !matching_methods.is_empty();
+        let has_zero_arg_method = matching_methods.iter().any(|c| {
+            c.subst_params.is_empty() || (c.symbol.is_varargs() && c.subst_params.len() == 1)
         });
         let owner_disp = owner_ct.internal_name.replace(['/', '$'], ".");
         if has_matching_method {
+            let sugg = (has_zero_arg_method && !span.file.is_synthetic()).then(|| {
+                let end = Span::new(span.file, TextRange::new(span.range.end, span.range.end));
+                Suggestion::new(
+                    end,
+                    "()",
+                    format!("add `()` to call `{name}()`"),
+                    Applicability::MaybeIncorrect,
+                )
+            });
             return (
                 format!(
                     "there is a method named `{name}(...)` on `{owner_disp}`; did you forget `()`?"
                 ),
-                None,
+                sugg,
             );
         }
         (
@@ -13324,6 +13608,7 @@ impl BodyChecker<'_> {
         owners: &[ClassType],
         name: &str,
         span: Span,
+        static_only: bool,
     ) -> (String, Option<Suggestion>) {
         let mut classes = Vec::new();
         for owner_ct in owners {
@@ -13337,6 +13622,7 @@ impl BodyChecker<'_> {
                 if !m.is_constructor()
                     && !m.is_bridge_or_synthetic()
                     && !mn.contains('$')
+                    && (!static_only || m.is_static())
                     && self.is_member_accessible(&m.owner, m.access_flags, false)
                 {
                     candidates.push(mn);
@@ -13345,6 +13631,7 @@ impl BodyChecker<'_> {
             if !has_field
                 && cls.fields.iter().any(|f| {
                     f.name.as_str() == name
+                        && (!static_only || f.is_static())
                         && self.is_member_accessible(&f.owner, f.access_flags, false)
                 })
             {
@@ -13352,11 +13639,13 @@ impl BodyChecker<'_> {
             }
         }
         if let Some(suggestion) = suggest_similar_name(name, candidates.iter().copied()) {
-            let sugg = (!span.file.is_synthetic()).then(|| Suggestion {
-                span,
-                replacement: suggestion.to_string(),
-                message: format!("rename to `{suggestion}`"),
-                applicability: Applicability::MaybeIncorrect,
+            let sugg = (!span.file.is_synthetic()).then(|| {
+                Suggestion::new(
+                    span,
+                    suggestion,
+                    format!("rename to `{suggestion}`"),
+                    Applicability::MaybeIncorrect,
+                )
             });
             return (format!("did you mean `{suggestion}(...)`?"), sugg);
         }
@@ -13376,6 +13665,9 @@ impl BodyChecker<'_> {
         &self,
         name: &str,
         span: Span,
+        call_span: Span,
+        args_empty: bool,
+        is_stmt_expr: bool,
     ) -> (String, Option<Suggestion>) {
         let mut classes = Vec::new();
         let mut cur = Symbol::lookup(&self.current_class);
@@ -13405,6 +13697,7 @@ impl BodyChecker<'_> {
                 if !m.is_constructor()
                     && !m.is_bridge_or_synthetic()
                     && !mn.contains('$')
+                    && (!self.in_static_context || m.is_static())
                     && self.is_member_accessible(&m.owner, m.access_flags, false)
                 {
                     candidates.push(mn);
@@ -13413,6 +13706,7 @@ impl BodyChecker<'_> {
             if !has_field
                 && cls.fields.iter().any(|f| {
                     f.name.as_str() == name
+                        && (!self.in_static_context || f.is_static())
                         && self.is_member_accessible(&f.owner, f.access_flags, false)
                 })
             {
@@ -13425,20 +13719,38 @@ impl BodyChecker<'_> {
             }
         }
         if let Some(suggestion) = suggest_similar_name(name, candidates.iter().copied()) {
-            let sugg = (!span.file.is_synthetic()).then(|| Suggestion {
-                span,
-                replacement: suggestion.to_string(),
-                message: format!("rename to `{suggestion}`"),
-                applicability: Applicability::MaybeIncorrect,
+            let sugg = (!span.file.is_synthetic()).then(|| {
+                Suggestion::new(
+                    span,
+                    suggestion,
+                    format!("rename to `{suggestion}`"),
+                    Applicability::MaybeIncorrect,
+                )
             });
             return (format!("did you mean `{suggestion}(...)`?"), sugg);
         }
         if self.lookup_local(name).is_some() || has_field {
+            let sugg = (args_empty
+                && !is_stmt_expr
+                && !span.file.is_synthetic()
+                && call_span.file == span.file
+                && call_span.range.end > span.range.end)
+                .then(|| {
+                    Suggestion::new(
+                        Span::new(
+                            span.file,
+                            TextRange::new(span.range.end, call_span.range.end),
+                        ),
+                        "",
+                        format!("remove `()` to access `{name}`"),
+                        Applicability::MachineApplicable,
+                    )
+                });
             return (
                 format!(
                     "`{name}` is a variable/field, not a method; remove `()` to access its value"
                 ),
-                None,
+                sugg,
             );
         }
         (
@@ -13477,10 +13789,6 @@ impl BodyChecker<'_> {
                 if !unguarded_keys
                     .contains(&SwitchCaseKey::Enum(cls.internal_name, Symbol::intern(c)))
                 {
-                    if missing.len() >= 6 {
-                        missing.push("...".to_string());
-                        break;
-                    }
                     missing.push(c.clone());
                 }
             }
@@ -13490,6 +13798,7 @@ impl BodyChecker<'_> {
         if is_abstract_or_iface && !cls.permitted_subclasses.is_empty() {
             let subs = cls.permitted_subclasses.clone();
             let mut covered = AHashSet::new();
+            let use_unnamed = self.version.supports_unnamed_variables();
             for sub_name in &subs {
                 if let PermittedSubtype::Instantiated(sub_inst_ty) =
                     self.instantiate_permitted_subtype(ct, sel_ty, sub_name)
@@ -13501,19 +13810,66 @@ impl BodyChecker<'_> {
                         &mut covered,
                     )
                 {
-                    if missing.len() >= 6 {
-                        missing.push("...".to_string());
-                        break;
-                    }
-                    let short = sub_name
-                        .rsplit(['/', '$'])
-                        .next()
-                        .unwrap_or(sub_name.as_str());
-                    missing.push(format!("{short} _"));
+                    let type_disp =
+                        self.format_switch_subtype_name(sub_name.as_str(), &sub_inst_ty);
+                    let binding = if use_unnamed {
+                        "_".to_string()
+                    } else {
+                        format!("v{}", missing.len())
+                    };
+                    missing.push(format!("{type_disp} {binding}"));
                 }
             }
         }
         missing
+    }
+
+    fn format_switch_subtype_name(&self, internal: &str, inst_ty: &Type) -> String {
+        let cur_pkg = self
+            .table
+            .import_scopes
+            .get(&self.file_id)
+            .map_or("", |s| s.package.as_str());
+        let sc = self.table.import_scopes.get(&self.file_id);
+        let base = if let Some((pkg, rest)) = internal.rsplit_once('/') {
+            let dotted_rest = rest.replace('$', ".");
+            let simple = rest.rsplit('$').next().unwrap_or(rest);
+            let same_enclosing = internal
+                .rsplit_once('$')
+                .is_some_and(|(enc, _)| enc == self.current_class);
+            let single_imported = sc
+                .and_then(|s| s.single_types.get(simple))
+                .is_some_and(|target| target == internal);
+            let top_name = rest.split('$').next().unwrap_or(rest);
+            let top_imported = sc
+                .and_then(|s| s.single_types.get(top_name))
+                .is_some_and(|target| *target == format!("{pkg}/{top_name}"));
+            if same_enclosing || single_imported {
+                simple.to_string()
+            } else if pkg == cur_pkg || top_imported || pkg == "java/lang" {
+                dotted_rest
+            } else {
+                format!("{}.{dotted_rest}", pkg.replace('/', "."))
+            }
+        } else {
+            let simple = internal.rsplit('$').next().unwrap_or(internal);
+            let same_enclosing = internal
+                .rsplit_once('$')
+                .is_some_and(|(enc, _)| enc == self.current_class);
+            if same_enclosing {
+                simple.to_string()
+            } else {
+                internal.replace('$', ".")
+            }
+        };
+        if let Type::Class(ct) = inst_ty
+            && !ct.args.is_empty()
+        {
+            let wildcards = vec!["?"; ct.args.len()].join(", ");
+            format!("{base}<{wildcards}>")
+        } else {
+            base
+        }
     }
 
     fn infer_candidate_for_diagnostic(
@@ -13818,6 +14174,119 @@ fn incompatible_types_help(target: &Type, source: &Type, allow_cast_hint: bool) 
             "`{source}` and `{target_str}` are unrelated types and cannot be cast to one another"
         )
     }
+}
+
+fn make_cast_suggestion(
+    start_ins: Span,
+    end_ins: Span,
+    target_disp: &str,
+    needs_cast_parens: bool,
+) -> Option<Suggestion> {
+    if needs_cast_parens {
+        Suggestion::multi(
+            vec![
+                crate::diagnostic::SuggestionEdit::new(start_ins, format!("({target_disp}) (")),
+                crate::diagnostic::SuggestionEdit::new(end_ins, ")"),
+            ],
+            format!("cast expression to `{target_disp}`"),
+            Applicability::MaybeIncorrect,
+        )
+    } else {
+        Some(Suggestion::new(
+            start_ins,
+            format!("({target_disp}) "),
+            format!("cast expression to `{target_disp}`"),
+            Applicability::MaybeIncorrect,
+        ))
+    }
+}
+
+fn incompatible_types_suggestion(
+    table: &SymbolTable,
+    target: &Type,
+    source: &Type,
+    expr_span: Span,
+    needs_cast_parens: bool,
+) -> Option<Suggestion> {
+    if expr_span.file.is_synthetic() || expr_span.range.is_empty() {
+        return None;
+    }
+    let start_ins = Span::new(
+        expr_span.file,
+        TextRange::new(expr_span.range.start, expr_span.range.start),
+    );
+    let end_ins = Span::new(
+        expr_span.file,
+        TextRange::new(expr_span.range.end, expr_span.range.end),
+    );
+    let target_str = target.to_string();
+    if source.is_string() {
+        let parser_fn = match target_str.as_str() {
+            "int" | "java.lang.Integer" => Some("Integer.parseInt"),
+            "long" | "java.lang.Long" => Some("Long.parseLong"),
+            "double" | "java.lang.Double" => Some("Double.parseDouble"),
+            "float" | "java.lang.Float" => Some("Float.parseFloat"),
+            "short" | "java.lang.Short" => Some("Short.parseShort"),
+            "byte" | "java.lang.Byte" => Some("Byte.parseByte"),
+            "boolean" | "java.lang.Boolean" => Some("Boolean.parseBoolean"),
+            _ => None,
+        };
+        if let Some(call) = parser_fn {
+            return Suggestion::multi(
+                vec![
+                    crate::diagnostic::SuggestionEdit::new(start_ins, format!("{call}(")),
+                    crate::diagnostic::SuggestionEdit::new(end_ins, ")"),
+                ],
+                format!("parse string with `{call}(...)`"),
+                Applicability::MaybeIncorrect,
+            );
+        }
+    }
+    if target.is_string() && *source != Type::Null && *source != Type::Void {
+        return Suggestion::multi(
+            vec![
+                crate::diagnostic::SuggestionEdit::new(start_ins, "String.valueOf("),
+                crate::diagnostic::SuggestionEdit::new(end_ins, ")"),
+            ],
+            "convert to `String` with `String.valueOf(...)`",
+            Applicability::MaybeIncorrect,
+        );
+    }
+    if matches!(target, Type::Primitive(_))
+        && target.is_numeric()
+        && (source.is_numeric()
+            || source
+                .unboxed()
+                .is_some_and(|p| Type::Primitive(p).is_numeric()))
+    {
+        return make_cast_suggestion(start_ins, end_ins, &target_str, needs_cast_parens);
+    }
+    if target.is_reference()
+        && source.is_reference()
+        && *source != Type::Null
+        && is_castable(table, target, source)
+    {
+        let short_target = short_type_display(target);
+        if short_target.contains("capture#")
+            || short_target.contains("<error>")
+            || short_target.contains("<null>")
+            || short_target.contains(" & ")
+        {
+            return None;
+        }
+        return make_cast_suggestion(start_ins, end_ins, &short_target, needs_cast_parens);
+    }
+    None
+}
+
+fn short_type_display(ty: &Type) -> String {
+    let s = ty.to_string();
+    if let Some(rest) = s.strip_prefix("java.lang.")
+        && !rest.contains('.')
+    {
+        return rest.to_string();
+    }
+    s
 }
 
 fn type_ref_array_depth(mut ty: &TypeRef) -> usize {
@@ -14699,6 +15168,49 @@ fn is_statement_expression(kind: &ExprKind) -> bool {
             }
             | ExprKind::Error
     )
+}
+
+fn expr_contains_error(arena: &AstArena, expr_id: ExprId) -> bool {
+    crate::grow_stack(|| match &arena.expr(expr_id).kind {
+        ExprKind::Error => true,
+        ExprKind::Ident(id) => id.name == "<error>",
+        ExprKind::FieldAccess { receiver, name } => {
+            name.name == "<error>" || expr_contains_error(arena, *receiver)
+        }
+        ExprKind::Paren(inner)
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. } => expr_contains_error(arena, *inner),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Assign {
+            target: left,
+            value: right,
+            ..
+        }
+        | ExprKind::ArrayAccess {
+            array: left,
+            index: right,
+        } => expr_contains_error(arena, *left) || expr_contains_error(arena, *right),
+        ExprKind::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            expr_contains_error(arena, *cond)
+                || expr_contains_error(arena, *then_expr)
+                || expr_contains_error(arena, *else_expr)
+        }
+        ExprKind::MethodCall(call_id) => {
+            let call = arena.method_call(*call_id);
+            call.name.name == "<error>"
+                || call.receiver.is_some_and(|r| expr_contains_error(arena, r))
+                || arena
+                    .expr_list(call.args)
+                    .iter()
+                    .any(|&a| expr_contains_error(arena, a))
+        }
+        ExprKind::InstanceOf(io) => expr_contains_error(arena, io.expr),
+        _ => false,
+    })
 }
 
 fn is_labeled_loop(arena: &AstArena, stmt_id: StmtId) -> bool {

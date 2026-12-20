@@ -1,0 +1,46 @@
+# Clean-room Java SE 8-25 Compiler Conformance: Control Flow, DA/DU & Exceptions (JLS §11, §14, §16).
+version = 2
+suite = "compiler/flow_and_exceptions"
+id_prefix = "JLS.COMP.FLOW."
+inventory = true
+
+[spec]
+jls11_2 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-11.html#jls-11.2"
+jls14_22 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.22"
+jls16 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-16.html"
+
+[[case]]
+id = "JLS.COMP.FLOW.DEFINITE_ASSIGNMENT_JOINS_AND_LOOPS"
+spec = ["jls16"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Definite assignment/unassignment across conditionals, short-circuit boolean expressions, loops, try/finally, and delegating constructors conforms to JLS §16."
+
+[[case]]
+id = "JLS.COMP.FLOW.PRECISE_RETHROW_AND_MULTICATCH"
+spec = ["jls11_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Precise rethrow of effectively-final catch parameters, multi-catch LUB typing, and try-with-resources suppressed exceptions conform to JLS §11.2."
+
+[[case]]
+id = "JLS.COMP.FLOW.REJECT_UNHANDLED_CHECKED_EXCEPTION"
+spec = ["jls11_2"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/UnhandledChecked.java"]
+expect = "Unhandled checked exceptions are rejected at compile time with non-zero exit code matching OpenJDK javac."
+
+[[case]]
+id = "JLS.COMP.FLOW.REJECT_UNREACHABLE_AND_MISSING_RETURN"
+spec = ["jls14_22"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/UnreachableCode.java"]
+expect = "Unreachable statements and missing return paths are rejected at compile time matching OpenJDK javac."

@@ -124,7 +124,45 @@ impl LintOptions {
                 | "varargs"
                 | "preview"
                 | "restricted"
+                | "unused"
+                | "null"
+                | "constant-condition"
+                | "resource-leak"
+                | "ide"
         )
+    }
+
+    /// Return `true` if `category` is an extended IDE inspection category that is opt-in
+    /// (never enabled implicitly by `-Xlint:all` to preserve `OpenJDK` `javac -Xlint:all -Werror`
+    /// compatibility).
+    #[must_use]
+    pub fn is_ide_category(category: &str) -> bool {
+        matches!(
+            category,
+            "unused" | "null" | "constant-condition" | "resource-leak" | "ide"
+        )
+    }
+
+    /// Enable all extended Eclipse ECJ / `IntelliJ` IDE inspections (`unused`, `null`,
+    /// `constant-condition`, `resource-leak`).
+    pub fn enable_ide_inspections(&mut self) {
+        self.none = false;
+        self.disabled.retain(|c| !Self::is_ide_category(c));
+        if !self.enabled.iter().any(|c| c == "ide") {
+            self.enabled.push("ide".to_string());
+        }
+    }
+
+    /// Return `true` if any extended IDE inspection category is active.
+    #[must_use]
+    pub fn any_ide_enabled(&self) -> bool {
+        if self.none {
+            return false;
+        }
+        self.is_enabled("unused")
+            || self.is_enabled("null")
+            || self.is_enabled("constant-condition")
+            || self.is_enabled("resource-leak")
     }
 
     /// Return `true` if a specific lint category is active.
@@ -135,6 +173,14 @@ impl LintOptions {
         }
         if self.disabled.iter().any(|c| c == category) {
             return false;
+        }
+        if Self::is_ide_category(category) {
+            if self.disabled.iter().any(|c| c == "ide")
+                && !self.enabled.iter().any(|c| c == category)
+            {
+                return false;
+            }
+            return self.enabled.iter().any(|c| c == category || c == "ide");
         }
         self.all || self.enabled.iter().any(|c| c == category)
     }

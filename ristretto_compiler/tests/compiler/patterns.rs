@@ -36,7 +36,7 @@ fn patterns(cases: &mut Corpus) {
             "class Probe {int f(Object o){return switch(o){case String s when # -> 2; default -> 0;};}}",
             "s.isEmpty()",
             "s.length()",
-            "J0200 incompatible types: int cannot be converted to boolean",
+            "J0210 incompatible types: required `boolean`, provided `int`",
         ),
         (
             "dominance",

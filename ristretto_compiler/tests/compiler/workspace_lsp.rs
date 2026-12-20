@@ -127,13 +127,15 @@ fn workspace_incremental_diagnostics_exact_rendering_and_recovery() {
     assert_eq!(
         render_diagnostics(&diags, &[sf], ErrorFormat::Annotated, ColorMode::Never),
         indoc! {r#"
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> Main.java:2:13
               |
             2 |     int x = "wrong";
               |             ^^^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            2 |     int x = Integer.parseInt("wrong");
+              |             +++++++++++++++++       +
 
             error: aborting due to 1 previous error
         "#}
@@ -342,13 +344,15 @@ fn workspace_cross_file_edit_breaks_and_restores_dependent_file_exact_diagnostic
             ColorMode::Never
         ),
         indoc! {"
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> App.java:2:13
               |
             2 |     int x = Lib.value();
               |             ^^^^^^^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            2 |     int x = Integer.parseInt(Lib.value());
+              |             +++++++++++++++++           +
 
             error: aborting due to 1 previous error
         "}

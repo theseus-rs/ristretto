@@ -367,7 +367,6 @@ jobs:
         run: |
           cargo test --profile release-tests -p ristretto_vm --test wasm_jit \
             wasmtime_conformance_jit_and_protected_suite -- --exact --nocapture
-
   scorecard:
     name: Publish conformance scorecard and coverage
     if: always()

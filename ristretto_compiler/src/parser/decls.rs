@@ -47,7 +47,15 @@ impl Parser<'_> {
         }
         let name = self.parse_qualified_name();
         let open_span = self.current_span();
-        let _ = self.expect(TokenKind::LBrace);
+        if !self.expect(TokenKind::LBrace) {
+            return ModuleDecl {
+                annotations,
+                is_open,
+                name,
+                directives: Vec::new(),
+                span: start.merge(self.prev_span()),
+            };
+        }
         let mut directives = Vec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let d_start = self.current_span();
@@ -283,8 +291,18 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        self.recover_class_body_open();
         let open_span = self.current_span();
-        let _ = self.expect(TokenKind::LBrace);
+        if !self.expect(TokenKind::LBrace) {
+            return EnumDecl {
+                modifiers,
+                name,
+                implements,
+                constants: Vec::new(),
+                members: Vec::new(),
+                span: start.merge(self.prev_span()),
+            };
+        }
         let mut constants = Vec::new();
         while !self.at(TokenKind::Semi) && !self.at(TokenKind::RBrace) && !self.at_eof() {
             let c_start = self.current_span();
@@ -326,7 +344,7 @@ impl Parser<'_> {
                         "class member expected",
                         "declare a field, method, constructor, initializer block, or nested type",
                     );
-                    let _ = self.bump();
+                    self.sync_to_next_member();
                     members.push(MemberDecl::Error(s));
                 }
             }
@@ -376,68 +394,70 @@ impl Parser<'_> {
         let name = self.parse_type_ident();
         let type_params = self.parse_type_parameters();
         let open_paren = self.current_span();
-        let _ = self.expect(TokenKind::LParen);
         let mut components = Vec::new();
-        if !self.at(TokenKind::RParen) {
-            loop {
-                if self.at_eof() || self.at(TokenKind::RParen) {
+        if self.expect(TokenKind::LParen) {
+            if !self.at(TokenKind::RParen) {
+                loop {
+                    if self.at_eof() || self.at(TokenKind::RParen) {
+                        self.error_here_with_help(
+                            "record component expected",
+                            "provide a component after the comma",
+                        );
+                        break;
+                    }
+                    let c_start = self.current_span();
+                    let mut annotations = self.parse_annotations();
+                    let ty = self.parse_reference_type();
+                    let ellipsis_annotations = self.parse_annotations();
+                    let is_varargs = self.eat(TokenKind::Ellipsis);
+                    if !ellipsis_annotations.is_empty() && !is_varargs {
+                        self.error_here_with_help(
+                            "'...' expected",
+                            "place the annotation before the component type",
+                        );
+                    }
+                    annotations.extend(ellipsis_annotations);
+                    let c_name = self.parse_ident();
+                    let (extra, annotated) = self.declarator_dims(&ty, is_varargs);
+                    self.check_varargs(is_varargs, extra);
+                    let ty = annotated.unwrap_or_else(|| {
+                        ty.wrap_array_dims(extra, c_start.merge(self.prev_span()))
+                    });
+                    components.push(RecordComponent {
+                        annotations,
+                        ty,
+                        is_varargs,
+                        name: c_name,
+                        span: c_start.merge(self.prev_span()),
+                    });
+                    if self.eat(TokenKind::Comma) {
+                        continue;
+                    }
+                    if self.at(TokenKind::RParen) || self.at_eof() {
+                        break;
+                    }
                     self.error_here_with_help(
-                        "record component expected",
-                        "provide a component after the comma",
+                        "',' or ')' expected",
+                        "separate record components with `,` or close the component list with `)`",
                     );
-                    break;
-                }
-                let c_start = self.current_span();
-                let mut annotations = self.parse_annotations();
-                let ty = self.parse_reference_type();
-                let ellipsis_annotations = self.parse_annotations();
-                let is_varargs = self.eat(TokenKind::Ellipsis);
-                if !ellipsis_annotations.is_empty() && !is_varargs {
-                    self.error_here_with_help(
-                        "'...' expected",
-                        "place the annotation before the component type",
-                    );
-                }
-                annotations.extend(ellipsis_annotations);
-                let c_name = self.parse_ident();
-                let (extra, annotated) = self.declarator_dims(&ty, is_varargs);
-                self.check_varargs(is_varargs, extra);
-                let ty = annotated
-                    .unwrap_or_else(|| ty.wrap_array_dims(extra, c_start.merge(self.prev_span())));
-                components.push(RecordComponent {
-                    annotations,
-                    ty,
-                    is_varargs,
-                    name: c_name,
-                    span: c_start.merge(self.prev_span()),
-                });
-                if self.eat(TokenKind::Comma) {
-                    continue;
-                }
-                if self.at(TokenKind::RParen) || self.at_eof() {
-                    break;
-                }
-                self.error_here_with_help(
-                    "',' or ')' expected",
-                    "separate record components with `,` or close the component list with `)`",
-                );
-                while !matches!(
-                    self.current(),
-                    TokenKind::Comma
-                        | TokenKind::RParen
-                        | TokenKind::LBrace
-                        | TokenKind::RBrace
-                        | TokenKind::Semi
-                        | TokenKind::Eof
-                ) {
-                    let _ = self.bump();
-                }
-                if !self.eat(TokenKind::Comma) {
-                    break;
+                    while !matches!(
+                        self.current(),
+                        TokenKind::Comma
+                            | TokenKind::RParen
+                            | TokenKind::LBrace
+                            | TokenKind::RBrace
+                            | TokenKind::Semi
+                            | TokenKind::Eof
+                    ) {
+                        let _ = self.bump();
+                    }
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
                 }
             }
+            let _ = self.expect_closing(TokenKind::RParen, open_paren);
         }
-        let _ = self.expect_closing(TokenKind::RParen, open_paren);
         let implements = if self.eat(TokenKind::KwImplements) {
             self.parse_type_list()
         } else {
@@ -482,14 +502,9 @@ impl Parser<'_> {
         body_kind: BodyKind,
     ) -> Vec<MemberDecl> {
         let mut members = Vec::new();
-        // Recover from a bad type in the header (e.g. `extends 123 {}`)
-        // without misreading the class body as a top-level initializer.
-        if self.last_error_pos == self.pos
-            && !self.at(TokenKind::LBrace)
-            && self.peek_kind(1) == TokenKind::LBrace
-        {
-            let _ = self.bump();
-        }
+        // Recover from bad tokens in the header (e.g. `extends 123, 456 {}`)
+        // without dumping the class body into top-level scope.
+        self.recover_class_body_open();
         let open_span = self.current_span();
         if !self.expect(TokenKind::LBrace) {
             return members;
@@ -504,7 +519,7 @@ impl Parser<'_> {
                     "class member expected",
                     "declare a field, method, constructor, initializer block, or nested type",
                 );
-                let _ = self.bump();
+                self.sync_to_next_member();
                 members.push(MemberDecl::Error(err_span));
             }
         }
@@ -606,6 +621,76 @@ impl Parser<'_> {
                 );
                 return MemberDecl::Error(span);
             }
+        }
+
+        // Detect a method missing a return type or a misspelled constructor (`Fooo(...) { ... }`)
+        // before falling through to `parse_reference_type()`, which would misparse `Fooo` as a
+        // return type and cascade into unresolved-type + missing-return errors.
+        if self.at(TokenKind::Ident)
+            && self.peek_kind(1) == TokenKind::LParen
+            && let Some(class_name) = enclosing_name
+        {
+            let bad_name = self.parse_ident();
+            let _ = self.parse_formal_params();
+            let _ = self.parse_throws_clause();
+            if self.at(TokenKind::LBrace) {
+                let _ = self.parse_block();
+            } else {
+                let _ = self.eat(TokenKind::Semi);
+            }
+            let span = start.merge(self.prev_span());
+            let mut diag = crate::diagnostic::Diagnostic::error(
+                crate::diagnostic::DiagnosticCode::MISSING_RETURN_TYPE,
+                bad_name.span,
+                "invalid method declaration; return type required",
+            );
+            let close_to_ctor = crate::diagnostic::suggest_similar_name(
+                bad_name.name.as_str(),
+                std::iter::once(class_name),
+            )
+            .is_some();
+            if close_to_ctor {
+                diag = diag
+                    .with_help(format!(
+                        "if you meant to declare a constructor, rename `{}` to `{class_name}`; otherwise add a return type such as `void`",
+                        bad_name.name
+                    ))
+                    .with_suggestion(crate::diagnostic::Suggestion::new(
+                        bad_name.span,
+                        class_name,
+                        format!("rename to constructor `{class_name}`"),
+                        crate::diagnostic::Applicability::MaybeIncorrect,
+                    ))
+                    .with_suggestion(crate::diagnostic::Suggestion::new(
+                        crate::span::Span::new(
+                            bad_name.span.file,
+                            crate::span::TextRange::new(
+                                bad_name.span.range.start,
+                                bad_name.span.range.start,
+                            ),
+                        ),
+                        "void ",
+                        "add `void` return type",
+                        crate::diagnostic::Applicability::MaybeIncorrect,
+                    ));
+            } else {
+                diag = diag
+                    .with_help("add a return type (such as `void`) before the method name")
+                    .with_suggestion(crate::diagnostic::Suggestion::new(
+                        crate::span::Span::new(
+                            bad_name.span.file,
+                            crate::span::TextRange::new(
+                                bad_name.span.range.start,
+                                bad_name.span.range.start,
+                            ),
+                        ),
+                        "void ",
+                        "add `void` return type",
+                        crate::diagnostic::Applicability::MaybeIncorrect,
+                    ));
+            }
+            self.diagnostics.push(diag);
+            return MemberDecl::Error(span);
         }
 
         // Annotations after the method type parameters may target the

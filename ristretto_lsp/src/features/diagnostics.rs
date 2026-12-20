@@ -26,7 +26,7 @@ pub fn file_diagnostics(
         .collect()
 }
 
-fn convert_diagnostic(
+pub(crate) fn convert_diagnostic(
     analysis: &Analysis,
     docs: &DocumentStore,
     sf: &ristretto_compiler::SourceFile,
@@ -40,7 +40,7 @@ fn convert_diagnostic(
         Severity::Note => DiagnosticSeverity::INFORMATION,
     };
 
-    let mut message = diag.message.clone();
+    let mut message = diag.annotated_message().into_owned();
     for detail in &diag.details {
         if !detail.is_empty() {
             message.push('\n');

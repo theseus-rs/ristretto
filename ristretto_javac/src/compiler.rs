@@ -1719,7 +1719,7 @@ mod tests {
             .await;
         assert!(matches!(redirected, Err(Error::CompilationFailed)));
         let diag = std::fs::read_to_string(tmp.path().join("diag.txt")).expect("diag");
-        assert!(diag.contains("error[J0200]"), "{diag}");
+        assert!(diag.contains("error[J0210]"), "{diag}");
         assert!(!diag.contains("\x1b["), "unexpected ANSI escapes: {diag:?}");
 
         compiler.shutdown().await?;

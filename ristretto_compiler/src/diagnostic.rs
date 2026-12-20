@@ -97,6 +97,14 @@ impl DiagnosticCode {
     pub const SYNTAX: Self = Self("J0002");
     /// Unsupported language feature for the configured `-source` / `--release`.
     pub const VERSION: Self = Self("J0003");
+    /// Missing semicolon terminator.
+    pub const MISSING_SEMICOLON: Self = Self("J0010");
+    /// Unclosed delimiter (`}`, `)`, `]`, `>`).
+    pub const UNCLOSED_DELIMITER: Self = Self("J0011");
+    /// Method declaration missing a return type (or misspelled constructor name).
+    pub const MISSING_RETURN_TYPE: Self = Self("J0012");
+    /// Expression used where a statement is required.
+    pub const INVALID_STATEMENT: Self = Self("J0013");
     /// Unresolved symbol (type, variable, method, package, or module).
     pub const UNRESOLVED: Self = Self("J0100");
     /// Duplicate declaration in the same scope.
@@ -105,6 +113,18 @@ impl DiagnosticCode {
     pub const ACCESS: Self = Self("J0102");
     /// Cyclic inheritance or annotation containment.
     pub const CYCLE: Self = Self("J0103");
+    /// Unresolved class, interface, enum, record, or annotation type.
+    pub const UNRESOLVED_TYPE: Self = Self("J0110");
+    /// Unresolved local variable, parameter, or field.
+    pub const UNRESOLVED_VARIABLE: Self = Self("J0111");
+    /// Unresolved method or constructor symbol.
+    pub const UNRESOLVED_METHOD: Self = Self("J0112");
+    /// Unresolved package or import target.
+    pub const UNRESOLVED_PACKAGE: Self = Self("J0113");
+    /// Ambiguous type or static import reference.
+    pub const AMBIGUOUS_REFERENCE: Self = Self("J0114");
+    /// JPMS module readability or package export violation.
+    pub const MODULE_ACCESS: Self = Self("J0120");
     /// Type mismatch or incompatible conversion.
     pub const TYPE_MISMATCH: Self = Self("J0200");
     /// Invalid method invocation, arity, or ambiguous overload.
@@ -115,14 +135,66 @@ impl DiagnosticCode {
     pub const MODIFIER: Self = Self("J0203");
     /// Sealed hierarchy, record, enum, or pattern exhaustiveness/dominance error.
     pub const HIERARCHY: Self = Self("J0204");
+    /// Incompatible source and target types in assignment, return, or conversion.
+    pub const INCOMPATIBLE_TYPES: Self = Self("J0210");
+    /// Invalid operand type(s) for a unary or binary operator.
+    pub const BAD_OPERAND_TYPES: Self = Self("J0211");
+    /// Primitive type supplied as a generic type argument.
+    pub const PRIMITIVE_TYPE_ARG: Self = Self("J0212");
+    /// Wrong number of generic type arguments.
+    pub const GENERIC_ARITY: Self = Self("J0213");
+    /// Generic type argument violates declared type-parameter bounds.
+    pub const GENERIC_BOUND: Self = Self("J0214");
+    /// No accessible method or constructor overload matches the supplied arguments.
+    pub const NO_SUITABLE_METHOD: Self = Self("J0220");
+    /// Multiple equally specific overloads match the call site.
+    pub const AMBIGUOUS_METHOD: Self = Self("J0221");
+    /// Invalid or unmatched method reference.
+    pub const INVALID_METHOD_REF: Self = Self("J0222");
+    /// Concrete class or anonymous class omits an inherited abstract method.
+    pub const UNIMPLEMENTED_ABSTRACT: Self = Self("J0230");
+    /// Method marked `@Override` does not override a supertype method or violates override rules.
+    pub const INVALID_OVERRIDE: Self = Self("J0231");
+    /// Switch expression or pattern switch does not cover all possible input values.
+    pub const NON_EXHAUSTIVE_SWITCH: Self = Self("J0240");
+    /// Switch pattern or case label is dominated by an earlier branch.
+    pub const DOMINATED_PATTERN: Self = Self("J0241");
     /// Definite assignment, definite unassignment, or effectively-final violation.
     pub const FLOW: Self = Self("J0300");
     /// Unreachable statement or missing return statement.
     pub const REACHABILITY: Self = Self("J0301");
     /// Unreported checked exception.
     pub const EXCEPTION: Self = Self("J0302");
+    /// Local variable or blank `final` field read before definite initialization.
+    pub const UNINITIALIZED_VARIABLE: Self = Self("J0310");
+    /// Final variable or blank `final` field assigned more than once.
+    pub const ALREADY_ASSIGNED_FINAL: Self = Self("J0311");
+    /// Captured local variable or parameter is neither `final` nor effectively final.
+    pub const NOT_EFFECTIVELY_FINAL: Self = Self("J0312");
+    /// Non-void method can complete normally without returning a value.
+    pub const MISSING_RETURN: Self = Self("J0320");
+    /// Statement can never execute.
+    pub const UNREACHABLE_STATEMENT: Self = Self("J0321");
+    /// Checked exception neither caught nor declared in `throws`.
+    pub const UNHANDLED_EXCEPTION: Self = Self("J0330");
+    /// `catch` clause handles an exception already caught or never thrown in the `try` body.
+    pub const UNREACHABLE_CATCH: Self = Self("J0331");
     /// Compiler warning (unchecked, deprecation, rawtypes, fallthrough, etc.).
     pub const WARNING: Self = Self("J0400");
+    /// Unused import declaration.
+    pub const UNUSED_IMPORT: Self = Self("J0410");
+    /// Unused local variable.
+    pub const UNUSED_LOCAL: Self = Self("J0411");
+    /// Unused private field or method.
+    pub const UNUSED_PRIVATE_MEMBER: Self = Self("J0412");
+    /// Potential null pointer dereference detected by nullness dataflow analysis.
+    pub const NULL_DEREFERENCE: Self = Self("J0420");
+    /// Condition always evaluates to `true` or `false`.
+    pub const CONSTANT_CONDITION: Self = Self("J0421");
+    /// Null check against an expression known to be `null` or non-null.
+    pub const REDUNDANT_NULL_CHECK: Self = Self("J0422");
+    /// `AutoCloseable` resource is not closed along all execution paths.
+    pub const RESOURCE_LEAK: Self = Self("J0423");
     /// General compiler error.
     pub const GENERAL: Self = Self("J0999");
 
@@ -131,21 +203,82 @@ impl DiagnosticCode {
         Self::LEX,
         Self::SYNTAX,
         Self::VERSION,
+        Self::MISSING_SEMICOLON,
+        Self::UNCLOSED_DELIMITER,
+        Self::MISSING_RETURN_TYPE,
+        Self::INVALID_STATEMENT,
         Self::UNRESOLVED,
         Self::DUPLICATE,
         Self::ACCESS,
         Self::CYCLE,
+        Self::UNRESOLVED_TYPE,
+        Self::UNRESOLVED_VARIABLE,
+        Self::UNRESOLVED_METHOD,
+        Self::UNRESOLVED_PACKAGE,
+        Self::AMBIGUOUS_REFERENCE,
+        Self::MODULE_ACCESS,
         Self::TYPE_MISMATCH,
         Self::OVERLOAD,
         Self::OVERRIDE,
         Self::MODIFIER,
         Self::HIERARCHY,
+        Self::INCOMPATIBLE_TYPES,
+        Self::BAD_OPERAND_TYPES,
+        Self::PRIMITIVE_TYPE_ARG,
+        Self::GENERIC_ARITY,
+        Self::GENERIC_BOUND,
+        Self::NO_SUITABLE_METHOD,
+        Self::AMBIGUOUS_METHOD,
+        Self::INVALID_METHOD_REF,
+        Self::UNIMPLEMENTED_ABSTRACT,
+        Self::INVALID_OVERRIDE,
+        Self::NON_EXHAUSTIVE_SWITCH,
+        Self::DOMINATED_PATTERN,
         Self::FLOW,
         Self::REACHABILITY,
         Self::EXCEPTION,
+        Self::UNINITIALIZED_VARIABLE,
+        Self::ALREADY_ASSIGNED_FINAL,
+        Self::NOT_EFFECTIVELY_FINAL,
+        Self::MISSING_RETURN,
+        Self::UNREACHABLE_STATEMENT,
+        Self::UNHANDLED_EXCEPTION,
+        Self::UNREACHABLE_CATCH,
         Self::WARNING,
+        Self::UNUSED_IMPORT,
+        Self::UNUSED_LOCAL,
+        Self::UNUSED_PRIVATE_MEMBER,
+        Self::NULL_DEREFERENCE,
+        Self::CONSTANT_CONDITION,
+        Self::REDUNDANT_NULL_CHECK,
+        Self::RESOURCE_LEAK,
         Self::GENERAL,
     ];
+
+    /// Map any granular diagnostic code back to its canonical top-level family code.
+    #[must_use]
+    pub const fn family(self) -> Self {
+        match self.0.as_bytes() {
+            b"J0001" => Self::LEX,
+            b"J0003" => Self::VERSION,
+            b"J0002" | b"J0010" | b"J0011" | b"J0012" | b"J0013" => Self::SYNTAX,
+            b"J0100" | b"J0110" | b"J0111" | b"J0112" | b"J0113" | b"J0114" => Self::UNRESOLVED,
+            b"J0101" => Self::DUPLICATE,
+            b"J0102" | b"J0120" => Self::ACCESS,
+            b"J0103" => Self::CYCLE,
+            b"J0200" | b"J0210" | b"J0211" | b"J0212" | b"J0213" | b"J0214" => Self::TYPE_MISMATCH,
+            b"J0201" | b"J0220" | b"J0221" | b"J0222" => Self::OVERLOAD,
+            b"J0202" | b"J0230" | b"J0231" => Self::OVERRIDE,
+            b"J0203" => Self::MODIFIER,
+            b"J0204" | b"J0240" | b"J0241" => Self::HIERARCHY,
+            b"J0300" | b"J0310" | b"J0311" | b"J0312" => Self::FLOW,
+            b"J0301" | b"J0320" | b"J0321" => Self::REACHABILITY,
+            b"J0302" | b"J0330" | b"J0331" => Self::EXCEPTION,
+            b"J0400" | b"J0410" | b"J0411" | b"J0412" | b"J0420" | b"J0421" | b"J0422"
+            | b"J0423" => Self::WARNING,
+            _ => Self::GENERAL,
+        }
+    }
 
     /// Look up a [`DiagnosticCode`] by its string code (case-insensitive, e.g. `"J0200"`).
     #[must_use]
@@ -270,6 +403,210 @@ A `-Xlint` or deprecation check flagged potentially unsafe or obsolete code\n\
 (for example, `unchecked`, `rawtypes`, `deprecation`, `serial`, `fallthrough`, `cast`).\n\n\
 Fix: Address the underlying warning or suppress locally with `@SuppressWarnings(...)`."
             }
+            b"J0010" => {
+                "J0010: Missing semicolon\n\n\
+A statement, field declaration, import, or package declaration was not terminated\n\
+with `;`.\n\n\
+Fix: Insert `;` at the highlighted end of the statement or declaration."
+            }
+            b"J0011" => {
+                "J0011: Unclosed delimiter\n\n\
+An opening `{`, `(`, `[`, or `<` was not matched by its corresponding closing\n\
+delimiter before the enclosing construct or file ended.\n\n\
+Fix: Add the missing closing delimiter matching the labeled opening location."
+            }
+            b"J0012" => {
+                "J0012: Method declaration missing return type (or misspelled constructor)\n\n\
+Every method declaration must specify a return type (or `void`). A constructor\n\
+omits a return type only when its name matches the enclosing class exactly.\n\n\
+Fix: Rename the declaration to match the enclosing class name if it is a\n\
+constructor, or add a return type such as `void`."
+            }
+            b"J0013" => {
+                "J0013: Expression is not a statement\n\n\
+Only assignments, increment/decrement expressions, method invocations, and object\n\
+creations (`new ...`) may appear as standalone statements in Java.\n\n\
+Fix: Assign the result to a variable, return it, or pass it to a method."
+            }
+            b"J0110" => {
+                "J0110: Cannot resolve type\n\n\
+The referenced class, interface, enum, record, or annotation type could not be\n\
+found in the current package, imports, or classpath.\n\n\
+Fix: Add an `import` statement, correct the spelling, or add the defining JAR/module."
+            }
+            b"J0111" => {
+                "J0111: Cannot resolve variable or field\n\n\
+No local variable, parameter, or accessible field with this name is in scope.\n\n\
+Fix: Declare the variable/field, fix a spelling typo, or add `()` if invoking a method."
+            }
+            b"J0112" => {
+                "J0112: Cannot resolve method\n\n\
+No accessible method with this name exists on the receiver or enclosing types.\n\n\
+Fix: Check the method name spelling, import static members, or remove `()` if\n\
+accessing a field."
+            }
+            b"J0113" => {
+                "J0113: Package does not exist\n\n\
+The referenced package prefix does not exist in the compiled sources, classpath,\n\
+or readable modules.\n\n\
+Fix: Check the package spelling or add the library to `--class-path` / `--module-path`."
+            }
+            b"J0114" => {
+                "J0114: Ambiguous symbol reference\n\n\
+Two or more imported or inherited types match the same simple name.\n\n\
+Fix: Add an explicit single-type `import` or qualify the reference with its package."
+            }
+            b"J0120" => {
+                "J0120: Module visibility or export violation\n\n\
+The target type belongs to a JPMS module that the current module does not read\n\
+or whose package is not exported.\n\n\
+Fix: Add `requires` / `exports` in `module-info.java` or pass `--add-exports`."
+            }
+            b"J0210" => {
+                "J0210: Incompatible types\n\n\
+The provided expression's type cannot be converted to the required target type.\n\n\
+Fix: Convert the value (e.g., `Integer.parseInt(...)`), cast explicitly, or change\n\
+the declared target type."
+            }
+            b"J0211" => {
+                "J0211: Bad operand types for operator\n\n\
+The unary or binary operator does not support the supplied operand type(s).\n\n\
+Fix: Convert operands to compatible types or use an appropriate method (such as\n\
+`Objects.equals(...)` instead of incompatible comparisons)."
+            }
+            b"J0212" => {
+                "J0212: Primitive type argument not allowed\n\n\
+Generic type arguments in Java must be reference types rather than primitives.\n\n\
+Fix: Replace the primitive with its boxed wrapper (`int` -> `Integer`, etc.)."
+            }
+            b"J0213" => {
+                "J0213: Wrong number of generic type arguments\n\n\
+The number of supplied type arguments does not match the declaration's type\n\
+parameter list.\n\n\
+Fix: Supply the exact number of type arguments or use the diamond operator `<>`."
+            }
+            b"J0214" => {
+                "J0214: Type argument violates declared bound\n\n\
+A generic type argument is not within the `extends` bound of its type parameter.\n\n\
+Fix: Pass a subtype satisfying the declared bound or widen the type parameter."
+            }
+            b"J0220" => {
+                "J0220: No suitable method or constructor found\n\n\
+None of the accessible overloads match the supplied argument count and types.\n\n\
+Fix: Compare each argument against the candidate signatures listed in the notes."
+            }
+            b"J0221" => {
+                "J0221: Ambiguous method or constructor invocation\n\n\
+Multiple overloads are applicable and neither is strictly more specific.\n\n\
+Fix: Disambiguate with an explicit cast on one or more arguments."
+            }
+            b"J0222" => {
+                "J0222: Invalid method reference\n\n\
+The referenced method or constructor does not match the target functional\n\
+interface's parameter and return types.\n\n\
+Fix: Check the target functional interface descriptor or use an explicit lambda."
+            }
+            b"J0230" => {
+                "J0230: Missing abstract method implementation\n\n\
+A concrete or anonymous class inherits an abstract method without implementing it.\n\n\
+Fix: Implement the missing `@Override` method(s) or declare the class `abstract`."
+            }
+            b"J0231" => {
+                "J0231: Invalid method override\n\n\
+A method violates JLS override constraints or has `@Override` without matching\n\
+any supertype method.\n\n\
+Fix: Match the supertype signature/visibility/throws or remove `@Override`."
+            }
+            b"J0240" => {
+                "J0240: Non-exhaustive switch\n\n\
+A `switch` expression or pattern `switch` does not cover every possible value\n\
+of the selector type.\n\n\
+Fix: Add the missing `case` arms (enum constants / sealed subtypes) or `default`."
+            }
+            b"J0241" => {
+                "J0241: Dominated switch pattern or label\n\n\
+An earlier `case` branch already matches every value handled by this label.\n\n\
+Fix: Place more specific pattern cases before broader supertypes or `default`."
+            }
+            b"J0310" => {
+                "J0310: Variable might not have been initialized\n\n\
+A local variable or blank `final` field is read on a control-flow path where it\n\
+has not been definitely assigned.\n\n\
+Fix: Initialize the variable at declaration or assign it on every branch."
+            }
+            b"J0311" => {
+                "J0311: Final variable already assigned\n\n\
+A `final` local variable, parameter, or blank `final` field is assigned more than\n\
+once.\n\n\
+Fix: Remove the reassignment or drop the `final` modifier if mutation is intended."
+            }
+            b"J0312" => {
+                "J0312: Captured variable is not effectively final\n\n\
+Variables referenced from a lambda expression or inner class must be `final` or\n\
+never reassigned after initialization.\n\n\
+Fix: Copy the value into an effectively-final local variable before capturing."
+            }
+            b"J0320" => {
+                "J0320: Missing return statement\n\n\
+A non-`void` method can reach the end of its body without returning or throwing.\n\n\
+Fix: Ensure every execution path ends with `return <value>;` or `throw ...;`."
+            }
+            b"J0321" => {
+                "J0321: Unreachable statement\n\n\
+Control flow can never reach this statement (e.g., after `return` or `throw`).\n\n\
+Fix: Remove the dead code or restructure the preceding control flow."
+            }
+            b"J0330" => {
+                "J0330: Unhandled checked exception\n\n\
+A checked exception is thrown without a matching `catch` clause or `throws`\n\
+declaration on the enclosing method or constructor.\n\n\
+Fix: Surround with `try { ... } catch (...)` or declare `throws <Exception>`."
+            }
+            b"J0331" => {
+                "J0331: Unreachable or redundant catch clause\n\n\
+The caught exception is already handled by an earlier `catch` clause or is a\n\
+checked exception never thrown in the corresponding `try` block.\n\n\
+Fix: Reorder specific `catch` clauses before broader ones or remove the clause."
+            }
+            b"J0410" => {
+                "J0410: Unused import\n\n\
+An imported type or static member is never referenced in this compilation unit.\n\n\
+Fix: Remove the unused `import` declaration or run Organize Imports."
+            }
+            b"J0411" => {
+                "J0411: Unused local variable\n\n\
+A local variable is declared (or assigned) but never read.\n\n\
+Fix: Remove the unused variable, use it, or rename it to `_` on Java 22+."
+            }
+            b"J0412" => {
+                "J0412: Unused private member\n\n\
+A `private` field or method is never referenced within its enclosing top-level\n\
+type.\n\n\
+Fix: Remove the unused private member or reference it."
+            }
+            b"J0420" => {
+                "J0420: Potential null pointer dereference\n\n\
+Dataflow analysis determined that this expression is `null` or `@Nullable` when\n\
+dereferenced (field access, method call, array access, or unboxing).\n\n\
+Fix: Guard with a `!= null` check, use `Objects.requireNonNull(...)`, or initialize."
+            }
+            b"J0421" => {
+                "J0421: Constant boolean condition\n\n\
+This boolean condition always evaluates to the same value based on local flow\n\
+facts (such as a known null state or constant comparison).\n\n\
+Fix: Simplify the branch or fix the logic error causing the constant condition."
+            }
+            b"J0422" => {
+                "J0422: Redundant null check\n\n\
+The checked value is already known to be `null` or non-null at this program point.\n\n\
+Fix: Remove the redundant null comparison."
+            }
+            b"J0423" => {
+                "J0423: Potential AutoCloseable resource leak\n\n\
+A local variable holding an `AutoCloseable` resource is opened outside a\n\
+try-with-resources statement and is not closed or returned before leaving scope.\n\n\
+Fix: Declare the resource inside `try (var r = ...) { ... }` or call `close()`."
+            }
             _ => {
                 "J0999: General compiler error\n\n\
 An option, classpath, or driver-level compilation error occurred."
@@ -330,16 +667,41 @@ pub enum Applicability {
     Unspecified,
 }
 
-/// A structured source-code replacement suggestion attached to a [`Diagnostic`].
-///
-/// Rendered inline as a code-diff preview in `ErrorFormat::Annotated` and exposed as LSP code actions
-/// by [`crate::Analysis::code_actions_at`].
+/// A single span replacement inside a multi-edit [`Suggestion`].
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Suggestion {
+pub struct SuggestionEdit {
     /// Span of source text to replace (may be empty for pure insertion).
     pub span: Span,
     /// Replacement text to substitute for `span`.
     pub replacement: String,
+}
+
+impl SuggestionEdit {
+    /// Create a single text edit at `span`.
+    #[must_use]
+    pub fn new(span: Span, replacement: impl Into<String>) -> Self {
+        Self {
+            span,
+            replacement: replacement.into(),
+        }
+    }
+}
+
+/// A structured source-code replacement suggestion attached to a [`Diagnostic`].
+///
+/// Supports both single-span edits (`span`/`replacement`) and multi-edit / cross-file fixes
+/// (`additional_edits`, iterated together via [`Suggestion::all_edits`]). Rendered inline as a
+/// code-diff preview in `ErrorFormat::Annotated` and exposed as LSP code actions by
+/// [`crate::Analysis::code_actions_at`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Suggestion {
+    /// Primary span of source text to replace (may be empty for pure insertion).
+    pub span: Span,
+    /// Replacement text to substitute for `span`.
+    pub replacement: String,
+    /// Additional edits (same-file or cross-file, e.g. `try`/`catch` wrapping or `module-info.java`)
+    /// applied atomically alongside the primary edit.
+    pub additional_edits: Vec<SuggestionEdit>,
     /// Short human-readable description of the fix (used as quick-fix title and `help:` header).
     pub message: String,
     /// Confidence / safety classification for automated application.
@@ -347,7 +709,7 @@ pub struct Suggestion {
 }
 
 impl Suggestion {
-    /// Create a structured replacement suggestion.
+    /// Create a structured single-edit replacement suggestion.
     #[must_use]
     pub fn new(
         span: Span,
@@ -358,10 +720,167 @@ impl Suggestion {
         Self {
             span,
             replacement: replacement.into(),
+            additional_edits: Vec::new(),
             message: message.into(),
             applicability,
         }
     }
+
+    /// Create a multi-edit replacement suggestion applied atomically across one or more files.
+    ///
+    /// Returns `None` if `edits` is empty.
+    #[must_use]
+    pub fn multi(
+        edits: Vec<SuggestionEdit>,
+        message: impl Into<String>,
+        applicability: Applicability,
+    ) -> Option<Self> {
+        let mut iter = edits.into_iter();
+        let first = iter.next()?;
+        Some(Self {
+            span: first.span,
+            replacement: first.replacement,
+            additional_edits: iter.collect(),
+            message: message.into(),
+            applicability,
+        })
+    }
+
+    /// Append an additional atomic edit to this suggestion.
+    #[must_use]
+    pub fn with_edit(mut self, span: Span, replacement: impl Into<String>) -> Self {
+        self.additional_edits
+            .push(SuggestionEdit::new(span, replacement));
+        self
+    }
+
+    /// Iterate over every [`SuggestionEdit`] in this suggestion (primary edit followed by additional edits).
+    pub fn all_edits(&self) -> impl Iterator<Item = SuggestionEdit> + '_ {
+        std::iter::once(SuggestionEdit {
+            span: self.span,
+            replacement: self.replacement.clone(),
+        })
+        .chain(self.additional_edits.iter().cloned())
+    }
+}
+
+/// Classification of an unused declaration reported by the `"unused"` lint.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum UnusedKind {
+    /// Unused `import` declaration.
+    Import,
+    /// Unused local variable.
+    LocalVariable,
+    /// Unused `private` field.
+    PrivateField,
+    /// Unused `private` method.
+    PrivateMethod,
+}
+
+/// Structured mismatch summary for a single overload candidate in [`DiagnosticDetail::OverloadMismatch`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OverloadCandidateInfo {
+    /// Formatted candidate signature (e.g., `foo(int, java.lang.String)`).
+    pub signature: String,
+    /// Human-readable reason the candidate was not applicable.
+    pub reason: String,
+    /// Optional 1-based mismatching argument index.
+    pub arg_index: Option<usize>,
+    /// Expected parameter type at `arg_index`, when applicable.
+    pub expected_type: Option<String>,
+    /// Provided argument type at `arg_index`, when applicable.
+    pub provided_type: Option<String>,
+}
+
+/// Typed semantic diagnostic metadata powering dual-surface (`Annotated` / LSP) rendering and
+/// exact quick-fix dispatch without fragile message-string scraping.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiagnosticDetail {
+    /// Unresolved type reference (`J0110`).
+    UnresolvedType {
+        /// Simple or qualified unresolved type name.
+        name: String,
+        /// Optional qualifier prefix if qualified.
+        qualifier: Option<String>,
+    },
+    /// Unresolved variable or field (`J0111`).
+    UnresolvedVariable {
+        /// Unresolved identifier name.
+        name: String,
+        /// Expected type from surrounding context (if known), used by generative fixes.
+        expected_type: Option<String>,
+        /// Optional receiver owner type for qualified field access (`obj.missing`).
+        owner: Option<String>,
+    },
+    /// Unresolved method (`J0112`).
+    UnresolvedMethod {
+        /// Unresolved method name.
+        name: String,
+        /// Formatted argument types at the call site.
+        arg_types: Vec<String>,
+        /// Optional receiver owner type for qualified calls (`obj.missing()`).
+        receiver_type: Option<String>,
+        /// Optional expected return type from surrounding context.
+        expected_return: Option<String>,
+    },
+    /// Type conversion mismatch (`J0210`).
+    IncompatibleTypes {
+        /// Required target type display string.
+        expected: String,
+        /// Provided expression type display string.
+        found: String,
+        /// Span of the mismatched expression.
+        expr_span: Span,
+    },
+    /// Method or constructor overload mismatch (`J0220`).
+    OverloadMismatch {
+        /// Method or constructor name.
+        name: String,
+        /// Formatted call-site argument types.
+        arg_types: Vec<String>,
+        /// Ranked candidate mismatch explanations.
+        candidates: Vec<OverloadCandidateInfo>,
+    },
+    /// Unhandled checked exception (`J0330`).
+    UnhandledException {
+        /// Fully qualified exception type name.
+        exception: String,
+        /// Whether the throw occurs inside a lambda body.
+        in_lambda: bool,
+    },
+    /// Captured local variable mutated or reassigned (`J0312`).
+    NotEffectivelyFinal {
+        /// Variable name.
+        var_name: String,
+        /// Declaration span of the variable.
+        decl_span: Span,
+    },
+    /// Unused import, local, or private member (`J0410`–`J0412`).
+    UnusedSymbol {
+        /// Kind of unused symbol.
+        kind: UnusedKind,
+        /// Symbol name.
+        name: String,
+    },
+    /// Potential null dereference (`J0420`).
+    NullDereference {
+        /// Description of the dereferenced expression.
+        expr_desc: String,
+        /// Reason the value may be null.
+        reason: String,
+    },
+    /// Constant boolean condition or redundant null check (`J0421`–`J0422`).
+    ConstantCondition {
+        /// Constant boolean outcome.
+        value: bool,
+    },
+    /// Unclosed `AutoCloseable` resource (`J0423`).
+    ResourceLeak {
+        /// Variable name holding the resource.
+        var_name: String,
+        /// Resource type display string.
+        resource_type: String,
+    },
 }
 
 /// A structured compiler diagnostic usable by both CLI renderers and LSP clients.
@@ -373,8 +892,14 @@ pub struct Diagnostic {
     pub code: DiagnosticCode,
     /// Primary location of the diagnostic (may be [`Span::SYNTHETIC`] for global errors).
     pub span: Span,
-    /// Primary concise diagnostic message (aligned with classic phrasing).
+    /// Primary concise diagnostic message (aligned with classic `javac` phrasing).
     pub message: String,
+    /// Optional IDE/annotated-surface message aligned with IntelliJ/Eclipse phrasing.
+    /// When `None`, [`Diagnostic::annotated_message`] derives phrasing from `detail` or falls back
+    /// to `message`.
+    pub ide_message: Option<String>,
+    /// Optional structured semantic payload for dual-surface rendering and LSP quick-fix dispatch.
+    pub detail: Option<DiagnosticDetail>,
     /// Optional classic detail lines (e.g., `symbol:   class Foo`, `location: class Main`).
     pub details: Vec<String>,
     /// Additional primary/secondary labeled spans (rendered in `annotated` mode and LSP related info).
@@ -385,7 +910,7 @@ pub struct Diagnostic {
     pub help: Option<String>,
     /// Structured source-code fix suggestions (rendered inline in `annotated` mode and exposed to LSP).
     pub suggestions: Vec<Suggestion>,
-    /// Optional lint category name (e.g., `"unchecked"`, `"deprecation"`, `"rawtypes"`).
+    /// Optional lint category name (e.g., `"unchecked"`, `"deprecation"`, `"rawtypes"`, `"unused"`).
     pub lint: Option<&'static str>,
 }
 
@@ -398,6 +923,8 @@ impl Diagnostic {
             code,
             span,
             message: message.into(),
+            ide_message: None,
+            detail: None,
             details: Vec::new(),
             labels: Vec::new(),
             notes: Vec::new(),
@@ -407,14 +934,27 @@ impl Diagnostic {
         }
     }
 
-    /// Create a new warning diagnostic at `span`.
+    /// Create a new warning diagnostic at `span` with [`DiagnosticCode::WARNING`].
     #[must_use]
     pub fn warning(lint: Option<&'static str>, span: Span, message: impl Into<String>) -> Self {
+        Self::warning_with_code(DiagnosticCode::WARNING, lint, span, message)
+    }
+
+    /// Create a new warning diagnostic at `span` with an explicit [`DiagnosticCode`].
+    #[must_use]
+    pub fn warning_with_code(
+        code: DiagnosticCode,
+        lint: Option<&'static str>,
+        span: Span,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             severity: Severity::Warning,
-            code: DiagnosticCode::WARNING,
+            code,
             span,
             message: message.into(),
+            ide_message: None,
+            detail: None,
             details: Vec::new(),
             labels: Vec::new(),
             notes: Vec::new(),
@@ -422,6 +962,93 @@ impl Diagnostic {
             suggestions: Vec::new(),
             lint,
         }
+    }
+
+    /// Attach an IDE/annotated-surface phrasing override (used in `ErrorFormat::Annotated` and LSP
+    /// while `ErrorFormat::Classic` retains classic `javac` phrasing).
+    #[must_use]
+    pub fn with_ide_message(mut self, message: impl Into<String>) -> Self {
+        self.ide_message = Some(message.into());
+        self
+    }
+
+    /// Attach typed [`DiagnosticDetail`] metadata for dual-surface rendering and LSP quick fixes.
+    #[must_use]
+    pub fn with_detail_info(mut self, detail: DiagnosticDetail) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+
+    /// Return the primary message for `ErrorFormat::Annotated` and LSP diagnostics.
+    ///
+    /// Prefers `ide_message`, then derives IntelliJ/Eclipse-style phrasing from `detail`, and
+    /// otherwise falls back to classic `message`.
+    #[must_use]
+    pub fn annotated_message(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(msg) = &self.ide_message {
+            return std::borrow::Cow::Borrowed(msg.as_str());
+        }
+        if let Some(detail) = &self.detail {
+            match detail {
+                DiagnosticDetail::IncompatibleTypes {
+                    expected, found, ..
+                } => {
+                    return std::borrow::Cow::Owned(format!(
+                        "incompatible types: required `{expected}`, provided `{found}`"
+                    ));
+                }
+                DiagnosticDetail::UnresolvedType { name, .. } => {
+                    return std::borrow::Cow::Owned(format!("cannot resolve type `{name}`"));
+                }
+                DiagnosticDetail::UnresolvedVariable { name, owner, .. } => {
+                    return if let Some(owner) = owner {
+                        std::borrow::Cow::Owned(format!(
+                            "cannot resolve field `{name}` in `{owner}`"
+                        ))
+                    } else {
+                        std::borrow::Cow::Owned(format!("cannot resolve symbol `{name}`"))
+                    };
+                }
+                DiagnosticDetail::UnresolvedMethod {
+                    name,
+                    arg_types,
+                    receiver_type,
+                    ..
+                } => {
+                    let args = arg_types.join(", ");
+                    return if let Some(recv) = receiver_type {
+                        std::borrow::Cow::Owned(format!(
+                            "cannot resolve method `{name}({args})` in `{recv}`"
+                        ))
+                    } else {
+                        std::borrow::Cow::Owned(format!("cannot resolve method `{name}({args})`"))
+                    };
+                }
+                DiagnosticDetail::UnhandledException { exception, .. } => {
+                    return std::borrow::Cow::Owned(format!(
+                        "unhandled checked exception `{exception}`"
+                    ));
+                }
+                DiagnosticDetail::OverloadMismatch {
+                    name, arg_types, ..
+                } => {
+                    return std::borrow::Cow::Owned(format!(
+                        "cannot apply `{name}({})` to any overload",
+                        arg_types.join(", ")
+                    ));
+                }
+                DiagnosticDetail::NotEffectivelyFinal { var_name, .. } => {
+                    return std::borrow::Cow::Owned(format!(
+                        "variable `{var_name}` used in lambda/inner class must be final or effectively final"
+                    ));
+                }
+                DiagnosticDetail::UnusedSymbol { .. }
+                | DiagnosticDetail::NullDereference { .. }
+                | DiagnosticDetail::ConstantCondition { .. }
+                | DiagnosticDetail::ResourceLeak { .. } => {}
+            }
+        }
+        std::borrow::Cow::Borrowed(self.message.as_str())
     }
 
     /// Attach a `classic`-style indented detail line (e.g. `symbol:   variable x`).
@@ -519,6 +1146,17 @@ impl DiagnosticBag {
         self.diagnostics
             .iter()
             .any(|d| d.severity == Severity::Error)
+    }
+
+    /// Return `true` if any lexical or syntax error diagnostic has been recorded
+    /// (excluding `-source`/`--release` version gate errors, which still produce valid ASTs).
+    #[must_use]
+    pub fn has_lex_or_syntax_errors(&self) -> bool {
+        self.diagnostics.iter().any(|d| {
+            d.severity == Severity::Error
+                && d.code.0.starts_with("J00")
+                && d.code != DiagnosticCode::VERSION
+        })
     }
 
     /// Sort diagnostics deterministically by `(file, offset, severity, message)` and deduplicate exact duplicates.
@@ -775,7 +1413,8 @@ fn render_annotated_with_totals(
         let _ = writeln!(
             out,
             "{sev_style}{sev_label}[{}]{sev_style:#}{bold}: {}{bold:#}",
-            diag.code, diag.message
+            diag.code,
+            diag.annotated_message()
         );
 
         let mut all_labels: Vec<Label> = Vec::new();
@@ -805,8 +1444,10 @@ fn render_annotated_with_totals(
             }
         }
         for sugg in &diag.suggestions {
-            if let Some(file) = find_file(files, sugg.span.file) {
-                max_line = max_line.max(file.line_col(sugg.span.range.start).line);
+            for edit in sugg.all_edits() {
+                if let Some(file) = find_file(files, edit.span.file) {
+                    max_line = max_line.max(file.line_col(edit.span.range.start).line);
+                }
             }
         }
         let gutter_width = max_line.to_string().len().max(1);
@@ -1018,7 +1659,8 @@ fn render_multiline_label(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Annotated inline code-diff suggestion renderer needs gutter geometry, styles, and header control"
+    clippy::too_many_lines,
+    reason = "Annotated inline code-diff suggestion renderer needs gutter geometry, styles, same-line edit grouping, and header control"
 )]
 fn render_annotated_suggestion(
     out: &mut String,
@@ -1030,16 +1672,6 @@ fn render_annotated_suggestion(
     help_style: Style,
     print_header: bool,
 ) {
-    let Some(file) = find_file(files, sugg.span.file) else {
-        if print_header {
-            let _ = writeln!(
-                out,
-                "{pad} {blue}={blue:#} {help_style}help{help_style:#}: {}",
-                sugg.message
-            );
-        }
-        return;
-    };
     if print_header {
         let _ = writeln!(
             out,
@@ -1047,47 +1679,121 @@ fn render_annotated_suggestion(
             sugg.message
         );
     }
-    let start_lc = file.line_col(sugg.span.range.start);
-    let end_lc = file.line_col(sugg.span.range.end);
-    if sugg.replacement.contains('\n') || end_lc.line > start_lc.line {
-        for line in sugg.replacement.trim_matches('\n').lines() {
+    let edits: Vec<SuggestionEdit> = sugg.all_edits().collect();
+    let multi_file = edits
+        .iter()
+        .any(|e| !e.span.file.is_synthetic() && e.span.file != sugg.span.file);
+    let mut i = 0;
+    while let Some(first) = edits.get(i) {
+        let Some(file) = find_file(files, first.span.file) else {
+            i += 1;
+            continue;
+        };
+        let start_lc = file.line_col(first.span.range.start);
+        let end_lc = file.line_col(first.span.range.end);
+        if multi_file {
             let _ = writeln!(
                 out,
-                "{pad} {blue}|{blue:#} {help_style}+ {line}{help_style:#}"
+                "{pad}{blue}-->{blue:#} {}:{}:{}",
+                file.path.display(),
+                start_lc.line,
+                start_lc.column
             );
         }
-        return;
+        if first.replacement.contains('\n') || end_lc.line > start_lc.line {
+            for line in first.replacement.trim_matches('\n').lines() {
+                let _ = writeln!(
+                    out,
+                    "{pad} {blue}|{blue:#} {help_style}+ {line}{help_style:#}"
+                );
+            }
+            i += 1;
+            continue;
+        }
+        // Group consecutive single-line edits targeting the same file and line into one combined
+        // patched preview (e.g., wrapping `"oops"` -> `Integer.parseInt("oops")`).
+        let mut group = vec![first];
+        let mut j = i + 1;
+        while let Some(next) = edits.get(j) {
+            if next.span.file != first.span.file || next.replacement.contains('\n') {
+                break;
+            }
+            let ns = file.line_col(next.span.range.start);
+            let ne = file.line_col(next.span.range.end);
+            if ns.line != start_lc.line || ne.line != start_lc.line {
+                break;
+            }
+            group.push(next);
+            j += 1;
+        }
+        group.sort_by_key(|e| (e.span.range.start, e.span.range.end));
+
+        let raw_line = file.line_text(start_lc.line);
+        let mut patched = String::new();
+        let mut highlights: Vec<(usize, usize, char)> = Vec::with_capacity(group.len());
+        let mut cursor_byte = 0usize;
+        let mut out_col = 0usize;
+        for edit in group {
+            let es = file.line_col(edit.span.range.start);
+            let ee = file.line_col(edit.span.range.end);
+            let start_char = es.column.saturating_sub(1) as usize;
+            let end_char = ee.column.saturating_sub(1) as usize;
+            let byte_start = raw_line
+                .char_indices()
+                .nth(start_char)
+                .map_or(raw_line.len(), |(idx, _)| idx)
+                .max(cursor_byte);
+            let byte_end = raw_line
+                .char_indices()
+                .nth(end_char)
+                .map_or(raw_line.len(), |(idx, _)| idx)
+                .max(byte_start);
+            if let Some(prefix_seg) = raw_line.get(cursor_byte..byte_start) {
+                patched.push_str(prefix_seg);
+                out_col += display_width_str(&expand_tabs(prefix_seg));
+            }
+            patched.push_str(&edit.replacement);
+            let repl_width = display_width_str(&expand_tabs(&edit.replacement));
+            let marker = if edit.span.range.is_empty() { '+' } else { '~' };
+            highlights.push((out_col, repl_width.max(1), marker));
+            out_col += repl_width;
+            cursor_byte = byte_end;
+        }
+        if let Some(tail) = raw_line.get(cursor_byte..) {
+            patched.push_str(tail);
+        }
+
+        let expanded_patched = expand_tabs(&patched);
+        let _ = writeln!(
+            out,
+            "{blue}{:>width$} |{blue:#} {expanded_patched}",
+            start_lc.line,
+            width = gutter_width
+        );
+        let mut underline = String::new();
+        let mut ucol = 0usize;
+        for (start_col, width, marker) in highlights {
+            if start_col > ucol {
+                for _ in 0..(start_col - ucol) {
+                    underline.push(' ');
+                }
+                ucol = start_col;
+            }
+            for _ in 0..width {
+                underline.push(marker);
+            }
+            ucol += width;
+        }
+        let trimmed = underline.trim_end();
+        let body = trimmed.trim_start();
+        let leading_spaces = trimmed.len().saturating_sub(body.len());
+        let prefix = " ".repeat(leading_spaces);
+        let _ = writeln!(
+            out,
+            "{pad} {blue}|{blue:#} {prefix}{help_style}{body}{help_style:#}"
+        );
+        i = j;
     }
-    let raw_line = file.line_text(start_lc.line);
-    let start_char = start_lc.column.saturating_sub(1) as usize;
-    let end_char = end_lc.column.saturating_sub(1) as usize;
-    let byte_start = raw_line
-        .char_indices()
-        .nth(start_char)
-        .map_or(raw_line.len(), |(idx, _)| idx);
-    let byte_end = raw_line
-        .char_indices()
-        .nth(end_char)
-        .map_or(raw_line.len(), |(idx, _)| idx)
-        .max(byte_start);
-    let mut patched = raw_line.to_owned();
-    patched.replace_range(byte_start..byte_end, &sugg.replacement);
-    let expanded_patched = expand_tabs(&patched);
-    let _ = writeln!(
-        out,
-        "{blue}{:>width$} |{blue:#} {expanded_patched}",
-        start_lc.line,
-        width = gutter_width
-    );
-    let col_offset = expanded_display_col(raw_line, start_char);
-    let repl_width = display_width_str(&expand_tabs(&sugg.replacement)).max(1);
-    let marker = if sugg.span.range.is_empty() { '+' } else { '~' };
-    let underline: String = std::iter::repeat_n(marker, repl_width).collect();
-    let prefix = " ".repeat(col_offset);
-    let _ = writeln!(
-        out,
-        "{pad} {blue}|{blue:#} {prefix}{help_style}{underline}{help_style:#}"
-    );
 }
 
 /// Terminal display cell width for a Unicode scalar value (zero-dependency East Asian / combining table).
