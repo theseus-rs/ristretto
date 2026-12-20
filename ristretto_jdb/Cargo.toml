@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "3B695A88-877A-40D2-9EF7-17F2749EC75C"
-path-guid = "13EAA295-587C-4E3F-9789-43F0A213E760"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jdb"

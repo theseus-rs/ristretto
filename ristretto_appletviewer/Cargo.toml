@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "CFC5464F-F464-4F7F-89F0-F68EC1EA305F"
-path-guid = "9FF83BEE-3D8F-4235-B6C0-4D6077852540"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_appletviewer"
@@ -58,7 +55,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 tempfile = { workspace = true }
 
 [features]
-default = ["cli", "gui", "audio", "tls-rustls-ring"]
+default = ["cli", "gui", "audio", "tls-rustls-aws-lc-rs"]
 cli = ["dep:tracing-subscriber"]
 gui = ["ristretto_vm/gui"]
 audio = ["ristretto_vm/audio"]

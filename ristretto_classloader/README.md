@@ -62,9 +62,9 @@ The following features are available:
 | Name                       | Description                                    | Default? |
 |----------------------------|------------------------------------------------|----------|
 | `tls-native-tls`           | Enables Native TLS support                     | No       |
-| `tls-rustls-aws-lc-rs`     | Enables Rustls with the AWS-LC crypto provider | No       |
-| `tls-rustls-ring`          | Enables Rustls with the Ring crypto provider   | Yes      |
+| `tls-rustls-aws-lc-rs`     | Enables Rustls with the AWS-LC crypto provider | Yes      |
+| `tls-rustls-ring`          | Enables Rustls with the Ring crypto provider   | No       |
 | `url`                      | Enables URL class path entries on native hosts | No       |
 
-The TLS backend features are alternatives. To select a non-default backend without compiling Ring,
-disable default features and enable `tls-native-tls` or `tls-rustls-aws-lc-rs`.
+The TLS backend features are alternatives. To select a non-default backend without compiling AWS-LC,
+disable default features and enable `tls-native-tls` or `tls-rustls-ring`.

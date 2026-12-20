@@ -51,7 +51,7 @@ ristretto_classloader = { path = "../ristretto_classloader" }
 tempfile = { workspace = true }
 
 [features]
-default = ["audio", "gui", "tls-rustls-ring"]
+default = ["audio", "gui", "tls-rustls-aws-lc-rs"]
 audio = [
     "ristretto_vm/audio",
 ]

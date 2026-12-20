@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "26D18C18-98AD-4A7B-8AB4-9E1ED6C86D33"
-path-guid = "F1C9F1ED-0C1F-4A94-AA67-834C4A7101CF"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_javadoc"
@@ -53,7 +50,7 @@ tempfile = { workspace = true }
 walkdir = { workspace = true }
 
 [features]
-default = ["cli", "tls-rustls-ring"]
+default = ["cli", "tls-rustls-aws-lc-rs"]
 cli = ["dep:tracing-subscriber"]
 tls-native-tls = ["ristretto_vm/tls-native-tls"]
 tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]

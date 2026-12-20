@@ -29,8 +29,8 @@ Both compiler backend features are enabled by default.
 | --- | :---: | --- |
 | `ristretto` | Yes | Enables the pure-Rust `ristretto_compiler` backend (`CompilerBackend::Ristretto`, default when enabled) and `ErrorFormat` / `ColorMode` diagnostic options. |
 | `openjdk` | Yes | Enables the OpenJDK `javac` backend hosted in `ristretto_vm` (`CompilerBackend::OpenJdk`), VM configuration (`Configuration`, `Compiler::new`, `Compiler::vm`), and automatic fallback for annotation processors, plugins, and `--enable-preview`. |
-| `tls-rustls-ring` | Yes | HTTPS runtime downloads using `rustls` with the `ring` provider. |
-| `tls-rustls-aws-lc-rs` | No | HTTPS runtime downloads using `rustls` with `aws-lc-rs`. |
+| `tls-rustls-aws-lc-rs` | Yes | HTTPS runtime downloads using `rustls` with `aws-lc-rs`. |
+| `tls-rustls-ring` | No | HTTPS runtime downloads using `rustls` with the `ring` provider. |
 | `tls-native-tls` | No | HTTPS runtime downloads using the platform native TLS stack. |
 | `url` | No | Support loading class path entries from HTTP(S) URLs. |
 
@@ -43,7 +43,7 @@ To depend only on the pure-Rust compiler without compiling or linking `ristretto
 
 ```toml
 [dependencies]
-ristretto_javac = { version = "0.37.0", default-features = false, features = ["ristretto", "tls-rustls-ring"] }
+ristretto_javac = { version = "0.37.0", default-features = false, features = ["ristretto", "tls-rustls-aws-lc-rs"] }
 ```
 
 To depend only on the OpenJDK compiler hosted in `ristretto_vm` without compiling
@@ -51,7 +51,7 @@ To depend only on the OpenJDK compiler hosted in `ristretto_vm` without compilin
 
 ```toml
 [dependencies]
-ristretto_javac = { version = "0.37.0", default-features = false, features = ["openjdk", "tls-rustls-ring"] }
+ristretto_javac = { version = "0.37.0", default-features = false, features = ["openjdk", "tls-rustls-aws-lc-rs"] }
 ```
 
 ## CLI
@@ -84,13 +84,13 @@ RISTRETTO_ERROR_FORMAT=annotated javac -d classes HelloWorld.java
 Install the CLI with only the pure-Rust compiler (no JVM dependency):
 
 ```shell
-cargo install ristretto_javac --no-default-features --features ristretto,tls-rustls-ring
+cargo install ristretto_javac --no-default-features --features ristretto,tls-rustls-aws-lc-rs
 ```
 
 Install the CLI with only the OpenJDK backend:
 
 ```shell
-cargo install ristretto_javac --no-default-features --features openjdk,tls-rustls-ring
+cargo install ristretto_javac --no-default-features --features openjdk,tls-rustls-aws-lc-rs
 ```
 
 ## Library

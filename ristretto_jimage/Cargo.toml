@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "36F5588A-56FF-4592-8982-1443B43BD2FA"
-path-guid = "94980218-2330-4729-ADC9-13285A04E197"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jimage"

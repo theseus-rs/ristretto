@@ -105,22 +105,33 @@ methods in a persistent interactive session, and the
 [Browser Desktop](https://theseus-rs.github.io/ristretto/desktop/) runs interactive AWT, Swing,
 SwingSet, Applets (with LiveConnect `JSObject`), and JNLP Web Start apps directly on HTML5 Canvas.
 
-The Ristretto `java` runtime can be installed using the following methods:
+The complete Ristretto JDK toolchain (all 20 CLI tools) can be installed with a single command:
+
+### Homebrew (macOS / Linux)
+
+```shell
+brew install ristretto
+```
+
+*(Or from the prebuilt tap: `brew install theseus-rs/tap/ristretto`. On macOS, `ristretto` is
+keg-only to avoid shadowing `/usr/bin/java`; prepend `$(brew --prefix ristretto)/bin` to `PATH`.)*
 
 ### Linux / macOS
 
 ```shell
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto_java-installer.sh | sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto-installer.sh | sh
 ```
 
 ### Windows
 
-```shell
-irm https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto_java-installer.ps1 | iex
+```powershell
+irm https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto-installer.ps1 | iex
 ```
 
-For more information, and additional installation instructions (cargo, homebrew, msi), visit the
-[ristretto](https://theseus-rs.github.io/ristretto/ristretto_java/) site.
+Standalone `java` installers (`ristretto_java-installer.sh`, `ristretto_java-installer.ps1`, MSI),
+prebuilt archives for 59 targets, and per-crate `cargo install ristretto_<tool>` instructions are
+available on the [ristretto](https://theseus-rs.github.io/ristretto/) site and
+[GitHub Releases](https://github.com/theseus-rs/ristretto/releases/latest).
 
 Run a compiled `HelloWorld.class` in the current directory using its class name (without `.class`):
 

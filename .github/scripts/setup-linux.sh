@@ -38,7 +38,7 @@ install_missing() {
 # Hosted images already supply many of these packages. Request only missing
 # ones so apt does not upgrade the preinstalled toolchain on every test shard.
 missing=()
-for package in build-essential libasound2-dev libfontconfig-dev pkg-config xvfb xauth; do
+for package in build-essential cmake libasound2-dev libfontconfig-dev pkg-config xvfb xauth; do
     if [[ $(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null) != installed ]]; then
         missing+=("$package")
     fi

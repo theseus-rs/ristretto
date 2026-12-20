@@ -8,7 +8,7 @@ alsa_sha512="2716cc3a2299da4a1a170d734af082d78dc452b253179d0f1a9ec190140734aecf0
 alsa_build_dir="$(mktemp -d)"
 trap 'rm -rf "${alsa_build_dir}"' EXIT
 
-apk add --no-cache build-base curl linux-headers pkgconf
+apk add --no-cache build-base cmake curl linux-headers pkgconf
 cd "${alsa_build_dir}"
 curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --remote-name \
   "https://www.alsa-project.org/files/pub/lib/${alsa_archive}"

@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "E84B2C91-5F3A-4D72-8C19-6A4E9B2D8F35"
-path-guid = "B29F6E40-8C17-4A5D-9E23-7D1C8A5F4B62"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jdeps"

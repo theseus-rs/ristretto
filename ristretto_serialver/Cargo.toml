@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "C2B3ACB9-EEC6-41C7-8C18-D70D68721FF4"
-path-guid = "711277F8-67BD-42D4-930F-0BFEF119AD67"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_serialver"

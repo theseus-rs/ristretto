@@ -35,8 +35,8 @@
 //!
 //! | Feature | Default | Description |
 //! |---|---|---|
-//! | `tls-rustls-ring` | Yes | HTTPS runtime downloads using `rustls` with the `ring` provider. |
-//! | `tls-rustls-aws-lc-rs` | No | HTTPS runtime downloads using `rustls` with `aws-lc-rs`. |
+//! | `tls-rustls-aws-lc-rs` | Yes | HTTPS runtime downloads using `rustls` with `aws-lc-rs`. |
+//! | `tls-rustls-ring` | No | HTTPS runtime downloads using `rustls` with the `ring` provider. |
 //! | `tls-native-tls` | No | HTTPS runtime downloads using the platform native TLS stack. |
 //! | `url` | No | Support loading class path entries from HTTP(S) URLs. |
 

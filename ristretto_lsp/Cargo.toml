@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "A63A4C8B-5D4F-4E91-B2A7-8F3E1C4D9021"
-path-guid = "C94F71E2-8B13-4A6D-9E52-3D7B6A01F488"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_lsp"
@@ -45,14 +42,14 @@ walkdir = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 ristretto_resolver = { path = "../ristretto_resolver", version = "0.37.0", default-features = false, optional = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"], optional = true }
+tokio = { workspace = true, features = ["rt"], optional = true }
 
 [dev-dependencies]
 ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 
 [features]
-default = ["cli", "tls-rustls-ring"]
+default = ["cli", "tls-rustls-aws-lc-rs"]
 cli = [
     "dep:clap",
     "dep:dirs",

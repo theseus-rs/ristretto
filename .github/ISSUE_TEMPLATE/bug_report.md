@@ -24,7 +24,7 @@ assignees: ''
 
 **How did you install ristretto `java`?**
 
-<!-- ristretto_java-installer.sh, homebrew, GitHub release, etc. -->
+<!-- brew install ristretto, ristretto-installer.sh, ristretto_java-installer.sh, GitHub release, cargo, etc. -->
 
 ### Information about your environment
 

@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "807B9250-2103-49CD-A7F2-80B197959344"
-path-guid = "C5AEE445-1C93-4BAA-9AD0-95E07BACABA8"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jarsigner"
@@ -53,7 +50,7 @@ ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 
 [features]
-default = ["cli", "tls-rustls-ring"]
+default = ["cli", "tls-rustls-aws-lc-rs"]
 cli = ["dep:tracing-subscriber"]
 tls-native-tls = ["ristretto_vm/tls-native-tls"]
 tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]

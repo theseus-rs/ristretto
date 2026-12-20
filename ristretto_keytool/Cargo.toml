@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "5ED47004-E1D5-467B-89AF-A0E1B72F1E74"
-path-guid = "1983CD8F-F27D-4A56-A283-D678AD41ACE7"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_keytool"
@@ -52,7 +49,7 @@ ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
 
 [features]
-default = ["cli", "tls-rustls-ring"]
+default = ["cli", "tls-rustls-aws-lc-rs"]
 cli = ["dep:tracing-subscriber"]
 tls-native-tls = ["ristretto_vm/tls-native-tls"]
 tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]

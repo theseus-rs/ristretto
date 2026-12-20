@@ -21,8 +21,8 @@
 //! ## Cargo Features
 //!
 //! - `audio` (default): enables `javax.sound` audio support.
-//! - `tls-rustls-ring` (default): TLS backed by `rustls` + `ring`.
-//! - `tls-rustls-aws-lc-rs`: TLS backed by `rustls` + `aws-lc-rs`.
+//! - `tls-rustls-aws-lc-rs` (default): TLS backed by `rustls` + `aws-lc-rs`.
+//! - `tls-rustls-ring`: TLS backed by `rustls` + `ring`.
 //! - `tls-native-tls`: TLS backed by the platform's native TLS stack.
 //! - `url`: enables URL-based classpath loading.
 //! - `startup-trace`: enables startup phase tracing diagnostics.
