@@ -21,7 +21,7 @@ mod wasi {
 
     #[expect(
         unsafe_code,
-        reason = "wasm32-wasi without atomics is single-threaded; WASI P3 tears down TLS on every component export return, so scheduler state must live in instance-global storage"
+        reason = "wasm32-wasip3 without atomics is single-threaded. Scheduler state must outlive the thread-local storage destroyed on return from each component export."
     )]
     // SAFETY: Compilation fails above if `target_feature = "atomics"` is enabled, so only a single
     // thread accesses this static inside a Wasm instance.

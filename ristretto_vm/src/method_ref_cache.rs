@@ -20,7 +20,7 @@
 
 use crate::Error::InternalError;
 use crate::JavaError::IllegalAccessError;
-use crate::intrinsic_methods::{IntrinsicMethod, MethodRegistry};
+use crate::intrinsic_methods::{BoundIntrinsic, MethodRegistry};
 use crate::reference_cache::ReferenceCache;
 use ahash::AHashSet;
 use ristretto_classfile::{FieldType, JavaStr, MethodAccessFlags};
@@ -34,7 +34,7 @@ use std::sync::{Arc, OnceLock};
 #[must_use]
 pub(crate) fn method_can_inline_interpret(
     method: &Method,
-    intrinsic: Option<IntrinsicMethod>,
+    intrinsic: Option<BoundIntrinsic>,
 ) -> bool {
     intrinsic.is_none()
         && !method.is_native()
@@ -55,7 +55,7 @@ pub(crate) fn is_object_init_method(class: &Class, method: &Method) -> bool {
 pub(crate) struct SpecialTarget {
     pub(crate) class: Arc<Class>,
     pub(crate) method: Arc<Method>,
-    pub(crate) intrinsic: Option<IntrinsicMethod>,
+    pub(crate) intrinsic: Option<BoundIntrinsic>,
     pub(crate) can_inline_interpret: bool,
     pub(crate) is_object_init: bool,
 }
@@ -94,7 +94,7 @@ pub struct ResolvedMethodRef {
     /// The resolved method.
     pub method: Arc<Method>,
     /// Intrinsic bound to this actual target in the owning VM, including a cached miss.
-    pub intrinsic: Option<IntrinsicMethod>,
+    pub(crate) intrinsic: Option<BoundIntrinsic>,
     /// Precomputed check: non-intrinsic, non-native, non-synchronized, non-scoped interpreted target.
     pub(crate) can_inline_interpret: bool,
     /// Whether this target is `java/lang/Object.<init>()V`.
@@ -132,13 +132,13 @@ impl ResolvedMethodRef {
     /// * `invoke_kind` - The kind of invocation
     /// * `method_descriptor` - The call site descriptor (may differ from method's for polymorphic methods)
     #[must_use]
-    pub fn new(
+    pub(crate) fn new(
         referenced_class: Arc<Class>,
         declaring_class: Arc<Class>,
         method: Arc<Method>,
         invoke_kind: InvokeKind,
         method_descriptor: String,
-        intrinsic: Option<IntrinsicMethod>,
+        intrinsic: Option<BoundIntrinsic>,
     ) -> Self {
         let method_name = method.name().to_string();
 
@@ -248,13 +248,7 @@ impl ResolvedMethodRef {
         let target = self
             .referenced_class
             .select_special_method(caller, &resolved)?;
-        let intrinsic = registry
-            .method(
-                target.declaring_class.name(),
-                target.method.name(),
-                target.method.descriptor(),
-            )
-            .copied();
+        let intrinsic = registry.bind(target.declaring_class.name(), &target.method)?;
         let can_inline_interpret = method_can_inline_interpret(&target.method, intrinsic);
         let is_object_init = is_object_init_method(&target.declaring_class, &target.method);
         Ok(self.special_target.get_or_init(|| SpecialTarget {
@@ -271,7 +265,7 @@ impl ResolvedMethodRef {
         &self,
         caller: &Arc<Class>,
         registry: &MethodRegistry,
-    ) -> crate::Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
+    ) -> crate::Result<(ResolvedMethod, Option<BoundIntrinsic>)> {
         let target = self.select_special_ref(caller, registry)?;
         Ok((
             ResolvedMethod {
@@ -356,7 +350,7 @@ pub struct ReceiverTarget {
     pub class: Arc<Class>,
     pub method: Arc<Method>,
     /// Intrinsic bound to this actual target in the owning VM, including a cached miss.
-    pub intrinsic: Option<IntrinsicMethod>,
+    pub(crate) intrinsic: Option<BoundIntrinsic>,
     /// Precomputed check: non-intrinsic, non-native, non-synchronized, non-scoped interpreted target.
     pub can_inline_interpret: bool,
 }

@@ -74,7 +74,7 @@ pub use module_access::{
 pub use native_memory::NativeBacking;
 pub use native_memory::{NativeAccessResult, NativeMemory};
 pub use parameters::Parameters;
-pub use resource_manager::ResourceManager;
+pub use resource_manager::{ResourceEntry, ResourceManager};
 pub use rust_value::{RustValue, ValueConversion};
 pub use sandbox::{SandboxMode, SandboxPolicy};
 use std::pin::Pin;

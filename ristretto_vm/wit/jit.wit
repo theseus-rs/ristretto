@@ -8,3 +8,7 @@ interface compiler {
     /// Releases a previously allocated `__indirect_function_table` slot for reuse.
     release: func(slot: u32);
 }
+
+world jit-guest {
+    import compiler;
+}

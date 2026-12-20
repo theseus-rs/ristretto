@@ -62,14 +62,22 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 walkdir = { workspace = true }
 
+[target.'cfg(target_os = "wasi")'.dev-dependencies]
+wit-bindgen = { workspace = true }
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 rayon = { workspace = true }
 ristretto_jdb = { path = "../ristretto_jdb" }
 ristretto_test_util = { path = "../ristretto_test_util" }
 ristretto_resolver = { path = "../ristretto_resolver" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-wasmtime = { workspace = true }
+
+# The Wasmtime JIT harness mounts the host's Linux JDK in the WASI guest.
+[target.'cfg(all(target_os = "linux", target_endian = "little", target_pointer_width = "64"))'.dev-dependencies]
+http = { workspace = true }
+wasmtime = { workspace = true, features = ["debug"] }
 wasmtime-wasi = { workspace = true }
+wasmtime-wasi-http = { workspace = true }
 
 [features]
 default = ["audio", "gui", "tls-rustls-ring"]

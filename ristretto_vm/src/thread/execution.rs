@@ -26,6 +26,7 @@ use crate::frame::fast_dispatch::{FastDispatchConfig, FastSyncLoopExit};
 use crate::frame::{
     BatchExit, CallParameters, ExecutionResult, FrameState, INSTRUCTION_BATCH_SIZE, MethodCall,
 };
+use crate::intrinsic_methods::{BoundIntrinsic, validate_custom_return};
 use crate::java_object::JavaObject;
 use crate::local_variables::FrameValue;
 use crate::rust_value::process_values;
@@ -633,9 +634,9 @@ impl Thread {
         let method_registry = vm.method_registry();
         let mut rust_method = match intrinsic {
             crate::frame::IntrinsicBinding::Resolved(method) => method,
-            crate::frame::IntrinsicBinding::Unresolved => method_registry
-                .method(class_name, method_name, method_descriptor)
-                .copied(),
+            crate::frame::IntrinsicBinding::Unresolved => {
+                method_registry.bind(class_name, &method)?
+            }
         };
         if rust_method.is_none() && method.is_native() {
             rust_method =
@@ -802,12 +803,12 @@ impl Thread {
             #[cfg(feature = "execution-profile")]
             self.vm()?.execution_recorder.intrinsic(&class, &method);
             let result = match rust_method {
-                IntrinsicMethod::Sync(function) => {
+                BoundIntrinsic::Builtin(IntrinsicMethod::Sync(function)) => {
                     let parameters = CallerFrame::into_parameters(&mut caller, parameters)?;
                     let _restored = caller.as_mut().and_then(CallerFrame::restore);
                     function(thread, parameters)
                 }
-                IntrinsicMethod::SyncFast { try_fast, fallback } => {
+                BoundIntrinsic::Builtin(IntrinsicMethod::SyncFast { try_fast, fallback }) => {
                     if let Some(fast_res) =
                         Self::try_run_fast_intrinsic(&thread, try_fast, &parameters, &mut caller)?
                     {
@@ -818,10 +819,10 @@ impl Thread {
                         fallback(thread, parameters)
                     }
                 }
-                IntrinsicMethod::AsyncFast {
+                BoundIntrinsic::Builtin(IntrinsicMethod::AsyncFast {
                     try_fast,
                     async_fallback,
-                } => {
+                }) => {
                     if let Some(fast_res) =
                         Self::try_run_fast_intrinsic(&thread, try_fast, &parameters, &mut caller)?
                     {
@@ -832,10 +833,24 @@ impl Thread {
                         async_fallback(thread, parameters).await
                     }
                 }
-                IntrinsicMethod::Async(function) => {
+                BoundIntrinsic::Builtin(IntrinsicMethod::Async(function)) => {
                     let parameters = CallerFrame::into_parameters(&mut caller, parameters)?;
                     let _restored = caller.as_mut().and_then(CallerFrame::restore);
                     function(thread, parameters).await
+                }
+                BoundIntrinsic::CustomSync(id) => {
+                    let handler = self.vm()?.method_registry().resolve_custom_sync(id)?;
+                    let parameters = CallerFrame::into_parameters(&mut caller, parameters)?;
+                    let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                    let result = handler(thread, parameters);
+                    validate_custom_return(self, &class, &method, result).await
+                }
+                BoundIntrinsic::CustomAsync(id) => {
+                    let handler = self.vm()?.method_registry().resolve_custom_async(id)?;
+                    let parameters = CallerFrame::into_parameters(&mut caller, parameters)?;
+                    let _restored = caller.as_mut().and_then(CallerFrame::restore);
+                    let result = handler(thread, parameters).await;
+                    validate_custom_return(self, &class, &method, result).await
                 }
             };
             let monitor_result = monitor_guard.release();

@@ -518,6 +518,15 @@ impl VM {
         &self.method_registry
     }
 
+    /// Get the per-VM typed resource manager.
+    ///
+    /// Resources pre-registered via [`ConfigurationBuilder::add_resource`] or lazily created with
+    /// [`ResourceManager::get_or_init`] are accessible here and from custom intrinsic handlers.
+    #[must_use]
+    pub fn resource_manager(&self) -> &ResourceManager {
+        &self.resource_manager
+    }
+
     /// Get a shared handle to the method registry (used by background JIT workers without
     /// retaining an `Arc<VM>`).
     #[cfg(any(

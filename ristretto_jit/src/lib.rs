@@ -18,7 +18,7 @@
 //! - `x86_64` (Linux, macOS, Windows, BSD) — native Cranelift machine code
 //! - `aarch64` (Linux, macOS, Windows, BSD) — native Cranelift machine code
 //! - `riscv64` (Linux) — native Cranelift machine code
-//! - `wasm32` (`wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip3`) — Cranelift CLIF
+//! - `wasm32` (`wasm32-unknown-unknown`, `wasm32-wasip3`) — Cranelift CLIF
 //!   mid-end with structured WebAssembly lowering and dynamic module instantiation
 //!
 //! Other platforms (such as non-Wasm 32-bit targets and big-endian architectures) execute cleanly

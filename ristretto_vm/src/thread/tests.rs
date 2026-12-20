@@ -387,7 +387,8 @@ async fn test_interpreted_target_cache_preserves_intrinsics_and_synchronization(
     call.intrinsic = crate::frame::IntrinsicBinding::Resolved(
         vm.method_registry()
             .method(call.class.name(), "hashCode", "()I")
-            .copied(),
+            .copied()
+            .map(crate::intrinsic_methods::BoundIntrinsic::Builtin),
     );
     assert!(!stack.can_push_interpreted(&vm, &call));
     Ok(())
@@ -679,7 +680,11 @@ async fn test_sync_and_async_intrinsic_dispatch_releases_monitor() -> Result<()>
             caller.stack.push(value.clone())?;
         }
         let call = MethodCall {
-            intrinsic: crate::frame::IntrinsicBinding::Resolved(intrinsic.copied()),
+            intrinsic: crate::frame::IntrinsicBinding::Resolved(
+                intrinsic
+                    .copied()
+                    .map(crate::intrinsic_methods::BoundIntrinsic::Builtin),
+            ),
             class: class.clone(),
             method: method.clone(),
             parameters: CallParameters::Stack(arguments.len()),

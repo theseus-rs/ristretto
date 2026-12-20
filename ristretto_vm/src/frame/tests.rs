@@ -467,3 +467,21 @@ fn test_adjust_parameters() {
         ]
     );
 }
+
+#[test]
+fn test_intrinsic_binding_debug() {
+    use crate::intrinsic_methods::BoundIntrinsic;
+
+    assert_eq!(format!("{:?}", IntrinsicBinding::Unresolved), "Unresolved");
+    assert_eq!(
+        format!("{:?}", IntrinsicBinding::Resolved(None)),
+        "Resolved(None)"
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            IntrinsicBinding::Resolved(Some(BoundIntrinsic::CustomSync(2)))
+        ),
+        "Resolved(Some(CustomSync(2)))"
+    );
+}

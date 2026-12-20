@@ -22,7 +22,7 @@ mod intrinsics;
 mod invoke;
 mod monitor;
 
-pub(crate) use intrinsics::SyncIntrinsicDesc;
+pub(crate) use intrinsics::{SyncIntrinsicDesc, SyncTrampolineIntrinsic};
 
 use crate::Error::InternalError;
 use crate::{Result, Thread, VM};

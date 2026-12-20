@@ -1,7 +1,7 @@
-use super::exceptions::record_error;
+use super::exceptions::{FastStackSyncGuard, record_error};
 use super::monitor::inflate_current_thread_thin_lock;
 use super::{ctx_and_vm, encode_opt_value, guard_ffi, run_async_gc_safe_coop, tlab_sync_in};
-use crate::intrinsic_methods::IntrinsicMethod;
+use crate::intrinsic_methods::{IntrinsicMethod, SyncCustomHandler, validate_custom_return_kind};
 use ristretto_classfile::FieldType;
 use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, GcObject, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
@@ -9,15 +9,20 @@ use ristretto_jit::fast::{FastJitContext, FastShadowFrame, FastValueKind};
 use ristretto_types::Parameters;
 use std::sync::Arc;
 
+/// Resolved intrinsic target pinned inside a compiled Fast-JIT sync-intrinsic trampoline.
+pub(crate) enum SyncTrampolineIntrinsic {
+    Builtin(IntrinsicMethod),
+    CustomSync(SyncCustomHandler),
+}
+
 /// Pinned descriptor for a Fast-JIT sync-intrinsic trampoline, retained inside the trampoline's
 /// `FastIcTable` for as long as the compiled `FastFunction` remains reachable.
-#[derive(Debug)]
 pub(crate) struct SyncIntrinsicDesc {
-    pub(crate) intrinsic: IntrinsicMethod,
+    pub(crate) intrinsic: SyncTrampolineIntrinsic,
     pub(crate) arg_kinds: Box<[FastValueKind]>,
     pub(crate) ret_type: Option<FieldType>,
-    /// True only for intrinsics that may observe or mutate JVM monitor ownership (e.g.
-    /// `Object.notify*`, `Thread.holdsLock`, `Unsafe.monitor*`, management thread locks).
+    /// True for all custom handlers and built-ins that may observe or mutate JVM monitor
+    /// ownership (e.g. `Object.notify*`, `Thread.holdsLock`, `Unsafe.monitor*`).
     /// Pure intrinsics such as `System.nanoTime` or `System.arraycopy` do not need to inflate
     /// active per-thread thin locks.
     pub(crate) may_touch_monitors: bool,
@@ -100,12 +105,72 @@ fn record_intrinsic_error(
     0
 }
 
+fn run_sync_with_lazy_tlab_flush(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &super::FastVmContext<'_>,
+    call: impl FnOnce() -> crate::Result<Option<Value>>,
+) -> crate::Result<Option<Value>> {
+    let (sync_res, tlab_mutated) = vm_ctx.gc_ctx.with_lazy_jit_tlab_flush(
+        jit_ctx.tlab_cursor,
+        jit_ctx.tlab_span_start,
+        jit_ctx.local_alloc_objects,
+        jit_ctx.shadow_frame_top.cast(),
+        call,
+    );
+    if tlab_mutated || vm_ctx.gc.current_alloc_mark_word() != jit_ctx.alloc_mark_word {
+        tlab_sync_in(jit_ctx, vm_ctx);
+    }
+    sync_res
+}
+
+fn dispatch_trampoline_intrinsic(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut super::FastVmContext<'_>,
+    desc: &SyncIntrinsicDesc,
+    params: Parameters,
+) -> Option<crate::Result<Option<Value>>> {
+    match &desc.intrinsic {
+        SyncTrampolineIntrinsic::Builtin(
+            IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. },
+        ) => {
+            let thread = vm_ctx.thread.clone();
+            Some(run_sync_with_lazy_tlab_flush(jit_ctx, vm_ctx, || {
+                func(thread, params)
+            }))
+        }
+        SyncTrampolineIntrinsic::Builtin(
+            IntrinsicMethod::Async(async_fn)
+            | IntrinsicMethod::AsyncFast {
+                async_fallback: async_fn,
+                ..
+            },
+        ) => {
+            let async_fn = *async_fn;
+            let thread = vm_ctx.thread.clone();
+            run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move { async_fn(thread, params).await },
+                |opt_val| opt_val,
+            )
+        }
+        SyncTrampolineIntrinsic::CustomSync(handler) => {
+            let _stack_sync = FastStackSyncGuard::enter(jit_ctx, vm_ctx);
+            let thread = vm_ctx.thread.clone();
+            Some(run_sync_with_lazy_tlab_flush(jit_ctx, vm_ctx, || {
+                validate_custom_return_kind(desc.ret_type.as_ref(), handler(thread, params)?)
+            }))
+        }
+    }
+}
+
 /// Unified C-ABI runtime bridge for all compiled Fast-JIT sync-intrinsic trampolines.
 ///
 /// Dispatches [`IntrinsicMethod::SyncFast`] and [`IntrinsicMethod::AsyncFast`] directly via
 /// zero-refcount [`BorrowedValue`] slices with zero `Arc` clones, zero `GlobalRoots` updates, and
 /// zero `Parameters` materialization on the hot path, and supports all [`IntrinsicMethod::Sync`]
-/// methods directly on the attached mutator thread while lazily flushing JIT TLAB state on demand.
+/// and synchronous custom intrinsic methods directly on the attached mutator thread while lazily
+/// flushing JIT TLAB state on demand.
 pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
     ctx: *mut FastJitContext,
     desc_ptr: *const u8,
@@ -139,7 +204,9 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             // `nanoTime`, `Math.*`, `Float.*`, `Double.*`): skip TLAB flush, mark-word check, and
             // monitor inflation completely.
             if desc.pure_no_gc
-                && let IntrinsicMethod::SyncFast { try_fast, .. } = desc.intrinsic
+                && let SyncTrampolineIntrinsic::Builtin(IntrinsicMethod::SyncFast {
+                    try_fast, ..
+                }) = desc.intrinsic
             {
                 let fast_res = if desc.arg_kinds.is_empty() {
                     Some(try_fast(vm_ctx.thread, &[]))
@@ -159,8 +226,10 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             }
 
             // Zero-refcount borrowed fast path for `SyncFast` and `AsyncFast`.
-            if let IntrinsicMethod::SyncFast { try_fast, .. }
-            | IntrinsicMethod::AsyncFast { try_fast, .. } = desc.intrinsic
+            if let SyncTrampolineIntrinsic::Builtin(
+                IntrinsicMethod::SyncFast { try_fast, .. }
+                | IntrinsicMethod::AsyncFast { try_fast, .. },
+            ) = desc.intrinsic
             {
                 let mut borrowed_buf = [BorrowedValue::Int(0); 8];
                 if let Some(n) =
@@ -188,39 +257,8 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             }
 
             let params = build_owned_parameters(vm_ctx.gc, &desc.arg_kinds, raw_args);
-
-            let result = match desc.intrinsic {
-                IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. } => {
-                    let (sync_res, tlab_mutated) = vm_ctx.gc_ctx.with_lazy_jit_tlab_flush(
-                        jit_ctx.tlab_cursor,
-                        jit_ctx.tlab_span_start,
-                        jit_ctx.local_alloc_objects,
-                        jit_ctx.shadow_frame_top.cast(),
-                        || func(vm_ctx.thread.clone(), params),
-                    );
-                    if tlab_mutated
-                        || vm_ctx.gc.current_alloc_mark_word() != jit_ctx.alloc_mark_word
-                    {
-                        tlab_sync_in(jit_ctx, vm_ctx);
-                    }
-                    sync_res
-                }
-                IntrinsicMethod::Async(async_fn)
-                | IntrinsicMethod::AsyncFast {
-                    async_fallback: async_fn,
-                    ..
-                } => {
-                    let thread = vm_ctx.thread.clone();
-                    let Some(async_res) = run_async_gc_safe_coop(
-                        jit_ctx,
-                        vm_ctx,
-                        async move { async_fn(thread, params).await },
-                        |opt_val| opt_val,
-                    ) else {
-                        return 0;
-                    };
-                    async_res
-                }
+            let Some(result) = dispatch_trampoline_intrinsic(jit_ctx, vm_ctx, desc, params) else {
+                return 0;
             };
 
             match result {

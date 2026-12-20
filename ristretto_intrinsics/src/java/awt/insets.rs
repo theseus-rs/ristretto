@@ -20,8 +20,6 @@ mod tests {
     #[tokio::test]
     async fn test_init_ids() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = init_ids(thread.clone(), Parameters::default())?;
-        assert_eq!(result, None);
         #[cfg(not(target_family = "wasm"))]
         {
             let insets = thread
@@ -33,6 +31,8 @@ mod tests {
                 .await?;
             assert!(!insets.is_null());
         }
+        let result = init_ids(thread, Parameters::default())?;
+        assert_eq!(result, None);
         Ok(())
     }
 }

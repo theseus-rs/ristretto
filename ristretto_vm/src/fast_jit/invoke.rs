@@ -6,7 +6,7 @@ use super::{
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
 use crate::instruction::{select_interface_target_for_thread, select_virtual_target_for_thread};
-use crate::intrinsic_methods::IntrinsicMethod;
+use crate::intrinsic_methods::{BoundIntrinsic, IntrinsicMethod};
 use crate::method_ref_cache::InvokeKind;
 use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags};
 use ristretto_classloader::{Class, GcObject, Method, Value};
@@ -362,9 +362,12 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         && !resolved.has_call_site_type();
                     if sync_intrinsic_eligible
                         && let Some(
-                            intr @ (IntrinsicMethod::Sync(_)
-                            | IntrinsicMethod::SyncFast { .. }
-                            | IntrinsicMethod::AsyncFast { .. }),
+                            intr @ (BoundIntrinsic::Builtin(
+                                IntrinsicMethod::Sync(_)
+                                | IntrinsicMethod::SyncFast { .. }
+                                | IntrinsicMethod::AsyncFast { .. },
+                            )
+                            | BoundIntrinsic::CustomSync(_)),
                         ) = intrinsic
                         && let Some(c) = vm.compiler()
                         && let Some(callee_fn) =

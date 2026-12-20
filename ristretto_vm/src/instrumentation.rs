@@ -826,7 +826,7 @@ impl Thread {
         class_name: &str,
         method_name: &str,
         method_descriptor: &str,
-    ) -> Option<crate::IntrinsicMethod> {
+    ) -> Option<crate::intrinsic_methods::BoundIntrinsic> {
         let mgr = InstrumentationManager::try_for_vm(vm)?;
         if !mgr.has_native_prefixes() {
             return None;
@@ -838,8 +838,10 @@ impl Thread {
             let mut stripped = false;
             for prefix in &prefixes {
                 if let Some(rest) = current.strip_prefix(prefix.as_str()) {
-                    if let Some(found) = registry.method(class_name, rest, method_descriptor) {
-                        return Some(*found);
+                    if let Some(found) =
+                        registry.bind_native_by_name(class_name, rest, method_descriptor)
+                    {
+                        return Some(found);
                     }
                     current = rest;
                     stripped = true;
@@ -850,5 +852,68 @@ impl Thread {
                 return None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ConfigurationBuilder;
+    use crate::intrinsic_methods::BoundIntrinsic;
+
+    #[tokio::test]
+    async fn test_resolve_prefixed_intrinsic_builtin_and_custom() -> Result<()> {
+        let config = ConfigurationBuilder::new()
+            .add_sync_intrinsic("dev/example/Prefixed.op()V", |_, _| Ok(None))
+            .build()?;
+        let vm = VM::new(config).await?;
+
+        assert!(
+            Thread::resolve_prefixed_intrinsic(&vm, "dev/example/Prefixed", "__wrap_op", "()V")
+                .is_none()
+        );
+
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        let agent = mgr.register_agent(
+            "agent.jar".to_string(),
+            AgentCapabilities {
+                can_set_native_method_prefix: true,
+                ..AgentCapabilities::default()
+            },
+            false,
+        );
+        mgr.set_native_method_prefixes(
+            agent.handle(),
+            false,
+            vec!["__outer_".to_string(), "__inner_".to_string()],
+        );
+
+        assert!(matches!(
+            Thread::resolve_prefixed_intrinsic(&vm, "dev/example/Prefixed", "__outer_op", "()V"),
+            Some(BoundIntrinsic::CustomSync(_))
+        ));
+        assert!(matches!(
+            Thread::resolve_prefixed_intrinsic(
+                &vm,
+                "dev/example/Prefixed",
+                "__outer___inner_op",
+                "()V"
+            ),
+            Some(BoundIntrinsic::CustomSync(_))
+        ));
+        assert!(matches!(
+            Thread::resolve_prefixed_intrinsic(&vm, "java/lang/Object", "__outer_hashCode", "()I"),
+            Some(BoundIntrinsic::Builtin(_))
+        ));
+        assert!(
+            Thread::resolve_prefixed_intrinsic(
+                &vm,
+                "dev/example/Prefixed",
+                "__outer_missing",
+                "()V"
+            )
+            .is_none()
+        );
+        Ok(())
     }
 }
