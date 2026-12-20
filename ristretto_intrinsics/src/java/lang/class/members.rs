@@ -19,7 +19,7 @@ pub async fn get_declared_classes_0<T: Thread + 'static>(
     let class = get_class_no_init(&*thread, &class).await?;
     let mut declared_classes = Vec::new();
 
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     let constant_pool = &class_file.constant_pool;
     let inner_classes = class_file
         .attributes
@@ -106,7 +106,7 @@ pub async fn get_declared_constructors_0<T: Thread + 'static>(
                 Attribute::Signature {
                     signature_index, ..
                 } => {
-                    let class_file = class.class_file();
+                    let class_file = class.current_class_file();
                     let constant_pool = &class_file.constant_pool;
                     let signature = constant_pool.try_get_utf8(*signature_index)?;
                     method_signature = signature.to_object(&thread).await?;
@@ -216,7 +216,7 @@ pub async fn get_declared_fields_0<T: Thread + 'static>(
                 Attribute::Signature {
                     signature_index, ..
                 } => {
-                    let class_file = class.class_file();
+                    let class_file = class.current_class_file();
                     let constant_pool = &class_file.constant_pool;
                     let signature = constant_pool.try_get_utf8(*signature_index)?;
                     field_signature = signature.to_object(&thread).await?;
@@ -350,7 +350,7 @@ pub async fn get_declared_methods_0<T: Thread + 'static>(
                 Attribute::Signature {
                     signature_index, ..
                 } => {
-                    let class_file = class.class_file();
+                    let class_file = class.current_class_file();
                     let constant_pool = &class_file.constant_pool;
                     let signature = constant_pool.try_get_utf8(*signature_index)?;
                     method_signature = signature.to_object(&thread).await?;
@@ -454,7 +454,7 @@ pub async fn get_declaring_class_0<T: Thread + 'static>(
 
     // A dollar sign is legal in an ordinary binary name. Only InnerClasses metadata
     // establishes a declaring class; local and anonymous classes have no outer index.
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     let constant_pool = &class_file.constant_pool;
     for attribute in &class_file.attributes {
         if let Attribute::InnerClasses { classes, .. } = attribute {
@@ -480,7 +480,7 @@ pub async fn get_enclosing_method_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     for attribute in &class_file.attributes {
         if let Attribute::EnclosingMethod {
             class_index,
@@ -527,7 +527,8 @@ pub async fn get_exceptions<T: Thread + 'static>(
     class: &Arc<Class>,
     method: &Arc<Method>,
 ) -> Result<Value> {
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let class_array = thread.class("[Ljava/lang/Class;").await?;
     let mut exceptions = Vec::new();
     for attribute in method.attributes() {

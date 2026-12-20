@@ -41,3 +41,100 @@ tool_args = [
 tool_stdin = "int sq(int n) { return n * n; }\nint r = sq(9);\nSystem.out.println(\"SQ=\" + r);\n/exit\n"
 stdout_contains = ["SQ=81"]
 expect = "Defines and invokes methods and typed variables across JShell snippets."
+
+[[case]]
+id = "TOOL.JSHELL.COMMANDS_VARS_METHODS_DROP"
+spec = ["jshell"]
+java = "$jdk11_plus"
+tool = "jshell"
+oracle = "spec"
+timeout_secs = 240
+tool_args = [
+  "-J-Xint",
+  "-J-Djava.util.prefs.userRoot={work_dir}",
+  "--feedback",
+  "concise",
+]
+tool_stdin = "int alpha = 42;\nint bump(int x) { return x + 1; }\n/vars\n/methods\n/drop alpha\n/vars\nSystem.out.println(\"BUMP=\" + bump(41));\n/exit\n"
+stdout_contains = [
+  "alpha = 42",
+  "bump",
+  "BUMP=42",
+]
+expect = "Executes interactive /vars, /methods, and /drop slash commands cleanly."
+
+[[case]]
+id = "TOOL.JSHELL.CLASSES_LAMBDAS_AND_EXCEPTIONS"
+spec = ["jshell"]
+java = "$jdk11_plus"
+tool = "jshell"
+oracle = "spec"
+timeout_secs = 240
+tool_args = [
+  "-J-Xint",
+  "-J-Djava.util.prefs.userRoot={work_dir}",
+  "--feedback",
+  "concise",
+]
+tool_stdin = "class Counter { int n; Counter(int n) { this.n = n; } int inc() { return ++n; } }\nCounter c = new Counter(10);\njava.util.function.IntUnaryOperator dbl = x -> x * 2;\nint boom = 1 / 0;\nSystem.out.println(\"AFTER_EXC=\" + dbl.applyAsInt(c.inc()));\n/exit\n"
+stdout_contains = [
+  "ArithmeticException",
+  "AFTER_EXC=22",
+]
+expect = "Defines classes and lambdas, reports uncaught runtime exceptions without aborting the session, and continues evaluating."
+
+[[case]]
+id = "TOOL.JSHELL.SCRIPT_FILE_EXECUTION"
+spec = ["jshell"]
+java = "$jdk11_plus"
+tool = "jshell"
+oracle = "spec"
+timeout_secs = 240
+tool_args = [
+  "-J-Xint",
+  "-J-Djava.util.prefs.userRoot={work_dir}",
+  "--no-startup",
+  "--feedback",
+  "silent",
+  "{source_dir}/script.jsh",
+]
+stdout_contains = ["SCRIPT_RES=42"]
+expect = "Executes a .jsh script file with --no-startup and --feedback silent."
+
+[[case]]
+id = "TOOL.JSHELL.COMPILE_ERROR_RECOVERY"
+spec = ["jshell"]
+java = "$jdk11_plus"
+tool = "jshell"
+oracle = "spec"
+timeout_secs = 240
+tool_args = [
+  "-J-Xint",
+  "-J-Djava.util.prefs.userRoot={work_dir}",
+  "--feedback",
+  "concise",
+]
+tool_stdin = "int bad = \"not-an-int\";\nSystem.out.println(\"RECOVERED=\" + (6 * 7));\n/exit\n"
+stdout_contains = [
+  "Error:",
+  "RECOVERED=42",
+]
+expect = "Reports compilation errors for invalid snippets and recovers cleanly to evaluate subsequent valid snippets."
+
+[[case]]
+id = "TOOL.JSHELL.VERSION_AND_HELP"
+spec = ["jshell"]
+java = "$jdk11_plus"
+tool = "jshell"
+oracle = "spec"
+timeout_secs = 240
+tool_args = [
+  "-J-Xint",
+  "-J-Djava.util.prefs.userRoot={work_dir}",
+  "--help",
+]
+stdout_contains = [
+  "--feedback",
+  "--no-startup",
+]
+expect = "Displays standard jshell CLI options under --help."

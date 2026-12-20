@@ -46,7 +46,8 @@ pub async fn get_parameters_0<T: Thread + 'static>(
             ..
         } = attribute
         {
-            let constant_pool = declaring_class.constant_pool();
+            let class_file = declaring_class.current_class_file();
+            let constant_pool = &class_file.constant_pool;
             let parameter_array_class = thread.class("[Ljava/lang/reflect/Parameter;").await?;
             let mut result_params = Vec::new();
 

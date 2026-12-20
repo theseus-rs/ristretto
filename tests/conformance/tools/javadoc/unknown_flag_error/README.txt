@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JAVADOC.UNKNOWN_FLAG_ERROR.

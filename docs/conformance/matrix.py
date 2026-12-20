@@ -23,7 +23,7 @@ BUILTIN_SETS = {
 VALID_ORACLES = {"differential", "spec", "exit_code"}
 VALID_ENGINES = {"int", "jit", "cli", "all"}
 VALID_TOOLS = {
-    "jar", "jarsigner", "javac", "javadoc", "javap", "jdb", "jdeprscan",
+    "jar", "jarsigner", "java", "javac", "javadoc", "javap", "jdb", "jdeprscan",
     "jdeps", "jfr", "jimage", "jlink", "jmod", "jnativescan", "jshell",
     "keytool", "serialver",
 }
@@ -150,11 +150,33 @@ def catalog(path: Path, data: dict, ids: set[str]):
             require(tool in VALID_TOOLS, f"{key}: unknown tool {tool!r}")
         is_tool = tool is not None
 
+        pipeline = case.get("pipeline", [])
+        if pipeline:
+            require(is_tool, f"{key}: pipeline requires tool to be set")
+            require(isinstance(pipeline, list), f"{key}: pipeline must be a list of step tables")
+            for idx, step in enumerate(pipeline):
+                require(isinstance(step, dict), f"{key}: pipeline[{idx}] must be a table")
+                step_tool = step.get("tool")
+                require(step_tool in VALID_TOOLS, f"{key}: pipeline[{idx}] unknown tool {step_tool!r}")
+                if "verify_with_openjdk" in step:
+                    require(
+                        isinstance(step["verify_with_openjdk"], bool),
+                        f"{key}: pipeline[{idx}].verify_with_openjdk must be a boolean",
+                    )
+                if "use_openjdk" in step:
+                    require(
+                        isinstance(step["use_openjdk"], bool),
+                        f"{key}: pipeline[{idx}].use_openjdk must be a boolean",
+                    )
+
         headful = case.get("headful", False)
         require(isinstance(headful, bool), f"{key}: headful must be a boolean")
 
         skip_compile = case.get("skip_compile", False)
         require(isinstance(skip_compile, bool), f"{key}: skip_compile must be a boolean")
+
+        match_engine = case.get("match_engine", False)
+        require(isinstance(match_engine, bool), f"{key}: match_engine must be a boolean")
 
         native_libs = case.get("native_libs", [])
         require(

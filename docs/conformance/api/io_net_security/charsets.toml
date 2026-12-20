@@ -27,3 +27,31 @@ spec = ["charset"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Standard and extended charsets (UTF-8, UTF-16BE/LE, ISO-8859-1, windows-1252, Shift_JIS, EUC-JP, GBK) round-trip accurately and appear in availableCharsets()."
+
+[[case]]
+id = "API.CHARSET.UTF16_BOM_AND_UTF32"
+spec = ["charset"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "UTF-16 BOM emission/detection, UTF-16BE/LE BOM preservation, and UTF-32/UTF-32BE/UTF-32LE encoding/decoding preserve ASCII, BMP, and supplementary code points."
+
+[[case]]
+id = "API.CHARSET.ENCODER_CAPABILITIES_AND_REPLACEMENT"
+spec = ["charset"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "CharsetEncoder canEncode, isLegalReplacement, replaceWith validation, averageBytesPerChar/maxBytesPerChar, Charset.contains, aliases, and forName error exceptions obey spec."
+
+[[case]]
+id = "API.CHARSET.READER_WRITER_STREAMING_AND_FLUSH"
+spec = ["charset"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "InputStreamReader and OutputStreamWriter with explicit CharsetDecoder/CharsetEncoder honor CodingErrorAction, custom replacements, trickle 1-byte streams, ready(), and flush()."
+
+[[case]]
+id = "API.CHARSET.FALLBACK_AND_CUSTOM_CODEC"
+spec = ["charset"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Charset.forName(name, fallback), UTF-8 defaultCharset (JEP 400), and custom Charset/CharsetEncoder/CharsetDecoder implementations work directly and through Reader/Writer streams."

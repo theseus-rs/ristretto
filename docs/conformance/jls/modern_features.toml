@@ -119,3 +119,17 @@ spec = ["jls8_8"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "Flexible constructor bodies (JEP 513) initialize subclass fields before super() so superclass virtual calls observe them, and support prologue validation before this()/super()."
+
+[[case]]
+id = "JLS.14.30.PATTERN_MATCHING_EDGE_CASES"
+spec = ["jls14_30", "jls14_11"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Deeply nested generic record patterns with wildcards, guarded when side-effect ordering and re-evaluation, null nested component mismatch without NPE, and MatchException wrapping on accessor throw obey JLS 14.30/14.11."
+
+[[case]]
+id = "JLS.14.30.UNNAMED_NESTED_RECORD_PATTERNS"
+spec = ["jls14_4", "jls14_30", "jls14_11"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Unnamed patterns (_) inside deeply nested generic record deconstruction, guarded switch arms, instanceof, lambdas, and try-with-resources preserve exact evaluation and side-effect ordering."

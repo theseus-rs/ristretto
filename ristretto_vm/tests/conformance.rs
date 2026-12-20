@@ -112,6 +112,13 @@ struct XfailRule {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompilerMode {
+    OpenJdk,
+    Ristretto,
+}
+
+#[cfg(not(target_family = "wasm"))]
 #[derive(Clone, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -125,6 +132,9 @@ struct ConformanceCase {
     class_dir: PathBuf,
     global_support_dir: PathBuf,
     suite_support_dir: Option<PathBuf>,
+    ref_class_dir: PathBuf,
+    ref_global_support_dir: PathBuf,
+    ref_suite_support_dir: Option<PathBuf>,
     java_version: String,
     java_release: Option<String>,
     java_home: PathBuf,
@@ -138,10 +148,12 @@ struct ConformanceCase {
     contended: bool,
     headful: bool,
     skip_compile: bool,
+    match_engine: bool,
     native_libs: Vec<String>,
     tool: Option<String>,
     tool_args: Vec<String>,
     tool_stdin: Option<String>,
+    pipeline: Vec<tools::PipelineStep>,
     stdin: Option<String>,
     expect_exit_code: Option<i32>,
     stdout_contains: Vec<String>,
@@ -418,6 +430,8 @@ struct HarnessConfig {
     suite_prefix: Option<String>,
     java_filter: Option<BTreeSet<String>>,
     engines: Vec<Engine>,
+    javac_mode: CompilerMode,
+    ristretto_javac_bin: Option<PathBuf>,
     shard: Option<(usize, usize)>,
     report_path: PathBuf,
     num_threads: usize,
@@ -454,13 +468,16 @@ impl HarnessConfig {
             "int" => vec![Engine::Int],
             "jit" => vec![Engine::Jit],
             "cli" => vec![Engine::Cli],
+            "vm" => vec![Engine::Int, Engine::Jit],
             "all" | "" => vec![Engine::Int, Engine::Jit, Engine::Cli],
             other => {
                 return Err(InternalError(format!(
-                    "invalid CONFORMANCE_ENGINE '{other}', expected int, jit, cli, or all"
+                    "invalid CONFORMANCE_ENGINE '{other}', expected int, jit, vm, cli, or all"
                 )));
             }
         };
+
+        let (javac_mode, ristretto_javac_bin) = parse_compiler_mode(workspace_dir)?;
 
         let shard = match std::env::var("CONFORMANCE_SHARD") {
             Ok(raw) if !raw.trim().is_empty() => {
@@ -513,12 +530,69 @@ impl HarnessConfig {
             suite_prefix,
             java_filter,
             engines,
+            javac_mode,
+            ristretto_javac_bin,
             shard,
             report_path,
             num_threads,
             timeout_scale,
         })
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_compiler_mode(workspace_dir: &Path) -> Result<(CompilerMode, Option<PathBuf>)> {
+    let javac_mode = match std::env::var("CONFORMANCE_JAVAC")
+        .unwrap_or_else(|_| "openjdk".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "openjdk" | "jdk" | "" => CompilerMode::OpenJdk,
+        "ristretto" => CompilerMode::Ristretto,
+        other => {
+            return Err(InternalError(format!(
+                "invalid CONFORMANCE_JAVAC '{other}', expected openjdk or ristretto"
+            )));
+        }
+    };
+    let ristretto_javac_bin = if javac_mode == CompilerMode::Ristretto {
+        Some(tools::resolve_ristretto_tool(workspace_dir, "javac")?)
+    } else {
+        None
+    };
+    Ok((javac_mode, ristretto_javac_bin))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn compile_self_hosting_artifacts(
+    workspace_dir: &Path,
+    config: &HarnessConfig,
+    java_homes: &HashMap<String, PathBuf>,
+    all_cases: &[ConformanceCase],
+) -> Result<HashMap<(String, String), String>> {
+    let Some(javac_bin) = config.ristretto_javac_bin.as_deref() else {
+        return Ok(HashMap::new());
+    };
+    let ristretto_output_root = workspace_dir
+        .join("target")
+        .join("conformance")
+        .join(format!(
+            "{}-{}-javac-ristretto",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+    info!(
+        "Self-hosting mode: compiling conformance suite with Ristretto javac ({})",
+        javac_bin.display()
+    );
+    compile_support_and_cases(
+        workspace_dir,
+        &ristretto_output_root,
+        java_homes,
+        all_cases,
+        Some(javac_bin),
+        false,
+    )
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -548,7 +622,19 @@ fn conformance_tests() -> Result<()> {
             std::env::consts::ARCH
         ));
 
-    compile_support_and_cases(workspace_dir, &output_root, &java_homes, &all_cases)?;
+    // Always compile OpenJDK reference classfiles so differential oracles compare against
+    // ground-truth OpenJDK bytecode, even in self-hosting `CONFORMANCE_JAVAC=ristretto` mode.
+    compile_support_and_cases(
+        workspace_dir,
+        &output_root,
+        &java_homes,
+        &all_cases,
+        None,
+        true,
+    )?;
+
+    let ristretto_compile_errors =
+        compile_self_hosting_artifacts(workspace_dir, &config, &java_homes, &all_cases)?;
 
     let passed = AtomicUsize::new(0);
     let xfailed = AtomicUsize::new(0);
@@ -567,10 +653,15 @@ fn conformance_tests() -> Result<()> {
 
     pool.install(|| {
         all_cases.par_iter().for_each(|case| {
+            let compile_error = ristretto_compile_errors
+                .get(&(case.id.clone(), case.java_version.clone()))
+                .map(String::as_str);
             run_conformance_case(
                 workspace_dir,
                 case,
                 &config.engines,
+                config.javac_mode,
+                compile_error,
                 &passed,
                 &xfailed,
                 &skipped,
@@ -858,10 +949,12 @@ struct RawCaseSpec {
     contended: bool,
     headful: bool,
     skip_compile: bool,
+    match_engine: bool,
     native_libs: Vec<String>,
     tool: Option<String>,
     tool_args: Vec<String>,
     tool_stdin: Option<String>,
+    pipeline: Vec<tools::PipelineStep>,
     stdin: Option<String>,
     expect_exit_code: Option<i32>,
     stdout_contains: Vec<String>,
@@ -1041,6 +1134,10 @@ fn parse_single_case(
         .get("skip_compile")
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
+    let match_engine = case
+        .get("match_engine")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(false);
     let string_array = |key: &str| -> Vec<String> {
         case.get(key)
             .and_then(toml::Value::as_array)
@@ -1060,6 +1157,7 @@ fn parse_single_case(
         .get("tool_stdin")
         .and_then(toml::Value::as_str)
         .map(str::to_string);
+    let pipeline = parse_pipeline_steps(case, &id)?;
     let stdin = case
         .get("stdin")
         .and_then(toml::Value::as_str)
@@ -1111,10 +1209,12 @@ fn parse_single_case(
             contended,
             headful,
             skip_compile,
+            match_engine,
             native_libs: native_libs.clone(),
             tool: tool.clone(),
             tool_args: tool_args.clone(),
             tool_stdin: tool_stdin.clone(),
+            pipeline: pipeline.clone(),
             stdin: stdin.clone(),
             expect_exit_code,
             stdout_contains: stdout_contains.clone(),
@@ -1136,11 +1236,20 @@ fn load_conformance_cases(
 ) -> Result<(Vec<ConformanceCase>, HashMap<String, PathBuf>)> {
     let docs_root = workspace_dir.join("docs/conformance");
     let tests_root = workspace_dir.join("tests/conformance");
-    let output_root = workspace_dir.join("target/conformance").join(format!(
+    let ref_output_root = workspace_dir.join("target/conformance").join(format!(
         "{}-{}",
         std::env::consts::OS,
         std::env::consts::ARCH
     ));
+    let output_root = if config.javac_mode == CompilerMode::Ristretto {
+        workspace_dir.join("target/conformance").join(format!(
+            "{}-{}-javac-ristretto",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    } else {
+        ref_output_root.clone()
+    };
 
     let mut catalog_paths = Vec::new();
     for entry in walkdir::WalkDir::new(&docs_root) {
@@ -1178,6 +1287,12 @@ fn load_conformance_cases(
             .has_suite_support
             .then(|| jdk_out.join(&item.suite).join("_support"));
         let class_dir = jdk_out.join(&item.fixture_rel);
+        let ref_jdk_out = ref_output_root.join(format!("java{}", item.java_version));
+        let ref_global_support_dir = ref_jdk_out.join("_global_support");
+        let ref_suite_support_dir = item
+            .has_suite_support
+            .then(|| ref_jdk_out.join(&item.suite).join("_support"));
+        let ref_class_dir = ref_jdk_out.join(&item.fixture_rel);
         selected.push(ConformanceCase {
             id: item.id,
             suite: item.suite,
@@ -1186,6 +1301,9 @@ fn load_conformance_cases(
             class_dir,
             global_support_dir,
             suite_support_dir,
+            ref_class_dir,
+            ref_global_support_dir,
+            ref_suite_support_dir,
             java_version: item.java_version,
             java_release: item.java_release,
             java_home,
@@ -1199,10 +1317,12 @@ fn load_conformance_cases(
             contended: item.contended,
             headful: item.headful,
             skip_compile: item.skip_compile,
+            match_engine: item.match_engine,
             native_libs: item.native_libs,
             tool: item.tool,
             tool_args: item.tool_args,
             tool_stdin: item.tool_stdin,
+            pipeline: item.pipeline,
             stdin: item.stdin,
             expect_exit_code: item.expect_exit_code,
             stdout_contains: item.stdout_contains,
@@ -1215,6 +1335,65 @@ fn load_conformance_cases(
     }
 
     Ok((selected, java_homes))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_pipeline_steps(case: &toml::Value, id: &str) -> Result<Vec<tools::PipelineStep>> {
+    let Some(arr) = case.get("pipeline").and_then(toml::Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut steps = Vec::with_capacity(arr.len());
+    for (idx, entry) in arr.iter().enumerate() {
+        let tool = entry
+            .get("tool")
+            .and_then(toml::Value::as_str)
+            .ok_or_else(|| InternalError(format!("{id}: pipeline[{idx}] missing tool")))?
+            .to_string();
+        let str_arr = |key: &str| -> Vec<String> {
+            entry
+                .get(key)
+                .and_then(toml::Value::as_array)
+                .map_or_default(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+        };
+        let args = str_arr("args");
+        let stdin = entry
+            .get("stdin")
+            .and_then(toml::Value::as_str)
+            .map(str::to_string);
+        let expect_exit_code = entry
+            .get("expect_exit_code")
+            .and_then(toml::Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok());
+        let stdout_contains = str_arr("stdout_contains");
+        let stderr_contains = str_arr("stderr_contains");
+        let stdout_excludes = str_arr("stdout_excludes");
+        let expect_files = str_arr("expect_files");
+        let verify_with_openjdk = entry
+            .get("verify_with_openjdk")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let use_openjdk = entry
+            .get("use_openjdk")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        steps.push(tools::PipelineStep {
+            tool,
+            args,
+            stdin,
+            expect_exit_code,
+            stdout_contains,
+            stderr_contains,
+            stdout_excludes,
+            expect_files,
+            verify_with_openjdk,
+            use_openjdk,
+        });
+    }
+    Ok(steps)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1341,6 +1520,7 @@ fn compile_global_support(
     tests_root: &Path,
     output_root: &Path,
     java_homes: &HashMap<String, PathBuf>,
+    ristretto_javac: Option<&Path>,
 ) -> Result<HashMap<String, Option<SystemTime>>> {
     let global_support_src = tests_root.join("support");
     let mut global_stamps: HashMap<String, Option<SystemTime>> = HashMap::new();
@@ -1348,19 +1528,32 @@ fn compile_global_support(
         return Ok(global_stamps);
     }
     let global_support_mtime = latest_java_mtime(&global_support_src)?;
+    let compiler_mtime = ristretto_javac
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
     let sources = collect_java_sources(&global_support_src)?;
     for (version, home) in java_homes {
         let out_dir = output_root
             .join(format!("java{version}"))
             .join("_global_support");
         let stamp = out_dir.join(".compiled");
-        if !sources.is_empty() && !is_up_to_date(&stamp, &[global_support_mtime]) {
-            info!("Compiling conformance support library for Java {version}");
-            java::compile_sources(
+        if !sources.is_empty() && !is_up_to_date(&stamp, &[global_support_mtime, compiler_mtime]) {
+            info!(
+                "Compiling conformance support library for Java {version} ({})",
+                if ristretto_javac.is_some() {
+                    "ristretto_javac"
+                } else {
+                    "openjdk"
+                }
+            );
+            java::compile_sources_with_compiler(
+                ristretto_javac,
+                version,
                 home,
                 &global_support_src,
                 &out_dir,
                 &sources,
+                &[],
                 &[],
                 Some("8"),
                 true,
@@ -1381,6 +1574,7 @@ fn compile_suite_supports(
     java_homes: &HashMap<String, PathBuf>,
     cases: &[ConformanceCase],
     global_stamps: &HashMap<String, Option<SystemTime>>,
+    ristretto_javac: Option<&Path>,
 ) -> Result<HashMap<(String, String), Option<SystemTime>>> {
     let mut suite_support_pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for case in cases {
@@ -1388,6 +1582,9 @@ fn compile_suite_supports(
             suite_support_pairs.insert((case.suite.clone(), case.java_version.clone()));
         }
     }
+    let compiler_mtime = ristretto_javac
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
     let mut suite_stamps: HashMap<(String, String), Option<SystemTime>> = HashMap::new();
     for (suite, version) in suite_support_pairs {
         let Some(home) = java_homes.get(&version) else {
@@ -1404,22 +1601,32 @@ fn compile_suite_supports(
         let src_mtime = latest_java_mtime(&src_dir)?;
         let global_mtime = global_stamps.get(&version).copied().flatten();
         let stamp = out_dir.join(".compiled");
-        if !is_up_to_date(&stamp, &[src_mtime, global_mtime]) {
+        if !is_up_to_date(&stamp, &[src_mtime, global_mtime, compiler_mtime]) {
             let sources = collect_java_sources(&src_dir)?;
             if !sources.is_empty() {
-                info!("Compiling {suite}/_support for Java {version}");
+                info!(
+                    "Compiling {suite}/_support for Java {version} ({})",
+                    if ristretto_javac.is_some() {
+                        "ristretto_javac"
+                    } else {
+                        "openjdk"
+                    }
+                );
                 let extra_cp = if global_out.is_dir() {
                     vec![global_out]
                 } else {
                     Vec::new()
                 };
                 let use_java8 = version == "8";
-                java::compile_sources(
+                java::compile_sources_with_compiler(
+                    ristretto_javac,
+                    &version,
                     home,
                     &src_dir,
                     &out_dir,
                     &sources,
                     &extra_cp,
+                    &[],
                     None,
                     use_java8,
                     Duration::from_secs(120),
@@ -1434,26 +1641,67 @@ fn compile_suite_supports(
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single compilation pass supporting OpenJDK and self-hosting ristretto_javac"
+)]
 fn compile_support_and_cases(
     workspace_dir: &Path,
     output_root: &Path,
     java_homes: &HashMap<String, PathBuf>,
     cases: &[ConformanceCase],
-) -> Result<()> {
+    ristretto_javac: Option<&Path>,
+    fail_fast: bool,
+) -> Result<HashMap<(String, String), String>> {
     let tests_root = workspace_dir.join("tests/conformance");
-    let global_stamps = compile_global_support(&tests_root, output_root, java_homes)?;
-    let suite_stamps =
-        compile_suite_supports(&tests_root, output_root, java_homes, cases, &global_stamps)?;
+    let global_stamps =
+        compile_global_support(&tests_root, output_root, java_homes, ristretto_javac)?;
+    let suite_stamps = compile_suite_supports(
+        &tests_root,
+        output_root,
+        java_homes,
+        cases,
+        &global_stamps,
+        ristretto_javac,
+    )?;
+
+    let compile_errors: Mutex<HashMap<(String, String), String>> = Mutex::new(HashMap::new());
+    let use_ref_dirs = ristretto_javac.is_none();
+    let compiler_mtime = ristretto_javac
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
 
     cases.par_iter().try_for_each(|case| {
+        if ristretto_javac.is_some() && case.tool.is_some() {
+            return Ok(());
+        }
+        let class_dir = if use_ref_dirs {
+            &case.ref_class_dir
+        } else {
+            &case.class_dir
+        };
+        let global_support_dir = if use_ref_dirs {
+            &case.ref_global_support_dir
+        } else {
+            &case.global_support_dir
+        };
+        let suite_support_dir = if use_ref_dirs {
+            &case.ref_suite_support_dir
+        } else {
+            &case.suite_support_dir
+        };
+
         let src_mtime = latest_java_mtime(&case.source_dir)?;
         let global_mtime = global_stamps.get(&case.java_version).copied().flatten();
         let suite_mtime = suite_stamps
             .get(&(case.suite.clone(), case.java_version.clone()))
             .copied()
             .flatten();
-        let stamp = case.class_dir.join(".compiled");
-        if is_up_to_date(&stamp, &[src_mtime, global_mtime, suite_mtime]) {
+        let stamp = class_dir.join(".compiled");
+        if is_up_to_date(
+            &stamp,
+            &[src_mtime, global_mtime, suite_mtime, compiler_mtime],
+        ) {
             trace!(
                 "Skipping up-to-date compilation for {}",
                 case.display_name()
@@ -1461,74 +1709,94 @@ fn compile_support_and_cases(
             return Ok(());
         }
         let mut extra_cp = Vec::new();
-        if case.global_support_dir.is_dir() {
-            extra_cp.push(case.global_support_dir.clone());
+        if global_support_dir.is_dir() {
+            extra_cp.push(global_support_dir.clone());
         }
-        if let Some(suite_cp) = &case.suite_support_dir
+        if let Some(suite_cp) = suite_support_dir
             && suite_cp.is_dir()
         {
             extra_cp.push(suite_cp.clone());
         }
         let java8_bytecode = case.java_release.is_none() && case.java_version == "8";
         let module_src_dir = case.source_dir.join("modules");
-        if case.skip_compile {
-            fs::create_dir_all(&case.class_dir)?;
-        } else if case.main_module.is_some() || (case.tool.is_some() && module_src_dir.is_dir()) {
-            let module_out_dir = case.class_dir.join("modules");
-            let sources = collect_java_sources(&module_src_dir)?;
-            if !sources.is_empty() {
-                let output = java::compile_modules(
-                    &case.java_home,
-                    &case.source_dir,
-                    &module_src_dir,
-                    &module_out_dir,
-                    &sources,
-                    &case.javac_args,
-                    case.java_release.as_deref(),
-                    Duration::from_secs(120),
-                )?;
-                trace!("Compiled {}: {}", case.display_name(), output.stdout);
-            }
-        } else {
-            let sources = collect_java_sources(&case.source_dir)?;
-            if sources.is_empty() {
-                fs::create_dir_all(&case.class_dir)?;
+        let compile_result: Result<()> = (|| {
+            if case.skip_compile {
+                fs::create_dir_all(class_dir)?;
+            } else if case.main_module.is_some() || (case.tool.is_some() && module_src_dir.is_dir())
+            {
+                let module_out_dir = class_dir.join("modules");
+                let sources = collect_java_sources(&module_src_dir)?;
+                if !sources.is_empty() {
+                    let output = java::compile_modules_with_compiler(
+                        ristretto_javac,
+                        &case.java_version,
+                        &case.java_home,
+                        &case.source_dir,
+                        &module_src_dir,
+                        &module_out_dir,
+                        &sources,
+                        &case.javac_args,
+                        case.java_release.as_deref(),
+                        Duration::from_secs(120),
+                    )?;
+                    trace!("Compiled {}: {}", case.display_name(), output.stdout);
+                }
             } else {
-                let output = java::compile_sources_with_args(
+                let sources = collect_java_sources(&case.source_dir)?;
+                if sources.is_empty() {
+                    fs::create_dir_all(class_dir)?;
+                } else {
+                    let output = java::compile_sources_with_compiler(
+                        ristretto_javac,
+                        &case.java_version,
+                        &case.java_home,
+                        &case.source_dir,
+                        class_dir,
+                        &sources,
+                        &extra_cp,
+                        &case.javac_args,
+                        case.java_release.as_deref(),
+                        java8_bytecode,
+                        Duration::from_secs(120),
+                    )?;
+                    trace!("Compiled {}: {}", case.display_name(), output.stdout);
+                }
+            }
+            for native_src in &case.native_libs {
+                let src_path = case.source_dir.join(native_src);
+                native::compile_native_lib(
                     &case.java_home,
-                    &case.source_dir,
-                    &case.class_dir,
-                    &sources,
-                    &extra_cp,
-                    &case.javac_args,
-                    case.java_release.as_deref(),
-                    java8_bytecode,
+                    &src_path,
+                    class_dir,
                     Duration::from_secs(120),
                 )?;
-                trace!("Compiled {}: {}", case.display_name(), output.stdout);
             }
+            prepare_case_artifacts(case, class_dir)?;
+            write_stamp(&stamp)?;
+            Ok(())
+        })();
+
+        if let Err(err) = compile_result {
+            if fail_fast {
+                return Err(err);
+            }
+            let _ = fs::remove_file(&stamp);
+            compile_errors.lock().expect("compile_errors lock").insert(
+                (case.id.clone(), case.java_version.clone()),
+                err.to_string(),
+            );
         }
-        for native_src in &case.native_libs {
-            let src_path = case.source_dir.join(native_src);
-            native::compile_native_lib(
-                &case.java_home,
-                &src_path,
-                &case.class_dir,
-                Duration::from_secs(120),
-            )?;
-        }
-        prepare_case_artifacts(case)?;
-        write_stamp(&stamp)?;
         Ok(())
-    })
+    })?;
+    Ok(compile_errors.into_inner().expect("compile_errors lock"))
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn prepare_case_artifacts(case: &ConformanceCase) -> Result<()> {
+fn prepare_case_artifacts(case: &ConformanceCase, class_dir: &Path) -> Result<()> {
     let agent_manifest = case.source_dir.join("agent_manifest.mf");
     if agent_manifest.is_file() {
-        let tmp_jar = case.class_dir.with_extension("agent.tmp.jar");
-        let dest_jar = case.class_dir.join("agent.jar");
+        let tmp_jar = class_dir.with_extension("agent.tmp.jar");
+        let dest_jar = class_dir.join("agent.jar");
         let _ = fs::remove_file(&dest_jar);
         let _ = fs::remove_file(&tmp_jar);
         let mut jar_cmd = java::command(&case.java_home, "jar");
@@ -1537,7 +1805,7 @@ fn prepare_case_artifacts(case: &ConformanceCase) -> Result<()> {
             .arg(&tmp_jar)
             .arg(&agent_manifest)
             .arg("-C")
-            .arg(&case.class_dir)
+            .arg(class_dir)
             .arg(".");
         let jar_out = process::run(&mut jar_cmd, Duration::from_secs(60))?;
         jar_out.require_success()?;
@@ -1546,7 +1814,7 @@ fn prepare_case_artifacts(case: &ConformanceCase) -> Result<()> {
 
     let keystore_spec = case.source_dir.join("keystore.spec");
     if keystore_spec.is_file() {
-        let dest_ks = case.class_dir.join("test.jks");
+        let dest_ks = class_dir.join("test.jks");
         let _ = fs::remove_file(&dest_ks);
         let mut keytool_cmd = java::command(&case.java_home, "keytool");
         keytool_cmd
@@ -1576,9 +1844,9 @@ fn prepare_case_artifacts(case: &ConformanceCase) -> Result<()> {
 
         let signed_jar_spec = case.source_dir.join("signed_jar.spec");
         if signed_jar_spec.is_file() {
-            let agent_jar = case.class_dir.join("agent.jar");
-            let tmp_signed = case.class_dir.with_extension("signed.tmp.jar");
-            let dest_signed = case.class_dir.join("signed.jar");
+            let agent_jar = class_dir.join("agent.jar");
+            let tmp_signed = class_dir.with_extension("signed.tmp.jar");
+            let dest_signed = class_dir.join("signed.jar");
             let _ = fs::remove_file(&dest_signed);
             let _ = fs::remove_file(&tmp_signed);
             let mut js_cmd = java::command(&case.java_home, "jarsigner");
@@ -1616,6 +1884,8 @@ fn run_conformance_case(
     workspace_dir: &Path,
     case: &ConformanceCase,
     engines: &[Engine],
+    javac_mode: CompilerMode,
+    compile_error: Option<&str>,
     passed: &AtomicUsize,
     xfailed: &AtomicUsize,
     skipped: &AtomicUsize,
@@ -1626,7 +1896,7 @@ fn run_conformance_case(
     trace!("Running conformance {name}");
 
     if let Some(tool) = &case.tool {
-        if !engines.contains(&Engine::Cli) {
+        if !engines.contains(&Engine::Cli) || javac_mode == CompilerMode::Ristretto {
             return;
         }
         let start = Instant::now();
@@ -1641,9 +1911,10 @@ fn run_conformance_case(
             java_home: &case.java_home,
             java_version: &case.java_version,
             source_dir: &case.source_dir,
-            class_dir: &case.class_dir,
+            class_dir: &case.ref_class_dir,
             tool_args: &case.tool_args,
             tool_stdin: case.tool_stdin.as_deref(),
+            pipeline: &case.pipeline,
             oracle: oracle_str,
             expect_exit_code: case.expect_exit_code,
             stdout_contains: &case.stdout_contains,
@@ -1675,6 +1946,23 @@ fn run_conformance_case(
         return;
     }
 
+    if let Some(err) = compile_error {
+        let msg = format!("[ristretto_javac compile failed] {err}");
+        for &engine in &vm_engines {
+            record_outcome(
+                case,
+                engine,
+                Err(msg.clone()),
+                0,
+                passed,
+                xfailed,
+                records,
+                failures,
+            );
+        }
+        return;
+    }
+
     if case.headful && !display::has_graphical_display(&case.java_home) {
         let mut rec_guard = records.lock().expect("records lock");
         for &engine in &vm_engines {
@@ -1697,13 +1985,13 @@ fn run_conformance_case(
         return;
     }
 
-    let reference = if case.oracle == OracleMode::Spec {
+    let shared_reference = if case.oracle == OracleMode::Spec || case.match_engine {
         Ok(None)
     } else {
-        obtain_reference(case).map(Some)
+        obtain_reference(case, None, true).map(Some)
     };
 
-    let reference = match reference {
+    let shared_reference = match shared_reference {
         Ok(r) => r,
         Err(err) => {
             let msg = format!("Reference OpenJDK execution failed: {err:?}");
@@ -1728,9 +2016,82 @@ fn run_conformance_case(
         }
     };
 
+    // In self-hosting `CONFORMANCE_JAVAC=ristretto` mode, verify that the .class files emitted by
+    // `ristretto_javac` also execute cleanly on reference OpenJDK and match the OpenJDK-compiled
+    // oracle before exercising Ristretto VM engines. `OracleMode::Spec` cases intentionally test
+    // VM-specific contracts rather than OpenJDK parity and are verified on Ristretto directly.
+    if javac_mode == CompilerMode::Ristretto
+        && !case.match_engine
+        && case.oracle != OracleMode::Spec
+    {
+        let openjdk_check =
+            verify_ristretto_classes_on_openjdk(case, None, shared_reference.as_ref());
+        if let Err(err) = openjdk_check {
+            for &engine in &vm_engines {
+                record_outcome(
+                    case,
+                    engine,
+                    Err(err.clone()),
+                    0,
+                    passed,
+                    xfailed,
+                    records,
+                    failures,
+                );
+            }
+            return;
+        }
+    }
+
     for &engine in &vm_engines {
         let start = Instant::now();
-        let run_result = execute_ristretto(case, engine, reference.as_ref());
+        let engine_reference = if case.match_engine && case.oracle != OracleMode::Spec {
+            match obtain_reference(case, Some(engine), true) {
+                Ok(r) => Some(r),
+                Err(err) => {
+                    let msg = format!(
+                        "Reference OpenJDK execution failed for engine {}: {err:?}",
+                        engine.as_str()
+                    );
+                    error!("{name}: {msg}");
+                    let duration_ms =
+                        u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    record_outcome(
+                        case,
+                        engine,
+                        Err(msg),
+                        duration_ms,
+                        passed,
+                        xfailed,
+                        records,
+                        failures,
+                    );
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let reference = engine_reference.as_ref().or(shared_reference.as_ref());
+        if javac_mode == CompilerMode::Ristretto
+            && case.match_engine
+            && case.oracle != OracleMode::Spec
+            && let Err(err) = verify_ristretto_classes_on_openjdk(case, Some(engine), reference)
+        {
+            let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            record_outcome(
+                case,
+                engine,
+                Err(err),
+                duration_ms,
+                passed,
+                xfailed,
+                records,
+                failures,
+            );
+            continue;
+        }
+        let run_result = execute_ristretto(case, engine, reference);
         let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         record_outcome(
             case,
@@ -1743,6 +2104,66 @@ fn run_conformance_case(
             failures,
         );
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn verify_ristretto_classes_on_openjdk(
+    case: &ConformanceCase,
+    engine: Option<Engine>,
+    reference: Option<&ReferenceOutcome>,
+) -> std::result::Result<(), String> {
+    let actual = obtain_reference(case, engine, false)
+        .map_err(|err| format!("[ristretto_javac -> OpenJDK execution failed] {err:?}"))?;
+    match case.oracle {
+        OracleMode::Spec => {}
+        OracleMode::Differential => {
+            let Some(reference) = reference else {
+                return Err("missing OpenJDK reference outcome".to_string());
+            };
+            for (args, (expected, got)) in case
+                .argument_sets
+                .iter()
+                .zip(reference.runs.iter().zip(&actual.runs))
+            {
+                if got.exit_code != Some(0) {
+                    return Err(format!(
+                        "[ristretto_javac -> OpenJDK non-zero exit] {:?} for args {args:?}\nstdout: {}\nstderr: {}",
+                        got.exit_code, got.stdout, got.stderr
+                    ));
+                }
+                if expected.stdout != got.stdout {
+                    return Err(format!(
+                        "[ristretto_javac -> OpenJDK output mismatch] args {args:?}: expected {:?}, actual {:?}",
+                        expected.stdout, got.stdout
+                    ));
+                }
+            }
+        }
+        OracleMode::ExitCode => {
+            let Some(reference) = reference else {
+                return Err("missing OpenJDK reference outcome".to_string());
+            };
+            for (args, (expected, got)) in case
+                .argument_sets
+                .iter()
+                .zip(reference.runs.iter().zip(&actual.runs))
+            {
+                if expected.exit_code != got.exit_code {
+                    return Err(format!(
+                        "[ristretto_javac -> OpenJDK exit mismatch] args {args:?}: expected {:?}, actual {:?}\nexpected stderr: {}\nactual stderr: {}",
+                        expected.exit_code, got.exit_code, expected.stderr, got.stderr
+                    ));
+                }
+                if expected.stdout != got.stdout {
+                    return Err(format!(
+                        "[ristretto_javac -> OpenJDK stdout mismatch] args {args:?}: expected {:?}, actual {:?}",
+                        expected.stdout, got.stdout
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1802,17 +2223,35 @@ fn record_outcome(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn case_classpaths(case: &ConformanceCase) -> Vec<PathBuf> {
-    let mut cps = vec![case.class_dir.clone()];
-    if let Some(suite_cp) = &case.suite_support_dir
+fn case_classpaths_for(case: &ConformanceCase, use_ref_dirs: bool) -> Vec<PathBuf> {
+    let (class_dir, suite_support_dir, global_support_dir) = if use_ref_dirs {
+        (
+            &case.ref_class_dir,
+            &case.ref_suite_support_dir,
+            &case.ref_global_support_dir,
+        )
+    } else {
+        (
+            &case.class_dir,
+            &case.suite_support_dir,
+            &case.global_support_dir,
+        )
+    };
+    let mut cps = vec![class_dir.clone()];
+    if let Some(suite_cp) = suite_support_dir
         && suite_cp.is_dir()
     {
         cps.push(suite_cp.clone());
     }
-    if case.global_support_dir.is_dir() {
-        cps.push(case.global_support_dir.clone());
+    if global_support_dir.is_dir() {
+        cps.push(global_support_dir.clone());
     }
     cps
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn case_classpaths(case: &ConformanceCase) -> Vec<PathBuf> {
+    case_classpaths_for(case, false)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1820,8 +2259,8 @@ fn case_classpaths(case: &ConformanceCase) -> Vec<PathBuf> {
     clippy::literal_string_with_formatting_args,
     reason = "conformance TOML template placeholder token substituted before JVM invocation"
 )]
-fn expand_case_jvm_args(case: &ConformanceCase) -> Vec<String> {
-    let class_dir = case.class_dir.to_string_lossy();
+fn expand_case_jvm_args_for(case: &ConformanceCase, class_dir: &Path) -> Vec<String> {
+    let class_dir = class_dir.to_string_lossy();
     case.jvm_args
         .iter()
         .map(|arg| arg.replace("{class_dir}", &class_dir))
@@ -1829,12 +2268,20 @@ fn expand_case_jvm_args(case: &ConformanceCase) -> Vec<String> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn expand_case_jvm_args(case: &ConformanceCase) -> Vec<String> {
+    expand_case_jvm_args_for(case, &case.class_dir)
+}
+
+#[cfg(not(target_family = "wasm"))]
 #[expect(
     clippy::literal_string_with_formatting_args,
     reason = "conformance TOML template placeholder token substituted before JVM invocation"
 )]
-fn expand_case_system_properties(case: &ConformanceCase) -> Vec<(String, String)> {
-    let class_dir = case.class_dir.to_string_lossy();
+fn expand_case_system_properties_for(
+    case: &ConformanceCase,
+    class_dir: &Path,
+) -> Vec<(String, String)> {
+    let class_dir = class_dir.to_string_lossy();
     let mut props: Vec<(String, String)> = case
         .system_properties
         .iter()
@@ -1847,9 +2294,23 @@ fn expand_case_system_properties(case: &ConformanceCase) -> Vec<(String, String)
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
+fn expand_case_system_properties(case: &ConformanceCase) -> Vec<(String, String)> {
+    expand_case_system_properties_for(case, &case.class_dir)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn obtain_reference(
+    case: &ConformanceCase,
+    engine: Option<Engine>,
+    use_ref_dirs: bool,
+) -> Result<ReferenceOutcome> {
     let start = Instant::now();
-    let cps = case_classpaths(case);
+    let class_dir = if use_ref_dirs {
+        &case.ref_class_dir
+    } else {
+        &case.class_dir
+    };
+    let cps = case_classpaths_for(case, use_ref_dirs);
     let cp_str = std::env::join_paths(&cps).map_err(|e| InternalError(e.to_string()))?;
     let mut base_args = vec![
         // Before JDK 18 redirected streams use the default charset on Windows.
@@ -1857,18 +2318,21 @@ fn obtain_reference(case: &ConformanceCase) -> Result<ReferenceOutcome> {
         "-Dstdout.encoding=UTF-8".to_string(),
         "-Dstderr.encoding=UTF-8".to_string(),
     ];
+    if engine == Some(Engine::Int) {
+        base_args.push("-Xint".to_string());
+    }
     if case.java_version == "8" {
         // HotSpot 8 can print code-cache diagnostics on stdout alongside the fixture output.
         base_args.push("-XX:+DisplayVMOutputToStderr".to_string());
     }
-    base_args.extend(expand_case_jvm_args(case));
+    base_args.extend(expand_case_jvm_args_for(case, class_dir));
     base_args.extend(
-        expand_case_system_properties(case)
+        expand_case_system_properties_for(case, class_dir)
             .into_iter()
             .map(|(k, v)| format!("-D{k}={v}")),
     );
     if let Some(main_module) = &case.main_module {
-        let module_out_dir = case.class_dir.join("modules");
+        let module_out_dir = class_dir.join("modules");
         base_args.push("--module-path".to_string());
         base_args.push(module_out_dir.to_string_lossy().into_owned());
         base_args.push("-m".to_string());

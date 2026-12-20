@@ -35,3 +35,31 @@ spec = ["ser", "io"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
 expect = "Dynamic Proxies and Records round-trip through ObjectInputStream, and Record deserialization enforces canonical constructor validation with InvalidObjectException."
+
+[[case]]
+id = "API.SER.SUID_MISMATCH_AND_VERSIONING"
+spec = ["ser", "io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "ObjectStreamClass.lookup/lookupAny compute serialVersionUID and fields accurately, and deserializing a stream with a mismatched serialVersionUID throws InvalidClassException."
+
+[[case]]
+id = "API.SER.PUTFIELD_GETFIELD_EVOLUTION"
+spec = ["ser", "io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "serialPersistentFields with ObjectOutputStream.putFields/writeFields and ObjectInputStream.readFields handles missing fields via defaulted(), default fallbacks, and extra stream fields."
+
+[[case]]
+id = "API.SER.CUSTOM_STREAM_RESOLVE_REPLACE_RESET"
+spec = ["ser", "io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Subclassed ObjectOutputStream/ObjectInputStream enforce replaceObject/resolveObject, annotateClass/resolveClass, reset() handle-table clearing, and ObjectInputValidation priority ordering."
+
+[[case]]
+id = "API.SER.NON_SERIALIZABLE_AND_EDGE_TYPES"
+spec = ["ser", "io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "NotSerializableException aborts streams cleanly (WriteAbortedException), writeUnshared/readUnshared enforce unshared identity, and arrays, BigInteger, BigDecimal, BitSet, UUID, EnumSet, and EnumMap round-trip."

@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JDEPS.INVALID_OPTION_ERROR.

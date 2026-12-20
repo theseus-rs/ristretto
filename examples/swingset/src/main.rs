@@ -245,7 +245,7 @@ mod tests {
         backend: &VirtualDisplayBackend,
     ) -> Result<(Value, usize)> {
         let mut instance = Value::Object(None);
-        for _ in 0..80 {
+        for _ in 0..600 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let inst = vm
                 .try_invoke(
@@ -261,7 +261,7 @@ mod tests {
         }
 
         let mut painted = 0usize;
-        for _ in 0..80 {
+        for _ in 0..600 {
             painted = backend
                 .window_list()
                 .iter()

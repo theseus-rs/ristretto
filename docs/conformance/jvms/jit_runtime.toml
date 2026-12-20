@@ -65,3 +65,62 @@ spec = ["jvms5", "jvms6"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Hot JIT inlining, CHA devirtualization and invalidation, polymorphic dispatch, and field folding preserve JVMS 5.4.4 protected accessibility semantics across package boundaries."
+
+[[case]]
+id = "JVMS.JIT.GC_SAFEPOINT_STACK_MAPS"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+jvm_args = ["-Xmx32m"]
+evidence = ["Test.java#main"]
+expect = "GC triggered at JIT allocation and back-edge safepoints preserves all live stack-map object roots across deep hot calls and loop-carried locals without corruption."
+
+[[case]]
+id = "JVMS.JIT.OSR_EXCEPTION_TRANSITIONS"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "OSR-compiled hot loops handle internal throws, cross-handler escapes, two-slot local preservation, monitor release on unwind, and secondary OSR loops in catch blocks accurately."
+
+[[case]]
+id = "JVMS.JIT.CHA_HIDDEN_CLASS_INVALIDATION"
+spec = ["jvms5", "jvms6"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Tier-2 CHA virtual and interface devirtualization invalidates accurately when overriding subclasses or implementors are dynamically loaded via Lookup.defineHiddenClass."
+
+[[case]]
+id = "JVMS.JIT.INDY_AND_CONDY_RELINKING"
+spec = ["jvms5", "jvms6"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Hot JIT execution observes MutableCallSite, VolatileCallSite, and SwitchPoint invokedynamic relinking (including throwing targets) and caches CONSTANT_Dynamic bootstrap results accurately."
+
+[[case]]
+id = "JVMS.JIT.MONITOR_SYNC_EXCEPTIONS"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot JIT-compiled synchronized methods, nested/reentrant monitors, null-receiver monitors, and inlined throwing callees maintain exact monitor enter/exit balance on synchronous exceptions."
+
+[[case]]
+id = "JVMS.JIT.MONITOR_ASYNC_CONTENTION"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+contended = true
+timeout_secs = 60
+evidence = ["Test.java#main"]
+expect = "Hot JIT-compiled synchronized loops preserve exact mutual exclusion under multi-thread contention and cleanly release held monitors on asynchronous Thread.interrupt()."
+
+[[case]]
+id = "JVMS.JIT.FP_NAN_ZERO_SUBNORMAL_EDGE_CASES"
+spec = ["jvms6", "jls15"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Hot JIT float and double operations preserve IEEE 754 NaN unordered branch inversions, signed zero (+0.0/-0.0) sign bits, subnormal gradual underflow, frem/drem, and saturation conversions."
+
+[[case]]
+id = "JVMS.JIT.DEOPT_AND_TYPE_SPECULATION"
+spec = ["jvms2", "jvms6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Speculative JIT null checks, checkcast/aastore guards, conditional escape materialization, and monomorphic-to-megamorphic interface transitions deoptimize with exact semantics."

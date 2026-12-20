@@ -407,6 +407,93 @@ async fn redefinition_keeps_old_method_metadata_and_the_retransformation_base() 
 }
 
 #[tokio::test]
+async fn redefinition_validates_nest_sealed_and_record_attributes() -> Result<()> {
+    let mut base = object_class().await?.class_file().clone();
+    let nest_host_name = base.constant_pool.add_utf8("NestHost")?;
+    let host_a = base.constant_pool.add_class("pkg/HostA")?;
+    let host_b = base.constant_pool.add_class("pkg/HostB")?;
+    let nest_members_name = base.constant_pool.add_utf8("NestMembers")?;
+    let member_a = base.constant_pool.add_class("pkg/MemberA")?;
+    let member_b = base.constant_pool.add_class("pkg/MemberB")?;
+    let permitted_name = base.constant_pool.add_utf8("PermittedSubclasses")?;
+    let sub_a = base.constant_pool.add_class("pkg/SubA")?;
+    let sub_b = base.constant_pool.add_class("pkg/SubB")?;
+    let record_name = base.constant_pool.add_utf8("Record")?;
+    let comp_x = base.constant_pool.add_utf8("x")?;
+    let comp_y = base.constant_pool.add_utf8("y")?;
+    let comp_desc = base.constant_pool.add_utf8("I")?;
+
+    base.attributes.push(Attribute::NestHost {
+        name_index: nest_host_name,
+        host_class_index: host_a,
+    });
+    base.attributes.push(Attribute::NestMembers {
+        name_index: nest_members_name,
+        class_indexes: vec![member_a],
+    });
+    base.attributes.push(Attribute::PermittedSubclasses {
+        name_index: permitted_name,
+        class_indexes: vec![sub_a],
+    });
+    base.attributes.push(Attribute::Record {
+        name_index: record_name,
+        records: vec![ristretto_classfile::attributes::Record {
+            name_index: comp_x,
+            descriptor_index: comp_desc,
+            attributes: Vec::new(),
+        }],
+    });
+
+    let class = Class::from(None, base.clone())?;
+    assert_eq!(class.validate_redefinition(&base), Ok(()));
+
+    let mut changed_host = base.clone();
+    for attr in &mut changed_host.attributes {
+        if let Attribute::NestHost {
+            host_class_index, ..
+        } = attr
+        {
+            *host_class_index = host_b;
+        }
+    }
+    let err = class.validate_redefinition(&changed_host).unwrap_err();
+    assert!(err.contains("NestHost attribute changed"), "got: {err}");
+
+    let mut changed_members = base.clone();
+    for attr in &mut changed_members.attributes {
+        if let Attribute::NestMembers { class_indexes, .. } = attr {
+            *class_indexes = vec![member_b];
+        }
+    }
+    let err = class.validate_redefinition(&changed_members).unwrap_err();
+    assert!(err.contains("NestMembers attribute changed"), "got: {err}");
+
+    let mut changed_permitted = base.clone();
+    for attr in &mut changed_permitted.attributes {
+        if let Attribute::PermittedSubclasses { class_indexes, .. } = attr {
+            *class_indexes = vec![sub_b];
+        }
+    }
+    let err = class.validate_redefinition(&changed_permitted).unwrap_err();
+    assert!(
+        err.contains("PermittedSubclasses attribute changed"),
+        "got: {err}"
+    );
+
+    let mut changed_record = base;
+    for attr in &mut changed_record.attributes {
+        if let Attribute::Record { records, .. } = attr
+            && let Some(record) = records.first_mut()
+        {
+            record.name_index = comp_y;
+        }
+    }
+    let err = class.validate_redefinition(&changed_record).unwrap_err();
+    assert!(err.contains("Record attribute changed"), "got: {err}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_class_file() -> Result<()> {
     let class = string_class().await?;
     let class_file = class.class_file();

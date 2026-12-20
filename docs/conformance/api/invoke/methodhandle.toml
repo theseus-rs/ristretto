@@ -174,11 +174,7 @@ id = "API.INVOKE.LOOKUP_ACCESS_CONTROL"
 spec = ["mhs"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
-expect = "Lookup.dropLookupMode enforces public-only lookup restrictions, privateLookupIn grants same-package private access, and cross-module privateLookupIn throws IllegalAccessException."
-[[case.xfail]]
-java = ["11"]
-engine = ["all"]
-reason = "MethodHandles.privateLookupIn(String.class, ...) rejects unnamed-module access on Java 11 where reference OpenJDK defaults to permissive illegal access"
+expect = "Lookup.dropLookupMode enforces public-only lookup restrictions, privateLookupIn grants same-package private access, and cross-module privateLookupIn matches OpenJDK module accessibility across Java 11 through 25."
 
 [[case]]
 id = "API.INVOKE.REVEAL_DIRECT_CRACK"

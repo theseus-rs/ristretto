@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JLINK.STRIP_COMPRESS_AND_OPTIONS.

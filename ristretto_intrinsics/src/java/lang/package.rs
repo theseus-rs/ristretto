@@ -79,7 +79,9 @@ pub async fn get_system_packages_0<T: Thread + 'static>(
                 continue;
             };
 
-            package_names.insert(package_path.to_string());
+            // Java 8's Package.defineSystemPackage strips a trailing '/' from each entry returned
+            // by getSystemPackages0() before replacing '/' with '.'.
+            package_names.insert(format!("{package_path}/"));
         }
     }
 
@@ -143,7 +145,7 @@ mod tests {
             package_names.push(package_name);
         }
 
-        assert!(package_names.contains(&"java/lang".to_string()));
+        assert!(package_names.contains(&"java/lang/".to_string()));
         assert_ne!(package_names, [] as [String; 0]);
         Ok(())
     }

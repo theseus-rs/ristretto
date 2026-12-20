@@ -3,8 +3,9 @@ use crate::java::lang::thread::is_hidden_continuation_frame;
 use parking_lot::Mutex;
 use portable_atomic::{AtomicI64, Ordering};
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThan};
+use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{CONSTRUCTOR_NAME, JAVA_11, JAVA_17, JAVA_21, JAVA_25};
-use ristretto_classloader::{FlatReference, FlatReferenceMut, Object, Value};
+use ristretto_classloader::{Class, FlatReference, FlatReferenceMut, Method, Object, Value};
 use ristretto_gc::GarbageCollector;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
@@ -128,6 +129,35 @@ fn is_stack_walker_impl_frame(class_name: &str) -> bool {
         || class_name.starts_with("java/lang/StackWalker$")
         || class_name == "java/lang/StackStreamFactory"
         || class_name.starts_with("java/lang/StackStreamFactory$")
+}
+
+/// Returns `true` if a frame should be hidden from `StackWalker` unless
+/// `StackWalker.Option.SHOW_HIDDEN_FRAMES` is enabled.
+///
+/// Matches `HotSpot` `StackWalk::fill_in_frames`: hidden/VM-anonymous classes (such as `$$Lambda`
+/// proxies), `@LambdaForm.Hidden` / `@jdk.internal.vm.annotation.Hidden` methods, and internal
+/// Loom continuation frames are hidden by default.
+fn is_hidden_stack_frame(class: &Class, method: &Method) -> bool {
+    if class.is_hidden() || is_hidden_continuation_frame(class, method) {
+        return true;
+    }
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
+    for attribute in method.attributes() {
+        if let Attribute::RuntimeVisibleAnnotations { annotations, .. } = attribute {
+            for annotation in annotations {
+                if let Ok(ty) = constant_pool.try_get_utf8(annotation.type_index) {
+                    let bytes = ty.as_bytes();
+                    if bytes == b"Ljava/lang/invoke/LambdaForm$Hidden;"
+                        || bytes == b"Ljdk/internal/vm/annotation/Hidden;"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Builds per-frame data from the filtered VM frames.
@@ -275,7 +305,7 @@ async fn call_stack_walk_impl<T: Thread + 'static>(
         .rev()
         .filter(|f| {
             !is_stack_walker_impl_frame(f.class().name())
-                && (show_hidden || !is_hidden_continuation_frame(f.class(), f.method()))
+                && (show_hidden || !is_hidden_stack_frame(f.class(), f.method()))
         })
         .skip(usize::try_from(skip_frames).unwrap_or(0))
         .collect();
@@ -523,7 +553,7 @@ pub async fn set_continuation<T: Thread + 'static>(
             .rev()
             .filter(|f| {
                 !is_stack_walker_impl_frame(f.class().name())
-                    && (show_hidden || !is_hidden_continuation_frame(f.class(), f.method()))
+                    && (show_hidden || !is_hidden_stack_frame(f.class(), f.method()))
             })
             .collect();
         build_frame_data(
@@ -586,5 +616,55 @@ mod tests {
             .await
             .expect("setContinuation should succeed");
         assert_eq!(None, result);
+    }
+
+    #[tokio::test]
+    async fn test_is_hidden_stack_frame_annotations() -> Result<()> {
+        use ristretto_classfile::attributes::Annotation;
+
+        let (_vm, thread) = crate::test::thread().await?;
+        let object_class = thread.class("java/lang/Object").await?;
+        let mut class_file = object_class.class_file().clone();
+        let rva_name = class_file
+            .constant_pool
+            .add_utf8("RuntimeVisibleAnnotations")?;
+        let lambda_hidden = class_file
+            .constant_pool
+            .add_utf8("Ljava/lang/invoke/LambdaForm$Hidden;")?;
+        let vm_hidden = class_file
+            .constant_pool
+            .add_utf8("Ljdk/internal/vm/annotation/Hidden;")?;
+        let deprecated = class_file
+            .constant_pool
+            .add_utf8("Ljava/lang/Deprecated;")?;
+
+        for (index, type_index) in [lambda_hidden, vm_hidden, deprecated]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(method) = class_file.methods.get_mut(index) {
+                method
+                    .attributes
+                    .push(Attribute::RuntimeVisibleAnnotations {
+                        name_index: rva_name,
+                        annotations: vec![Annotation {
+                            type_index,
+                            elements: Vec::new(),
+                        }],
+                    });
+            }
+        }
+
+        let class = Class::from(None, class_file)?;
+        let methods = class.methods();
+        let [m0, m1, m2, ..] = methods.as_slice() else {
+            return Err(InternalError(
+                "expected at least 3 methods on Object".to_string(),
+            ));
+        };
+        assert!(is_hidden_stack_frame(&class, m0));
+        assert!(is_hidden_stack_frame(&class, m1));
+        assert!(!is_hidden_stack_frame(&class, m2));
+        Ok(())
     }
 }

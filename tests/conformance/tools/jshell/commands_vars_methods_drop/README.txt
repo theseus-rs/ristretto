@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JSHELL.COMMANDS_VARS_METHODS_DROP.

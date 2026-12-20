@@ -67,3 +67,237 @@ tool_args = [
   "{work_dir}/missing.jar",
 ]
 expect = "Exits with a non-zero status matching reference jarsigner when given a missing archive."
+
+[[case]]
+id = "TOOL.JARSIGNER.VERBOSE_CERTS_VERIFY"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-verify",
+  "-verbose",
+  "-certs",
+  "-keystore",
+  "{class_dir}/test.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "{class_dir}/signed.jar",
+  "testkey",
+]
+stdout_contains = [
+  "jar verified.",
+  "CN=Ristretto Test",
+]
+expect = "Displays verbose signed-entry status and signer certificate subject DN under -verify -verbose -certs."
+
+[[case]]
+id = "TOOL.JARSIGNER.UNSIGNED_JAR_STRICT_ERROR"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-verify",
+  "-strict",
+  "{class_dir}/agent.jar",
+]
+stdout_contains = ["jar is unsigned."]
+expect = "Reports an unsigned archive under -verify -strict with an exit code matching reference jarsigner."
+
+[[case]]
+id = "TOOL.JARSIGNER.WRONG_PASSWORD_ERROR"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-J-Duser.language=en",
+  "-keystore",
+  "{class_dir}/test.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "wrongpass",
+  "-signedjar",
+  "{work_dir}/bad.jar",
+  "{class_dir}/agent.jar",
+  "testkey",
+]
+expect = "Rejects signing with an invalid keystore password with a non-zero exit code matching reference jarsigner."
+
+[[case]]
+id = "TOOL.JARSIGNER.TAMPERED_JAR_REJECTED"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+skip_compile = true
+oracle = "spec"
+timeout_secs = 240
+expect = "Rejects a signed JAR whose class entry was tampered with after signing, matching OpenJDK jarsigner."
+[[case.pipeline]]
+tool = "javac"
+args = [
+  "-d",
+  "{work_dir}/classes",
+  "{source_dir}/App.java",
+  "{source_dir}/Tamper.java",
+]
+expect_files = ["classes/App.class", "classes/Tamper.class"]
+[[case.pipeline]]
+tool = "jar"
+args = ["cfe", "{work_dir}/app.jar", "App", "-C", "{work_dir}/classes", "App.class"]
+expect_files = ["app.jar"]
+[[case.pipeline]]
+tool = "keytool"
+args = [
+  "-genkeypair",
+  "-alias",
+  "pipekey",
+  "-keyalg",
+  "EC",
+  "-keysize",
+  "256",
+  "-dname",
+  "CN=Tamper Test, O=Ristretto, C=US",
+  "-validity",
+  "365",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "-keypass",
+  "changeit",
+  "-keystore",
+  "{work_dir}/pipe.jks",
+]
+expect_files = ["pipe.jks"]
+[[case.pipeline]]
+tool = "jarsigner"
+args = [
+  "-J-Duser.language=en",
+  "-keystore",
+  "{work_dir}/pipe.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "-keypass",
+  "changeit",
+  "-signedjar",
+  "{work_dir}/signed.jar",
+  "{work_dir}/app.jar",
+  "pipekey",
+]
+stdout_contains = ["jar signed."]
+expect_files = ["signed.jar"]
+[[case.pipeline]]
+tool = "java"
+args = [
+  "-cp",
+  "{work_dir}/classes",
+  "Tamper",
+  "{work_dir}/signed.jar",
+  "{work_dir}/tampered.jar",
+]
+expect_files = ["tampered.jar"]
+[[case.pipeline]]
+tool = "jarsigner"
+args = [
+  "-J-Duser.language=en",
+  "-verify",
+  "-strict",
+  "{work_dir}/tampered.jar",
+]
+expect_exit_code = -1
+verify_with_openjdk = true
+
+[[case]]
+id = "TOOL.JARSIGNER.PIPELINE_JAVAC_JAR_SIGN_RUN"
+spec = ["jarsigner"]
+java = "$all"
+tool = "jarsigner"
+skip_compile = true
+oracle = "spec"
+timeout_secs = 240
+expect = "End-to-end round-trip pipeline: ristretto javac -> jar -> keytool -> jarsigner -> jarsigner -verify -strict -> java executes a signed executable JAR with OpenJDK parity."
+[[case.pipeline]]
+tool = "javac"
+args = ["-d", "{work_dir}/classes", "{source_dir}/App.java"]
+expect_files = ["classes/App.class"]
+[[case.pipeline]]
+tool = "jar"
+args = ["cfe", "{work_dir}/app.jar", "App", "-C", "{work_dir}/classes", "."]
+expect_files = ["app.jar"]
+[[case.pipeline]]
+tool = "keytool"
+args = [
+  "-genkeypair",
+  "-alias",
+  "pipekey",
+  "-keyalg",
+  "EC",
+  "-keysize",
+  "256",
+  "-dname",
+  "CN=Pipeline, O=Ristretto, C=US",
+  "-validity",
+  "365",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "-keypass",
+  "changeit",
+  "-keystore",
+  "{work_dir}/pipe.jks",
+]
+expect_files = ["pipe.jks"]
+[[case.pipeline]]
+tool = "jarsigner"
+args = [
+  "-J-Duser.language=en",
+  "-keystore",
+  "{work_dir}/pipe.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "-keypass",
+  "changeit",
+  "-signedjar",
+  "{work_dir}/signed.jar",
+  "{work_dir}/app.jar",
+  "pipekey",
+]
+stdout_contains = ["jar signed."]
+expect_files = ["signed.jar"]
+[[case.pipeline]]
+tool = "jarsigner"
+args = [
+  "-J-Duser.language=en",
+  "-verify",
+  "-strict",
+  "-keystore",
+  "{work_dir}/pipe.jks",
+  "-storetype",
+  "JKS",
+  "-storepass",
+  "changeit",
+  "{work_dir}/signed.jar",
+  "pipekey",
+]
+verify_with_openjdk = true
+stdout_contains = ["jar verified."]
+[[case.pipeline]]
+tool = "java"
+args = ["-jar", "{work_dir}/signed.jar"]
+verify_with_openjdk = true
+stdout_contains = ["PIPELINE_SIGNED_APP_OK:42"]

@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JDB.INTERACTIVE_HELP_AND_EXIT.

@@ -54,10 +54,6 @@ java = "$jdk17_plus"
 jvm_args = ["-javaagent:{class_dir}/agent.jar"]
 evidence = ["Test.java#main"]
 expect = "Instrumentation.redefineClasses rejects prohibited NestMembers and PermittedSubclasses attribute changes with UnsupportedOperationException."
-[[case.xfail]]
-java = "$jdk17_plus"
-engine = ["all"]
-reason = "Instrumentation.redefineClasses accepts prohibited NestMembers and PermittedSubclasses attribute changes instead of throwing UnsupportedOperationException"
 
 [[case]]
 id = "API.MODULES.INSTRUMENT_REDEFINE_PARAM_ANNOTATIONS"
@@ -66,7 +62,3 @@ java = "$all"
 jvm_args = ["-javaagent:{class_dir}/agent.jar"]
 evidence = ["Test.java#main"]
 expect = "Instrumentation.redefineClasses updates RuntimeVisibleParameterAnnotations so Method.getParameterAnnotations() returns the redefined annotation values."
-[[case.xfail]]
-java = "$all"
-engine = ["all"]
-reason = "Instrumentation.redefineClasses does not refresh RuntimeVisibleParameterAnnotations metadata on redefined methods"

@@ -30,3 +30,35 @@ java = "$jdk11_plus"
 contended = true
 evidence = ["Test.java#main"]
 expect = "HttpClient sends custom headers, reads BodyHandlers.ofLines streams, and propagates CookieManager cookies across subsequent loopback requests."
+
+[[case]]
+id = "API.MODULES.HTTP_CLIENT_CHUNKED_AND_STREAMING"
+spec = ["http"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "HttpClient decodes HTTP/1.1 Transfer-Encoding: chunked responses and streams BodyPublishers.ofInputStream/ofByteArrays into BodyHandlers.ofByteArray/ofInputStream/discarding."
+
+[[case]]
+id = "API.MODULES.HTTP_CLIENT_METHODS_STATUS_HEADERS"
+spec = ["http"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "HttpClient handles PUT, DELETE, HEAD, PATCH methods, 204/404/500 statuses, multi-value case-insensitive response headers, and HttpRequest.Builder header validation."
+
+[[case]]
+id = "API.MODULES.HTTP_CLIENT_AUTHENTICATOR_RETRY"
+spec = ["http"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "HttpClient configured with an Authenticator retries 401 Basic authentication challenges with Authorization credentials and surfaces 401 on rejected credentials."
+
+[[case]]
+id = "API.MODULES.HTTP_CLIENT_WEBSOCKET_LOOPBACK"
+spec = ["http"]
+java = "$jdk11_plus"
+contended = true
+evidence = ["Test.java#main"]
+expect = "HttpClient.newWebSocketBuilder completes RFC 6455 handshake against a loopback server and exchanges text, binary, ping/pong, and clean close frames."

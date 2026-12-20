@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JLINK.MISSING_OUTPUT_ERROR.

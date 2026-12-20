@@ -37,7 +37,8 @@ pub async fn get_class_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let class_name = constant_pool.try_get_class(index).map_err(map_cp_error)?;
     let class = thread.load_referenced_class(&class, class_name).await?;
     let result = class.to_object(&thread).await?;
@@ -55,7 +56,8 @@ pub async fn get_class_at_if_loaded_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let class_name = constant_pool.try_get_class(index).map_err(map_cp_error)?;
     let class = thread.load_referenced_class(&class, class_name).await?;
     let result = class.to_object(&thread).await?;
@@ -73,7 +75,8 @@ pub async fn get_class_ref_index_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let class_index = match constant_pool.try_get(index).map_err(map_cp_error)? {
         Constant::FieldRef { class_index, .. }
         | Constant::InterfaceMethodRef { class_index, .. }
@@ -100,7 +103,8 @@ pub async fn get_double_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let double = constant_pool.try_get_double(index).map_err(map_cp_error)?;
     Ok(Some(Value::Double(*double)))
 }
@@ -116,7 +120,8 @@ pub async fn get_field_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let (class_index, name_and_type_index) = constant_pool
         .try_get_field_ref(index)
         .map_err(map_cp_error)?;
@@ -165,7 +170,8 @@ pub async fn get_float_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let float = constant_pool.try_get_float(index).map_err(map_cp_error)?;
     Ok(Some(Value::Float(*float)))
 }
@@ -181,7 +187,8 @@ pub async fn get_int_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let integer = constant_pool.try_get_integer(index).map_err(map_cp_error)?;
     Ok(Some(Value::Int(*integer)))
 }
@@ -197,7 +204,8 @@ pub async fn get_long_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let long = constant_pool.try_get_long(index).map_err(map_cp_error)?;
     Ok(Some(Value::Long(*long)))
 }
@@ -213,7 +221,8 @@ pub async fn get_member_ref_info_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let (class_index, name_and_type_index) =
         match constant_pool.try_get(index).map_err(map_cp_error)? {
             Constant::FieldRef {
@@ -268,7 +277,8 @@ pub async fn get_method_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let (class_index, name_and_type_index) = constant_pool
         .try_get_method_ref(index)
         .map_err(map_cp_error)?;
@@ -346,7 +356,8 @@ pub async fn get_name_and_type_ref_index_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let name_and_type_index = match constant_pool.try_get(index).map_err(map_cp_error)? {
         Constant::Dynamic {
             name_and_type_index,
@@ -390,7 +401,8 @@ pub async fn get_name_and_type_ref_info_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let name_and_type_index = match constant_pool.try_get(index).map_err(map_cp_error)? {
         Constant::Dynamic {
             name_and_type_index,
@@ -447,7 +459,8 @@ pub async fn get_size_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let size = i32::try_from(constant_pool.len())?;
     Ok(Some(Value::from(size)))
 }
@@ -463,7 +476,8 @@ pub async fn get_string_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let utf8 = constant_pool.try_get_string(index).map_err(map_cp_error)?;
     let result = utf8.to_object(&thread).await?;
     Ok(Some(result))
@@ -480,7 +494,8 @@ pub async fn get_tag_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let constant = constant_pool.try_get(index).map_err(map_cp_error)?;
     thread
         .invoke(
@@ -502,7 +517,8 @@ pub async fn get_utf_8_at_0<T: Thread + 'static>(
     let index = parse_cp_index(parameters.pop_int()?)?;
     let object = parameters.pop()?;
     let class = class::get_class_no_init(&thread, &object).await?;
-    let constant_pool = class.constant_pool();
+    let class_file = class.current_class_file();
+    let constant_pool = &class_file.constant_pool;
     let utf8 = constant_pool.try_get_utf8(index).map_err(map_cp_error)?;
     let result = utf8.to_object(&thread).await?;
     Ok(Some(result))

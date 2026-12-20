@@ -71,16 +71,9 @@ expect = "Platform MBeanServer registers/invokes custom StandardMBeans with noti
 id = "API.MODULES.MANAGEMENT_COMPILATION_MXBEAN_PRESENT"
 spec = ["mgmt"]
 java = "$all"
+match_engine = true
 evidence = ["Test.java#main"]
-expect = "ManagementFactory.getCompilationMXBean() exposes a registered CompilationMXBean with ObjectName java.lang:type=Compilation."
-[[case.xfail]]
-java = "$all"
-engine = ["int"]
-reason = "Interpreter mode reports null for ManagementFactory.getCompilationMXBean(), differing from default JIT-enabled reference OpenJDK"
-[[case.xfail]]
-java = "$jdk17_plus"
-engine = ["jit"]
-reason = "ManagementFactory.getCompilationMXBean() returns null in JIT mode on Java 17 through 25 instead of exposing java.lang:type=Compilation"
+expect = "ManagementFactory.getCompilationMXBean() exposes a registered CompilationMXBean with ObjectName java.lang:type=Compilation in JIT mode and returns null in interpreter (-Xint) mode, matching OpenJDK."
 
 [[case]]
 id = "API.MODULES.MANAGEMENT_CLASSLOADING_AND_THREADINFO"

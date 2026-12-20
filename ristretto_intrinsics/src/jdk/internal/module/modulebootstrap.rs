@@ -153,10 +153,66 @@ async fn create_populated_layer<T: Thread + 'static>(
     update_primitive_class_modules(thread, &module_map).await;
     update_loaded_class_modules(thread, &module_map).await;
     apply_enable_native_access(thread, resolved_config, &module_class, &module_map);
+    apply_jdk11_illegal_access(thread, resolved_config, &layer_value).await;
 
     debug!("Boot layer created with {} modules", resolved_config.len());
 
     Ok(layer_value)
+}
+
+/// Applies JEP 261 `--illegal-access` (default `permit`) on Java 11 through 15 so unnamed-module
+/// reflective access to JDK 8 system packages matches `OpenJDK` 11's `ModuleBootstrap.addIllegalAccess`.
+async fn apply_jdk11_illegal_access<T: Thread + 'static>(
+    thread: &Arc<T>,
+    resolved_config: &ResolvedConfiguration,
+    layer_value: &Value,
+) {
+    let Ok(vm) = thread.vm() else {
+        return;
+    };
+    // JEP 396/403 switched the default to deny in JDK 16 and removed --illegal-access in JDK 17.
+    if vm.java_major_version() >= JAVA_17.java() {
+        return;
+    }
+    let Ok(Some(system_modules)) = thread
+        .invoke(
+            "jdk.internal.module.SystemModulesMap",
+            "allSystemModules()Ljdk/internal/module/SystemModules;",
+            &[] as &[Value],
+        )
+        .await
+    else {
+        return;
+    };
+    if system_modules.is_null() {
+        return;
+    }
+    let extra_exports_or_opens =
+        !resolved_config.add_exports().is_empty() || !resolved_config.add_opens().is_empty();
+    let Ok(bootstrap_class) = thread.class("jdk/internal/module/ModuleBootstrap").await else {
+        return;
+    };
+    let Some(add_illegal_access) = bootstrap_class.method(
+        "addIllegalAccess",
+        "(Ljava/lang/module/ModuleFinder;Ljdk/internal/module/SystemModules;Ljava/lang/ModuleLayer;Z)V",
+    ) else {
+        return;
+    };
+    if let Err(error) = thread
+        .execute(
+            &bootstrap_class,
+            &add_illegal_access,
+            &[
+                Value::Object(None),
+                system_modules,
+                layer_value.clone(),
+                Value::from(extra_exports_or_opens),
+            ],
+        )
+        .await
+    {
+        debug!("ModuleBootstrap.addIllegalAccess skipped: {error}");
+    }
 }
 
 /// `OpenJDK` 24/25 `jdk.internal.module.ModuleLoaderMap.nativeAccessModules()` allowlist.
