@@ -1,115 +1,97 @@
+use crate::sun::awt::display_state::{AwtDisplayState, SurfaceTarget};
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
+
+fn native_blit_bg_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let h = parameters.pop_int()?;
+    let w = parameters.pop_int()?;
+    let dy = parameters.pop_int()?;
+    let dx = parameters.pop_int()?;
+    let sy = parameters.pop_int()?;
+    let sx = parameters.pop_int()?;
+    let _pixel = parameters.pop_int()?;
+    let xgc = parameters.pop_long()?;
+    let dst_data = parameters.pop_long()?;
+    let src_data = parameters.pop_long()?;
+    let _this = parameters.pop().ok();
+    if w <= 0 || h <= 0 {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let gc_clip = state.gcs.read().get(&xgc).and_then(|g| g.clip.clone());
+    if gc_clip.as_ref().is_some_and(|c| c.is_empty()) {
+        return Ok(None);
+    }
+    let src_t = state.surfaces.read().get(&src_data).copied();
+    let dst_t = state.surfaces.read().get(&dst_data).copied();
+    if let (Some(st), Some(dt)) = (src_t, dst_t) {
+        let s_draw = match st {
+            SurfaceTarget::Window { handle } => handle,
+            SurfaceTarget::Pixmap { id } => id,
+        };
+        let d_draw = match dt {
+            SurfaceTarget::Window { handle } => handle,
+            SurfaceTarget::Pixmap { id } => id,
+        };
+        if let Some(c) = gc_clip {
+            c.for_each_clipped_rect(
+                dx,
+                dy,
+                dx.saturating_add(w),
+                dy.saturating_add(h),
+                |rx0, ry0, rx1, ry1| {
+                    state.copy_drawable_area(
+                        vm.as_ref(),
+                        s_draw,
+                        d_draw,
+                        sx.saturating_add(rx0 - dx),
+                        sy.saturating_add(ry0 - dy),
+                        rx0,
+                        ry0,
+                        rx1 - rx0,
+                        ry1 - ry0,
+                    );
+                },
+            );
+        } else {
+            state.copy_drawable_area(vm.as_ref(), s_draw, d_draw, sx, sy, dx, dy, w, h);
+        }
+    }
+    Ok(None)
+}
 
 #[intrinsic_method(
     "sun/java2d/x11/X11PMBlitBgLoops.nativeBlitBg(JJJIIIIIII)V",
     LessThanOrEqual(JAVA_8)
 )]
 pub fn native_blit_bg<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _h = parameters.pop_int()?;
-    let _w = parameters.pop_int()?;
-    let _dy = parameters.pop_int()?;
-    let _dx = parameters.pop_int()?;
-    let _sy = parameters.pop_int()?;
-    let _sx = parameters.pop_int()?;
-    let _pixel = parameters.pop_int()?;
-    let _xgc = parameters.pop_long()?;
-    let _dst_data = parameters.pop_long()?;
-    let _src_data = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.x11.X11PMBlitBgLoops.nativeBlitBg(JJJIIIIIII)V".to_string(),
-    )
-    .into())
+    native_blit_bg_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/java2d/x11/X11PMBlitBgLoops.nativeBlitBg(JJJIIIIIII)V",
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn native_blit_bg_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _h = parameters.pop_int()?;
-    let _w = parameters.pop_int()?;
-    let _dy = parameters.pop_int()?;
-    let _dx = parameters.pop_int()?;
-    let _sy = parameters.pop_int()?;
-    let _sx = parameters.pop_int()?;
-    let _pixel = parameters.pop_int()?;
-    let _xgc = parameters.pop_long()?;
-    let _dst_data = parameters.pop_long()?;
-    let _src_data = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/java2d/x11/X11PMBlitBgLoops.nativeBlitBg(JJJIIIIIII)V".to_string(),
-    )
-    .into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_native_blit_bg() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = native_blit_bg(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun.java2d.x11.X11PMBlitBgLoops.nativeBlitBg(JJJIIIIIII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_native_blit_bg_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_blit_bg_linux_ge_v11(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/java2d/x11/X11PMBlitBgLoops.nativeBlitBg(JJJIIIIIII)V",
-            result.unwrap_err().to_string()
-        );
-    }
+    native_blit_bg_impl(&thread, parameters)
 }

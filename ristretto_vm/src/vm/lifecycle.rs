@@ -486,6 +486,45 @@ impl VM {
         Err(crate::Error::Exit(status))
     }
 
+    /// Drives cooperative background Java tasks (such as `AWT-XAWT` and `AWT-EventQueue-0`) for
+    /// `duration` inside this VM's `LocalScheduler`. Required on WASI where spawned Java threads
+    /// only make progress while the VM's `LocalSet` is actively being polled.
+    pub async fn pump_background_tasks(&self, duration: std::time::Duration) {
+        self.local_scheduler
+            .run(async {
+                tokio::time::sleep(duration).await;
+            })
+            .await;
+    }
+
+    /// Indefinitely drives cooperative background Java tasks inside this VM's `LocalScheduler`
+    /// without allocating periodic wake timers. Intended for hosts that bound each turn externally
+    /// (such as the browser GUI `drive_for_status` loop).
+    pub async fn drive_background_tasks(&self) -> ! {
+        loop {
+            self.local_scheduler.run(std::future::pending::<()>()).await;
+        }
+    }
+
+    /// Cancels all spawned Java thread tasks and closes this VM's `LocalScheduler`.
+    ///
+    /// On WASI, background Java tasks live inside an instance-global `LocalSet` and may hold
+    /// strong `Arc<VM>` references while suspended. Calling this before dropping the host session
+    /// breaks that cycle so `VM::drop` runs immediately and reclaims linear memory on stop/relaunch.
+    pub fn cancel_background_tasks(&self) {
+        if let Ok(exit_state) = ristretto_types::VmExitState::for_vm(self) {
+            exit_state.begin_shutdown();
+        }
+        if let Some(handles) = self.thread_handles.try_write_sync() {
+            for handle in handles.values() {
+                handle.thread.interrupt();
+                handle.thread.unpark();
+                handle.abort();
+            }
+        }
+        self.local_scheduler.close();
+    }
+
     /// Drives cooperative non-daemon tasks to completion, then cancels daemon tasks.
     /// # Errors
     /// Reserved for consistency with native task joining.

@@ -1,7 +1,6 @@
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -14,10 +13,8 @@ pub fn drop_done<T: Thread + 'static>(
     let _actions = parameters.pop_int()?;
     let _success = parameters.pop_bool()?;
     let _drop_target = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDropTargetContextPeer.dropDone(JZI)V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -30,10 +27,8 @@ pub fn get_data<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let _format = parameters.pop_long()?;
     let _drop_target = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WDropTargetContextPeer.getData(JJ)Ljava/lang/Object;".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(Some(Value::Object(None)))
 }
 
 #[cfg(test)]
@@ -42,29 +37,22 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_drop_done() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = drop_done(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::from(false), Value::Int(0)]),
+    async fn test_wdroptargetcontextpeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(
+            drop_done(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), Value::from(true), Value::Int(1)]),
+            )?,
+            None
         );
         assert_eq!(
-            "sun/awt/windows/WDropTargetContextPeer.dropDone(JZI)V",
-            result.unwrap_err().to_string()
+            get_data(
+                thread,
+                Parameters::new(vec![Value::Long(0), Value::Long(13)]),
+            )?,
+            Some(Value::Object(None))
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_data() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_data(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/windows/WDropTargetContextPeer.getData(JJ)Ljava/lang/Object;",
-            result.unwrap_err().to_string()
-        );
+        Ok(())
     }
 }

@@ -304,6 +304,7 @@ mod tests {
         ]);
     }
 
+    #[expect(clippy::too_many_lines)]
     fn required_methods_for_runtime(version_major: u16, os: &str) -> Vec<String> {
         // Required methods for ristretto; some are version-specific or OS-specific
         let mut required_methods = vec![
@@ -423,6 +424,30 @@ mod tests {
                 "java/lang/ClassLoader.initSystemClassLoader()Ljava/lang/ClassLoader;".to_string(),
             );
         }
+        // Ristretto-specific LiveConnect, AppletViewer, and JNLP bridge intrinsics.
+        required_methods.extend([
+            "netscape/javascript/JSObject.jsCall(JLjava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;".to_string(),
+            "netscape/javascript/JSObject.jsEval(JLjava/lang/String;)Ljava/lang/Object;".to_string(),
+            "netscape/javascript/JSObject.jsGetMember(JLjava/lang/String;)Ljava/lang/Object;".to_string(),
+            "netscape/javascript/JSObject.jsGetSlot(JI)Ljava/lang/Object;".to_string(),
+            "netscape/javascript/JSObject.jsGetWindow()J".to_string(),
+            "netscape/javascript/JSObject.jsRemoveMember(JLjava/lang/String;)V".to_string(),
+            "netscape/javascript/JSObject.jsSetMember(JLjava/lang/String;Ljava/lang/Object;)V".to_string(),
+            "netscape/javascript/JSObject.jsSetSlot(JILjava/lang/Object;)V".to_string(),
+            "netscape/javascript/JSObject.jsToString(J)Ljava/lang/String;".to_string(),
+            "org/ristretto/applet/RistrettoAppletBridge.showDocument(Ljava/lang/String;Ljava/lang/String;)Z".to_string(),
+            "org/ristretto/applet/RistrettoAppletBridge.showStatus(Ljava/lang/String;)V".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.persistenceCreate(Ljava/lang/String;J)J".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.persistenceDelete(Ljava/lang/String;)Z".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.persistenceGetTag(Ljava/lang/String;)I".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.persistenceList(Ljava/lang/String;)[Ljava/lang/String;".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.persistenceRead(Ljava/lang/String;)[B".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.persistenceSetTag(Ljava/lang/String;I)Z".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.persistenceWrite(Ljava/lang/String;[B)Z".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.showDocument(Ljava/lang/String;)Z".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.showOpenFileDialog(Ljava/lang/String;[Ljava/lang/String;Z)[Ljava/lang/String;".to_string(),
+            "org/ristretto/jnlp/RistrettoJnlpBridge.showSaveFileDialog(Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".to_string(),
+        ]);
         required_methods
     }
 

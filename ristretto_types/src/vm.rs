@@ -1,4 +1,5 @@
 use crate::assertions::AssertionConfiguration;
+use crate::display::DisplayBackend;
 #[cfg(not(target_family = "wasm"))]
 use crate::handles::SocketHandle;
 use crate::handles::{FileHandleManager, HandleManager, ThreadHandle};
@@ -7,6 +8,7 @@ use crate::module_access::ModuleAccess;
 use crate::monitor::MonitorRegistry;
 use crate::native_memory::NativeMemory;
 use crate::resource_manager::ResourceManager;
+use crate::sandbox::SandboxPolicy;
 use crate::{Result, StringFactory};
 use ahash::AHashMap;
 use ristretto_classfile::{VerifyMode, Version};
@@ -139,6 +141,16 @@ pub trait VM: Send + Sync {
 
     /// Get the resource manager for type-erased per-VM resource storage.
     fn resource_manager(&self) -> &ResourceManager;
+
+    /// Returns the attached headful or virtual display backend, if configured.
+    fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
+        None
+    }
+
+    /// Returns the VM-level sandbox policy enforced for Applets and JNLP applications.
+    fn sandbox_policy(&self) -> Option<&Arc<SandboxPolicy>> {
+        None
+    }
 
     /// Get the VM-wide telemetry and management metrics.
     fn metrics(&self) -> &VmMetrics;
@@ -324,6 +336,14 @@ impl<V: VM> VM for Arc<V> {
 
     fn resource_manager(&self) -> &ResourceManager {
         (**self).resource_manager()
+    }
+
+    fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
+        (**self).display_backend()
+    }
+
+    fn sandbox_policy(&self) -> Option<&Arc<SandboxPolicy>> {
+        (**self).sandbox_policy()
     }
 
     fn metrics(&self) -> &VmMetrics {

@@ -19,6 +19,7 @@ pub mod array;
 mod assertions;
 mod assignable;
 mod class_registry;
+pub mod display;
 mod error;
 mod frame;
 pub mod handles;
@@ -34,6 +35,7 @@ pub mod native_memory;
 mod parameters;
 mod resource_manager;
 mod rust_value;
+pub mod sandbox;
 mod string_factory;
 #[cfg(test)]
 mod test_utils;
@@ -47,6 +49,12 @@ pub use agent::{
 pub use assertions::AssertionConfiguration;
 pub use assignable::Assignable;
 pub use class_registry::{ClassRegistry, PendingUnload, VmExitState};
+pub use display::{
+    AudioBridge, ClipboardData, CursorKind, DEFAULT_SYSTEM_COLORS, DesktopAction, DisplayBackend,
+    DisplayEvent, FileDialogMode, FileDialogRequest, HeadlessDisplayBackend, JsBridge, JsValue,
+    Modifiers, MouseButton, Rect, ScreenInfo, ScreenInsets, SelectedFile, TrayIconConfig,
+    WindowConfig, WindowGeometry, WindowId, WindowKind, WindowState,
+};
 pub use error::{Error, Result};
 pub use frame::Frame;
 pub use instrumentation::{
@@ -68,6 +76,7 @@ pub use native_memory::{NativeAccessResult, NativeMemory};
 pub use parameters::Parameters;
 pub use resource_manager::ResourceManager;
 pub use rust_value::{RustValue, ValueConversion};
+pub use sandbox::{SandboxMode, SandboxPolicy};
 use std::pin::Pin;
 pub use string_factory::StringFactory;
 pub use thread::{AccessControlStack, PrivilegedFrameGuard, Thread};

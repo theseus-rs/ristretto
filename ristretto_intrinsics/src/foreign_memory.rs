@@ -207,15 +207,14 @@ fn write_foreign_ordered<const N: usize>(addr: usize, bytes: [u8; N], ordering: 
     }
 }
 
+#[inline]
 fn read_fixed_ordered<const N: usize>(
     native_mem: &NativeMemory,
     address: i64,
     ordering: Ordering,
 ) -> Result<Option<[u8; N]>> {
-    match native_mem.read_with_ordering(address, N, ordering, |bytes| {
-        <[u8; N]>::try_from(bytes).ok()
-    }) {
-        NativeAccessResult::Managed(value) => Ok(value),
+    match native_mem.read_fixed_ordered::<N>(address, ordering) {
+        NativeAccessResult::Managed(value) => Ok(Some(value)),
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, N)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, N)),
         NativeAccessResult::Unmanaged => {
@@ -235,13 +234,14 @@ fn read_fixed_ordered<const N: usize>(
     }
 }
 
+#[inline]
 fn write_fixed_ordered<const N: usize>(
     native_mem: &NativeMemory,
     address: i64,
     bytes: [u8; N],
     ordering: Ordering,
 ) -> Result<()> {
-    match native_mem.write_bytes_with_ordering(address, &bytes, ordering) {
+    match native_mem.write_fixed_ordered::<N>(address, bytes, ordering) {
         NativeAccessResult::Managed(()) => Ok(()),
         NativeAccessResult::OutOfBounds => Err(out_of_bounds_error(address, N)),
         NativeAccessResult::Freed => Err(freed_memory_error(address, N)),

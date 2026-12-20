@@ -6,7 +6,8 @@ pub mod cgraphicsdevice;
 pub mod cgraphicsenvironment;
 pub mod debugsettings;
 pub mod defaultmouseinfopeer;
-#[cfg(target_family = "unix")]
+pub(crate) mod display_state;
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod fcfontmanager;
 pub mod fontdescriptor;
 pub mod image;
@@ -17,7 +18,7 @@ pub mod screencast;
 #[cfg(target_os = "windows")]
 pub mod shell;
 pub mod suntoolkit;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod unixtoolkit;
 #[cfg(target_os = "windows")]
 pub mod win32fontmanager;
@@ -29,16 +30,15 @@ pub mod win32graphicsdevice;
 pub mod win32graphicsenvironment;
 #[cfg(target_os = "windows")]
 pub mod windows;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 pub mod x11;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod x11graphicsconfig;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod x11graphicsdevice;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod x11graphicsenvironment;
-#[cfg(target_family = "unix")]
+#[cfg(any(target_family = "unix", target_family = "wasm"))]
 pub mod x11inputmethod;
-#[cfg(target_family = "unix")]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 pub mod x11inputmethodbase;

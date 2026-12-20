@@ -12,7 +12,8 @@ mod surface;
 pub(crate) use composite::{ClipRegion, CompositeOp, Sg2dDrawContext, blend_over_bg};
 pub(crate) use glyph::{GlyphDrawMode, draw_glyph_list};
 pub(crate) use pixel::{premultiply_argb, unpremultiply_argb};
-pub(crate) use surface::SurfaceDesc;
+pub(crate) use surface::LcdGammaLut;
+pub(crate) use surface::{SurfaceDesc, SurfaceWriter};
 
 use ahash::AHashMap;
 use parking_lot::RwLock;
@@ -20,6 +21,7 @@ use portable_atomic::{AtomicI64, Ordering};
 use rasterizer::ShapeSpanIteratorState;
 use ristretto_classloader::Value;
 use ristretto_types::{Result, VM};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Disposer function tags for `sun.java2d.DefaultDisposerRecord.invokeNativeDispose`.
@@ -43,6 +45,8 @@ pub(crate) struct BufImgRasterMeta {
 pub(crate) struct Java2DState {
     next_id: AtomicI64,
     pub surfaces: RwLock<AHashMap<i64, BufImgRasterMeta>>,
+    /// Bounded recent `BufImgSurfaceData` handle -> Java object cache for offscreen blit lookups.
+    pub surface_objects: RwLock<VecDeque<(i64, Value)>>,
     pub span_iterators: RwLock<AHashMap<i64, ShapeSpanIteratorState>>,
     pub pixman_handles: RwLock<AHashMap<i64, ()>>,
 }
@@ -52,6 +56,7 @@ impl Default for Java2DState {
         Self {
             next_id: AtomicI64::new(1),
             surfaces: RwLock::new(AHashMap::new()),
+            surface_objects: RwLock::new(VecDeque::new()),
             span_iterators: RwLock::new(AHashMap::new()),
             pixman_handles: RwLock::new(AHashMap::new()),
         }
@@ -68,9 +73,46 @@ impl Java2DState {
         vm.resource_manager().get_or_init(Self::default)
     }
 
+    /// Returns the per-VM `Java2DState` instance if already initialized.
+    #[must_use]
+    pub(crate) fn try_for_vm<V: VM + ?Sized>(vm: &V) -> Option<Arc<Self>> {
+        vm.resource_manager().get::<Self>()
+    }
+
     #[must_use]
     pub(crate) fn next_handle(&self) -> i64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Records a `BufImgSurfaceData` Java reference in a bounded ring cache so buffered render
+    /// queues (`MTL`/`OGL`) can resolve software `pData` handles even when not in `refSet`.
+    pub(crate) fn register_surface_object(&self, handle: i64, surface_data: Value) {
+        let mut cache = self.surface_objects.write();
+        if let Some(pos) = cache.iter().position(|(h, _)| *h == handle) {
+            cache.remove(pos);
+        } else if cache.len() >= 256 {
+            cache.pop_front();
+        }
+        cache.push_back((handle, surface_data));
+    }
+
+    /// Removes a disposed `BufImgSurfaceData` handle from the bounded ring cache.
+    pub(crate) fn remove_surface_object(&self, handle: i64) {
+        let mut cache = self.surface_objects.write();
+        if let Some(pos) = cache.iter().position(|(h, _)| *h == handle) {
+            cache.remove(pos);
+        }
+    }
+
+    /// Looks up a recently registered `BufImgSurfaceData` Java object by its `pData` handle.
+    #[must_use]
+    pub(crate) fn lookup_surface_object(&self, handle: i64) -> Option<Value> {
+        self.surface_objects
+            .read()
+            .iter()
+            .rev()
+            .find(|(h, _)| *h == handle)
+            .map(|(_, v)| v.clone())
     }
 }
 

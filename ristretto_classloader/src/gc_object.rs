@@ -656,6 +656,39 @@ impl GcObject {
         }
     }
 
+    /// Attempts to deflate an uncontended inflated monitor header (`10`) back to unlocked (`00`).
+    ///
+    /// Caller MUST hold the heavy `Monitor` lock with zero waiters so no other thread can acquire
+    /// the heavy monitor concurrently while the header transitions `10 -> 00`. If the header is
+    /// not in the inflated (`10`) state, it is left unchanged.
+    ///
+    /// # Safety
+    /// `header` must point to a live, initialized `ObjectHeader`.
+    #[inline]
+    pub unsafe fn try_deflate_header_sync(header: *mut ObjectHeader) {
+        use ristretto_gc::header::{INFLATED_LOCK_BIT, LOCK_MASK};
+        use std::sync::atomic::Ordering;
+
+        // SAFETY: caller guarantees `header` points to a live, initialized `ObjectHeader`.
+        let mw = unsafe { &(*header).mark_word };
+        let mut word = mw.load(Ordering::Relaxed);
+        while (word & LOCK_MASK) == INFLATED_LOCK_BIT {
+            let next = word & !LOCK_MASK;
+            match mw.compare_exchange_weak(word, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(observed) => word = observed,
+            }
+        }
+    }
+
+    /// Attempts to deflate this object's monitor header (`10 -> 00`) while holding its uncontended
+    /// heavy `Monitor`.
+    #[inline]
+    pub fn try_deflate_monitor_sync(&self) {
+        // SAFETY: `self` keeps `self.header` rooted and live.
+        unsafe { Self::try_deflate_header_sync(self.header) }
+    }
+
     /// Attempts to ensure this object's monitor header state is inflated (`INFLATED_LOCK_BIT`).
     ///
     /// - If already inflated (`10`), returns `true`.

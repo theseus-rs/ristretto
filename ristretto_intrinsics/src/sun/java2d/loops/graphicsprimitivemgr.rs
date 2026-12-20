@@ -64,8 +64,15 @@ pub async fn register_native_loops<T: Thread + 'static>(
     let ct_class = thread.class("sun/java2d/loops/CompositeType").await?;
 
     let st_any_color = st_class.static_value("AnyColor")?;
-    let st_int_argb = st_class.static_value("IntArgb")?;
-    let st_int_argb_pre = st_class.static_value("IntArgbPre")?;
+    let st_opaque_color = st_class.static_value("OpaqueColor")?;
+    let opaque_int_rgb = st_class.static_value("IntRgb")?;
+    let alpha_int_argb = st_class.static_value("IntArgb")?;
+    let premul_int_argb = st_class.static_value("IntArgbPre")?;
+    let hot_int_surfaces = [
+        opaque_int_rgb.clone(),
+        alpha_int_argb.clone(),
+        premul_int_argb.clone(),
+    ];
     let raster_branches = [
         st_class.static_value("AnyInt")?,
         st_class.static_value("AnyShort")?,
@@ -76,7 +83,7 @@ pub async fn register_native_loops<T: Thread + 'static>(
         st_class.static_value("Index12Gray")?,
     ];
     let dst_blit_branches = [
-        st_int_argb,
+        alpha_int_argb.clone(),
         raster_branches[0].clone(),
         raster_branches[1].clone(),
         raster_branches[2].clone(),
@@ -89,15 +96,35 @@ pub async fn register_native_loops<T: Thread + 'static>(
     let ct_any_alpha = ct_class.static_value("AnyAlpha")?;
     let ct_xor = ct_class.static_value("Xor")?;
     let ct_src_no_ea = ct_class.static_value("SrcNoEa")?;
+    let ct_src_over_no_ea = ct_class.static_value("SrcOverNoEa")?;
+    let ct_src_over = ct_class.static_value("SrcOver")?;
+    let ct_src = ct_class.static_value("Src")?;
     let alpha_and_xor = [ct_any_alpha.clone(), ct_xor];
+    let hot_alpha_comps = [
+        ct_src_over_no_ea.clone(),
+        ct_src_over.clone(),
+        ct_src_no_ea.clone(),
+        ct_src.clone(),
+    ];
+    let hot_src_over_comps = [ct_src_over_no_ea.clone(), ct_src_over.clone()];
+    let hot_color_srcs = [st_opaque_color, st_any_color.clone()];
 
-    let mut primitives: Vec<Value> = Vec::with_capacity(540);
+    let mut primitives: Vec<Value> = Vec::with_capacity(880);
 
     // Blit: raster -> (IntArgb + raster) x (AnyAlpha, Xor).
     // Including IntArgb in dst ensures raster->IntArgb beats CustomComponent's (Any, SrcNoEa, IntArgb).
     for src in &raster_branches {
         for comp in &alpha_and_xor {
             for dst in &dst_blit_branches {
+                primitives.push(new_prim(&thread, "sun/java2d/loops/Blit", src, comp, dst).await?);
+            }
+        }
+    }
+    // Concrete fast-path Blit registrations so GraphicsPrimitiveMgr.locate() hits on the first
+    // binary search instead of walking SurfaceType/CompositeType supertype chains ~30 times.
+    for src in &hot_int_surfaces {
+        for comp in &hot_alpha_comps {
+            for dst in &hot_int_surfaces {
                 primitives.push(new_prim(&thread, "sun/java2d/loops/Blit", src, comp, dst).await?);
             }
         }
@@ -115,8 +142,20 @@ pub async fn register_native_loops<T: Thread + 'static>(
             }
         }
     }
+    for class_name in [
+        "sun/java2d/loops/MaskBlit",
+        "sun/java2d/loops/TransformBlit",
+    ] {
+        for src in &hot_int_surfaces {
+            for comp in &hot_src_over_comps {
+                for dst in &hot_int_surfaces {
+                    primitives.push(new_prim(&thread, class_name, src, comp, dst).await?);
+                }
+            }
+        }
+    }
 
-    // ScaledBlit: raster -> raster x (AnyAlpha, Xor).
+    // ScaledBlit: raster -> raster x (AnyAlpha, Xor) + concrete hot-path triples.
     for src in &raster_branches {
         for comp in &alpha_and_xor {
             for dst in &raster_branches {
@@ -125,22 +164,30 @@ pub async fn register_native_loops<T: Thread + 'static>(
             }
         }
     }
+    for src in &hot_int_surfaces {
+        for comp in [&ct_src_over_no_ea, &ct_src_over, &ct_src_no_ea] {
+            for dst in &hot_int_surfaces {
+                primitives
+                    .push(new_prim(&thread, "sun/java2d/loops/ScaledBlit", src, comp, dst).await?);
+            }
+        }
+    }
 
-    // TransformHelper: raster -> (SrcNoEa, IntArgbPre).
-    for src in &raster_branches {
+    // TransformHelper: raster + hot int surfaces -> (SrcNoEa, IntArgbPre).
+    for src in raster_branches.iter().chain(hot_int_surfaces.iter()) {
         primitives.push(
             new_prim(
                 &thread,
                 "sun/java2d/loops/TransformHelper",
                 src,
                 &ct_src_no_ea,
-                &st_int_argb_pre,
+                &premul_int_argb,
             )
             .await?,
         );
     }
 
-    // MaskFill: AnyColor x AnyAlpha -> raster (do not register Xor).
+    // MaskFill: AnyColor x AnyAlpha -> raster (do not register Xor) + concrete hot-path triples.
     for dst in &raster_branches {
         primitives.push(
             new_prim(
@@ -153,8 +200,17 @@ pub async fn register_native_loops<T: Thread + 'static>(
             .await?,
         );
     }
+    for src in &hot_color_srcs {
+        for comp in &hot_alpha_comps {
+            for dst in &hot_int_surfaces {
+                primitives
+                    .push(new_prim(&thread, "sun/java2d/loops/MaskFill", src, comp, dst).await?);
+            }
+        }
+    }
 
-    // Solid vector/shape/glyph loops: AnyColor x (AnyAlpha, Xor) -> raster.
+    // Solid vector/shape/glyph loops: AnyColor x (AnyAlpha, Xor) -> raster + concrete hot-path triples.
+    let hot_solid_comps = [&ct_src_over_no_ea, &ct_src_over, &ct_src_no_ea];
     for class_name in [
         "sun/java2d/loops/FillRect",
         "sun/java2d/loops/FillPath",
@@ -173,9 +229,16 @@ pub async fn register_native_loops<T: Thread + 'static>(
                 primitives.push(new_prim(&thread, class_name, &st_any_color, comp, dst).await?);
             }
         }
+        for src in &hot_color_srcs {
+            for comp in hot_solid_comps {
+                for dst in &hot_int_surfaces {
+                    primitives.push(new_prim(&thread, class_name, src, comp, dst).await?);
+                }
+            }
+        }
     }
 
-    // DrawGlyphListLCD: AnyColor x SrcNoEa -> raster.
+    // DrawGlyphListLCD: AnyColor x SrcNoEa -> raster + concrete hot-path triples.
     for dst in &raster_branches {
         primitives.push(
             new_prim(
@@ -187,6 +250,20 @@ pub async fn register_native_loops<T: Thread + 'static>(
             )
             .await?,
         );
+    }
+    for src in &hot_color_srcs {
+        for dst in &hot_int_surfaces {
+            primitives.push(
+                new_prim(
+                    &thread,
+                    "sun/java2d/loops/DrawGlyphListLCD",
+                    src,
+                    &ct_src_no_ea,
+                    dst,
+                )
+                .await?,
+            );
+        }
     }
 
     let vm = thread.vm()?;

@@ -472,10 +472,17 @@ pub async fn monitor_enter<T: Thread + 'static>(
     };
     let monitor_id = crate::get_monitor_id(&reference);
     if let Some(id) = monitor_id {
-        reference.inflate_monitor_async().await;
         let vm = thread.vm()?;
         let monitor = vm.monitor_registry().monitor(id);
-        monitor.acquire(thread.logical_thread_id()).await?;
+        let logical_id = thread.logical_thread_id();
+        loop {
+            reference.inflate_monitor_async().await;
+            monitor.acquire(logical_id).await?;
+            if reference.try_inflate_monitor_sync() {
+                break;
+            }
+            let _ = monitor.release(logical_id);
+        }
     }
     Ok(None)
 }
@@ -951,11 +958,18 @@ pub fn try_monitor_enter<T: Thread + 'static>(
         return Ok(Some(Value::from(false)));
     };
     let vm = thread.vm()?;
-    let acquired = reference.try_inflate_monitor_sync()
-        && vm
-            .monitor_registry()
-            .monitor(id)
-            .try_acquire(thread.logical_thread_id())?;
+    let monitor = vm.monitor_registry().monitor(id);
+    let logical_id = thread.logical_thread_id();
+    let acquired = if reference.try_inflate_monitor_sync() && monitor.try_acquire(logical_id)? {
+        if reference.try_inflate_monitor_sync() {
+            true
+        } else {
+            let _ = monitor.release(logical_id);
+            false
+        }
+    } else {
+        false
+    };
     Ok(Some(Value::from(acquired)))
 }
 

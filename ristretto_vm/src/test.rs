@@ -17,6 +17,7 @@ pub(crate) async fn thread() -> Result<(Arc<VM>, Arc<Thread>)> {
     let garbage_collector = GarbageCollector::with_config(gc_config);
     let configuration = ConfigurationBuilder::new()
         .class_path(class_path.clone())
+        .add_system_property("java.awt.headless", "true")
         .verify_mode(VerifyMode::None)
         .garbage_collector(garbage_collector)
         .batch_compilation(false)

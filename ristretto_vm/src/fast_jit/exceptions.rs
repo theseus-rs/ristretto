@@ -187,6 +187,81 @@ pub(super) fn record_error(
     }
 }
 
+const FAST_THROW_NPE: usize = 0;
+const FAST_THROW_AIOOBE: usize = 1;
+const FAST_THROW_ARITH: usize = 2;
+/// Matches `OpenJDK` `HotSpot`'s `-XX:+OmitStackTraceInFastThrow`: after this many throws of a
+/// built-in JVM exception kind from JIT code, subsequent throws reuse a pre-allocated stackless
+/// singleton without capturing a stack trace or entering the async Tokio bridge.
+const FAST_THROW_OMIT_STACK_TRACE_THRESHOLD: u32 = 1024;
+
+#[cold]
+fn materialize_fast_throw_singleton(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    kind: usize,
+    class_name: &'static str,
+) -> Option<usize> {
+    let thread = vm_ctx.thread.clone();
+    let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
+        let _reserve = thread.stack_overflow_reserve();
+        let exc = thread.object(class_name, "", &[] as &[Value]).await?;
+        let ste_array_class = thread.class("[Ljava/lang/StackTraceElement;").await?;
+        let empty_ste = Value::try_new_reference_array_async(
+            thread.vm()?.garbage_collector(),
+            &ste_array_class,
+            0,
+        )
+        .await?;
+        let _ = thread
+            .try_invoke(
+                "java.lang.Throwable",
+                "setStackTrace([Ljava/lang/StackTraceElement;)V",
+                &[exc.clone(), empty_ste],
+            )
+            .await;
+        if let Ok(mut throwable) = exc.as_object_mut() {
+            let _ = throwable.set_value("backtrace", Value::Object(None));
+            let _ = throwable.set_value("detailMessage", Value::Object(None));
+            let _ = throwable.set_value("depth", Value::Int(0));
+        }
+        Ok::<_, crate::Error>(exc)
+    });
+    if let Ok(Value::Object(Some(obj))) = res {
+        Some(vm_ctx.vm.cache_fast_throw_exception(kind, obj))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn try_fast_throw_cached(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    kind: usize,
+    class_name: &'static str,
+) -> bool {
+    if vm_ctx.vm.is_debug_active() || vm_ctx.vm.jvmti_manager().is_active() {
+        return false;
+    }
+    if let Some(ptr) = vm_ctx.vm.fast_throw_exception_ptr(kind) {
+        jit_ctx.pending_exception = ptr as u64;
+        vm_ctx.pending_exception_root = None;
+        vm_ctx.pending_host_error = None;
+        return true;
+    }
+    let prior = vm_ctx.vm.increment_fast_throw_count(kind);
+    if prior >= FAST_THROW_OMIT_STACK_TRACE_THRESHOLD
+        && let Some(ptr) = materialize_fast_throw_singleton(jit_ctx, vm_ctx, kind, class_name)
+    {
+        jit_ctx.pending_exception = ptr as u64;
+        vm_ctx.pending_exception_root = None;
+        vm_ctx.pending_host_error = None;
+        return true;
+    }
+    false
+}
+
 pub(super) extern "C" fn jit_fast_throw_npe(ctx: *mut FastJitContext, bci: i32) {
     guard_ffi(
         ctx,
@@ -194,6 +269,14 @@ pub(super) extern "C" fn jit_fast_throw_npe(ctx: *mut FastJitContext, bci: i32) 
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            if try_fast_throw_cached(
+                jit_ctx,
+                vm_ctx,
+                FAST_THROW_NPE,
+                "java.lang.NullPointerException",
+            ) {
+                return;
+            }
             record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
         }),
     );
@@ -211,6 +294,14 @@ pub(super) extern "C" fn jit_fast_throw_aioobe(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            if try_fast_throw_cached(
+                jit_ctx,
+                vm_ctx,
+                FAST_THROW_AIOOBE,
+                "java.lang.ArrayIndexOutOfBoundsException",
+            ) {
+                return;
+            }
             record_error(
                 jit_ctx,
                 vm_ctx,
@@ -232,6 +323,14 @@ pub(super) extern "C" fn jit_fast_throw_arith(ctx: *mut FastJitContext, bci: i32
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            if try_fast_throw_cached(
+                jit_ctx,
+                vm_ctx,
+                FAST_THROW_ARITH,
+                "java.lang.ArithmeticException",
+            ) {
+                return;
+            }
             record_error(
                 jit_ctx,
                 vm_ctx,
@@ -283,6 +382,67 @@ pub(super) extern "C" fn jit_fast_athrow(ctx: *mut FastJitContext, bci: i32, exc
     );
 }
 
+fn sync_match_exception_class(
+    vm_ctx: &FastVmContext<'_>,
+    caller_class: &Arc<Class>,
+    exc_class: &Arc<Class>,
+    catch_name: &str,
+) -> Option<bool> {
+    let caller_loader = caller_class.class_loader().ok().flatten();
+    let is_java_bootstrap = catch_name.starts_with("java/");
+    let mut cur = Some(Arc::clone(exc_class));
+    while let Some(cls) = cur {
+        if cls.name() == catch_name {
+            if is_java_bootstrap {
+                return Some(true);
+            }
+            let cls_loader = cls.class_loader().ok().flatten();
+            let same_loader = match (&caller_loader, &cls_loader) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_loader {
+                return Some(true);
+            }
+        }
+        cur = cls.parent().ok().flatten();
+    }
+    // Check if the catch class is already linked in CHA under a compatible loader so
+    // non-matching handlers (e.g. `catch (ProcessorException)` seeing `NullPointerException`)
+    // also return `false` synchronously without entering `tokio::block_on`.
+    if let Some(compiler) = vm_ctx.vm.compiler() {
+        let linked = compiler.find_linked_class(catch_name, |c| {
+            let c_loader = c.class_loader().ok().flatten();
+            match (&caller_loader, &c_loader) {
+                (_, None) => true,
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(a, b)
+                        || b.loader_type()
+                            == Some(ristretto_classloader::ClassLoaderType::Bootstrap)
+                }
+                (None, Some(b)) => {
+                    b.loader_type() == Some(ristretto_classloader::ClassLoaderType::Bootstrap)
+                }
+            }
+        });
+        if let Some(catch_cls) = linked
+            && (catch_cls
+                .class_file()
+                .access_flags
+                .contains(ristretto_classfile::ClassAccessFlags::PUBLIC)
+                || caller_class
+                    .same_runtime_package(&catch_cls)
+                    .unwrap_or(false))
+        {
+            return Some(crate::jit::cha::is_class_assignable_to(
+                exc_class, &catch_cls,
+            ));
+        }
+    }
+    None
+}
+
 pub(super) extern "C" fn jit_fast_exception_matches(
     ctx: *mut FastJitContext,
     class_ptr: *const u8,
@@ -299,11 +459,54 @@ pub(super) extern "C" fn jit_fast_exception_matches(
             {
                 return -1;
             }
-            let Some(exc_obj) = vm_ctx.pending_exception_root.clone() else {
+            let exc_addr = jit_ctx.pending_exception as usize;
+            if exc_addr == 0 {
                 return 0;
-            };
+            }
+            if catch_type_idx == 0 {
+                return 1;
+            }
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            let caller_class = &owner.class;
+            let caller_cf = &owner.class_file;
+
+            // Zero-async synchronous fast path: read `exc.type_id` directly from the live
+            // rooted exception header and resolve exact/superclass/CHA-linked matches without
+            // entering `tokio::block_in_place` or `FastStackSyncGuard`.
+            if exc_addr >= align_of::<ObjectHeader>()
+                && exc_addr.is_multiple_of(align_of::<ObjectHeader>())
+                && let Ok(cp_index) = u16::try_from(catch_type_idx)
+                && let Ok(catch_name) = caller_cf.constant_pool.try_get_class(cp_index)
+            {
+                // SAFETY: `exc_addr` is rooted either in `vm_ctx.pending_exception_root` or in
+                // `VM::fast_throw_exceptions`.
+                let exc_tid = unsafe { (*(exc_addr as *const ObjectHeader)).type_id };
+                if let Some(exc_class) = crate::jit::cha::class_for_type_id(vm_ctx.gc, exc_tid)
+                    && let Some(matched) = sync_match_exception_class(
+                        vm_ctx,
+                        caller_class,
+                        &exc_class,
+                        &catch_name.to_str_lossy(),
+                    )
+                {
+                    return i32::from(matched);
+                }
+            }
+
+            let exc_obj = if let Some(root) = vm_ctx.pending_exception_root.clone() {
+                root
+            } else if exc_addr >= align_of::<ObjectHeader>()
+                && exc_addr.is_multiple_of(align_of::<ObjectHeader>())
+                && let Some(rooted) = GcObject::from_heap_ref_rooted(
+                    vm_ctx.gc,
+                    HeapRef(exc_addr as *mut ObjectHeader),
+                )
+            {
+                rooted
+            } else {
+                return 0;
+            };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
             let thread = vm_ctx.thread.clone();

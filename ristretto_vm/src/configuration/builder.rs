@@ -14,6 +14,7 @@ use crate::cds::ShareMode;
 use ahash::{AHashMap, AHashSet};
 use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
 use ristretto_gc::GarbageCollector;
+use ristretto_types::{DisplayBackend, SandboxPolicy};
 use std::fmt::Debug;
 use std::io::{Read, Write, stderr, stdin, stdout};
 use std::path::PathBuf;
@@ -84,6 +85,8 @@ pub struct ConfigurationBuilder {
     stdin_redirected: bool,
     stdout_redirected: bool,
     stderr_redirected: bool,
+    display_backend: Option<Arc<dyn DisplayBackend>>,
+    sandbox_policy: Option<Arc<SandboxPolicy>>,
 }
 
 impl ConfigurationBuilder {
@@ -146,6 +149,8 @@ impl ConfigurationBuilder {
             stdin_redirected: false,
             stdout_redirected: false,
             stderr_redirected: false,
+            display_backend: None,
+            sandbox_policy: None,
         }
     }
 
@@ -540,6 +545,20 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Attach a display backend for headful AWT/Swing rendering and input.
+    #[must_use]
+    pub fn display_backend(mut self, display_backend: Arc<dyn DisplayBackend>) -> Self {
+        self.display_backend = Some(display_backend);
+        self
+    }
+
+    /// Configure the VM-level sandbox policy for Applets and JNLP execution.
+    #[must_use]
+    pub fn sandbox_policy(mut self, sandbox_policy: Arc<SandboxPolicy>) -> Self {
+        self.sandbox_policy = Some(sandbox_policy);
+        self
+    }
+
     /// Build the configuration
     ///
     /// # Errors
@@ -633,6 +652,10 @@ impl ConfigurationBuilder {
             stdin_redirected: self.stdin_redirected,
             stdout_redirected: self.stdout_redirected,
             stderr_redirected: self.stderr_redirected,
+            display_backend: self.display_backend,
+            sandbox_policy: self
+                .sandbox_policy
+                .unwrap_or_else(|| Arc::new(SandboxPolicy::unrestricted())),
         })
     }
 }

@@ -24,7 +24,7 @@ use crate::fast::abi::{
     AllocIc, CallIc, DeoptFrameDesc, DeoptReason, DeoptSite, FAST_INVOKE_INTERFACE,
     FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastIcTable,
     FastJitContext, FastShadowFrame, FastValueKind, FieldIc, FlatHeapAbi, IndyIc, InlineFrameEntry,
-    MAX_REG_ARGS, StaticIc, TypeCheckIc, header_bits,
+    MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, StaticIc, TypeCheckIc, header_bits,
 };
 use crate::fast::arena::{ArenaStats, SharedJitArena};
 use crate::instruction::CallTarget;
@@ -40,6 +40,7 @@ use ristretto_classfile::attributes::ExceptionTableEntry;
 use ristretto_classfile::{BaseType, ClassFile, Constant, ConstantPool, FieldAccessFlags, Method};
 use std::any::Any;
 use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -68,18 +69,31 @@ pub(crate) extern "C" fn jit_cos(a: f64) -> f64 {
     libm::cos(a)
 }
 
-/// Maximum recursive bytecode inlining depth for hot callees (size-tiered by depth).
+/// Maximum recursive bytecode inlining depth for Tier-2 hot callees (Tier-1 uses a leaner depth).
 const MAX_INLINE_DEPTH: usize = 5;
-/// Maximum total inlined bytecode instructions accumulated into a single root compiled method.
-const MAX_TOTAL_INLINE_INSTRUCTIONS: usize = 600;
+/// Maximum total inlined bytecode instructions accumulated into a Tier-1 compiled method.
+const MAX_TOTAL_INLINE_INSTRUCTIONS: usize = 180;
+/// Maximum total inlined bytecode instructions accumulated into a Tier-2 compiled method
+/// (keeps hot methods compact enough to stay resident inside the 32 KiB L1 instruction cache).
+const MAX_TOTAL_INLINE_INSTRUCTIONS_TIER2: usize = 420;
 
-/// Returns the per-callee instruction budget at recursive inline `depth` (`0` = direct callee of root).
-const fn inline_instruction_budget(depth: usize) -> usize {
-    match depth {
-        0..=1 => 140,
-        2 => 80,
-        3 => 48,
-        _ => 28,
+/// Returns the per-callee hot instruction budget at recursive inline `depth` (`0` = direct callee of root).
+const fn inline_instruction_budget(depth: usize, is_tier2: bool) -> usize {
+    if is_tier2 {
+        match depth {
+            0 => 110,
+            1 => 84,
+            2 => 60,
+            3 => 40,
+            _ => 24,
+        }
+    } else {
+        match depth {
+            0 => 64,
+            1 => 48,
+            2 => 32,
+            _ => 20,
+        }
     }
 }
 
@@ -174,6 +188,9 @@ pub struct ResolvedStaticField {
     pub cell_ptr: usize,
     pub is_volatile: bool,
     pub is_final: bool,
+    /// Compile-time constant raw 64-bit value for initialized non-volatile `static final`
+    /// primitive fields (outside the declaring class's own `<clinit>`).
+    pub constant_bits: Option<u64>,
     pub declaring_class_ptr: usize,
     pub owner: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -184,6 +201,7 @@ impl std::fmt::Debug for ResolvedStaticField {
             .field("cell_ptr", &self.cell_ptr)
             .field("is_volatile", &self.is_volatile)
             .field("is_final", &self.is_final)
+            .field("constant_bits", &self.constant_bits)
             .field("declaring_class_ptr", &self.declaring_class_ptr)
             .finish_non_exhaustive()
     }
@@ -248,7 +266,7 @@ pub trait InlineProvider {
         None
     }
 
-    /// Supplies up to 2 profile-guided speculative concrete targets `(expected_type_id, ...)` for a
+    /// Supplies up to 3 profile-guided speculative concrete targets `(expected_type_id, ...)` for a
     /// polymorphic `invokevirtual` or `invokeinterface` site (from Stage-3 `RegProfile` and Tier-1
     /// `CallIcPic`), invoking `f` once per candidate target and returning the count supplied.
     fn with_speculative_callees(
@@ -266,6 +284,18 @@ pub trait InlineProvider {
     /// Returns `true` when this compilation is a Tier-2 profile-guided speculative compile
     /// (enabling expanded inline budgets and speculative deoptimization traps).
     fn is_tier2(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if the virtual/interface call site at `(caller_class_ptr, bci)` has already
+    /// been profiled as megamorphic so Cranelift can check `CallIc::mega_ptr` on the very first
+    /// branch.
+    fn is_call_site_megamorphic(
+        &self,
+        _caller_class_ptr: usize,
+        _caller_scope_id: usize,
+        _bci: usize,
+    ) -> bool {
         false
     }
 }
@@ -335,6 +365,8 @@ impl FastCompiler {
     }
 }
 
+const _: () =
+    assert!(FastShadowFrame::INLINE_FRAME_ID_OFFSET == FastShadowFrame::CURRENT_BCI_OFFSET + 4);
 const _: () = assert!(AllocIc::STATE_OFFSET == 0);
 const _: () = assert!(FieldIc::STATE_OFFSET == 0);
 const _: () = assert!(StaticIc::STATE_OFFSET == 0);
@@ -518,8 +550,8 @@ struct LeafShadowMeta {
 
 struct ShadowState {
     liveness: ReferenceLiveness,
-    frame_slot: Cell<Option<StackSlot>>,
-    roots_slot: Cell<Option<StackSlot>>,
+    frame_slot: Rc<Cell<Option<StackSlot>>>,
+    roots_slot: Rc<Cell<Option<StackSlot>>>,
     capacity: usize,
     inherited_roots: Vec<Value>,
     /// Cranelift SSA variables holding `FastFieldKind::Reference` fields of scalar-replaced
@@ -568,67 +600,43 @@ impl ShadowState {
         bci: usize,
     ) -> Result<()> {
         let frame_slot = self.ensure_frame_slot(builder);
-        // Always record exact bytecode offset and inline-frame index so slow helpers,
-        // `Throwable.fillInStackTrace()`, and `StackWalker` observe exact Java frames.
-        let bci_val = builder.ins().iconst(types::I32, i64::from(bci as u32));
+        // Pack `(current_bci: u32, inline_frame_id: u32)` into a single 64-bit little-endian store
+        // so slow helpers, `Throwable.fillInStackTrace()`, and `StackWalker` observe exact frames
+        // at half the store count.
+        let packed_meta = u64::from(bci as u32) | (u64::from(self.inline_frame_id) << 32);
+        let meta_val = builder.ins().iconst(types::I64, packed_meta as i64);
         builder.ins().stack_store(
             types::I64,
-            bci_val,
+            meta_val,
             frame_slot,
             FastShadowFrame::CURRENT_BCI_OFFSET,
-        );
-        let inline_val = builder
-            .ins()
-            .iconst(types::I32, i64::from(self.inline_frame_id));
-        builder.ins().stack_store(
-            types::I64,
-            inline_val,
-            frame_slot,
-            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
         );
         let Some(roots_slot) = self.ensure_roots_slot(builder) else {
             return Ok(());
         };
-        let mut idx = 0usize;
-        for &val in &self.inherited_roots {
-            if idx >= self.capacity {
-                break;
+        let mut spilled: Vec<Value> = Vec::with_capacity(8);
+        let mut push_unique = |b: &mut FunctionBuilder<'_>, val: Value| {
+            if spilled.len() < self.capacity && !spilled.contains(&val) {
+                let off = (spilled.len() * 8) as i32;
+                b.ins().stack_store(types::I64, val, roots_slot, off);
+                spilled.push(val);
             }
-            builder
-                .ins()
-                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
-            idx += 1;
+        };
+        for &val in &self.inherited_roots {
+            push_unique(builder, val);
         }
         for local_index in self.liveness.at(bci)? {
-            if idx >= self.capacity {
-                break;
-            }
             let val = locals.get_object(builder, local_index)?;
-            builder
-                .ins()
-                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
-            idx += 1;
+            push_unique(builder, val);
         }
         for &val in stack_refs.iter().chain(extra_refs.iter()) {
-            if idx >= self.capacity {
-                break;
-            }
-            builder
-                .ins()
-                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
-            idx += 1;
+            push_unique(builder, val);
         }
         for &vref in &self.virtual_ref_vars {
-            if idx >= self.capacity {
-                break;
-            }
             let val = builder.use_var(vref);
-            builder
-                .ins()
-                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
-            idx += 1;
+            push_unique(builder, val);
         }
-        let count_val = builder.ins().iconst(types::I64, idx as i64);
+        let count_val = builder.ins().iconst(types::I64, spilled.len() as i64);
         builder.ins().stack_store(
             types::I64,
             count_val,
@@ -716,6 +724,86 @@ impl ShadowState {
         }
     }
 
+    /// Spills live roots and, for a lazy-leaf frame performing a cold nested call, checks and
+    /// increments `ctx.call_depth` (preventing unbounded native stack recursion through cold
+    /// `catch`/`athrow`/PIC-miss paths) and links the lazy `FastShadowFrame`.
+    fn spill_and_link_for_call(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        stack_refs: &[Value],
+        extra_refs: &[Value],
+        bci: usize,
+        throw_stack_overflow: FuncRef,
+        epilogue_block: Block,
+    ) -> Result<Option<(Value, Value)>> {
+        let Some(meta) = self.leaf_meta else {
+            self.spill(builder, locals, stack_refs, extra_refs, bci)?;
+            return Ok(None);
+        };
+        let depth = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            meta.ctx_ptr,
+            FastJitContext::CALL_DEPTH_OFFSET,
+        );
+        let max_allowed = MAX_FAST_CALL_DEPTH.saturating_sub(2);
+        let overflowed =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedGreaterThan, depth, i64::from(max_allowed));
+        let overflow_blk = builder.create_block();
+        let ok_blk = builder.create_block();
+        builder.set_cold_block(overflow_blk);
+        builder.set_cold_block(ok_blk);
+        builder
+            .ins()
+            .brif(overflowed, overflow_blk, &[], ok_blk, &[]);
+        builder.seal_block(overflow_blk);
+        builder.seal_block(ok_blk);
+
+        builder.switch_to_block(overflow_blk);
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        builder
+            .ins()
+            .call(throw_stack_overflow, &[meta.ctx_ptr, bci_v]);
+        let zero_ret = builder.ins().iconst(types::I64, 0);
+        builder
+            .ins()
+            .jump(epilogue_block, &[BlockArg::Value(zero_ret)]);
+
+        builder.switch_to_block(ok_blk);
+        let depth_inc = builder.ins().iadd_imm_s(depth, 2);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            depth_inc,
+            meta.ctx_ptr,
+            FastJitContext::CALL_DEPTH_OFFSET,
+        );
+        let prev = self
+            .spill_and_link(builder, locals, stack_refs, extra_refs, bci)?
+            .ok_or_else(|| InternalError("missing leaf prev shadow frame".to_owned()))?;
+        Ok(Some((prev, depth)))
+    }
+
+    /// Restores `ctx.shadow_frame_top` and `ctx.call_depth` after a cold nested call in a leaf frame.
+    fn unlink_for_call(&self, builder: &mut FunctionBuilder<'_>, state: Option<(Value, Value)>) {
+        if let (Some(meta), Some((prev_val, old_depth))) = (self.leaf_meta, state) {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                prev_val,
+                meta.ctx_ptr,
+                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                old_depth,
+                meta.ctx_ptr,
+                FastJitContext::CALL_DEPTH_OFFSET,
+            );
+        }
+    }
+
     fn spill_inherited_and_extra(
         &self,
         builder: &mut FunctionBuilder<'_>,
@@ -723,46 +811,33 @@ impl ShadowState {
         bci: usize,
     ) {
         let frame_slot = self.ensure_frame_slot(builder);
-        let bci_val = builder.ins().iconst(types::I32, bci as i64);
+        let packed_meta = u64::from(bci as u32) | (u64::from(self.inline_frame_id) << 32);
+        let meta_val = builder.ins().iconst(types::I64, packed_meta as i64);
         builder.ins().stack_store(
             types::I64,
-            bci_val,
+            meta_val,
             frame_slot,
             FastShadowFrame::CURRENT_BCI_OFFSET,
-        );
-        let inline_val = builder
-            .ins()
-            .iconst(types::I32, i64::from(self.inline_frame_id));
-        builder.ins().stack_store(
-            types::I64,
-            inline_val,
-            frame_slot,
-            FastShadowFrame::INLINE_FRAME_ID_OFFSET,
         );
         let Some(roots_slot) = self.ensure_roots_slot(builder) else {
             return;
         };
-        let mut idx = 0usize;
-        for &val in self.inherited_roots.iter().chain(extra_refs.iter()) {
-            if idx >= self.capacity {
-                break;
+        let mut spilled: Vec<Value> = Vec::with_capacity(8);
+        let mut push_unique = |b: &mut FunctionBuilder<'_>, val: Value| {
+            if spilled.len() < self.capacity && !spilled.contains(&val) {
+                let off = (spilled.len() * 8) as i32;
+                b.ins().stack_store(types::I64, val, roots_slot, off);
+                spilled.push(val);
             }
-            builder
-                .ins()
-                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
-            idx += 1;
+        };
+        for &val in self.inherited_roots.iter().chain(extra_refs.iter()) {
+            push_unique(builder, val);
         }
         for &vref in &self.virtual_ref_vars {
-            if idx >= self.capacity {
-                break;
-            }
             let val = builder.use_var(vref);
-            builder
-                .ins()
-                .stack_store(types::I64, val, roots_slot, (idx * 8) as i32);
-            idx += 1;
+            push_unique(builder, val);
         }
-        let count_val = builder.ins().iconst(types::I64, idx as i64);
+        let count_val = builder.ins().iconst(types::I64, spilled.len() as i64);
         builder.ins().stack_store(
             types::I64,
             count_val,
@@ -784,6 +859,15 @@ struct IcCursors {
     indy: usize,
 }
 
+/// Grouped speculative inline target: multiple concrete receiver `type_id`s that inherit the
+/// exact same `(declaring_class, method)` share a single inlined body.
+#[derive(Clone, Debug)]
+pub(super) struct GuardedTarget {
+    pub(super) expected_type_ids: Vec<u32>,
+    pub(super) child_scope_id: usize,
+    pub(super) child_inline_frame_id: u32,
+}
+
 /// Planned inline expansion entry for a call site `(scope_id, bci)`.
 #[derive(Clone, Debug)]
 pub(super) enum InlinePlanEntry {
@@ -793,9 +877,8 @@ pub(super) enum InlinePlanEntry {
         child_inline_frame_id: u32,
         kind: InlineCalleeKind,
     },
-    /// Profile-guided monomorphic (1 entry) or bimorphic (2 entries) guarded virtual/interface
-    /// inlining: each entry is `(expected_type_id, child_scope_id, child_inline_frame_id)`.
-    Guarded { targets: Vec<(u32, usize, u32)> },
+    /// Profile-guided guarded virtual/interface inlining, grouped by unique resolved callee method.
+    Guarded { targets: Vec<GuardedTarget> },
 }
 
 /// Runtime SSA state for a scalar-replaced `NoEscape` object allocation.
@@ -834,21 +917,31 @@ struct PrecountState {
     aastore_count: usize,
     ldc_count: usize,
     call_count: usize,
+    hot_call_count: usize,
     indy_count: usize,
     max_call_args: usize,
     next_scope_id: usize,
     total_inlined_instructions: usize,
     max_inline_depth: usize,
     max_total_inline_instructions: usize,
+    is_tier2: bool,
     has_loops: bool,
     has_allocs: bool,
+    has_hot_allocs: bool,
     has_ref_stores: bool,
+    has_hot_ref_stores: bool,
     has_monitors: bool,
+    has_exception_handlers: bool,
     has_unfolded_ic_slow: bool,
+    has_hot_unfolded_ic_slow: bool,
+    hot_ldc_count: usize,
+    hot_type_check_count: usize,
+    hot_aastore_count: usize,
     inline_plan: AHashMap<(usize, usize), InlinePlanEntry>,
     inline_frames: Vec<InlineFrameEntry>,
     retained_owners: Vec<Arc<dyn Any + Send + Sync>>,
     tail_self_call_bcis: AHashSet<usize>,
+    scope_analyses: AHashMap<usize, pipeline::BytecodeAnalysis>,
 }
 
 impl PrecountState {
@@ -861,29 +954,35 @@ impl PrecountState {
             aastore_count: 0,
             ldc_count: 0,
             call_count: 0,
+            hot_call_count: 0,
             indy_count: 0,
             max_call_args: 0,
             next_scope_id: 1,
             total_inlined_instructions: 0,
-            max_inline_depth: if is_tier2 {
-                MAX_INLINE_DEPTH + 1
-            } else {
-                MAX_INLINE_DEPTH
-            },
+            max_inline_depth: if is_tier2 { MAX_INLINE_DEPTH } else { 3 },
             max_total_inline_instructions: if is_tier2 {
-                900
+                MAX_TOTAL_INLINE_INSTRUCTIONS_TIER2
             } else {
                 MAX_TOTAL_INLINE_INSTRUCTIONS
             },
+            is_tier2,
             has_loops: false,
             has_allocs: false,
+            has_hot_allocs: false,
             has_ref_stores: false,
+            has_hot_ref_stores: false,
             has_monitors: false,
+            has_exception_handlers: false,
             has_unfolded_ic_slow: false,
+            has_hot_unfolded_ic_slow: false,
+            hot_ldc_count: 0,
+            hot_type_check_count: 0,
+            hot_aastore_count: 0,
             inline_plan: AHashMap::default(),
             inline_frames: Vec::new(),
             retained_owners: Vec::new(),
             tail_self_call_bcis: AHashSet::default(),
+            scope_analyses: AHashMap::default(),
         }
     }
 }
@@ -925,7 +1024,12 @@ struct PendingExceptionDispatch {
 }
 
 enum ThrowPolicy<'a> {
-    Local,
+    /// Dispatch through the current scope's `exception_table` first; if uncovered (or unmatched),
+    /// unwind to `epilogue_block` (`fallback == None`, root method) or lazily create/jump to
+    /// `fallback` (`Some(slot)`, inlined callee with its own `exception_table`).
+    Local {
+        fallback: Option<&'a mut Option<Block>>,
+    },
     DirectEpilogue,
     LazyDispatch(&'a mut Option<Block>),
 }
@@ -1170,9 +1274,16 @@ struct EmitCtx<'a> {
     deopt_chain: &'a [ActiveDeoptParent],
     inliner: &'a dyn InlineProvider,
     inline_plan: &'a AHashMap<(usize, usize), InlinePlanEntry>,
+    scope_analyses: &'a AHashMap<usize, pipeline::BytecodeAnalysis>,
     ea_plan: &'a ea::EaPlan,
     virtual_objs: &'a AHashMap<ea::AllocKey, VirtualObject>,
     barrier_elision: BarrierElisionState,
+    /// `true` while lowering an instruction inside a cold (`catch` or `athrow`-only) region so
+    /// internal blocks are marked cold via `set_cold_block`.
+    in_cold_bytecode: bool,
+    /// `true` while lowering an instruction inside an `athrow`-only error tail (`!reaches_return`)
+    /// so calls/allocs/ICs emit compact slow-only paths without bloated inline caches.
+    in_throw_only_bytecode: bool,
 }
 
 impl EmitCtx<'_> {
@@ -1285,6 +1396,7 @@ impl EmitCtx<'_> {
         cur_stack: &[(FastValueKind, Value)],
         bci: usize,
         reason: DeoptReason,
+        leaf_prev: Option<Value>,
     ) {
         let mut frames = Vec::with_capacity(self.deopt_chain.len() + 1);
         let mut flat_vals: Vec<Value> = Vec::new();
@@ -1355,6 +1467,7 @@ impl EmitCtx<'_> {
             &[self.ctx_ptr, site_v, self.ic_table_ptr, vals_ptr, nvals_v],
         );
         let ret = builder.inst_results(call)[0];
+        self.shadow.unlink_if_leaf(builder, leaf_prev);
         builder
             .ins()
             .jump(self.epilogue_block, &[BlockArg::Value(ret)]);
@@ -1374,7 +1487,7 @@ impl EmitCtx<'_> {
 
     fn throw_target(&mut self, builder: &mut FunctionBuilder<'_>, bci: usize) -> Block {
         match &mut self.throw_policy {
-            ThrowPolicy::Local => {
+            ThrowPolicy::Local { fallback } => {
                 let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
                 if self
                     .exception_table
@@ -1387,6 +1500,8 @@ impl EmitCtx<'_> {
                         bci,
                     });
                     dispatch
+                } else if let Some(slot) = fallback {
+                    *slot.get_or_insert_with(|| builder.create_block())
                 } else {
                     self.epilogue_block
                 }
@@ -1414,6 +1529,9 @@ impl EmitCtx<'_> {
             FastJitContext::PENDING_EXCEPTION_OFFSET,
         );
         let cont = builder.create_block();
+        if self.in_cold_bytecode {
+            builder.set_cold_block(cont);
+        }
         let target = self.throw_target(builder, bci);
         if target == self.epilogue_block {
             let zero = builder.ins().iconst(types::I64, 0);
@@ -1423,6 +1541,7 @@ impl EmitCtx<'_> {
         } else {
             builder.ins().brif(exc, target, &[], cont, &[]);
         }
+        builder.seal_block(cont);
         builder.switch_to_block(cont);
     }
 
@@ -1441,8 +1560,13 @@ impl EmitCtx<'_> {
         }
         let ok_block = builder.create_block();
         let null_block = builder.create_block();
+        if self.in_cold_bytecode {
+            builder.set_cold_block(ok_block);
+        }
         builder.set_cold_block(null_block);
         builder.ins().brif(obj, ok_block, &[], null_block, &[]);
+        builder.seal_block(ok_block);
+        builder.seal_block(null_block);
         builder.switch_to_block(null_block);
         let leaf_prev = self
             .shadow
@@ -1843,9 +1967,12 @@ pub(super) fn emit_inline_thin_monitorenter(
     let reenter_block = builder.create_block();
     let inc_block = builder.create_block();
     let try_fresh_block = builder.create_block();
+    let check_nested_block = builder.create_block();
     let cas_check_block = builder.create_block();
     let cas_block = builder.create_block();
     let acquire_done_block = builder.create_block();
+    let push_prev_block = builder.create_block();
+    let store_top_block = builder.create_block();
     let slow_block = builder.create_block();
     builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
@@ -1886,7 +2013,26 @@ pub(super) fn emit_inline_thin_monitorenter(
     builder.switch_to_block(try_fresh_block);
     builder
         .ins()
-        .brif(cur_obj, slow_block, &[], cas_check_block, &[]);
+        .brif(cur_obj, check_nested_block, &[], cas_check_block, &[]);
+
+    // Nested distinct lock: allow inline push onto `thin_lock_prev_*` while capacity remains.
+    // If `obj` is already held deeper in `thin_lock_prev_*`, its `mark_word` already carries
+    // `THIN_LOCK_BIT`, so `cas_check_block` cleanly routes to `slow_block` for re-entrant increment.
+    builder.switch_to_block(check_nested_block);
+    let nested_prev_len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+    );
+    let has_prev_space = builder.ins().icmp_imm_u(
+        IntCC::UnsignedLessThan,
+        nested_prev_len,
+        FastJitContext::THIN_LOCK_PREV_SLOTS as i64,
+    );
+    builder
+        .ins()
+        .brif(has_prev_space, cas_check_block, &[], slow_block, &[]);
 
     builder.switch_to_block(cas_check_block);
     let mw_addr = if heap.mark_word_offset == 0 {
@@ -1917,6 +2063,52 @@ pub(super) fn emit_inline_thin_monitorenter(
         .brif(won, acquire_done_block, &[], slow_block, &[]);
 
     builder.switch_to_block(acquire_done_block);
+    builder
+        .ins()
+        .brif(cur_obj, push_prev_block, &[], store_top_block, &[]);
+
+    builder.switch_to_block(push_prev_block);
+    let push_len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+    );
+    let cur_depth = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    let push_len64 = builder.ins().uextend(types::I64, push_len);
+    let obj_off = builder.ins().ishl_imm_s(push_len64, 3);
+    let obj_base = builder.ins().iadd_imm_s(
+        ctx_ptr,
+        i64::from(FastJitContext::THIN_LOCK_PREV_OBJS_OFFSET),
+    );
+    let obj_slot = builder.ins().iadd(obj_base, obj_off);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), cur_obj, obj_slot, 0);
+    let depth_off = builder.ins().ishl_imm_s(push_len64, 2);
+    let depth_base = builder.ins().iadd_imm_s(
+        ctx_ptr,
+        i64::from(FastJitContext::THIN_LOCK_PREV_DEPTHS_OFFSET),
+    );
+    let depth_slot = builder.ins().iadd(depth_base, depth_off);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), cur_depth, depth_slot, 0);
+    let next_len = builder.ins().iadd_imm_s(push_len, 1);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        next_len,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+    );
+    builder.ins().jump(store_top_block, &[]);
+
+    builder.switch_to_block(store_top_block);
     builder.ins().store(
         MemFlagsData::trusted(),
         obj,
@@ -1945,8 +2137,9 @@ pub(super) fn emit_inline_thin_monitorenter(
 }
 
 /// Emits an inline uncontended thin-lock monitor release (`depth > 1` decrement or `01 -> 00` CAS
-/// on `ObjectHeader::mark_word[12..14]`), falling back to `monitorexit_helper` only for inflated,
-/// contended (`11`), nested, or unbalanced monitors.
+/// on `ObjectHeader::mark_word[12..14]`, popping any nested outer thin lock from `thin_lock_prev_*`),
+/// falling back to `monitorexit_helper` only for inflated, contended (`11`), non-LIFO, or
+/// unbalanced monitors.
 ///
 /// The caller must guarantee `obj != 0`. On return, `builder` is positioned in the post-release
 /// continuation block.
@@ -1965,6 +2158,8 @@ pub(super) fn emit_inline_thin_monitorexit(
     let release_check_block = builder.create_block();
     let cas_release_block = builder.create_block();
     let clear_slot_block = builder.create_block();
+    let pop_prev_block = builder.create_block();
+    let empty_slot_block = builder.create_block();
     let slow_block = builder.create_block();
     builder.set_cold_block(slow_block);
     let done_block = builder.create_block();
@@ -2037,6 +2232,58 @@ pub(super) fn emit_inline_thin_monitorexit(
         .brif(won, clear_slot_block, &[], slow_block, &[]);
 
     builder.switch_to_block(clear_slot_block);
+    let prev_len = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+    );
+    builder
+        .ins()
+        .brif(prev_len, pop_prev_block, &[], empty_slot_block, &[]);
+
+    builder.switch_to_block(pop_prev_block);
+    let new_len = builder.ins().iadd_imm_s(prev_len, -1);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        new_len,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+    );
+    let new_len64 = builder.ins().uextend(types::I64, new_len);
+    let pop_obj_off = builder.ins().ishl_imm_s(new_len64, 3);
+    let pop_obj_base = builder.ins().iadd_imm_s(
+        ctx_ptr,
+        i64::from(FastJitContext::THIN_LOCK_PREV_OBJS_OFFSET),
+    );
+    let pop_obj_slot = builder.ins().iadd(pop_obj_base, pop_obj_off);
+    let pop_obj = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), pop_obj_slot, 0);
+    let pop_depth_off = builder.ins().ishl_imm_s(new_len64, 2);
+    let pop_depth_base = builder.ins().iadd_imm_s(
+        ctx_ptr,
+        i64::from(FastJitContext::THIN_LOCK_PREV_DEPTHS_OFFSET),
+    );
+    let pop_depth_slot = builder.ins().iadd(pop_depth_base, pop_depth_off);
+    let pop_depth = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), pop_depth_slot, 0);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        pop_obj,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        pop_depth,
+        ctx_ptr,
+        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+    );
+    builder.ins().jump(done_block, &[]);
+
+    builder.switch_to_block(empty_slot_block);
     let zero64 = builder.ins().iconst(types::I64, 0);
     builder.ins().store(
         MemFlagsData::trusted(),

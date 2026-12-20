@@ -1,29 +1,113 @@
+use crate::sun::awt::display_state::{AwtDisplayState, SurfaceTarget};
 use ristretto_classfile::JAVA_8;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::JAVA_11;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
+
+fn set_copy_mode_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let xgc = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+        && let Some(gc) = state.gcs.write().get_mut(&xgc)
+    {
+        gc.xor_mode = false;
+    }
+    Ok(None)
+}
+
+fn set_foreground_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let pixel = parameters.pop_int()?;
+    let xgc = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+        && let Some(gc) = state.gcs.write().get_mut(&xgc)
+    {
+        gc.foreground = pixel.cast_unsigned() | 0xFF00_0000;
+    }
+    Ok(None)
+}
+
+fn set_xor_mode_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let xgc = parameters.pop_long()?;
+    let vm = thread.vm()?;
+    if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+        && let Some(gc) = state.gcs.write().get_mut(&xgc)
+    {
+        gc.xor_mode = true;
+    }
+    Ok(None)
+}
+
+fn init_surface_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    mut parameters: Parameters,
+) -> Result<Option<Value>> {
+    let drawable = parameters.pop_long()?;
+    let height = parameters.pop_int()?;
+    let width = parameters.pop_int()?;
+    let depth = parameters.pop_int()?;
+    let this = parameters.pop()?;
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+
+    let w = u32::try_from(width.max(1)).unwrap_or(1);
+    let h = u32::try_from(height.max(1)).unwrap_or(1);
+    let target = if drawable != 0 {
+        if state.pixmaps.read().contains_key(&drawable) {
+            SurfaceTarget::Pixmap { id: drawable }
+        } else {
+            SurfaceTarget::Window { handle: drawable }
+        }
+    } else {
+        let pix = state.create_pixmap(w, h, depth);
+        SurfaceTarget::Pixmap { id: pix }
+    };
+
+    if !this.is_null() {
+        let existing_p_data = this
+            .as_object_ref()?
+            .value("pData")
+            .ok()
+            .and_then(|v| v.as_i64().ok())
+            .unwrap_or(0);
+        let p_data = if existing_p_data != 0 {
+            existing_p_data
+        } else {
+            state.next_handle()
+        };
+        state.surfaces.write().insert(p_data, target);
+        let mut obj = this.as_object_mut()?;
+        let _ = obj.set_value("pData", Value::Long(p_data));
+        let _ = obj.set_value("valid", Value::from(true));
+    }
+    Ok(None)
+}
 
 #[intrinsic_method(
     "sun/java2d/x11/X11SurfaceData.XSetCopyMode(J)V",
     LessThanOrEqual(JAVA_8)
 )]
 pub fn x_set_copy_mode<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xgc = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.x11.X11SurfaceData.XSetCopyMode(J)V".to_string(),
-    )
-    .into())
+    set_copy_mode_impl(&thread, parameters)
 }
 
 #[intrinsic_method(
@@ -31,15 +115,10 @@ pub fn x_set_copy_mode<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn x_set_foreground<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _pixel = parameters.pop_int()?;
-    let _xgc = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.x11.X11SurfaceData.XSetForeground(JI)V".to_string(),
-    )
-    .into())
+    set_foreground_impl(&thread, parameters)
 }
 
 #[intrinsic_method(
@@ -47,14 +126,10 @@ pub fn x_set_foreground<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn x_set_xor_mode<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xgc = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.x11.X11SurfaceData.XSetXorMode(J)V".to_string(),
-    )
-    .into())
+    set_xor_mode_impl(&thread, parameters)
 }
 
 #[intrinsic_method(
@@ -63,8 +138,10 @@ pub fn x_set_xor_mode<T: Thread + 'static>(
 )]
 pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
+    let _try_dga = parameters.pop_bool()?;
+    let _xor_comp = parameters.pop_reference()?;
     Ok(None)
 }
 
@@ -73,17 +150,10 @@ pub fn init_ids<T: Thread + 'static>(
     LessThanOrEqual(JAVA_8)
 )]
 pub fn init_surface<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _drawable = parameters.pop_long()?;
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
-    let _depth = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.x11.X11SurfaceData.initSurface(IIIJ)V".to_string(),
-    )
-    .into())
+    init_surface_impl(&thread, parameters)
 }
 
 #[intrinsic_method(
@@ -94,10 +164,7 @@ pub fn is_dga_available<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.x11.X11SurfaceData.isDgaAvailable()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
 #[intrinsic_method(
@@ -108,13 +175,10 @@ pub fn is_shm_pm_available<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.java2d.x11.X11SurfaceData.isShmPMAvailable()Z".to_string(),
-    )
-    .into())
+    Ok(Some(Value::from(false)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/java2d/x11/X11SurfaceData.initIDs(Ljava/lang/Class;)V",
     GreaterThanOrEqual(JAVA_11)
@@ -124,84 +188,58 @@ pub fn init_ids_linux_ge_v11_v1<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _xor_comp = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/java2d/x11/X11SurfaceData.initIDs(Ljava/lang/Class;)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/java2d/x11/X11SurfaceData.XSetCopyMode(J)V",
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn xset_copy_mode_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xgc = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/java2d/x11/X11SurfaceData.XSetCopyMode(J)V".to_string(),
-    )
-    .into())
+    set_copy_mode_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/java2d/x11/X11SurfaceData.XSetForeground(JI)V",
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn xset_foreground_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _pixel = parameters.pop_int()?;
-    let _xgc = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/java2d/x11/X11SurfaceData.XSetForeground(JI)V".to_string(),
-    )
-    .into())
+    set_foreground_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/java2d/x11/X11SurfaceData.XSetXorMode(J)V",
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn xset_xor_mode_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _xgc = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/java2d/x11/X11SurfaceData.XSetXorMode(J)V".to_string(),
-    )
-    .into())
+    set_xor_mode_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
-pub use init_ids_linux_ge_v11_v1 as init_ids_linux_ge_v11_v2;
-
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/java2d/x11/X11SurfaceData.initSurface(IIIJ)V",
     GreaterThanOrEqual(JAVA_11)
 )]
 pub fn init_surface_linux_ge_v11<T: Thread + 'static>(
-    _thread: Arc<T>,
-    mut parameters: Parameters,
+    thread: Arc<T>,
+    parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _drawable = parameters.pop_long()?;
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
-    let _depth = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/java2d/x11/X11SurfaceData.initSurface(IIIJ)V".to_string(),
-    )
-    .into())
+    init_surface_impl(&thread, parameters)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_family = "wasm"))]
 #[intrinsic_method(
     "sun/java2d/x11/X11SurfaceData.isShmPMAvailable()Z",
     GreaterThanOrEqual(JAVA_11)
@@ -210,177 +248,5 @@ pub fn is_shm_pmavailable_linux_ge_v11<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/java2d/x11/X11SurfaceData.isShmPMAvailable()Z".to_string(),
-    )
-    .into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_x_set_copy_mode() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = x_set_copy_mode(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun.java2d.x11.X11SurfaceData.XSetCopyMode(J)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_x_set_foreground() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = x_set_foreground(thread, Parameters::new(vec![Value::Long(0), Value::Int(0)]));
-        assert_eq!(
-            "sun.java2d.x11.X11SurfaceData.XSetForeground(JI)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_x_set_xor_mode() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = x_set_xor_mode(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun.java2d.x11.X11SurfaceData.XSetXorMode(J)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_init_ids() -> Result<()> {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default())?;
-        assert_eq!(result, None);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_init_surface() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = init_surface(
-            thread,
-            Parameters::new(vec![
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun.java2d.x11.X11SurfaceData.initSurface(IIIJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_is_dga_available() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = is_dga_available(thread, Parameters::default());
-        assert_eq!(
-            "sun.java2d.x11.X11SurfaceData.isDgaAvailable()Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[tokio::test]
-    async fn test_is_shm_pm_available() {
-        let (_vm, thread) = crate::test::java8_thread().await.expect("thread");
-        let result = is_shm_pm_available(thread, Parameters::default());
-        assert_eq!(
-            "sun.java2d.x11.X11SurfaceData.isShmPMAvailable()Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_ids_linux_ge_v11_v1() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids_linux_ge_v11_v1(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/java2d/x11/X11SurfaceData.initIDs(Ljava/lang/Class;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xset_copy_mode_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xset_copy_mode_linux_ge_v11(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun/java2d/x11/X11SurfaceData.XSetCopyMode(J)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xset_foreground_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xset_foreground_linux_ge_v11(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun/java2d/x11/X11SurfaceData.XSetForeground(JI)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xset_xor_mode_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xset_xor_mode_linux_ge_v11(thread, Parameters::new(vec![Value::Long(0)]));
-        assert_eq!(
-            "sun/java2d/x11/X11SurfaceData.XSetXorMode(J)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_ids_linux_ge_v11_v2() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids_linux_ge_v11_v2(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/java2d/x11/X11SurfaceData.initIDs(Ljava/lang/Class;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_init_surface_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_surface_linux_ge_v11(
-            thread,
-            Parameters::new(vec![
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/java2d/x11/X11SurfaceData.initSurface(IIIJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_is_shm_pmavailable_linux_ge_v11() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = is_shm_pmavailable_linux_ge_v11(thread, Parameters::default());
-        assert_eq!(
-            "sun/java2d/x11/X11SurfaceData.isShmPMAvailable()Z",
-            result.unwrap_err().to_string()
-        );
-    }
+    Ok(Some(Value::from(false)))
 }

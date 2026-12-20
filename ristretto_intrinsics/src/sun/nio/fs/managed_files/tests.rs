@@ -1104,6 +1104,7 @@ async fn blocked_managed_writes_release_registry() -> std::io::Result<()> {
                 _ => metadata(&vm, 9_301).await.map(|_| ()),
             }
         });
+        tokio::task::yield_now().await;
         let (pending, exclusive, free) = {
             let mut same = std::pin::pin!(handles.get_mut(&9_301));
             let mut other = std::pin::pin!(handles.get(&9_302));
@@ -1174,6 +1175,7 @@ async fn pending_pipe_read_reserves_only_its_handle_until_cancelled() {
     let (pipe, mut writer) = managed_pipe().expect("pipe");
     handles.insert(9_321, pipe).await.expect("register pipe");
     let mut byte = [0];
+    tokio::task::yield_now().await;
     let mut reader = Box::pin(read(&vm, 9_321, &mut byte));
     let mut remove = std::pin::pin!(handles.remove(&9_321));
     let mut other = std::pin::pin!(handles.get(&9_322));
@@ -1308,6 +1310,9 @@ async fn pending_flush_releases_registry_for_pipe_reader() {
         .expect("register");
     let data = vec![42; 1024 * 1024];
     let n = write(&vm, 9_341, &data).await.expect("queue write");
+    // Reset Tokio's cooperative scheduling budget before single-poll lock probes so
+    // an uncontended `RwLock` acquisition is not forced to `Poll::Pending`.
+    tokio::task::yield_now().await;
     let mut flush = std::pin::pin!(flush_if_open(handles, 9_341));
     let pending =
         std::future::poll_fn(|cx| std::task::Poll::Ready(flush.as_mut().poll(cx).is_pending()))

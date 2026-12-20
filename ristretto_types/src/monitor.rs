@@ -4,7 +4,7 @@ use ristretto_classloader::Value;
 use ristretto_gc::sync::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 
@@ -105,6 +105,23 @@ struct MonitorState {
     entry_count: usize,
 }
 
+/// RAII guard decrementing an atomic waiter counter even on cancellation or panic.
+struct WaiterCountGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterCountGuard<'a> {
+    #[inline]
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterCountGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A monitor is a synchronization mechanism that allows threads to have:
 /// 1. Mutual exclusion (via locks)
 /// 2. Cooperation (via wait/notify)
@@ -118,8 +135,17 @@ pub struct Monitor {
     notify: Notify,
     /// Virtual threads blocked waiting to acquire this monitor (JDK 25 JEP 491).
     vt_entry_waiters: Mutex<VecDeque<Value>>,
+    /// Lock-free count of queued virtual thread entry waiters (avoids mutex on fast release).
+    vt_entry_waiter_count: AtomicUsize,
     /// Virtual threads waiting in `Object.wait` on this monitor (JDK 25 JEP 491).
     vt_wait_set: Mutex<VecDeque<Value>>,
+    /// Count of threads currently blocked in `acquire()` or `wait*()`.
+    active_waiters: AtomicUsize,
+    /// Latched once `Object.wait` or virtual-thread monitor queuing touches this monitor so
+    /// wait/notify/VT-resume paths always observe a stable inflated header.
+    has_used_wait_or_vt: AtomicBool,
+    /// Consecutive uncontended releases without waiters; once `>= 2`, eligible for thin deflation.
+    uncontended_releases: AtomicU32,
     /// Shared per-VM unblock queue for waking virtual threads.
     unblock_queue: Option<Arc<VirtualThreadUnblockQueue>>,
 }
@@ -139,7 +165,11 @@ impl Monitor {
             state: Mutex::new(MonitorState::default()),
             notify: Notify::new(),
             vt_entry_waiters: Mutex::new(VecDeque::new()),
+            vt_entry_waiter_count: AtomicUsize::new(0),
             vt_wait_set: Mutex::new(VecDeque::new()),
+            active_waiters: AtomicUsize::new(0),
+            has_used_wait_or_vt: AtomicBool::new(false),
+            uncontended_releases: AtomicU32::new(0),
             unblock_queue: None,
         }
     }
@@ -152,13 +182,28 @@ impl Monitor {
             state: Mutex::new(MonitorState::default()),
             notify: Notify::new(),
             vt_entry_waiters: Mutex::new(VecDeque::new()),
+            vt_entry_waiter_count: AtomicUsize::new(0),
             vt_wait_set: Mutex::new(VecDeque::new()),
+            active_waiters: AtomicUsize::new(0),
+            has_used_wait_or_vt: AtomicBool::new(false),
+            uncontended_releases: AtomicU32::new(0),
             unblock_queue: Some(unblock_queue),
         }
     }
 
+    #[inline]
     fn wake_one_vt_entry_waiter(&self) {
-        let next = self.vt_entry_waiters.lock().pop_front();
+        if self.vt_entry_waiter_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let next = {
+            let mut waiters = self.vt_entry_waiters.lock();
+            let popped = waiters.pop_front();
+            if popped.is_some() {
+                self.vt_entry_waiter_count.fetch_sub(1, Ordering::AcqRel);
+            }
+            popped
+        };
         if let (Some(vt), Some(queue)) = (next, &self.unblock_queue) {
             queue.enqueue(vt);
         }
@@ -179,7 +224,10 @@ impl Monitor {
                 state.entry_count = count_to_set;
                 Ok(true)
             }
-            Err(tokio::sync::TryAcquireError::NoPermits) => Ok(false),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                self.uncontended_releases.store(0, Ordering::Relaxed);
+                Ok(false)
+            }
             Err(tokio::sync::TryAcquireError::Closed) => {
                 Err(Error::InternalError("Monitor semaphore closed".into()))
             }
@@ -188,7 +236,11 @@ impl Monitor {
 
     /// Register a virtual thread waiting to enter this monitor (JDK 25 JEP 491).
     pub fn enqueue_vt_entry_waiter(&self, virtual_thread: Value) {
-        self.vt_entry_waiters.lock().push_back(virtual_thread);
+        self.has_used_wait_or_vt.store(true, Ordering::Release);
+        self.uncontended_releases.store(0, Ordering::Relaxed);
+        let mut waiters = self.vt_entry_waiters.lock();
+        waiters.push_back(virtual_thread);
+        self.vt_entry_waiter_count.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Release the monitor for a virtual thread entering `Object.wait`, atomically registering it
@@ -197,6 +249,8 @@ impl Monitor {
     /// # Errors
     /// Returns `IllegalMonitorStateException` if `thread_id` does not own the monitor.
     pub fn release_for_wait_vt(&self, thread_id: u64, virtual_thread: Value) -> Result<usize> {
+        self.has_used_wait_or_vt.store(true, Ordering::Release);
+        self.uncontended_releases.store(0, Ordering::Relaxed);
         let saved_count = {
             let mut state = self.state.lock();
             if state.owner != Some(thread_id) {
@@ -225,6 +279,7 @@ impl Monitor {
     /// Clear any retained virtual thread references during VM shutdown.
     pub fn clear(&self) {
         self.vt_entry_waiters.lock().clear();
+        self.vt_entry_waiter_count.store(0, Ordering::Release);
         self.vt_wait_set.lock().clear();
     }
 
@@ -242,6 +297,8 @@ impl Monitor {
             }
         }
 
+        self.uncontended_releases.store(0, Ordering::Relaxed);
+        let _waiter_guard = WaiterCountGuard::enter(&self.active_waiters);
         let permit = self
             .lock
             .acquire()
@@ -283,7 +340,10 @@ impl Monitor {
                 state.entry_count = 1;
                 Ok(true)
             }
-            Err(tokio::sync::TryAcquireError::NoPermits) => Ok(false),
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                self.uncontended_releases.store(0, Ordering::Relaxed);
+                Ok(false)
+            }
             Err(tokio::sync::TryAcquireError::Closed) => {
                 Err(Error::InternalError("Monitor semaphore closed".into()))
             }
@@ -295,6 +355,25 @@ impl Monitor {
     /// # Errors
     /// if the current thread does not own the monitor.
     pub fn release(&self, thread_id: u64) -> Result<bool> {
+        self.release_inner(thread_id, None::<fn()>)
+    }
+
+    /// Release the monitor lock and, when the monitor has been uncontended across consecutive
+    /// releases with zero waiters and no `Object.wait`/virtual-thread activity, invoke `on_deflate`
+    /// while still holding the semaphore so the object header can safely deflate back to unlocked
+    /// (`00`) for zero-FFI JIT thin locking.
+    ///
+    /// # Errors
+    /// if the current thread does not own the monitor.
+    pub fn release_and_try_deflate(
+        &self,
+        thread_id: u64,
+        on_deflate: impl FnOnce(),
+    ) -> Result<bool> {
+        self.release_inner(thread_id, Some(on_deflate))
+    }
+
+    fn release_inner(&self, thread_id: u64, on_deflate: Option<impl FnOnce()>) -> Result<bool> {
         let released = {
             let mut state = self.state.lock();
             if state.owner != Some(thread_id) {
@@ -308,6 +387,20 @@ impl Monitor {
 
             if state.entry_count == 0 {
                 state.owner = None;
+                if let Some(deflate) = on_deflate {
+                    if !self.has_used_wait_or_vt.load(Ordering::Acquire)
+                        && self.active_waiters.load(Ordering::Acquire) == 0
+                        && self.vt_entry_waiter_count.load(Ordering::Acquire) == 0
+                    {
+                        let streak = self.uncontended_releases.fetch_add(1, Ordering::Relaxed) + 1;
+                        if streak >= 2 {
+                            self.uncontended_releases.store(0, Ordering::Relaxed);
+                            deflate();
+                        }
+                    } else {
+                        self.uncontended_releases.store(0, Ordering::Relaxed);
+                    }
+                }
                 self.lock.add_permits(1);
                 true
             } else {
@@ -427,6 +520,8 @@ impl Monitor {
 
     /// Release the monitor for wait, returning the saved entry count.
     fn release_for_wait(&self, thread_id: u64) -> Result<usize> {
+        self.has_used_wait_or_vt.store(true, Ordering::Release);
+        self.uncontended_releases.store(0, Ordering::Relaxed);
         let saved_count = {
             let mut state = self.state.lock();
             if state.owner != Some(thread_id) {
@@ -503,7 +598,9 @@ impl Monitor {
                 Value::Int(VT_STATE_BLOCKED),
             );
         }
-        self.vt_entry_waiters.lock().push_back(vt);
+        let mut waiters = self.vt_entry_waiters.lock();
+        waiters.push_back(vt);
+        self.vt_entry_waiter_count.fetch_add(1, Ordering::AcqRel);
         true
     }
 

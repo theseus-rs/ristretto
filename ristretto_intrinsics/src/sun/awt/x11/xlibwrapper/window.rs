@@ -1,9 +1,11 @@
+use crate::sun::awt::display_state::{
+    AwtDisplayState, QueuedX11Event, VIRTUAL_COLORMAP_ID, VIRTUAL_ROOT_WINDOW, alloc_x11_zeroed,
+    read_x11_int, read_x11_long, write_x11_i64, write_x11_int, write_x11_long, x11_long_size,
+};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Rect, Result, Thread, WindowState};
 use std::sync::Arc;
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.SetBitmapShape(JJII[I)V", Any)]
@@ -16,10 +18,7 @@ pub fn set_bitmap_shape<T: Thread + 'static>(
     let _width = parameters.pop_int()?;
     let _window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.SetBitmapShape(JJII[I)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -37,10 +36,7 @@ pub fn set_rectangular_shape<T: Thread + 'static>(
     let _lox = parameters.pop_int()?;
     let _window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.SetRectangularShape(JJIIIILsun/java2d/pipe/Region;)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.SetZOrder(JJJ)V", Any)]
@@ -51,269 +47,704 @@ pub fn set_zorder<T: Thread + 'static>(
     let _above = parameters.pop_long()?;
     let _window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.SetZOrder(JJJ)V".to_string())
-            .into(),
-    )
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XChangeWindowAttributes(JJJJ)V", Any)]
 pub fn xchange_window_attributes<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _attributes = parameters.pop_long()?;
-    let _valuemask = parameters.pop_long()?;
-    let _window = parameters.pop_long()?;
+    let attrs_ptr = parameters.pop_long()?;
+    let valuemask = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XChangeWindowAttributes(JJJJ)V".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    // XSetWindowAttributes LP64 offsets (verified from OpenJDK XSetWindowAttributes bytecode):
+    // background_pixel @ 8 (long), save_under @ 64 (bool), event_mask @ 72 (long),
+    // do_not_propagate_mask @ 80 (long), override_redirect @ 88 (bool).
+    if attrs_ptr != 0 {
+        if (valuemask & (1 << 1)) != 0 {
+            let bg = read_x11_long(vm.as_ref(), attrs_ptr + 8);
+            #[expect(clippy::cast_possible_truncation)]
+            let argb = (bg.cast_unsigned() as u32) | 0xFF00_0000;
+            if let Some(rec) = state.windows.write().get_mut(&window) {
+                rec.background = argb;
+            }
+        }
+        if (valuemask & (1 << 9)) != 0 {
+            let or_flag = read_x11_int(vm.as_ref(), attrs_ptr + 88) != 0;
+            let wid = state.windows.write().get_mut(&window).and_then(|rec| {
+                rec.override_redirect = or_flag;
+                rec.backend_window
+            });
+            if let Some(wid) = wid
+                && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+            {
+                let _ = backend.set_decorated(wid, !or_flag);
+                let _ = backend.set_always_on_top(wid, or_flag);
+            }
+        }
+        if (valuemask & (1 << 11)) != 0 {
+            let mask = read_x11_long(vm.as_ref(), attrs_ptr + 72);
+            if let Some(rec) = state.windows.write().get_mut(&window) {
+                rec.event_mask = mask;
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XClearWindow(JJ)V", Any)]
 pub fn xclear_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _window = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XClearWindow(JJ)V".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let bg = state
+        .windows
+        .read()
+        .get(&window)
+        .map_or(0xFF_EE_EE_EE, |r| r.background);
+    let _ = state.with_drawable_pixels_mut(vm.as_ref(), window, |px, _w, _h, _ox, _oy| {
+        px.fill(bg);
+    });
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XConfigureWindow(JJJJ)V", Any)]
 pub fn xconfigure_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _values = parameters.pop_long()?;
-    let _value_mask = parameters.pop_long()?;
-    let _window = parameters.pop_long()?;
+    let values_ptr = parameters.pop_long()?;
+    let value_mask = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XConfigureWindow(JJJJ)V".to_string(),
-    )
-    .into())
+    if values_ptr == 0 {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    // XWindowChanges offsets: x@0, y@4, width@8, height@12
+    let (nx, ny, nw, nh, wid, ovr, resized) = {
+        let mut windows = state.windows.write();
+        let Some(rec) = windows.get_mut(&window) else {
+            return Ok(None);
+        };
+        let prev_w = rec.width;
+        let prev_h = rec.height;
+        if (value_mask & 1) != 0 {
+            rec.x = read_x11_int(vm.as_ref(), values_ptr);
+        }
+        if (value_mask & 2) != 0 {
+            rec.y = read_x11_int(vm.as_ref(), values_ptr + 4);
+        }
+        if (value_mask & 4) != 0 {
+            rec.width =
+                u32::try_from(read_x11_int(vm.as_ref(), values_ptr + 8).max(1)).unwrap_or(1);
+        }
+        if (value_mask & 8) != 0 {
+            rec.height =
+                u32::try_from(read_x11_int(vm.as_ref(), values_ptr + 12).max(1)).unwrap_or(1);
+        }
+        let resized = rec.width != prev_w || rec.height != prev_h;
+        (
+            rec.x,
+            rec.y,
+            rec.width,
+            rec.height,
+            rec.backend_window,
+            rec.override_redirect,
+            resized,
+        )
+    };
+    if let Some(wid) = wid
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let _ = backend.set_bounds(wid, nx, ny, nw, nh);
+    }
+    state.push_x11_event(QueuedX11Event::ConfigureNotify {
+        window,
+        x: nx,
+        y: ny,
+        width: nw,
+        height: nh,
+        override_redirect: ovr,
+    });
+    if resized && state.is_window_viewable(window) {
+        state.push_x11_event(QueuedX11Event::Expose {
+            window,
+            x: 0,
+            y: 0,
+            width: nw,
+            height: nh,
+        });
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XCreateWindow(JJIIIIIIJJJJ)J", Any)]
 pub fn xcreate_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _attributes = parameters.pop_long()?;
-    let _valuemask = parameters.pop_long()?;
+    let attrs_ptr = parameters.pop_long()?;
+    let valuemask = parameters.pop_long()?;
     let _visual = parameters.pop_long()?;
-    let _wclass = parameters.pop_long()?;
+    let _window_class = parameters.pop_long()?;
     let _depth = parameters.pop_int()?;
     let _border_width = parameters.pop_int()?;
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
-    let _y = parameters.pop_int()?;
-    let _x = parameters.pop_int()?;
-    let _parent = parameters.pop_long()?;
+    let height = u32::try_from(parameters.pop_int()?.max(1)).unwrap_or(1);
+    let width = u32::try_from(parameters.pop_int()?.max(1)).unwrap_or(1);
+    let y = parameters.pop_int()?;
+    let x = parameters.pop_int()?;
+    let parent = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XCreateWindow(JJIIIIIIJJJJ)J".to_string(),
-    )
-    .into())
+
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let override_redirect = attrs_ptr != 0
+        && (valuemask & (1 << 9)) != 0
+        && read_x11_int(vm.as_ref(), attrs_ptr + 88) != 0;
+    let background = if attrs_ptr != 0 && (valuemask & (1 << 1)) != 0 {
+        #[expect(clippy::cast_possible_truncation)]
+        let px = (read_x11_long(vm.as_ref(), attrs_ptr + 8).cast_unsigned() as u32) | 0xFF00_0000;
+        px
+    } else {
+        0xFF_EE_EE_EE
+    };
+    let handle = state.create_x11_window(
+        vm.as_ref(),
+        parent,
+        Rect::new(x, y, width, height),
+        override_redirect,
+        background,
+    )?;
+    if attrs_ptr != 0 && (valuemask & (1 << 11)) != 0 {
+        let mask = read_x11_long(vm.as_ref(), attrs_ptr + 72);
+        if let Some(rec) = state.windows.write().get_mut(&handle) {
+            rec.event_mask = mask;
+        }
+    }
+    Ok(Some(Value::Long(handle)))
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XDestroyWindow(JJ)V", Any)]
 pub fn xdestroy_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _window = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XDestroyWindow(JJ)V".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let removed = state.windows.write().remove(&window);
+    if let Some(rec) = removed {
+        if let Some(p) = state.windows.write().get_mut(&rec.parent) {
+            p.children.retain(|&c| c != window);
+        }
+        if let Some(wid) = rec.backend_window {
+            state.backend_to_native.write().remove(&wid);
+            if let Some(backend) = AwtDisplayState::backend(vm.as_ref()) {
+                let _ = backend.destroy_window(wid);
+            }
+        }
+        state.push_x11_event(QueuedX11Event::DestroyNotify { window });
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XGetGeometry(JJJJJJJJJ)I", Any)]
 pub fn xget_geometry<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _depth_return = parameters.pop_long()?;
-    let _border_width_return = parameters.pop_long()?;
-    let _height_return = parameters.pop_long()?;
-    let _width_return = parameters.pop_long()?;
-    let _y_return = parameters.pop_long()?;
-    let _x_return = parameters.pop_long()?;
-    let _root_return = parameters.pop_long()?;
-    let _drawable = parameters.pop_long()?;
+    let depth_ptr = parameters.pop_long()?;
+    let border_ptr = parameters.pop_long()?;
+    let height_ptr = parameters.pop_long()?;
+    let width_ptr = parameters.pop_long()?;
+    let y_ptr = parameters.pop_long()?;
+    let x_ptr = parameters.pop_long()?;
+    let root_ptr = parameters.pop_long()?;
+    let drawable = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XGetGeometry(JJJJJJJJJ)I".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let (x, y, w, h, depth) = if let Some(pix) = state.pixmaps.read().get(&drawable) {
+        (
+            0,
+            0,
+            pix.width.cast_signed(),
+            pix.height.cast_signed(),
+            pix.depth,
+        )
+    } else if let Some(g) = state.window_geometry(vm.as_ref(), drawable) {
+        (g.x, g.y, g.width.cast_signed(), g.height.cast_signed(), 24)
+    } else {
+        let s = AwtDisplayState::primary_screen(vm.as_ref());
+        (0, 0, s.width.cast_signed(), s.height.cast_signed(), 24)
+    };
+    write_x11_long(vm.as_ref(), root_ptr, VIRTUAL_ROOT_WINDOW);
+    write_x11_int(vm.as_ref(), x_ptr, x);
+    write_x11_int(vm.as_ref(), y_ptr, y);
+    write_x11_int(vm.as_ref(), width_ptr, w);
+    write_x11_int(vm.as_ref(), height_ptr, h);
+    write_x11_int(vm.as_ref(), border_ptr, 0);
+    write_x11_int(vm.as_ref(), depth_ptr, depth);
+    Ok(Some(Value::Int(1)))
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XGetWindowAttributes(JJJ)I", Any)]
 pub fn xget_window_attributes<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _attr_ptr = parameters.pop_long()?;
-    let _window = parameters.pop_long()?;
+    let attrs_ptr = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XGetWindowAttributes(JJJ)I".to_string(),
-    )
-    .into())
+    if attrs_ptr == 0 {
+        return Ok(Some(Value::Int(0)));
+    }
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let (x, y, w, h, mapped, ovr, mask) = if let Some(rec) = state.windows.read().get(&window) {
+        (
+            rec.x,
+            rec.y,
+            rec.width.cast_signed(),
+            rec.height.cast_signed(),
+            rec.mapped,
+            rec.override_redirect,
+            rec.event_mask,
+        )
+    } else {
+        let s = AwtDisplayState::primary_screen(vm.as_ref());
+        (
+            0,
+            0,
+            s.width.cast_signed(),
+            s.height.cast_signed(),
+            true,
+            false,
+            0,
+        )
+    };
+    // Exact LP64 XWindowAttributes offsets verified from Corretto 25 bytecode:
+    write_x11_int(vm.as_ref(), attrs_ptr, x);
+    write_x11_int(vm.as_ref(), attrs_ptr + 4, y);
+    write_x11_int(vm.as_ref(), attrs_ptr + 8, w);
+    write_x11_int(vm.as_ref(), attrs_ptr + 12, h);
+    write_x11_int(vm.as_ref(), attrs_ptr + 16, 0); // border_width
+    write_x11_int(vm.as_ref(), attrs_ptr + 20, 24); // depth
+    write_x11_i64(vm.as_ref(), attrs_ptr + 24, 0x21); // visual
+    write_x11_i64(vm.as_ref(), attrs_ptr + 32, VIRTUAL_ROOT_WINDOW); // root
+    write_x11_int(vm.as_ref(), attrs_ptr + 40, 1); // InputOutput
+    write_x11_i64(vm.as_ref(), attrs_ptr + 80, VIRTUAL_COLORMAP_ID); // colormap
+    write_x11_int(vm.as_ref(), attrs_ptr + 88, 1); // map_installed
+    write_x11_int(vm.as_ref(), attrs_ptr + 92, if mapped { 2 } else { 0 }); // IsViewable : IsUnmapped
+    write_x11_i64(vm.as_ref(), attrs_ptr + 96, mask);
+    write_x11_i64(vm.as_ref(), attrs_ptr + 104, mask);
+    write_x11_int(vm.as_ref(), attrs_ptr + 120, i32::from(ovr));
+    write_x11_i64(vm.as_ref(), attrs_ptr + 128, 0x2000); // screen ptr
+    Ok(Some(Value::Int(1)))
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XIconifyWindow(JJJ)I", Any)]
 pub fn xiconify_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _screen_number = parameters.pop_long()?;
-    let _window = parameters.pop_long()?;
+    let _screen = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XIconifyWindow(JJJ)I".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    if let Some(wid) = state
+        .windows
+        .read()
+        .get(&window)
+        .and_then(|r| r.backend_window)
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let _ = backend.set_state(wid, WindowState::Iconified);
+    }
+    Ok(Some(Value::Int(1)))
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XLowerWindow(JJ)V", Any)]
 pub fn xlower_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _window = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XLowerWindow(JJ)V".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    if let Some(wid) = state
+        .windows
+        .read()
+        .get(&window)
+        .and_then(|r| r.backend_window)
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let _ = backend.to_back(wid);
+    }
+    Ok(None)
+}
+
+fn map_window_impl<T: Thread + 'static>(
+    thread: &Arc<T>,
+    window: i64,
+    raise: bool,
+) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let info = {
+        let mut windows = state.windows.write();
+        windows.get_mut(&window).map(|rec| {
+            rec.mapped = true;
+            (
+                rec.backend_window,
+                rec.x,
+                rec.y,
+                rec.width,
+                rec.height,
+                rec.override_redirect,
+            )
+        })
+    };
+    if let Some((wid, x, y, w, h, ovr)) = info {
+        if let Some(wid) = wid
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.set_visible(wid, true);
+            if raise {
+                let _ = backend.to_front(wid);
+            }
+        }
+        state.push_x11_event(QueuedX11Event::MapNotify {
+            window,
+            override_redirect: ovr,
+        });
+        state.push_x11_event(QueuedX11Event::ConfigureNotify {
+            window,
+            x,
+            y,
+            width: w,
+            height: h,
+            override_redirect: ovr,
+        });
+        // In X11, Expose is only generated once the window and all of its ancestors are mapped
+        // (viewable). Mapping a 1x1 child before its parent frame is mapped and laid out must not
+        // enqueue a premature 1x1 Expose.
+        if state.is_window_viewable(window) {
+            state.push_x11_event(QueuedX11Event::Expose {
+                window,
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            });
+            // Also expose already-mapped viewable descendant windows (e.g., XContentWindow, XCanvasPeer)
+            let mut stack = Vec::new();
+            if let Some(rec) = state.windows.read().get(&window) {
+                stack.extend(rec.children.iter().copied());
+            }
+            let mut descendants = Vec::new();
+            {
+                let windows = state.windows.read();
+                while let Some(child) = stack.pop() {
+                    if let Some(crec) = windows.get(&child)
+                        && crec.mapped
+                    {
+                        descendants.push((child, crec.width, crec.height));
+                        stack.extend(crec.children.iter().copied());
+                    }
+                }
+            }
+            for (child, cw, ch) in descendants {
+                state.push_x11_event(QueuedX11Event::Expose {
+                    window: child,
+                    x: 0,
+                    y: 0,
+                    width: cw,
+                    height: ch,
+                });
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XMapRaised(JJ)V", Any)]
 pub fn xmap_raised<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _window = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XMapRaised(JJ)V".to_string())
-            .into(),
-    )
+    map_window_impl(&thread, window, true)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XMapWindow(JJ)V", Any)]
 pub fn xmap_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _window = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XMapWindow(JJ)V".to_string())
-            .into(),
-    )
+    map_window_impl(&thread, window, false)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XMoveResizeWindow(JJIIII)V", Any)]
 pub fn xmove_resize_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
-    let _y = parameters.pop_int()?;
-    let _x = parameters.pop_int()?;
-    let _window = parameters.pop_long()?;
+    let height = u32::try_from(parameters.pop_int()?.max(1)).unwrap_or(1);
+    let width = u32::try_from(parameters.pop_int()?.max(1)).unwrap_or(1);
+    let y = parameters.pop_int()?;
+    let x = parameters.pop_int()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XMoveResizeWindow(JJIIII)V".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let info = {
+        let mut windows = state.windows.write();
+        windows.get_mut(&window).map(|rec| {
+            let resized = rec.width != width || rec.height != height;
+            rec.x = x;
+            rec.y = y;
+            rec.width = width;
+            rec.height = height;
+            (rec.backend_window, rec.override_redirect, resized)
+        })
+    };
+    if let Some((wid, ovr, resized)) = info {
+        if let Some(wid) = wid
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.set_bounds(wid, x, y, width, height);
+        }
+        state.push_x11_event(QueuedX11Event::ConfigureNotify {
+            window,
+            x,
+            y,
+            width,
+            height,
+            override_redirect: ovr,
+        });
+        if resized && state.is_window_viewable(window) {
+            state.push_x11_event(QueuedX11Event::Expose {
+                window,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            });
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XMoveWindow(JJII)V", Any)]
 pub fn xmove_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _y = parameters.pop_int()?;
-    let _x = parameters.pop_int()?;
-    let _window = parameters.pop_long()?;
+    let y = parameters.pop_int()?;
+    let x = parameters.pop_int()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XMoveWindow(JJII)V".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let info = {
+        let mut windows = state.windows.write();
+        windows.get_mut(&window).map(|rec| {
+            rec.x = x;
+            rec.y = y;
+            (
+                rec.backend_window,
+                rec.width,
+                rec.height,
+                rec.override_redirect,
+            )
+        })
+    };
+    if let Some((wid, w, h, ovr)) = info {
+        if let Some(wid) = wid
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.set_bounds(wid, x, y, w, h);
+        }
+        state.push_x11_event(QueuedX11Event::ConfigureNotify {
+            window,
+            x,
+            y,
+            width: w,
+            height: h,
+            override_redirect: ovr,
+        });
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XQueryTree(JJJJJJ)I", Any)]
 pub fn xquery_tree<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _nchildren_return = parameters.pop_long()?;
-    let _children_return = parameters.pop_long()?;
-    let _parent_return = parameters.pop_long()?;
-    let _root_return = parameters.pop_long()?;
-    let _window = parameters.pop_long()?;
+    let nchildren_ptr = parameters.pop_long()?;
+    let children_ptr = parameters.pop_long()?;
+    let parent_ptr = parameters.pop_long()?;
+    let root_ptr = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XQueryTree(JJJJJJ)I".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let (parent, children) = state
+        .windows
+        .read()
+        .get(&window)
+        .map_or((VIRTUAL_ROOT_WINDOW, Vec::new()), |r| {
+            (r.parent, r.children.clone())
+        });
+    write_x11_long(vm.as_ref(), root_ptr, VIRTUAL_ROOT_WINDOW);
+    write_x11_long(vm.as_ref(), parent_ptr, parent);
+    write_x11_int(
+        vm.as_ref(),
+        nchildren_ptr,
+        i32::try_from(children.len()).unwrap_or(0),
+    );
+    if children.is_empty() {
+        write_x11_long(vm.as_ref(), children_ptr, 0);
+    } else {
+        let elem = x11_long_size(vm.as_ref());
+        let buf = alloc_x11_zeroed(vm.as_ref(), children.len() * elem);
+        for (idx, child) in children.iter().enumerate() {
+            let off = i64::try_from(idx * elem).unwrap_or(0);
+            write_x11_long(vm.as_ref(), buf + off, *child);
+        }
+        write_x11_long(vm.as_ref(), children_ptr, buf);
+    }
+    Ok(Some(Value::Int(1)))
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XRaiseWindow(JJ)V", Any)]
 pub fn xraise_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _window = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XRaiseWindow(JJ)V".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    if let Some(wid) = state
+        .windows
+        .read()
+        .get(&window)
+        .and_then(|r| r.backend_window)
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let _ = backend.to_front(wid);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XReparentWindow(JJJII)V", Any)]
 pub fn xreparent_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _y = parameters.pop_int()?;
-    let _x = parameters.pop_int()?;
-    let _parent = parameters.pop_long()?;
-    let _window = parameters.pop_long()?;
+    let y = parameters.pop_int()?;
+    let x = parameters.pop_int()?;
+    let parent = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XReparentWindow(JJJII)V".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    {
+        let mut windows = state.windows.write();
+        let old_parent = windows.get(&window).map(|r| r.parent);
+        if let Some(op) = old_parent
+            && let Some(op_rec) = windows.get_mut(&op)
+        {
+            op_rec.children.retain(|&c| c != window);
+        }
+        if let Some(rec) = windows.get_mut(&window) {
+            rec.parent = parent;
+            rec.x = x;
+            rec.y = y;
+        }
+        if let Some(np_rec) = windows.get_mut(&parent) {
+            np_rec.children.push(window);
+        }
+    }
+    state.push_x11_event(QueuedX11Event::ReparentNotify {
+        window,
+        parent,
+        x,
+        y,
+    });
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XResizeWindow(JJII)V", Any)]
 pub fn xresize_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
-    let _window = parameters.pop_long()?;
+    let height = u32::try_from(parameters.pop_int()?.max(1)).unwrap_or(1);
+    let width = u32::try_from(parameters.pop_int()?.max(1)).unwrap_or(1);
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XResizeWindow(JJII)V".to_string())
-            .into(),
-    )
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let info = {
+        let mut windows = state.windows.write();
+        windows.get_mut(&window).map(|rec| {
+            let resized = rec.width != width || rec.height != height;
+            rec.width = width;
+            rec.height = height;
+            (
+                rec.backend_window,
+                rec.x,
+                rec.y,
+                rec.override_redirect,
+                resized,
+            )
+        })
+    };
+    if let Some((wid, x, y, ovr, resized)) = info {
+        if let Some(wid) = wid
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.set_bounds(wid, x, y, width, height);
+        }
+        state.push_x11_event(QueuedX11Event::ConfigureNotify {
+            window,
+            x,
+            y,
+            width,
+            height,
+            override_redirect: ovr,
+        });
+        if resized && state.is_window_viewable(window) {
+            state.push_x11_event(QueuedX11Event::Expose {
+                window,
+                x: 0,
+                y: 0,
+                width,
+                height,
+            });
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XRestackWindows(JJI)V", Any)]
@@ -321,13 +752,10 @@ pub fn xrestack_windows<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _length = parameters.pop_int()?;
+    let _nwindows = parameters.pop_int()?;
     let _windows = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XRestackWindows(JJI)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XSetTransientFor(JJJ)V", Any)]
@@ -335,27 +763,28 @@ pub fn xset_transient_for<T: Thread + 'static>(
     _thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _transient_for_window = parameters.pop_long()?;
+    let _transient_for = parameters.pop_long()?;
     let _window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XSetTransientFor(JJJ)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XSetWindowBackground(JJJ)V", Any)]
 pub fn xset_window_background<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _background_pixel = parameters.pop_long()?;
-    let _window = parameters.pop_long()?;
+    let background_pixel = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XSetWindowBackground(JJJ)V".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    #[expect(clippy::cast_possible_truncation)]
+    let argb = (background_pixel.cast_unsigned() as u32) | 0xFF00_0000;
+    if let Some(rec) = state.windows.write().get_mut(&window) {
+        rec.background = argb;
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XSetWindowBackgroundPixmap(JJJ)V", Any)]
@@ -366,523 +795,68 @@ pub fn xset_window_background_pixmap<T: Thread + 'static>(
     let _pixmap = parameters.pop_long()?;
     let _window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XSetWindowBackgroundPixmap(JJJ)V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XShapeQueryExtension(JJJ)Z", Any)]
 pub fn xshape_query_extension<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _error_base_return = parameters.pop_long()?;
-    let _event_base_return = parameters.pop_long()?;
+    let error_base = parameters.pop_long()?;
+    let event_base = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XShapeQueryExtension(JJJ)Z".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    write_x11_int(vm.as_ref(), event_base, 64);
+    write_x11_int(vm.as_ref(), error_base, 128);
+    Ok(Some(Value::from(true)))
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XTranslateCoordinates(JJJJJJJJ)I", Any)]
 pub fn xtranslate_coordinates<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _child_return = parameters.pop_long()?;
-    let _dest_y_return = parameters.pop_long()?;
-    let _dest_x_return = parameters.pop_long()?;
-    let _src_y = parameters.pop_long()?;
-    let _src_x = parameters.pop_long()?;
-    let _dest_w = parameters.pop_long()?;
-    let _src_w = parameters.pop_long()?;
+    let child_ptr = parameters.pop_long()?;
+    let ptr_dest_y = parameters.pop_long()?;
+    let ptr_dest_x = parameters.pop_long()?;
+    let src_y = parameters.pop_long()?;
+    let src_x = parameters.pop_long()?;
+    let dest_w = parameters.pop_long()?;
+    let src_w = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/X11/XlibWrapper.XTranslateCoordinates(JJJJJJJJ)I".to_string(),
-    )
-    .into())
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let (sx, sy, _, _) = state.window_screen_bounds(src_w).unwrap_or((0, 0, 0, 0));
+    let (dx, dy, _, _) = state.window_screen_bounds(dest_w).unwrap_or((0, 0, 0, 0));
+    #[expect(clippy::cast_possible_truncation)]
+    let out_x = sx + (src_x as i32) - dx;
+    #[expect(clippy::cast_possible_truncation)]
+    let out_y = sy + (src_y as i32) - dy;
+    write_x11_int(vm.as_ref(), ptr_dest_x, out_x);
+    write_x11_int(vm.as_ref(), ptr_dest_y, out_y);
+    write_x11_long(vm.as_ref(), child_ptr, 0);
+    Ok(Some(Value::Int(1)))
 }
 
 #[intrinsic_method("sun/awt/X11/XlibWrapper.XUnmapWindow(JJ)V", Any)]
 pub fn xunmap_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _window = parameters.pop_long()?;
+    let window = parameters.pop_long()?;
     let _display = parameters.pop_long()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/X11/XlibWrapper.XUnmapWindow(JJ)V".to_string())
-            .into(),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_set_bitmap_shape() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_bitmap_shape(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Object(None),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.SetBitmapShape(JJII[I)V",
-            result.unwrap_err().to_string()
-        );
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let wid = state.windows.write().get_mut(&window).and_then(|rec| {
+        rec.mapped = false;
+        rec.backend_window
+    });
+    if let Some(wid) = wid
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let _ = backend.set_visible(wid, false);
     }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_set_rectangular_shape() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_rectangular_shape(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Object(None),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.SetRectangularShape(JJIIIILsun/java2d/pipe/Region;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_set_zorder() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_zorder(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.SetZOrder(JJJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xchange_window_attributes() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xchange_window_attributes(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XChangeWindowAttributes(JJJJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xclear_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xclear_window(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XClearWindow(JJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xconfigure_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xconfigure_window(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XConfigureWindow(JJJJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xcreate_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xcreate_window(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XCreateWindow(JJIIIIIIJJJJ)J",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xdestroy_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xdestroy_window(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XDestroyWindow(JJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xget_geometry() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xget_geometry(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XGetGeometry(JJJJJJJJJ)I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xget_window_attributes() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xget_window_attributes(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XGetWindowAttributes(JJJ)I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xiconify_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xiconify_window(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XIconifyWindow(JJJ)I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xlower_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xlower_window(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XLowerWindow(JJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xmap_raised() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xmap_raised(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XMapRaised(JJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xmap_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xmap_window(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XMapWindow(JJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xmove_resize_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xmove_resize_window(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XMoveResizeWindow(JJIIII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xmove_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xmove_window(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XMoveWindow(JJII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xquery_tree() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xquery_tree(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XQueryTree(JJJJJJ)I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xraise_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xraise_window(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XRaiseWindow(JJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xreparent_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xreparent_window(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XReparentWindow(JJJII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xresize_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xresize_window(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XResizeWindow(JJII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xrestack_windows() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xrestack_windows(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Int(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XRestackWindows(JJI)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xset_transient_for() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xset_transient_for(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XSetTransientFor(JJJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xset_window_background() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xset_window_background(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XSetWindowBackground(JJJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xset_window_background_pixmap() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xset_window_background_pixmap(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XSetWindowBackgroundPixmap(JJJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xshape_query_extension() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xshape_query_extension(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XShapeQueryExtension(JJJ)Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xtranslate_coordinates() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xtranslate_coordinates(
-            thread,
-            Parameters::new(vec![
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-                Value::Long(0),
-            ]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XTranslateCoordinates(JJJJJJJJ)I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn test_xunmap_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = xunmap_window(
-            thread,
-            Parameters::new(vec![Value::Long(0), Value::Long(0)]),
-        );
-        assert_eq!(
-            "sun/awt/X11/XlibWrapper.XUnmapWindow(JJ)V",
-            result.unwrap_err().to_string()
-        );
-    }
+    state.push_x11_event(QueuedX11Event::UnmapNotify { window });
+    Ok(None)
 }

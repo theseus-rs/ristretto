@@ -1,7 +1,9 @@
 # JVM languages in the browser
 
-[Open the playground](https://theseus-rs.github.io/ristretto/playground/) or
-[open JShell](https://theseus-rs.github.io/ristretto/jshell/). The dropdown beside **ristretto /**
+[Open the playground](https://theseus-rs.github.io/ristretto/playground/),
+[open JShell](https://theseus-rs.github.io/ristretto/jshell/), or
+[open Desktop](https://theseus-rs.github.io/ristretto/desktop/) (AWT, Swing, SwingSet, Applets +
+LiveConnect, and JNLP / Java Web Start). The dropdown beside **ristretto /**
 switches between pages. Everything runs entirely on your device using Ristretto WebAssembly and
 a reduced Corretto JDK, with no execution server.
 

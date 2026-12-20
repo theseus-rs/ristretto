@@ -58,17 +58,25 @@ pub async fn n_get_name<T: ristretto_types::Thread + 'static>(
     expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)
 )]
 pub fn n_get_num_devices<T: ristretto_types::Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
     #[cfg(not(target_family = "wasm"))]
     {
+        let _ = thread;
         let count = super::audio_state::get_midi_out_port_count() as i32;
         Ok(Some(Value::Int(count)))
     }
     #[cfg(target_family = "wasm")]
     {
-        Ok(Some(Value::Int(0)))
+        use ristretto_types::VM;
+        let has_bridge = thread
+            .vm()
+            .ok()
+            .and_then(|vm| vm.display_backend())
+            .and_then(|b| b.audio_bridge())
+            .is_some();
+        Ok(Some(Value::Int(i32::from(has_bridge))))
     }
 }
 

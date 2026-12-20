@@ -54,13 +54,21 @@ pub(crate) async fn version_thread(
     let configuration = ConfigurationBuilder::new()
         .class_path(class_path.clone())
         .java_version(version)
+        .add_system_property("java.awt.headless", "true")
         .verify_mode(VerifyMode::None)
         .garbage_collector(garbage_collector)
         .batch_compilation(false)
         .build()?;
     let vm = VM::new(configuration).await?;
-    let weak_vm = Arc::downgrade(&vm);
-    let thread = Thread::new(&weak_vm, 3);
+    let thread = if let Some(handle) = ristretto_types::VM::thread_handles(vm.as_ref())
+        .get(&1)
+        .await
+    {
+        handle.thread.clone()
+    } else {
+        let weak_vm = Arc::downgrade(&vm);
+        Thread::new(&weak_vm, 3)
+    };
     Ok((vm, thread))
 }
 
@@ -80,6 +88,7 @@ pub(crate) async fn version_thread_with_stdio(
     let configuration = ConfigurationBuilder::new()
         .class_path(class_path)
         .java_version(version)
+        .add_system_property("java.awt.headless", "true")
         .verify_mode(VerifyMode::None)
         .garbage_collector(garbage_collector)
         .batch_compilation(false)
@@ -88,8 +97,15 @@ pub(crate) async fn version_thread_with_stdio(
         .stderr(stderr.clone())
         .build()?;
     let vm = VM::new(configuration).await?;
-    let weak_vm = Arc::downgrade(&vm);
-    let thread = Thread::new(&weak_vm, 3);
+    let thread = if let Some(handle) = ristretto_types::VM::thread_handles(vm.as_ref())
+        .get(&1)
+        .await
+    {
+        handle.thread.clone()
+    } else {
+        let weak_vm = Arc::downgrade(&vm);
+        Thread::new(&weak_vm, 3)
+    };
     Ok((vm, thread, (stdout, stderr)))
 }
 

@@ -1,7 +1,7 @@
+use crate::sun::awt::windows::wobjectpeer::{Win32WidgetKind, create_child_peer};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -11,14 +11,14 @@ use std::sync::Arc;
     Any
 )]
 pub fn create<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _parent = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WCanvasPeer.create(Lsun/awt/windows/WComponentPeer;)V".to_string(),
-    )
-    .into())
+    let parent = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let _ = create_child_peer(vm.as_ref(), &this, &parent, Win32WidgetKind::Canvas)?;
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WCanvasPeer.setNativeBackgroundErase(ZZ)V", Any)]
@@ -28,10 +28,8 @@ pub fn set_native_background_erase<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let _do_erase_on_resize = parameters.pop_bool()?;
     let _do_erase = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WCanvasPeer.setNativeBackgroundErase(ZZ)V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -40,26 +38,19 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_create() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = create(thread, Parameters::new(vec![Value::Object(None)]));
+    async fn test_wcanvaspeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(
-            "sun/awt/windows/WCanvasPeer.create(Lsun/awt/windows/WComponentPeer;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_native_background_erase() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_native_background_erase(
-            thread,
-            Parameters::new(vec![Value::from(false), Value::from(false)]),
+            create(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
         assert_eq!(
-            "sun/awt/windows/WCanvasPeer.setNativeBackgroundErase(ZZ)V",
-            result.unwrap_err().to_string()
+            set_native_background_erase(
+                thread,
+                Parameters::new(vec![Value::from(true), Value::from(false)]),
+            )?,
+            None
         );
+        Ok(())
     }
 }

@@ -1,7 +1,9 @@
+use crate::sun::awt::windows::wobjectpeer::{
+    Win32AwtState, Win32WidgetKind, create_child_peer, paint_widget, peer_hwnd,
+};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
 use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
@@ -9,23 +11,19 @@ use std::sync::Arc;
 #[intrinsic_method("sun/awt/windows/WScrollPanePeer._getHScrollbarHeight()I", Any)]
 pub fn get_hscrollbar_height<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WScrollPanePeer._getHScrollbarHeight()I".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(Some(Value::Int(17)))
 }
 
 #[intrinsic_method("sun/awt/windows/WScrollPanePeer._getVScrollbarWidth()I", Any)]
 pub fn get_vscrollbar_width<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WScrollPanePeer._getVScrollbarWidth()I".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(Some(Value::Int(17)))
 }
 
 #[intrinsic_method(
@@ -33,26 +31,39 @@ pub fn get_vscrollbar_width<T: Thread + 'static>(
     Any
 )]
 pub fn create<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _parent = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WScrollPanePeer.create(Lsun/awt/windows/WComponentPeer;)V".to_string(),
-    )
-    .into())
+    let parent = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let hwnd = create_child_peer(vm.as_ref(), &this, &parent, Win32WidgetKind::ScrollPane)?;
+    paint_widget(vm.as_ref(), hwnd);
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WScrollPanePeer.getOffset(I)I", Any)]
 pub fn get_offset<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _orient = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WScrollPanePeer.getOffset(I)I".to_string(),
-    )
-    .into())
+    let orient = parameters.pop_int()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    let vm = thread.vm()?;
+    let offset = if hwnd != 0
+        && let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+        && let Some(w) = win_state.widgets.read().get(&hwnd)
+    {
+        if orient == 0 {
+            w.scroll_pos_x
+        } else {
+            w.scroll_pos_y
+        }
+    } else {
+        0
+    };
+    Ok(Some(Value::Int(offset)))
 }
 
 #[intrinsic_method("sun/awt/windows/WScrollPanePeer.initIDs()V", Any)]
@@ -60,34 +71,49 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WScrollPanePeer.initIDs()V".to_string())
-            .into(),
-    )
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WScrollPanePeer.setInsets()V", Any)]
 pub fn set_insets<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WScrollPanePeer.setInsets()V".to_string())
-            .into(),
-    )
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    if !this.is_null()
+        && let Ok(obj) = this.as_object_ref()
+        && let Ok(insets) = obj.value("insets_")
+        && !insets.is_null()
+        && let Ok(mut iobj) = insets.as_object_mut()
+    {
+        let _ = iobj.set_value("top", Value::Int(0));
+        let _ = iobj.set_value("left", Value::Int(0));
+        let _ = iobj.set_value("bottom", Value::Int(0));
+        let _ = iobj.set_value("right", Value::Int(0));
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WScrollPanePeer.setScrollPosition(II)V", Any)]
 pub fn set_scroll_position<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _y = parameters.pop_int()?;
-    let _x = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WScrollPanePeer.setScrollPosition(II)V".to_string(),
-    )
-    .into())
+    let y = parameters.pop_int()?;
+    let x = parameters.pop_int()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            w.scroll_pos_x = x;
+            w.scroll_pos_y = y;
+        }
+        paint_widget(vm.as_ref(), hwnd);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WScrollPanePeer.setSpans(IIII)V", Any)]
@@ -99,10 +125,8 @@ pub fn set_spans<T: Thread + 'static>(
     let _child_width = parameters.pop_int()?;
     let _parent_height = parameters.pop_int()?;
     let _parent_width = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WScrollPanePeer.setSpans(IIII)V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -111,98 +135,45 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_get_hscrollbar_height() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_hscrollbar_height(thread, Parameters::default());
+    async fn test_wscrollpanepeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(init_ids(thread.clone(), Parameters::default())?, None);
         assert_eq!(
-            "sun/awt/windows/WScrollPanePeer._getHScrollbarHeight()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_vscrollbar_width() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_vscrollbar_width(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WScrollPanePeer._getVScrollbarWidth()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_create() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = create(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/awt/windows/WScrollPanePeer.create(Lsun/awt/windows/WComponentPeer;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_offset() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_offset(thread, Parameters::new(vec![Value::Int(0)]));
-        assert_eq!(
-            "sun/awt/windows/WScrollPanePeer.getOffset(I)I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WScrollPanePeer.initIDs()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_insets() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_insets(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WScrollPanePeer.setInsets()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_scroll_position() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result =
-            set_scroll_position(thread, Parameters::new(vec![Value::Int(0), Value::Int(0)]));
-        assert_eq!(
-            "sun/awt/windows/WScrollPanePeer.setScrollPosition(II)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_spans() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_spans(
-            thread,
-            Parameters::new(vec![
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
+            get_hscrollbar_height(thread.clone(), Parameters::default())?,
+            Some(Value::Int(17))
         );
         assert_eq!(
-            "sun/awt/windows/WScrollPanePeer.setSpans(IIII)V",
-            result.unwrap_err().to_string()
+            get_vscrollbar_width(thread.clone(), Parameters::default())?,
+            Some(Value::Int(17))
         );
+        assert_eq!(
+            create(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
+        );
+        assert_eq!(
+            get_offset(thread.clone(), Parameters::new(vec![Value::Int(0)]))?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(set_insets(thread.clone(), Parameters::default())?, None);
+        assert_eq!(
+            set_scroll_position(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(10), Value::Int(20)]),
+            )?,
+            None
+        );
+        assert_eq!(
+            set_spans(
+                thread,
+                Parameters::new(vec![
+                    Value::Int(100),
+                    Value::Int(100),
+                    Value::Int(200),
+                    Value::Int(200),
+                ]),
+            )?,
+            None
+        );
+        Ok(())
     }
 }

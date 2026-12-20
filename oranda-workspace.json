@@ -7,6 +7,10 @@
     "docs_path": "web/site-intro.md",
     "members": [
       {
+        "slug": "ristretto_appletviewer",
+        "path": "./ristretto_appletviewer"
+      },
+      {
         "slug": "ristretto_jar",
         "path": "./ristretto_jar"
       },
@@ -29,6 +33,10 @@
       {
         "slug": "ristretto_javap",
         "path": "./ristretto_javap"
+      },
+      {
+        "slug": "ristretto_javaws",
+        "path": "./ristretto_javaws"
       },
       {
         "slug": "ristretto_jdb",

@@ -1,0 +1,45 @@
+[package]
+authors.workspace = true
+categories.workspace = true
+description = "Cross-platform display, windowing, software compositor, and winit+wgpu backend for Ristretto AWT/Swing."
+edition.workspace = true
+keywords = ["java", "jvm", "awt", "swing", "gui"]
+license.workspace = true
+name = "ristretto_gui"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "ristretto_gui"
+path = "src/lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+ahash = { workspace = true }
+parking_lot = { workspace = true }
+portable-atomic = { workspace = true }
+ristretto_types = { path = "../ristretto_types", version = "0.37.0" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+arboard = { workspace = true, optional = true }
+open = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+rfd = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+
+[features]
+default = ["native"]
+native = [
+    "dep:arboard",
+    "dep:open",
+    "dep:pollster",
+    "dep:rfd",
+    "dep:wgpu",
+    "dep:winit",
+]

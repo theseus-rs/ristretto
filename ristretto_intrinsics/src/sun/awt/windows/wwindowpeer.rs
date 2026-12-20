@@ -1,45 +1,82 @@
+use crate::sun::awt::display_state::AwtDisplayState;
+use crate::sun::awt::windows::wcomponentpeer::reshape_peer_handle;
+use crate::sun::awt::windows::wobjectpeer::{
+    Win32AwtState, Win32WidgetKind, backend_window_for_hwnd, create_top_level_peer, peer_hwnd,
+};
 use ristretto_classfile::VersionSpecification::{Any, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_21};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
 use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, WindowKind, WindowState};
 use std::sync::Arc;
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer._setResizable(Z)V", Any)]
 pub fn set_resizable<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg0 = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer._setResizable(Z)V".to_string(),
-    )
-    .into())
+    let resizable = parameters.pop_bool()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.set_resizable(wid, resizable);
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer._setTitle(Ljava/lang/String;)V", Any)]
 pub fn set_title<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _arg0 = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer._setTitle(Ljava/lang/String;)V".to_string(),
-    )
-    .into())
+    let title_val = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let title = if title_val.is_null() {
+        String::new()
+    } else {
+        title_val.as_string()?
+    };
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref()) {
+            if let Some(rec) = state.windows.write().get_mut(&hwnd) {
+                rec.title.clone_from(&title);
+            }
+            if let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+                && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+            {
+                let _ = backend.set_title(wid, &title);
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer._toFront()V", Any)]
 pub fn to_front<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer._toFront()V".to_string())
-            .into(),
-    )
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.to_front(wid);
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -47,40 +84,75 @@ pub fn to_front<T: Thread + 'static>(
     Any
 )]
 pub fn create_awt_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _parent = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.createAwtWindow(Lsun/awt/windows/WComponentPeer;)V"
-            .to_string(),
-    )
-    .into())
+    let parent = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let _ = create_top_level_peer(
+        vm.as_ref(),
+        &this,
+        &parent,
+        Win32WidgetKind::Window,
+        WindowKind::Popup,
+        false,
+        false,
+    )?;
+    Ok(None)
 }
 
 #[intrinsic_method(
     "sun/awt/windows/WWindowPeer.getNativeWindowSize()Ljava/awt/Dimension;",
     GreaterThanOrEqual(JAVA_11)
 )]
-pub fn get_native_window_size<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn get_native_window_size<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.getNativeWindowSize()Ljava/awt/Dimension;".to_string(),
-    )
-    .into())
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let hwnd = peer_hwnd(&this);
+    let (w, h) = if hwnd != 0
+        && let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+        && let Some(geom) = state.window_geometry(vm.as_ref(), hwnd)
+    {
+        (geom.width.cast_signed(), geom.height.cast_signed())
+    } else {
+        (0, 0)
+    };
+    let dim = thread
+        .object("java/awt/Dimension", "II", &[Value::Int(w), Value::Int(h)])
+        .await?;
+    Ok(Some(dim))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.getScreenImOn()I", Any)]
 pub fn get_screen_im_on<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer.getScreenImOn()I".to_string())
-            .into(),
-    )
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    let hwnd = peer_hwnd(&this);
+    let mut screen_idx = 0i32;
+    if hwnd != 0
+        && let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+        && let Some((sx, sy, _, _)) = state.window_screen_bounds(hwnd)
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        for (i, s) in backend.screens().iter().enumerate() {
+            if sx >= s.x
+                && sy >= s.y
+                && sx < s.x.saturating_add(s.width.cast_signed())
+                && sy < s.y.saturating_add(s.height.cast_signed())
+            {
+                screen_idx = i32::try_from(i).unwrap_or(0);
+                break;
+            }
+        }
+    }
+    Ok(Some(Value::Int(screen_idx)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.getSysIconHeight()I", Any)]
@@ -88,10 +160,7 @@ pub fn get_sys_icon_height<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.getSysIconHeight()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(32)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.getSysIconWidth()I", Any)]
@@ -99,10 +168,7 @@ pub fn get_sys_icon_width<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.getSysIconWidth()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(32)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.getSysMinHeight()I", Any)]
@@ -110,10 +176,7 @@ pub fn get_sys_min_height<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.getSysMinHeight()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(39)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.getSysMinWidth()I", Any)]
@@ -121,10 +184,7 @@ pub fn get_sys_min_width<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.getSysMinWidth()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(136)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.getSysSmIconHeight()I", Any)]
@@ -132,10 +192,7 @@ pub fn get_sys_sm_icon_height<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.getSysSmIconHeight()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(16)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.getSysSmIconWidth()I", Any)]
@@ -143,10 +200,7 @@ pub fn get_sys_sm_icon_width<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.getSysSmIconWidth()I".to_string(),
-    )
-    .into())
+    Ok(Some(Value::Int(16)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.initIDs()V", Any)]
@@ -154,10 +208,7 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer.initIDs()V".to_string())
-            .into(),
-    )
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.modalDisable(Ljava/awt/Dialog;J)V", Any)]
@@ -167,10 +218,8 @@ pub fn modal_disable<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let _blocker_h_wnd = parameters.pop_long()?;
     let _blocker = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.modalDisable(Ljava/awt/Dialog;J)V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.modalEnable(Ljava/awt/Dialog;)V", Any)]
@@ -179,32 +228,40 @@ pub fn modal_enable<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _blocker = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.modalEnable(Ljava/awt/Dialog;)V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.nativeGrab()V", Any)]
 pub fn native_grab<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer.nativeGrab()V".to_string())
-            .into(),
-    )
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        let win_state = Win32AwtState::for_vm(vm.as_ref())?;
+        *win_state.grabbed_hwnd.write() = hwnd;
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.nativeUngrab()V", Any)]
 pub fn native_ungrab<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer.nativeUngrab()V".to_string())
-            .into(),
-    )
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    let vm = thread.vm()?;
+    if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref()) {
+        let mut g = win_state.grabbed_hwnd.write();
+        if *g == hwnd || hwnd == 0 {
+            *g = 0;
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method(
@@ -213,163 +270,334 @@ pub fn native_ungrab<T: Thread + 'static>(
 )]
 pub fn reposition_security_warning<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.repositionSecurityWarning()V".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.requestWindowFocus(Z)Z", Any)]
 pub fn request_window_focus<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let _is_mouse_event_cause = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.requestWindowFocus(Z)Z".to_string(),
-    )
-    .into())
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd == 0 {
+        return Ok(Some(Value::from(false)));
+    }
+    let vm = thread.vm()?;
+    let state = AwtDisplayState::for_vm(vm.as_ref())?;
+    let win_state = Win32AwtState::for_vm(vm.as_ref())?;
+    let focusable = win_state
+        .window_focusable
+        .read()
+        .get(&hwnd)
+        .copied()
+        .unwrap_or(true);
+    if !focusable {
+        return Ok(Some(Value::from(false)));
+    }
+    *win_state.focused_window_hwnd.write() = hwnd;
+    *win_state.focus_owner_hwnd.write() = hwnd;
+    *state.focused_native.write() = hwnd;
+    if let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let _ = backend.focus_window(wid);
+    }
+    Ok(Some(Value::from(true)))
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.reshapeFrame(IIII)V", Any)]
 pub fn reshape_frame<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _h = parameters.pop_int()?;
-    let _w = parameters.pop_int()?;
-    let _y = parameters.pop_int()?;
-    let _x = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.reshapeFrame(IIII)V".to_string(),
-    )
-    .into())
+    let h = parameters.pop_int()?;
+    let w = parameters.pop_int()?;
+    let y = parameters.pop_int()?;
+    let x = parameters.pop_int()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let vm = thread.vm()?;
+    reshape_peer_handle(vm.as_ref(), &this, x, y, w, h);
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.setAlwaysOnTopNative(Z)V", Any)]
 pub fn set_always_on_top_native<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _value = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.setAlwaysOnTopNative(Z)V".to_string(),
-    )
-    .into())
+    let value = parameters.pop_bool()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.set_always_on_top(wid, value);
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.setFocusableWindow(Z)V", Any)]
 pub fn set_focusable_window<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _is_focusable_window = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.setFocusableWindow(Z)V".to_string(),
-    )
-    .into())
+    let is_focusable = parameters.pop_bool()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        let win_state = Win32AwtState::for_vm(vm.as_ref())?;
+        win_state
+            .window_focusable
+            .write()
+            .insert(hwnd, is_focusable);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.setFullScreenExclusiveModeState(Z)V", Any)]
 pub fn set_full_screen_exclusive_mode_state<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _state = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.setFullScreenExclusiveModeState(Z)V".to_string(),
-    )
-    .into())
+    let fs_state = parameters.pop_bool()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        let win_state = Win32AwtState::for_vm(vm.as_ref())?;
+        win_state.window_fullscreen.write().insert(hwnd, fs_state);
+        if let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let target_state = if fs_state {
+                WindowState::Fullscreen
+            } else {
+                WindowState::Normal
+            };
+            let _ = backend.set_state(wid, target_state);
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.setIconImagesData([III[III)V", Any)]
 pub fn set_icon_images_data<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _smh = parameters.pop_int()?;
-    let _smw = parameters.pop_int()?;
-    let _small_icon_raster = parameters.pop_reference()?;
-    let _h = parameters.pop_int()?;
-    let _w = parameters.pop_int()?;
-    let _icon_raster = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.setIconImagesData([III[III)V".to_string(),
-    )
-    .into())
+    let smh = parameters.pop_int()?;
+    let smw = parameters.pop_int()?;
+    let small_icon_raster = parameters.pop()?;
+    let h = parameters.pop_int()?;
+    let w = parameters.pop_int()?;
+    let icon_raster = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+
+    let hwnd = peer_hwnd(&this);
+    if hwnd == 0 {
+        return Ok(None);
+    }
+    let (raster, rw, rh) = if !icon_raster.is_null() && w > 0 && h > 0 {
+        (icon_raster, w, h)
+    } else if !small_icon_raster.is_null() && smw > 0 && smh > 0 {
+        (small_icon_raster, smw, smh)
+    } else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+        && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let pixels = raster.as_int_vec_ref()?;
+        let uw = u32::try_from(rw).unwrap_or(0);
+        let uh = u32::try_from(rh).unwrap_or(0);
+        let mut rgba = Vec::with_capacity((uw as usize).saturating_mul(uh as usize) * 4);
+        for &argb_i in pixels
+            .iter()
+            .take((uw as usize).saturating_mul(uh as usize))
+        {
+            let argb = argb_i.cast_unsigned();
+            #[expect(clippy::cast_possible_truncation)]
+            {
+                rgba.push((argb >> 16) as u8);
+                rgba.push((argb >> 8) as u8);
+                rgba.push(argb as u8);
+                rgba.push((argb >> 24) as u8);
+            }
+        }
+        let _ = backend.set_icon(wid, uw, uh, &rgba);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.setMinSize(II)V", Any)]
 pub fn set_min_size<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _h = parameters.pop_int()?;
-    let _w = parameters.pop_int()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer.setMinSize(II)V".to_string())
-            .into(),
-    )
+    let h = parameters.pop_int()?;
+    let w = parameters.pop_int()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let uw = u32::try_from(w.max(0)).unwrap_or(0);
+        let uh = u32::try_from(h.max(0)).unwrap_or(0);
+        let vm = thread.vm()?;
+        let win_state = Win32AwtState::for_vm(vm.as_ref())?;
+        win_state.window_min_sizes.write().insert(hwnd, (uw, uh));
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let min = (uw > 0 || uh > 0).then_some((uw, uh));
+            let _ = backend.set_min_max_size(wid, min, None);
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.setOpacity(I)V", Any)]
 pub fn set_opacity<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _i_opacity = parameters.pop_int()?;
-    Err(
-        JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer.setOpacity(I)V".to_string())
-            .into(),
-    )
+    let i_opacity = parameters.pop_int()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let opacity = (f32::from(u8::try_from(i_opacity.clamp(0, 255)).unwrap_or(255))) / 255.0;
+        let vm = thread.vm()?;
+        let win_state = Win32AwtState::for_vm(vm.as_ref())?;
+        win_state.window_opacity.write().insert(hwnd, opacity);
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.set_opacity(wid, opacity);
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.setOpaqueImpl(Z)V", Any)]
 pub fn set_opaque_impl<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _is_opaque = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.setOpaqueImpl(Z)V".to_string(),
-    )
-    .into())
+    let is_opaque = parameters.pop_bool()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        let win_state = Win32AwtState::for_vm(vm.as_ref())?;
+        win_state.window_opaque.write().insert(hwnd, is_opaque);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.toBack()V", Any)]
 pub fn to_back<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError("sun/awt/windows/WWindowPeer.toBack()V".to_string()).into())
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+            && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+        {
+            let _ = backend.to_back(wid);
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.updateInsets(Ljava/awt/Insets;)V", Any)]
 pub fn update_insets<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _insets = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.updateInsets(Ljava/awt/Insets;)V".to_string(),
-    )
-    .into())
+    let insets = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    if !insets.is_null() {
+        let vm = thread.vm()?;
+        let hwnd = peer_hwnd(&this);
+        let (top, left, bottom, right) = if hwnd != 0
+            && let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(geom) = state.window_geometry(vm.as_ref(), hwnd)
+        {
+            (
+                geom.inset_top,
+                geom.inset_left,
+                geom.inset_bottom,
+                geom.inset_right,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let mut obj = insets.as_object_mut()?;
+        let _ = obj.set_value("top", Value::Int(top));
+        let _ = obj.set_value("left", Value::Int(left));
+        let _ = obj.set_value("bottom", Value::Int(bottom));
+        let _ = obj.set_value("right", Value::Int(right));
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WWindowPeer.updateWindowImpl([III)V", Any)]
 pub fn update_window_impl<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _height = parameters.pop_int()?;
-    let _width = parameters.pop_int()?;
-    let _data = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WWindowPeer.updateWindowImpl([III)V".to_string(),
-    )
-    .into())
+    let height = parameters.pop_int()?;
+    let width = parameters.pop_int()?;
+    let data = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+
+    let hwnd = peer_hwnd(&this);
+    if hwnd == 0 || data.is_null() || width <= 0 || height <= 0 {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+        && let Some(wid) = backend_window_for_hwnd(&state, hwnd)
+        && let Some(backend) = AwtDisplayState::backend(vm.as_ref())
+    {
+        let src = data.as_int_vec_ref()?;
+        let sw = usize::try_from(width).unwrap_or(0);
+        let sh = usize::try_from(height).unwrap_or(0);
+        backend.with_surface_mut(wid, &mut |dst, bw, bh| {
+            let cw = sw.min(bw as usize);
+            let ch = sh.min(bh as usize);
+            for row in 0..ch {
+                for col in 0..cw {
+                    if let (Some(&px), Some(slot)) = (
+                        src.get(row * sw + col),
+                        dst.get_mut(row * (bw as usize) + col),
+                    ) {
+                        *slot = px.cast_unsigned();
+                    }
+                }
+            }
+        });
+        backend.mark_dirty(wid, None);
+        backend.flush(Some(wid));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -378,356 +606,144 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_set_resizable() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_resizable(thread, Parameters::new(vec![Value::from(false)]));
+    async fn test_wwindowpeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(init_ids(thread.clone(), Parameters::default())?, None);
         assert_eq!(
-            "sun/awt/windows/WWindowPeer._setResizable(Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_title() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_title(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer._setTitle(Ljava/lang/String;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_to_front() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = to_front(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer._toFront()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_create_awt_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = create_awt_window(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.createAwtWindow(Lsun/awt/windows/WComponentPeer;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_native_window_size() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_native_window_size(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getNativeWindowSize()Ljava/awt/Dimension;",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_screen_im_on() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_screen_im_on(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getScreenImOn()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_sys_icon_height() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_sys_icon_height(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getSysIconHeight()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_sys_icon_width() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_sys_icon_width(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getSysIconWidth()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_sys_min_height() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_sys_min_height(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getSysMinHeight()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_sys_min_width() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_sys_min_width(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getSysMinWidth()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_sys_sm_icon_height() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_sys_sm_icon_height(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getSysSmIconHeight()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_sys_sm_icon_width() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_sys_sm_icon_width(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.getSysSmIconWidth()I",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.initIDs()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_modal_disable() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = modal_disable(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Long(0)]),
+            set_resizable(thread.clone(), Parameters::new(vec![Value::from(true)]))?,
+            None
         );
         assert_eq!(
-            "sun/awt/windows/WWindowPeer.modalDisable(Ljava/awt/Dialog;J)V",
-            result.unwrap_err().to_string()
+            set_title(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_modal_enable() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = modal_enable(thread, Parameters::new(vec![Value::Object(None)]));
+        assert_eq!(to_front(thread.clone(), Parameters::default())?, None);
+        assert_eq!(to_back(thread.clone(), Parameters::default())?, None);
         assert_eq!(
-            "sun/awt/windows/WWindowPeer.modalEnable(Ljava/awt/Dialog;)V",
-            result.unwrap_err().to_string()
+            create_awt_window(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_native_grab() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_grab(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.nativeGrab()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_native_ungrab() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = native_ungrab(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.nativeUngrab()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_reposition_security_warning() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = reposition_security_warning(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.repositionSecurityWarning()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_request_window_focus() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = request_window_focus(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.requestWindowFocus(Z)Z",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_reshape_frame() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = reshape_frame(
-            thread,
-            Parameters::new(vec![
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
+        assert!(
+            get_native_window_size(thread.clone(), Parameters::default())
+                .await?
+                .is_some()
         );
         assert_eq!(
-            "sun/awt/windows/WWindowPeer.reshapeFrame(IIII)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_always_on_top_native() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_always_on_top_native(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.setAlwaysOnTopNative(Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_focusable_window() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_focusable_window(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.setFocusableWindow(Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_full_screen_exclusive_mode_state() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result =
-            set_full_screen_exclusive_mode_state(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.setFullScreenExclusiveModeState(Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_icon_images_data() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_icon_images_data(
-            thread,
-            Parameters::new(vec![
-                Value::Object(None),
-                Value::Int(0),
-                Value::Int(0),
-                Value::Object(None),
-                Value::Int(0),
-                Value::Int(0),
-            ]),
+            get_screen_im_on(thread.clone(), Parameters::default())?,
+            Some(Value::Int(0))
         );
         assert_eq!(
-            "sun/awt/windows/WWindowPeer.setIconImagesData([III[III)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_min_size() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_min_size(thread, Parameters::new(vec![Value::Int(0), Value::Int(0)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.setMinSize(II)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_opacity() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_opacity(thread, Parameters::new(vec![Value::Int(0)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.setOpacity(I)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_opaque_impl() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_opaque_impl(thread, Parameters::new(vec![Value::from(false)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.setOpaqueImpl(Z)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_to_back() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = to_back(thread, Parameters::default());
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.toBack()V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_update_insets() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = update_insets(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/awt/windows/WWindowPeer.updateInsets(Ljava/awt/Insets;)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_update_window_impl() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = update_window_impl(
-            thread,
-            Parameters::new(vec![Value::Object(None), Value::Int(0), Value::Int(0)]),
+            get_sys_icon_height(thread.clone(), Parameters::default())?,
+            Some(Value::Int(32))
         );
         assert_eq!(
-            "sun/awt/windows/WWindowPeer.updateWindowImpl([III)V",
-            result.unwrap_err().to_string()
+            get_sys_icon_width(thread.clone(), Parameters::default())?,
+            Some(Value::Int(32))
         );
+        assert_eq!(
+            get_sys_min_height(thread.clone(), Parameters::default())?,
+            Some(Value::Int(39))
+        );
+        assert_eq!(
+            get_sys_min_width(thread.clone(), Parameters::default())?,
+            Some(Value::Int(136))
+        );
+        assert_eq!(
+            get_sys_sm_icon_height(thread.clone(), Parameters::default())?,
+            Some(Value::Int(16))
+        );
+        assert_eq!(
+            get_sys_sm_icon_width(thread.clone(), Parameters::default())?,
+            Some(Value::Int(16))
+        );
+        assert_eq!(
+            modal_disable(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), Value::Long(0)]),
+            )?,
+            None
+        );
+        assert_eq!(
+            modal_enable(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
+        );
+        assert_eq!(native_grab(thread.clone(), Parameters::default())?, None);
+        assert_eq!(native_ungrab(thread.clone(), Parameters::default())?, None);
+        assert_eq!(
+            reposition_security_warning(thread.clone(), Parameters::default())?,
+            None
+        );
+        assert_eq!(
+            request_window_focus(thread.clone(), Parameters::new(vec![Value::from(false)]))?,
+            Some(Value::from(false))
+        );
+        assert_eq!(
+            reshape_frame(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(200),
+                    Value::Int(150),
+                ]),
+            )?,
+            None
+        );
+        assert_eq!(
+            set_always_on_top_native(thread.clone(), Parameters::new(vec![Value::from(true)]))?,
+            None
+        );
+        assert_eq!(
+            set_focusable_window(thread.clone(), Parameters::new(vec![Value::from(true)]))?,
+            None
+        );
+        assert_eq!(
+            set_full_screen_exclusive_mode_state(
+                thread.clone(),
+                Parameters::new(vec![Value::from(false)]),
+            )?,
+            None
+        );
+        assert_eq!(
+            set_icon_images_data(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            None
+        );
+        assert_eq!(
+            set_min_size(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(100), Value::Int(100)]),
+            )?,
+            None
+        );
+        assert_eq!(
+            set_opacity(thread.clone(), Parameters::new(vec![Value::Int(255)]))?,
+            None
+        );
+        assert_eq!(
+            set_opaque_impl(thread.clone(), Parameters::new(vec![Value::from(true)]))?,
+            None
+        );
+        assert_eq!(
+            update_insets(thread.clone(), Parameters::new(vec![Value::Object(None)]))?,
+            None
+        );
+        assert_eq!(
+            update_window_impl(
+                thread,
+                Parameters::new(vec![Value::Object(None), Value::Int(0), Value::Int(0)]),
+            )?,
+            None
+        );
+        Ok(())
     }
 }

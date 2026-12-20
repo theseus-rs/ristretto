@@ -53,6 +53,8 @@ pub(crate) struct AudioStreamHandle {
     pub is_running: Arc<AtomicBool>,
     pub buffer_size_bytes: usize,
     pub close_signal: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
+    pub device_available: bool,
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
     pub audio_context: Option<WasmValue<web_sys::AudioContext>>,
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]

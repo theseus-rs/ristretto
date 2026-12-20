@@ -67,6 +67,8 @@ pub async fn fork_and_exec<T: Thread + 'static>(
 
         // Extract the program/file name from the byte array
         let program = extract_null_terminated_string(file_ref.as_ref());
+        let vm = thread.vm()?;
+        crate::sandbox::check_exec(vm.as_ref(), &program)?;
 
         // Extract arguments from the arg block (arg_count null-terminated entries, preserving empty args)
         let args = extract_arg_block(arg_block_ref.as_ref(), arg_count);
@@ -451,6 +453,8 @@ pub async fn create<T: Thread + 'static>(
 
     // Parse the command line to extract program and arguments
     let (program, raw_args) = parse_windows_command_line(&cmdstr);
+    let vm = thread.vm()?;
+    crate::sandbox::check_exec(vm.as_ref(), &program)?;
 
     let mut command = std::process::Command::new(&program);
     if !raw_args.is_empty() {

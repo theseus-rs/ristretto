@@ -43,6 +43,10 @@ use tokio::time::{Instant, timeout_at};
 const STACK_OVERFLOW_RESERVE_SLOTS: usize = 1_024;
 
 /// Number of bytecodes to dispatch before yielding to the Tokio runtime.
+#[cfg(target_family = "wasm")]
+const INSTRUCTION_YIELD_COUNT: u32 = 16_384;
+/// Number of bytecodes to dispatch before yielding to the Tokio runtime.
+#[cfg(not(target_family = "wasm"))]
 const INSTRUCTION_YIELD_COUNT: u32 = 4096;
 
 /// Account locally while synchronous dispatch owns execution. Commit before any suspension,
@@ -134,7 +138,13 @@ impl MonitorGuard {
     fn release(&mut self) -> Result<()> {
         if let Some(mut held) = self.0.take() {
             held.released = true;
-            held.monitor.release(held.thread_id)?;
+            if let Value::Object(Some(obj)) = &held.object {
+                held.monitor.release_and_try_deflate(held.thread_id, || {
+                    obj.try_deflate_monitor_sync();
+                })?;
+            } else {
+                held.monitor.release(held.thread_id)?;
+            }
         }
         Ok(())
     }
@@ -143,7 +153,13 @@ impl MonitorGuard {
 impl Drop for MethodMonitor {
     fn drop(&mut self) {
         if !self.released {
-            let _ = self.monitor.release(self.thread_id);
+            if let Value::Object(Some(obj)) = &self.object {
+                let _ = self.monitor.release_and_try_deflate(self.thread_id, || {
+                    obj.try_deflate_monitor_sync();
+                });
+            } else {
+                let _ = self.monitor.release(self.thread_id);
+            }
         }
     }
 }

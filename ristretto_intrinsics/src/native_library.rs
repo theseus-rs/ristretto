@@ -881,11 +881,14 @@ pub fn is_intrinsic_native_library(path: &str) -> bool {
             | "net"
             | "nio"
             | "osx"
+            | "osxapp"
             | "osxkrb5"
             | "osxsecurity"
+            | "osxui"
             | "prefs"
             | "rmi"
             | "sctp"
+            | "splashscreen"
             | "sunec"
             | "sunmscapi"
             | "unpack"
@@ -1108,16 +1111,22 @@ mod tests {
             "nio.dll",
             "osx",
             "libosx.dylib",
+            "osxapp",
+            "libosxapp.dylib",
             "osxkrb5",
             "libosxkrb5.dylib",
             "osxsecurity",
             "libosxsecurity.dylib",
+            "osxui",
+            "libosxui.dylib",
             "libprefs.so",
             "rmi",
             "librmi.so",
             "librmi.dylib",
             "rmi.dll",
             "libsctp.so",
+            "splashscreen",
+            "libsplashscreen.dylib",
             "sunmscapi",
             "sunmscapi.dll",
             "unpack",

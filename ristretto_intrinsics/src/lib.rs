@@ -53,8 +53,12 @@ pub(crate) mod management;
 /// Dynamic native-library support shared with the VM.
 pub mod native_library;
 mod net_helpers;
+/// Methods from Ristretto clean-room bridge packages (Applets & JNLP)
+pub mod org;
 /// Methods for handling Java properties
 pub mod properties;
+/// VM-level sandbox enforcement helpers for Applets and JNLP
+pub(crate) mod sandbox;
 /// Methods from Sun packages
 pub mod sun;
 

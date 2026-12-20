@@ -1,55 +1,90 @@
+use crate::sun::awt::display_state::AwtDisplayState;
+use crate::sun::awt::windows::wobjectpeer::{Win32AwtState, paint_widget, peer_hwnd};
 use ristretto_classfile::JAVA_21;
 use ristretto_classfile::VersionSpecification::{Any, LessThanOrEqual};
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{JavaObject, Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method("sun/awt/windows/WTextComponentPeer.enableEditing(Z)V", Any)]
 pub fn enable_editing<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _on = parameters.pop_bool()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextComponentPeer.enableEditing(Z)V".to_string(),
-    )
-    .into())
+    let on = parameters.pop_bool()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            w.editable = on;
+        }
+        paint_widget(vm.as_ref(), hwnd);
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WTextComponentPeer.getSelectionEnd()I", Any)]
 pub fn get_selection_end<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextComponentPeer.getSelectionEnd()I".to_string(),
-    )
-    .into())
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    let vm = thread.vm()?;
+    let end = if hwnd != 0
+        && let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+        && let Some(w) = win_state.widgets.read().get(&hwnd)
+    {
+        w.sel_end
+    } else {
+        0
+    };
+    Ok(Some(Value::Int(end)))
 }
 
 #[intrinsic_method("sun/awt/windows/WTextComponentPeer.getSelectionStart()I", Any)]
 pub fn get_selection_start<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextComponentPeer.getSelectionStart()I".to_string(),
-    )
-    .into())
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    let vm = thread.vm()?;
+    let start = if hwnd != 0
+        && let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+        && let Some(w) = win_state.widgets.read().get(&hwnd)
+    {
+        w.sel_start
+    } else {
+        0
+    };
+    Ok(Some(Value::Int(start)))
 }
 
 #[intrinsic_method("sun/awt/windows/WTextComponentPeer.getText()Ljava/lang/String;", Any)]
-pub fn get_text<T: Thread + 'static>(
-    _thread: Arc<T>,
-    _parameters: Parameters,
+pub async fn get_text<T: Thread + 'static>(
+    thread: Arc<T>,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextComponentPeer.getText()Ljava/lang/String;".to_string(),
-    )
-    .into())
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    let text = {
+        let vm = thread.vm()?;
+        if hwnd != 0
+            && let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.read().get(&hwnd)
+        {
+            w.label.clone()
+        } else {
+            String::new()
+        }
+    };
+    let s = text.to_object(&thread).await?;
+    Ok(Some(s))
 }
 
 #[intrinsic_method(
@@ -60,35 +95,64 @@ pub fn init_ids<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextComponentPeer.initIDs()V".to_string(),
-    )
-    .into())
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WTextComponentPeer.select(II)V", Any)]
 pub fn select<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _end = parameters.pop_int()?;
-    let _start = parameters.pop_int()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextComponentPeer.select(II)V".to_string(),
-    )
-    .into())
+    let end = parameters.pop_int()?;
+    let start = parameters.pop_int()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            let max_len = i32::try_from(w.label.chars().count()).unwrap_or(0);
+            let s = start.clamp(0, max_len);
+            let e = end.clamp(s, max_len);
+            w.sel_start = s;
+            w.sel_end = e;
+        }
+    }
+    Ok(None)
 }
 
 #[intrinsic_method("sun/awt/windows/WTextComponentPeer.setText(Ljava/lang/String;)V", Any)]
 pub fn set_text<T: Thread + 'static>(
-    _thread: Arc<T>,
+    thread: Arc<T>,
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    let _text = parameters.pop_reference()?;
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun/awt/windows/WTextComponentPeer.setText(Ljava/lang/String;)V".to_string(),
-    )
-    .into())
+    let text_val = parameters.pop()?;
+    let this = parameters.pop().ok().unwrap_or_else(Value::null);
+    let text = if text_val.is_null() {
+        String::new()
+    } else {
+        text_val.as_string()?
+    };
+    let hwnd = peer_hwnd(&this);
+    if hwnd != 0 {
+        let vm = thread.vm()?;
+        if let Some(state) = AwtDisplayState::try_for_vm(vm.as_ref())
+            && let Some(rec) = state.windows.write().get_mut(&hwnd)
+        {
+            rec.widget_label.clone_from(&text);
+        }
+        if let Some(win_state) = Win32AwtState::try_for_vm(vm.as_ref())
+            && let Some(w) = win_state.widgets.write().get_mut(&hwnd)
+        {
+            let len = i32::try_from(text.chars().count()).unwrap_or(0);
+            w.label = text;
+            w.sel_start = w.sel_start.min(len);
+            w.sel_end = w.sel_end.min(len);
+        }
+        paint_widget(vm.as_ref(), hwnd);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -97,78 +161,37 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn test_enable_editing() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = enable_editing(thread, Parameters::new(vec![Value::from(false)]));
+    async fn test_wtextcomponentpeer_methods() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        assert_eq!(init_ids(thread.clone(), Parameters::default())?, None);
         assert_eq!(
-            "sun/awt/windows/WTextComponentPeer.enableEditing(Z)V",
-            result.unwrap_err().to_string()
+            enable_editing(thread.clone(), Parameters::new(vec![Value::from(true)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_selection_end() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_selection_end(thread, Parameters::default());
         assert_eq!(
-            "sun/awt/windows/WTextComponentPeer.getSelectionEnd()I",
-            result.unwrap_err().to_string()
+            get_selection_start(thread.clone(), Parameters::default())?,
+            Some(Value::Int(0))
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_selection_start() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_selection_start(thread, Parameters::default());
         assert_eq!(
-            "sun/awt/windows/WTextComponentPeer.getSelectionStart()I",
-            result.unwrap_err().to_string()
+            get_selection_end(thread.clone(), Parameters::default())?,
+            Some(Value::Int(0))
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_get_text() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = get_text(thread, Parameters::default());
+        assert!(
+            get_text(thread.clone(), Parameters::default())
+                .await?
+                .is_some()
+        );
         assert_eq!(
-            "sun/awt/windows/WTextComponentPeer.getText()Ljava/lang/String;",
-            result.unwrap_err().to_string()
+            select(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(0), Value::Int(0)]),
+            )?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_init_ids() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = init_ids(thread, Parameters::default());
         assert_eq!(
-            "sun/awt/windows/WTextComponentPeer.initIDs()V",
-            result.unwrap_err().to_string()
+            set_text(thread, Parameters::new(vec![Value::Object(None)]))?,
+            None
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_select() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = select(thread, Parameters::new(vec![Value::Int(0), Value::Int(0)]));
-        assert_eq!(
-            "sun/awt/windows/WTextComponentPeer.select(II)V",
-            result.unwrap_err().to_string()
-        );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[tokio::test]
-    async fn test_set_text() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = set_text(thread, Parameters::new(vec![Value::Object(None)]));
-        assert_eq!(
-            "sun/awt/windows/WTextComponentPeer.setText(Ljava/lang/String;)V",
-            result.unwrap_err().to_string()
-        );
+        Ok(())
     }
 }

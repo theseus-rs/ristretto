@@ -124,6 +124,49 @@ pub async fn length_0<T: Thread + 'static>(
     Ok(Some(Value::Long(length)))
 }
 
+#[cfg(target_os = "wasi")]
+fn open_file_for_mode(
+    resolved_path: &std::path::Path,
+    mode: FileModeFlags,
+) -> std::io::Result<std::fs::File> {
+    match mode {
+        FileModeFlags::READ_ONLY => OpenOptions::new()
+            .read(true)
+            .write(false)
+            .create(false)
+            .open(resolved_path),
+        _ => OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(resolved_path),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn open_file_for_mode(
+    resolved_path: &std::path::Path,
+    mode: FileModeFlags,
+) -> std::io::Result<tokio::fs::File> {
+    let mut options = OpenOptions::new();
+    match mode {
+        FileModeFlags::READ_ONLY => {
+            options.read(true).write(false).create(false);
+        }
+        _ => {
+            options.create(true).truncate(false).read(true).write(true);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // RandomAccessFile shares reads and writes, but deliberately denies deletion.
+        // FILE_SHARE_READ | FILE_SHARE_WRITE
+        options.share_mode(RANDOM_ACCESS_SHARE_MODE);
+    }
+    options.open(resolved_path).await
+}
+
 #[intrinsic_method("java/io/RandomAccessFile.open0(Ljava/lang/String;I)V", Any)]
 pub async fn open_0<T: Thread + 'static>(
     thread: Arc<T>,
@@ -157,44 +200,16 @@ pub async fn open_0<T: Thread + 'static>(
     #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     {
         let resolved_path = resolve_path(&thread, &path)?;
-        let file_result;
-
+        let vm_check = thread.vm()?;
+        if mode == FileModeFlags::READ_ONLY {
+            crate::sandbox::check_file_read(vm_check.as_ref(), &resolved_path)?;
+        } else {
+            crate::sandbox::check_file_write(vm_check.as_ref(), &resolved_path)?;
+        }
         #[cfg(target_os = "wasi")]
-        {
-            file_result = match mode {
-                FileModeFlags::READ_ONLY => OpenOptions::new()
-                    .read(true)
-                    .write(false)
-                    .create(false)
-                    .open(&resolved_path),
-                _ => OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(&resolved_path),
-            };
-        }
-
+        let file_result = open_file_for_mode(&resolved_path, mode);
         #[cfg(not(target_family = "wasm"))]
-        {
-            let mut options = OpenOptions::new();
-            match mode {
-                FileModeFlags::READ_ONLY => {
-                    options.read(true).write(false).create(false);
-                }
-                _ => {
-                    options.create(true).truncate(false).read(true).write(true);
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                // RandomAccessFile shares reads and writes, but deliberately denies deletion.
-                // FILE_SHARE_READ | FILE_SHARE_WRITE
-                options.share_mode(RANDOM_ACCESS_SHARE_MODE);
-            }
-            file_result = options.open(&resolved_path).await;
-        }
+        let file_result = open_file_for_mode(&resolved_path, mode).await;
 
         match file_result {
             Ok(file) => {

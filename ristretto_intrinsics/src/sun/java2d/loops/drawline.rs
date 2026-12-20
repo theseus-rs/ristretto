@@ -3,7 +3,7 @@ use crate::sun::java2d::software::{Sg2dDrawContext, SurfaceDesc};
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::{Parameters, Result, Thread};
+use ristretto_types::{Parameters, Rect, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method(
@@ -34,7 +34,23 @@ pub fn draw_line<T: Thread + 'static>(
         return Ok(None);
     }
 
-    dst_desc.with_writer(|writer| {
+    let dst_w = i32::try_from(dst_desc.width).unwrap_or(i32::MAX);
+    let dst_h = i32::try_from(dst_desc.height).unwrap_or(i32::MAX);
+    let bx0 = x1.min(x2).max(0).max(ctx.clip.lox);
+    let by0 = y1.min(y2).max(0).max(ctx.clip.loy);
+    let bx1 = x1.max(x2).saturating_add(1).min(dst_w).min(ctx.clip.hix);
+    let by1 = y1.max(y2).saturating_add(1).min(dst_h).min(ctx.clip.hiy);
+    if bx0 >= bx1 || by0 >= by1 {
+        return Ok(None);
+    }
+    let dirty = Rect::new(
+        bx0,
+        by0,
+        (bx1 - bx0).cast_unsigned(),
+        (by1 - by0).cast_unsigned(),
+    );
+
+    dst_desc.with_writer_dirty(Some(dirty), |writer| {
         if y1 == y2 {
             let lx = x1.min(x2);
             let w = x1.max(x2).saturating_sub(lx).saturating_add(1);

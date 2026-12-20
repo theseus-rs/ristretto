@@ -43,12 +43,35 @@ pub fn draw_polygons<T: Thread + 'static>(
         return Ok(None);
     }
 
-    let xs: Vec<i32> = x_points_val.as_int_vec_ref()?.to_vec();
-    let ys: Vec<i32> = y_points_val.as_int_vec_ref()?.to_vec();
-    let ns: Vec<i32> = n_points_val.as_int_vec_ref()?.to_vec();
+    let xs = x_points_val.as_int_vec_ref()?;
+    let ys = y_points_val.as_int_vec_ref()?;
+    let ns = n_points_val.as_int_vec_ref()?;
     let poly_count = usize::try_from(num_polys).unwrap_or(0).min(ns.len());
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let mut scan_off = 0usize;
+    let total_pts = xs.len().min(ys.len());
+    for &raw_n in ns.iter().take(poly_count) {
+        let n = usize::try_from(raw_n.max(0)).unwrap_or(0);
+        if n > 0 && scan_off + n <= total_pts {
+            for idx in scan_off..scan_off + n {
+                let px = xs.get(idx).copied().unwrap_or(0).saturating_add(trans_x);
+                let py = ys.get(idx).copied().unwrap_or(0).saturating_add(trans_y);
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px.saturating_add(1));
+                max_y = max_y.max(py.saturating_add(1));
+            }
+        }
+        scan_off = scan_off.saturating_add(n);
+    }
+    let Some((_, dirty)) =
+        ctx.clip
+            .clipped_bounds(min_x, min_y, max_x, max_y, dst_desc.width, dst_desc.height)
+    else {
+        return Ok(None);
+    };
 
-    dst_desc.with_writer(|writer| {
+    dst_desc.with_writer_dirty(Some(dirty), |writer| {
         let mut offset = 0usize;
         for &raw_n in ns.iter().take(poly_count) {
             let n = usize::try_from(raw_n.max(0)).unwrap_or(0);

@@ -13,14 +13,19 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
+ristretto_appletviewer = { path = "../../ristretto_appletviewer", default-features = false, features = ["gui", "audio"] }
 ristretto_classfile = { path = "../../ristretto_classfile" }
+ristretto_classloader = { path = "../../ristretto_classloader", default-features = false }
 ristretto_compiler = { path = "../../ristretto_compiler" }
+ristretto_gui = { path = "../../ristretto_gui" }
 ristretto_jar = { path = "../../ristretto_jar", default-features = false }
 ristretto_javac = { path = "../../ristretto_javac", default-features = false, features = ["openjdk"] }
 ristretto_javap = { path = "../../ristretto_javap" }
+ristretto_javaws = { path = "../../ristretto_javaws", default-features = false, features = ["gui", "audio"] }
 ristretto_jdeps = { path = "../../ristretto_jdeps", default-features = false }
 ristretto_lsp = { path = "../../ristretto_lsp", default-features = false }
-ristretto_vm = { path = "../../ristretto_vm", default-features = false }
+ristretto_types = { path = "../../ristretto_types" }
+ristretto_vm = { path = "../../ristretto_vm", default-features = false, features = ["gui", "audio"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true }
@@ -30,5 +35,4 @@ wit-bindgen = { version = "0.57.1", default-features = false, features = ["macro
 
 [dev-dependencies]
 ristretto_test_util = { path = "../../ristretto_test_util" }
-ristretto_classloader = { path = "../../ristretto_classloader" }
 tempfile = { workspace = true }

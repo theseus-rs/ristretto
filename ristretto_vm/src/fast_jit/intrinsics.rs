@@ -16,6 +16,11 @@ pub(crate) struct SyncIntrinsicDesc {
     pub(crate) intrinsic: IntrinsicMethod,
     pub(crate) arg_kinds: Box<[FastValueKind]>,
     pub(crate) ret_type: Option<FieldType>,
+    /// True only for intrinsics that may observe or mutate JVM monitor ownership (e.g.
+    /// `Object.notify*`, `Thread.holdsLock`, `Unsafe.monitor*`, management thread locks).
+    /// Pure intrinsics such as `System.nanoTime` or `System.arraycopy` do not need to inflate
+    /// active per-thread thin locks.
+    pub(crate) may_touch_monitors: bool,
 }
 
 /// Packs up to 8 raw Fast-JIT arguments into zero-refcount [`BorrowedValue`] cells.
@@ -111,10 +116,10 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             // SAFETY: `desc_ptr` points to an `Arc<SyncIntrinsicDesc>` pinned by the trampoline's `FastIcTable`.
             let desc = unsafe { &*desc_ptr.cast::<SyncIntrinsicDesc>() };
 
-            // Inflate any active thin lock on this thread before running an arbitrary sync
-            // intrinsic (e.g. `Object.notify`, `Object.notifyAll`, `Thread.holdsLock`) so monitor
-            // registry queries observe consistent ownership. Single non-taken branch when unlocked.
-            if jit_ctx.thin_lock_obj != 0 {
+            // Inflate active thin locks only for intrinsics that may query or mutate monitor
+            // ownership (`Object.notify*`, `Thread.holdsLock`, `Unsafe.monitor*`, etc.); pure
+            // intrinsics like `System.nanoTime` or `System.arraycopy` leave thin locks intact.
+            if desc.may_touch_monitors && jit_ctx.thin_lock_obj != 0 {
                 inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
             }
 

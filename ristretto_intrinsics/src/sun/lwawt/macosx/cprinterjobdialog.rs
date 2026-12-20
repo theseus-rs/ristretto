@@ -1,20 +1,16 @@
 use ristretto_classfile::VersionSpecification::Any;
 use ristretto_classloader::Value;
 use ristretto_macros::intrinsic_method;
-use ristretto_types::JavaError;
-use ristretto_types::Thread;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Parameters, Result, Thread};
 use std::sync::Arc;
 
 #[intrinsic_method("sun/lwawt/macosx/CPrinterJobDialog.showDialog()Z", Any)]
 pub fn show_dialog<T: Thread + 'static>(
     _thread: Arc<T>,
-    _parameters: Parameters,
+    mut parameters: Parameters,
 ) -> Result<Option<Value>> {
-    Err(JavaError::UnsatisfiedLinkError(
-        "sun.lwawt.macosx.CPrinterJobDialog.showDialog()Z".to_string(),
-    )
-    .into())
+    let _this = parameters.pop().ok();
+    Ok(Some(Value::from(false)))
 }
 
 #[cfg(test)]
@@ -22,12 +18,12 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_show_dialog() {
-        let (_vm, thread) = crate::test::thread().await.expect("thread");
-        let result = show_dialog(thread, Parameters::default());
+    async fn test_show_dialog() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
         assert_eq!(
-            "sun.lwawt.macosx.CPrinterJobDialog.showDialog()Z",
-            result.unwrap_err().to_string()
+            show_dialog(thread, Parameters::default())?,
+            Some(Value::from(false))
         );
+        Ok(())
     }
 }

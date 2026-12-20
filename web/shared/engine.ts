@@ -131,10 +131,20 @@ preview3Filesystem.types.Descriptor.prototype.readViaStream = function (offset) 
 
 type ComponentSetup = {
   args: string[];
+  env?: Record<string, string>;
   includeLanguages: boolean;
   onStdout: (bytes: Uint8Array) => void;
   onStderr: (bytes: Uint8Array) => void;
 };
+
+/** Generate CSPRNG bytes for in-memory `/dev/urandom` and `/dev/random` WASI device files. */
+function randomDeviceBytes(size: number): Uint8Array<ArrayBuffer> {
+  const buf = new Uint8Array(size);
+  for (let offset = 0; offset < size; offset += 65536) {
+    crypto.getRandomValues(buf.subarray(offset, Math.min(size, offset + 65536)));
+  }
+  return buf;
+}
 
 /**
  * Mount the in-memory WASI filesystem and instantiate the shared playground component with
@@ -144,9 +154,29 @@ async function instantiatePlaygroundComponent(assets: Assets, setup: ComponentSe
   const files = new Map(assets);
   const jdk = files.get('jdk.zip');
   if (!jdk) throw new Error('Missing runtime archive: jdk.zip');
+  const fonts = files.get('fonts.zip');
   const root: Tree = {
     dir: {
+      dev: {
+        dir: {
+          urandom: { source: randomDeviceBytes(65536) },
+          random: { source: randomDeviceBytes(65536) },
+        },
+      },
       jdk: mergeArchives([jdk]),
+      ...(fonts
+        ? {
+            usr: {
+              dir: {
+                share: {
+                  dir: {
+                    fonts: mergeArchives([fonts]),
+                  },
+                },
+              },
+            },
+          }
+        : {}),
       ...(setup.includeLanguages ? { languages: extractLanguageTree(assets) } : {}),
       workspace: { dir: {} },
       tmp: { dir: {} },
@@ -160,7 +190,7 @@ async function instantiatePlaygroundComponent(assets: Assets, setup: ComponentSe
     throw 'invalid';
   };
   preview3Cli._setCwd('/workspace');
-  preview3Cli._setEnv({});
+  preview3Cli._setEnv(setup.env ?? {});
   preview3Cli._setArgs(setup.args);
   preview3Cli._setStdin({
     blockingRead() {
@@ -199,7 +229,16 @@ async function instantiatePlaygroundComponent(assets: Assets, setup: ComponentSe
     },
     'wasi:clocks/system-clock': preview3Clocks.systemClock,
     'wasi:clocks/types': preview3Clocks.types,
-    'wasi:filesystem/preopens': preview3Filesystem.preopens,
+    'wasi:filesystem/preopens': {
+      getDirectories() {
+        return filesystem.preopens
+          .getDirectories()
+          .map(([descriptor, path]) => [
+            preview3Filesystem.types.Descriptor._wrap(descriptor as never),
+            path,
+          ]);
+      },
+    },
     'wasi:filesystem/types': preview3Filesystem.types,
     'wasi:http/client': {
       send(req: unknown) {
@@ -230,11 +269,14 @@ async function instantiatePlaygroundComponent(assets: Assets, setup: ComponentSe
     ...preview3Base,
     ...preview3Versioned,
   } as unknown as ImportObject;
-  return instantiate(async (name) => {
-    const bytes = files.get(name);
-    if (!bytes) throw new Error(`Missing runtime module: ${name}`);
-    return WebAssembly.compile(bytes);
-  }, imports);
+  return {
+    root,
+    component: await instantiate(async (name) => {
+      const bytes = files.get(name);
+      if (!bytes) throw new Error(`Missing runtime module: ${name}`);
+      return WebAssembly.compile(bytes);
+    }, imports),
+  };
 }
 
 /** Instantiate once per worker. Repeated calls retain JShell's VM and in-memory files. */
@@ -274,7 +316,7 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
   };
   const decoder = new EventDecoder(send);
   const stderr = new TextDecoder();
-  const component = await instantiatePlaygroundComponent(assets, {
+  const { component } = await instantiatePlaygroundComponent(assets, {
     args: ['ristretto_playground'],
     includeLanguages: true,
     onStdout: (bytes) => {
@@ -410,7 +452,7 @@ export async function createEngine(assets: Assets, emit: (event: Event) => void)
  * worker. Mounts only `/jdk`, `/workspace`, and `/tmp` with zero JVM execution overhead.
  */
 export async function createLspEngine(assets: Assets) {
-  const component = await instantiatePlaygroundComponent(assets, {
+  const { component } = await instantiatePlaygroundComponent(assets, {
     args: ['ristretto_lsp'],
     includeLanguages: false,
     onStdout: () => {},
@@ -424,6 +466,54 @@ export async function createLspEngine(assets: Assets) {
     },
     async send(jsonRpc: string) {
       return await component.lspMessage(jsonRpc);
+    },
+  };
+}
+
+/**
+ * Instantiate the playground WASI component for an interactive AWT / Swing / Applet / JNLP
+ * desktop session inside a dedicated worker (no 30-second timeout).
+ */
+export async function createDesktopEngine(
+  assets: Assets,
+  onConsole?: (stream: 'stdout' | 'stderr', text: string) => void,
+) {
+  const stdoutDec = new TextDecoder();
+  const stderrDec = new TextDecoder();
+  const { component, root } = await instantiatePlaygroundComponent(assets, {
+    args: ['ristretto_desktop'],
+    env: { DISPLAY: ':0' },
+    includeLanguages: false,
+    onStdout: (bytes) => onConsole?.('stdout', stdoutDec.decode(bytes, { stream: true })),
+    onStderr: (bytes) => onConsole?.('stderr', stderrDec.decode(bytes, { stream: true })),
+  });
+
+  return {
+    async stageFile(path: string, data: Uint8Array) {
+      const err = await component.guiStageFile(path, data);
+      if (err) throw new Error(err);
+    },
+    async start(requestJson: string) {
+      const err = await component.guiStart(requestJson);
+      if (err) throw new Error(err);
+    },
+    async poll() {
+      return await component.guiPoll();
+    },
+    async pushEvent(eventJson: string) {
+      await component.guiPushEvent(eventJson);
+    },
+    async takeFrames() {
+      return await component.guiTakeFrames();
+    },
+    async takeAudio() {
+      return await component.guiTakeAudio();
+    },
+    async stop() {
+      await component.guiStop();
+      if (root.dir?.workspace) {
+        root.dir.workspace.dir = {};
+      }
     },
   };
 }
