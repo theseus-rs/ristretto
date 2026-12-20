@@ -5,10 +5,12 @@
 
 use super::{MainModule, ModuleExport, ModuleOpens, ModulePatch, ModuleRead};
 use crate::cds::ShareMode;
+use crate::intrinsic_methods::CustomIntrinsic;
 use ahash::{AHashMap, AHashSet};
 pub use ristretto_classfile::VerifyMode;
 use ristretto_classloader::{ClassPath, ClassPathEntry};
 use ristretto_gc::GarbageCollector;
+use ristretto_types::ResourceEntry;
 pub use ristretto_types::{
     AssertionConfiguration, DisplayBackend, JavaAgent, JdwpOptions, JdwpTransport, JvmtiAgentKind,
     JvmtiAgentSpec, NativeAgent, SandboxPolicy,
@@ -65,6 +67,9 @@ pub struct Configuration {
     pub(super) add_exports: Vec<ModuleExport>,
     pub(super) add_opens: Vec<ModuleOpens>,
     pub(super) patch_modules: Vec<ModulePatch>,
+    // Custom runtime-registered intrinsics and pre-registered typed resources
+    pub(super) custom_intrinsics: AHashMap<String, CustomIntrinsic>,
+    pub(super) resources: Vec<ResourceEntry>,
     // I/O streams
     pub(super) stdin: Arc<Mutex<dyn Read + Send + Sync>>,
     pub(super) stdout: Arc<Mutex<dyn Write + Send + Sync>>,
@@ -462,6 +467,18 @@ impl Configuration {
         &self.patch_modules
     }
 
+    /// Returns the custom runtime-registered intrinsic methods configured for this VM.
+    #[must_use]
+    pub fn custom_intrinsics(&self) -> &AHashMap<String, CustomIntrinsic> {
+        &self.custom_intrinsics
+    }
+
+    /// Transfers the pre-registered resources to the VM during bootstrap.
+    #[must_use]
+    pub(crate) fn take_resources(&mut self) -> Vec<ResourceEntry> {
+        std::mem::take(&mut self.resources)
+    }
+
     /// Returns `true` if standard input was redirected from the default host stream.
     #[must_use]
     pub fn is_stdin_redirected(&self) -> bool {
@@ -538,6 +555,8 @@ impl Debug for Configuration {
             .field("add_exports", &self.add_exports)
             .field("add_opens", &self.add_opens)
             .field("patch_modules", &self.patch_modules)
+            .field("custom_intrinsics", &self.custom_intrinsics)
+            .field("resources", &self.resources)
             .finish()
     }
 }

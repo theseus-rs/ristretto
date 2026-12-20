@@ -1,8 +1,15 @@
+use crate::Error::{ConfigurationError, InternalError};
+use crate::JavaError::LinkageError;
 use crate::Result;
+use crate::intrinsic_methods::custom::{
+    AsyncCustomHandler, BoundIntrinsic, CustomIntrinsic, CustomIntrinsicKind, SyncCustomHandler,
+    validate_custom_intrinsic_signature,
+};
 use crate::intrinsic_methods::intrinsics::static_registry;
 use crate::thread::Thread;
+use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::Version;
-use tracing::error;
+use ristretto_classloader::{Class, Method};
 
 /// Synchronous intrinsic specialized for this VM.
 pub type SyncIntrinsicMethod = ristretto_types::SyncIntrinsicMethod<Thread>;
@@ -14,9 +21,9 @@ pub type IntrinsicMethod = ristretto_types::IntrinsicMethod<Thread>;
 /// Registry for mapping Java intrinsic methods to their Rust implementations.
 ///
 /// The `MethodRegistry` maintains a mapping between Java native methods and their
-/// corresponding Rust implementations (intrinsic methods). It's a core component
-/// of the JVM implementation that handles the execution of native code when
-/// Java code calls a native method.
+/// corresponding Rust implementations (intrinsic methods). It combines the compile-time
+/// built-in registry for the VM's Java release with any custom native intrinsics registered
+/// through [`ConfigurationBuilder`](crate::ConfigurationBuilder).
 ///
 /// # Java Version Support
 ///
@@ -36,6 +43,9 @@ pub type IntrinsicMethod = ristretto_types::IntrinsicMethod<Thread>;
 #[derive(Debug)]
 pub struct MethodRegistry {
     registry: ristretto_types::StaticIntrinsicRegistry<Thread>,
+    custom_entries: Box<[CustomIntrinsic]>,
+    custom_by_signature: AHashMap<String, u32>,
+    custom_classes: AHashSet<String>,
 }
 
 impl MethodRegistry {
@@ -46,10 +56,62 @@ impl MethodRegistry {
     pub fn new(version: &Version) -> Result<Self> {
         Ok(Self {
             registry: static_registry(*version),
+            custom_entries: Box::default(),
+            custom_by_signature: AHashMap::default(),
+            custom_classes: AHashSet::default(),
         })
     }
 
-    /// Returns the number of registered intrinsic methods for this release.
+    /// Select the compile-time static registry for a supported Java release family and attach
+    /// validated custom native intrinsics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigurationError`] if any custom intrinsic signature is invalid, targets
+    /// `<init>` or `<clinit>`, collides with an existing built-in intrinsic active in `version`,
+    /// or exceeds the maximum supported number of custom intrinsics.
+    pub fn with_custom_intrinsics(
+        version: &Version,
+        custom_intrinsics: &AHashMap<String, CustomIntrinsic>,
+    ) -> Result<Self> {
+        let registry = static_registry(*version);
+        if custom_intrinsics.is_empty() {
+            return Ok(Self {
+                registry,
+                custom_entries: Box::default(),
+                custom_by_signature: AHashMap::default(),
+                custom_classes: AHashSet::default(),
+            });
+        }
+
+        let mut custom_entries = Vec::with_capacity(custom_intrinsics.len());
+        let mut custom_by_signature = AHashMap::with_capacity(custom_intrinsics.len());
+        let mut custom_classes = AHashSet::with_capacity(custom_intrinsics.len());
+
+        for (signature, handler) in custom_intrinsics {
+            let (class_name, _, _) = validate_custom_intrinsic_signature(signature)?;
+            if registry.get(signature.as_str()).is_some() {
+                return Err(ConfigurationError(format!(
+                    "Cannot reimplement existing intrinsic method '{signature}'"
+                )));
+            }
+            let index = u32::try_from(custom_entries.len()).map_err(|_| {
+                ConfigurationError("Too many custom intrinsics registered".to_string())
+            })?;
+            custom_entries.push(handler.clone());
+            custom_by_signature.insert(signature.clone(), index);
+            custom_classes.insert(class_name.to_string());
+        }
+
+        Ok(Self {
+            registry,
+            custom_entries: custom_entries.into_boxed_slice(),
+            custom_by_signature,
+            custom_classes,
+        })
+    }
+
+    /// Returns the number of registered built-in intrinsic methods for this release.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
@@ -63,22 +125,23 @@ impl MethodRegistry {
         ristretto_intrinsics::signatures_for_os(version, os)
     }
 
-    /// Looks up a intrinsic method implementation by its fully qualified signature.
-    ///
-    /// This method attempts to find an intrinsic method implementation by its Java class name,
-    /// method name, and method descriptor. If found, it returns a reference to the
-    /// `IntrinsicMethod` function; otherwise, it returns `None`.
-    #[must_use]
-    pub fn method(
-        &self,
+    /// Formats `{class_name}.{method_name}{method_descriptor}` on the stack when possible
+    /// (<= 256 bytes) and passes the resulting signature slice to `lookup`.
+    #[inline]
+    fn with_signature<T>(
         class_name: &str,
         method_name: &str,
         method_descriptor: &str,
-    ) -> Option<&IntrinsicMethod> {
-        // Try to use a stack buffer to avoid heap allocation for typical method signatures
-        // Most Java method signatures are under 256 bytes
+        lookup: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<T> {
+        // Try to use a stack buffer to avoid heap allocation for typical method signatures.
+        // Most Java method signatures are under 256 bytes.
         const STACK_BUFFER_SIZE: usize = 256;
-        let total_len = class_name.len() + 1 + method_name.len() + method_descriptor.len();
+        let total_len = class_name
+            .len()
+            .checked_add(1)?
+            .checked_add(method_name.len())?
+            .checked_add(method_descriptor.len())?;
 
         if total_len <= STACK_BUFFER_SIZE {
             // Fast path: use stack buffer for small signatures
@@ -106,30 +169,203 @@ impl MethodRegistry {
                 .copy_from_slice(method_descriptor.as_bytes());
             pos = descriptor_end;
 
-            let Some(signature_bytes) = buffer.get(..pos) else {
-                error!(
-                    "Failed to construct method signature for {class_name}.{method_name}{method_descriptor}"
-                );
-                return None;
-            };
-            let Ok(method_signature) = std::str::from_utf8(signature_bytes) else {
-                error!(
-                    "Failed to construct method signature for {class_name}.{method_name}{method_descriptor}"
-                );
-                return None;
-            };
-            self.registry.get(method_signature)
+            let signature_bytes = buffer.get(..pos)?;
+            let method_signature = std::str::from_utf8(signature_bytes).ok()?;
+            lookup(method_signature)
         } else {
             // Slow path: fall back to heap allocation for unusually long signatures
-            let mut method_signature = String::with_capacity(
-                class_name.len() + 1 + method_name.len() + method_descriptor.len(),
-            );
+            let mut method_signature = String::with_capacity(total_len);
             method_signature.push_str(class_name);
             method_signature.push('.');
             method_signature.push_str(method_name);
             method_signature.push_str(method_descriptor);
-            self.registry.get(method_signature.as_str())
+            lookup(method_signature.as_str())
         }
+    }
+
+    /// Looks up a built-in intrinsic method implementation by its fully qualified signature.
+    ///
+    /// This method attempts to find a built-in intrinsic method implementation by its Java class
+    /// name, method name, and method descriptor. If found, it returns a reference to the
+    /// `IntrinsicMethod` function; otherwise, it returns `None`.
+    #[must_use]
+    pub fn method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        method_descriptor: &str,
+    ) -> Option<&IntrinsicMethod> {
+        Self::with_signature(class_name, method_name, method_descriptor, |sig| {
+            self.registry.get(sig)
+        })
+    }
+
+    /// Looks up a custom runtime-registered intrinsic implementation by its fully qualified
+    /// signature.
+    #[must_use]
+    pub fn custom_method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        method_descriptor: &str,
+    ) -> Option<&CustomIntrinsic> {
+        let index = self.custom_index(class_name, method_name, method_descriptor)?;
+        self.custom_entries.get(index as usize)
+    }
+
+    /// Returns `true` if any custom runtime-registered intrinsics are present in this registry.
+    #[must_use]
+    pub fn has_custom_methods(&self) -> bool {
+        !self.custom_entries.is_empty()
+    }
+
+    /// Looks up the index of a custom intrinsic without allocating on typical signatures.
+    #[inline]
+    fn custom_index(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        method_descriptor: &str,
+    ) -> Option<u32> {
+        if self.custom_entries.is_empty() {
+            return None;
+        }
+        Self::with_signature(class_name, method_name, method_descriptor, |sig| {
+            self.custom_by_signature.get(sig).copied()
+        })
+    }
+
+    /// Converts a validated custom intrinsic index into a [`BoundIntrinsic`].
+    #[inline]
+    fn custom_bound(&self, index: u32) -> Option<BoundIntrinsic> {
+        let entry = self.custom_entries.get(index as usize)?;
+        Some(match entry.kind() {
+            CustomIntrinsicKind::Sync(_) => BoundIntrinsic::CustomSync(index),
+            CustomIntrinsicKind::Async(_) => BoundIntrinsic::CustomAsync(index),
+        })
+    }
+
+    /// Resolves the synchronous custom intrinsic handler for a bound index.
+    #[inline]
+    pub(crate) fn resolve_custom_sync(&self, index: u32) -> Result<SyncCustomHandler> {
+        match self
+            .custom_entries
+            .get(index as usize)
+            .map(CustomIntrinsic::kind)
+        {
+            Some(CustomIntrinsicKind::Sync(handler)) => Ok(handler.clone()),
+            _ => Err(InternalError(format!(
+                "Missing sync custom intrinsic handler for index {index}"
+            ))),
+        }
+    }
+
+    /// Resolves the asynchronous custom intrinsic handler for a bound index.
+    #[inline]
+    pub(crate) fn resolve_custom_async(&self, index: u32) -> Result<AsyncCustomHandler> {
+        match self
+            .custom_entries
+            .get(index as usize)
+            .map(CustomIntrinsic::kind)
+        {
+            Some(CustomIntrinsicKind::Async(handler)) => Ok(handler.clone()),
+            _ => Err(InternalError(format!(
+                "Missing async custom intrinsic handler for index {index}"
+            ))),
+        }
+    }
+
+    /// Validates that no non-native method declared by `class` conflicts with a registered custom
+    /// intrinsic.
+    ///
+    /// Fast-paths with a single empty/set check so classes without custom intrinsics pay
+    /// negligible cost.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkageError`] if any non-native method declared by `class` matches a custom
+    /// intrinsic signature.
+    pub(crate) fn validate_class(&self, class: &Class) -> Result<()> {
+        if self.custom_classes.is_empty() || !self.custom_classes.contains(class.name()) {
+            return Ok(());
+        }
+        let class_name = class.name();
+        for method in class.methods() {
+            if !method.is_native()
+                && self
+                    .custom_index(class_name, method.name(), method.descriptor())
+                    .is_some()
+            {
+                return Err(LinkageError(format!(
+                    "Cannot bind custom intrinsic to non-native method '{class_name}.{}{}'",
+                    method.name(),
+                    method.descriptor()
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves a built-in or custom intrinsic for the given declared `(class_name, method)`.
+    ///
+    /// Built-in intrinsics are checked first; custom intrinsics are only permitted to bind to
+    /// `native` methods.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LinkageError`] if a registered custom intrinsic matches a non-native method.
+    pub(crate) fn bind(&self, class_name: &str, method: &Method) -> Result<Option<BoundIntrinsic>> {
+        if let Some(&builtin) = self.method(class_name, method.name(), method.descriptor()) {
+            return Ok(Some(BoundIntrinsic::Builtin(builtin)));
+        }
+        let Some(index) = self.custom_index(class_name, method.name(), method.descriptor()) else {
+            return Ok(None);
+        };
+        if !method.is_native() {
+            return Err(LinkageError(format!(
+                "Cannot bind custom intrinsic to non-native method '{class_name}.{}{}'",
+                method.name(),
+                method.descriptor()
+            ))
+            .into());
+        }
+        Ok(self.custom_bound(index))
+    }
+
+    /// Resolves a built-in or custom intrinsic for a method already verified by the caller to be
+    /// `native` (used for JVMTI/Instrumentation native method prefix stripping).
+    #[must_use]
+    pub(crate) fn bind_native_by_name(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        method_descriptor: &str,
+    ) -> Option<BoundIntrinsic> {
+        if let Some(&builtin) = self.method(class_name, method_name, method_descriptor) {
+            return Some(BoundIntrinsic::Builtin(builtin));
+        }
+        let index = self.custom_index(class_name, method_name, method_descriptor)?;
+        self.custom_bound(index)
+    }
+
+    /// Returns `true` if either a built-in or custom intrinsic exists for this signature.
+    ///
+    /// Used by fast-path eligibility checks (interpreter push and JIT inliner) to ensure methods
+    /// matching any registry entry route through full resolution and binding checks.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_any_entry(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        method_descriptor: &str,
+    ) -> bool {
+        self.method(class_name, method_name, method_descriptor)
+            .is_some()
+            || self
+                .custom_index(class_name, method_name, method_descriptor)
+                .is_some()
     }
 }
 
@@ -183,6 +419,167 @@ mod tests {
         let method_registry = MethodRegistry::new(&JAVA_21).expect("valid registry");
         let result = method_registry.method("foo", "hashCode", "()I");
         assert!(result.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_custom_intrinsic_rejects_builtin_collisions() {
+        for (version, signature) in [
+            (JAVA_21, "java/lang/Object.hashCode()I"),
+            (JAVA_21, "java/lang/System.currentTimeMillis()J"),
+            (JAVA_25, "java/lang/Class.getModifiers()I"),
+        ] {
+            let mut custom = AHashMap::default();
+            custom.insert(
+                signature.to_string(),
+                CustomIntrinsic::sync(|_, _| Ok(None)),
+            );
+            let err = MethodRegistry::with_custom_intrinsics(&version, &custom)
+                .expect_err(&format!("collision with '{signature}' must error"));
+            assert!(matches!(err, ConfigurationError(_)));
+            assert!(err.to_string().contains("existing intrinsic method"));
+        }
+    }
+
+    #[test]
+    fn test_custom_intrinsic_validates_native_modifier() -> Result<()> {
+        use ristretto_classfile::{ClassFile, ConstantPool, MethodAccessFlags};
+
+        let mut custom = AHashMap::default();
+        custom.insert(
+            "dev/example/Guard.nativeOp()V".to_string(),
+            CustomIntrinsic::sync(|_, _| Ok(None)),
+        );
+        custom.insert(
+            "dev/example/Guard.javaOp()V".to_string(),
+            CustomIntrinsic::sync(|_, _| Ok(None)),
+        );
+        let registry = MethodRegistry::with_custom_intrinsics(&JAVA_21, &custom)?;
+        assert!(registry.has_custom_methods());
+        assert!(
+            registry
+                .custom_method("dev/example/Guard", "nativeOp", "()V")
+                .is_some()
+        );
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("dev/example/Guard")?;
+        let native_name = cp.add_utf8("nativeOp")?;
+        let java_name = cp.add_utf8("javaOp")?;
+        let desc = cp.add_utf8("()V")?;
+        let class_file = ClassFile {
+            constant_pool: cp,
+            this_class,
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC
+                        | MethodAccessFlags::STATIC
+                        | MethodAccessFlags::NATIVE,
+                    name_index: native_name,
+                    descriptor_index: desc,
+                    ..Default::default()
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: java_name,
+                    descriptor_index: desc,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let class = Class::from(None, class_file)?;
+        let native_method = class.try_get_method("nativeOp", "()V")?;
+        let java_method = class.try_get_method("javaOp", "()V")?;
+
+        assert!(matches!(
+            registry.bind(class.name(), &native_method)?,
+            Some(BoundIntrinsic::CustomSync(_))
+        ));
+        let bind_err = registry
+            .bind(class.name(), &java_method)
+            .expect_err("binding custom intrinsic to non-native method must error");
+        assert!(matches!(bind_err, crate::Error::JavaError(LinkageError(_))));
+
+        let class_err = registry
+            .validate_class(&class)
+            .expect_err("validating class with conflicting non-native method must error");
+        assert!(matches!(
+            class_err,
+            crate::Error::JavaError(LinkageError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_custom_intrinsic_registry_helpers_and_long_signatures() -> Result<()> {
+        let long_pkg = "a".repeat(260);
+        let long_class = format!("{long_pkg}/LongClass");
+        let long_sig = format!("{long_class}.op()V");
+
+        let mut custom = AHashMap::default();
+        custom.insert(
+            "dev/example/Ops.syncOp()V".to_string(),
+            CustomIntrinsic::sync(|_, _| Ok(None)),
+        );
+        custom.insert(
+            "dev/example/Ops.asyncOp()V".to_string(),
+            CustomIntrinsic::from_async(|_, _| async { Ok(None) }),
+        );
+        custom.insert(long_sig, CustomIntrinsic::sync(|_, _| Ok(None)));
+
+        let empty_registry =
+            MethodRegistry::with_custom_intrinsics(&JAVA_21, &AHashMap::default())?;
+        assert!(!empty_registry.has_custom_methods());
+        assert!(
+            empty_registry
+                .custom_method("dev/example/Ops", "syncOp", "()V")
+                .is_none()
+        );
+        assert!(
+            empty_registry
+                .bind_native_by_name("dev/example/Ops", "syncOp", "()V")
+                .is_none()
+        );
+
+        let registry = MethodRegistry::with_custom_intrinsics(&JAVA_21, &custom)?;
+        assert!(registry.has_custom_methods());
+        assert!(registry.custom_method(&long_class, "op", "()V").is_some());
+        assert!(registry.method(&long_class, "op", "()V").is_none());
+        assert!(registry.has_any_entry("java/lang/Object", "hashCode", "()I"));
+        assert!(registry.has_any_entry(&long_class, "op", "()V"));
+        assert!(!registry.has_any_entry("dev/example/Ops", "missing", "()V"));
+
+        assert!(matches!(
+            registry.bind_native_by_name("java/lang/Object", "hashCode", "()I"),
+            Some(BoundIntrinsic::Builtin(_))
+        ));
+        let sync_id = registry
+            .custom_index("dev/example/Ops", "syncOp", "()V")
+            .expect("syncOp index");
+        let async_id = registry
+            .custom_index("dev/example/Ops", "asyncOp", "()V")
+            .expect("asyncOp index");
+        assert!(matches!(
+            registry.bind_native_by_name("dev/example/Ops", "syncOp", "()V"),
+            Some(BoundIntrinsic::CustomSync(id)) if id == sync_id
+        ));
+        assert!(matches!(
+            registry.bind_native_by_name("dev/example/Ops", "asyncOp", "()V"),
+            Some(BoundIntrinsic::CustomAsync(id)) if id == async_id
+        ));
+        assert!(
+            registry
+                .bind_native_by_name("dev/example/Ops", "missing", "()V")
+                .is_none()
+        );
+
+        assert!(registry.resolve_custom_sync(sync_id).is_ok());
+        assert!(registry.resolve_custom_async(async_id).is_ok());
+        assert!(registry.resolve_custom_sync(async_id).is_err());
+        assert!(registry.resolve_custom_async(sync_id).is_err());
+        assert!(registry.resolve_custom_sync(u32::MAX).is_err());
+        assert!(registry.resolve_custom_async(u32::MAX).is_err());
         Ok(())
     }
 

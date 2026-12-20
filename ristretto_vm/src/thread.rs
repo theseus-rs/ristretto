@@ -604,15 +604,11 @@ impl JavaStack {
         {
             return true;
         }
-        if vm
-            .method_registry()
-            .method(
-                call.class.name(),
-                call.method.name(),
-                call.method.descriptor(),
-            )
-            .is_some()
-        {
+        if vm.method_registry().has_any_entry(
+            call.class.name(),
+            call.method.name(),
+            call.method.descriptor(),
+        ) {
             return false;
         }
         *slot = Some(InterpretedTarget {

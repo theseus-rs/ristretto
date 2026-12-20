@@ -38,7 +38,7 @@ pub(crate) enum IntrinsicBinding {
     #[default]
     Unresolved,
     /// Cached implementation or a cached miss for the actual target.
-    Resolved(Option<crate::intrinsic_methods::IntrinsicMethod>),
+    Resolved(Option<crate::intrinsic_methods::BoundIntrinsic>),
 }
 
 impl std::fmt::Debug for IntrinsicBinding {
@@ -46,18 +46,7 @@ impl std::fmt::Debug for IntrinsicBinding {
         match self {
             Self::Unresolved => f.write_str("Unresolved"),
             Self::Resolved(None) => f.write_str("Resolved(None)"),
-            Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::Sync(_))) => {
-                f.write_str("Resolved(Some(Sync(..)))")
-            }
-            Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::SyncFast {
-                ..
-            })) => f.write_str("Resolved(Some(SyncFast(..)))"),
-            Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::AsyncFast {
-                ..
-            })) => f.write_str("Resolved(Some(AsyncFast(..)))"),
-            Self::Resolved(Some(crate::intrinsic_methods::IntrinsicMethod::Async(_))) => {
-                f.write_str("Resolved(Some(Async(..)))")
-            }
+            Self::Resolved(Some(bound)) => write!(f, "Resolved(Some({bound:?}))"),
         }
     }
 }

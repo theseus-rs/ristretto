@@ -15,7 +15,7 @@ use crate::JavaError::{
 };
 use crate::flat_fast;
 use crate::instruction::{athrow, goto_w, jsr, jsr_w, ldc, ldc_w, ldc2_w, ret_w};
-use crate::intrinsic_methods::{IntrinsicMethod, SyncIntrinsicMethod};
+use crate::intrinsic_methods::{BoundIntrinsic, IntrinsicMethod, SyncIntrinsicMethod};
 use crate::local_variables::FrameValue;
 use crate::method_ref_cache::{InvokeKind, ReceiverTarget, ResolvedMethodRef, SpecialTarget};
 use crate::thread::{ClassRefBundle, InstructionBudget, JavaStack};
@@ -524,7 +524,7 @@ fn build_non_inline_resolved_call(
     allow_inline_intrinsics: bool,
 ) -> OpsExit {
     if allow_inline_intrinsics
-        && let Some(IntrinsicMethod::Sync(func)) = resolution.intrinsic
+        && let Some(BoundIntrinsic::Builtin(IntrinsicMethod::Sync(func))) = resolution.intrinsic
         && !resolution.method.is_scoped_memory_access()
         && !resolution
             .method
@@ -557,7 +557,7 @@ fn build_non_inline_special_call(
     allow_inline_intrinsics: bool,
 ) -> OpsExit {
     if allow_inline_intrinsics
-        && let Some(IntrinsicMethod::Sync(func)) = target.intrinsic
+        && let Some(BoundIntrinsic::Builtin(IntrinsicMethod::Sync(func))) = target.intrinsic
         && !target.method.is_scoped_memory_access()
         && !target
             .method
@@ -590,7 +590,7 @@ fn build_non_inline_receiver_call(
     allow_inline_intrinsics: bool,
 ) -> OpsExit {
     if allow_inline_intrinsics
-        && let Some(IntrinsicMethod::Sync(func)) = target.intrinsic
+        && let Some(BoundIntrinsic::Builtin(IntrinsicMethod::Sync(func))) = target.intrinsic
         && !target.method.is_scoped_memory_access()
         && !target
             .method

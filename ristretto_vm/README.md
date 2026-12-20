@@ -26,7 +26,9 @@ through the Ristretto classloader.
 - Fast-path Cranelift Just-In-Time (JIT) compilation for `x86_64`, `aarch64`, and `riscv64`
   architectures with inline TLAB allocation, write barriers, inline caches, and bounded callee
   inlining.
-- WebAssembly (WASM) compilation support for single-threaded edge and browser deployments.
+- WebAssembly compilation for WASI Preview 3 (`wasm32-wasip3`) and bare WebAssembly
+  (`wasm32-unknown-unknown`). The Wasmtime JIT tests and browser playground share the
+  [JIT compiler interface](wit/jit.wit).
 
 ## Examples
 
@@ -51,6 +53,60 @@ async fn main() -> ristretto_vm::Result<()> {
 ```
 
 For Java source compilation (file-oriented and in-memory), see [`ristretto_javac`](../ristretto_javac).
+
+### Custom Native Intrinsics
+
+Embedders can bind Java `native` methods directly to synchronous or asynchronous Rust functions and
+closures at VM configuration time—without writing JNI shared libraries (including on WebAssembly):
+
+```rust,no_run
+use ristretto_vm::{ClassPath, ConfigurationBuilder, JavaObject, Parameters, Result, Thread, VM, Value};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+async fn format_async(thread: Arc<Thread>, mut params: Parameters) -> Result<Option<Value>> {
+    let id = params.pop_int()?;
+    let text = format!("id={id}").to_object(&thread).await?;
+    Ok(Some(text))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let counter = Arc::new(AtomicI32::new(0));
+    let configuration = ConfigurationBuilder::new()
+        .class_path(ClassPath::from(&["/path/to/classes"]))
+        .main_class("dev.example.App")
+        .add_sync_intrinsic("dev/example/NativeBridge.nextId()I", move |_thread, _params| {
+            let next = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Some(Value::Int(next)))
+        })
+        .add_async_intrinsic(
+            "dev/example/NativeBridge.format(I)Ljava/lang/String;",
+            format_async,
+        )
+        .build()?;
+
+    let vm = VM::new(configuration).await?;
+    let _ = vm.invoke_main(&[] as &[&str]).await?;
+    Ok(())
+}
+```
+
+Custom intrinsics can also access shared typed per-VM host state registered via
+`ConfigurationBuilder::add_resource(...)` and retrieved via `vm.resource_manager().get::<T>()`.
+
+Validation rules:
+- Signatures use JVM internal notation (`"pkg/Class.methodName(Args)Ret"`). Malformed signatures,
+  `<init>`/`<clinit>`, and duplicate custom registrations fail in `ConfigurationBuilder::build()`
+  with `Error::ConfigurationError`.
+- Reimplementing an existing built-in intrinsic active in the VM's Java release fails in
+  `VM::new()` with `Error::ConfigurationError`.
+- Custom intrinsics cannot override non-native Java methods; attempting to link or dispatch a
+  non-native method matching a custom intrinsic fails with `JavaError::LinkageError`.
+- Handlers must return `None` for `void` and `Some(value)` matching the declared return type
+  otherwise. Use `Some(Value::null())` for a null reference. A mismatch raises `InternalError`.
+
+See [`examples/custom_intrinsics`](../examples/custom_intrinsics) for a complete runnable example.
 
 ## Feature flags
 

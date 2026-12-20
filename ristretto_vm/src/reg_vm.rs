@@ -15,7 +15,7 @@ pub(crate) mod lower;
 use crate::VM;
 use crate::field_ref_cache::FieldRefEntry;
 use crate::flat_fast::AllocRefEntry;
-use crate::intrinsic_methods::IntrinsicMethod;
+use crate::intrinsic_methods::BoundIntrinsic;
 use crate::local_variables::FrameValue;
 use crate::method_ref_cache::MethodRefEntry;
 use crate::reference_cache::ClassReferences;
@@ -46,7 +46,7 @@ pub(crate) struct RegCallIcTarget {
     pub(crate) receiver_class_ptr: usize,
     pub(crate) target_class: Arc<Class>,
     pub(crate) target_method: Arc<Method>,
-    pub(crate) intrinsic: Option<IntrinsicMethod>,
+    pub(crate) intrinsic: Option<BoundIntrinsic>,
     /// Pre-lowered callee when the target is an ordinary Java method eligible for in-loop push.
     pub(crate) callee: Option<Arc<CachedRegMethod>>,
 }

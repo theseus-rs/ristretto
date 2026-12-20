@@ -72,7 +72,10 @@ impl VM {
                     Self::create_class_loader(&mut configuration, &bootstrap_class_loader).await?;
                 startup_trace!("[vm] system class loader");
 
-                let method_registry = Arc::new(MethodRegistry::new(&java_class_file_version)?);
+                let method_registry = Arc::new(MethodRegistry::with_custom_intrinsics(
+                    &java_class_file_version,
+                    configuration.custom_intrinsics(),
+                )?);
                 startup_trace!("[vm] method registry");
 
                 let metrics = Arc::new(ristretto_types::VmMetrics::new());
@@ -122,6 +125,10 @@ impl VM {
                     }
                 }));
 
+                let resource_manager = ResourceManager::new();
+                for entry in configuration.take_resources() {
+                    resource_manager.insert_entry(entry);
+                }
                 let allow_foreign_host_access = configuration.allows_foreign_host_memory();
                 let explicit_headless = configuration
                     .system_properties()
@@ -183,7 +190,7 @@ impl VM {
                     native_memory: NativeMemory::with_foreign_host_access(
                         allow_foreign_host_access,
                     ),
-                    resource_manager: ResourceManager::new(),
+                    resource_manager,
                     display_backend,
                     sandbox_policy,
                     metrics,

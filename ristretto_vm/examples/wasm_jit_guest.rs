@@ -1,35 +1,27 @@
-//! WASI preview1 guest harness executing `ristretto_vm` with the live Cranelift-to-WebAssembly JIT
+//! WASI Preview 3 command component executing `ristretto_vm` with the live Cranelift-to-WebAssembly JIT
 //! backend inside a `wasmtime` embedder.
 //!
-//! Built for `wasm32-wasip1` with exported growable `__indirect_function_table`:
+//! Built for `wasm32-wasip3` with exported growable `__indirect_function_table`:
 //! ```text
 //! RUSTFLAGS="-C link-arg=-zstack-size=8388608 -C link-arg=--export-table -C link-arg=--growable-table" \
-//!   cargo build --release --target wasm32-wasip1 -p ristretto_vm \
+//!   cargo build --release --target wasm32-wasip3 -p ristretto_vm \
 //!     --no-default-features --features gui --example wasm_jit_guest
 //! ```
 
 #![cfg_attr(
-    all(target_os = "wasi", target_env = "p1"),
-    expect(
-        unsafe_code,
-        reason = "Wasmtime host compiler imports use C-ABI wasm_import_module FFI"
-    )
-)]
-#![cfg_attr(
-    all(target_os = "wasi", target_env = "p1"),
+    target_os = "wasi",
     expect(
         clippy::print_stdout,
         clippy::print_stderr,
-        clippy::cast_possible_truncation,
         clippy::too_many_lines,
         reason = "CLI guest harness prints test diagnostics and executes multi-assertion JIT suites"
     )
 )]
 
-#[cfg(not(all(target_os = "wasi", target_env = "p1")))]
+#[cfg(not(target_os = "wasi"))]
 fn main() {}
 
-#[cfg(all(target_os = "wasi", target_env = "p1"))]
+#[cfg(target_os = "wasi")]
 fn main() -> std::process::ExitCode {
     match run_guest() {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -40,7 +32,11 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(all(target_os = "wasi", target_env = "p1"))]
+#[cfg(target_os = "wasi")]
+#[expect(
+    clippy::same_length_and_capacity,
+    reason = "wit-bindgen lifts canonical ABI strings with capacity equal to their length"
+)]
 mod guest {
     use ristretto_classloader::Value;
     use ristretto_gc::{Configuration as GcConfig, GarbageCollector};
@@ -52,17 +48,7 @@ mod guest {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[link(wasm_import_module = "ristretto_jit")]
-    unsafe extern "C" {
-        fn compile(
-            wasm_ptr: *const u8,
-            wasm_len: usize,
-            err_ptr: *mut u8,
-            err_cap: usize,
-            err_len_out: *mut usize,
-        ) -> u32;
-        fn release(slot: u32);
-    }
+    wit_bindgen::generate!({ path: "wit", world: "jit-guest", generate_all });
 
     #[derive(Debug, Default)]
     struct WasmtimeGuestJitHost {
@@ -72,38 +58,14 @@ mod guest {
 
     impl WasmJitHost for WasmtimeGuestJitHost {
         fn compile_module(&self, wasm_bytes: &[u8]) -> std::result::Result<u32, String> {
-            let mut err_buf = [0u8; 4096];
-            let mut err_len: usize = 0;
-            // SAFETY: Pointers are valid for the duration of the synchronous host import call.
-            let slot = unsafe {
-                compile(
-                    wasm_bytes.as_ptr(),
-                    wasm_bytes.len(),
-                    err_buf.as_mut_ptr(),
-                    err_buf.len(),
-                    &raw mut err_len,
-                )
-            };
-            if slot == u32::MAX {
-                let len = err_len.min(err_buf.len());
-                let slice = err_buf.get(..len).unwrap_or(&err_buf);
-                let msg = String::from_utf8_lossy(slice).into_owned();
-                return Err(if msg.is_empty() {
-                    "host wasm JIT compilation failed".to_owned()
-                } else {
-                    msg
-                });
-            }
+            let slot = ristretto::jit::compiler::compile(wasm_bytes)?;
             self.compiled.fetch_add(1, Ordering::Relaxed);
             Ok(slot)
         }
 
         fn release_slot(&self, slot: u32) {
             self.released.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: `slot` was allocated by `compile`.
-            unsafe {
-                release(slot);
-            }
+            ristretto::jit::compiler::release(slot);
         }
     }
 
@@ -619,10 +581,10 @@ mod guest {
 
         // 5. Escape Analysis Scalar Replacement across GC cycles & returned helper objects.
         let mut expected_scalar = 0i64;
-        for i in 0..250i32 {
-            let narrow = i64::from(i.wrapping_add(100) as i8);
+        for i in 0..250u8 {
+            let narrow = i64::from(i.wrapping_add(100).cast_signed());
             let len = if i % 50 == 0 { 3i64 } else { 2i64 };
-            expected_scalar += i64::from(i * 3) + narrow + len;
+            expected_scalar += i64::from(i) * 3 + narrow + len;
         }
         let sr = vm
             .try_invoke("Test", "runScalarReplacementWithGc(I)J", &[Value::Int(250)])
@@ -774,5 +736,5 @@ mod guest {
     }
 }
 
-#[cfg(all(target_os = "wasi", target_env = "p1"))]
+#[cfg(target_os = "wasi")]
 use guest::run_guest;

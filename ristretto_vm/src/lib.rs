@@ -62,6 +62,42 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Custom Native Intrinsics
+//!
+//! Java `native` methods can be bound directly to Rust functions or stateful closures via
+//! [`ConfigurationBuilder::add_sync_intrinsic`], [`ConfigurationBuilder::add_async_intrinsic`],
+//! or [`ConfigurationBuilder::add_intrinsics`]. Handlers can share typed per-VM state via
+//! [`ConfigurationBuilder::add_resource`] and [`VM::resource_manager`].
+//!
+//! ```rust,no_run
+//! use ristretto_vm::{ClassPath, ConfigurationBuilder, Parameters, Result, Thread, VM, Value};
+//! use std::sync::Arc;
+//!
+//! async fn async_double(_thread: Arc<Thread>, mut params: Parameters) -> Result<Option<Value>> {
+//!     let x = params.pop_int()?;
+//!     Ok(Some(Value::Int(x * 2)))
+//! }
+//!
+//! # #[tokio::main]
+//! # async fn main() -> Result<()> {
+//! let configuration = ConfigurationBuilder::new()
+//!     .class_path(ClassPath::from(&["/path/to/classes"]))
+//!     .add_sync_intrinsic("dev/example/Bridge.add(II)I", |_thread, mut params| {
+//!         let b = params.pop_int()?;
+//!         let a = params.pop_int()?;
+//!         Ok(Some(Value::Int(a + b)))
+//!     })
+//!     .add_async_intrinsic("dev/example/Bridge.doubleAsync(I)I", async_double)
+//!     .build()?;
+//! let _vm = VM::new(configuration).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Custom intrinsics cannot override non-native Java methods (resulting in
+//! [`JavaError::LinkageError`]) and cannot reimplement existing built-in intrinsics active in the
+//! VM's Java release (resulting in [`Error::ConfigurationError`]).
 
 #![deny(unsafe_code)]
 // Resolving Send for the nested invokedynamic futures requires additional trait solver depth.
@@ -104,7 +140,7 @@ mod intrinsic_methods;
 mod measurement;
 
 pub use intrinsic_methods::{
-    AsyncIntrinsicMethod, IntrinsicMethod, MethodRegistry, SyncIntrinsicMethod,
+    AsyncIntrinsicMethod, CustomIntrinsic, IntrinsicMethod, MethodRegistry, SyncIntrinsicMethod,
 };
 mod java_object;
 pub mod jdwp;
@@ -156,11 +192,11 @@ pub use ristretto_gui::{
 #[cfg(target_family = "wasm")]
 pub use ristretto_jit::fast::WasmJitHost;
 pub use ristretto_types::{
-    AudioBridge, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent, Error,
-    FileDialogMode, FileDialogRequest, HeadlessDisplayBackend, JavaError, JsBridge, JsValue,
-    Modifiers, MouseButton, Parameters, Rect, Result, RustValue, SandboxMode, SandboxPolicy,
-    ScreenInfo, ScreenInsets, SelectedFile, TrayIconConfig, ValueConversion, WindowConfig,
-    WindowGeometry, WindowId, WindowKind, WindowState,
+    AudioBridge, BoxFuture, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent,
+    Error, FileDialogMode, FileDialogRequest, HeadlessDisplayBackend, JavaError, JsBridge, JsValue,
+    Modifiers, MouseButton, Parameters, Rect, ResourceManager, Result, RustValue, SandboxMode,
+    SandboxPolicy, ScreenInfo, ScreenInsets, SelectedFile, TrayIconConfig, ValueConversion,
+    WindowConfig, WindowGeometry, WindowId, WindowKind, WindowState,
 };
 pub use thread::Thread;
 pub use vm::VM;

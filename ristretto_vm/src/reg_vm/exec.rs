@@ -14,7 +14,7 @@ use crate::JavaError::{
 };
 use crate::flat_fast;
 use crate::frame::{BatchExit, CallParameters, ExecutionResult, IntrinsicBinding, MethodCall};
-use crate::intrinsic_methods::IntrinsicMethod;
+use crate::intrinsic_methods::{BoundIntrinsic, IntrinsicMethod};
 use crate::local_variables::FrameValue;
 use crate::method_ref_cache::InvokeKind;
 use crate::thread::{InstructionBudget, JavaStack, Thread};
@@ -1892,7 +1892,7 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                         if resolved.is_polymorphic {
                             exit_async_cur!();
                         }
-                        let target_opt: Option<(Arc<Class>, Arc<Method>, Option<IntrinsicMethod>)> =
+                        let target_opt: Option<(Arc<Class>, Arc<Method>, Option<BoundIntrinsic>)> =
                             match kind {
                                 InvokeOpKind::Static => {
                                     matches!(resolved.declaring_class.is_initialized(), Ok(true))
@@ -1938,10 +1938,10 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
 
                 // Fast Path 1: Zero-refcount borrowed `SyncFast` / `AsyncFast` intrinsic directly
                 // inside the Register-VM loop!
-                if let Some(
+                if let Some(BoundIntrinsic::Builtin(
                     IntrinsicMethod::SyncFast { try_fast, .. }
                     | IntrinsicMethod::AsyncFast { try_fast, .. },
-                ) = intrinsic
+                )) = intrinsic
                     && !target_method
                         .access_flags()
                         .contains(MethodAccessFlags::SYNCHRONIZED)

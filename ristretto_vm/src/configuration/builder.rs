@@ -8,14 +8,18 @@ use super::{
     JavaAgent, JdwpOptions, JvmtiAgentSpec, MainModule, ModuleExport, ModuleOpens, ModulePatch,
     ModuleRead, VerifyMode,
 };
-use crate::Error::InternalError;
+use crate::Error::{ConfigurationError, InternalError};
 use crate::Result;
 use crate::cds::ShareMode;
+use crate::intrinsic_methods::{CustomIntrinsic, validate_custom_intrinsic_signature};
+use crate::thread::Thread;
 use ahash::{AHashMap, AHashSet};
-use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION};
+use ristretto_classloader::{ClassPath, DEFAULT_JAVA_VERSION, Value};
 use ristretto_gc::GarbageCollector;
-use ristretto_types::{DisplayBackend, SandboxPolicy};
+use ristretto_types::{DisplayBackend, Parameters, ResourceEntry, SandboxPolicy};
+use std::any::{Any, TypeId};
 use std::fmt::Debug;
+use std::future::Future;
 use std::io::{Read, Write, stderr, stdin, stdout};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,6 +82,9 @@ pub struct ConfigurationBuilder {
     add_exports: Vec<ModuleExport>,
     add_opens: Vec<ModuleOpens>,
     patch_modules: Vec<ModulePatch>,
+    // Custom runtime-registered intrinsics and pre-registered typed resources
+    custom_intrinsics: Vec<(String, CustomIntrinsic)>,
+    resources: AHashMap<TypeId, ResourceEntry>,
     // I/O streams
     stdin: Arc<Mutex<dyn Read + Send + Sync>>,
     stdout: Arc<Mutex<dyn Write + Send + Sync>>,
@@ -145,6 +152,8 @@ impl ConfigurationBuilder {
             add_exports: Vec::new(),
             add_opens: Vec::new(),
             patch_modules: Vec::new(),
+            custom_intrinsics: Vec::new(),
+            resources: AHashMap::default(),
             stdin: Arc::new(Mutex::new(stdin())),
             stdout: Arc::new(Mutex::new(stdout())),
             stderr: Arc::new(Mutex::new(stderr())),
@@ -525,6 +534,98 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Registers a synchronous custom intrinsic method for a Java `native` method.
+    ///
+    /// The `signature` uses JVM internal notation: `"pkg/Class.methodName(Args)Ret"`
+    /// (for example, `"dev/example/Example.add(II)I"`). The handler may be a plain function or a
+    /// capturing closure.
+    ///
+    /// # Validation Rules
+    ///
+    /// - Invalid signatures, `<init>`/`<clinit>`, and duplicate custom registrations fail in
+    ///   [`build()`](Self::build) with [`ConfigurationError`].
+    /// - Collisions with existing built-in intrinsics for the active Java release fail in
+    ///   [`VM::new()`](crate::VM::new) with [`ConfigurationError`].
+    /// - Attempting to bind a custom intrinsic to a non-native Java method fails with
+    ///   [`JavaError::LinkageError`](crate::JavaError::LinkageError) when the class is linked or
+    ///   the method is resolved/invoked.
+    #[must_use]
+    pub fn add_sync_intrinsic<S, F>(mut self, signature: S, handler: F) -> Self
+    where
+        S: Into<String>,
+        F: Fn(Arc<Thread>, Parameters) -> Result<Option<Value>> + Send + Sync + 'static,
+    {
+        self.custom_intrinsics
+            .push((signature.into(), CustomIntrinsic::sync(handler)));
+        self
+    }
+
+    /// Registers an asynchronous custom intrinsic method for a Java `native` method.
+    ///
+    /// The `signature` uses JVM internal notation: `"pkg/Class.methodName(Args)Ret"`. Callers can
+    /// pass an `async fn` or async closure directly without manual `Box::pin(...)`.
+    ///
+    /// See [`add_sync_intrinsic`](Self::add_sync_intrinsic) for validation rules.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn add_async_intrinsic<S, F, Fut>(mut self, signature: S, handler: F) -> Self
+    where
+        S: Into<String>,
+        F: Fn(Arc<Thread>, Parameters) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<Value>>> + Send + 'static,
+    {
+        self.custom_intrinsics
+            .push((signature.into(), CustomIntrinsic::from_async(handler)));
+        self
+    }
+
+    /// Registers an asynchronous custom intrinsic method for a Java `native` method.
+    ///
+    /// On WebAssembly targets, the returned future does not need to be `Send`.
+    ///
+    /// See [`add_sync_intrinsic`](Self::add_sync_intrinsic) for validation rules.
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub fn add_async_intrinsic<S, F, Fut>(mut self, signature: S, handler: F) -> Self
+    where
+        S: Into<String>,
+        F: Fn(Arc<Thread>, Parameters) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<Value>>> + 'static,
+    {
+        self.custom_intrinsics
+            .push((signature.into(), CustomIntrinsic::from_async(handler)));
+        self
+    }
+
+    /// Registers multiple custom intrinsic methods from an iterator of `(signature, handler)`
+    /// pairs (such as a `Vec`, array, or `HashMap`).
+    ///
+    /// Duplicate signatures across calls or within the iterator are rejected by
+    /// [`build()`](Self::build) with [`ConfigurationError`].
+    #[must_use]
+    pub fn add_intrinsics<I, S>(mut self, intrinsics: I) -> Self
+    where
+        I: IntoIterator<Item = (S, CustomIntrinsic)>,
+        S: Into<String>,
+    {
+        for (signature, handler) in intrinsics {
+            self.custom_intrinsics.push((signature.into(), handler));
+        }
+        self
+    }
+
+    /// Pre-registers a typed host resource on the VM's [`ResourceManager`](crate::ResourceManager).
+    ///
+    /// Custom intrinsics and host code can retrieve the resource via
+    /// `thread.vm()?.resource_manager().get::<T>()`. Registering another value of the same type
+    /// `T` replaces the previous entry.
+    #[must_use]
+    pub fn add_resource<T: Any + Send + Sync + 'static>(mut self, resource: T) -> Self {
+        let entry = ResourceEntry::new(resource);
+        self.resources.insert(entry.type_id(), entry);
+        self
+    }
+
     /// Set the standard input stream
     #[must_use]
     pub fn stdin(mut self, stdin: Arc<Mutex<dyn Read + Send + Sync>>) -> Self {
@@ -577,6 +678,9 @@ impl ConfigurationBuilder {
     ///
     /// An error will be returned if:
     /// - Both Java home and Java version are specified (mutually exclusive)
+    /// - Stack or heap size limits are invalid
+    /// - Any custom intrinsic has an invalid signature, targets `<init>`/`<clinit>`, or is
+    ///   registered more than once
     pub fn build(self) -> Result<Configuration> {
         let max_java_stack_size =
             self.max_java_stack_size / JAVA_STACK_SLOT_SIZE * JAVA_STACK_SLOT_SIZE;
@@ -606,6 +710,18 @@ impl ConfigurationBuilder {
         } else {
             None
         };
+
+        let mut custom_intrinsics = AHashMap::with_capacity(self.custom_intrinsics.len());
+        for (signature, handler) in self.custom_intrinsics {
+            let _ = validate_custom_intrinsic_signature(&signature)?;
+            if custom_intrinsics.contains_key(&signature) {
+                return Err(ConfigurationError(format!(
+                    "Duplicate custom intrinsic method '{signature}'"
+                )));
+            }
+            custom_intrinsics.insert(signature, handler);
+        }
+        let resources = self.resources.into_values().collect();
 
         Ok(Configuration {
             class_path,
@@ -658,6 +774,8 @@ impl ConfigurationBuilder {
             add_exports: self.add_exports,
             add_opens: self.add_opens,
             patch_modules: self.patch_modules,
+            custom_intrinsics,
+            resources,
             stdin: self.stdin,
             stdout: self.stdout,
             stderr: self.stderr,
@@ -713,6 +831,8 @@ impl Debug for ConfigurationBuilder {
             .field("add_exports", &self.add_exports)
             .field("add_opens", &self.add_opens)
             .field("patch_modules", &self.patch_modules)
+            .field("custom_intrinsics", &self.custom_intrinsics)
+            .field("resources", &self.resources)
             .finish()
     }
 }
@@ -1173,5 +1293,87 @@ mod tests {
             .max_heap_size(16 * 1024 * 1024)
             .build();
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn test_custom_intrinsics_and_resources() -> Result<()> {
+        let bulk = vec![(
+            "dev/example/Bulk.compute(I)I",
+            CustomIntrinsic::sync(|_, _| Ok(None)),
+        )];
+        let builder = ConfigurationBuilder::new()
+            .add_sync_intrinsic("dev/example/Demo.syncCall(II)I", |_, _| Ok(None))
+            .add_async_intrinsic("dev/example/Demo.asyncCall()V", |_, _| async { Ok(None) })
+            .add_intrinsics(bulk)
+            .add_resource("first".to_string())
+            .add_resource("second".to_string())
+            .add_resource(42u32);
+        let builder_debug = format!("{builder:?}");
+        assert!(builder_debug.contains("custom_intrinsics"));
+        assert!(builder_debug.contains("resources"));
+        let mut config = builder.build()?;
+
+        assert_eq!(config.custom_intrinsics().len(), 3);
+        assert!(
+            config
+                .custom_intrinsics()
+                .get("dev/example/Demo.syncCall(II)I")
+                .is_some_and(CustomIntrinsic::is_sync)
+        );
+        assert!(
+            config
+                .custom_intrinsics()
+                .get("dev/example/Demo.asyncCall()V")
+                .is_some_and(CustomIntrinsic::is_async)
+        );
+        assert_eq!(config.take_resources().len(), 2);
+        assert!(config.take_resources().is_empty());
+        let debug_str = format!("{config:?}");
+        assert!(debug_str.contains("custom_intrinsics"));
+        assert!(debug_str.contains("dev/example/Demo.syncCall(II)I"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_duplicate_custom_intrinsic_errors() {
+        let err = ConfigurationBuilder::new()
+            .add_sync_intrinsic("dev/example/Dup.call()V", |_, _| Ok(None))
+            .add_async_intrinsic("dev/example/Dup.call()V", |_, _| async { Ok(None) })
+            .build()
+            .expect_err("duplicate custom intrinsic must error");
+        assert!(matches!(err, ConfigurationError(_)));
+        assert!(err.to_string().contains("Duplicate custom intrinsic"));
+
+        let err = ConfigurationBuilder::new()
+            .add_intrinsics([
+                (
+                    "dev/example/Dup.bulk()V",
+                    CustomIntrinsic::sync(|_, _| Ok(None)),
+                ),
+                (
+                    "dev/example/Dup.bulk()V",
+                    CustomIntrinsic::sync(|_, _| Ok(None)),
+                ),
+            ])
+            .build()
+            .expect_err("duplicate custom intrinsic in bulk iterator must error");
+        assert!(matches!(err, ConfigurationError(_)));
+    }
+
+    #[test]
+    fn test_invalid_custom_intrinsic_signature_errors() {
+        for bad_sig in [
+            "dev.example.Bad.call()V",
+            "dev/example/Bad.<init>()V",
+            "dev/example/Bad.<clinit>()V",
+            "dev/example/Bad.call(Q)V",
+            "missingDot()V",
+        ] {
+            let err = ConfigurationBuilder::new()
+                .add_sync_intrinsic(bad_sig, |_, _| Ok(None))
+                .build()
+                .expect_err(&format!("expected '{bad_sig}' to fail build"));
+            assert!(matches!(err, ConfigurationError(_)));
+        }
     }
 }

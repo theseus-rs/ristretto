@@ -10,6 +10,38 @@ fn resource_type_mismatch(_: Arc<dyn Any + Send + Sync>) -> crate::Error {
     InternalError("ResourceManager type mismatch".to_string())
 }
 
+/// A type-erased VM resource paired with its matching [`TypeId`].
+#[derive(Clone)]
+pub struct ResourceEntry {
+    type_id: TypeId,
+    value: Arc<dyn Any + Send + Sync>,
+}
+
+impl ResourceEntry {
+    /// Creates a new `ResourceEntry` wrapping `resource`.
+    #[must_use]
+    pub fn new<T: Any + Send + Sync>(resource: T) -> Self {
+        Self {
+            type_id: TypeId::of::<T>(),
+            value: Arc::new(resource),
+        }
+    }
+
+    /// Returns the [`TypeId`] of the wrapped resource.
+    #[must_use]
+    pub fn type_id(&self) -> TypeId {
+        self.type_id
+    }
+}
+
+impl fmt::Debug for ResourceEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceEntry")
+            .field("type_id", &self.type_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Type erased per VM resource storage.
 pub struct ResourceManager {
     resources: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
@@ -22,6 +54,30 @@ impl ResourceManager {
         Self {
             resources: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Inserts or replaces a resource of type `T`, returning a shared handle to it.
+    pub fn insert<T: Any + Send + Sync>(&self, resource: T) -> Arc<T> {
+        let arc = Arc::new(resource);
+        self.insert_entry(ResourceEntry {
+            type_id: TypeId::of::<T>(),
+            value: arc.clone(),
+        });
+        arc
+    }
+
+    /// Inserts or replaces a pre-built [`ResourceEntry`].
+    pub fn insert_entry(&self, entry: ResourceEntry) {
+        // A resource destructor may call back into this manager. Release the guard first.
+        let replaced = self.resources.write().insert(entry.type_id, entry.value);
+        drop(replaced);
+    }
+
+    /// Returns `true` if a resource of type `T` is currently stored.
+    #[must_use]
+    pub fn contains<T: Any + Send + Sync>(&self) -> bool {
+        let guard = self.resources.read();
+        guard.contains_key(&TypeId::of::<T>())
     }
 
     /// Returns a reference to the resource of type `T` if it has already been initialized.
@@ -162,6 +218,59 @@ mod tests {
             manager
                 .get_or_init(string_resource as fn() -> String)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_replacement_drops_resource_outside_write_lock() {
+        struct Resource {
+            manager: std::sync::Weak<ResourceManager>,
+            drops: Arc<AtomicI64>,
+        }
+
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                if let Some(manager) = self.manager.upgrade() {
+                    // Fail immediately instead of deadlocking if replacement holds the lock.
+                    assert!(manager.resources.try_read().is_some());
+                    assert!(manager.contains::<Self>());
+                    self.drops.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let manager = Arc::new(ResourceManager::new());
+        let drops = Arc::new(AtomicI64::new(0));
+        let resource = || Resource {
+            manager: Arc::downgrade(&manager),
+            drops: drops.clone(),
+        };
+        manager.insert(resource());
+        manager.insert(resource());
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        manager.insert_entry(ResourceEntry::new(resource()));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_insert_and_insert_entry() {
+        let manager = ResourceManager::new();
+        assert!(!manager.contains::<String>());
+        let first = manager.insert("first".to_string());
+        assert!(manager.contains::<String>());
+        assert_eq!(*first, "first");
+        assert_eq!(
+            manager.get::<String>().as_deref(),
+            Some(&"first".to_string())
+        );
+
+        let entry = ResourceEntry::new("second".to_string());
+        assert_eq!(entry.type_id(), TypeId::of::<String>());
+        assert!(format!("{entry:?}").contains("ResourceEntry"));
+        manager.insert_entry(entry);
+        assert_eq!(
+            manager.get::<String>().as_deref(),
+            Some(&"second".to_string())
         );
     }
 }

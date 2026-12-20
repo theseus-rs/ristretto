@@ -5,7 +5,7 @@ use crate::JavaError::{
 use crate::Result;
 use crate::frame::{ExecutionResult, Frame, MethodCall};
 use crate::instruction::{receiver_class, resolve_method_ref};
-use crate::intrinsic_methods::IntrinsicMethod;
+use crate::intrinsic_methods::BoundIntrinsic;
 use crate::method_ref_cache::{
     InvokeKind, ReceiverTarget, ResolvedMethodRef, method_can_inline_interpret,
 };
@@ -49,7 +49,7 @@ pub(crate) async fn select_interface_target(
     frame: &Frame,
     resolution: &ResolvedMethodRef,
     receiver: &Value,
-) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
+) -> Result<(ResolvedMethod, Option<BoundIntrinsic>)> {
     let thread = frame.thread()?;
     select_interface_target_for_thread(&thread, resolution, receiver).await
 }
@@ -58,7 +58,7 @@ pub(crate) async fn select_interface_target_for_thread(
     thread: &Arc<crate::Thread>,
     resolution: &ResolvedMethodRef,
     receiver: &Value,
-) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
+) -> Result<(ResolvedMethod, Option<BoundIntrinsic>)> {
     let object_class = if let Some(class) = receiver_class(receiver)? {
         class
     } else {
@@ -134,12 +134,7 @@ pub(crate) async fn select_interface_target_for_thread(
     let vm = thread.vm()?;
     let intrinsic = vm
         .method_registry()
-        .method(
-            resolved_class.name(),
-            resolved_method.name(),
-            resolved_method.descriptor(),
-        )
-        .copied();
+        .bind(resolved_class.name(), &resolved_method)?;
     let receiver_type_id = object_class.gc_type_id(vm.garbage_collector()).unwrap_or(0);
     let can_inline_interpret = method_can_inline_interpret(&resolved_method, intrinsic);
     resolution.dispatch.store(ReceiverTarget {

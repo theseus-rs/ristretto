@@ -191,9 +191,7 @@ pub async fn resolve_method_ref_for_class_file(
     // Cache the successful resolution
     // For polymorphic methods, we must use the call site descriptor from the constant pool, not the
     // method's declared descriptor, as each call site may have a different signature.
-    let intrinsic = registry
-        .method(resolved_class.name(), method.name(), method.descriptor())
-        .copied();
+    let intrinsic = registry.bind(resolved_class.name(), &method)?;
     let mut resolved_ref = ResolvedMethodRef::new(
         target_class,
         resolved_class,
@@ -689,6 +687,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolution_caches_intrinsics_misses_and_declaring_class() -> Result<()> {
+        use crate::intrinsic_methods::BoundIntrinsic;
         use crate::{IntrinsicMethod, Thread};
         use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
 
@@ -718,7 +717,7 @@ mod tests {
         let first = resolve_method_ref(&frame, sync, InvokeKind::Static).await?;
         assert!(matches!(
             first.intrinsic,
-            Some(IntrinsicMethod::SyncFast { .. })
+            Some(BoundIntrinsic::Builtin(IntrinsicMethod::SyncFast { .. }))
         ));
         let second = resolve_method_ref(&frame, sync, InvokeKind::Static).await?;
         assert!(Arc::ptr_eq(&first, &second));
@@ -736,7 +735,7 @@ mod tests {
         assert_eq!(inherited.declaring_class.name(), "java/lang/Object");
         assert!(matches!(
             inherited.intrinsic,
-            Some(IntrinsicMethod::AsyncFast { .. })
+            Some(BoundIntrinsic::Builtin(IntrinsicMethod::AsyncFast { .. }))
         ));
         Ok(())
     }

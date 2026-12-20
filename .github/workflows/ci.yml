@@ -35,10 +35,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust and WASI target
+      - name: Install Rust, WASI, and Solaris targets
         run: |
           rustup toolchain install --no-self-update
-          rustup target add wasm32-wasip3
+          rustup target add wasm32-wasip3 x86_64-pc-solaris
 
       - name: Install Linux dependencies
         run: .github/scripts/setup-linux.sh
@@ -54,6 +54,9 @@ jobs:
 
       - name: Check the project
         run: cargo check --workspace --all-targets --all-features
+
+      - name: Check the interpreter-only VM
+        run: cargo check -p ristretto_vm --target x86_64-pc-solaris --no-default-features
 
       - name: Check documentation
         env:
@@ -233,7 +236,7 @@ jobs:
           RUST_LOG: info
           CARGO_TARGET_WASM32_WASIP3_RUNNER: "wasmtime -W max-wasm-stack=8388608 -W component-model-async -S p3 -S http -S inherit-network -S allow-ip-name-lookup --env=GITHUB_TOKEN --dir=. --dir=${{ github.workspace }}::${{ github.workspace }} --env=HOME=/home --dir=${{ runner.temp }}::/home --env=TMPDIR=/tmp --dir=/tmp::/tmp"
         run: |
-          cargo test --profile release-tests --workspace --tests --target wasm32-wasip3 -- --test-threads=1
+          cargo test --profile release-tests --workspace --exclude ristretto_playground --tests --target wasm32-wasip3 -- --test-threads=1
 
       - name: Install JDK 25 for tool parity coverage
         if: ${{ matrix.platform == 'macos-arm' }}

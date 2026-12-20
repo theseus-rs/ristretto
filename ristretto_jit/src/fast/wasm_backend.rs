@@ -2,7 +2,7 @@
 //!
 //! Uses Cranelift's target-independent mid-end optimization pipeline (CFG/domtree, unreachable
 //! code elimination, constant phi removal, alias resolution, and full `egraph` GVN/LICM/DCE/folding
-//! at Tier-2) followed by structured control-flow lowering ([`cfg`], [`lower`]) and WebAssembly 3.0
+//! at Tier-2) followed by structured control-flow lowering ([`mod@cfg`], [`lower`]) and WebAssembly 3.0
 //! binary encoding ([`emit`]).
 
 pub(crate) mod cfg;

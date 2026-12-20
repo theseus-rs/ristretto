@@ -27,6 +27,7 @@ resolution, an end-to-end Spring Boot + PostgreSQL showcase, and `javax.sound` a
 | [`embedded_jvm`](embedded_jvm/README.md) | Embed a JVM in Rust and execute `HelloWorld.main` | `cargo run -p embedded_jvm` |
 | [`compiler`](compiler/README.md) | Compile `HelloWorld.java` with `javac` flags and execute it in a VM | `cargo run --release -p compiler` |
 | [`in_memory_compiler`](in_memory_compiler/README.md) | Compile a Java source string and execute it entirely in memory | `cargo run --release -p in_memory_compiler` |
+| [`custom_intrinsics`](custom_intrinsics/README.md) | Register custom sync/async Rust native method implementations and shared `ResourceManager` state without JNI | `cargo run --release -p custom_intrinsics` |
 | [`jni_rs`](jni_rs/README.md) (+ [`jni_native`](jni_native/README.md)) | Bidirectional JNI interop with `jni-rs`: embed Ristretto via `JavaVM::from_raw` and load a Rust `cdylib` via `System.load` | `cargo run --release -p jni_rs` |
 | [`sqlite_jdbc`](sqlite_jdbc/README.md) | Resolve `org.xerial:sqlite-jdbc` via `ristretto_resolver` and run in-memory SQLite CRUD via JDBC + JNI | `cargo run --release -p sqlite_jdbc` |
 | [`spring_boot`](spring_boot/README.md) | Run a Spring Boot 4.2.0 REST CRUD API + Java `HttpClient` in two isolated Ristretto VMs backed by embedded PostgreSQL 19.0.0 | `cargo run --release -p spring_boot` |
@@ -59,6 +60,7 @@ Keep these notes in mind:
   `HelloWorld.class` into the current working directory. Run both from inside their own directory
   so paths resolve cleanly (and generated files stay ignored by `.gitignore`).
 - **Compiler performance:** [`compiler`](compiler/README.md),
+  [`custom_intrinsics`](custom_intrinsics/README.md),
   [`in_memory_compiler`](in_memory_compiler/README.md),
   [`jni_rs`](jni_rs/README.md),
   [`sqlite_jdbc`](sqlite_jdbc/README.md), and
@@ -75,6 +77,7 @@ Run all non-network example tests:
 cargo test --profile release-tests \
   -p class_loader \
   -p compiler \
+  -p custom_intrinsics \
   -p embedded_jvm \
   -p in_memory_compiler \
   -p jni_rs \

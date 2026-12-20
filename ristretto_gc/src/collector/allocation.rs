@@ -838,13 +838,18 @@ impl GarbageCollector {
             false
         };
 
-        // Smooth proportional mutator assist while a concurrent cycle is active (or newly
-        // requested in cooperative mode with no background workers to wake up and start it),
-        // never while holding a managed cell guard to preserve lock ordering with `RwLock::trace`.
+        // Smooth proportional mutator assist while a concurrent cycle is active (or pending in
+        // cooperative mode with no background workers to wake up and start it), never while
+        // holding a managed cell guard to preserve lock ordering with `RwLock::trace`.
         let has_workers = self.registered_workers() > 0;
-        let assist_needed =
-            self.cycle_active.load(Ordering::Acquire) || (!has_workers && cycle_requested);
-        if !has_cell_guards && assist_needed {
+        let assist_needed = !has_cell_guards
+            && (self.cycle_active.load(Ordering::Acquire)
+                || (!has_workers
+                    && (cycle_requested || {
+                        let cycle = lock(&self.cycle);
+                        cycle.pending_young || cycle.pending_full
+                    })));
+        if assist_needed {
             let steps = crate::pacing::PacingController::assist_steps_for_refill(
                 &self.config,
                 live,

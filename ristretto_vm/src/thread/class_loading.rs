@@ -703,6 +703,7 @@ impl Thread {
         }
 
         class.validate_hierarchy()?;
+        vm.method_registry().validate_class(&class)?;
         drop(derivation_guard);
         self.check_supertype_package_access(&class).await?;
         class.enforce_overriding_loading_constraints()?;
@@ -1201,6 +1202,7 @@ impl Thread {
     pub(crate) async fn register_class(&self, class: Arc<Class>) -> Result<()> {
         debug!("register class: {class}");
         let vm = self.vm()?;
+        vm.method_registry().validate_class(&class)?;
         vm.charge_metaspace_for_class(&class, 0).await?;
         if let Some(compiler) = vm.compiler() {
             compiler.on_class_linked(&class);

@@ -1978,6 +1978,19 @@ impl Compiler {
         }
     }
 
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
     pub(crate) fn maybe_enqueue_tier2(
         &self,
         vm: &VM,
@@ -1988,6 +2001,19 @@ impl Compiler {
         self.maybe_enqueue_tier2_inner(vm, class, method, old_fn, false, false);
     }
 
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
     #[expect(
         clippy::too_many_lines,
         reason = "tier-2 eligibility checks, wasm synchronous fallback, and native background worker dispatch"
@@ -2977,12 +3003,52 @@ impl Compiler {
         published
     }
 
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    fn resolve_trampoline_intrinsic(
+        thread: &Thread,
+        intrinsic: crate::intrinsic_methods::BoundIntrinsic,
+    ) -> Option<crate::fast_jit::SyncTrampolineIntrinsic> {
+        match intrinsic {
+            crate::intrinsic_methods::BoundIntrinsic::Builtin(
+                crate::intrinsic_methods::IntrinsicMethod::Async(_),
+            )
+            | crate::intrinsic_methods::BoundIntrinsic::CustomAsync(_) => None,
+            crate::intrinsic_methods::BoundIntrinsic::Builtin(builtin) => {
+                Some(crate::fast_jit::SyncTrampolineIntrinsic::Builtin(builtin))
+            }
+            crate::intrinsic_methods::BoundIntrinsic::CustomSync(id) => {
+                let handler = thread
+                    .vm()
+                    .ok()?
+                    .method_registry()
+                    .resolve_custom_sync(id)
+                    .ok()?;
+                Some(crate::fast_jit::SyncTrampolineIntrinsic::CustomSync(
+                    handler,
+                ))
+            }
+        }
+    }
+
     /// Compiles and caches a lightweight fast-JIT trampoline for any synchronous (`Sync`,
     /// `SyncFast`, or `AsyncFast`) VM intrinsic method so JIT callers can dispatch directly
-    /// through `CallIc` / `IndyIc` without entering `run_async_gc_safe` or `FastStackSyncGuard`.
+    /// through `CallIc` / `IndyIc`. Custom callbacks still mirror Java frames for stack inspection.
     ///
     /// Returns `None` if interpreted mode is active, the intrinsic is purely async, the method is
-    /// `ACC_SYNCHRONIZED` (requires VM monitor acquisition), or the method is stack-sensitive.
+    /// `ACC_SYNCHRONIZED` (requires VM monitor acquisition), the method is stack-sensitive, or a
+    /// custom return value requires asynchronous reference type resolution.
     #[cfg(any(
         target_family = "wasm",
         all(
@@ -3001,21 +3067,18 @@ impl Compiler {
         thread: &Thread,
         class: &Arc<Class>,
         method: &Arc<Method>,
-        intrinsic: crate::intrinsic_methods::IntrinsicMethod,
+        intrinsic: crate::intrinsic_methods::BoundIntrinsic,
     ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
         if self.interpreted
             || method
                 .access_flags()
                 .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
-            || matches!(
-                intrinsic,
-                crate::intrinsic_methods::IntrinsicMethod::Async(_)
-            )
             || is_stack_sensitive_method(class, method)
             || is_daemon_blocking_method(class, method)
         {
             return None;
         }
+        let trampoline_intrinsic = Self::resolve_trampoline_intrinsic(thread, intrinsic)?;
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let key = cache_key(method);
         if let Some(entry) = self.fast_cache.get(&key) {
@@ -3036,9 +3099,18 @@ impl Compiler {
             ristretto_jit::fast::FastValueKind::Void,
             crate::fast_jit::field_type_to_fast_kind,
         );
+        let custom = matches!(
+            trampoline_intrinsic,
+            crate::fast_jit::SyncTrampolineIntrinsic::CustomSync(_)
+        );
+        // Reference assignability can require class loading, so use normal VM dispatch.
+        if custom && return_kind == ristretto_jit::fast::FastValueKind::Object {
+            return None;
+        }
         let cname = class.name();
         let mname = method.name();
-        let may_touch_monitors = cname == "java/lang/Object"
+        let may_touch_monitors = custom
+            || cname == "java/lang/Object"
             || (cname == "java/lang/Thread" && mname == "holdsLock")
             || matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
             || cname.starts_with("java/lang/management/")
@@ -3050,7 +3122,7 @@ impl Compiler {
                 "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"
             );
         let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
-            intrinsic,
+            intrinsic: trampoline_intrinsic,
             arg_kinds: arg_kinds.clone().into_boxed_slice(),
             ret_type,
             may_touch_monitors,

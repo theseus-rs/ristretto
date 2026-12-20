@@ -1150,7 +1150,11 @@ mod host_turn;
     reason = "wit-bindgen transfers canonical ABI return buffers to post-return cleanup via mem::forget"
 )]
 mod component {
-    wit_bindgen::generate!({ path: "wit", world: "playground", generate_all });
+    wit_bindgen::generate!({
+        path: ["../../ristretto_vm/wit", "wit"],
+        world: "ristretto:playground/playground",
+        generate_all,
+    });
     use super::wasm_state::WasmGlobal;
     use std::cell::RefCell;
     use std::future::Future;

@@ -1,4 +1,4 @@
-//! End-to-end Rust `wasmtime` embedder harness executing `ristretto_vm` (`wasm32-wasip1`) with
+//! End-to-end Rust `wasmtime` embedder harness executing `ristretto_vm` (`wasm32-wasip3`) with
 //! the live Cranelift-to-WebAssembly JIT backend over shared linear memory, growable
 //! `__indirect_function_table`, and shared `env.__ristretto_exc_tag`.
 //!
@@ -14,22 +14,17 @@
 //!    reference JDK `java` oracle.
 //! 4. Headless JPC x86 Shareware DOOM v1.9 benchmark verifying Mode 13h rendering and sustained
 //!    `>= 30.0 MHz` throughput under Wasm JIT.
+// Preopens the host's JDK `lib/modules` into a `wasm32-wasip3` (Linux/WASI) guest, so only
+// Linux hosts supply a compatible Linux JDK image (macOS and Windows JDKs depend on host-only
+// native dispatchers such as `MacOSXNativeDispatcher` / `Win32ErrorMode`).
 #![cfg(all(
-    not(target_family = "wasm"),
+    target_os = "linux",
     target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+    target_pointer_width = "64"
 ))]
 #![expect(
-    clippy::cast_possible_truncation,
     clippy::expect_used,
     clippy::panic_in_result_fn,
-    clippy::too_many_lines,
     reason = "integration test harness embeds Wasmtime and drives full guest VM runs"
 )]
 
@@ -42,30 +37,79 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use wasmtime::component::{Component, Linker, ResourceTable};
 use wasmtime::{
-    Caller, Config, Engine, Extern, FuncType, Instance, Linker, Memory, Module, OptLevel, Ref,
-    Store, Table, Tag, TagType, ValType,
+    Config, Engine, Extern, FuncType, Instance, Memory, Module, OptLevel, Ref, Store,
+    StoreContextMut, Table, Tag, TagType, ValType,
 };
-use wasmtime_wasi::p1::{self, WasiP1Ctx};
+// Wasmtime shares this output buffer between its Preview 2 and Preview 3 implementations.
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
-use wasmtime_wasi::{FsPerms, WasiCtxBuilder};
+use wasmtime_wasi::p3::{self, bindings::Command as WasiCommand};
+use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi_http::{
+    RequestOptions, WasiBody, WasiHttpCtx, WasiHttpCtxView, WasiHttpHooks, WasiHttpView,
+};
 
 const TABLE_GROWTH_BATCH: u64 = 256;
 
+#[derive(Clone, Copy)]
+struct GuestExports {
+    memory: Memory,
+    table: Table,
+    exc_tag: Tag,
+}
+
 struct HostState {
-    wasi: WasiP1Ctx,
-    exc_tag: Option<Tag>,
-    memory: Option<Memory>,
-    table: Option<Table>,
+    wasi: WasiCtx,
+    http: WasiHttpCtx,
+    offline: Offline,
+    resources: ResourceTable,
+    guest: Option<GuestExports>,
     free_slots: Vec<u32>,
     compiled_count: u64,
     released_count: u64,
     compile_ns: u64,
 }
 
+// The class loader imports wasi:http for JDK downloads. Tests preopen all
+// inputs and must never fetch a JDK from the network.
+struct Offline;
+
+type HttpFuture<T> = Box<dyn Future<Output = wasmtime_wasi_http::Result<T>> + Send>;
+
+impl WasiHttpHooks for Offline {
+    fn send_request(
+        &mut self,
+        _request: http::Request<WasiBody>,
+        _options: Option<RequestOptions>,
+        _completion: HttpFuture<()>,
+    ) -> HttpFuture<(http::Response<WasiBody>, HttpFuture<()>)> {
+        Box::new(async { Err(wasmtime_wasi_http::Error::HttpRequestDenied) })
+    }
+}
+
+impl WasiHttpView for HostState {
+    fn http(&mut self) -> WasiHttpCtxView<'_> {
+        WasiHttpCtxView {
+            ctx: &mut self.http,
+            table: &mut self.resources,
+            hooks: &mut self.offline,
+        }
+    }
+}
+
+impl WasiView for HostState {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.resources,
+        }
+    }
+}
+
 struct CompiledGuest {
     engine: Engine,
-    module: Module,
+    component: Component,
 }
 
 struct GuestRunOutput {
@@ -86,6 +130,13 @@ fn workspace_root() -> PathBuf {
 
 fn ensure_guest_wasm_path() -> Result<PathBuf> {
     static GUEST_WASM: OnceLock<PathBuf> = OnceLock::new();
+    static BUILD_LOCK: Mutex<()> = Mutex::new(());
+    if let Some(path) = GUEST_WASM.get() {
+        return Ok(path.clone());
+    }
+    let _build_guard = BUILD_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(path) = GUEST_WASM.get() {
         return Ok(path.clone());
     }
@@ -97,8 +148,26 @@ fn ensure_guest_wasm_path() -> Result<PathBuf> {
         }
     }
     let root = workspace_root();
+    let target_dir = root.join("target");
     let mut cmd = Command::new("cargo");
+    for var in [
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_TARGET_WASM32_WASIP3_RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "LLVM_PROFILE_FILE",
+        "CARGO_LLVM_COV",
+        "CARGO_LLVM_COV_SHOW_ENV",
+        "CARGO_LLVM_COV_TARGET_DIR",
+        "CARGO_LLVM_COV_BUILD_DIR",
+        "__CARGO_LLVM_COV_RUSTC_WRAPPER",
+        "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
+        "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd.current_dir(&root)
+        .env("CARGO_TARGET_DIR", &target_dir)
         .env(
             "RUSTFLAGS",
             "-C link-arg=-zstack-size=8388608 -C link-arg=--export-table -C link-arg=--growable-table",
@@ -107,7 +176,7 @@ fn ensure_guest_wasm_path() -> Result<PathBuf> {
             "build",
             "--release",
             "--target",
-            "wasm32-wasip1",
+            "wasm32-wasip3",
             "-p",
             "ristretto_vm",
             "--no-default-features",
@@ -124,9 +193,7 @@ fn ensure_guest_wasm_path() -> Result<PathBuf> {
             "cargo build wasm_jit_guest failed with status {status}"
         )));
     }
-    let target_dir =
-        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let wasm_path = target_dir.join("wasm32-wasip1/release/examples/wasm_jit_guest.wasm");
+    let wasm_path = target_dir.join("wasm32-wasip3/release/examples/wasm_jit_guest.wasm");
     if !wasm_path.exists() {
         return Err(InternalError(format!(
             "built wasm_jit_guest missing at {}",
@@ -139,11 +206,23 @@ fn ensure_guest_wasm_path() -> Result<PathBuf> {
 
 fn compiled_guest() -> Result<&'static CompiledGuest> {
     static COMPILED: OnceLock<CompiledGuest> = OnceLock::new();
+    static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+    if let Some(compiled) = COMPILED.get() {
+        return Ok(compiled);
+    }
+    let _compile_guard = COMPILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(compiled) = COMPILED.get() {
         return Ok(compiled);
     }
     let wasm_path = ensure_guest_wasm_path()?;
     let mut config = Config::new();
+    config.wasm_component_model_async(true);
+    // Wasmtime exposes the component's core instances through the guest debugging API.
+    config.guest_debug(true);
+    config.max_wasm_stack(8 * 1024 * 1024);
+    config.async_stack_size(16 * 1024 * 1024);
     config.wasm_simd(true);
     config.wasm_tail_call(true);
     config.wasm_exceptions(true);
@@ -151,26 +230,127 @@ fn compiled_guest() -> Result<&'static CompiledGuest> {
     config.cranelift_opt_level(OptLevel::Speed);
     let engine =
         Engine::new(&config).map_err(|e| InternalError(format!("wasmtime engine error: {e}")))?;
-    let module = Module::from_file(&engine, &wasm_path)
+    let component = Component::from_file(&engine, &wasm_path)
         .map_err(|e| InternalError(format!("wasmtime compile guest error: {e}")))?;
-    let _ = COMPILED.set(CompiledGuest { engine, module });
+    let _ = COMPILED.set(CompiledGuest { engine, component });
     Ok(COMPILED.get().expect("compiled guest initialized"))
 }
 
-fn write_host_error(
-    caller: &mut Caller<'_, HostState>,
-    memory: Memory,
-    err_ptr: u32,
-    err_cap: u32,
-    err_len_out: u32,
-    msg: &str,
-) {
-    let bytes = msg.as_bytes();
-    let copy_len = bytes.len().min(err_cap as usize);
-    let slice = bytes.get(..copy_len).unwrap_or(bytes);
-    let _ = memory.write(&mut *caller, err_ptr as usize, slice);
-    let len_bytes = (copy_len as u32).to_le_bytes();
-    let _ = memory.write(&mut *caller, err_len_out as usize, &len_bytes);
+/// Link each generated core module to the same heap, table, and exception tag as the VM.
+async fn compile_module(
+    mut store: StoreContextMut<'_, HostState>,
+    bytes: &[u8],
+) -> wasmtime::Result<u32> {
+    let started = Instant::now();
+    let guest = store
+        .data()
+        .guest
+        .ok_or_else(|| wasmtime::format_err!("missing VM exports"))?;
+    let module = Module::new(store.engine(), bytes)?;
+    let mut imports = Vec::with_capacity(3);
+    for import in module.imports() {
+        imports.push(match (import.module(), import.name()) {
+            ("env", "memory") => Extern::Memory(guest.memory),
+            ("env", "__indirect_function_table") => Extern::Table(guest.table),
+            ("env", "__ristretto_exc_tag") => Extern::Tag(guest.exc_tag),
+            (m, n) => wasmtime::bail!("unexpected JIT module import {m}.{n}"),
+        });
+    }
+    let instance = Instance::new_async(&mut store, &module, &imports).await?;
+    let func = instance
+        .get_func(&mut store, "f")
+        .ok_or_else(|| wasmtime::format_err!("JIT module missing export `f`"))?;
+    let slot = if let Some(reused) = store.data_mut().free_slots.pop() {
+        reused
+    } else {
+        let base = guest
+            .table
+            .grow(&mut store, TABLE_GROWTH_BATCH, Ref::Func(None))?;
+        let free = &mut store.data_mut().free_slots;
+        for extra in (base + 1)..(base + TABLE_GROWTH_BATCH) {
+            free.push(u32::try_from(extra)?);
+        }
+        u32::try_from(base)?
+    };
+    if let Err(error) = guest
+        .table
+        .set(&mut store, u64::from(slot), Ref::Func(Some(func)))
+    {
+        store.data_mut().free_slots.push(slot);
+        return Err(error);
+    }
+    let data = store.data_mut();
+    data.compiled_count += 1;
+    data.compile_ns = data
+        .compile_ns
+        .saturating_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    Ok(slot)
+}
+
+async fn execute_component(
+    guest: &CompiledGuest,
+    store: &mut Store<HostState>,
+) -> wasmtime::Result<i32> {
+    let mut linker = Linker::<HostState>::new(&guest.engine);
+    p3::add_to_linker(&mut linker)?;
+    wasmtime_wasi_http::p3::add_to_linker(&mut linker)?;
+    let mut compiler = linker.instance("ristretto:jit/compiler")?;
+    compiler.func_wrap_async("compile", |store, (bytes,): (Vec<u8>,)| {
+        Box::new(async move {
+            let result = compile_module(store, &bytes)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            Ok((result,))
+        })
+    })?;
+    compiler.func_wrap("release", |mut store, (slot,): (u32,)| {
+        let guest = store
+            .data()
+            .guest
+            .ok_or_else(|| wasmtime::format_err!("missing VM exports"))?;
+        guest
+            .table
+            .set(&mut store, u64::from(slot), Ref::Func(None))?;
+        let state = store.data_mut();
+        state.free_slots.push(slot);
+        state.released_count += 1;
+        Ok(())
+    })?;
+
+    let command = WasiCommand::instantiate_async(&mut *store, &guest.component, &linker).await?;
+    // The canonical ABI passes the module bytes, but generated functions must still
+    // be installed in the Rust guest's own indirect function table.
+    let (memory, table) = store
+        .debug_all_instances()
+        .into_iter()
+        .find_map(|instance| {
+            Some((
+                instance.get_memory(&mut *store, "memory")?,
+                instance.get_table(&mut *store, "__indirect_function_table")?,
+            ))
+        })
+        .ok_or_else(|| {
+            wasmtime::format_err!("missing guest memory or __indirect_function_table")
+        })?;
+    let tag_ty = TagType::new(FuncType::new(&guest.engine, [ValType::I64], []));
+    let exc_tag = Tag::new(&mut *store, &tag_ty)?;
+    store.data_mut().guest = Some(GuestExports {
+        memory,
+        table,
+        exc_tag,
+    });
+
+    let result = store
+        .run_concurrent(async move |accessor| command.wasi_cli_run().call_run(accessor).await)
+        .await?;
+    match result {
+        Ok(Ok(())) => Ok(0),
+        Ok(Err(())) => Ok(1),
+        Err(error) => match error.downcast_ref::<wasmtime_wasi::I32Exit>() {
+            Some(exit) => Ok(exit.0),
+            None => Err(error),
+        },
+    }
 }
 
 fn run_guest(
@@ -205,234 +385,28 @@ fn run_guest(
     let mut store = Store::new(
         &guest.engine,
         HostState {
-            wasi: wasi_builder.build_p1(),
-            exc_tag: None,
-            memory: None,
-            table: None,
+            wasi: wasi_builder.build(),
+            http: WasiHttpCtx::default(),
+            offline: Offline,
+            resources: ResourceTable::new(),
+            guest: None,
             free_slots: Vec::new(),
             compiled_count: 0,
             released_count: 0,
             compile_ns: 0,
         },
     );
-    let tag_ty = TagType::new(FuncType::new(&guest.engine, [ValType::I64], []));
-    let exc_tag = Tag::new(&mut store, &tag_ty)
-        .map_err(|e| InternalError(format!("wasmtime tag creation failed: {e}")))?;
-    store.data_mut().exc_tag = Some(exc_tag);
-
-    let mut linker: Linker<HostState> = Linker::new(&guest.engine);
-    p1::add_to_linker_sync(&mut linker, |state: &mut HostState| &mut state.wasi)
-        .map_err(|e| InternalError(format!("wasi linker error: {e}")))?;
-
-    linker
-        .func_wrap(
-            "ristretto_jit",
-            "compile",
-            |mut caller: Caller<'_, HostState>,
-             wasm_ptr: u32,
-             wasm_len: u32,
-             err_ptr: u32,
-             err_cap: u32,
-             err_len_out: u32|
-             -> u32 {
-                let started = Instant::now();
-                let memory = if let Some(m) = caller.data().memory {
-                    m
-                } else {
-                    let Some(m) = caller.get_export("memory").and_then(Extern::into_memory) else {
-                        return u32::MAX;
-                    };
-                    caller.data_mut().memory = Some(m);
-                    m
-                };
-                let table = if let Some(t) = caller.data().table {
-                    t
-                } else {
-                    let Some(t) = caller
-                        .get_export("__indirect_function_table")
-                        .and_then(Extern::into_table)
-                    else {
-                        write_host_error(
-                            &mut caller,
-                            memory,
-                            err_ptr,
-                            err_cap,
-                            err_len_out,
-                            "missing exported __indirect_function_table",
-                        );
-                        return u32::MAX;
-                    };
-                    caller.data_mut().table = Some(t);
-                    t
-                };
-                let mut wasm_bytes = vec![0u8; wasm_len as usize];
-                if let Err(err) = memory.read(&caller, wasm_ptr as usize, &mut wasm_bytes) {
-                    write_host_error(
-                        &mut caller,
-                        memory,
-                        err_ptr,
-                        err_cap,
-                        err_len_out,
-                        &format!("memory.read failed: {err}"),
-                    );
-                    return u32::MAX;
-                }
-                let jit_module = match Module::new(caller.engine(), &wasm_bytes) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        write_host_error(
-                            &mut caller,
-                            memory,
-                            err_ptr,
-                            err_cap,
-                            err_len_out,
-                            &format!("Module::new failed: {err}"),
-                        );
-                        return u32::MAX;
-                    }
-                };
-                let exc_tag = caller.data().exc_tag;
-                let mut imports = Vec::with_capacity(3);
-                for imp in jit_module.imports() {
-                    match (imp.module(), imp.name()) {
-                        ("env", "memory") => imports.push(Extern::Memory(memory)),
-                        ("env", "__indirect_function_table") => imports.push(Extern::Table(table)),
-                        ("env", "__ristretto_exc_tag") => {
-                            let Some(tag) = exc_tag else {
-                                write_host_error(
-                                    &mut caller,
-                                    memory,
-                                    err_ptr,
-                                    err_cap,
-                                    err_len_out,
-                                    "missing shared exception tag",
-                                );
-                                return u32::MAX;
-                            };
-                            imports.push(Extern::Tag(tag));
-                        }
-                        (m, n) => {
-                            write_host_error(
-                                &mut caller,
-                                memory,
-                                err_ptr,
-                                err_cap,
-                                err_len_out,
-                                &format!("unexpected JIT module import {m}.{n}"),
-                            );
-                            return u32::MAX;
-                        }
-                    }
-                }
-                let instance = match Instance::new(&mut caller, &jit_module, &imports) {
-                    Ok(inst) => inst,
-                    Err(err) => {
-                        write_host_error(
-                            &mut caller,
-                            memory,
-                            err_ptr,
-                            err_cap,
-                            err_len_out,
-                            &format!("Instance::new failed: {err}"),
-                        );
-                        return u32::MAX;
-                    }
-                };
-                let Some(func) = instance.get_func(&mut caller, "f") else {
-                    write_host_error(
-                        &mut caller,
-                        memory,
-                        err_ptr,
-                        err_cap,
-                        err_len_out,
-                        "JIT module missing export `f`",
-                    );
-                    return u32::MAX;
-                };
-                let slot = if let Some(reused) = caller.data_mut().free_slots.pop() {
-                    reused
-                } else {
-                    let base = match table.grow(&mut caller, TABLE_GROWTH_BATCH, Ref::Func(None)) {
-                        Ok(base) => base,
-                        Err(err) => {
-                            write_host_error(
-                                &mut caller,
-                                memory,
-                                err_ptr,
-                                err_cap,
-                                err_len_out,
-                                &format!("table.grow failed: {err}"),
-                            );
-                            return u32::MAX;
-                        }
-                    };
-                    let free = &mut caller.data_mut().free_slots;
-                    for extra in (base + 1)..(base + TABLE_GROWTH_BATCH) {
-                        free.push(extra as u32);
-                    }
-                    base as u32
-                };
-                if let Err(err) = table.set(&mut caller, u64::from(slot), Ref::Func(Some(func))) {
-                    caller.data_mut().free_slots.push(slot);
-                    write_host_error(
-                        &mut caller,
-                        memory,
-                        err_ptr,
-                        err_cap,
-                        err_len_out,
-                        &format!("table.set failed: {err}"),
-                    );
-                    return u32::MAX;
-                }
-                let data = caller.data_mut();
-                let dt_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                data.compiled_count += 1;
-                data.compile_ns = data.compile_ns.saturating_add(dt_ns);
-                slot
-            },
-        )
-        .map_err(|e| InternalError(format!("link compile failed: {e}")))?;
-
-    linker
-        .func_wrap(
-            "ristretto_jit",
-            "release",
-            |mut caller: Caller<'_, HostState>, slot: u32| {
-                let table = caller.data().table.or_else(|| {
-                    caller
-                        .get_export("__indirect_function_table")
-                        .and_then(Extern::into_table)
-                });
-                if let Some(table) = table {
-                    let _ = table.set(&mut caller, u64::from(slot), Ref::Func(None));
-                }
-                let data = caller.data_mut();
-                data.free_slots.push(slot);
-                data.released_count += 1;
-            },
-        )
-        .map_err(|e| InternalError(format!("link release failed: {e}")))?;
-
-    let instance = linker
-        .instantiate(&mut store, &guest.module)
-        .map_err(|e| InternalError(format!("instantiate wasm_jit_guest failed: {e}")))?;
-    let start = instance
-        .get_typed_func::<(), ()>(&mut store, "_start")
-        .map_err(|e| InternalError(format!("missing _start export: {e}")))?;
-    let exit_code = match start.call(&mut store, ()) {
-        Ok(()) => 0,
-        Err(err) => {
-            if let Some(exit) = err.downcast_ref::<wasmtime_wasi::I32Exit>() {
-                exit.0
-            } else {
-                let stdout = String::from_utf8_lossy(&stdout_pipe.contents()).into_owned();
-                let stderr = String::from_utf8_lossy(&stderr_pipe.contents()).into_owned();
-                return Err(InternalError(format!(
-                    "wasmtime trap: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
-                )));
-            }
-        }
-    };
+    let exit_code = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(execute_component(guest, &mut store))
+        .map_err(|error| {
+            let stdout = String::from_utf8_lossy(&stdout_pipe.contents()).into_owned();
+            let stderr = String::from_utf8_lossy(&stderr_pipe.contents()).into_owned();
+            InternalError(format!(
+                "wasmtime error: {error:#}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ))
+        })?;
     let data = store.data();
     let host_compiled = data.compiled_count;
     let host_released = data.released_count;
@@ -701,7 +675,8 @@ fn wasmtime_conformance_jit_and_protected_suite() -> Result<()> {
             wasm_out.stdout, wasm_out.stderr
         );
         assert_eq!(
-            wasm_out.stdout, expected,
+            wasm_out.stdout.replace("\r\n", "\n"),
+            expected.replace("\r\n", "\n"),
             "conformance {name} output mismatch vs reference JDK"
         );
         assert!(

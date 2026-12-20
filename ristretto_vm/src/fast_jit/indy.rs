@@ -714,15 +714,11 @@ async fn try_resolve_constructor_fast(
     if resolved.method.is_static() || resolved.declaring_class.name() != target_class.name() {
         return Ok(None);
     }
-    if vm
-        .method_registry()
-        .method(
-            resolved.declaring_class.name(),
-            resolved.method.name(),
-            resolved.method.descriptor(),
-        )
-        .is_some()
-    {
+    if vm.method_registry().has_any_entry(
+        resolved.declaring_class.name(),
+        resolved.method.name(),
+        resolved.method.descriptor(),
+    ) {
         return Ok(None);
     }
 
@@ -905,16 +901,15 @@ async fn try_resolve_direct_fast(
     let Some(compiler) = vm.compiler() else {
         return Ok(None);
     };
-    let callee_fn = if let Some(intrinsic) = vm.method_registry().method(
-        resolved.declaring_class.name(),
-        resolved.method.name(),
-        resolved.method.descriptor(),
-    ) {
+    let callee_fn = if let Some(intrinsic) = vm
+        .method_registry()
+        .bind(resolved.declaring_class.name(), &resolved.method)?
+    {
         compiler.compile_sync_intrinsic(
             thread,
             &resolved.declaring_class,
             &resolved.method,
-            *intrinsic,
+            intrinsic,
         )
     } else {
         compiler

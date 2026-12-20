@@ -3,7 +3,7 @@ use crate::JavaError::NullPointerException;
 use crate::Result;
 use crate::frame::{ExecutionResult, Frame, MethodCall};
 use crate::instruction::{receiver_class, resolve_method_ref};
-use crate::intrinsic_methods::IntrinsicMethod;
+use crate::intrinsic_methods::BoundIntrinsic;
 use crate::method_ref_cache::{
     InvokeKind, ReceiverTarget, ResolvedMethodRef, method_can_inline_interpret,
 };
@@ -51,7 +51,7 @@ pub(crate) async fn select_virtual_target(
     frame: &Frame,
     resolution: &ResolvedMethodRef,
     receiver: &Value,
-) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
+) -> Result<(ResolvedMethod, Option<BoundIntrinsic>)> {
     let thread = frame.thread()?;
     select_virtual_target_for_thread(&thread, resolution, receiver).await
 }
@@ -60,7 +60,7 @@ pub(crate) async fn select_virtual_target_for_thread(
     thread: &Arc<crate::Thread>,
     resolution: &ResolvedMethodRef,
     receiver: &Value,
-) -> Result<(ResolvedMethod, Option<IntrinsicMethod>)> {
+) -> Result<(ResolvedMethod, Option<BoundIntrinsic>)> {
     let reference = match receiver {
         Value::Object(Some(reference)) => reference,
         Value::Object(None) => {
@@ -137,12 +137,7 @@ pub(crate) async fn select_virtual_target_for_thread(
         let vm = thread.vm()?;
         let intrinsic = vm
             .method_registry()
-            .method(
-                target.declaring_class.name(),
-                target.method.name(),
-                target.method.descriptor(),
-            )
-            .copied();
+            .bind(target.declaring_class.name(), &target.method)?;
         let receiver_type_id = object_class.gc_type_id(vm.garbage_collector()).unwrap_or(0);
         let can_inline_interpret = method_can_inline_interpret(&target.method, intrinsic);
         resolution.dispatch.store(ReceiverTarget {

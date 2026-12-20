@@ -279,7 +279,7 @@ where
     serde_json::from_slice::<T>(&bytes).map_err(|error| Error::SerdeError(error.to_string()))
 }
 
-#[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+#[cfg(target_os = "wasi")]
 #[expect(clippy::unused_async)]
 pub(crate) async fn get_bytes(
     url: &str,
@@ -289,18 +289,6 @@ pub(crate) async fn get_bytes(
     let url = build_url(url, query);
     let headers = headers.clone();
     wstd::runtime::block_on(async move { fetch_bytes(&url, &headers).await })
-}
-
-#[cfg(all(target_os = "wasi", target_env = "p1"))]
-#[expect(clippy::unused_async)]
-pub(crate) async fn get_bytes(
-    _url: &str,
-    _headers: &Headers,
-    _query: &[(&str, &str)],
-) -> Result<Vec<u8>> {
-    Err(Error::RequestError(
-        "HTTP requests are not supported on wasm32-wasip1".to_string(),
-    ))
 }
 
 #[cfg(target_os = "wasi")]
@@ -334,7 +322,7 @@ pub(crate) async fn download_to_temp_file(
     Ok((archive, digest))
 }
 
-#[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+#[cfg(target_os = "wasi")]
 fn build_url(url: &str, query: &[(&str, &str)]) -> String {
     if query.is_empty() {
         return url.to_string();
@@ -348,7 +336,7 @@ fn build_url(url: &str, query: &[(&str, &str)]) -> String {
     [url, separator, &pairs].concat()
 }
 
-#[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+#[cfg(target_os = "wasi")]
 fn urlencode(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(value.len());
@@ -366,7 +354,7 @@ fn urlencode(value: &str) -> String {
 }
 
 /// Follow up to 10 redirects when fetching a URL via wstd, detecting cycles.
-#[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+#[cfg(target_os = "wasi")]
 async fn fetch_bytes(initial_url: &str, headers: &Headers) -> Result<Vec<u8>> {
     use std::collections::HashSet;
     use wstd::http::{Body, Client, Request};
@@ -425,7 +413,7 @@ async fn fetch_bytes(initial_url: &str, headers: &Headers) -> Result<Vec<u8>> {
     ))
 }
 
-#[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+#[cfg(target_os = "wasi")]
 fn resolve_redirect(base: &str, location: &str) -> String {
     if location.starts_with("http://") || location.starts_with("https://") {
         return location.to_string();

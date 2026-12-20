@@ -58,14 +58,13 @@ fn expand_inline_frames(sf: &FastShadowFrame) -> (usize, Vec<SyncedFastFrame>) {
 }
 
 /// RAII guard mirroring active direct-JIT and inlined `FastShadowFrame`s onto `thread.stack`
-/// for the duration of an async VM slow-path call, popping them cleanly on drop.
+/// for the duration of a VM slow path or custom callback, popping them cleanly on drop.
 pub(super) struct FastStackSyncGuard<'a> {
     thread: &'a Thread,
     pushed: usize,
 }
 
 impl<'a> FastStackSyncGuard<'a> {
-    #[cfg(not(target_family = "wasm"))]
     pub(super) fn enter(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'a>) -> Self {
         Self::enter_inner(jit_ctx, vm_ctx, false)
     }

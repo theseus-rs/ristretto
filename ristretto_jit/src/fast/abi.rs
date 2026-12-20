@@ -1709,7 +1709,7 @@ impl FastIcTable {
         false
     }
 
-    /// Returns the pinned address of [`Self::mega_profile_ready`] for JIT profile triggers.
+    /// Returns the pinned address of `Self::mega_profile_ready` for JIT profile triggers.
     #[must_use]
     pub fn mega_profile_ready_ptr(&self) -> *const AtomicU32 {
         &raw const self.mega_profile_ready
@@ -1738,13 +1738,13 @@ impl FastIcTable {
             && self.mega_profile_ready.swap(0, Ordering::AcqRel) != 0
     }
 
-    /// Returns the pinned address of [`Self::pic_miss_reopt_ready`] for JIT guard-miss triggers.
+    /// Returns the pinned address of `Self::pic_miss_reopt_ready` for JIT guard-miss triggers.
     #[must_use]
     pub fn pic_miss_reopt_ready_ptr(&self) -> *const AtomicU32 {
         &raw const self.pic_miss_reopt_ready
     }
 
-    /// Returns the pinned address of [`Self::guarded_miss_hits`] for JIT guard-miss counting.
+    /// Returns the pinned address of `Self::guarded_miss_hits` for JIT guard-miss counting.
     #[must_use]
     pub fn guarded_miss_hits_ptr(&self) -> *const AtomicU32 {
         &raw const self.guarded_miss_hits
@@ -1757,13 +1757,13 @@ impl FastIcTable {
         self.guarded_miss_hits.load(Ordering::Relaxed)
     }
 
-    /// Returns the pinned address of [`Self::t1_invocations`] for `wasm32` Tier-1 hotness counting.
+    /// Returns the pinned address of `Self::t1_invocations` for `wasm32` Tier-1 hotness counting.
     #[must_use]
     pub fn t1_invocations_ptr(&self) -> *const AtomicU32 {
         &raw const self.t1_invocations
     }
 
-    /// Returns the pinned address of [`Self::t1_promote_ready`] for `wasm32` Tier-1->Tier-2 promotion.
+    /// Returns the pinned address of `Self::t1_promote_ready` for `wasm32` Tier-1->Tier-2 promotion.
     #[must_use]
     pub fn t1_promote_ready_ptr(&self) -> *const AtomicU32 {
         &raw const self.t1_promote_ready
