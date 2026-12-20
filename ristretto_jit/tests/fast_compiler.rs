@@ -39,6 +39,7 @@ const TEST_HEAP_ABI: FlatHeapAbi = FlatHeapAbi {
     aux_offset: 12,
     block_mask: 0x7FFF,
     obj_start_bitmap_offset: 0,
+    inline_cards_offset: 0,
     max_immix_object_size: 8192,
     card_shift: 9,
     card_dirty: 1,
@@ -118,6 +119,9 @@ fn test_jit_context(flag: &u8) -> FastJitContext {
         thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
         thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
         thin_lock_pad: 0,
+        jit_stack_ptr: std::ptr::null_mut(),
+        coop_budget: 0,
+        coop_yield_pending: 0,
     }
 }
 
@@ -1565,7 +1569,7 @@ fn large_shadow_frame_triggers_weighted_depth_overflow_before_512() -> Result<()
     }
 
     // 2048 locals -> 16 KiB `roots_slot` -> depth_cost = 1 + (16448 / 2048) = 9,
-    // so max_allowed_depth = 512 - 9 = 503.
+    // so max_allowed_depth = MAX_FAST_CALL_DEPTH - 9.
     let cf = build_static_class(
         "(I)I",
         &[

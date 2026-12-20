@@ -1,6 +1,6 @@
 use super::exceptions::record_error;
 use super::monitor::inflate_current_thread_thin_lock;
-use super::{ctx_and_vm, encode_opt_value, guard_ffi, run_async_gc_safe, tlab_sync_in};
+use super::{ctx_and_vm, encode_opt_value, guard_ffi, run_async_gc_safe_coop, tlab_sync_in};
 use crate::intrinsic_methods::IntrinsicMethod;
 use ristretto_classfile::FieldType;
 use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, GcObject, Value};
@@ -21,6 +21,10 @@ pub(crate) struct SyncIntrinsicDesc {
     /// Pure intrinsics such as `System.nanoTime` or `System.arraycopy` do not need to inflate
     /// active per-thread thin locks.
     pub(crate) may_touch_monitors: bool,
+    /// True for pure leaf intrinsics (`System.currentTimeMillis`, `System.nanoTime`, `Math.*`,
+    /// `Float.*`, `Double.*`) that never allocate, never touch GC/TLAB state, and never call back
+    /// into Java, allowing direct invocation without lazy TLAB flush or mark-word reload checks.
+    pub(crate) pure_no_gc: bool,
 }
 
 /// Packs up to 8 raw Fast-JIT arguments into zero-refcount [`BorrowedValue`] cells.
@@ -131,6 +135,29 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
                 unsafe { std::slice::from_raw_parts(args_ptr, desc.arg_kinds.len()) }
             };
 
+            // Ultra-fast direct path for pure non-allocating leaf intrinsics (`currentTimeMillis`,
+            // `nanoTime`, `Math.*`, `Float.*`, `Double.*`): skip TLAB flush, mark-word check, and
+            // monitor inflation completely.
+            if desc.pure_no_gc
+                && let IntrinsicMethod::SyncFast { try_fast, .. } = desc.intrinsic
+            {
+                let fast_res = if desc.arg_kinds.is_empty() {
+                    Some(try_fast(vm_ctx.thread, &[]))
+                } else {
+                    let mut borrowed_buf = [BorrowedValue::Int(0); 8];
+                    decode_borrowed_args(vm_ctx.gc, &desc.arg_kinds, raw_args, &mut borrowed_buf)
+                        .and_then(|n| borrowed_buf.get(..n))
+                        .map(|borrowed_args| try_fast(vm_ctx.thread, borrowed_args))
+                };
+                if let Some(res) = fast_res {
+                    match res {
+                        Ok(Some(ret)) => return BorrowedReturn::into_raw_bits(ret) as i64,
+                        Err(err) => return record_intrinsic_error(jit_ctx, vm_ctx, err),
+                        Ok(None) => {}
+                    }
+                }
+            }
+
             // Zero-refcount borrowed fast path for `SyncFast` and `AsyncFast`.
             if let IntrinsicMethod::SyncFast { try_fast, .. }
             | IntrinsicMethod::AsyncFast { try_fast, .. } = desc.intrinsic
@@ -184,11 +211,15 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
                     ..
                 } => {
                     let thread = vm_ctx.thread.clone();
-                    run_async_gc_safe(
+                    let Some(async_res) = run_async_gc_safe_coop(
                         jit_ctx,
                         vm_ctx,
                         async move { async_fn(thread, params).await },
-                    )
+                        |opt_val| opt_val,
+                    ) else {
+                        return 0;
+                    };
+                    async_res
                 }
             };
 

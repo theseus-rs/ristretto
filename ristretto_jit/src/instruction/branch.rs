@@ -553,7 +553,7 @@ pub(crate) fn ifnull(
         .get(&else_address)
         .ok_or_else(|| InvalidBlockAddress(address))?;
 
-    let null = function_builder.ins().iconst(types::I64, 0);
+    let null = function_builder.ins().iconst(stack.ptr_type(), 0);
     let condition_value = function_builder.ins().icmp(IntCC::Equal, value, null);
     let block_arguments = stack.as_block_arguments();
     function_builder.ins().brif(
@@ -589,7 +589,7 @@ pub(crate) fn ifnonnull(
         .get(&else_address)
         .ok_or_else(|| InvalidBlockAddress(address))?;
 
-    let null = function_builder.ins().iconst(types::I64, 0);
+    let null = function_builder.ins().iconst(stack.ptr_type(), 0);
     let condition_value = function_builder.ins().icmp(IntCC::NotEqual, value, null);
     let block_arguments = stack.as_block_arguments();
     function_builder.ins().brif(

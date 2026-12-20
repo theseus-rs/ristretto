@@ -1,7 +1,7 @@
 use crate::Result;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
-use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
+use cranelift::prelude::{FunctionBuilder, InstBuilder};
 
 /// # References
 /// - [JVMS §6.5.aconst_null](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.aconst_null)
@@ -9,7 +9,7 @@ pub(crate) fn aconst_null(
     function_builder: &mut FunctionBuilder<'_>,
     stack: &mut OperandStack,
 ) -> Result<()> {
-    let null = function_builder.ins().iconst(types::I64, 0);
+    let null = function_builder.ins().iconst(stack.ptr_type(), 0);
     stack.push_object(function_builder, null)?;
     Ok(())
 }

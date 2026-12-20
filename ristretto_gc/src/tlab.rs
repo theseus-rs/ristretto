@@ -1073,7 +1073,7 @@ impl ExecutionContext {
             .tlab
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tlab) = guard.as_mut() {
+        let res = if let Some(tlab) = guard.as_mut() {
             flush_pending_jit_tlab_into(tlab, &self.inner.slot);
             let delta = (cursor as usize).saturating_sub(span_start as usize);
             tlab.cursor = cursor;
@@ -1095,7 +1095,27 @@ impl ExecutionContext {
                 std::ptr::null_mut(),
                 self.inner.collector.current_alloc_mark_word(),
             )
+        };
+        drop(guard);
+        #[cfg(target_family = "wasm")]
+        if self.inner.collector.satb_is_active() && !crate::cell::has_guards() {
+            while !self.inner.collector.step() {}
+            let guard = self
+                .inner
+                .slot
+                .tlab
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tlab) = guard.as_ref() {
+                return (tlab.cursor, tlab.limit, tlab.alloc_mark_word);
+            }
+            return (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                self.inner.collector.current_alloc_mark_word(),
+            );
         }
+        res
     }
 
     /// Cold JIT flat allocation slow path: flushes JIT TLAB state and active `ShadowFrame`

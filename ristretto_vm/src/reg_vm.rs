@@ -123,16 +123,18 @@ impl RegVmCache {
 
     /// Returns observed concrete receiver Immix `type_id`s recorded at bytecode offset `bci`
     /// during Tier-0 Register-VM execution (used by Stage-4 Tier-2 speculative inlining).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn observed_call_receivers(&self, method: &Arc<Method>, bci: u32) -> Vec<u32> {
         let key = Arc::as_ptr(method) as usize;

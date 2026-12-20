@@ -8,13 +8,13 @@
 use super::exceptions::record_error;
 use super::{
     arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, encode_opt_value, guard_ffi,
-    run_async_gc_safe_deopt,
+    run_async_gc_safe_deopt_coop,
 };
 use crate::Error::InternalError;
 use crate::thread::DeoptFrameInput;
 use ristretto_classloader::{GcObject, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
-use ristretto_jit::fast::{FastIcTable, FastJitContext, FastValueKind};
+use ristretto_jit::fast::{DeoptReason, FastIcTable, FastJitContext, FastValueKind};
 use std::sync::Arc;
 
 #[inline]
@@ -38,6 +38,10 @@ fn decode_deopt_value(gc: &Arc<GarbageCollector>, kind: FastValueKind, raw: u64)
 /// Always returns the final encoded return value of the deoptimized method (or records a pending
 /// exception into `ctx.pending_exception`), after which the compiled function jumps directly to
 /// its epilogue.
+#[expect(
+    clippy::too_many_lines,
+    reason = "deoptimization trap reconstructs the full inline frame chain and handles cooperative yields"
+)]
 pub(super) extern "C" fn jit_fast_deopt_trap(
     ctx: *mut FastJitContext,
     site_id: i32,
@@ -63,7 +67,9 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
                 );
                 return 0;
             };
-            let _deopt_count = ic_table.record_deopt();
+            if !matches!(site.reason, DeoptReason::CoopYield | DeoptReason::ColdThrow) {
+                let _deopt_count = ic_table.record_deopt();
+            }
 
             let raw_vals = if nvals > 0 && !vals_ptr.is_null() {
                 // SAFETY: JIT packs `nvals` initialized 64-bit value words into `vals_ptr`.
@@ -101,8 +107,23 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
                     locals,
                     stack,
                     has_return_type: desc.has_return_type,
+                    #[cfg(target_family = "wasm")]
+                    sync_monitor: None,
                 });
             }
+
+            // Single-threaded `wasm32` cooperative yield: push captured continuation frames onto
+            // `vm_ctx.coop_frames` without invalidating compiled code, and unwind directly to the
+            // enclosing async `execute_fast` / `execute_fast_osr`.
+            #[cfg(target_family = "wasm")]
+            if site.reason == DeoptReason::CoopYield {
+                for frame in frames.into_iter().rev() {
+                    vm_ctx.coop_frames.push(frame);
+                }
+                return 0;
+            }
+            #[cfg(not(target_family = "wasm"))]
+            let _ = (DeoptReason::CoopYield, DeoptReason::ColdThrow);
 
             let Some(root_frame) = frames.first() else {
                 record_error(
@@ -119,7 +140,11 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
 
             // Notify compiler to evict the deoptimized compiled function so subsequent calls either
             // recompile with updated profiles or stay on the Register VM if deopts repeat.
-            if let Some(compiler) = vm_ctx.vm.compiler() {
+            // `DeoptReason::ColdThrow` intentionally skips invalidation so rare `athrow`-only tails
+            // run synchronously in the Register VM without discarding hot compiled Wasm code.
+            if site.reason != DeoptReason::ColdThrow
+                && let Some(compiler) = vm_ctx.vm.compiler()
+            {
                 compiler.on_deopt(root_method_ptr);
             }
 
@@ -141,9 +166,14 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
             };
 
             let thread = vm_ctx.thread.clone();
-            let outcome = run_async_gc_safe_deopt(jit_ctx, vm_ctx, async move {
-                thread.execute_deopt_frames(frames, is_root_jit_frame).await
-            });
+            let Some(outcome) = run_async_gc_safe_deopt_coop(
+                jit_ctx,
+                vm_ctx,
+                async move { thread.execute_deopt_frames(frames, is_root_jit_frame).await },
+                |res| res,
+            ) else {
+                return 0;
+            };
 
             match outcome {
                 Ok(result) => encode_opt_value(result, root_ret_type.as_ref()) as i64,

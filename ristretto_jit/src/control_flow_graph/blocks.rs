@@ -20,6 +20,22 @@ pub(crate) fn get_blocks(
     instructions: &[Instruction],
     exception_table: &[ExceptionTableEntry],
 ) -> Result<(Block, AHashMap<usize, Block>, Vec<Value>)> {
+    get_blocks_for_ptr(
+        function_builder,
+        constant_pool,
+        instructions,
+        exception_table,
+        cranelift::prelude::types::I64,
+    )
+}
+
+pub(crate) fn get_blocks_for_ptr(
+    function_builder: &mut FunctionBuilder<'_>,
+    constant_pool: &ConstantPool<'_>,
+    instructions: &[Instruction],
+    exception_table: &[ExceptionTableEntry],
+    ptr_type: Type,
+) -> Result<(Block, AHashMap<usize, Block>, Vec<Value>)> {
     let states = analyze_stacks(constant_pool, instructions, exception_table)?;
     let entry_block = function_builder.create_block();
     let mut blocks = AHashMap::default();
@@ -28,7 +44,7 @@ pub(crate) fn get_blocks(
     let mut addresses = states.keys().copied().collect::<Vec<_>>();
     addresses.sort_unstable();
     for address in addresses {
-        create_block_with_parameters(function_builder, &states, address, &mut blocks);
+        create_block_with_parameters(function_builder, &states, address, ptr_type, &mut blocks);
     }
     let mut reference_parameters = Vec::new();
     for (address, block) in &blocks {
@@ -188,6 +204,7 @@ pub(crate) fn create_block_with_parameters(
     function_builder: &mut FunctionBuilder<'_>,
     stack_states: &AHashMap<usize, TypeStack>,
     address: usize,
+    ptr_type: Type,
     blocks: &mut AHashMap<usize, Block>,
 ) {
     blocks.entry(address).or_insert_with(|| {
@@ -197,7 +214,7 @@ pub(crate) fn create_block_with_parameters(
             let types: Vec<_> = stack_types
                 .as_slice()
                 .iter()
-                .map(|kind| kind.machine_type())
+                .map(|kind| kind.machine_type_for(ptr_type))
                 .collect();
             append_block_params(function_builder, block, &types);
         }

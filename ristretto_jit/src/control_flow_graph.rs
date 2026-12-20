@@ -91,9 +91,7 @@ mod type_stack;
 pub(crate) use type_stack::StackType;
 
 /// Exports functions for appending parameters to blocks and retrieving the block structure
-#[cfg(not(target_family = "wasm"))]
-pub(crate) use blocks::{falls_through, get_blocks};
+pub(crate) use blocks::{falls_through, get_blocks_for_ptr};
 
 /// Exports traits for analyzing control flow of instructions
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use control_flow::InstructionControlFlow;

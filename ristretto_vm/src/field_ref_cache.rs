@@ -160,31 +160,35 @@ impl ResolvedFieldRef {
             .contains(FieldAccessFlags::VOLATILE)
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn has_protected_receiver(&self) -> bool {
         self.protected_receiver.is_some()
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn raw_instance_layout(&self) -> Option<(u32, FlatFieldKind, bool, bool)> {
         match self.storage {
@@ -198,16 +202,18 @@ impl ResolvedFieldRef {
         }
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn static_storage_arc(&self) -> Option<Arc<StaticFieldStorage>> {
         match &self.storage {

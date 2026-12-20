@@ -231,23 +231,29 @@ impl VirtualWindow {
         let origin_y = usize::try_from(clamped.y.max(0)).unwrap_or(0);
         let patch_width = clamped.width as usize;
         let patch_height = clamped.height as usize;
-        let mut rgba = Vec::with_capacity(patch_width * patch_height * 4);
-        for row in origin_y..(origin_y + patch_height) {
+        let mut rgba = vec![0u8; patch_width * patch_height * 4];
+        let transparent = self.transparent;
+        for (dst_row_idx, row) in (origin_y..(origin_y + patch_height)).enumerate() {
             let row_start = row * stride + origin_x;
             let row_end = (row_start + patch_width).min(self.pixels.len());
             let Some(pixel_row) = self.pixels.get(row_start..row_end) else {
                 continue;
             };
-            for &argb in pixel_row {
-                let alpha = if self.transparent {
-                    ((argb >> 24) & 0xFF) as u8
-                } else {
-                    0xFF
-                };
-                let red = ((argb >> 16) & 0xFF) as u8;
-                let green = ((argb >> 8) & 0xFF) as u8;
-                let blue = (argb & 0xFF) as u8;
-                rgba.extend_from_slice(&[red, green, blue, alpha]);
+            let dst_base = dst_row_idx * patch_width * 4;
+            let Some(dst_bytes) = rgba.get_mut(dst_base..dst_base + pixel_row.len() * 4) else {
+                continue;
+            };
+            let (dst_pixels, _) = dst_bytes.as_chunks_mut::<4>();
+            if transparent {
+                for (&argb, dst) in pixel_row.iter().zip(dst_pixels) {
+                    let [b, g, r, a] = argb.to_le_bytes();
+                    *dst = [r, g, b, a];
+                }
+            } else {
+                for (&argb, dst) in pixel_row.iter().zip(dst_pixels) {
+                    let [b, g, r, _] = argb.to_le_bytes();
+                    *dst = [r, g, b, 0xFF];
+                }
             }
         }
         Some(WindowFrameUpdate {

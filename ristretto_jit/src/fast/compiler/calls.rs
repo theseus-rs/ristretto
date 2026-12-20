@@ -13,22 +13,24 @@ use super::{
     InlinePlanEntry, InlineProvider, KnownIntrinsic, PendingExceptionDispatch, ShadowState,
     ThrowPolicy, VirtualObject, call_target_info, class_has_final_instance_fields,
     classify_intrinsic, emit_inline_thin_monitorenter, emit_inline_thin_monitorexit,
+    i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64,
 };
 use crate::Error::{InternalError, InvalidBlockAddress, UnsupportedMethod};
 use crate::Result;
 use crate::control_flow_graph::{self, StackType};
 use crate::fast::abi::{
-    CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, DeoptReason, DeoptSite, FastIcTable,
-    FastJitContext, FastValueKind, FlatHeapAbi, IndyIc, MAX_REG_ARGS, PIC_ENTRIES,
+    AbiLayout, CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, DeoptFrameDesc, DeoptReason,
+    DeoptSite, FastIcTable, FastJitContext, FastValueKind, FlatHeapAbi, IndyIc, MAX_REG_ARGS,
+    PIC_ENTRIES,
 };
+use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::{CallTarget, call_signature};
 use crate::local_type::LocalType;
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
 use crate::reference_liveness::ReferenceLiveness;
 use ahash::{AHashMap, AHashSet};
-use cranelift::codegen::ir::{BlockArg, MemFlagsData, SigRef, StackSlot};
-use cranelift::codegen::isa::TargetIsa;
+use cranelift::codegen::ir::{BlockArg, BlockCall, JumpTableData, MemFlagsData, SigRef, StackSlot};
 use cranelift::prelude::*;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{ClassFile, FieldType, Method, MethodAccessFlags};
@@ -46,6 +48,7 @@ fn emit_call_ic_dispatch(
     target: CallTarget,
     ic_ptr: Value,
     recv_val: Option<Value>,
+    known_actual_tid: Option<Value>,
     raw_args: &[Value],
     done_block: Block,
     is_cold: bool,
@@ -64,299 +67,471 @@ fn emit_call_ic_dispatch(
     match target {
         CallTarget::Virtual(_) | CallTarget::Interface(_, _) => {
             let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
-            let prefer_mega_first = !is_cold
-                && emit.inliner.is_call_site_megamorphic(
-                    emit.declaring_class_ptr,
-                    emit.scope_id,
-                    bci,
-                );
-            let direct_block = mk_block(builder);
-            let poly_block = mk_block(builder);
-            let mega_valid = mk_block(builder);
-            builder.append_block_param(mega_valid, types::I64);
-            let fast_call_block = mk_block(builder);
-            builder.append_block_param(fast_call_block, types::I64);
-
-            let check_state_block = prefer_mega_first.then(|| {
-                // Known-megamorphic site: check `ic.mega_ptr != 0` on the very first branch
-                // (1 atomic load + 1 branch, skipping `state` load and DIRECT/POLY checks!).
-                let fallback_state = builder.create_block();
-                builder.set_cold_block(fallback_state);
-                let mega_ptr_addr = builder
+            let (cp_idx, _, kind_code) = call_target_info(target);
+            let is_direct_only =
+                emit.inliner
+                    .is_direct_virtual_call(emit.declaring_class_ptr, kind_code, cp_idx);
+            if is_direct_only {
+                let state = builder
                     .ins()
-                    .iadd_imm_s(ic_ptr, i64::from(CallIc::MEGA_PTR_OFFSET));
-                let mega_ptr =
+                    .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+                let direct_block = mk_block(builder);
+                let is_direct =
                     builder
                         .ins()
-                        .atomic_load(types::I64, MemFlagsData::trusted(), mega_ptr_addr);
-                builder.ins().brif(
-                    mega_ptr,
-                    mega_valid,
-                    &[BlockArg::Value(mega_ptr)],
-                    fallback_state,
-                    &[],
-                );
-                builder.seal_block(fallback_state);
-                builder.switch_to_block(fallback_state);
-                fallback_state
-            });
-
-            let state = builder
-                .ins()
-                .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
-
-            // Fast path 1: single-target devirtualized call (`final`, `private`, or CHA unique
-            // virtual/interface target) — 1 branch, zero PIC/type_id lookup.
-            let is_direct =
+                        .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
                 builder
                     .ins()
-                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
-            let check_poly = mk_block(builder);
-            builder
-                .ins()
-                .brif(is_direct, direct_block, &[], check_poly, &[]);
-            builder.seal_block(direct_block);
-            builder.seal_block(check_poly);
+                    .brif(is_direct, direct_block, &[], slow_block, &[]);
+                builder.seal_block(direct_block);
 
-            builder.switch_to_block(direct_block);
-            emit.emit_null_check(builder, locals, refs, recv, bci)?;
-            let fn_addr = builder
-                .ins()
-                .iadd_imm_s(ic_ptr, i64::from(CallIc::FN_PTR_OFFSET));
-            let fn_ptr = builder
-                .ins()
-                .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
-            builder
-                .ins()
-                .jump(fast_call_block, &[BlockArg::Value(fn_ptr)]);
-
-            // Fast path 2: 1..4-entry polymorphic inline cache (PIC).
-            builder.switch_to_block(check_poly);
-            let is_poly =
-                builder
+                builder.switch_to_block(direct_block);
+                if known_actual_tid.is_none() {
+                    emit.emit_null_check(builder, locals, refs, recv, bci)?;
+                }
+                let fn_addr = builder
                     .ins()
-                    .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::POLYMORPHIC_FAST));
-            if check_state_block.is_some() {
-                builder
-                    .ins()
-                    .brif(is_poly, poly_block, &[], slow_block, &[]);
+                    .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
+                let fn_ptr =
+                    builder
+                        .ins()
+                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
+                let leaf_state = if is_leaf {
+                    emit.shadow.spill_and_link_for_call(
+                        builder,
+                        locals,
+                        refs,
+                        ref_args,
+                        bci,
+                        emit.helpers.throw_stack_overflow,
+                        emit.epilogue_block,
+                    )?
+                } else {
+                    None
+                };
+                let ret = emit_direct_call_indirect(emit, builder, fn_ptr, raw_args)?;
+                emit.shadow.unlink_for_call(builder, leaf_state);
+                emit.emit_pending_exception_check(builder, bci);
+                builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
             } else {
-                let check_mega = mk_block(builder);
-                let mega_block = mk_block(builder);
-                builder
-                    .ins()
-                    .brif(is_poly, poly_block, &[], check_mega, &[]);
-                builder.seal_block(check_mega);
+                // Inside cold catch-handler bytecode on `wasm32`, omit the megamorphic hash table and
+                // profiling machinery and limit PIC probing to 2 entries so cold recovery paths stay
+                // compact (~300B vs ~1.7KB) while still accelerating direct/bimorphic catch calls.
+                let compact_cold = emit.abi.is_wasm32 && emit.in_cold_bytecode;
+                let prefer_mega_first = !compact_cold
+                    && emit.inliner.is_call_site_megamorphic(
+                        emit.declaring_class_ptr,
+                        emit.scope_id,
+                        bci,
+                    );
+                let direct_block = mk_block(builder);
+                let poly_block = mk_block(builder);
+                let mega_valid = (!compact_cold).then(|| {
+                    let blk = mk_block(builder);
+                    builder.append_block_param(blk, emit.ptr_type);
+                    blk
+                });
+                let fast_call_block = mk_block(builder);
+                builder.append_block_param(fast_call_block, emit.ptr_type);
 
-                // Fast path 3: open-addressed megamorphic dispatch table.
-                builder.switch_to_block(check_mega);
-                let is_mega =
+                let check_state_block =
+                    mega_valid.filter(|_| prefer_mega_first).map(|mega_valid| {
+                        // Known-megamorphic site: check `ic.mega_ptr != 0` on the very first branch
+                        // (1 atomic load + 1 branch, skipping `state` load and DIRECT/POLY checks!).
+                        let fallback_state = builder.create_block();
+                        builder.set_cold_block(fallback_state);
+                        let mega_ptr_addr = builder
+                            .ins()
+                            .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_mega_ptr));
+                        let mega_ptr = builder.ins().atomic_load(
+                            emit.ptr_type,
+                            MemFlagsData::trusted(),
+                            mega_ptr_addr,
+                        );
+                        builder.ins().brif(
+                            mega_ptr,
+                            mega_valid,
+                            &[BlockArg::Value(mega_ptr)],
+                            fallback_state,
+                            &[],
+                        );
+                        builder.seal_block(fallback_state);
+                        builder.switch_to_block(fallback_state);
+                        fallback_state
+                    });
+
+                let state = builder
+                    .ins()
+                    .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+
+                // Fast path 1: single-target devirtualized call (`final`, `private`, or CHA unique
+                // virtual/interface target) — 1 branch, zero PIC/type_id lookup.
+                let is_direct =
                     builder
                         .ins()
-                        .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::MEGAMORPHIC));
+                        .icmp_imm_s(IntCC::Equal, state, i64::from(CallIc::DIRECT_FAST));
+                let check_poly = mk_block(builder);
                 builder
                     .ins()
-                    .brif(is_mega, mega_block, &[], slow_block, &[]);
-                builder.seal_block(mega_block);
+                    .brif(is_direct, direct_block, &[], check_poly, &[]);
+                builder.seal_block(direct_block);
+                builder.seal_block(check_poly);
 
-                builder.switch_to_block(mega_block);
-                let mega_ptr_addr = builder
+                builder.switch_to_block(direct_block);
+                emit.emit_null_check(builder, locals, refs, recv, bci)?;
+                let fn_addr = builder
                     .ins()
-                    .iadd_imm_s(ic_ptr, i64::from(CallIc::MEGA_PTR_OFFSET));
-                let mega_ptr =
+                    .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
+                let fn_ptr =
                     builder
                         .ins()
-                        .atomic_load(types::I64, MemFlagsData::trusted(), mega_ptr_addr);
-                builder.ins().brif(
-                    mega_ptr,
-                    mega_valid,
-                    &[BlockArg::Value(mega_ptr)],
-                    slow_block,
-                    &[],
-                );
-            }
-            builder.seal_block(poly_block);
-            builder.seal_block(mega_valid);
-
-            // Single-load immutable PIC dispatch (zero seqlock, zero per-slot atomics).
-            builder.switch_to_block(poly_block);
-            emit.emit_null_check(builder, locals, refs, recv, bci)?;
-            let pic_ptr_addr = builder
-                .ins()
-                .iadd_imm_s(ic_ptr, i64::from(CallIc::PIC_PTR_OFFSET));
-            let pic_ptr =
-                builder
-                    .ins()
-                    .atomic_load(types::I64, MemFlagsData::trusted(), pic_ptr_addr);
-            let pic_valid = mk_block(builder);
-            builder.ins().brif(pic_ptr, pic_valid, &[], slow_block, &[]);
-            builder.seal_block(pic_valid);
-
-            builder.switch_to_block(pic_valid);
-            let actual_tid = builder.ins().load(
-                types::I32,
-                MemFlagsData::trusted().with_readonly(true),
-                recv,
-                emit.heap.type_id_offset as i32,
-            );
-            let probe_entry = mk_block(builder);
-            builder
-                .ins()
-                .brif(actual_tid, probe_entry, &[], slow_block, &[]);
-            builder.seal_block(probe_entry);
-
-            let mut cur_probe = probe_entry;
-            for slot in 0..PIC_ENTRIES {
-                builder.switch_to_block(cur_probe);
-                let cached_tid = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted().with_readonly(true),
-                    pic_ptr,
-                    CallIcPic::tid_offset(slot),
-                );
-                let tid_match = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
-                let hit_load_block = mk_block(builder);
-                let miss_block = mk_block(builder);
-                builder
-                    .ins()
-                    .brif(tid_match, hit_load_block, &[], miss_block, &[]);
-                builder.seal_block(hit_load_block);
-                builder.seal_block(miss_block);
-
-                builder.switch_to_block(hit_load_block);
-                let fn_ptr = builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted().with_readonly(true),
-                    pic_ptr,
-                    CallIcPic::fn_offset(slot),
-                );
+                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
                 builder
                     .ins()
                     .jump(fast_call_block, &[BlockArg::Value(fn_ptr)]);
 
-                builder.switch_to_block(miss_block);
-                if slot + 1 < PIC_ENTRIES {
-                    let next_probe = mk_block(builder);
+                // Fast path 2: 1..4-entry polymorphic inline cache (PIC).
+                builder.switch_to_block(check_poly);
+                let is_poly = builder.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    state,
+                    i64::from(CallIc::POLYMORPHIC_FAST),
+                );
+                if let Some(mega_valid) = mega_valid.filter(|_| check_state_block.is_none()) {
+                    let check_mega = mk_block(builder);
+                    let mega_block = mk_block(builder);
                     builder
                         .ins()
-                        .brif(cached_tid, next_probe, &[], slow_block, &[]);
-                    builder.seal_block(next_probe);
-                    cur_probe = next_probe;
+                        .brif(is_poly, poly_block, &[], check_mega, &[]);
+                    builder.seal_block(check_mega);
+
+                    // Fast path 3: open-addressed megamorphic dispatch table.
+                    builder.switch_to_block(check_mega);
+                    let is_mega = builder.ins().icmp_imm_s(
+                        IntCC::Equal,
+                        state,
+                        i64::from(CallIc::MEGAMORPHIC),
+                    );
+                    builder
+                        .ins()
+                        .brif(is_mega, mega_block, &[], slow_block, &[]);
+                    builder.seal_block(mega_block);
+
+                    builder.switch_to_block(mega_block);
+                    let mega_ptr_addr = builder
+                        .ins()
+                        .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_mega_ptr));
+                    let mega_ptr = builder.ins().atomic_load(
+                        emit.ptr_type,
+                        MemFlagsData::trusted(),
+                        mega_ptr_addr,
+                    );
+                    builder.ins().brif(
+                        mega_ptr,
+                        mega_valid,
+                        &[BlockArg::Value(mega_ptr)],
+                        slow_block,
+                        &[],
+                    );
                 } else {
-                    builder.ins().jump(slow_block, &[]);
+                    builder
+                        .ins()
+                        .brif(is_poly, poly_block, &[], slow_block, &[]);
                 }
+                builder.seal_block(poly_block);
+                if let Some(mega_valid) = mega_valid {
+                    builder.seal_block(mega_valid);
+                }
+
+                // Single-load immutable PIC dispatch (zero seqlock, zero per-slot atomics).
+                builder.switch_to_block(poly_block);
+                emit.emit_null_check(builder, locals, refs, recv, bci)?;
+                let pic_ptr_addr = builder
+                    .ins()
+                    .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_pic_ptr));
+                let pic_ptr =
+                    builder
+                        .ins()
+                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), pic_ptr_addr);
+                let pic_valid = mk_block(builder);
+                builder.ins().brif(pic_ptr, pic_valid, &[], slow_block, &[]);
+                builder.seal_block(pic_valid);
+
+                builder.switch_to_block(pic_valid);
+                let actual_tid = known_actual_tid.unwrap_or_else(|| {
+                    builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        recv,
+                        emit.heap.type_id_offset as i32,
+                    )
+                });
+                let probe_entry = mk_block(builder);
+                builder
+                    .ins()
+                    .brif(actual_tid, probe_entry, &[], slow_block, &[]);
+                builder.seal_block(probe_entry);
+
+                let mut cur_probe = probe_entry;
+                let pic_limit = if compact_cold {
+                    2.min(PIC_ENTRIES)
+                } else {
+                    PIC_ENTRIES
+                };
+                for slot in 0..pic_limit {
+                    builder.switch_to_block(cur_probe);
+                    let cached_tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        pic_ptr,
+                        CallIcPic::tid_offset(slot),
+                    );
+                    let tid_match = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+                    let hit_load_block = mk_block(builder);
+                    let miss_block = mk_block(builder);
+                    builder
+                        .ins()
+                        .brif(tid_match, hit_load_block, &[], miss_block, &[]);
+                    builder.seal_block(hit_load_block);
+                    builder.seal_block(miss_block);
+
+                    builder.switch_to_block(hit_load_block);
+                    let fn_ptr = builder.ins().load(
+                        emit.ptr_type,
+                        MemFlagsData::trusted().with_readonly(true),
+                        pic_ptr,
+                        emit.abi.call_ic_pic_fn_offset(slot),
+                    );
+                    builder
+                        .ins()
+                        .jump(fast_call_block, &[BlockArg::Value(fn_ptr)]);
+
+                    builder.switch_to_block(miss_block);
+                    if slot + 1 < pic_limit {
+                        let next_probe = mk_block(builder);
+                        builder
+                            .ins()
+                            .brif(cached_tid, next_probe, &[], slow_block, &[]);
+                        builder.seal_block(next_probe);
+                        cur_probe = next_probe;
+                    } else {
+                        builder.ins().jump(slow_block, &[]);
+                    }
+                }
+
+                if let Some(mega_valid) = mega_valid {
+                    // Lock-free inline contiguous open-addressed megamorphic dispatch (2-cycle hash +
+                    // inline linear probe loop over `[mega_ptr + 16]` -> `call_indirect`, zero secondary
+                    // pointer chase, zero false misses).
+                    builder.switch_to_block(mega_valid);
+                    let mega_ptr = builder.block_params(mega_valid)[0];
+                    if known_actual_tid.is_none() {
+                        emit.emit_null_check(builder, locals, refs, recv, bci)?;
+                    }
+                    let mega_tid = known_actual_tid.unwrap_or_else(|| {
+                        builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted().with_readonly(true),
+                            recv,
+                            emit.heap.type_id_offset as i32,
+                        )
+                    });
+                    let mega_probe_init = mk_block(builder);
+                    builder
+                        .ins()
+                        .brif(mega_tid, mega_probe_init, &[], slow_block, &[]);
+                    builder.seal_block(mega_probe_init);
+
+                    builder.switch_to_block(mega_probe_init);
+                    let mask32 = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        mega_ptr,
+                        CallIcMega::MASK_OFFSET,
+                    );
+                    let entries_ptr = builder
+                        .ins()
+                        .iadd_imm_s(mega_ptr, i64::from(CallIcMega::ENTRIES_OFFSET));
+                    let h1 = builder.ins().ushr_imm_s(mega_tid, 8);
+                    let h = builder.ins().bxor(mega_tid, h1);
+                    let idx0 = builder.ins().band(h, mask32);
+
+                    let mega_hit = mk_block(builder);
+                    builder.append_block_param(mega_hit, emit.ptr_type);
+                    let mega_probe_loop = builder.create_block();
+                    builder.set_cold_block(mega_probe_loop);
+                    builder.append_block_param(mega_probe_loop, types::I32);
+
+                    // Unrolled Probe #0: at <=25% load factor ~92% of megamorphic calls hit on the
+                    // first slot, avoiding a loop header and block-param phi on the common path.
+                    let idx0_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, idx0);
+                    let off0 = builder.ins().ishl_imm_s(idx0_ptr, 4);
+                    let slot0 = builder.ins().iadd(entries_ptr, off0);
+                    let slot0_tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        slot0,
+                        CallIcMegaEntry::TID_OFFSET,
+                    );
+                    let tid0_hit = builder.ins().icmp(IntCC::Equal, mega_tid, slot0_tid);
+                    let mega_miss0 = builder.create_block();
+                    builder.set_cold_block(mega_miss0);
+                    builder.ins().brif(
+                        tid0_hit,
+                        mega_hit,
+                        &[BlockArg::Value(slot0)],
+                        mega_miss0,
+                        &[],
+                    );
+                    builder.seal_block(mega_miss0);
+
+                    builder.switch_to_block(mega_miss0);
+                    let mega_next0 = builder.create_block();
+                    builder.set_cold_block(mega_next0);
+                    builder
+                        .ins()
+                        .brif(slot0_tid, mega_next0, &[], slow_block, &[]);
+                    builder.seal_block(mega_next0);
+
+                    builder.switch_to_block(mega_next0);
+                    let idx1_raw = builder.ins().iadd_imm_s(idx0, 1);
+                    let idx1 = builder.ins().band(idx1_raw, mask32);
+                    builder
+                        .ins()
+                        .jump(mega_probe_loop, &[BlockArg::Value(idx1)]);
+
+                    // Collision linear-probe loop (cold): probes slots 1.. until match or empty sentinel.
+                    let mega_miss = builder.create_block();
+                    builder.set_cold_block(mega_miss);
+                    let mega_next = builder.create_block();
+                    builder.set_cold_block(mega_next);
+
+                    builder.switch_to_block(mega_probe_loop);
+                    let cur_idx = builder.block_params(mega_probe_loop)[0];
+                    let cur_idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, cur_idx);
+                    let cur_off = builder.ins().ishl_imm_s(cur_idx_ptr, 4);
+                    let cur_slot = builder.ins().iadd(entries_ptr, cur_off);
+                    let probed_tid = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        cur_slot,
+                        CallIcMegaEntry::TID_OFFSET,
+                    );
+                    let probed_hit = builder.ins().icmp(IntCC::Equal, mega_tid, probed_tid);
+                    builder.ins().brif(
+                        probed_hit,
+                        mega_hit,
+                        &[BlockArg::Value(cur_slot)],
+                        mega_miss,
+                        &[],
+                    );
+                    builder.seal_block(mega_hit);
+                    builder.seal_block(mega_miss);
+
+                    builder.switch_to_block(mega_miss);
+                    builder
+                        .ins()
+                        .brif(probed_tid, mega_next, &[], slow_block, &[]);
+                    builder.seal_block(mega_next);
+
+                    builder.switch_to_block(mega_next);
+                    let next_idx_raw = builder.ins().iadd_imm_s(cur_idx, 1);
+                    let next_idx = builder.ins().band(next_idx_raw, mask32);
+                    builder
+                        .ins()
+                        .jump(mega_probe_loop, &[BlockArg::Value(next_idx)]);
+                    builder.seal_block(mega_probe_loop);
+
+                    builder.switch_to_block(mega_hit);
+                    let hit_slot = builder.block_params(mega_hit)[0];
+                    // Profile per-receiver megamorphic frequency until final specialization disables it:
+                    // Tier-1/Tier-2 promote at `MEGA_PROFILE_PROMOTE_THRESHOLD`; Tier-3a keeps lightweight
+                    // profiling only on its `miss_block` at `MEGA_PROFILE_RESPECIALIZE_THRESHOLD` to
+                    // detect workload phase shifts; final Tier-3b omits this counter completely.
+                    if let Some(promote_threshold) = emit.inliner.mega_profile_threshold() {
+                        let prev_hits = builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted(),
+                            hit_slot,
+                            CallIcMegaEntry::HIT_COUNT_OFFSET,
+                        );
+                        let next_hits = builder.ins().iadd_imm_s(prev_hits, 1);
+                        builder.ins().store(
+                            MemFlagsData::trusted(),
+                            next_hits,
+                            hit_slot,
+                            CallIcMegaEntry::HIT_COUNT_OFFSET,
+                        );
+                        let reached = builder.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            next_hits,
+                            i64::from(promote_threshold),
+                        );
+                        let signal_blk = builder.create_block();
+                        builder.set_cold_block(signal_blk);
+                        let after_signal = mk_block(builder);
+                        builder
+                            .ins()
+                            .brif(reached, signal_blk, &[], after_signal, &[]);
+                        builder.seal_block(signal_blk);
+
+                        builder.switch_to_block(signal_blk);
+                        let flag_ptr = builder.ins().iconst(
+                            emit.ptr_type,
+                            emit.ic_table.mega_profile_ready_ptr() as usize as i64,
+                        );
+                        let one = builder.ins().iconst(types::I32, 1);
+                        builder
+                            .ins()
+                            .store(MemFlagsData::trusted(), one, flag_ptr, 0);
+                        if emit.abi.is_wasm32 {
+                            // Force the next cooperative loop entry/backedge to enter
+                            // `jit_fast_safepoint_poll` promptly instead of waiting for a 1024+ trip loop.
+                            let zero = builder.ins().iconst(types::I32, 0);
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                zero,
+                                emit.ctx_ptr,
+                                emit.abi.ctx_coop_budget,
+                            );
+                        }
+                        builder.ins().jump(after_signal, &[]);
+                        builder.seal_block(after_signal);
+
+                        builder.switch_to_block(after_signal);
+                    }
+                    let hit_fn = builder.ins().load(
+                        emit.ptr_type,
+                        MemFlagsData::trusted().with_readonly(true),
+                        hit_slot,
+                        CallIcMegaEntry::FN_PTR_OFFSET,
+                    );
+                    builder
+                        .ins()
+                        .jump(fast_call_block, &[BlockArg::Value(hit_fn)]);
+                }
+                builder.seal_block(fast_call_block);
+
+                builder.switch_to_block(fast_call_block);
+                let target_fn_ptr = builder.block_params(fast_call_block)[0];
+                let leaf_state = if is_leaf {
+                    emit.shadow.spill_and_link_for_call(
+                        builder,
+                        locals,
+                        refs,
+                        ref_args,
+                        bci,
+                        emit.helpers.throw_stack_overflow,
+                        emit.epilogue_block,
+                    )?
+                } else {
+                    None
+                };
+                let ret = emit_direct_call_indirect(emit, builder, target_fn_ptr, raw_args)?;
+                emit.shadow.unlink_for_call(builder, leaf_state);
+                emit.emit_pending_exception_check(builder, bci);
+                builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
             }
-
-            // Lock-free inline contiguous open-addressed megamorphic dispatch (2-cycle hash +
-            // inline linear probe loop over `[mega_ptr + 16]` -> `call_indirect`, zero secondary
-            // pointer chase, zero false misses).
-            builder.switch_to_block(mega_valid);
-            let mega_ptr = builder.block_params(mega_valid)[0];
-            emit.emit_null_check(builder, locals, refs, recv, bci)?;
-            let mega_tid = builder.ins().load(
-                types::I32,
-                MemFlagsData::trusted().with_readonly(true),
-                recv,
-                emit.heap.type_id_offset as i32,
-            );
-            let mega_probe_init = mk_block(builder);
-            builder
-                .ins()
-                .brif(mega_tid, mega_probe_init, &[], slow_block, &[]);
-            builder.seal_block(mega_probe_init);
-
-            builder.switch_to_block(mega_probe_init);
-            let mask32 = builder.ins().load(
-                types::I32,
-                MemFlagsData::trusted().with_readonly(true),
-                mega_ptr,
-                CallIcMega::MASK_OFFSET,
-            );
-            let entries_ptr = builder
-                .ins()
-                .iadd_imm_s(mega_ptr, i64::from(CallIcMega::ENTRIES_OFFSET));
-            let h1 = builder.ins().ushr_imm_s(mega_tid, 8);
-            let h = builder.ins().bxor(mega_tid, h1);
-            let idx0 = builder.ins().band(h, mask32);
-
-            let mega_probe_loop = mk_block(builder);
-            builder.append_block_param(mega_probe_loop, types::I32);
-            let mega_hit = mk_block(builder);
-            builder.append_block_param(mega_hit, types::I64);
-            let mega_miss = mk_block(builder);
-            let mega_next = mk_block(builder);
-            builder
-                .ins()
-                .jump(mega_probe_loop, &[BlockArg::Value(idx0)]);
-
-            builder.switch_to_block(mega_probe_loop);
-            let cur_idx = builder.block_params(mega_probe_loop)[0];
-            let cur_idx64 = builder.ins().uextend(types::I64, cur_idx);
-            let cur_off = builder.ins().ishl_imm_s(cur_idx64, 4);
-            let cur_slot = builder.ins().iadd(entries_ptr, cur_off);
-            let slot_tid = builder.ins().load(
-                types::I32,
-                MemFlagsData::trusted().with_readonly(true),
-                cur_slot,
-                CallIcMegaEntry::TID_OFFSET,
-            );
-            let tid_hit = builder.ins().icmp(IntCC::Equal, mega_tid, slot_tid);
-            builder.ins().brif(
-                tid_hit,
-                mega_hit,
-                &[BlockArg::Value(cur_slot)],
-                mega_miss,
-                &[],
-            );
-            builder.seal_block(mega_hit);
-            builder.seal_block(mega_miss);
-
-            builder.switch_to_block(mega_miss);
-            builder
-                .ins()
-                .brif(slot_tid, mega_next, &[], slow_block, &[]);
-            builder.seal_block(mega_next);
-
-            builder.switch_to_block(mega_next);
-            let next_idx_raw = builder.ins().iadd_imm_s(cur_idx, 1);
-            let next_idx = builder.ins().band(next_idx_raw, mask32);
-            builder
-                .ins()
-                .jump(mega_probe_loop, &[BlockArg::Value(next_idx)]);
-            builder.seal_block(mega_probe_loop);
-
-            builder.switch_to_block(mega_hit);
-            let hit_slot = builder.block_params(mega_hit)[0];
-            let hit_fn = builder.ins().load(
-                types::I64,
-                MemFlagsData::trusted().with_readonly(true),
-                hit_slot,
-                CallIcMegaEntry::FN_PTR_OFFSET,
-            );
-            builder
-                .ins()
-                .jump(fast_call_block, &[BlockArg::Value(hit_fn)]);
-            builder.seal_block(fast_call_block);
-
-            builder.switch_to_block(fast_call_block);
-            let target_fn_ptr = builder.block_params(fast_call_block)[0];
-            let leaf_state = if is_leaf {
-                emit.shadow.spill_and_link_for_call(
-                    builder,
-                    locals,
-                    refs,
-                    ref_args,
-                    bci,
-                    emit.helpers.throw_stack_overflow,
-                    emit.epilogue_block,
-                )?
-            } else {
-                None
-            };
-            let ret = emit_direct_call_indirect(emit, builder, target_fn_ptr, raw_args)?;
-            emit.shadow.unlink_for_call(builder, leaf_state);
-            emit.emit_pending_exception_check(builder, bci);
-            builder.ins().jump(done_block, &[BlockArg::Value(ret)]);
         }
         CallTarget::Special(_) => {
             let state = builder
@@ -395,10 +570,10 @@ fn emit_call_ic_dispatch(
             emit.emit_null_check(builder, locals, refs, recv, bci)?;
             let fn_addr = builder
                 .ins()
-                .iadd_imm_s(ic_ptr, i64::from(CallIc::FN_PTR_OFFSET));
+                .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
             let fn_ptr = builder
                 .ins()
-                .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+                .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
             let leaf_state = if is_leaf {
                 emit.shadow.spill_and_link_for_call(
                     builder,
@@ -434,10 +609,10 @@ fn emit_call_ic_dispatch(
             builder.switch_to_block(direct_block);
             let fn_addr = builder
                 .ins()
-                .iadd_imm_s(ic_ptr, i64::from(CallIc::FN_PTR_OFFSET));
+                .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));
             let fn_ptr = builder
                 .ins()
-                .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+                .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
             let leaf_state = if is_leaf {
                 emit.shadow.spill_and_link_for_call(
                     builder,
@@ -501,7 +676,7 @@ fn emit_slow_invoke(
         for (i, &arg) in raw_args.iter().enumerate() {
             builder
                 .ins()
-                .stack_store(types::I64, arg, slot, (i * 8) as i32);
+                .stack_store(ptr_type, arg, slot, (i * 8) as i32);
         }
         builder.ins().stack_addr(ptr_type, slot, 0)
     } else {
@@ -757,28 +932,61 @@ pub(super) fn emit_invoke(
                 .jump(emit.epilogue_block, &[BlockArg::Value(zero_ret)]);
 
             builder.switch_to_block(poll_blk);
-            let sp_flag_ptr = emit.safepoint_flag_ptr.unwrap_or_else(|| {
-                let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
-                builder.ins().load(
-                    ptr_type,
-                    MemFlagsData::trusted().with_readonly(true),
-                    emit.ctx_ptr,
-                    FastJitContext::SAFEPOINT_FLAG_OFFSET,
-                )
-            });
-            let flag = builder
-                .ins()
-                .atomic_load(types::I8, MemFlagsData::trusted(), sp_flag_ptr);
             let cold_poll = builder.create_block();
             builder.set_cold_block(cold_poll);
-            builder.ins().brif(flag, cold_poll, &[], loop_block, &[]);
+            if emit.abi.is_wasm32 {
+                let budget = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    emit.ctx_ptr,
+                    emit.abi.ctx_coop_budget,
+                );
+                let next_budget = builder.ins().iadd_imm_s(budget, -1);
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    next_budget,
+                    emit.ctx_ptr,
+                    emit.abi.ctx_coop_budget,
+                );
+                let expired = builder.ins().icmp_imm_s(IntCC::Equal, next_budget, 0);
+                builder.ins().brif(expired, cold_poll, &[], loop_block, &[]);
+            } else {
+                let sp_flag_ptr = emit.safepoint_flag_ptr.unwrap_or_else(|| {
+                    builder.ins().load(
+                        emit.ptr_type,
+                        MemFlagsData::trusted().with_readonly(true),
+                        emit.ctx_ptr,
+                        emit.abi.ctx_safepoint_flag,
+                    )
+                });
+                let flag =
+                    builder
+                        .ins()
+                        .atomic_load(types::I8, MemFlagsData::trusted(), sp_flag_ptr);
+                builder.ins().brif(flag, cold_poll, &[], loop_block, &[]);
+            }
 
             builder.switch_to_block(cold_poll);
             emit.shadow.spill_inherited_and_extra(builder, &ref_args, 0);
             builder
                 .ins()
                 .call(emit.helpers.safepoint_poll, &[emit.ctx_ptr]);
-            builder.ins().jump(loop_block, &[]);
+            if emit.abi.is_wasm32 {
+                let pend = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    emit.ctx_ptr,
+                    emit.abi.ctx_pending_exception,
+                );
+                let unwind_blk = builder.create_block();
+                builder.set_cold_block(unwind_blk);
+                builder.ins().brif(pend, unwind_blk, &[], loop_block, &[]);
+                builder.seal_block(unwind_blk);
+                builder.switch_to_block(unwind_blk);
+                emit.emit_coop_backedge_capture(builder, locals, &[], 0);
+            } else {
+                builder.ins().jump(loop_block, &[]);
+            }
 
             emit.block_terminated_override = true;
             return Ok(());
@@ -855,14 +1063,16 @@ pub(super) fn emit_invoke(
             (raw_args, ref_args)
         };
 
+        let mut preserve_cha_epoch = false;
         match plan_entry {
             InlinePlanEntry::Unconditional {
                 child_scope_id,
                 child_inline_frame_id,
                 kind,
             } => {
-                let already_cha_verified =
-                    recv_val.is_some_and(|r| emit.barrier_elision.is_cha_verified(r));
+                let already_cha_verified = (emit.abi.is_wasm32
+                    && emit.barrier_elision.is_cha_epoch_verified())
+                    || recv_val.is_some_and(|r| emit.barrier_elision.is_cha_verified(r));
                 let skip_ic_guard = kind == InlineCalleeKind::Direct
                     || already_cha_verified
                     || emit
@@ -874,14 +1084,15 @@ pub(super) fn emit_invoke(
                     let invalidated = builder.create_block();
                     builder.set_cold_block(invalidated);
 
-                    if emit.scope_id == 0
+                    if (emit.scope_id == 0 || emit.abi.is_wasm32)
                         && !emit.has_monitors
                         && emit.ea_plan.scalar_allocs.is_empty()
                         && let Some(slot_kinds) = emit.deopt_local_types.get(&bci).cloned()
                     {
                         // One-way CHA deopt guard: reads the per-function `cha_valid` flag once
-                        // per unique receiver SSA value and exits directly to `epilogue_block` via
-                        // `DEOPT_TRAP` if invalidated — zero cold-call merges into the hot path!
+                        // per call-free epoch on single-threaded `wasm32` (or once per unique
+                        // receiver SSA value on native) and exits directly via `DEOPT_TRAP` if
+                        // invalidated — zero cold-call merges or 400-line CallIc fallback bloat!
                         let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
                         let cha_ptr = builder
                             .ins()
@@ -945,7 +1156,7 @@ pub(super) fn emit_invoke(
                             leaf_prev,
                         );
                     } else {
-                        let ic = emit.next_call_ic(builder, CallIc::INLINED, bci)?;
+                        let ic = emit.next_call_ic(builder, CallIc::INLINED, bci, false)?;
                         let state =
                             builder
                                 .ins()
@@ -963,24 +1174,22 @@ pub(super) fn emit_invoke(
 
                         builder.switch_to_block(invalidated);
                         let (raw_args, ref_args) = encode_fallback_args(builder);
-                        if emit.shadow.leaf_meta.is_none() {
-                            emit.shadow
-                                .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
-                        }
-                        emit_call_ic_dispatch(
-                            emit,
+                        let call_state = emit.shadow.spill_and_link_for_call(
                             builder,
                             locals,
                             &remaining_refs,
                             &ref_args,
                             bci,
-                            target,
-                            ic,
-                            recv_val,
-                            &raw_args,
-                            inline_done_block,
-                            true,
+                            emit.helpers.throw_stack_overflow,
+                            emit.epilogue_block,
                         )?;
+                        emit.begin_coop_site(builder);
+                        let slow_ret =
+                            emit_slow_invoke(emit, builder, bci, target, ic, &raw_args, call_state);
+                        builder
+                            .ins()
+                            .jump(inline_done_block, &[BlockArg::Value(slow_ret)]);
+                        emit.finish_coop_site(builder, locals, stack, bci);
                     }
                     builder.switch_to_block(inline_body);
                     // Once `cha_valid` passes for an already-allocated non-null receiver SSA
@@ -988,9 +1197,31 @@ pub(super) fn emit_invoke(
                     if let Some(recv) = recv_val {
                         emit.barrier_elision.record_cha_verified(recv);
                     }
+                    if emit.abi.is_wasm32 {
+                        emit.barrier_elision.record_cha_epoch_verified();
+                    }
                 }
 
                 let mut local_lazy_dispatch: Option<Block> = None;
+                let mut child_deopt_chain_vec: Vec<ActiveDeoptParent> = Vec::new();
+                if emit.abi.is_wasm32 {
+                    child_deopt_chain_vec.extend_from_slice(emit.deopt_chain);
+                    let parent_locals = emit.snapshot_deopt_locals_raw(builder, locals, bci, bci);
+                    let parent_stack = stack.snapshot_typed(builder);
+                    child_deopt_chain_vec.push(ActiveDeoptParent {
+                        class_ptr: emit.declaring_class_ptr,
+                        method_ptr: emit.declaring_method_ptr,
+                        caller_bci: bci as u32,
+                        locals: parent_locals,
+                        stack: parent_stack,
+                        has_return_type: emit.has_return_type,
+                    });
+                }
+                let child_deopt_chain: &[ActiveDeoptParent] = if emit.abi.is_wasm32 {
+                    &child_deopt_chain_vec
+                } else {
+                    emit.deopt_chain
+                };
                 let inliner = emit.inliner;
                 let inline_plan = emit.inline_plan;
                 let scope_analyses = emit.scope_analyses;
@@ -1003,7 +1234,12 @@ pub(super) fn emit_invoke(
                     .contains(&(emit.scope_id, bci));
                 let mut child_elision = Some(emit.barrier_elision.seed_for_inline(&typed_args));
                 let mut emitted_return = false;
+                let mut child_had_call = true;
+                let mut child_cha_verified = false;
                 let mut inline_err: Option<crate::Error> = None;
+                let parent_has_monitors = emit.has_monitors;
+                let outer_direct_npe = emit.direct_npe_handler(bci);
+                let outer_direct_aioobe = emit.direct_aioobe_handler(bci);
                 let found = {
                     let mut run_inline =
                         |callee_cf: &ClassFile<'_>,
@@ -1033,14 +1269,20 @@ pub(super) fn emit_invoke(
                                 emit.ctx_ptr,
                                 emit.ic_table_ptr,
                                 emit.safepoint_flag_ptr,
+                                emit.wasm_coop_chunk,
                                 emit.satb_active_ptr,
                                 emit.card_table_bias,
                                 emit.arena_base,
                                 emit.arena_len,
                                 emit.has_calls,
+                                parent_has_monitors,
+                                outer_direct_npe,
+                                outer_direct_aioobe,
                                 emit.epilogue_block,
+                                emit.epilogue_no_unlock_block,
                                 inline_done_block,
                                 emit.call_args_slot,
+                                emit.deopt_vals_slot,
                                 emit.direct_sigs,
                                 emit.pending_dispatches,
                                 child_policy,
@@ -1050,7 +1292,7 @@ pub(super) fn emit_invoke(
                                 emit.cursors,
                                 emit.call_site_locations,
                                 emit.deopt_sites,
-                                emit.deopt_chain,
+                                child_deopt_chain,
                                 inliner,
                                 inline_plan,
                                 scope_analyses,
@@ -1066,12 +1308,19 @@ pub(super) fn emit_invoke(
                                 &typed_args,
                                 std::mem::take(&mut caller_live_roots),
                             ) {
-                                Ok(did_return) => emitted_return = did_return,
+                                Ok((did_return, had_call, cha_ok)) => {
+                                    emitted_return = did_return;
+                                    child_had_call = had_call;
+                                    child_cha_verified = cha_ok;
+                                }
                                 Err(err) => inline_err = Some(err),
                             }
                         };
                     inliner.with_inline_callee(caller_class_ptr, kind_code, cp_idx, &mut run_inline)
                 };
+                preserve_cha_epoch = emit.abi.is_wasm32
+                    && !child_had_call
+                    && (emit.barrier_elision.is_cha_epoch_verified() || child_cha_verified);
 
                 if let Some(err) = inline_err {
                     return Err(err);
@@ -1085,6 +1334,7 @@ pub(super) fn emit_invoke(
                     emit.pending_dispatches.push(PendingExceptionDispatch {
                         dispatch_block,
                         bci,
+                        matching_entries: None,
                     });
                 }
                 if !emitted_return {
@@ -1096,81 +1346,383 @@ pub(super) fn emit_invoke(
             InlinePlanEntry::Guarded { targets } => {
                 // Profile-guided grouped guarded virtual/interface inline: concrete receiver
                 // `type_id`s inheriting the exact same target method share one inlined body!
+                // When an enclosing guarded inline already constrained `recv`'s concrete `type_id`
+                // set, narrow checks to the surviving intersection and elide unreachable targets
+                // and `miss_block` completely (eliminating redundant nested `br_table`s!).
                 let recv =
                     recv_val.ok_or_else(|| InternalError("missing guarded receiver".to_owned()))?;
-                let actual_tid = if let Some(known) = emit.barrier_elision.known_type_id(recv) {
-                    builder.ins().iconst(types::I32, i64::from(known))
-                } else {
-                    builder.ins().load(
-                        types::I32,
-                        MemFlagsData::trusted().with_readonly(true),
-                        recv,
-                        emit.heap.type_id_offset as i32,
-                    )
-                };
+                let known_set: Option<Vec<u32>> =
+                    if let Some(tid) = emit.barrier_elision.known_type_id(recv) {
+                        Some(vec![tid])
+                    } else {
+                        emit.barrier_elision
+                            .known_type_id_set(recv)
+                            .map(<[u32]>::to_vec)
+                    };
+                let effective_tids: Vec<Vec<u32>> = targets
+                    .iter()
+                    .map(|gt| {
+                        if let Some(kset) = &known_set {
+                            gt.expected_type_ids
+                                .iter()
+                                .copied()
+                                .filter(|tid| kset.contains(tid))
+                                .collect()
+                        } else {
+                            gt.expected_type_ids.clone()
+                        }
+                    })
+                    .collect();
+                let active_target_indices: Vec<usize> = effective_tids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, tids)| (!tids.is_empty()).then_some(i))
+                    .collect();
+                let fully_covered = known_set.as_ref().is_some_and(|kset| {
+                    !kset.is_empty()
+                        && kset
+                            .iter()
+                            .all(|tid| effective_tids.iter().any(|tids| tids.contains(tid)))
+                });
 
-                let mut body_blocks = Vec::with_capacity(targets.len());
-                for _ in &targets {
-                    body_blocks.push(builder.create_block());
+                // Capture the caller's cooperative deopt snapshot in the dominating pre-dispatch
+                // block BEFORE branching into `body_blocks` / `miss_block` so every SSA value
+                // strictly dominates all speculatively inlined callee bodies (and never emits
+                // instructions after `miss_block`'s terminator).
+                let mut child_deopt_chain_vec: Vec<ActiveDeoptParent> = Vec::new();
+                if emit.abi.is_wasm32 {
+                    child_deopt_chain_vec.extend_from_slice(emit.deopt_chain);
+                    let parent_locals = emit.snapshot_deopt_locals_raw(builder, locals, bci, bci);
+                    let parent_stack = stack.snapshot_typed(builder);
+                    child_deopt_chain_vec.push(ActiveDeoptParent {
+                        class_ptr: emit.declaring_class_ptr,
+                        method_ptr: emit.declaring_method_ptr,
+                        caller_bci: bci as u32,
+                        locals: parent_locals,
+                        stack: parent_stack,
+                        has_return_type: emit.has_return_type,
+                    });
                 }
-                let miss_block = builder.create_block();
-                builder.set_cold_block(miss_block);
 
-                let mut checks: Vec<(u32, usize)> = Vec::new();
-                for (target_idx, gt) in targets.iter().enumerate() {
-                    for &expected_tid in &gt.expected_type_ids {
-                        checks.push((expected_tid, target_idx));
+                let mut body_blocks: Vec<Option<Block>> = vec![None; targets.len()];
+                for &idx in &active_target_indices {
+                    body_blocks[idx] = Some(builder.create_block());
+                }
+
+                if fully_covered && active_target_indices.len() == 1 {
+                    // Every concrete receiver `type_id` possible at this program point resolves to
+                    // one single target method: jump straight into its inlined body with ZERO
+                    // `type_id` load, ZERO guard branches, and ZERO `miss_block`!
+                    let only_blk = body_blocks[active_target_indices[0]]
+                        .ok_or_else(|| InternalError("missing guarded body block".to_owned()))?;
+                    builder.ins().jump(only_blk, &[]);
+                    builder.seal_block(only_blk);
+                } else if fully_covered && active_target_indices.len() >= 2 {
+                    // Every possible `type_id` is covered by `active_target_indices`: use the
+                    // largest group as the default fallthrough so we only test the smaller
+                    // group(s) and completely omit `miss_block`!
+                    let actual_tid = if let Some(known) = emit.barrier_elision.known_type_id(recv) {
+                        builder.ins().iconst(types::I32, i64::from(known))
+                    } else {
+                        builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted().with_readonly(true),
+                            recv,
+                            emit.heap.type_id_offset as i32,
+                        )
+                    };
+                    let default_idx = *active_target_indices
+                        .iter()
+                        .max_by_key(|&&idx| effective_tids[idx].len())
+                        .unwrap_or(&active_target_indices[0]);
+                    let mut checks: Vec<(u32, usize)> = Vec::new();
+                    for &target_idx in &active_target_indices {
+                        if target_idx == default_idx {
+                            continue;
+                        }
+                        for &expected_tid in &effective_tids[target_idx] {
+                            checks.push((expected_tid, target_idx));
+                        }
                     }
-                }
-                for (c_idx, &(expected_tid, target_idx)) in checks.iter().enumerate() {
-                    let is_match =
+                    let default_blk = body_blocks[default_idx]
+                        .ok_or_else(|| InternalError("missing default guarded block".to_owned()))?;
+                    let hash_table_plan = if checks.len() >= 8
+                        || (checks.len() >= 5 && active_target_indices.len() >= 3)
+                    {
+                        find_perfect_tid_hash(&checks)
+                    } else {
+                        None
+                    };
+                    if let Some((table_len, shift, slot_map)) = hash_table_plan {
+                        let mask = (table_len - 1) as i64;
+                        let mixed = if shift == 0 {
+                            actual_tid
+                        } else {
+                            let shifted = builder.ins().ushr_imm_s(actual_tid, i64::from(shift));
+                            builder.ins().bxor(actual_tid, shifted)
+                        };
+                        let slot_idx = builder.ins().band_imm_s(mixed, mask);
+                        let mut verify_blocks: Vec<(Block, u32, usize)> =
+                            Vec::with_capacity(checks.len());
+                        let mut jt_blocks = vec![default_blk; table_len];
+                        for (slot, entry) in slot_map.into_iter().enumerate() {
+                            if let Some((expected_tid, target_idx)) = entry {
+                                let vblk = builder.create_block();
+                                jt_blocks[slot] = vblk;
+                                verify_blocks.push((vblk, expected_tid, target_idx));
+                            }
+                        }
+                        let def_call = builder.func.dfg.block_call(default_blk, &[]);
+                        let jt_calls: Vec<BlockCall> = jt_blocks
+                            .into_iter()
+                            .map(|blk| builder.func.dfg.block_call(blk, &[]))
+                            .collect();
+                        let jt = builder.create_jump_table(JumpTableData::new(def_call, &jt_calls));
+                        builder.ins().br_table(slot_idx, jt);
+                        for (vblk, expected_tid, target_idx) in verify_blocks {
+                            builder.seal_block(vblk);
+                            builder.switch_to_block(vblk);
+                            let is_match = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_tid,
+                                i64::from(expected_tid),
+                            );
+                            let target_blk = body_blocks[target_idx].ok_or_else(|| {
+                                InternalError("missing guarded target block".to_owned())
+                            })?;
+                            builder
+                                .ins()
+                                .brif(is_match, target_blk, &[], default_blk, &[]);
+                        }
+                    } else {
+                        for (c_idx, &(expected_tid, target_idx)) in checks.iter().enumerate() {
+                            let is_match = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_tid,
+                                i64::from(expected_tid),
+                            );
+                            let next_check = if c_idx + 1 < checks.len() {
+                                builder.create_block()
+                            } else {
+                                default_blk
+                            };
+                            let target_blk = body_blocks[target_idx].ok_or_else(|| {
+                                InternalError("missing guarded target block".to_owned())
+                            })?;
+                            builder
+                                .ins()
+                                .brif(is_match, target_blk, &[], next_check, &[]);
+                            if c_idx + 1 < checks.len() {
+                                builder.seal_block(next_check);
+                                builder.switch_to_block(next_check);
+                            }
+                        }
+                    }
+                    for &idx in &active_target_indices {
+                        if let Some(blk) = body_blocks[idx] {
+                            builder.seal_block(blk);
+                        }
+                    }
+                } else {
+                    let actual_tid = if let Some(known) = emit.barrier_elision.known_type_id(recv) {
+                        builder.ins().iconst(types::I32, i64::from(known))
+                    } else {
+                        builder.ins().load(
+                            types::I32,
+                            MemFlagsData::trusted().with_readonly(true),
+                            recv,
+                            emit.heap.type_id_offset as i32,
+                        )
+                    };
+                    let is_miss_cold = !emit.inliner.is_partial_megamorphic_site(
+                        emit.declaring_class_ptr,
+                        emit.scope_id,
+                        bci,
+                    );
+                    let miss_block = builder.create_block();
+                    if is_miss_cold {
+                        builder.set_cold_block(miss_block);
+                    }
+
+                    let mut checks: Vec<(u32, usize)> = Vec::new();
+                    for &target_idx in &active_target_indices {
+                        for &expected_tid in &effective_tids[target_idx] {
+                            checks.push((expected_tid, target_idx));
+                        }
+                    }
+                    let hash_table_plan = if checks.len() >= 8
+                        || (checks.len() >= 5 && active_target_indices.len() >= 3)
+                    {
+                        find_perfect_tid_hash(&checks)
+                    } else {
+                        None
+                    };
+                    if let Some((table_len, shift, slot_map)) = hash_table_plan {
+                        // O(1) collision-free hash `br_table` dispatch for multi-way guarded /
+                        // partial-megamorphic inlining: eliminates N-step unpredictable branch chains!
+                        let mask = (table_len - 1) as i64;
+                        let mixed = if shift == 0 {
+                            actual_tid
+                        } else {
+                            let shifted = builder.ins().ushr_imm_s(actual_tid, i64::from(shift));
+                            builder.ins().bxor(actual_tid, shifted)
+                        };
+                        let slot_idx = builder.ins().band_imm_s(mixed, mask);
+                        let mut verify_blocks: Vec<(Block, u32, usize)> =
+                            Vec::with_capacity(checks.len());
+                        let mut jt_blocks = vec![miss_block; table_len];
+                        for (slot, entry) in slot_map.into_iter().enumerate() {
+                            if let Some((expected_tid, target_idx)) = entry {
+                                let vblk = builder.create_block();
+                                jt_blocks[slot] = vblk;
+                                verify_blocks.push((vblk, expected_tid, target_idx));
+                            }
+                        }
+                        let def_call = builder.func.dfg.block_call(miss_block, &[]);
+                        let jt_calls: Vec<BlockCall> = jt_blocks
+                            .into_iter()
+                            .map(|blk| builder.func.dfg.block_call(blk, &[]))
+                            .collect();
+                        let jt = builder.create_jump_table(JumpTableData::new(def_call, &jt_calls));
+                        builder.ins().br_table(slot_idx, jt);
+                        for (vblk, expected_tid, target_idx) in verify_blocks {
+                            builder.seal_block(vblk);
+                            builder.switch_to_block(vblk);
+                            let is_match = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_tid,
+                                i64::from(expected_tid),
+                            );
+                            let target_blk = body_blocks[target_idx].ok_or_else(|| {
+                                InternalError("missing guarded target block".to_owned())
+                            })?;
+                            builder
+                                .ins()
+                                .brif(is_match, target_blk, &[], miss_block, &[]);
+                        }
+                    } else if checks.is_empty() {
+                        builder.ins().jump(miss_block, &[]);
+                    } else {
+                        for (c_idx, &(expected_tid, target_idx)) in checks.iter().enumerate() {
+                            let is_match = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                actual_tid,
+                                i64::from(expected_tid),
+                            );
+                            let next_check = if c_idx + 1 < checks.len() {
+                                builder.create_block()
+                            } else {
+                                miss_block
+                            };
+                            let target_blk = body_blocks[target_idx].ok_or_else(|| {
+                                InternalError("missing guarded target block".to_owned())
+                            })?;
+                            builder
+                                .ins()
+                                .brif(is_match, target_blk, &[], next_check, &[]);
+                            if c_idx + 1 < checks.len() {
+                                builder.seal_block(next_check);
+                                builder.switch_to_block(next_check);
+                            }
+                        }
+                    }
+                    builder.seal_block(miss_block);
+                    for &idx in &active_target_indices {
+                        if let Some(blk) = body_blocks[idx] {
+                            builder.seal_block(blk);
+                        }
+                    }
+
+                    // Miss fallback: dispatch via full CallIc fast path (`DIRECT_FAST` /
+                    // `POLYMORPHIC_FAST` / `MEGAMORPHIC` -> `call_indirect`), reusing `actual_tid`
+                    // already loaded in register above.
+                    builder.switch_to_block(miss_block);
+                    if is_miss_cold && (cfg!(target_family = "wasm") || !emit.abi.is_wasm32) {
+                        // Count runtime misses on speculative guards and signal safepoint
+                        // re-specialization only once this function crosses
+                        // `GUARDED_MISS_REOPT_THRESHOLD`, preventing cold 1-hit guard misses from
+                        // causing recompilation storms.
+                        let hits_ptr = builder.ins().iconst(
+                            emit.ptr_type,
+                            emit.ic_table.guarded_miss_hits_ptr() as usize as i64,
+                        );
+                        let hits =
+                            builder
+                                .ins()
+                                .load(types::I32, MemFlagsData::trusted(), hits_ptr, 0);
+                        let next_hits = builder.ins().iadd_imm_s(hits, 1);
                         builder
                             .ins()
-                            .icmp_imm_s(IntCC::Equal, actual_tid, i64::from(expected_tid));
-                    let next_check = if c_idx + 1 < checks.len() {
-                        builder.create_block()
-                    } else {
-                        miss_block
-                    };
-                    builder
-                        .ins()
-                        .brif(is_match, body_blocks[target_idx], &[], next_check, &[]);
-                    if c_idx + 1 < checks.len() {
-                        builder.seal_block(next_check);
-                        builder.switch_to_block(next_check);
+                            .store(MemFlagsData::trusted(), next_hits, hits_ptr, 0);
+                        let hit_threshold = builder.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            next_hits,
+                            i64::from(FastIcTable::GUARDED_MISS_REOPT_THRESHOLD),
+                        );
+                        let mark_ready_blk = builder.create_block();
+                        let cont_miss_blk = builder.create_block();
+                        builder.set_cold_block(mark_ready_blk);
+                        builder.set_cold_block(cont_miss_blk);
+                        builder
+                            .ins()
+                            .brif(hit_threshold, mark_ready_blk, &[], cont_miss_blk, &[]);
+                        builder.seal_block(mark_ready_blk);
+                        builder.switch_to_block(mark_ready_blk);
+                        let ready_ptr = builder.ins().iconst(
+                            emit.ptr_type,
+                            emit.ic_table.pic_miss_reopt_ready_ptr() as usize as i64,
+                        );
+                        let one = builder.ins().iconst(types::I32, 1);
+                        builder
+                            .ins()
+                            .store(MemFlagsData::trusted(), one, ready_ptr, 0);
+                        if emit.abi.is_wasm32 {
+                            // Force the next cooperative loop entry/backedge to enter
+                            // `jit_fast_safepoint_poll` immediately so guard-miss healing happens
+                            // during the active workload phase rather than queuing up indefinitely.
+                            let zero = builder.ins().iconst(types::I32, 0);
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                zero,
+                                emit.ctx_ptr,
+                                emit.abi.ctx_coop_budget,
+                            );
+                        }
+                        builder.ins().jump(cont_miss_blk, &[]);
+                        builder.seal_block(cont_miss_blk);
+                        builder.switch_to_block(cont_miss_blk);
                     }
+                    let ic = emit.next_call_ic(builder, CallIc::UNRESOLVED, bci, true)?;
+                    let (raw_args, ref_args) = encode_fallback_args(builder);
+                    if emit.shadow.leaf_meta.is_none() {
+                        emit.shadow
+                            .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
+                    }
+                    emit.begin_coop_site(builder);
+                    emit_call_ic_dispatch(
+                        emit,
+                        builder,
+                        locals,
+                        &remaining_refs,
+                        &ref_args,
+                        bci,
+                        target,
+                        ic,
+                        recv_val,
+                        Some(actual_tid),
+                        &raw_args,
+                        inline_done_block,
+                        is_miss_cold,
+                    )?;
+                    emit.finish_coop_site(builder, locals, stack, bci);
                 }
-                builder.seal_block(miss_block);
-                for &blk in &body_blocks {
-                    builder.seal_block(blk);
-                }
-
-                // Cold miss fallback: dispatch via full CallIc fast path (`DIRECT_FAST` /
-                // `POLYMORPHIC_FAST` / `MEGAMORPHIC` -> `call_indirect`) with every internal
-                // block marked cold so miss code stays out of hot L1 I-cache lines.
-                builder.switch_to_block(miss_block);
-                let ic = emit.next_call_ic(builder, CallIc::UNRESOLVED, bci)?;
-                let (raw_args, ref_args) = encode_fallback_args(builder);
-                if emit.shadow.leaf_meta.is_none() {
-                    emit.shadow
-                        .spill(builder, locals, &remaining_refs, &ref_args, bci)?;
-                }
-                emit_call_ic_dispatch(
-                    emit,
-                    builder,
-                    locals,
-                    &remaining_refs,
-                    &ref_args,
-                    bci,
-                    target,
-                    ic,
-                    recv_val,
-                    &raw_args,
-                    inline_done_block,
-                    true,
-                )?;
 
                 let mut local_lazy_dispatch: Option<Block> = None;
+                let child_deopt_chain: &[ActiveDeoptParent] = if emit.abi.is_wasm32 {
+                    &child_deopt_chain_vec
+                } else {
+                    emit.deopt_chain
+                };
                 let inliner = emit.inliner;
                 let inline_plan = emit.inline_plan;
                 let scope_analyses = emit.scope_analyses;
@@ -1182,6 +1734,9 @@ pub(super) fn emit_invoke(
                 let mut emitted_count = 0usize;
                 let mut inline_err: Option<crate::Error> = None;
 
+                let parent_has_monitors = emit.has_monitors;
+                let outer_direct_npe = emit.direct_npe_handler(bci);
+                let outer_direct_aioobe = emit.direct_aioobe_handler(bci);
                 {
                     let mut run_spec =
                         |expected_tid: u32,
@@ -1202,14 +1757,15 @@ pub(super) fn emit_invoke(
                             if emitted_targets[pos] {
                                 return;
                             }
+                            let Some(body_blk) = body_blocks[pos] else {
+                                return;
+                            };
                             emitted_targets[pos] = true;
                             let gt = &targets[pos];
-                            builder.switch_to_block(body_blocks[pos]);
+                            builder.switch_to_block(body_blk);
                             let mut child_elision =
                                 emit.barrier_elision.seed_for_inline(&typed_args);
-                            if gt.expected_type_ids.len() == 1 {
-                                child_elision.record_type_id(recv, expected_tid);
-                            }
+                            child_elision.record_type_id_set(recv, &effective_tids[pos]);
                             let child_policy = match &mut emit.throw_policy {
                                 ThrowPolicy::LazyDispatch(parent_slot) => {
                                     ThrowPolicy::LazyDispatch(parent_slot)
@@ -1231,14 +1787,20 @@ pub(super) fn emit_invoke(
                                 emit.ctx_ptr,
                                 emit.ic_table_ptr,
                                 emit.safepoint_flag_ptr,
+                                emit.wasm_coop_chunk,
                                 emit.satb_active_ptr,
                                 emit.card_table_bias,
                                 emit.arena_base,
                                 emit.arena_len,
                                 emit.has_calls,
+                                parent_has_monitors,
+                                outer_direct_npe,
+                                outer_direct_aioobe,
                                 emit.epilogue_block,
+                                emit.epilogue_no_unlock_block,
                                 inline_done_block,
                                 emit.call_args_slot,
+                                emit.deopt_vals_slot,
                                 emit.direct_sigs,
                                 emit.pending_dispatches,
                                 child_policy,
@@ -1248,7 +1810,7 @@ pub(super) fn emit_invoke(
                                 emit.cursors,
                                 emit.call_site_locations,
                                 emit.deopt_sites,
-                                emit.deopt_chain,
+                                child_deopt_chain,
                                 inliner,
                                 inline_plan,
                                 scope_analyses,
@@ -1264,8 +1826,8 @@ pub(super) fn emit_invoke(
                                 &typed_args,
                                 caller_live_roots.clone(),
                             ) {
-                                Ok(true) => emitted_count += 1,
-                                Ok(false) => {
+                                Ok((true, _, _)) => emitted_count += 1,
+                                Ok((false, _, _)) => {
                                     inline_err = Some(UnsupportedMethod(
                                         "speculatively inlined callee has no reachable return"
                                             .to_owned(),
@@ -1287,7 +1849,7 @@ pub(super) fn emit_invoke(
                 if let Some(err) = inline_err {
                     return Err(err);
                 }
-                if emitted_count != targets.len() {
+                if emitted_count != active_target_indices.len() {
                     return Err(InternalError(
                         "planned speculative inline callee unavailable during codegen".to_owned(),
                     ));
@@ -1296,6 +1858,7 @@ pub(super) fn emit_invoke(
                     emit.pending_dispatches.push(PendingExceptionDispatch {
                         dispatch_block,
                         bci,
+                        matching_entries: None,
                     });
                 }
             }
@@ -1304,6 +1867,9 @@ pub(super) fn emit_invoke(
         builder.seal_block(inline_done_block);
         builder.switch_to_block(inline_done_block);
         emit.barrier_elision.on_safepoint_or_call();
+        if preserve_cha_epoch {
+            emit.barrier_elision.record_cha_epoch_verified();
+        }
         let result_bits = builder.block_params(inline_done_block)[0];
         if let Some(rt) = ret_type {
             let vk = field_type_to_value_kind(&rt);
@@ -1329,8 +1895,9 @@ pub(super) fn emit_invoke(
     }
     let recv_val = if has_recv {
         let r = stack.pop_object(builder)?;
+        let r64 = ptr_to_i64(builder, emit.ptr_type, r);
         if let Some(slot) = raw_args.first_mut() {
-            *slot = r;
+            *slot = r64;
         }
         ref_args.push(r);
         Some(r)
@@ -1344,7 +1911,7 @@ pub(super) fn emit_invoke(
     // a null `CallIc` instead of ~750 bytes of `DIRECT`/`PIC`/`MEGA` inline-cache machinery, while
     // recoverable `catch` handlers keep full `CallIc` dispatch with cold block layout.
     if emit.in_throw_only_bytecode {
-        let zero_ic = builder.ins().iconst(types::I64, 0);
+        let zero_ic = builder.ins().iconst(emit.ptr_type, 0);
         let call_state = emit.shadow.spill_and_link_for_call(
             builder,
             locals,
@@ -1354,7 +1921,13 @@ pub(super) fn emit_invoke(
             emit.helpers.throw_stack_overflow,
             emit.epilogue_block,
         )?;
+        emit.begin_coop_site(builder);
         let slow_ret = emit_slow_invoke(emit, builder, bci, target, zero_ic, &raw_args, call_state);
+        let ok_blk = builder.create_block();
+        builder.ins().jump(ok_blk, &[]);
+        emit.finish_coop_site(builder, locals, stack, bci);
+        builder.seal_block(ok_blk);
+        builder.switch_to_block(ok_blk);
         emit.barrier_elision.on_safepoint_or_call();
         if let Some(recv) = recv_val {
             emit.barrier_elision.record_non_null(recv);
@@ -1366,7 +1939,7 @@ pub(super) fn emit_invoke(
         return Ok(());
     }
 
-    let ic_ptr = emit.next_call_ic(builder, CallIc::UNRESOLVED, bci)?;
+    let ic_ptr = emit.next_call_ic(builder, CallIc::UNRESOLVED, bci, false)?;
 
     let done_block = builder.create_block();
     builder.append_block_param(done_block, types::I64);
@@ -1401,6 +1974,7 @@ pub(super) fn emit_invoke(
         emit.shadow.spill(builder, locals, &refs, &ref_args, bci)?;
     }
 
+    emit.begin_coop_site(builder);
     emit_call_ic_dispatch(
         emit,
         builder,
@@ -1411,10 +1985,12 @@ pub(super) fn emit_invoke(
         target,
         ic_ptr,
         recv_val,
+        None,
         &raw_args,
         done_block,
         emit.in_cold_bytecode,
     )?;
+    emit.finish_coop_site(builder, locals, stack, bci);
 
     builder.seal_block(done_block);
     builder.switch_to_block(done_block);
@@ -1477,6 +2053,7 @@ pub(super) fn emit_invokedynamic(
 
     let slow_block = builder.create_block();
     builder.set_cold_block(slow_block);
+    emit.begin_coop_site(builder);
 
     let can_constant_value = param_types.is_empty() && ret_type.is_some();
     let can_receiver_fast = matches!(
@@ -1499,7 +2076,7 @@ pub(super) fn emit_invokedynamic(
         builder.switch_to_block(const_block);
         let payload_addr = builder
             .ins()
-            .iadd_imm_s(ic_ptr, i64::from(IndyIc::PAYLOAD_OFFSET));
+            .iadd_imm_s(ic_ptr, i64::from(emit.abi.indy_ic_payload));
         let payload = builder
             .ins()
             .atomic_load(types::I64, MemFlagsData::trusted(), payload_addr);
@@ -1538,14 +2115,14 @@ pub(super) fn emit_invokedynamic(
         builder.switch_to_block(construct_check_block);
         let ctor_fn_addr = builder
             .ins()
-            .iadd_imm_s(ic_ptr, i64::from(IndyIc::FN_PTR_OFFSET));
+            .iadd_imm_s(ic_ptr, i64::from(emit.abi.indy_ic_fn_ptr));
         let ctor_fn_ptr =
             builder
                 .ins()
-                .atomic_load(types::I64, MemFlagsData::trusted(), ctor_fn_addr);
+                .atomic_load(emit.ptr_type, MemFlagsData::trusted(), ctor_fn_addr);
         let payload_addr = builder
             .ins()
-            .iadd_imm_s(ic_ptr, i64::from(IndyIc::PAYLOAD_OFFSET));
+            .iadd_imm_s(ic_ptr, i64::from(emit.abi.indy_ic_payload));
         let payload = builder
             .ins()
             .atomic_load(types::I64, MemFlagsData::trusted(), payload_addr);
@@ -1563,12 +2140,13 @@ pub(super) fn emit_invokedynamic(
         builder.switch_to_block(construct_alloc_block);
         let type_id = builder.ins().ireduce(types::I32, payload);
         let size64 = builder.ins().ushr_imm_s(payload, 32);
+        let size_ptr = i64_to_ptr(builder, emit.ptr_type, size64);
         let aux_zero = builder.ins().iconst(types::I32, 0);
         let construct_init_block = builder.create_block();
-        builder.append_block_param(construct_init_block, types::I64);
+        builder.append_block_param(construct_init_block, emit.ptr_type);
         emit.emit_inline_tlab_alloc(
             builder,
-            size64,
+            size_ptr,
             None,
             type_id,
             aux_zero,
@@ -1578,8 +2156,9 @@ pub(super) fn emit_invokedynamic(
 
         builder.switch_to_block(construct_init_block);
         let new_obj = builder.block_params(construct_init_block)[0];
+        let new_obj64 = ptr_to_i64(builder, emit.ptr_type, new_obj);
         let mut ctor_args = Vec::with_capacity(raw_args.len() + 1);
-        ctor_args.push(new_obj);
+        ctor_args.push(new_obj64);
         ctor_args.extend_from_slice(&raw_args);
         let mut ctor_ref_args = Vec::with_capacity(ref_args.len() + 1);
         ctor_ref_args.push(new_obj);
@@ -1588,7 +2167,9 @@ pub(super) fn emit_invokedynamic(
             .spill(builder, locals, &refs, &ctor_ref_args, bci)?;
         let _ = emit_direct_call_indirect(emit, builder, ctor_fn_ptr, &ctor_args)?;
         emit.emit_pending_exception_check(builder, bci);
-        builder.ins().jump(done_block, &[BlockArg::Value(new_obj)]);
+        builder
+            .ins()
+            .jump(done_block, &[BlockArg::Value(new_obj64)]);
 
         builder.switch_to_block(after_construct_check);
     }
@@ -1614,10 +2195,10 @@ pub(super) fn emit_invokedynamic(
     builder.switch_to_block(direct_static_block);
     let fn_addr = builder
         .ins()
-        .iadd_imm_s(ic_ptr, i64::from(IndyIc::FN_PTR_OFFSET));
+        .iadd_imm_s(ic_ptr, i64::from(emit.abi.indy_ic_fn_ptr));
     let fn_ptr = builder
         .ins()
-        .atomic_load(types::I64, MemFlagsData::trusted(), fn_addr);
+        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), fn_addr);
     let epoch1 = builder
         .ins()
         .atomic_load(types::I32, MemFlagsData::trusted(), epoch_addr);
@@ -1648,11 +2229,11 @@ pub(super) fn emit_invokedynamic(
         builder.switch_to_block(direct_recv_block);
         let recv_fn_addr = builder
             .ins()
-            .iadd_imm_s(ic_ptr, i64::from(IndyIc::FN_PTR_OFFSET));
+            .iadd_imm_s(ic_ptr, i64::from(emit.abi.indy_ic_fn_ptr));
         let recv_fn_ptr =
             builder
                 .ins()
-                .atomic_load(types::I64, MemFlagsData::trusted(), recv_fn_addr);
+                .atomic_load(emit.ptr_type, MemFlagsData::trusted(), recv_fn_addr);
         let recv_epoch1 =
             builder
                 .ins()
@@ -1666,7 +2247,7 @@ pub(super) fn emit_invokedynamic(
             .brif(recv_stale, slow_block, &[], recv_call_block, &[]);
 
         builder.switch_to_block(recv_call_block);
-        let recv = raw_args[0];
+        let recv = i64_to_ptr(builder, emit.ptr_type, raw_args[0]);
         emit.emit_null_check(builder, locals, &refs, recv, bci)?;
         let ret = emit_direct_call_indirect(emit, builder, recv_fn_ptr, &raw_args)?;
         emit.emit_pending_exception_check(builder, bci);
@@ -1679,7 +2260,7 @@ pub(super) fn emit_invokedynamic(
         for (i, &arg) in raw_args.iter().enumerate() {
             builder
                 .ins()
-                .stack_store(types::I64, arg, slot, (i * 8) as i32);
+                .stack_store(ptr_type, arg, slot, (i * 8) as i32);
         }
         builder.ins().stack_addr(ptr_type, slot, 0)
     } else {
@@ -1705,6 +2286,7 @@ pub(super) fn emit_invokedynamic(
     let slow_ret = builder.inst_results(call)[0];
     emit.emit_pending_exception_check(builder, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(slow_ret)]);
+    emit.finish_coop_site(builder, locals, stack, bci);
 
     builder.switch_to_block(done_block);
     emit.barrier_elision.on_safepoint_or_call();
@@ -1717,21 +2299,27 @@ pub(super) fn emit_invokedynamic(
 }
 
 fn emit_inlined_callee<'a>(
-    isa: &'a dyn TargetIsa,
+    isa: CompileTarget<'a>,
     heap: FlatHeapAbi,
     helpers: &'a FastHelpers,
     parent_shadow: &ShadowState,
     ctx_ptr: Value,
     ic_table_ptr: Value,
     safepoint_flag_ptr: Option<Value>,
+    wasm_coop_chunk: Option<(Variable, Variable)>,
     satb_active_ptr: Option<Value>,
     card_table_bias: Option<Value>,
     arena_base: Option<Value>,
     arena_len: Option<Value>,
     has_calls: bool,
+    parent_has_monitors: bool,
+    outer_direct_npe: Option<Block>,
+    outer_direct_aioobe: Option<Block>,
     epilogue_block: Block,
+    epilogue_no_unlock_block: Block,
     inline_done_block: Block,
     call_args_slot: Option<StackSlot>,
+    deopt_vals_slot: &'a mut Option<StackSlot>,
     direct_sigs: [SigRef; MAX_REG_ARGS + 2],
     pending_dispatches: &'a mut Vec<PendingExceptionDispatch>,
     throw_policy: ThrowPolicy<'a>,
@@ -1739,7 +2327,7 @@ fn emit_inlined_callee<'a>(
     child_scope_id: usize,
     child_inline_frame_id: u32,
     cursors: &'a mut IcCursors,
-    call_site_locations: &'a mut Vec<(usize, u32)>,
+    call_site_locations: &'a mut Vec<(usize, usize, u32)>,
     deopt_sites: &'a mut Vec<DeoptSite>,
     deopt_chain: &'a [ActiveDeoptParent],
     inliner: &'a dyn InlineProvider,
@@ -1756,17 +2344,18 @@ fn emit_inlined_callee<'a>(
     callee_method_ptr: usize,
     typed_args: &[(StackType, Value)],
     caller_live_roots: Vec<Value>,
-) -> Result<bool> {
-    let Some((max_stack, instructions, exception_table)) =
+) -> Result<(bool, bool, bool)> {
+    let Some((max_stack, max_locals, instructions, exception_table)) =
         callee_method.attributes.iter().find_map(|attr| {
             if let Attribute::Code {
                 max_stack,
+                max_locals,
                 code,
                 exception_table,
                 ..
             } = attr
             {
-                Some((*max_stack, code, exception_table))
+                Some((*max_stack, *max_locals, code, exception_table))
             } else {
                 None
             }
@@ -1777,9 +2366,16 @@ fn emit_inlined_callee<'a>(
         ));
     };
 
+    let ptr_type = builder.func.dfg.value_type(ctx_ptr);
+    let abi = AbiLayout::for_ptr_type(ptr_type);
     let callee_pool = &callee_cf.constant_pool;
-    let (callee_entry, callee_blocks, callee_ref_params) =
-        control_flow_graph::get_blocks(builder, callee_pool, instructions, exception_table)?;
+    let (callee_entry, callee_blocks, callee_ref_params) = control_flow_graph::get_blocks_for_ptr(
+        builder,
+        callee_pool,
+        instructions,
+        exception_table,
+        ptr_type,
+    )?;
     let ref_param_set: AHashSet<Value> = callee_ref_params.iter().copied().collect();
     let callee_block_stack_params: AHashMap<usize, Vec<(Type, bool)>> = callee_blocks
         .iter()
@@ -1798,9 +2394,11 @@ fn emit_inlined_callee<'a>(
     builder.switch_to_block(callee_entry);
 
     let callee_written = written_local_slots(instructions);
-    let mut callee_locals = LocalVariables::new();
+    let mut callee_locals = LocalVariables::new_for_ptr(ptr_type);
+    let mut callee_param_slots = Vec::with_capacity(typed_args.len());
     let mut local_idx = 0usize;
     for &(kind, val) in typed_args {
+        callee_param_slots.push((local_idx, kind));
         if callee_written.contains(&local_idx) {
             let var = callee_locals.declare(builder, local_idx, kind);
             builder.def_var(var, val);
@@ -1839,17 +2437,19 @@ fn emit_inlined_callee<'a>(
         None
     };
     let callee_shadow = ShadowState {
+        ptr_type,
+        abi,
         liveness: callee_liveness,
         frame_slot: Rc::clone(&parent_shadow.frame_slot),
         roots_slot: Rc::clone(&parent_shadow.roots_slot),
         capacity: parent_shadow.capacity,
+        pinned_roots: parent_shadow.pinned_roots.clone(),
         inherited_roots: caller_live_roots,
         virtual_ref_vars: parent_shadow.virtual_ref_vars.clone(),
         inline_frame_id: child_inline_frame_id,
         leaf_meta: parent_shadow.leaf_meta,
     };
 
-    let ptr_type = builder.func.dfg.value_type(ctx_ptr);
     let callee_class_ptr_val = builder.ins().iconst(ptr_type, callee_class_ptr as i64);
     let callee_method_ptr_val = builder.ins().iconst(ptr_type, callee_method_ptr as i64);
     let callee_method_name = callee_pool
@@ -1909,12 +2509,120 @@ fn emit_inlined_callee<'a>(
                     types::I64,
                     MemFlagsData::trusted(),
                     ctx_ptr,
-                    FastJitContext::PENDING_EXCEPTION_OFFSET,
+                    abi.ctx_pending_exception,
                 );
                 let exc_blk = b.create_block();
                 b.set_cold_block(exc_blk);
                 b.ins().brif(pending, exc_blk, &[], done, &[]);
+                b.seal_block(exc_blk);
                 b.switch_to_block(exc_blk);
+                if abi.is_wasm32 {
+                    let coop_blk = b.create_block();
+                    let java_exc_blk = b.create_block();
+                    b.set_cold_block(coop_blk);
+                    b.set_cold_block(java_exc_blk);
+                    let is_coop = b.ins().icmp_imm_u(
+                        IntCC::Equal,
+                        pending,
+                        i64::try_from(FastJitContext::COOP_YIELD_SENTINEL).unwrap_or(2),
+                    );
+                    b.ins().brif(is_coop, coop_blk, &[], java_exc_blk, &[]);
+                    b.seal_block(coop_blk);
+                    b.seal_block(java_exc_blk);
+
+                    b.switch_to_block(coop_blk);
+                    let mut frames = Vec::with_capacity(deopt_chain.len() + 1);
+                    let mut flat_vals: Vec<Value> = Vec::new();
+                    let mut zero_i64: Option<Value> = None;
+                    for parent in deopt_chain {
+                        let mut local_descs = Vec::with_capacity(parent.locals.len());
+                        for &(idx, kind, opt_v) in &parent.locals {
+                            local_descs.push((idx, kind));
+                            let encoded = match opt_v {
+                                Some(raw_v) => encode_stack_value_to_u64(b, kind, raw_v),
+                                None => {
+                                    *zero_i64.get_or_insert_with(|| b.ins().iconst(types::I64, 0))
+                                }
+                            };
+                            flat_vals.push(encoded);
+                        }
+                        let mut stack_descs = Vec::with_capacity(parent.stack.len());
+                        for &(kind, raw_v) in &parent.stack {
+                            stack_descs.push(kind);
+                            flat_vals.push(encode_stack_value_to_u64(b, kind, raw_v));
+                        }
+                        frames.push(DeoptFrameDesc {
+                            class_ptr: parent.class_ptr,
+                            method_ptr: parent.method_ptr,
+                            bci: parent.caller_bci,
+                            locals: local_descs.into_boxed_slice(),
+                            stack: stack_descs.into_boxed_slice(),
+                            has_return_type: parent.has_return_type,
+                        });
+                    }
+                    let mut callee_local_descs = Vec::with_capacity(callee_param_slots.len());
+                    for (&(slot, _), &(st, raw_v)) in
+                        callee_param_slots.iter().zip(typed_args.iter())
+                    {
+                        let kind = match st {
+                            StackType::Reference => FastValueKind::Object,
+                            StackType::Primitive(t) if t == types::I64 => FastValueKind::Long,
+                            StackType::Primitive(t) if t == types::F32 => FastValueKind::Float,
+                            StackType::Primitive(t) if t == types::F64 => FastValueKind::Double,
+                            StackType::Primitive(_) => FastValueKind::Int,
+                        };
+                        callee_local_descs.push((slot as u16, kind));
+                        flat_vals.push(encode_stack_value_to_u64(b, kind, raw_v));
+                    }
+                    frames.push(DeoptFrameDesc {
+                        class_ptr: callee_class_ptr,
+                        method_ptr: callee_method_ptr,
+                        bci: 0,
+                        locals: callee_local_descs.into_boxed_slice(),
+                        stack: Box::new([]),
+                        has_return_type: callee_ret_type.is_some(),
+                    });
+                    let site_id = deopt_sites.len() as i64;
+                    deopt_sites.push(DeoptSite {
+                        frames: frames.into_boxed_slice(),
+                        reason: DeoptReason::CoopYield,
+                    });
+                    let vals_ptr = if flat_vals.is_empty() {
+                        b.ins().iconst(ptr_type, 0)
+                    } else {
+                        let need_bytes = (flat_vals.len() * 8) as u32;
+                        let slot = if let Some(existing) = *deopt_vals_slot {
+                            let data = &mut b.func.sized_stack_slots[existing];
+                            if data.size < need_bytes {
+                                data.size = need_bytes;
+                            }
+                            existing
+                        } else {
+                            let fresh = b.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                need_bytes,
+                                3,
+                            ));
+                            *deopt_vals_slot = Some(fresh);
+                            fresh
+                        };
+                        for (i, &val) in flat_vals.iter().enumerate() {
+                            b.ins().stack_store(ptr_type, val, slot, (i * 8) as i32);
+                        }
+                        b.ins().stack_addr(ptr_type, slot, 0)
+                    };
+                    let site_v = b.ins().iconst(types::I32, site_id);
+                    let nvals_v = b.ins().iconst(types::I32, flat_vals.len() as i64);
+                    let call = b.ins().call(
+                        helpers.deopt_trap,
+                        &[ctx_ptr, site_v, ic_table_ptr, vals_ptr, nvals_v],
+                    );
+                    let ret = b.inst_results(call)[0];
+                    b.ins()
+                        .jump(epilogue_no_unlock_block, &[BlockArg::Value(ret)]);
+
+                    b.switch_to_block(java_exc_blk);
+                }
                 jump_outer_throw(b, &mut outer_throw_policy);
             },
         )?;
@@ -1930,14 +2638,14 @@ fn emit_inlined_callee<'a>(
     }
     builder.switch_to_block(block_zero);
 
-    let mut callee_stack = OperandStack::with_capacity(max_stack);
+    let mut callee_stack = OperandStack::with_capacity_and_ptr(max_stack, ptr_type);
     callee_stack.mark_references(callee_ref_params);
 
     let has_callee_handlers = !exception_table.is_empty();
     let mut callee_pending_dispatches: Vec<PendingExceptionDispatch> = Vec::new();
     let mut callee_unmatched: Option<Block> = None;
 
-    let child_return_emitted = {
+    let (child_return_emitted, child_had_call, child_cha_ok) = {
         let (child_pending, child_throw_policy) = if has_callee_handlers {
             (
                 &mut callee_pending_dispatches,
@@ -1965,6 +2673,8 @@ fn emit_inlined_callee<'a>(
         };
         let mut child_emit = EmitCtx {
             isa,
+            ptr_type,
+            abi,
             heap,
             constant_pool: callee_pool,
             exception_table,
@@ -1977,30 +2687,51 @@ fn emit_inlined_callee<'a>(
             declaring_method_ptr: callee_method_ptr,
             ic_table_ptr,
             safepoint_flag_ptr,
+            wasm_coop_chunk,
             satb_active_ptr,
             card_table_bias,
             arena_base,
             arena_len,
             has_calls,
-            has_monitors: sync_monitor_obj.is_some(),
-            max_locals: 0,
-            param_slots: Vec::new(),
+            has_monitors: parent_has_monitors || sync_monitor_obj.is_some(),
+            sync_monitor_obj,
+            max_locals: usize::from(max_locals),
+            param_slots: callee_param_slots,
             deopt_local_types: AHashMap::default(),
             tail_call: None,
             block_terminated_override: false,
             rce_elided_bcis: AHashSet::default(),
             epilogue_block,
+            epilogue_no_unlock_block,
             return_block: body_return_block,
             return_emitted: false,
             call_args_slot,
+            deopt_vals_slot,
             direct_sigs,
             pending_dispatches: child_pending,
+            shared_dispatch_blocks: AHashMap::default(),
+            direct_npe_handlers: AHashMap::default(),
+            direct_aioobe_handlers: AHashMap::default(),
+            outer_direct_npe: if sync_monitor_obj.is_some() {
+                None
+            } else {
+                outer_direct_npe
+            },
+            outer_direct_aioobe: if sync_monitor_obj.is_some() {
+                None
+            } else {
+                outer_direct_aioobe
+            },
             throw_policy: child_throw_policy,
             ic_table,
             method_kind_flags: callee_method_kind_flags,
             emit_final_freeze: callee_emit_final_freeze,
             return_base_type: callee_return_base_type,
+            has_return_type: callee_ret_type.is_some(),
+            coop_yield_block: None,
             scope_id: child_scope_id,
+            entry_bci: 0,
+            entry_block_switched: true,
             cursors,
             call_site_locations,
             deopt_sites,
@@ -2024,7 +2755,11 @@ fn emit_inlined_callee<'a>(
             &mut callee_stack,
             instructions,
         )?;
-        child_emit.return_emitted
+        (
+            child_emit.return_emitted,
+            child_emit.barrier_elision.had_safepoint_or_call() || sync_monitor_obj.is_some(),
+            child_emit.barrier_elision.is_cha_epoch_verified(),
+        )
     };
 
     if has_callee_handlers {
@@ -2068,7 +2803,8 @@ fn emit_inlined_callee<'a>(
                 helpers.monitorexit,
                 |b| {
                     if callee_returns_object {
-                        callee_shadow.spill_inherited_and_extra(b, &[ret_bits], 0);
+                        let ret_ptr = i64_to_ptr(b, ptr_type, ret_bits);
+                        callee_shadow.spill_inherited_and_extra(b, &[ret_ptr], 0);
                     } else {
                         callee_shadow.spill_inherited_and_extra(b, &[], 0);
                     }
@@ -2079,7 +2815,7 @@ fn emit_inlined_callee<'a>(
                         types::I64,
                         MemFlagsData::trusted(),
                         ctx_ptr,
-                        FastJitContext::PENDING_EXCEPTION_OFFSET,
+                        abi.ctx_pending_exception,
                     );
                     let exc_blk = b.create_block();
                     b.set_cold_block(exc_blk);
@@ -2095,6 +2831,31 @@ fn emit_inlined_callee<'a>(
         if let Some(stb) = sync_throw_block {
             builder.switch_to_block(stb);
             builder.set_cold_block(stb);
+            if abi.is_wasm32 {
+                let pending = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    ctx_ptr,
+                    abi.ctx_pending_exception,
+                );
+                let is_coop = builder.ins().icmp_imm_u(
+                    IntCC::Equal,
+                    pending,
+                    i64::try_from(FastJitContext::COOP_YIELD_SENTINEL).unwrap_or(2),
+                );
+                let unlock_blk = builder.create_block();
+                builder.set_cold_block(unlock_blk);
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().brif(
+                    is_coop,
+                    epilogue_no_unlock_block,
+                    &[BlockArg::Value(zero)],
+                    unlock_blk,
+                    &[],
+                );
+                builder.seal_block(unlock_blk);
+                builder.switch_to_block(unlock_blk);
+            }
             emit_inline_thin_monitorexit(
                 builder,
                 ctx_ptr,
@@ -2114,7 +2875,7 @@ fn emit_inlined_callee<'a>(
         }
     }
 
-    Ok(child_return_emitted)
+    Ok((child_return_emitted, child_had_call, child_cha_ok))
 }
 
 fn emit_direct_call_indirect(
@@ -2137,12 +2898,12 @@ fn emit_direct_call_indirect(
         let slot = emit
             .call_args_slot
             .ok_or_else(|| InternalError("missing wide call args slot".to_owned()))?;
+        let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
         for (i, &arg) in raw_args.iter().enumerate() {
             builder
                 .ins()
-                .stack_store(types::I64, arg, slot, (i * 8) as i32);
+                .stack_store(ptr_type, arg, slot, (i * 8) as i32);
         }
-        let ptr_type = builder.func.dfg.value_type(emit.ctx_ptr);
         let args_ptr = builder.ins().stack_addr(ptr_type, slot, 0);
         let sig = emit.direct_sigs[MAX_REG_ARGS + 1];
         let call = builder
@@ -2150,4 +2911,41 @@ fn emit_direct_call_indirect(
             .call_indirect(sig, fn_ptr, &[emit.ctx_ptr, args_ptr]);
         Ok(builder.inst_results(call)[0])
     }
+}
+
+/// Finds a compact power-of-2 collision-free hash `(tid ^ (tid >> shift)) & (len - 1)` mapping
+/// all `(expected_tid, target_idx)` pairs in `checks` to distinct jump-table slots.
+#[expect(
+    clippy::type_complexity,
+    reason = "compact internal helper returning (table_len, shift, slot_assignments)"
+)]
+fn find_perfect_tid_hash(
+    checks: &[(u32, usize)],
+) -> Option<(usize, u32, Vec<Option<(u32, usize)>>)> {
+    let min_len = checks.len().next_power_of_two().max(8);
+    let mut table_len = min_len;
+    while table_len <= 128 {
+        let mask = (table_len - 1) as u32;
+        for shift in 0..16u32 {
+            let mut slots: Vec<Option<(u32, usize)>> = vec![None; table_len];
+            let mut ok = true;
+            for &(tid, target_idx) in checks {
+                let h = if shift == 0 {
+                    tid & mask
+                } else {
+                    (tid ^ (tid >> shift)) & mask
+                } as usize;
+                if slots[h].is_some() {
+                    ok = false;
+                    break;
+                }
+                slots[h] = Some((tid, target_idx));
+            }
+            if ok {
+                return Some((table_len, shift, slots));
+            }
+        }
+        table_len *= 2;
+    }
+    None
 }

@@ -778,16 +778,18 @@ impl JavaStack {
         Ok(())
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     fn push_fast_shadow_frame(&mut self, frame: Arc<Frame>) {
         // Mirror an already-active native Fast-JIT shadow frame without charging Java stack slots,
@@ -947,31 +949,9 @@ enum DispatchResult {
 }
 
 /// Reconstructed frame input passed from Tier-2 fast-JIT deoptimization into the Register VM.
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
-))]
-pub(crate) struct DeoptFrameInput {
-    pub(crate) class: Arc<Class>,
-    pub(crate) method: Arc<Method>,
-    pub(crate) bci: usize,
-    pub(crate) locals: Vec<(u16, Value)>,
-    pub(crate) stack: Vec<Value>,
-    pub(crate) has_return_type: bool,
-}
-
-enum InterpreterExit {
-    Boundary(BatchExit),
-    Completed(Option<Value>),
-    #[cfg(all(
-        not(target_family = "wasm"),
+#[cfg(any(
+    target_family = "wasm",
+    all(
         target_endian = "little",
         target_pointer_width = "64",
         not(any(
@@ -980,6 +960,34 @@ enum InterpreterExit {
             target_os = "dragonfly",
             target_os = "solaris"
         ))
+    )
+))]
+pub(crate) struct DeoptFrameInput {
+    pub(crate) class: Arc<Class>,
+    pub(crate) method: Arc<Method>,
+    pub(crate) bci: usize,
+    pub(crate) locals: Vec<(u16, Value)>,
+    pub(crate) stack: Vec<Value>,
+    pub(crate) has_return_type: bool,
+    #[cfg(target_family = "wasm")]
+    pub(crate) sync_monitor: Option<MonitorGuard>,
+}
+
+enum InterpreterExit {
+    Boundary(BatchExit),
+    Completed(Option<Value>),
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     Osr {
         osr_bci: usize,
@@ -1215,16 +1223,18 @@ impl Thread {
     ///
     /// Updates the existing entry frame's PC to `entry_bci` (if provided) and pushes `extra_frames`
     /// in outermost-to-innermost order, returning the number of frames pushed.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn sync_fast_shadow_frames(
         &self,
@@ -1246,16 +1256,18 @@ impl Thread {
     }
 
     /// Pops `pushed` mirrored frames previously added by [`Self::sync_fast_shadow_frames`].
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn unsync_fast_shadow_frames(&self, pushed: usize) {
         if pushed == 0 {
@@ -1329,16 +1341,18 @@ impl Thread {
         });
         if let Some(context) = &thread.gc_context {
             let weak_thread = Arc::downgrade(&thread);
-            #[cfg(all(
-                not(target_family = "wasm"),
-                target_endian = "little",
-                target_pointer_width = "64",
-                not(any(
-                    target_arch = "mips",
-                    target_arch = "mips64",
-                    target_os = "dragonfly",
-                    target_os = "solaris"
-                ))
+            #[cfg(any(
+                target_family = "wasm",
+                all(
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                )
             ))]
             let weak_slot = Arc::downgrade(context.slot());
             let scanner: ristretto_gc::handshake::FrameRootScanner = Box::new(move |visitor| {
@@ -1353,16 +1367,18 @@ impl Thread {
                     thread.explicit_monitors.visit_roots(visitor);
                     stack.reg_window.visit_roots(visitor);
                 }
-                #[cfg(all(
-                    not(target_family = "wasm"),
-                    target_endian = "little",
-                    target_pointer_width = "64",
-                    not(any(
-                        target_arch = "mips",
-                        target_arch = "mips64",
-                        target_os = "dragonfly",
-                        target_os = "solaris"
-                    ))
+                #[cfg(any(
+                    target_family = "wasm",
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
                 ))]
                 if let Some(slot) = weak_slot.upgrade() {
                     let top = slot.shadow_frame_top.load(Ordering::Acquire);
@@ -1480,7 +1496,6 @@ impl Thread {
     }
 
     /// Synchronously reads the Java thread object if the lock is uncontended.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn try_java_object_sync(&self) -> Option<Value> {
         self.current_thread.try_read().ok().map(|obj| obj.clone())
     }

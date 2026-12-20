@@ -6,8 +6,8 @@ use super::ops::{
 };
 use super::{SimdLaneKind, VectorInlineOp};
 use crate::fast::abi::{FastVectorTypeIds, FlatHeapAbi};
+use crate::fast::wasm_backend::CompileTarget;
 use cranelift::codegen::ir::{BlockArg, MemFlagsData};
-use cranelift::codegen::isa::TargetIsa;
 use cranelift::prelude::*;
 
 /// Emits Tier 2 inline 128-bit SIMD fast path for hot `jdk/incubator/vector/*Vector` methods.
@@ -16,7 +16,7 @@ use cranelift::prelude::*;
 /// any guard miss (null, OOB, non-128-bit species/shape, unlinked class, or TLAB full).
 pub(crate) fn emit_vector_inline_fast_path(
     builder: &mut FunctionBuilder<'_>,
-    isa: &dyn TargetIsa,
+    isa: CompileTarget<'_>,
     heap: &FlatHeapAbi,
     ctx_ptr: Value,
     op: VectorInlineOp,

@@ -9,12 +9,14 @@ use cranelift::prelude::{InstBuilder, Value, Variable, types};
 #[derive(Clone, Debug)]
 pub struct LocalVariables {
     // A JVM slot may be reused for unrelated types. Keep distinct SSA variables
-    // even when the machine types coincide (reference and long both use I64).
+    // even when the machine types coincide (reference and long both use I64 on 64-bit,
+    // or reference and int both use I32 on wasm32).
     variables: AHashMap<(usize, StackType), Variable>,
     // Read-only parameter/local slots that are never written by any `*store` or `iinc`
     // instruction in the method: returning their exact entry SSA `Value` directly avoids
     // spurious unsealed-block phis and preserves `BarrierElisionState` facts across blocks.
     immutable: AHashMap<(usize, StackType), Value>,
+    ptr_type: cranelift::prelude::Type,
 }
 
 impl LocalVariables {
@@ -23,17 +25,23 @@ impl LocalVariables {
         let mut variables: Vec<_> = self
             .variables
             .iter()
-            .map(|((_, kind), variable)| (*variable, kind.machine_type()))
+            .map(|((_, kind), variable)| (*variable, kind.machine_type_for(self.ptr_type)))
             .collect();
         variables.sort_unstable_by_key(|(variable, _)| variable.as_u32());
         variables
     }
 
-    /// Create a new local variables
+    /// Create a new local variables container using 64-bit reference pointers.
     pub fn new() -> Self {
+        Self::new_for_ptr(types::I64)
+    }
+
+    /// Create a new local variables container parameterized by target reference pointer type.
+    pub(crate) fn new_for_ptr(ptr_type: cranelift::prelude::Type) -> Self {
         Self {
             variables: AHashMap::default(),
             immutable: AHashMap::default(),
+            ptr_type,
         }
     }
 
@@ -50,14 +58,12 @@ impl LocalVariables {
     }
 
     /// Declares a read-only SSA value for `(index, kind)` that is never written after entry.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn declare_immutable(&mut self, index: usize, kind: StackType, value: Value) {
         self.immutable.insert((index, kind), value);
     }
 
     /// Declares a mutable SSA variable for `(index, kind)` unless it is already declared as
     /// immutable.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn ensure_declared(
         &mut self,
         function_builder: &mut FunctionBuilder<'_>,
@@ -78,8 +84,9 @@ impl LocalVariables {
         index: usize,
         kind: StackType,
     ) -> Variable {
+        let ptr_type = self.ptr_type;
         *self.variables.entry((index, kind)).or_insert_with(|| {
-            let machine = kind.machine_type();
+            let machine = kind.machine_type_for(ptr_type);
             let variable = function_builder.declare_var(machine);
             let zero = match machine {
                 types::F32 => function_builder.ins().f32const(0.0),
@@ -183,7 +190,7 @@ impl LocalVariables {
     ) -> Result<()> {
         let kind = expected_type.into();
         let value_type = function_builder.func.dfg.value_type(value);
-        if value_type != kind.machine_type() {
+        if value_type != kind.machine_type_for(self.ptr_type) {
             return Err(InternalError(format!(
                 "Expected {kind:?}, found {value_type:?}"
             )));
@@ -267,7 +274,6 @@ impl LocalVariables {
     }
 
     /// Reads the SSA value of `(index, kind)` if declared in this frame.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn get_by_kind(
         &self,
         function_builder: &mut FunctionBuilder<'_>,
@@ -291,7 +297,6 @@ impl LocalVariables {
     }
 
     /// Writes `value` to `(index, kind)` in this frame.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn set_by_stack_type(
         &self,
         function_builder: &mut FunctionBuilder<'_>,
@@ -303,7 +308,7 @@ impl LocalVariables {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::test::create_function_builder_contexts;

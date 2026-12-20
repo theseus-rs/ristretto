@@ -12,6 +12,7 @@ import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridBagLayout;
 import java.awt.event.ActionEvent;
@@ -21,6 +22,10 @@ import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.image.BufferedImage;
+import java.awt.image.DataBufferInt;
+import java.awt.image.DirectColorModel;
+import java.awt.image.Raster;
+import java.awt.image.WritableRaster;
 import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.List;
@@ -50,6 +55,10 @@ public final class RistrettoJpcLauncher {
     private static final String LINUX_HDA = "mem:resources/images/linux.img";
     private static final String DOOM_FDA = "mem:resources/images/floppy.img";
     private static final String DOOM_HDA = "mem:resources/images/doom.img";
+    // Poll VGA dirty pages at 50 Hz in graphics mode (matching upstream JPC's PCMonitor.Updater)
+    // so DOOM's 35 Hz Mode X page flips are captured without dropping frames; text boot stays at 10 Hz.
+    private static final long GRAPHICS_POLL_MS = 20L;
+    private static final long TEXT_POLL_MS = 100L;
 
     public enum Mode {
         FREEDOS,
@@ -132,22 +141,16 @@ public final class RistrettoJpcLauncher {
 
     private static void configureSoundOptions(boolean soundEnabled, Integer ipsOverride) {
         List<String> opts = new ArrayList<String>();
-        Integer resolvedIps = ipsOverride;
-        if (resolvedIps == null && isWasm()) {
-            // Interpreted WASM executes JPC around 0.12-0.18 MHz; VirtualClock defaults to 25 MHz
-            // and only adapts by 2% per 2M instructions, turning 2s DOS/BIOS delays into minutes.
-            resolvedIps = Integer.valueOf(150_000);
-        }
-        if (resolvedIps != null && resolvedIps.intValue() > 0) {
+        if (ipsOverride != null && ipsOverride.intValue() > 0) {
             opts.add("-ips");
-            opts.add(String.valueOf(resolvedIps.intValue()));
+            opts.add(String.valueOf(ipsOverride.intValue()));
         }
         if (soundEnabled) {
             opts.add("-sound");
             opts.add("-midi-device");
             opts.add("none");
             if (isWasm()) {
-                // 22.05 kHz halves OPL3 FM synthesis and mixer work in interpreted WASM while
+                // 22.05 kHz halves OPL3 FM synthesis and mixer work in browser WASM while
                 // preserving full DOOM Sound Blaster (11 kHz) and AdLib fidelity.
                 opts.add("-mixer_rate");
                 opts.add("22050");
@@ -172,7 +175,41 @@ public final class RistrettoJpcLauncher {
         this.pc = new PC(new VirtualClock(), jpcArgs, Calendar.getInstance());
         this.vga = (DefaultVGACard) pc.getComponent(VGACard.class);
         this.keyboard = (Keyboard) pc.getComponent(Keyboard.class);
-        this.monitor = new PCMonitor(pc);
+        this.monitor = new PCMonitor(pc) {
+            private final DirectColorModel rgbModel =
+                new DirectColorModel(24, 0x00FF0000, 0x0000FF00, 0x000000FF);
+            private final int[] rgbMasks = new int[] { 0x00FF0000, 0x0000FF00, 0x000000FF };
+            private BufferedImage directImage;
+            private int[] directPixels;
+            private int directW = -1;
+            private int directH = -1;
+
+            @Override
+            public void paint(Graphics g) {
+                int[] pixels = vga.getDisplayBuffer();
+                Dimension d = vga.getDisplaySize();
+                Dimension s = getSize();
+                if (pixels != null && d.width > 0 && d.height > 0
+                        && s.width == d.width && s.height == d.height
+                        && pixels.length >= d.width * d.height) {
+                    if (pixels != directPixels || d.width != directW || d.height != directH) {
+                        directPixels = pixels;
+                        directW = d.width;
+                        directH = d.height;
+                        WritableRaster raster = Raster.createPackedRaster(
+                            new DataBufferInt(pixels, pixels.length),
+                            d.width, d.height, d.width, rgbMasks, null);
+                        directImage = new BufferedImage(rgbModel, raster, false, null);
+                    }
+                    // Direct 1:1 blit avoids DefaultVGACard's bicubic TransformHelper path.
+                    g.drawImage(directImage, 0, 0, null);
+                    return;
+                }
+                super.paint(g);
+            }
+        };
+        // DefaultVGACard already renders into a complete offscreen buffer; skip Swing's extra copy.
+        this.monitor.setDoubleBuffered(false);
         if (isWasm()) {
             this.monitor.setMouseCaptureEnabled(false);
         }
@@ -288,6 +325,7 @@ public final class RistrettoJpcLauncher {
             @Override
             public void run() {
                 speedLabel.setText(text);
+                frame.setTitle("JPC x86 Emulator — " + text);
             }
         });
     }
@@ -392,9 +430,10 @@ public final class RistrettoJpcLauncher {
                 boolean initialPaintDone = false;
                 boolean readyShown = false;
                 boolean doomGraphicsShown = false;
+                boolean graphicsMode = false;
                 while (running) {
                     try {
-                        Thread.sleep(doomGraphicsShown ? 50 : 100);
+                        Thread.sleep(graphicsMode ? GRAPHICS_POLL_MS : TEXT_POLL_MS);
                     } catch (InterruptedException ignored) {}
                     if (!running) {
                         break;
@@ -404,17 +443,28 @@ public final class RistrettoJpcLauncher {
                     Dimension d = vga.getDisplaySize();
                     boolean sizeChanged = (d.width != lastW || d.height != lastH);
                     boolean dirty = (vga.getXMax() > vga.getXMin() && vga.getYMax() > vga.getYMin());
-                    if (sizeChanged || dirty || !initialPaintDone) {
+                    if (sizeChanged || !initialPaintDone) {
                         lastW = d.width;
                         lastH = d.height;
                         initialPaintDone = true;
                         monitor.repaint();
+                    } else if (dirty) {
+                        monitor.repaint(
+                            vga.getXMin(),
+                            vga.getYMin(),
+                            vga.getXMax() - vga.getXMin(),
+                            vga.getYMax() - vga.getYMin());
                     }
+
+                    graphicsMode = doomGraphicsShown
+                        || (d.width > 0 && d.height > 0 && d.width != 720);
 
                     if (mode == Mode.DOOM) {
                         if (!doomGraphicsShown && d.width == 640 && d.height == 400 && doomStage >= 2) {
                             doomGraphicsShown = true;
+                            graphicsMode = true;
                             setStatus("DOOM v1.9 — Arrows: Move | Ctrl: Fire | Space: Open | Alt: Strafe");
+                            System.out.println("DOOM VGA graphics active: " + d.width + "x" + d.height);
                         } else if (doomRequested && doomStage < 2) {
                             String screen = decodeScreen(pc.getScreenText());
                             if (doomStage == 0 && screen.contains("A:\\>")) {
@@ -595,10 +645,17 @@ public final class RistrettoJpcLauncher {
                     System.out.println("Launching DOOM.BAT at " + (now - t0) + "ms...");
                     typeCommand(pc, kbd, "doom\n");
                 } else if (stage == 2 && d.width == 640 && d.height == 400) {
-                    long doomRenderUntil = System.currentTimeMillis() + 5000;
-                    for (int k = 0; k < 25_000 && System.currentTimeMillis() < doomRenderUntil; k++) {
+                    long doomStartMs = System.currentTimeMillis();
+                    long doomStartInstr = totalInstr;
+                    long doomRenderUntil = doomStartMs + 5000;
+                    while (System.currentTimeMillis() < doomRenderUntil) {
                         totalInstr += pc.execute();
                     }
+                    long doomElapsedMs = Math.max(1L, System.currentTimeMillis() - doomStartMs);
+                    long doomInstr = totalInstr - doomStartInstr;
+                    double doomMhz = (doomInstr * 1000.0) / doomElapsedMs / 1_000_000.0;
+                    System.out.printf("DOOM sustained speed: %.2f MHz (instr=%d, dt=%dms)%n",
+                        doomMhz, doomInstr, doomElapsedMs);
                     vga.prepareUpdate();
                     vga.updateDisplay();
                     monitor.setSize(d);

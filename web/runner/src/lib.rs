@@ -186,7 +186,7 @@ fn configuration(
     };
     let builder = ConfigurationBuilder::new()
         .java_home(paths.java_home.clone())
-        .interpreted(true)
+        .interpreted(!cfg!(target_family = "wasm"))
         .stdin(Arc::new(Mutex::new(io::empty())))
         .stdout(stream("stdout"))
         .stderr(stream("stderr"))
@@ -196,7 +196,9 @@ fn configuration(
         .add_system_property("file.encoding", "UTF-8");
     // The bundled class libraries use Linux's POSIX filesystem provider on WASI.
     #[cfg(target_family = "wasm")]
-    let builder = builder.add_system_property("os.name", "Linux");
+    let builder = builder
+        .add_system_property("os.name", "Linux")
+        .wasm_jit_host(component::wasm_jit_host());
     builder
 }
 
@@ -1148,12 +1150,29 @@ mod host_turn;
     reason = "wit-bindgen transfers canonical ABI return buffers to post-return cleanup via mem::forget"
 )]
 mod component {
-    wit_bindgen::generate!({ path: "wit", world: "playground" });
+    wit_bindgen::generate!({ path: "wit", world: "playground", generate_all });
     use super::wasm_state::WasmGlobal;
     use std::cell::RefCell;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::OnceLock;
+
+    #[derive(Debug)]
+    struct WitWasmJitHost;
+
+    impl ristretto_vm::WasmJitHost for WitWasmJitHost {
+        fn compile_module(&self, wasm_bytes: &[u8]) -> Result<u32, String> {
+            ristretto::jit::compiler::compile(wasm_bytes)
+        }
+
+        fn release_slot(&self, slot: u32) {
+            ristretto::jit::compiler::release(slot);
+        }
+    }
+
+    pub(super) fn wasm_jit_host() -> std::sync::Arc<dyn ristretto_vm::WasmJitHost> {
+        std::sync::Arc::new(WitWasmJitHost)
+    }
 
     type RequestFuture = Pin<Box<dyn Future<Output = ()>>>;
     struct Engine;

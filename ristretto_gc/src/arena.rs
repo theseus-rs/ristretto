@@ -19,7 +19,7 @@ mod cards;
 mod los;
 
 pub(crate) use block::DropEntry;
-pub use block::{BlockHeader, OBJ_START_BITMAP_OFFSET};
+pub use block::{BlockHeader, INLINE_CARDS_OFFSET, OBJ_START_BITMAP_OFFSET};
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 pub(crate) use los::ArenaLosSpan;
 pub(crate) use los::{ExternalLosEntry, LargeAllocation};
@@ -522,6 +522,25 @@ impl Arena {
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
             false
+        }
+    }
+
+    /// Returns `true` if this arena uses inline per-block cards in [`BlockHeader::cards`] rather
+    /// than a flat contiguous card table (Wasm32, 32-bit, Windows, Miri).
+    ///
+    /// Note that on 64-bit Unix, even when `is_always_contiguous()` is `false` (unbounded heap
+    /// permitting slab overflow), the arena still uses its flat contiguous card table for both
+    /// Immix blocks and multi-block Arena LOS spans, so `uses_inline_cards()` is `false`.
+    #[inline]
+    #[must_use]
+    pub const fn uses_inline_cards(&self) -> bool {
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        {
+            false
+        }
+        #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
+        {
+            true
         }
     }
 

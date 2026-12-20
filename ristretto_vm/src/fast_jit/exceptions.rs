@@ -65,10 +65,12 @@ pub(super) struct FastStackSyncGuard<'a> {
 }
 
 impl<'a> FastStackSyncGuard<'a> {
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn enter(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'a>) -> Self {
         Self::enter_inner(jit_ctx, vm_ctx, false)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn enter_excluding_top(
         jit_ctx: &FastJitContext,
         vm_ctx: &FastVmContext<'a>,
@@ -130,6 +132,39 @@ impl<'a> FastStackSyncGuard<'a> {
 
 impl Drop for FastStackSyncGuard<'_> {
     fn drop(&mut self) {
+        if self.pushed > 0 {
+            self.thread.unsync_fast_shadow_frames(self.pushed);
+        }
+    }
+}
+
+/// Owned counterpart of [`FastStackSyncGuard`] for `wasm32` cooperative futures that may suspend
+/// across `.await` points and need the mirrored JIT frames to remain on `thread.stack` until the
+/// suspended operation completes.
+#[cfg(target_family = "wasm")]
+pub(super) struct OwnedFastStackSyncGuard {
+    thread: Arc<Thread>,
+    pushed: usize,
+}
+
+#[cfg(target_family = "wasm")]
+impl OwnedFastStackSyncGuard {
+    pub(super) fn enter(
+        jit_ctx: &FastJitContext,
+        vm_ctx: &FastVmContext<'_>,
+        exclude_top_frame: bool,
+    ) -> Self {
+        let mut guard = FastStackSyncGuard::enter_inner(jit_ctx, vm_ctx, exclude_top_frame);
+        let thread = vm_ctx.thread.clone();
+        let pushed = guard.pushed;
+        guard.pushed = 0;
+        Self { thread, pushed }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for OwnedFastStackSyncGuard {
+    fn drop(&mut self) {
         self.thread.unsync_fast_shadow_frames(self.pushed);
     }
 }
@@ -150,6 +185,13 @@ pub(super) fn record_error(
         jit_ctx.pending_exception = FastJitContext::HOST_ERROR_SENTINEL;
         vm_ctx.pending_exception_root = None;
         vm_ctx.pending_host_error = Some(err);
+        return;
+    }
+    // Already-constructed Java Throwable: install directly without crossing the async bridge.
+    if let crate::Error::Throwable(Value::Object(Some(obj))) = err {
+        jit_ctx.pending_exception = obj.header_ptr() as usize as u64;
+        vm_ctx.pending_exception_root = Some(obj);
+        vm_ctx.pending_host_error = None;
         return;
     }
     // Only set the entry frame PC directly if no FastShadowFrame has been linked yet (e.g. early
@@ -455,7 +497,8 @@ pub(super) extern "C" fn jit_fast_exception_matches(
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             if vm_ctx.pending_host_error.is_some()
-                || jit_ctx.pending_exception == FastJitContext::HOST_ERROR_SENTINEL
+                || jit_ctx.pending_exception <= FastJitContext::COOP_YIELD_SENTINEL
+                    && jit_ctx.pending_exception != 0
             {
                 return -1;
             }
@@ -537,7 +580,8 @@ pub(super) extern "C" fn jit_fast_take_exception(ctx: *mut FastJitContext) -> i6
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             if vm_ctx.pending_host_error.is_some()
-                || jit_ctx.pending_exception == FastJitContext::HOST_ERROR_SENTINEL
+                || jit_ctx.pending_exception <= FastJitContext::COOP_YIELD_SENTINEL
+                    && jit_ctx.pending_exception != 0
             {
                 return 0;
             }

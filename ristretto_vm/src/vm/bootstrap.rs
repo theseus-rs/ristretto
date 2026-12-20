@@ -205,18 +205,22 @@ impl VM {
                     fast_throw_counts: std::array::from_fn(|_| {
                         std::sync::atomic::AtomicU32::new(0)
                     }),
-                    #[cfg(all(
-                        not(target_family = "wasm"),
-                        target_endian = "little",
-                        target_pointer_width = "64",
-                        not(any(
-                            target_arch = "mips",
-                            target_arch = "mips64",
-                            target_os = "dragonfly",
-                            target_os = "solaris"
-                        ))
+                    #[cfg(any(
+                        target_family = "wasm",
+                        all(
+                            target_endian = "little",
+                            target_pointer_width = "64",
+                            not(any(
+                                target_arch = "mips",
+                                target_arch = "mips64",
+                                target_os = "dragonfly",
+                                target_os = "solaris"
+                            ))
+                        )
                     ))]
                     vector_type_ids: Box::default(),
+                    vector_support_loaded: std::sync::atomic::AtomicBool::new(false),
+                    exit_state: OnceLock::new(),
                     monitor_registry,
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
                     #[cfg(not(target_family = "wasm"))]
@@ -562,26 +566,38 @@ impl VM {
         configuration: &Configuration,
         metrics: Arc<ristretto_types::VmMetrics>,
     ) -> Option<Compiler> {
-        let compiler = Compiler::with_metrics(
-            configuration.batch_compilation(),
-            configuration.interpreted(),
-            metrics,
-        );
-        if compiler.is_some()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        #[cfg(target_family = "wasm")]
         {
-            // The JIT relies on `tokio::task::block_in_place` to bridge native helper
-            // callbacks back into async class loading; that requires a multi-thread runtime.
-            // See `ristretto_vm::fast_jit::run_async_gc_safe`.
-            if !matches!(
-                handle.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            ) {
-                warn!("JIT requires a multi-thread tokio runtime; falling back to interpreter");
-                return None;
-            }
+            Compiler::with_metrics_and_wasm_host(
+                configuration.batch_compilation(),
+                configuration.interpreted(),
+                metrics,
+                configuration.wasm_jit_host(),
+            )
         }
-        compiler
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let compiler = Compiler::with_metrics(
+                configuration.batch_compilation(),
+                configuration.interpreted(),
+                metrics,
+            );
+            if compiler.is_some()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                // The JIT relies on `tokio::task::block_in_place` to bridge native helper
+                // callbacks back into async class loading; that requires a multi-thread runtime.
+                // See `ristretto_vm::fast_jit::run_async_gc_safe`.
+                if !matches!(
+                    handle.runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                ) {
+                    warn!("JIT requires a multi-thread tokio runtime; falling back to interpreter");
+                    return None;
+                }
+            }
+            compiler
+        }
     }
 
     /// Initialize the VM

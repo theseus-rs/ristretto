@@ -48,6 +48,11 @@ pub const HANDLE_REGISTERED_BIT: u64 = 1 << 7;
 pub const REF_ENQUEUED_BIT: u64 = 1 << 8;
 /// Bit 9: flat `java.lang.ref.Reference` referent has been cleared.
 pub const REF_CLEARED_BIT: u64 = 1 << 9;
+/// Bit 9 (when `EXTERNAL_LOS_BIT` is set): external LOS object's card is already dirty.
+///
+/// Large external allocations are never `java.lang.ref.Reference` subclasses, so this bit is
+/// disjoint from `REF_CLEARED_BIT`.
+pub const EXTERNAL_LOS_DIRTY_BIT: u64 = 1 << 9;
 
 /// Fixed `TypeTable` ID for `boolean[]` (`[Z`).
 pub const TYPE_ID_BOOLEAN_ARRAY: u32 = 1;

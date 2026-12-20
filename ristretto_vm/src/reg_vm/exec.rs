@@ -35,16 +35,18 @@ use std::sync::atomic::Ordering;
 pub(crate) const REG_VM_BATCH_TICKS: usize = 4096;
 
 /// Backward-branch count triggering Hot-Loop On-Stack Replacement (OSR) into the native fast JIT.
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 const OSR_BACKEDGE_THRESHOLD: u32 = 4096;
 
@@ -60,16 +62,18 @@ pub(crate) enum RegBatchOutcome {
     Exit(BatchExit),
     /// Root frame reached a hot empty-stack loop header eligible for native JIT On-Stack
     /// Replacement (OSR) at bytecode offset `osr_bci` after materializing onto `JavaStack.entries`.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     Osr { osr_bci: usize },
 }
@@ -223,16 +227,18 @@ fn can_inline_call_in_reg_vm(
         // In Native JIT mode, respect tiered JIT compilation triggers:
         // - If already JIT-compiled, exit so JIT executes it!
         // - If non-JDK with a loop (or `-Xbatch`), or past threshold, exit so JIT compiles it!
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         if let Some(compiler) = vm.compiler() {
             if compiler.is_bootstrapping() {
@@ -269,16 +275,18 @@ fn can_inline_call_in_reg_vm(
                 return false;
             }
         }
-        #[cfg(not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )))]
         {
             let _ = (vm, class, program);
@@ -318,6 +326,20 @@ fn materialize_to_java_stack(
     top_pc: usize,
     pop_top_stack_count: usize,
 ) -> Result<()> {
+    materialize_to_java_stack_with_osr(thread, vm, stack, top_pc, pop_top_stack_count, None)
+}
+
+/// Like [`materialize_to_java_stack`], but when `top_osr_jvm_idx` is `Some(jvm_idx)`, materializes
+/// the top frame at the exact empty-stack OSR loop header `jvm_idx` (undoing any leading pure
+/// virtual loads/constants fused onto the first `RegOp` of the loop header).
+fn materialize_to_java_stack_with_osr(
+    thread: &Thread,
+    vm: &VM,
+    stack: &mut JavaStack,
+    top_pc: usize,
+    pop_top_stack_count: usize,
+    top_osr_jvm_idx: Option<usize>,
+) -> Result<()> {
     let mut frames = std::mem::take(&mut stack.reg_window.frames);
     let regs = std::mem::take(&mut stack.reg_window.regs);
     let mut tmp_stack = Vec::with_capacity(16);
@@ -335,17 +357,27 @@ fn materialize_to_java_stack(
         let locals_slice = regs
             .get(frame_entry.reg_base..frame_entry.reg_base + max_locals)
             .unwrap_or(&[]);
-        let sync_slots = prog.sync_slots_at(frame_entry.pc);
-        let live_slots = if idx + 1 < frame_count {
-            let trimmed = sync_slots
-                .len()
-                .saturating_sub(usize::from(frame_entry.pending_call_args));
-            sync_slots.get(..trimmed).unwrap_or(&[])
+        let (jvm_idx, use_empty_osr_stack) = if idx + 1 == frame_count
+            && let Some(osr_idx) = top_osr_jvm_idx
+        {
+            (osr_idx, true)
         } else {
-            sync_slots
+            (prog.jvm_idx_at(frame_entry.pc), false)
         };
-        collect_sync_stack(&regs, frame_entry.reg_base, live_slots, &mut tmp_stack);
-        let jvm_idx = prog.jvm_idx_at(frame_entry.pc);
+        if use_empty_osr_stack {
+            tmp_stack.clear();
+        } else {
+            let sync_slots = prog.sync_slots_at(frame_entry.pc);
+            let live_slots = if idx + 1 < frame_count {
+                let trimmed = sync_slots
+                    .len()
+                    .saturating_sub(usize::from(frame_entry.pending_call_args));
+                sync_slots.get(..trimmed).unwrap_or(&[])
+            } else {
+                sync_slots
+            };
+            collect_sync_stack(&regs, frame_entry.reg_base, live_slots, &mut tmp_stack);
+        }
 
         if idx == 0 {
             let entry0 = stack.entries.last_mut().ok_or_else(|| {
@@ -523,32 +555,58 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
             let prog: &RegProgram = $prog;
             if $profile && !is_interpreted {
                 let prev_be = prog.profile.backedges.fetch_add(1, Ordering::Relaxed);
-                #[cfg(all(
-                    not(target_family = "wasm"),
-                    target_endian = "little",
-                    target_pointer_width = "64",
-                    not(any(
-                        target_arch = "mips",
-                        target_arch = "mips64",
-                        target_os = "dragonfly",
-                        target_os = "solaris"
-                    ))
+                #[cfg(any(
+                    target_family = "wasm",
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
                 ))]
                 if !ACCOUNT
-                    && prev_be.wrapping_add(1) == OSR_BACKEDGE_THRESHOLD
-                    && vm.compiler().is_some_and(|c| !c.is_bootstrapping())
-                    && stack.reg_window.frames.len() == 1
-                    && prog.sync_slots_at(pc).is_empty()
+                    && prev_be.wrapping_add(1) >= OSR_BACKEDGE_THRESHOLD
+                    && let Some(compiler) = vm.compiler()
+                    && !compiler.is_bootstrapping()
+                    && let Some(osr_jvm_idx) = prog.osr_header_jvm_idx(pc)
                     && !cur_frame!()
                         .method
                         .access_flags()
                         .contains(MethodAccessFlags::SYNCHRONIZED)
-                    && stack.entries.last().is_some_and(|e| !e.has_held_monitor())
-                    && let Some(osr_bci) =
-                        cur_frame!().method.instruction_offset(prog.jvm_idx_at(pc))
+                    && (stack.reg_window.frames.len() > 1
+                        || stack.entries.last().is_some_and(|e| !e.has_held_monitor()))
+                    && let Some(osr_bci) = cur_frame!().method.instruction_offset(osr_jvm_idx)
                 {
-                    materialize_to_java_stack(thread, vm, stack, pc, 0)?;
-                    return Ok(RegBatchOutcome::Osr { osr_bci });
+                    let next_be = prev_be.wrapping_add(1);
+                    let trigger_osr = if next_be == OSR_BACKEDGE_THRESHOLD {
+                        true
+                    } else if cfg!(target_family = "wasm") {
+                        match compiler.osr_bci_status(&cur_frame!().method, osr_bci) {
+                            // Re-enter already-compiled OSR entry immediately after cooperative yield.
+                            Some(true) => true,
+                            // Never retry a permanently rejected OSR loop header.
+                            Some(false) => false,
+                            // Compile a second hot loop in the same method once it heats up.
+                            None => next_be.trailing_zeros() >= 10,
+                        }
+                    } else {
+                        false
+                    };
+                    if trigger_osr {
+                        materialize_to_java_stack_with_osr(
+                            thread,
+                            vm,
+                            stack,
+                            pc,
+                            0,
+                            Some(osr_jvm_idx),
+                        )?;
+                        return Ok(RegBatchOutcome::Osr { osr_bci });
+                    }
                 }
                 let _ = prev_be;
             }
@@ -1771,7 +1829,10 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                         })?;
                         let recv_href = expect_obj(rget!(recv_reg))?;
                         if recv_href.is_null() {
-                            exit_fault!(NullPointerException(None).into());
+                            if ic_cell.and_then(std::sync::OnceLock::get).is_some() {
+                                exit_fault!(NullPointerException(None).into());
+                            }
+                            exit_async_cur!();
                         }
                         (0usize, None)
                     }
@@ -1783,7 +1844,10 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                         })?;
                         let recv_href = expect_obj(rget!(recv_reg))?;
                         if recv_href.is_null() {
-                            exit_fault!(NullPointerException(None).into());
+                            if ic_cell.and_then(std::sync::OnceLock::get).is_some() {
+                                exit_fault!(NullPointerException(None).into());
+                            }
+                            exit_async_cur!();
                         }
                         if !is_interpreted
                             && let Some(cs_prof) = cur_prog
@@ -3667,6 +3731,90 @@ mod tests {
             .expect("RegFaults::multi execution failed");
         assert_eq!(multi_res, Some(Value::Int(2)));
 
+        Ok(())
+    }
+
+    #[test]
+    fn osr_headers_capture_virtual_load_loop_headers() -> Result<()> {
+        use ristretto_classfile::attributes::{Attribute, Instruction, MaxLocals, MaxStack};
+        use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+        use ristretto_classloader::Class;
+
+        let mut cp = ConstantPool::default();
+        let this_cls = cp.add_class("OsrLoopHeader")?;
+        let super_cls = cp.add_class("java/lang/Object")?;
+        let code_idx = cp.add_utf8("Code")?;
+        let name_idx = cp.add_utf8("loopSum")?;
+        let desc_idx = cp.add_utf8("(I)I")?;
+        // Standard Java loop whose header starts with a virtual local load (`iload_0`):
+        //  idx 0 (bci 0): iconst_0
+        //  idx 1 (bci 1): istore_1
+        //  idx 2 (bci 2): iload_0      <-- empty-stack loop header! (zero RegOps emitted!)
+        //  idx 3 (bci 3): ifle -> 16
+        //  idx 4 (bci 6): iload_1
+        //  idx 5 (bci 7): iload_0
+        //  idx 6 (bci 8): iadd
+        //  idx 7 (bci 9): istore_1
+        //  idx 8 (bci 10): iinc 0 -1
+        //  idx 9 (bci 13): goto -> 2
+        //  idx 10 (bci 16): iload_1
+        //  idx 11 (bci 17): ireturn
+        let code = vec![
+            Instruction::Iconst_0,
+            Instruction::Istore_1,
+            Instruction::Iload_0,
+            Instruction::Ifle(13),
+            Instruction::Iload_1,
+            Instruction::Iload_0,
+            Instruction::Iadd,
+            Instruction::Istore_1,
+            Instruction::Iinc(0, -1),
+            Instruction::Goto(-11),
+            Instruction::Iload_1,
+            Instruction::Ireturn,
+        ];
+        let max_stack = code.max_stack(&cp)?;
+        let mut method_def = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: Vec::new(),
+        };
+        let max_locals = code.max_locals(&cp, &method_def)?;
+        method_def.attributes.push(Attribute::Code {
+            name_index: code_idx,
+            max_stack,
+            max_locals,
+            code,
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        });
+        let class = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: cp,
+                this_class: this_cls,
+                super_class: super_cls,
+                methods: vec![method_def],
+                ..Default::default()
+            },
+        )?;
+        let method = class.try_get_method("loopSum", "(I)I")?;
+        let prog = super::super::lower::lower_method(class.class_file(), &method)
+            .expect("loopSum must lower to RegProgram");
+        let header_pc = prog
+            .entry_pc(2, 0)
+            .expect("empty-stack loop header at jvm_idx=2 must have a canonical reg_pc");
+        assert!(
+            !prog.sync_slots_at(header_pc).is_empty(),
+            "virtual iload_0 leaves a non-empty sync stack on the first lowered RegOp"
+        );
+        assert_eq!(
+            prog.osr_header_jvm_idx(header_pc),
+            Some(2),
+            "osr_headers must still expose exact empty-stack jvm_idx=2 for OSR"
+        );
         Ok(())
     }
 }

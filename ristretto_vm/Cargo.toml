@@ -68,6 +68,8 @@ ristretto_jdb = { path = "../ristretto_jdb" }
 ristretto_test_util = { path = "../ristretto_test_util" }
 ristretto_resolver = { path = "../ristretto_resolver" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
 
 [features]
 default = ["audio", "gui", "tls-rustls-ring"]

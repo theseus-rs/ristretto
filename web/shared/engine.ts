@@ -147,6 +147,86 @@ function randomDeviceBytes(size: number): Uint8Array<ArrayBuffer> {
 }
 
 /**
+ * Host implementation of the `ristretto:jit/compiler` WIT interface.
+ *
+ * Dynamically compiles Cranelift-emitted Wasm JIT modules linked directly against the guest
+ * component's shared linear memory (`env.memory`), growable indirect function table
+ * (`env.__indirect_function_table`), and shared `WebAssembly.Tag` (`env.__ristretto_exc_tag`) so
+ * Rust -> JIT, JIT -> JIT, and JIT -> helper calls execute via pure `call_indirect` with zero JS
+ * crossings at runtime.
+ */
+type WasmTagCtor = new (desc: { parameters: string[] }) => WebAssembly.ImportValue;
+
+function createWasmJitCompiler() {
+  let coreMemory: WebAssembly.Memory | undefined;
+  let coreTable: WebAssembly.Table | undefined;
+  let excTag: WebAssembly.ImportValue | undefined;
+  const freeSlots: number[] = [];
+  const GROW_BATCH = 256;
+  let compiled = 0;
+  let released = 0;
+
+  return {
+    __bindCore(memory: WebAssembly.Memory, table: WebAssembly.Table) {
+      coreMemory = memory;
+      coreTable = table;
+      const TagCtor = (WebAssembly as unknown as { Tag?: WasmTagCtor }).Tag;
+      if (typeof TagCtor === 'function') {
+        excTag = new TagCtor({ parameters: ['i64'] });
+      }
+    },
+    __stats() {
+      return { compiled, released, tableLength: coreTable?.length ?? 0 };
+    },
+    compile(bytes: Uint8Array): number {
+      if (!coreMemory || !coreTable) {
+        throw 'Wasm JIT host not bound to guest memory/table';
+      }
+      try {
+        const mod = new WebAssembly.Module(bytes as BufferSource);
+        const env: WebAssembly.ModuleImports = {
+          memory: coreMemory,
+          __indirect_function_table: coreTable,
+        };
+        if (excTag) {
+          env.__ristretto_exc_tag = excTag;
+        }
+        const instance = new WebAssembly.Instance(mod, { env });
+        const fn = instance.exports.f;
+        if (typeof fn !== 'function') {
+          throw 'Compiled Wasm JIT module missing exported function `f`';
+        }
+        let slot: number;
+        if (freeSlots.length > 0) {
+          slot = freeSlots.pop()!;
+        } else {
+          const base = coreTable.grow(GROW_BATCH);
+          for (let i = GROW_BATCH - 1; i >= 1; i--) {
+            freeSlots.push(base + i);
+          }
+          slot = base;
+        }
+        coreTable.set(slot, fn);
+        compiled++;
+        return slot;
+      } catch (err) {
+        throw err instanceof Error ? err.message : String(err);
+      }
+    },
+    release(slot: number): void {
+      if (!coreTable) return;
+      try {
+        coreTable.set(slot, null);
+        freeSlots.push(slot);
+        released++;
+      } catch {
+        // Ignore out-of-bounds slot release during session teardown.
+      }
+    },
+  };
+}
+
+/**
  * Mount the in-memory WASI filesystem and instantiate the shared playground component with
  * Preview 2 and Preview 3 shims (network disabled).
  */
@@ -262,20 +342,37 @@ async function instantiatePlaygroundComponent(assets: Assets, setup: ComponentSe
       Object.entries(preview3Base).map(([key, value]) => [`${key}@${version}`, value]),
     ),
   );
+  const jitCompiler = createWasmJitCompiler();
   // Jco's JS uses unversioned keys; its declarations also include versioned aliases.
   const imports = {
     ...preview2Imports,
     ...shim.getImportObject({ asVersion: '0.2.12' }),
     ...preview3Base,
     ...preview3Versioned,
+    'ristretto:jit/compiler': jitCompiler,
   } as unknown as ImportObject;
   return {
     root,
-    component: await instantiate(async (name) => {
-      const bytes = files.get(name);
-      if (!bytes) throw new Error(`Missing runtime module: ${name}`);
-      return WebAssembly.compile(bytes);
-    }, imports),
+    jitCompiler,
+    component: await instantiate(
+      async (name) => {
+        const bytes = files.get(name);
+        if (!bytes) throw new Error(`Missing runtime module: ${name}`);
+        return WebAssembly.compile(bytes);
+      },
+      imports,
+      async (module, importObject) => {
+        const instance = await WebAssembly.instantiate(module, importObject);
+        const exports = instance.exports as Record<string, unknown>;
+        if (
+          exports.memory instanceof WebAssembly.Memory &&
+          exports.__indirect_function_table instanceof WebAssembly.Table
+        ) {
+          jitCompiler.__bindCore(exports.memory, exports.__indirect_function_table);
+        }
+        return instance;
+      },
+    ),
   };
 }
 
@@ -480,7 +577,7 @@ export async function createDesktopEngine(
 ) {
   const stdoutDec = new TextDecoder();
   const stderrDec = new TextDecoder();
-  const { component, root } = await instantiatePlaygroundComponent(assets, {
+  const { component, root, jitCompiler } = await instantiatePlaygroundComponent(assets, {
     args: ['ristretto_desktop'],
     env: { DISPLAY: ':0' },
     includeLanguages: false,
@@ -489,6 +586,9 @@ export async function createDesktopEngine(
   });
 
   return {
+    getJitStats() {
+      return jitCompiler.__stats();
+    },
     async stageFile(path: string, data: Uint8Array) {
       const err = await component.guiStageFile(path, data);
       if (err) throw new Error(err);

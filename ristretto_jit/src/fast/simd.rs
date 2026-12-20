@@ -29,8 +29,8 @@ pub(super) use inline_fast_path::emit_vector_inline_fast_path;
 pub(super) use preamble::emit_vector_support_preamble;
 
 use crate::fast::abi::{FastVectorTypeIds, FlatHeapAbi};
+use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::CallTarget;
-use cranelift::codegen::isa::TargetIsa;
 use cranelift::prelude::{Type, types};
 use ristretto_classfile::{Constant, ConstantPool};
 
@@ -72,17 +72,10 @@ const BT_ULT: i64 = 19;
 const BT_ULE: i64 = 21;
 const BT_UGE: i64 = 23;
 
-/// Returns `true` if `isa` natively lowers 128-bit Cranelift SIMD instructions.
+/// Returns `true` if `target` natively lowers 128-bit Cranelift SIMD instructions.
 #[must_use]
-pub(super) fn supports_simd_128(isa: &dyn TargetIsa) -> bool {
-    match isa.name() {
-        "aarch64" | "x64" => true,
-        "riscv64" => isa
-            .isa_flags()
-            .iter()
-            .any(|f| f.name == "has_v" && f.as_bool() == Some(true)),
-        _ => false,
-    }
+pub(super) fn supports_simd_128(target: CompileTarget<'_>) -> bool {
+    target.supports_simd_128()
 }
 
 /// Supported 128-bit SIMD vector lane types.

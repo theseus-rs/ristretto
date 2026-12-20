@@ -122,18 +122,25 @@ pub struct VM {
     /// Per-kind JIT fast-throw counters gating promotion to stackless fast-throw singletons.
     fast_throw_counts: [std::sync::atomic::AtomicU32; 3],
     /// Lazily populated 128-bit Vector API `type_id` and field-offset table for fast JIT SIMD.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     vector_type_ids: Box<ristretto_jit::fast::FastVectorTypeIds>,
+    /// Set once `jdk/internal/vm/vector/VectorSupport` has been linked in this VM so non-vector
+    /// programs skip `refresh_vector_type_ids` with a single relaxed atomic load.
+    vector_support_loaded: std::sync::atomic::AtomicBool,
+    /// Cached `VmExitState` handle avoiding per-slow-path `ResourceManager` `RwLock` lookups.
+    exit_state: OnceLock<Arc<ristretto_types::VmExitState>>,
     /// The monitor registry for object monitors.
     monitor_registry: Arc<MonitorRegistry>,
     /// Per-VM JVMTI / JDWP debugging manager (zero overhead when inactive).
@@ -360,26 +367,21 @@ impl VM {
     }
 
     fn trace_caches_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
-        self.resolved_constants.for_each_table(|_, table| {
-            if !table.class().is_unloadable() {
-                return;
-            }
-            for entry in table.entries() {
-                if let Some(outcome) = entry.get() {
-                    let hdr = match outcome {
-                        Ok(val) | Err(val) => val.raw_header(),
-                    };
-                    if !hdr.is_null() {
-                        visit(hdr);
+        self.resolved_constants
+            .for_each_unloadable_table(|_, table| {
+                for entry in table.entries() {
+                    if let Some(outcome) = entry.get() {
+                        let hdr = match outcome {
+                            Ok(val) | Err(val) => val.raw_header(),
+                        };
+                        if !hdr.is_null() {
+                            visit(hdr);
+                        }
                     }
                 }
-            }
-        });
+            });
         self.call_site_cache.trace_all_for_young(visit);
-        self.method_ref_cache.for_each_table(|_, table| {
-            if !table.class().is_unloadable() {
-                return;
-            }
+        self.method_ref_cache.for_each_unloadable_table(|_, table| {
             for entry in table.entries() {
                 entry.visit_heap_refs(visit);
             }
@@ -518,16 +520,18 @@ impl VM {
 
     /// Get a shared handle to the method registry (used by background JIT workers without
     /// retaining an `Arc<VM>`).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn method_registry_arc(&self) -> &Arc<MethodRegistry> {
         &self.method_registry
@@ -540,16 +544,18 @@ impl VM {
 
     /// Get a shared handle to the JIT Compiler (used by background JIT workers without
     /// retaining an `Arc<VM>`).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn compiler_arc(&self) -> Option<&Arc<Compiler>> {
         self.compiler.as_ref()
@@ -680,32 +686,36 @@ impl VM {
         &self.alloc_ref_cache
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[inline]
     pub(crate) fn cached_object_array_type_id(&self) -> u32 {
         self.object_array_type_id.load(Ordering::Acquire)
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[inline]
     pub(crate) fn set_cached_object_array_type_id(&self, tid: u32) {
@@ -762,20 +772,42 @@ impl VM {
         ptr
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[inline]
     pub(crate) fn vector_type_ids(&self) -> &ristretto_jit::fast::FastVectorTypeIds {
         &self.vector_type_ids
+    }
+
+    #[inline]
+    pub(crate) fn is_vector_support_loaded(&self) -> bool {
+        self.vector_support_loaded.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_vector_support_loaded(&self) {
+        self.vector_support_loaded.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn cached_exit_state(&self) -> Option<&Arc<ristretto_types::VmExitState>> {
+        if let Some(state) = self.exit_state.get() {
+            return Some(state);
+        }
+        let state = ristretto_types::VmExitState::for_vm(self).ok()?;
+        let _ = self.exit_state.set(state);
+        self.exit_state.get()
     }
 
     /// Get the method reference cache for caching resolved method refs.
@@ -792,16 +824,18 @@ impl VM {
 
     /// Get a shared handle to the per-VM Register-VM bytecode program cache (used by background
     /// JIT workers without retaining an `Arc<VM>`).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn reg_vm_cache_arc(&self) -> &Arc<crate::reg_vm::RegVmCache> {
         &self.reg_vm_cache

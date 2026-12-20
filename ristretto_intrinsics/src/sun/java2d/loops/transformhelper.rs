@@ -88,6 +88,118 @@ pub fn transform<T: Thread + 'static>(
         return Ok(None);
     }
 
+    let has_edges = !edges_val.is_null();
+    let dirty = Rect::new(
+        rx0,
+        ry0,
+        (rx1 - rx0).cast_unsigned(),
+        (ry1 - ry0).cast_unsigned(),
+    );
+
+    // Zero-allocation 1:1 integer-translation fast path: sampling an axis-aligned pixel center
+    // `(src_col + 0.5, src_row + 0.5)` produces the exact source pixel under every interpolation
+    // mode (nearest, bilinear, and bicubic), avoiding a full snapshot and 16-tap filtering.
+    if (itx[0] - 1.0).abs() < 1e-6
+        && (itx[3] - 1.0).abs() < 1e-6
+        && itx[1].abs() < 1e-6
+        && itx[2].abs() < 1e-6
+        && (itx[4] - itx[4].round()).abs() < 1e-6
+        && (itx[5] - itx[5].round()).abs() < 1e-6
+        && let Some(src_is_argb) = src_desc.can_direct_read_int_for(&dst_desc)
+    {
+        #[expect(clippy::cast_possible_truncation)]
+        let shift_x = sx1
+            .saturating_add(offset_x)
+            .saturating_add(itx[4].round() as i32);
+        #[expect(clippy::cast_possible_truncation)]
+        let shift_y = sy1
+            .saturating_add(offset_y)
+            .saturating_add(itx[5].round() as i32);
+        let x_lo = rx0.max(sx1.saturating_sub(shift_x));
+        let x_hi = rx1.min(sx2.saturating_sub(shift_x));
+        let y_lo = ry0.max(sy1.saturating_sub(shift_y));
+        let y_hi = ry1.min(sy2.saturating_sub(shift_y));
+        if x_lo < x_hi && y_lo < y_hi {
+            if has_edges {
+                let src_data = src_desc.data_array.as_int_vec_ref()?;
+                let src_w = i32::try_from(src_desc.width).unwrap_or(0);
+                let src_h = i32::try_from(src_desc.height).unwrap_or(0);
+                let col_lo = x_lo.max(-shift_x);
+                let col_hi = x_hi.min(src_w.saturating_sub(shift_x));
+                let row_lo = y_lo.max(-shift_y);
+                let row_hi = y_hi.min(src_h.saturating_sub(shift_y));
+                if col_lo < col_hi && row_lo < row_hi {
+                    let span_len = usize::try_from(col_hi - col_lo).unwrap_or(0);
+                    let src_col0 = usize::try_from(col_lo + shift_x).unwrap_or(0);
+                    let fast_dirty = Rect::new(
+                        col_lo,
+                        row_lo,
+                        (col_hi - col_lo).cast_unsigned(),
+                        (row_hi - row_lo).cast_unsigned(),
+                    );
+                    dst_desc.with_writer_dirty(Some(fast_dirty), |writer| {
+                        for y in row_lo..row_hi {
+                            let sy = usize::try_from(y + shift_y).unwrap_or(0);
+                            let row_base =
+                                src_desc.base_offset + sy * src_desc.scanline_stride + src_col0;
+                            if let Some(src_row) = src_data.get(row_base..row_base + span_len) {
+                                writer.blit_int_row(col_lo, y, src_is_argb, src_row, comp);
+                            }
+                        }
+                    })?;
+                    let mut edges = edges_val.as_int_vec_mut()?;
+                    if let Some(s) = edges.first_mut() {
+                        *s = row_lo;
+                    }
+                    if let Some(s) = edges.get_mut(1) {
+                        *s = row_hi;
+                    }
+                    for rel_y in 0..usize::try_from(row_hi - row_lo).unwrap_or(0) {
+                        let base = 2 + rel_y * 2;
+                        if let Some(s) = edges.get_mut(base) {
+                            *s = col_lo;
+                        }
+                        if let Some(s) = edges.get_mut(base + 1) {
+                            *s = col_hi;
+                        }
+                    }
+                    return Ok(None);
+                }
+            } else {
+                let fast_dirty = Rect::new(
+                    x_lo,
+                    y_lo,
+                    (x_hi - x_lo).cast_unsigned(),
+                    (y_hi - y_lo).cast_unsigned(),
+                );
+                super::blit::blit_int_direct(
+                    &src_desc,
+                    &dst_desc,
+                    src_is_argb,
+                    &clip,
+                    comp,
+                    sx1,
+                    sy1,
+                    sx1.saturating_sub(shift_x),
+                    sy1.saturating_sub(shift_y),
+                    [x_lo, y_lo, x_hi, y_hi],
+                    fast_dirty,
+                )?;
+                return Ok(None);
+            }
+        }
+        if has_edges {
+            let mut edges = edges_val.as_int_vec_mut()?;
+            if let Some(s) = edges.first_mut() {
+                *s = 0;
+            }
+            if let Some(s) = edges.get_mut(1) {
+                *s = 0;
+            }
+        }
+        return Ok(None);
+    }
+
     // Pad snapshot by 1px around [sx1..sx2, sy1..sy2] for bilinear/bicubic edge filtering.
     let pad = if txtype > 1 { 2 } else { 1 };
     let (patch_left, patch_top, src_snap) = src_desc.snapshot_argb_rect(
@@ -107,19 +219,12 @@ pub fn transform<T: Thread + 'static>(
     let p_off_x = f64::from(patch_left);
     let p_off_y = f64::from(patch_top);
 
-    let has_edges = !edges_val.is_null();
     let row_count = usize::try_from((dy2 - dy1).max(0)).unwrap_or(0);
     let mut row_spans: Vec<(i32, i32)> = if has_edges {
         vec![(0, 0); row_count]
     } else {
         Vec::new()
     };
-    let dirty = Rect::new(
-        rx0,
-        ry0,
-        (rx1 - rx0).cast_unsigned(),
-        (ry1 - ry0).cast_unsigned(),
-    );
     let mut row_buf = Vec::new();
 
     dst_desc.with_writer_dirty(Some(dirty), |writer| {

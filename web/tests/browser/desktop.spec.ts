@@ -177,6 +177,88 @@ test('desktop launches JPC x86 Emulator preset, boots Bochs BIOS, and paints VGA
   expect(errors).toEqual([]);
 });
 
+test('desktop runs JPC DOOM under Wasm JIT at >= 30 MHz with live VGA canvas', async ({ page }) => {
+  test.setTimeout(240_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(`console.error: ${m.text()}`);
+  });
+
+  await page.goto(desktopUrl);
+  await page.locator('#preset-select').selectOption('jpc-doom');
+  await page.locator('#run-btn').click();
+
+  const win = page.locator('.awt-window').first();
+  await expect(win).toBeVisible({ timeout: 120_000 });
+  await expect(win.locator('.awt-title')).toContainText('JPC x86');
+
+  // Wait for FreeDOS to boot and launch DOOM into Mode 13h graphics.
+  await expect(page.locator('#console-output')).toContainText('DOOM VGA graphics active', {
+    timeout: 120_000,
+  });
+
+  // Verify the Wasm JIT backend actively compiled functions for DOOM.
+  const jitCompiled = Number(
+    (await page.locator('#desktop-status').getAttribute('data-jit-compiled')) ?? '0',
+  );
+  expect(jitCompiled).toBeGreaterThan(1000);
+
+  // Sample MHz and VGA frame hashes across Mode 13h execution.
+  const mhzSamples: number[] = [];
+  const frameHashes = new Set<string>();
+  const sampleCanvasHash = () =>
+    page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('.awt-canvas');
+      if (!canvas || canvas.width <= 0 || canvas.height <= 0) return { nonBlack: 0, hash: '0' };
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return { nonBlack: 0, hash: '0' };
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let nonBlack = 0;
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < data.length; i += 16) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        if (r > 12 || g > 12 || b > 12) nonBlack++;
+        h = Math.imul(h ^ ((r << 16) | (g << 8) | b), 16777619) >>> 0;
+      }
+      return { nonBlack, hash: h.toString(16) };
+    });
+
+  let maxNonBlack = 0;
+  for (let i = 0; i < 18; i++) {
+    await page.waitForTimeout(1000);
+    const title = (await win.locator('.awt-title').textContent()) ?? '';
+    const match = /([0-9]+\.[0-9]+)\s*MHz/.exec(title);
+    if (match) {
+      mhzSamples.push(Number.parseFloat(match[1]));
+    }
+    const { nonBlack, hash } = await sampleCanvasHash();
+    maxNonBlack = Math.max(maxNonBlack, nonBlack);
+    frameHashes.add(hash);
+  }
+
+  // Confirm live animating VGA frames and sustained >= 30 MHz throughput.
+  expect(maxNonBlack).toBeGreaterThan(20_000);
+  expect(frameHashes.size).toBeGreaterThanOrEqual(2);
+  expect(mhzSamples.length).toBeGreaterThanOrEqual(5);
+  let bestWindowAvg = 0;
+  for (let i = 0; i + 5 <= mhzSamples.length; i++) {
+    const windowAvg = mhzSamples.slice(i, i + 5).reduce((a, b) => a + b, 0) / 5;
+    bestWindowAvg = Math.max(bestWindowAvg, windowAvg);
+  }
+  const peakMhz = Math.max(...mhzSamples);
+  expect(
+    bestWindowAvg,
+    `expected >= 30.0 MHz sustained (5s window) in Chromium Wasm JIT, got best5s=${bestWindowAvg.toFixed(2)} MHz peak=${peakMhz.toFixed(2)} MHz samples=${mhzSamples.join(', ')}`,
+  ).toBeGreaterThanOrEqual(30.0);
+
+  await page.locator('#stop-btn').click();
+  await expect(page.locator('.awt-window')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test('desktop launches Applet + LiveConnect and JNLP Web Start presets', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));

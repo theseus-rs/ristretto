@@ -746,6 +746,11 @@ impl Frame {
             if let Ok(vm) = self.thread()?.vm() {
                 vm.garbage_collector().step();
             }
+            #[cfg(target_family = "wasm")]
+            if !crate::fast_jit::wasm_rt::is_coop_yield_suppressed() {
+                tokio::task::yield_now().await;
+            }
+            #[cfg(not(target_family = "wasm"))]
             tokio::task::yield_now().await;
             let thread = self.thread()?;
             self.execute_sync_instructions::<false, false>(

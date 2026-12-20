@@ -45,23 +45,39 @@ pub(super) fn drive_for<F: Future + ?Sized>(
 /// immediately runnable (all background tasks are waiting on timers or input events).
 pub(super) fn drive_for_status<F: Future + ?Sized>(
     runtime: &Runtime,
+    request: Pin<&mut F>,
+    max_turn: Duration,
+) -> (Poll<F::Output>, bool) {
+    drive_for_status_until(runtime, request, max_turn, || false)
+}
+
+/// Drives `request` up to `max_turn`, until the Tokio scheduler parks idle, or until
+/// `should_stop` returns `true` after at least one poll (for example, to flush newly painted
+/// GUI frames to the host canvas immediately instead of waiting for the rest of `max_turn`).
+pub(super) fn drive_for_status_until<F: Future + ?Sized>(
+    runtime: &Runtime,
     mut request: Pin<&mut F>,
     max_turn: Duration,
+    mut should_stop: impl FnMut() -> bool,
 ) -> (Poll<F::Output>, bool) {
     struct Turn;
     impl Drop for Turn {
         fn drop(&mut self) {
+            #[cfg(target_family = "wasm")]
+            ristretto_vm::set_coop_turn_deadline(None);
             DRIVER.take();
             IDLE.set(false);
         }
     }
     let _turn = Turn;
     let start = Instant::now();
+    #[cfg(target_family = "wasm")]
+    ristretto_vm::set_coop_turn_deadline(Some(start + max_turn));
     let mut polled = false;
     runtime.block_on(poll_fn(|cx| {
         if polled {
             let idle = IDLE.replace(false);
-            if idle || start.elapsed() >= max_turn {
+            if idle || start.elapsed() >= max_turn || should_stop() {
                 return Poll::Ready((Poll::Pending, idle));
             }
         }
@@ -112,5 +128,26 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn early_stop_predicate_ends_turn_before_budget_while_reporting_busy() {
+        let runtime = runtime().unwrap();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_task = ready.clone();
+        let mut request = std::pin::pin!(async move {
+            ready_task.store(true, std::sync::atomic::Ordering::Relaxed);
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        let started = Instant::now();
+        let (poll, was_idle) =
+            drive_for_status_until(&runtime, request.as_mut(), Duration::from_secs(5), || {
+                ready.load(std::sync::atomic::Ordering::Relaxed)
+            });
+        assert!(poll.is_pending());
+        assert!(!was_idle);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

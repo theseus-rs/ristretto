@@ -1,6 +1,8 @@
 package ristretto:playground;
 
 world playground {
+    import ristretto:jit/compiler;
+
     record gui-frame {
         window: u64,
         window-width: u32,

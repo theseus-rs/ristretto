@@ -1017,9 +1017,44 @@ pub async fn start_0<T: Thread + 'static>(
                 {
                     hooks.notify_thread_start(internal_thread_id, thread_object.clone());
                 }
-                let _ = spawn_thread
+                match spawn_thread
                     .execute(&run.declaring_class, &run.method, &[thread_value])
-                    .await;
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(ristretto_types::Error::Exit(_)) => {
+                        if let Some(spawn_vm) = spawn_vm.upgrade() {
+                            let _ = spawn_vm.thread_handles().remove(&internal_thread_id).await;
+                        }
+                        return;
+                    }
+                    Err(ristretto_types::Error::Throwable(throwable)) => {
+                        let throwable_val = throwable.clone();
+                        let thread_ref = thread_object.clone();
+                        let _ = spawn_thread
+                            .invoke(
+                                "java/lang/Thread",
+                                "dispatchUncaughtException(Ljava/lang/Throwable;)V",
+                                &[thread_ref, throwable_val],
+                            )
+                            .await;
+                    }
+                    Err(error) => {
+                        error!(
+                            "Unhandled VM error on thread {}: {error}",
+                            spawn_thread.id()
+                        );
+                        if let Some(spawn_vm_ref) = spawn_vm.upgrade() {
+                            let stderr = spawn_vm_ref.stderr();
+                            let mut guard = stderr.lock().await;
+                            let _ = writeln!(
+                                guard,
+                                "Unhandled VM error on thread {}: {error}",
+                                spawn_thread.id()
+                            );
+                        }
+                    }
+                }
                 if let Some(spawn_vm_ref) = spawn_vm.upgrade()
                     && let Some(hooks) =
                         ristretto_types::JvmtiHookRegistry::try_for_vm(&*spawn_vm_ref)

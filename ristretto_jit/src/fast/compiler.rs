@@ -21,12 +21,15 @@ mod pipeline;
 use crate::Error::InternalError;
 use crate::Result;
 use crate::fast::abi::{
-    AllocIc, CallIc, DeoptFrameDesc, DeoptReason, DeoptSite, FAST_INVOKE_INTERFACE,
+    AbiLayout, AllocIc, CallIc, DeoptFrameDesc, DeoptReason, DeoptSite, FAST_INVOKE_INTERFACE,
     FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastIcTable,
     FastJitContext, FastShadowFrame, FastValueKind, FieldIc, FlatHeapAbi, IndyIc, InlineFrameEntry,
     MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, StaticIc, TypeCheckIc, header_bits,
 };
-use crate::fast::arena::{ArenaStats, SharedJitArena};
+use crate::fast::arena::ArenaStats;
+#[cfg(not(target_family = "wasm"))]
+use crate::fast::arena::SharedJitArena;
+use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::CallTarget;
 use crate::local_variables::LocalVariables;
 use crate::reference_liveness::ReferenceLiveness;
@@ -34,19 +37,23 @@ use ahash::{AHashMap, AHashSet};
 use cranelift::codegen::ir::{
     AtomicRmwOp, BlockArg, FuncRef, MemFlagsData, SigRef, StackSlot, StackSlotData, StackSlotKind,
 };
-use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
+#[cfg(not(target_family = "wasm"))]
+use cranelift::codegen::isa::OwnedTargetIsa;
 use cranelift::prelude::*;
+use dispatch::encode_stack_value_to_u64;
 use ristretto_classfile::attributes::ExceptionTableEntry;
 use ristretto_classfile::{BaseType, ClassFile, Constant, ConstantPool, FieldAccessFlags, Method};
 use std::any::Any;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(target_family = "wasm")))]
 const ENABLE_VERIFIER: &str = "true";
-#[cfg(not(debug_assertions))]
+#[cfg(all(not(debug_assertions), not(target_family = "wasm")))]
 const ENABLE_VERIFIER: &str = "false";
 
 /// Exact IEEE-754 single-precision remainder matching JVMS §6.5.frem.
@@ -78,8 +85,27 @@ const MAX_TOTAL_INLINE_INSTRUCTIONS: usize = 180;
 const MAX_TOTAL_INLINE_INSTRUCTIONS_TIER2: usize = 420;
 
 /// Returns the per-callee hot instruction budget at recursive inline `depth` (`0` = direct callee of root).
-const fn inline_instruction_budget(depth: usize, is_tier2: bool) -> usize {
-    if is_tier2 {
+const fn inline_instruction_budget(depth: usize, is_tier2: bool, is_wasm32: bool) -> usize {
+    if is_wasm32 {
+        if is_tier2 {
+            match depth {
+                0 => 144,
+                1 => 108,
+                2 => 80,
+                3 => 60,
+                4 => 40,
+                _ => 28,
+            }
+        } else {
+            // Compact C1-style Tier-1 budgets on single-threaded `wasm32`: keeps cold/warm Tier-1
+            // compiles tiny (~1-3 KiB) and fast (~1ms) while hot methods promote to full Tier-2.
+            match depth {
+                0 => 24,
+                1 => 12,
+                _ => 8,
+            }
+        }
+    } else if is_tier2 {
         match depth {
             0 => 110,
             1 => 84,
@@ -222,6 +248,18 @@ pub trait InlineProvider {
         f: &mut InlineCalleeCallback<'_>,
     ) -> bool;
 
+    /// Returns `true` if the `invokevirtual` site at `(caller_class_ptr, cp_index)` resolves to a
+    /// `final` class, `final` method, or `private` method that can never dispatch polymorphically
+    /// (allowing compact `DIRECT_FAST`-only `CallIc` lowering).
+    fn is_direct_virtual_call(
+        &self,
+        _caller_class_ptr: usize,
+        _invoke_kind: u32,
+        _cp_index: u16,
+    ) -> bool {
+        false
+    }
+
     /// Returns `true` if `invokespecial java/lang/Object.<init>()V` emitted inside
     /// `caller_class_ptr` can never observe a finalizable receiver (e.g. `caller_class` is
     /// `final` and inherits `java/lang/Object.finalize()`).
@@ -287,6 +325,30 @@ pub trait InlineProvider {
         false
     }
 
+    /// Returns `true` when this compilation is a megamorphic-specialized Tier-3 compile
+    /// (enabling expanded Top-K partial-megamorphic inlining budgets).
+    fn is_mega_specialized(&self) -> bool {
+        false
+    }
+
+    /// Returns the per-receiver megamorphic hit threshold at which `CallIcMega` signals
+    /// `mega_profile_ready`, or `None` once final specialization disables profiling permanently.
+    fn mega_profile_threshold(&self) -> Option<u32> {
+        (!self.is_mega_specialized())
+            .then_some(crate::fast::abi::CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD)
+    }
+
+    /// Returns `true` when the virtual/interface call site at `(caller_class_ptr, caller_scope_id,
+    /// bci)` is a skewed megamorphic site with frequency-ordered Top-K guarded targets.
+    fn is_partial_megamorphic_site(
+        &self,
+        _caller_class_ptr: usize,
+        _caller_scope_id: usize,
+        _bci: usize,
+    ) -> bool {
+        false
+    }
+
     /// Returns `true` if the virtual/interface call site at `(caller_class_ptr, bci)` has already
     /// been profiled as megamorphic so Cranelift can check `CallIc::mega_ptr` on the very first
     /// branch.
@@ -318,16 +380,29 @@ impl InlineProvider for NoInline {
 /// Production flat-heap Cranelift compiler producing direct-pointer [`FastFunction`](crate::fast::abi::FastFunction)s.
 #[derive(Clone)]
 pub struct FastCompiler {
+    #[cfg(not(target_family = "wasm"))]
     target_isa: OwnedTargetIsa,
+    #[cfg(not(target_family = "wasm"))]
     arena_slot: Arc<Mutex<Option<Arc<SharedJitArena>>>>,
+    #[cfg(target_family = "wasm")]
+    wasm_host: Arc<dyn crate::fast::abi::WasmJitHost>,
+    #[cfg(target_family = "wasm")]
+    tier1_target: crate::fast::wasm_backend::Wasm32Target,
+    #[cfg(target_family = "wasm")]
+    tier2_target: crate::fast::wasm_backend::Wasm32Target,
+    #[cfg(target_family = "wasm")]
+    helper_decls: crate::fast::arena::HelperDecls,
     stats: Arc<ArenaStats>,
 }
 
 impl std::fmt::Debug for FastCompiler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FastCompiler")
-            .field("target_isa", &self.target_isa.to_string())
-            .field("arena_modules", &self.arena_module_count())
+        let mut s = f.debug_struct("FastCompiler");
+        #[cfg(not(target_family = "wasm"))]
+        s.field("target_isa", &self.target_isa.to_string());
+        #[cfg(target_family = "wasm")]
+        s.field("target_isa", &"wasm32");
+        s.field("arena_modules", &self.arena_module_count())
             .field("live_chunks", &self.arena_live_chunk_count())
             .field("compiled_functions", &self.compiled_function_count())
             .finish_non_exhaustive()
@@ -534,6 +609,43 @@ fn classify_intrinsic(
     }
 }
 
+/// Zero-extends a target pointer (`I32` on `wasm32`, `I64` on 64-bit native) to `I64` for
+/// uniform 64-bit runtime helper arguments, shadow root slots, and encoded return values.
+#[inline]
+pub(super) fn ptr_to_i64(builder: &mut FunctionBuilder<'_>, ptr_type: Type, val: Value) -> Value {
+    if ptr_type == types::I32 {
+        builder.ins().uextend(types::I64, val)
+    } else {
+        val
+    }
+}
+
+/// Truncates a raw 64-bit pointer value to the target pointer type (`I32` on `wasm32`, `I64` on
+/// 64-bit native).
+#[inline]
+pub(super) fn i64_to_ptr(builder: &mut FunctionBuilder<'_>, ptr_type: Type, val: Value) -> Value {
+    if ptr_type == types::I32 {
+        builder.ins().ireduce(types::I32, val)
+    } else {
+        val
+    }
+}
+
+/// Converts an unsigned `I32` index/offset to the target pointer type (`I32` no-op on `wasm32`,
+/// `uextend` to `I64` on 64-bit native).
+#[inline]
+pub(super) fn i32_to_ptr_unsigned(
+    builder: &mut FunctionBuilder<'_>,
+    ptr_type: Type,
+    val: Value,
+) -> Value {
+    if ptr_type == types::I32 {
+        val
+    } else {
+        builder.ins().uextend(types::I64, val)
+    }
+}
+
 /// Leaf-frame context metadata used to lazily materialize and link a `FastShadowFrame` only inside
 /// cold error / SATB paths when a leaf method elides its prologue shadow frame.
 #[derive(Clone, Copy)]
@@ -549,10 +661,15 @@ struct LeafShadowMeta {
 }
 
 struct ShadowState {
+    ptr_type: Type,
+    abi: AbiLayout,
     liveness: ReferenceLiveness,
     frame_slot: Rc<Cell<Option<StackSlot>>>,
     roots_slot: Rc<Cell<Option<StackSlot>>>,
     capacity: usize,
+    /// Immutable reference parameters pinned once in the prologue into `roots_slot[0..pinned_roots.len()]`
+    /// (for non-leaf frames) so hot loops never re-store invariant roots on every call.
+    pinned_roots: Vec<Value>,
     inherited_roots: Vec<Value>,
     /// Cranelift SSA variables holding `FastFieldKind::Reference` fields of scalar-replaced
     /// virtual objects, spilled into `FastShadowFrame` at every GC safepoint / slow call.
@@ -568,7 +685,7 @@ impl ShadowState {
         }
         let slot = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            FastShadowFrame::SIZE,
+            self.abi.sf_size,
             3,
         ));
         self.frame_slot.set(Some(slot));
@@ -605,20 +722,22 @@ impl ShadowState {
         // at half the store count.
         let packed_meta = u64::from(bci as u32) | (u64::from(self.inline_frame_id) << 32);
         let meta_val = builder.ins().iconst(types::I64, packed_meta as i64);
-        builder.ins().stack_store(
-            types::I64,
-            meta_val,
-            frame_slot,
-            FastShadowFrame::CURRENT_BCI_OFFSET,
-        );
+        builder
+            .ins()
+            .stack_store(self.ptr_type, meta_val, frame_slot, self.abi.sf_current_bci);
         let Some(roots_slot) = self.ensure_roots_slot(builder) else {
             return Ok(());
         };
-        let mut spilled: Vec<Value> = Vec::with_capacity(8);
+        let ptr_type = self.ptr_type;
+        let mut spilled: Vec<Value> = Vec::with_capacity(self.pinned_roots.len() + 8);
+        // Leading immutable roots are already stored in `roots_slot[0..pinned_roots.len()]` in the
+        // non-leaf prologue; skip re-storing them on every call/safepoint.
+        spilled.extend_from_slice(&self.pinned_roots);
         let mut push_unique = |b: &mut FunctionBuilder<'_>, val: Value| {
             if spilled.len() < self.capacity && !spilled.contains(&val) {
                 let off = (spilled.len() * 8) as i32;
-                b.ins().stack_store(types::I64, val, roots_slot, off);
+                let wide = ptr_to_i64(b, ptr_type, val);
+                b.ins().stack_store(ptr_type, wide, roots_slot, off);
                 spilled.push(val);
             }
         };
@@ -636,14 +755,100 @@ impl ShadowState {
             let val = builder.use_var(vref);
             push_unique(builder, val);
         }
-        let count_val = builder.ins().iconst(types::I64, spilled.len() as i64);
-        builder.ins().stack_store(
-            types::I64,
-            count_val,
-            frame_slot,
-            FastShadowFrame::COUNT_OFFSET,
-        );
+        let count_val = builder.ins().iconst(self.ptr_type, spilled.len() as i64);
+        builder
+            .ins()
+            .stack_store(self.ptr_type, count_val, frame_slot, self.abi.sf_count);
         Ok(())
+    }
+
+    /// Spills an explicit deduplicated set of reference local indices (used by shared exception
+    /// dispatch blocks covering multiple throw BCIs in the same `try` range) and lazily links a
+    /// leaf shadow frame when needed.
+    fn spill_and_link_for_locals(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        ref_local_indices: &[usize],
+        bci: usize,
+    ) -> Result<Option<Value>> {
+        let frame_slot = self.ensure_frame_slot(builder);
+        let packed_meta = u64::from(bci as u32) | (u64::from(self.inline_frame_id) << 32);
+        let meta_val = builder.ins().iconst(types::I64, packed_meta as i64);
+        builder
+            .ins()
+            .stack_store(self.ptr_type, meta_val, frame_slot, self.abi.sf_current_bci);
+        if let Some(roots_slot) = self.ensure_roots_slot(builder) {
+            let ptr_type = self.ptr_type;
+            let mut spilled: Vec<Value> = Vec::with_capacity(self.pinned_roots.len() + 8);
+            spilled.extend_from_slice(&self.pinned_roots);
+            let mut push_unique = |b: &mut FunctionBuilder<'_>, val: Value| {
+                if spilled.len() < self.capacity && !spilled.contains(&val) {
+                    let off = (spilled.len() * 8) as i32;
+                    let wide = ptr_to_i64(b, ptr_type, val);
+                    b.ins().stack_store(ptr_type, wide, roots_slot, off);
+                    spilled.push(val);
+                }
+            };
+            for &val in &self.inherited_roots {
+                push_unique(builder, val);
+            }
+            for &local_index in ref_local_indices {
+                let val = locals.get_object(builder, local_index)?;
+                push_unique(builder, val);
+            }
+            for &vref in &self.virtual_ref_vars {
+                let val = builder.use_var(vref);
+                push_unique(builder, val);
+            }
+            let count_val = builder.ins().iconst(self.ptr_type, spilled.len() as i64);
+            builder
+                .ins()
+                .stack_store(self.ptr_type, count_val, frame_slot, self.abi.sf_count);
+        }
+        let Some(meta) = self.leaf_meta else {
+            return Ok(None);
+        };
+        let ptr_type = self.ptr_type;
+        let sf = self.ensure_frame_slot(builder);
+        let prev = builder.ins().load(
+            ptr_type,
+            MemFlagsData::trusted(),
+            meta.ctx_ptr,
+            self.abi.ctx_shadow_frame_top,
+        );
+        let slots_addr = if let Some(rs) = self.ensure_roots_slot(builder) {
+            builder.ins().stack_addr(ptr_type, rs, 0)
+        } else {
+            let zero_cnt = builder.ins().iconst(ptr_type, 0);
+            builder
+                .ins()
+                .stack_store(ptr_type, zero_cnt, sf, self.abi.sf_count);
+            builder.ins().iconst(ptr_type, 0)
+        };
+        let sf_addr = builder.ins().stack_addr(ptr_type, sf, 0);
+        builder
+            .ins()
+            .stack_store(ptr_type, prev, sf, self.abi.sf_prev);
+        builder
+            .ins()
+            .stack_store(ptr_type, slots_addr, sf, self.abi.sf_slots);
+        builder
+            .ins()
+            .stack_store(ptr_type, meta.class_ptr, sf, self.abi.sf_class_ptr);
+        builder
+            .ins()
+            .stack_store(ptr_type, meta.method_ptr, sf, self.abi.sf_method_ptr);
+        builder
+            .ins()
+            .stack_store(ptr_type, meta.ic_table_ptr, sf, self.abi.sf_ic_table_ptr);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            sf_addr,
+            meta.ctx_ptr,
+            self.abi.ctx_shadow_frame_top,
+        );
+        Ok(Some(prev))
     }
 
     /// Spills live roots and, if this is a leaf frame whose prologue elided `FastShadowFrame`
@@ -661,53 +866,44 @@ impl ShadowState {
         let Some(meta) = self.leaf_meta else {
             return Ok(None);
         };
-        let ptr_type = builder.func.dfg.value_type(meta.ctx_ptr);
+        let ptr_type = self.ptr_type;
         let sf = self.ensure_frame_slot(builder);
         let prev = builder.ins().load(
             ptr_type,
             MemFlagsData::trusted(),
             meta.ctx_ptr,
-            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+            self.abi.ctx_shadow_frame_top,
         );
         let slots_addr = if let Some(rs) = self.ensure_roots_slot(builder) {
             builder.ins().stack_addr(ptr_type, rs, 0)
         } else {
-            let zero_cnt = builder.ins().iconst(types::I64, 0);
+            let zero_cnt = builder.ins().iconst(ptr_type, 0);
             builder
                 .ins()
-                .stack_store(types::I64, zero_cnt, sf, FastShadowFrame::COUNT_OFFSET);
+                .stack_store(ptr_type, zero_cnt, sf, self.abi.sf_count);
             builder.ins().iconst(ptr_type, 0)
         };
         let sf_addr = builder.ins().stack_addr(ptr_type, sf, 0);
         builder
             .ins()
-            .stack_store(ptr_type, prev, sf, FastShadowFrame::PREV_OFFSET);
+            .stack_store(ptr_type, prev, sf, self.abi.sf_prev);
         builder
             .ins()
-            .stack_store(ptr_type, slots_addr, sf, FastShadowFrame::SLOTS_OFFSET);
-        builder.ins().stack_store(
-            ptr_type,
-            meta.class_ptr,
-            sf,
-            FastShadowFrame::CLASS_PTR_OFFSET,
-        );
-        builder.ins().stack_store(
-            ptr_type,
-            meta.method_ptr,
-            sf,
-            FastShadowFrame::METHOD_PTR_OFFSET,
-        );
-        builder.ins().stack_store(
-            ptr_type,
-            meta.ic_table_ptr,
-            sf,
-            FastShadowFrame::IC_TABLE_PTR_OFFSET,
-        );
+            .stack_store(ptr_type, slots_addr, sf, self.abi.sf_slots);
+        builder
+            .ins()
+            .stack_store(ptr_type, meta.class_ptr, sf, self.abi.sf_class_ptr);
+        builder
+            .ins()
+            .stack_store(ptr_type, meta.method_ptr, sf, self.abi.sf_method_ptr);
+        builder
+            .ins()
+            .stack_store(ptr_type, meta.ic_table_ptr, sf, self.abi.sf_ic_table_ptr);
         builder.ins().store(
             MemFlagsData::trusted(),
             sf_addr,
             meta.ctx_ptr,
-            FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+            self.abi.ctx_shadow_frame_top,
         );
         Ok(Some(prev))
     }
@@ -719,7 +915,7 @@ impl ShadowState {
                 MemFlagsData::trusted(),
                 prev_val,
                 meta.ctx_ptr,
-                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+                self.abi.ctx_shadow_frame_top,
             );
         }
     }
@@ -745,7 +941,7 @@ impl ShadowState {
             types::I32,
             MemFlagsData::trusted(),
             meta.ctx_ptr,
-            FastJitContext::CALL_DEPTH_OFFSET,
+            self.abi.ctx_call_depth,
         );
         let max_allowed = MAX_FAST_CALL_DEPTH.saturating_sub(2);
         let overflowed =
@@ -778,7 +974,7 @@ impl ShadowState {
             MemFlagsData::trusted(),
             depth_inc,
             meta.ctx_ptr,
-            FastJitContext::CALL_DEPTH_OFFSET,
+            self.abi.ctx_call_depth,
         );
         let prev = self
             .spill_and_link(builder, locals, stack_refs, extra_refs, bci)?
@@ -793,13 +989,13 @@ impl ShadowState {
                 MemFlagsData::trusted(),
                 prev_val,
                 meta.ctx_ptr,
-                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+                self.abi.ctx_shadow_frame_top,
             );
             builder.ins().store(
                 MemFlagsData::trusted(),
                 old_depth,
                 meta.ctx_ptr,
-                FastJitContext::CALL_DEPTH_OFFSET,
+                self.abi.ctx_call_depth,
             );
         }
     }
@@ -813,20 +1009,20 @@ impl ShadowState {
         let frame_slot = self.ensure_frame_slot(builder);
         let packed_meta = u64::from(bci as u32) | (u64::from(self.inline_frame_id) << 32);
         let meta_val = builder.ins().iconst(types::I64, packed_meta as i64);
-        builder.ins().stack_store(
-            types::I64,
-            meta_val,
-            frame_slot,
-            FastShadowFrame::CURRENT_BCI_OFFSET,
-        );
+        builder
+            .ins()
+            .stack_store(self.ptr_type, meta_val, frame_slot, self.abi.sf_current_bci);
         let Some(roots_slot) = self.ensure_roots_slot(builder) else {
             return;
         };
-        let mut spilled: Vec<Value> = Vec::with_capacity(8);
+        let ptr_type = self.ptr_type;
+        let mut spilled: Vec<Value> = Vec::with_capacity(self.pinned_roots.len() + 8);
+        spilled.extend_from_slice(&self.pinned_roots);
         let mut push_unique = |b: &mut FunctionBuilder<'_>, val: Value| {
             if spilled.len() < self.capacity && !spilled.contains(&val) {
                 let off = (spilled.len() * 8) as i32;
-                b.ins().stack_store(types::I64, val, roots_slot, off);
+                let wide = ptr_to_i64(b, ptr_type, val);
+                b.ins().stack_store(ptr_type, wide, roots_slot, off);
                 spilled.push(val);
             }
         };
@@ -837,13 +1033,10 @@ impl ShadowState {
             let val = builder.use_var(vref);
             push_unique(builder, val);
         }
-        let count_val = builder.ins().iconst(types::I64, spilled.len() as i64);
-        builder.ins().stack_store(
-            types::I64,
-            count_val,
-            frame_slot,
-            FastShadowFrame::COUNT_OFFSET,
-        );
+        let count_val = builder.ins().iconst(self.ptr_type, spilled.len() as i64);
+        builder
+            .ins()
+            .stack_store(self.ptr_type, count_val, frame_slot, self.abi.sf_count);
     }
 }
 
@@ -888,11 +1081,16 @@ pub(super) struct VirtualObject {
 
 /// Active frame snapshot recorded in `EmitCtx::deopt_chain` so an uncommon trap inside any
 /// depth of inlined code can serialize the exact outer->inner Java frame chain to `DEOPT_TRAP`.
+///
+/// Stores raw SSA values (`Option<Value>` for locals, `Value` for stack) and defers 64-bit
+/// encoding (`encode_stack_value_to_u64`) strictly into cold `emit_deopt_trap` blocks so hot
+/// inline paths emit zero serialization instructions.
+#[derive(Clone)]
 pub(super) struct ActiveDeoptParent {
     pub(super) class_ptr: usize,
     pub(super) method_ptr: usize,
     pub(super) caller_bci: u32,
-    pub(super) locals: Vec<(u16, FastValueKind, Value)>,
+    pub(super) locals: Vec<(u16, FastValueKind, Option<Value>)>,
     pub(super) stack: Vec<(FastValueKind, Value)>,
     pub(super) has_return_type: bool,
 }
@@ -918,6 +1116,7 @@ struct PrecountState {
     ldc_count: usize,
     call_count: usize,
     hot_call_count: usize,
+    has_entry_call: bool,
     indy_count: usize,
     max_call_args: usize,
     next_scope_id: usize,
@@ -925,6 +1124,8 @@ struct PrecountState {
     max_inline_depth: usize,
     max_total_inline_instructions: usize,
     is_tier2: bool,
+    is_wasm32: bool,
+    root_has_loop: bool,
     has_loops: bool,
     has_allocs: bool,
     has_hot_allocs: bool,
@@ -937,6 +1138,7 @@ struct PrecountState {
     hot_ldc_count: usize,
     hot_type_check_count: usize,
     hot_aastore_count: usize,
+    in_partial_mega: bool,
     inline_plan: AHashMap<(usize, usize), InlinePlanEntry>,
     inline_frames: Vec<InlineFrameEntry>,
     retained_owners: Vec<Arc<dyn Any + Send + Sync>>,
@@ -945,7 +1147,16 @@ struct PrecountState {
 }
 
 impl PrecountState {
-    fn new(is_tier2: bool) -> Self {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "independent compilation-tier and target capability flags"
+    )]
+    fn new(
+        is_tier2: bool,
+        is_mega_specialized: bool,
+        is_wasm32: bool,
+        root_has_loop: bool,
+    ) -> Self {
         Self {
             alloc_count: 0,
             field_count: 0,
@@ -955,17 +1166,42 @@ impl PrecountState {
             ldc_count: 0,
             call_count: 0,
             hot_call_count: 0,
+            has_entry_call: false,
             indy_count: 0,
             max_call_args: 0,
             next_scope_id: 1,
             total_inlined_instructions: 0,
-            max_inline_depth: if is_tier2 { MAX_INLINE_DEPTH } else { 3 },
-            max_total_inline_instructions: if is_tier2 {
-                MAX_TOTAL_INLINE_INSTRUCTIONS_TIER2
+            max_inline_depth: if is_wasm32 {
+                if is_tier2 {
+                    if root_has_loop || is_mega_specialized {
+                        6
+                    } else {
+                        4
+                    }
+                } else {
+                    2
+                }
+            } else if is_tier2 {
+                MAX_INLINE_DEPTH
+            } else {
+                3
+            },
+            max_total_inline_instructions: if is_mega_specialized {
+                1400
+            } else if is_wasm32 {
+                if is_tier2 {
+                    if root_has_loop { 640 } else { 160 }
+                } else {
+                    40
+                }
+            } else if is_tier2 {
+                640
             } else {
                 MAX_TOTAL_INLINE_INSTRUCTIONS
             },
             is_tier2,
+            is_wasm32,
+            root_has_loop,
             has_loops: false,
             has_allocs: false,
             has_hot_allocs: false,
@@ -978,6 +1214,7 @@ impl PrecountState {
             hot_ldc_count: 0,
             hot_type_check_count: 0,
             hot_aastore_count: 0,
+            in_partial_mega: false,
             inline_plan: AHashMap::default(),
             inline_frames: Vec::new(),
             retained_owners: Vec::new(),
@@ -1021,6 +1258,7 @@ struct PendingSafepoint {
 struct PendingExceptionDispatch {
     dispatch_block: Block,
     bci: usize,
+    matching_entries: Option<Vec<usize>>,
 }
 
 enum ThrowPolicy<'a> {
@@ -1041,7 +1279,17 @@ pub(super) struct ImmutableFacts {
     pub(super) known_nulls: AHashSet<Value>,
     pub(super) known_array_length: AHashMap<Value, Value>,
     pub(super) known_type_id: AHashMap<Value, u32>,
+    pub(super) known_type_id_set: AHashMap<Value, Vec<u32>>,
     pub(super) cha_verified_receivers: AHashSet<Value>,
+}
+
+/// Flow-sensitive facts valid strictly across single-predecessor block edges (where no other path
+/// can interleave calls, safepoints, local reassignments, or field stores).
+#[derive(Clone, Default)]
+pub(super) struct TransientFacts {
+    pub(super) cha_epoch_verified: bool,
+    pub(super) cached_fields: AHashMap<(Value, i32), Value>,
+    pub(super) known_non_null_locals: AHashSet<usize>,
 }
 
 /// Intra-procedural state for V8-style write-barrier elision and dominator-tree SSA fact
@@ -1053,10 +1301,21 @@ pub(super) struct BarrierElisionState {
     fresh_written_fields: AHashSet<(Value, u32)>,
     dirty_slots: AHashSet<(Value, u32)>,
     known_non_null: AHashSet<Value>,
+    known_non_null_locals: AHashSet<usize>,
+    val_local_slot: AHashMap<Value, usize>,
     known_nulls: AHashSet<Value>,
     known_array_length: AHashMap<Value, Value>,
     known_type_id: AHashMap<Value, u32>,
+    known_type_id_set: AHashMap<Value, Vec<u32>>,
     cha_verified_receivers: AHashSet<Value>,
+    /// Single-threaded `wasm32` optimization: `true` after `cha_valid != 0` has been verified and
+    /// no call, safepoint, or runtime helper capable of class loading has executed since.
+    cha_epoch_verified: bool,
+    /// Sticky flag recording whether `on_safepoint_or_call()` occurred anywhere in the current scope
+    /// (used to preserve caller `cha_epoch_verified` across pure/call-free inlined callees).
+    any_safepoint_or_call: bool,
+    /// Intra-block / single-predecessor plain instance field load cache `(obj, byte_offset) -> val`.
+    cached_fields: AHashMap<(Value, i32), Value>,
 }
 
 impl BarrierElisionState {
@@ -1066,7 +1325,16 @@ impl BarrierElisionState {
             known_nulls: self.known_nulls.clone(),
             known_array_length: self.known_array_length.clone(),
             known_type_id: self.known_type_id.clone(),
+            known_type_id_set: self.known_type_id_set.clone(),
             cha_verified_receivers: self.cha_verified_receivers.clone(),
+        }
+    }
+
+    pub(super) fn snapshot_transient(&self) -> TransientFacts {
+        TransientFacts {
+            cha_epoch_verified: self.cha_epoch_verified,
+            cached_fields: self.cached_fields.clone(),
+            known_non_null_locals: self.known_non_null_locals.clone(),
         }
     }
 
@@ -1075,12 +1343,24 @@ impl BarrierElisionState {
         self.unescaped_fresh.clear();
         self.fresh_written_fields.clear();
         self.dirty_slots.clear();
+        self.cha_epoch_verified = false;
+        self.cached_fields.clear();
+        self.val_local_slot.clear();
+        self.known_non_null_locals.clear();
         self.known_non_null.clone_from(&dom.known_non_null);
         self.known_nulls.clone_from(&dom.known_nulls);
         self.known_array_length.clone_from(&dom.known_array_length);
         self.known_type_id.clone_from(&dom.known_type_id);
+        self.known_type_id_set.clone_from(&dom.known_type_id_set);
         self.cha_verified_receivers
             .clone_from(&dom.cha_verified_receivers);
+    }
+
+    pub(super) fn restore_transient(&mut self, trans: &TransientFacts) {
+        self.cha_epoch_verified = trans.cha_epoch_verified;
+        self.cached_fields.clone_from(&trans.cached_fields);
+        self.known_non_null_locals
+            .clone_from(&trans.known_non_null_locals);
     }
 
     #[cfg(test)]
@@ -1092,7 +1372,10 @@ impl BarrierElisionState {
         self.known_non_null.clear();
         self.known_array_length.clear();
         self.known_type_id.clear();
+        self.known_type_id_set.clear();
         self.cha_verified_receivers.clear();
+        self.cha_epoch_verified = false;
+        self.cached_fields.clear();
     }
 
     pub(super) fn on_safepoint_or_call(&mut self) {
@@ -1100,6 +1383,37 @@ impl BarrierElisionState {
         self.unescaped_fresh.clear();
         self.fresh_written_fields.clear();
         self.dirty_slots.clear();
+        self.cha_epoch_verified = false;
+        self.any_safepoint_or_call = true;
+        self.cached_fields.clear();
+    }
+
+    pub(super) fn had_safepoint_or_call(&self) -> bool {
+        self.any_safepoint_or_call
+    }
+
+    pub(super) fn record_cha_epoch_verified(&mut self) {
+        self.cha_epoch_verified = true;
+    }
+
+    pub(super) fn is_cha_epoch_verified(&self) -> bool {
+        self.cha_epoch_verified
+    }
+
+    pub(super) fn record_field_load(&mut self, obj: Value, offset: i32, val: Value) {
+        self.cached_fields.insert((obj, offset), val);
+    }
+
+    pub(super) fn known_field_load(&self, obj: Value, offset: i32) -> Option<Value> {
+        self.cached_fields.get(&(obj, offset)).copied()
+    }
+
+    pub(super) fn invalidate_field_offset(&mut self, offset: i32) {
+        self.cached_fields.retain(|&(_, off), _| off != offset);
+    }
+
+    pub(super) fn invalidate_all_fields(&mut self) {
+        self.cached_fields.clear();
     }
 
     pub(super) fn record_fresh_young(&mut self, obj: Value) {
@@ -1110,6 +1424,25 @@ impl BarrierElisionState {
 
     pub(super) fn record_non_null(&mut self, obj: Value) {
         self.known_non_null.insert(obj);
+        if let Some(&slot) = self.val_local_slot.get(&obj) {
+            self.known_non_null_locals.insert(slot);
+        }
+    }
+
+    pub(super) fn record_aload(&mut self, slot: usize, val: Value) {
+        self.val_local_slot.insert(val, slot);
+        if self.known_non_null_locals.contains(&slot) {
+            self.known_non_null.insert(val);
+        }
+    }
+
+    pub(super) fn record_astore(&mut self, slot: usize, val: Value) {
+        self.val_local_slot.retain(|_, s| *s != slot);
+        if self.known_non_null.contains(&val) {
+            self.known_non_null_locals.insert(slot);
+        } else {
+            self.known_non_null_locals.remove(&slot);
+        }
     }
 
     pub(super) fn record_known_null(&mut self, val: Value) {
@@ -1130,10 +1463,23 @@ impl BarrierElisionState {
 
     pub(super) fn record_type_id(&mut self, obj: Value, tid: u32) {
         self.known_type_id.insert(obj, tid);
+        self.known_type_id_set.remove(&obj);
     }
 
     pub(super) fn known_type_id(&self, obj: Value) -> Option<u32> {
         self.known_type_id.get(&obj).copied()
+    }
+
+    pub(super) fn record_type_id_set(&mut self, obj: Value, tids: &[u32]) {
+        if tids.len() == 1 {
+            self.record_type_id(obj, tids[0]);
+        } else if !tids.is_empty() && !self.known_type_id.contains_key(&obj) {
+            self.known_type_id_set.insert(obj, tids.to_vec());
+        }
+    }
+
+    pub(super) fn known_type_id_set(&self, obj: Value) -> Option<&[u32]> {
+        self.known_type_id_set.get(&obj).map(Vec::as_slice)
     }
 
     pub(super) fn record_cha_verified(&mut self, obj: Value) {
@@ -1185,7 +1531,10 @@ impl BarrierElisionState {
         &self,
         typed_args: &[(crate::control_flow_graph::StackType, Value)],
     ) -> Self {
-        let mut child = Self::default();
+        let mut child = Self {
+            cha_epoch_verified: self.cha_epoch_verified,
+            ..Self::default()
+        };
         for &(kind, val) in typed_args {
             if !matches!(kind, crate::control_flow_graph::StackType::Reference) {
                 continue;
@@ -1213,12 +1562,20 @@ impl BarrierElisionState {
             if let Some(&tid) = self.known_type_id.get(&val) {
                 child.known_type_id.insert(val, tid);
             }
+            if let Some(tids) = self.known_type_id_set.get(&val) {
+                child.known_type_id_set.insert(val, tids.clone());
+            }
             if self.cha_verified_receivers.contains(&val) {
                 child.cha_verified_receivers.insert(val);
             }
             for &(obj, off) in &self.dirty_slots {
                 if obj == val {
                     child.dirty_slots.insert((obj, off));
+                }
+            }
+            for (&(obj, off), &cached) in &self.cached_fields {
+                if obj == val {
+                    child.cached_fields.insert((obj, off), cached);
                 }
             }
         }
@@ -1231,7 +1588,9 @@ impl BarrierElisionState {
     reason = "independent per-function codegen flags carried through IR lowering"
 )]
 struct EmitCtx<'a> {
-    isa: &'a dyn TargetIsa,
+    isa: CompileTarget<'a>,
+    ptr_type: Type,
+    abi: AbiLayout,
     heap: FlatHeapAbi,
     constant_pool: &'a ConstantPool<'a>,
     exception_table: &'a [ExceptionTableEntry],
@@ -1244,12 +1603,16 @@ struct EmitCtx<'a> {
     declaring_method_ptr: usize,
     ic_table_ptr: Value,
     safepoint_flag_ptr: Option<Value>,
+    wasm_coop_chunk: Option<(Variable, Variable)>,
     satb_active_ptr: Option<Value>,
     card_table_bias: Option<Value>,
     arena_base: Option<Value>,
     arena_len: Option<Value>,
     has_calls: bool,
     has_monitors: bool,
+    /// Original receiver object locked by an instance `ACC_SYNCHRONIZED` entry prologue (kept alive
+    /// across `CoopYield` / deopt snapshots even after bytecode's last read of local slot 0).
+    sync_monitor_obj: Option<Value>,
     max_locals: usize,
     param_slots: Vec<(usize, crate::control_flow_graph::StackType)>,
     deopt_local_types: AHashMap<usize, Vec<(u16, FastValueKind)>>,
@@ -1257,19 +1620,32 @@ struct EmitCtx<'a> {
     block_terminated_override: bool,
     rce_elided_bcis: AHashSet<usize>,
     epilogue_block: Block,
+    epilogue_no_unlock_block: Block,
     return_block: Block,
     return_emitted: bool,
     call_args_slot: Option<StackSlot>,
+    deopt_vals_slot: &'a mut Option<StackSlot>,
     direct_sigs: [SigRef; MAX_REG_ARGS + 2],
     pending_dispatches: &'a mut Vec<PendingExceptionDispatch>,
+    shared_dispatch_blocks: AHashMap<Vec<usize>, Block>,
+    direct_npe_handlers: AHashMap<usize, Block>,
+    direct_aioobe_handlers: AHashMap<usize, Block>,
+    outer_direct_npe: Option<Block>,
+    outer_direct_aioobe: Option<Block>,
     throw_policy: ThrowPolicy<'a>,
     ic_table: &'a FastIcTable,
     method_kind_flags: i32,
     emit_final_freeze: bool,
     return_base_type: Option<BaseType>,
+    has_return_type: bool,
+    coop_yield_block: Option<(Block, bool)>,
     scope_id: usize,
+    /// Bytecode offset where execution enters this scope (`0` for normal/inlined, `osr_bci` for OSR).
+    entry_bci: usize,
+    /// Whether the caller already switched `builder` to `blocks[&0]` before calling `emit_bytecode_loop`.
+    entry_block_switched: bool,
     cursors: &'a mut IcCursors,
-    call_site_locations: &'a mut Vec<(usize, u32)>,
+    call_site_locations: &'a mut Vec<(usize, usize, u32)>,
     deopt_sites: &'a mut Vec<DeoptSite>,
     deopt_chain: &'a [ActiveDeoptParent],
     inliner: &'a dyn InlineProvider,
@@ -1296,7 +1672,7 @@ impl EmitCtx<'_> {
         self.cursors.alloc += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     fn next_field_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
@@ -1308,7 +1684,7 @@ impl EmitCtx<'_> {
         self.cursors.field += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     fn next_static_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
@@ -1320,7 +1696,7 @@ impl EmitCtx<'_> {
         self.cursors.static_slot += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     fn next_type_check_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
@@ -1332,7 +1708,7 @@ impl EmitCtx<'_> {
         self.cursors.type_check += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     fn next_aastore_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
@@ -1344,7 +1720,7 @@ impl EmitCtx<'_> {
         self.cursors.aastore += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     fn next_ldc_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
@@ -1356,7 +1732,7 @@ impl EmitCtx<'_> {
         self.cursors.ldc += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     fn next_call_ic(
@@ -1364,6 +1740,7 @@ impl EmitCtx<'_> {
         builder: &mut FunctionBuilder<'_>,
         initial_state: u32,
         bci: usize,
+        guarded_miss: bool,
     ) -> Result<Value> {
         let ptr = self
             .ic_table
@@ -1371,11 +1748,15 @@ impl EmitCtx<'_> {
             .get(self.cursors.call)
             .ok_or_else(|| InternalError("call IC index overflow".to_owned()))?;
         ptr.state.store(initial_state, Ordering::Relaxed);
-        self.call_site_locations.push((self.scope_id, bci as u32));
+        if guarded_miss {
+            ptr.mark_guarded_miss();
+        }
+        self.call_site_locations
+            .push((self.scope_id, self.declaring_method_ptr, bci as u32));
         self.cursors.call += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     /// Consumes and resets `block_terminated_override` (set by tail self-call lowering).
@@ -1400,16 +1781,21 @@ impl EmitCtx<'_> {
     ) {
         let mut frames = Vec::with_capacity(self.deopt_chain.len() + 1);
         let mut flat_vals: Vec<Value> = Vec::new();
+        let mut zero_i64: Option<Value> = None;
         for parent in self.deopt_chain {
             let mut local_descs = Vec::with_capacity(parent.locals.len());
-            for &(idx, kind, v) in &parent.locals {
+            for &(idx, kind, opt_v) in &parent.locals {
                 local_descs.push((idx, kind));
-                flat_vals.push(v);
+                let encoded = match opt_v {
+                    Some(raw_v) => encode_stack_value_to_u64(builder, kind, raw_v),
+                    None => *zero_i64.get_or_insert_with(|| builder.ins().iconst(types::I64, 0)),
+                };
+                flat_vals.push(encoded);
             }
             let mut stack_descs = Vec::with_capacity(parent.stack.len());
-            for &(kind, v) in &parent.stack {
+            for &(kind, raw_v) in &parent.stack {
                 stack_descs.push(kind);
-                flat_vals.push(v);
+                flat_vals.push(encode_stack_value_to_u64(builder, kind, raw_v));
             }
             frames.push(DeoptFrameDesc {
                 class_ptr: parent.class_ptr,
@@ -1436,7 +1822,7 @@ impl EmitCtx<'_> {
             bci: bci as u32,
             locals: cur_local_descs.into_boxed_slice(),
             stack: cur_stack_descs.into_boxed_slice(),
-            has_return_type: false,
+            has_return_type: self.has_return_type,
         });
         let site_id = self.deopt_sites.len() as i64;
         self.deopt_sites.push(DeoptSite {
@@ -1448,15 +1834,26 @@ impl EmitCtx<'_> {
         let vals_ptr = if flat_vals.is_empty() {
             builder.ins().iconst(ptr_type, 0)
         } else {
-            let slot = builder.create_sized_stack_slot(StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                (flat_vals.len() * 8) as u32,
-                3,
-            ));
+            let need_bytes = (flat_vals.len() * 8) as u32;
+            let slot = if let Some(existing) = *self.deopt_vals_slot {
+                let data = &mut builder.func.sized_stack_slots[existing];
+                if data.size < need_bytes {
+                    data.size = need_bytes;
+                }
+                existing
+            } else {
+                let fresh = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    need_bytes,
+                    3,
+                ));
+                *self.deopt_vals_slot = Some(fresh);
+                fresh
+            };
             for (i, &val) in flat_vals.iter().enumerate() {
                 builder
                     .ins()
-                    .stack_store(types::I64, val, slot, (i * 8) as i32);
+                    .stack_store(ptr_type, val, slot, (i * 8) as i32);
             }
             builder.ins().stack_addr(ptr_type, slot, 0)
         };
@@ -1468,9 +1865,217 @@ impl EmitCtx<'_> {
         );
         let ret = builder.inst_results(call)[0];
         self.shadow.unlink_if_leaf(builder, leaf_prev);
+        let exit_blk = if reason == DeoptReason::CoopYield {
+            self.epilogue_no_unlock_block
+        } else {
+            self.epilogue_block
+        };
+        builder.ins().jump(exit_blk, &[BlockArg::Value(ret)]);
+    }
+
+    /// Captures raw (un-encoded) live local SSA values at `resume_bci` without emitting any
+    /// conversion or constant instructions on the hot path. Encoding is deferred into cold
+    /// `emit_deopt_trap` blocks.
+    pub(super) fn snapshot_deopt_locals_raw(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        resume_bci: usize,
+        fallback_bci: usize,
+    ) -> Vec<(u16, FastValueKind, Option<Value>)> {
+        let Some(slot_kinds) = self
+            .deopt_local_types
+            .get(&resume_bci)
+            .or_else(|| self.deopt_local_types.get(&fallback_bci))
+        else {
+            return self.sync_monitor_obj.map_or_else(Vec::new, |mon| {
+                vec![(u16::MAX, FastValueKind::Object, Some(mon))]
+            });
+        };
+        let live_refs: AHashSet<usize> = self
+            .shadow
+            .liveness
+            .at(resume_bci)
+            .or_else(|_| self.shadow.liveness.at(fallback_bci))
+            .map_or_else(|_| AHashSet::default(), Iterator::collect);
+        let mut raw_locals =
+            Vec::with_capacity(slot_kinds.len() + usize::from(self.sync_monitor_obj.is_some()));
+        let mut saved_sync_monitor = false;
+        for &(slot, slot_kind) in slot_kinds {
+            let val = if slot == 0
+                && slot_kind == FastValueKind::Object
+                && !live_refs.contains(&0)
+                && let Some(mon) = self.sync_monitor_obj
+            {
+                // Preserve the original `ACC_SYNCHRONIZED` receiver in dead slot 0 so cooperative
+                // resume re-attaches `sync_monitor` instead of leaking the monitor lock.
+                saved_sync_monitor = true;
+                Some(mon)
+            } else if slot_kind == FastValueKind::Object && !live_refs.contains(&usize::from(slot))
+            {
+                None
+            } else {
+                locals.get_by_kind(builder, usize::from(slot), slot_kind)
+            };
+            raw_locals.push((slot, slot_kind, val));
+        }
+        if !saved_sync_monitor && let Some(mon) = self.sync_monitor_obj {
+            raw_locals.push((u16::MAX, FastValueKind::Object, Some(mon)));
+        }
+        raw_locals
+    }
+
+    /// Captures all live locals at `resume_bci` (zeroing dead reference slots) for cooperative
+    /// continuation or deoptimization frame reconstruction.
+    pub(super) fn snapshot_deopt_locals(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        resume_bci: usize,
+        fallback_bci: usize,
+    ) -> Vec<(u16, FastValueKind, Value)> {
+        let Some(slot_kinds) = self
+            .deopt_local_types
+            .get(&resume_bci)
+            .or_else(|| self.deopt_local_types.get(&fallback_bci))
+        else {
+            return self.sync_monitor_obj.map_or_else(Vec::new, |mon| {
+                vec![(
+                    u16::MAX,
+                    FastValueKind::Object,
+                    encode_stack_value_to_u64(builder, FastValueKind::Object, mon),
+                )]
+            });
+        };
+        let live_refs: AHashSet<usize> = self
+            .shadow
+            .liveness
+            .at(resume_bci)
+            .or_else(|_| self.shadow.liveness.at(fallback_bci))
+            .map_or_else(|_| AHashSet::default(), Iterator::collect);
+        let zero_i64 = builder.ins().iconst(types::I64, 0);
+        let mut encoded_locals =
+            Vec::with_capacity(slot_kinds.len() + usize::from(self.sync_monitor_obj.is_some()));
+        let mut saved_sync_monitor = false;
+        for &(slot, slot_kind) in slot_kinds {
+            let encoded = if slot == 0
+                && slot_kind == FastValueKind::Object
+                && !live_refs.contains(&0)
+                && let Some(mon) = self.sync_monitor_obj
+            {
+                saved_sync_monitor = true;
+                encode_stack_value_to_u64(builder, FastValueKind::Object, mon)
+            } else if slot_kind == FastValueKind::Object && !live_refs.contains(&usize::from(slot))
+            {
+                zero_i64
+            } else if let Some(val) = locals.get_by_kind(builder, usize::from(slot), slot_kind) {
+                encode_stack_value_to_u64(builder, slot_kind, val)
+            } else {
+                zero_i64
+            };
+            encoded_locals.push((slot, slot_kind, encoded));
+        }
+        if !saved_sync_monitor && let Some(mon) = self.sync_monitor_obj {
+            encoded_locals.push((
+                u16::MAX,
+                FastValueKind::Object,
+                encode_stack_value_to_u64(builder, FastValueKind::Object, mon),
+            ));
+        }
+        encoded_locals
+    }
+
+    /// Opens a shared cooperative-yield capture target block for multi-path instructions (such as
+    /// `CallIc` or `IndyIc` dispatch) on `wasm32`. No-op on native 64-bit targets.
+    pub(super) fn begin_coop_site(&mut self, builder: &mut FunctionBuilder<'_>) {
+        if self.abi.is_wasm32 {
+            let blk = builder.create_block();
+            builder.set_cold_block(blk);
+            self.coop_yield_block = Some((blk, false));
+        }
+    }
+
+    /// Emits the deferred cooperative-yield capture block opened by [`Self::begin_coop_site`]
+    /// using the post-pop, pre-push `stack` state at `bci`.
+    pub(super) fn finish_coop_site(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        stack: &crate::operand_stack::OperandStack,
+        bci: usize,
+    ) {
+        let Some((coop_blk, used)) = self.coop_yield_block.take() else {
+            return;
+        };
+        builder.seal_block(coop_blk);
+        if !used {
+            return;
+        }
+        builder.switch_to_block(coop_blk);
+        let encoded_locals = self.snapshot_deopt_locals(builder, locals, bci, bci);
+        let encoded_stack: Vec<(FastValueKind, Value)> = stack
+            .snapshot_typed(builder)
+            .into_iter()
+            .map(|(sk, sv)| (sk, encode_stack_value_to_u64(builder, sk, sv)))
+            .collect();
+        self.emit_deopt_trap(
+            builder,
+            self.declaring_class_ptr,
+            self.declaring_method_ptr,
+            &encoded_locals,
+            &encoded_stack,
+            bci,
+            DeoptReason::CoopYield,
+            None,
+        );
+    }
+
+    /// Emits a cooperative-yield capture right at a `wasm32` backedge safepoint (`target_pc`) when
+    /// `ctx.pending_exception != 0`.
+    pub(super) fn emit_coop_backedge_capture(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        stack_snapshot: &[(FastValueKind, Value)],
+        target_pc: usize,
+    ) {
+        let pend = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            self.abi.ctx_pending_exception,
+        );
+        let is_coop = builder.ins().icmp_imm_u(
+            IntCC::Equal,
+            pend,
+            i64::try_from(FastJitContext::COOP_YIELD_SENTINEL).unwrap_or(2),
+        );
+        let coop_blk = builder.create_block();
+        let host_blk = builder.create_block();
+        builder.set_cold_block(coop_blk);
+        builder.set_cold_block(host_blk);
+        builder.ins().brif(is_coop, coop_blk, &[], host_blk, &[]);
+        builder.seal_block(coop_blk);
+        builder.seal_block(host_blk);
+
+        builder.switch_to_block(coop_blk);
+        let encoded_locals = self.snapshot_deopt_locals(builder, locals, target_pc, target_pc);
+        self.emit_deopt_trap(
+            builder,
+            self.declaring_class_ptr,
+            self.declaring_method_ptr,
+            &encoded_locals,
+            stack_snapshot,
+            target_pc,
+            DeoptReason::CoopYield,
+            None,
+        );
+
+        builder.switch_to_block(host_blk);
+        let zero = builder.ins().iconst(types::I64, 0);
         builder
             .ins()
-            .jump(self.epilogue_block, &[BlockArg::Value(ret)]);
+            .jump(self.epilogue_block, &[BlockArg::Value(zero)]);
     }
 
     fn next_indy_ic(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<Value> {
@@ -1482,22 +2087,30 @@ impl EmitCtx<'_> {
         self.cursors.indy += 1;
         Ok(builder
             .ins()
-            .iconst(types::I64, std::ptr::from_ref(ptr) as usize as i64))
+            .iconst(self.ptr_type, std::ptr::from_ref(ptr) as usize as i64))
     }
 
     fn throw_target(&mut self, builder: &mut FunctionBuilder<'_>, bci: usize) -> Block {
         match &mut self.throw_policy {
             ThrowPolicy::Local { fallback } => {
                 let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
-                if self
+                let matching: Vec<usize> = self
                     .exception_table
                     .iter()
-                    .any(|e| e.range_pc.contains(&pc_u16))
-                {
+                    .enumerate()
+                    .filter_map(|(i, e)| e.range_pc.contains(&pc_u16).then_some(i))
+                    .collect();
+                if !matching.is_empty() {
+                    if let Some(&existing) = self.shared_dispatch_blocks.get(&matching) {
+                        return existing;
+                    }
                     let dispatch = builder.create_block();
+                    self.shared_dispatch_blocks
+                        .insert(matching.clone(), dispatch);
                     self.pending_dispatches.push(PendingExceptionDispatch {
                         dispatch_block: dispatch,
                         bci,
+                        matching_entries: Some(matching),
                     });
                     dispatch
                 } else if let Some(slot) = fallback {
@@ -1509,6 +2122,61 @@ impl EmitCtx<'_> {
             ThrowPolicy::DirectEpilogue => self.epilogue_block,
             ThrowPolicy::LazyDispatch(slot) => *slot.get_or_insert_with(|| builder.create_block()),
         }
+    }
+
+    /// Returns a direct dead-exception handler block for a local `NullPointerException` at `bci`
+    /// (zero FFI calls, zero shadow-frame spills) when provably caught with an unused exception ref.
+    pub(super) fn direct_npe_handler(&self, bci: usize) -> Option<Block> {
+        if let Some(&blk) = self.direct_npe_handlers.get(&bci) {
+            return Some(blk);
+        }
+        let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
+        if !self
+            .exception_table
+            .iter()
+            .any(|e| e.range_pc.contains(&pc_u16))
+        {
+            return self.outer_direct_npe;
+        }
+        None
+    }
+
+    /// Returns a direct dead-exception handler block for a local `ArrayIndexOutOfBoundsException`
+    /// at `bci` (zero FFI calls, zero shadow-frame spills) when provably caught with an unused ref.
+    pub(super) fn direct_aioobe_handler(&self, bci: usize) -> Option<Block> {
+        if let Some(&blk) = self.direct_aioobe_handlers.get(&bci) {
+            return Some(blk);
+        }
+        let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
+        if self.exception_table.is_empty() {
+            return self.outer_direct_aioobe;
+        }
+        // Even if this scope catches unrelated exceptions (e.g. `NullPointerException` in
+        // `LazyCodeBlockMemory`), an `AIOOBE` still propagates directly to the outer handler if no
+        // local covering entry can match `ArrayIndexOutOfBoundsException`.
+        let local_may_catch = self.exception_table.iter().any(|e| {
+            if !e.range_pc.contains(&pc_u16) {
+                return false;
+            }
+            if e.catch_type == 0 {
+                return true;
+            }
+            let Ok(name) = self.constant_pool.try_get_class(e.catch_type) else {
+                return true;
+            };
+            !matches!(
+                name.as_bytes(),
+                b"java/lang/NullPointerException"
+                    | b"java/lang/ArithmeticException"
+                    | b"java/lang/ClassCastException"
+                    | b"java/lang/IllegalArgumentException"
+                    | b"java/lang/IllegalStateException"
+            )
+        });
+        if !local_may_catch {
+            return self.outer_direct_aioobe;
+        }
+        None
     }
 
     fn jump_to_throw(&mut self, builder: &mut FunctionBuilder<'_>, bci: usize) {
@@ -1526,21 +2194,114 @@ impl EmitCtx<'_> {
             types::I64,
             MemFlagsData::trusted(),
             self.ctx_ptr,
-            FastJitContext::PENDING_EXCEPTION_OFFSET,
+            self.abi.ctx_pending_exception,
         );
         let cont = builder.create_block();
         if self.in_cold_bytecode {
             builder.set_cold_block(cont);
         }
+        if let Some((coop_blk, ref mut used)) = self.coop_yield_block {
+            *used = true;
+            let exc_check = builder.create_block();
+            builder.set_cold_block(exc_check);
+            builder.ins().brif(exc, exc_check, &[], cont, &[]);
+            builder.seal_block(exc_check);
+            builder.switch_to_block(exc_check);
+            let is_coop = builder.ins().icmp_imm_u(
+                IntCC::Equal,
+                exc,
+                i64::try_from(FastJitContext::COOP_YIELD_SENTINEL).unwrap_or(2),
+            );
+            let target = self.throw_target(builder, bci);
+            if target == self.epilogue_block {
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder
+                    .ins()
+                    .brif(is_coop, coop_blk, &[], target, &[BlockArg::Value(zero)]);
+            } else {
+                builder.ins().brif(is_coop, coop_blk, &[], target, &[]);
+            }
+        } else {
+            let target = self.throw_target(builder, bci);
+            if target == self.epilogue_block {
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder
+                    .ins()
+                    .brif(exc, target, &[BlockArg::Value(zero)], cont, &[]);
+            } else {
+                builder.ins().brif(exc, target, &[], cont, &[]);
+            }
+        }
+        builder.seal_block(cont);
+        builder.switch_to_block(cont);
+    }
+
+    /// Emits a pending-exception check with inline cooperative-yield continuation capture on
+    /// `wasm32` (for single-site helpers like `getfield_slow`/`alloc_object_slow`/`monitorenter`).
+    /// On native 64-bit targets this is identical to [`Self::emit_pending_exception_check`].
+    fn emit_pending_exception_check_coop(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        locals: &LocalVariables,
+        stack: &crate::operand_stack::OperandStack,
+        bci: usize,
+    ) {
+        if !self.abi.is_wasm32 {
+            self.emit_pending_exception_check(builder, bci);
+            return;
+        }
+        let exc = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            self.abi.ctx_pending_exception,
+        );
+        let cont = builder.create_block();
+        if self.in_cold_bytecode {
+            builder.set_cold_block(cont);
+        }
+        let exc_check = builder.create_block();
+        let coop_blk = builder.create_block();
+        builder.set_cold_block(exc_check);
+        builder.set_cold_block(coop_blk);
+        builder.ins().brif(exc, exc_check, &[], cont, &[]);
+        builder.seal_block(exc_check);
+
+        builder.switch_to_block(exc_check);
+        let is_coop = builder.ins().icmp_imm_u(
+            IntCC::Equal,
+            exc,
+            i64::try_from(FastJitContext::COOP_YIELD_SENTINEL).unwrap_or(2),
+        );
         let target = self.throw_target(builder, bci);
         if target == self.epilogue_block {
             let zero = builder.ins().iconst(types::I64, 0);
             builder
                 .ins()
-                .brif(exc, target, &[BlockArg::Value(zero)], cont, &[]);
+                .brif(is_coop, coop_blk, &[], target, &[BlockArg::Value(zero)]);
         } else {
-            builder.ins().brif(exc, target, &[], cont, &[]);
+            builder.ins().brif(is_coop, coop_blk, &[], target, &[]);
         }
+        builder.seal_block(coop_blk);
+
+        builder.switch_to_block(coop_blk);
+        let encoded_locals = self.snapshot_deopt_locals(builder, locals, bci, bci);
+        let encoded_stack: Vec<(FastValueKind, Value)> = stack
+            .snapshot_typed(builder)
+            .into_iter()
+            .map(|(sk, sv)| (sk, encode_stack_value_to_u64(builder, sk, sv)))
+            .collect();
+        self.emit_deopt_trap(
+            builder,
+            self.declaring_class_ptr,
+            self.declaring_method_ptr,
+            &encoded_locals,
+            &encoded_stack,
+            bci,
+            DeoptReason::CoopYield,
+            None,
+        );
+
         builder.seal_block(cont);
         builder.switch_to_block(cont);
     }
@@ -1556,6 +2317,23 @@ impl EmitCtx<'_> {
         bci: usize,
     ) -> Result<()> {
         if self.barrier_elision.is_known_non_null(obj) {
+            return Ok(());
+        }
+        if let Some(handler_blk) = self.direct_npe_handler(bci) {
+            let ok_block = builder.create_block();
+            if self.in_cold_bytecode {
+                builder.set_cold_block(ok_block);
+            }
+            let null_exc = builder.ins().iconst(self.ptr_type, 0);
+            builder.ins().brif(
+                obj,
+                ok_block,
+                &[],
+                handler_blk,
+                &[BlockArg::Value(null_exc)],
+            );
+            builder.seal_block(ok_block);
+            builder.switch_to_block(ok_block);
             return Ok(());
         }
         let ok_block = builder.create_block();
@@ -1598,7 +2376,7 @@ impl EmitCtx<'_> {
         volatile: bool,
         slot_in_arena: bool,
     ) -> Result<()> {
-        let ptr_type = builder.func.dfg.value_type(self.ctx_ptr);
+        let ptr_type = self.ptr_type;
         let elide_satb =
             self.barrier_elision
                 .can_elide_satb_and_record_write(owner_obj, const_offset, new_val);
@@ -1613,7 +2391,7 @@ impl EmitCtx<'_> {
                     ptr_type,
                     MemFlagsData::trusted().with_readonly(true),
                     self.ctx_ptr,
-                    FastJitContext::SATB_ACTIVE_OFFSET,
+                    self.abi.ctx_satb_active,
                 )
             });
             let satb_flag =
@@ -1630,7 +2408,7 @@ impl EmitCtx<'_> {
             builder.switch_to_block(satb_cold);
             let old_val = builder
                 .ins()
-                .load(types::I64, MemFlagsData::trusted(), slot_addr, 0);
+                .load(ptr_type, MemFlagsData::trusted(), slot_addr, 0);
             let satb_call_block = builder.create_block();
             builder.set_cold_block(satb_call_block);
             builder
@@ -1640,9 +2418,10 @@ impl EmitCtx<'_> {
             let leaf_prev = self
                 .shadow
                 .spill_and_link(builder, locals, stack_refs, extra_refs, bci)?;
+            let old_val64 = ptr_to_i64(builder, ptr_type, old_val);
             builder
                 .ins()
-                .call(self.helpers.satb_barrier, &[self.ctx_ptr, old_val]);
+                .call(self.helpers.satb_barrier, &[self.ctx_ptr, old_val64]);
             self.shadow.unlink_if_leaf(builder, leaf_prev);
             builder.ins().jump(after_satb, &[]);
 
@@ -1660,11 +2439,93 @@ impl EmitCtx<'_> {
                 .store(MemFlagsData::trusted(), new_val, slot_addr, 0);
         }
 
-        // 3. Flat card mark.
-        //    Plain 1-byte store (`mov byte [card_addr], 0` on x86-64, `strb` on AArch64): the
-        //    collector clears dirty cards *before* initiating the SeqCst mutator handshake and
-        //    scans them *after* the handshake, and no safepoint exists between (2) and (3).
+        // 3. Generational card mark.
+        //    Plain 1-byte store (`mov byte [card_addr], 0` on x86-64, `strb` on AArch64,
+        //    `i32.store8` on wasm32): the collector clears dirty cards *before* initiating the
+        //    SeqCst mutator handshake and scans them *after* the handshake, and no safepoint
+        //    exists between (2) and (3).
         if elide_card {
+            return Ok(());
+        }
+        if self.heap.inline_cards_offset != 0 {
+            debug_assert!(!self.heap.arena_always_contiguous);
+            // Pure slab target (e.g. wasm32, 32-bit, Windows, Miri): every non-external-LOS
+            // object resides inside a single 64 KiB-aligned `BlockHeader` with inline per-block
+            // cards at `block_base + inline_cards_offset + ((slot_addr & block_mask) >> card_shift)`.
+            let emit_inline_block_card = |b: &mut FunctionBuilder<'_>, slot: Value| {
+                let not_mask = !(self.heap.block_mask as i64);
+                let block_base = b.ins().band_imm_s(slot, not_mask);
+                let in_block = b.ins().band_imm_s(slot, self.heap.block_mask as i64);
+                let card_idx = b
+                    .ins()
+                    .ushr_imm_s(in_block, i64::from(self.heap.card_shift));
+                let card_addr = b.ins().iadd(block_base, card_idx);
+                let dirty = b.ins().iconst(types::I8, i64::from(self.heap.card_dirty));
+                b.ins().store(
+                    MemFlagsData::trusted(),
+                    dirty,
+                    card_addr,
+                    self.heap.inline_cards_offset as i32,
+                );
+            };
+            if slot_in_arena {
+                emit_inline_block_card(builder, slot_addr);
+            } else {
+                let card_check = builder.create_block();
+                let after_card = builder.create_block();
+                builder
+                    .ins()
+                    .brif(new_val, card_check, &[], after_card, &[]);
+                builder.seal_block(card_check);
+
+                builder.switch_to_block(card_check);
+                // `EXTERNAL_LOS_BIT` (`1 << 15`) lies in the low 32 bits of `ObjectHeader::mark_word`.
+                let mark_lo = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    owner_obj,
+                    self.heap.mark_word_offset as i32,
+                );
+                let is_ext_los = builder
+                    .ins()
+                    .band_imm_s(mark_lo, header_bits::EXTERNAL_LOS_BIT as i64);
+                let mark_block = builder.create_block();
+                let ext_los_block = builder.create_block();
+                builder.set_cold_block(ext_los_block);
+                builder
+                    .ins()
+                    .brif(is_ext_los, ext_los_block, &[], mark_block, &[]);
+                builder.seal_block(mark_block);
+                builder.seal_block(ext_los_block);
+
+                builder.switch_to_block(mark_block);
+                emit_inline_block_card(builder, slot_addr);
+                builder.ins().jump(after_card, &[]);
+
+                builder.switch_to_block(ext_los_block);
+                if self.abi.is_wasm32 {
+                    let already_dirty = builder
+                        .ins()
+                        .band_imm_s(mark_lo, header_bits::EXTERNAL_LOS_DIRTY_BIT as i64);
+                    let card_slow_block = builder.create_block();
+                    builder.set_cold_block(card_slow_block);
+                    builder
+                        .ins()
+                        .brif(already_dirty, after_card, &[], card_slow_block, &[]);
+                    builder.seal_block(card_slow_block);
+                    builder.switch_to_block(card_slow_block);
+                }
+                let owner_obj64 = ptr_to_i64(builder, ptr_type, owner_obj);
+                let slot_addr64 = ptr_to_i64(builder, ptr_type, slot_addr);
+                builder.ins().call(
+                    self.helpers.card_mark_slow,
+                    &[self.ctx_ptr, owner_obj64, slot_addr64],
+                );
+                builder.ins().jump(after_card, &[]);
+
+                builder.seal_block(after_card);
+                builder.switch_to_block(after_card);
+            }
             return Ok(());
         }
         let card_table_bias = self.card_table_bias.unwrap_or_else(|| {
@@ -1672,7 +2533,7 @@ impl EmitCtx<'_> {
                 ptr_type,
                 MemFlagsData::trusted().with_readonly(true),
                 self.ctx_ptr,
-                FastJitContext::CARD_TABLE_BIAS_OFFSET,
+                self.abi.ctx_card_table_bias,
             )
         });
         if slot_in_arena && self.heap.arena_always_contiguous {
@@ -1689,18 +2550,18 @@ impl EmitCtx<'_> {
         } else {
             let arena_base = self.arena_base.unwrap_or_else(|| {
                 builder.ins().load(
-                    types::I64,
+                    ptr_type,
                     MemFlagsData::trusted().with_readonly(true),
                     self.ctx_ptr,
-                    FastJitContext::ARENA_BASE_OFFSET,
+                    self.abi.ctx_arena_base,
                 )
             });
             let arena_len = self.arena_len.unwrap_or_else(|| {
                 builder.ins().load(
-                    types::I64,
+                    ptr_type,
                     MemFlagsData::trusted().with_readonly(true),
                     self.ctx_ptr,
-                    FastJitContext::ARENA_LEN_OFFSET,
+                    self.abi.ctx_arena_len,
                 )
             });
             let card_check = builder.create_block();
@@ -1733,9 +2594,11 @@ impl EmitCtx<'_> {
             builder.ins().jump(after_card, &[]);
 
             builder.switch_to_block(card_slow_block);
+            let owner_obj64 = ptr_to_i64(builder, ptr_type, owner_obj);
+            let slot_addr64 = ptr_to_i64(builder, ptr_type, slot_addr);
             builder.ins().call(
                 self.helpers.card_mark_slow,
-                &[self.ctx_ptr, owner_obj, slot_addr],
+                &[self.ctx_ptr, owner_obj64, slot_addr64],
             );
             builder.ins().jump(after_card, &[]);
 
@@ -1759,17 +2622,18 @@ impl EmitCtx<'_> {
         // When TLAB is empty, `cur == 0 && lim == 0`. Since `16 <= total_size <= 8192`,
         // `next = cur + total_size` is always `> 0 = lim`, so a single unsigned compare catches
         // BOTH empty TLAB and overflow without an extra `cur != 0` branch.
+        let ptr_type = self.ptr_type;
         let cur = builder.ins().load(
-            types::I64,
+            ptr_type,
             MemFlagsData::trusted(),
             self.ctx_ptr,
-            FastJitContext::TLAB_CURSOR_OFFSET,
+            self.abi.ctx_tlab_cursor,
         );
         let lim = builder.ins().load(
-            types::I64,
+            ptr_type,
             MemFlagsData::trusted(),
             self.ctx_ptr,
-            FastJitContext::TLAB_LIMIT_OFFSET,
+            self.abi.ctx_tlab_limit,
         );
         let next = if let Some(sz) = const_size {
             builder.ins().iadd_imm_s(cur, sz as i64)
@@ -1788,20 +2652,20 @@ impl EmitCtx<'_> {
             MemFlagsData::trusted(),
             next,
             self.ctx_ptr,
-            FastJitContext::TLAB_CURSOR_OFFSET,
+            self.abi.ctx_tlab_cursor,
         );
         let objs = builder.ins().load(
-            types::I64,
+            ptr_type,
             MemFlagsData::trusted(),
             self.ctx_ptr,
-            FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET,
+            self.abi.ctx_local_alloc_objects,
         );
         let objs_next = builder.ins().iadd_imm_s(objs, 1);
         builder.ins().store(
             MemFlagsData::trusted(),
             objs_next,
             self.ctx_ptr,
-            FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET,
+            self.abi.ctx_local_alloc_objects,
         );
 
         // Zero inline payload bytes `[cur + header_size .. next)` BEFORE publishing the header
@@ -1832,8 +2696,8 @@ impl EmitCtx<'_> {
             let loop32_body = builder.create_block();
             let tail16_check = builder.create_block();
             let tail16_body = builder.create_block();
-            builder.append_block_param(loop32_check, types::I64);
-            builder.append_block_param(tail16_check, types::I64);
+            builder.append_block_param(loop32_check, ptr_type);
+            builder.append_block_param(tail16_check, ptr_type);
             builder
                 .ins()
                 .jump(loop32_check, &[BlockArg::Value(payload_start)]);
@@ -1878,7 +2742,7 @@ impl EmitCtx<'_> {
             types::I64,
             MemFlagsData::trusted(),
             self.ctx_ptr,
-            FastJitContext::ALLOC_MARK_WORD_OFFSET,
+            self.abi.ctx_alloc_mark_word,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -1915,11 +2779,12 @@ impl EmitCtx<'_> {
         let word_addr = builder
             .ins()
             .iadd_imm_s(word_base, i64::from(self.heap.obj_start_bitmap_offset));
-        let bit_idx = builder.ins().ushr_imm_s(cur, 4);
+        let bit_idx_raw = builder.ins().ushr_imm_s(cur, 4);
+        let bit_idx = ptr_to_i64(builder, ptr_type, bit_idx_raw);
         let one = builder.ins().iconst(types::I64, 1);
         let bit_mask = builder.ins().ishl(one, bit_idx);
-        if self.isa.name() == "x64" {
-            // x86-64 TSO single-writer Release store:
+        if self.isa.name() == "x64" || self.abi.is_wasm32 {
+            // x86-64 TSO / single-threaded wasm32 single-writer Release store:
             // Every TLAB block has `state == BLOCK_STATE_ALLOCATING` and `sweep_cycle_id == 0`,
             // so the owning mutator is the sole writer to `obj_start_bitmap[word]` for the
             // lifetime of the TLAB (sweep skips allocating blocks and drains recyclable blocks
@@ -1964,6 +2829,110 @@ pub(super) fn emit_inline_thin_monitorenter(
     emit_slow_spill: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<()>,
     emit_slow_after_call: impl FnOnce(&mut FunctionBuilder<'_>, Block),
 ) -> Result<()> {
+    let ptr_type = builder.func.dfg.value_type(ctx_ptr);
+    let abi = AbiLayout::for_ptr_type(ptr_type);
+    let obj64 = ptr_to_i64(builder, ptr_type, obj);
+
+    if abi.is_wasm32 {
+        // Single-threaded cooperative `wasm32` fast path: no concurrent OS threads can race on
+        // `ObjectHeader::mark_word` between the lock-bit check and write, and `LOCK_MASK`
+        // (`0x3000`) lives in the low 32 bits of the little-endian mark word. Combine the 99.9%
+        // uncontended non-nested case into a single branch (`cur_obj == 0 && (mw32 & LOCK_MASK) == 0`)
+        // while preserving full inline re-entrancy and cooperative-thread contention fallback.
+        let fast_acquire_block = builder.create_block();
+        let non_fast_block = builder.create_block();
+        let reenter_block = builder.create_block();
+        let slow_block = builder.create_block();
+        builder.set_cold_block(non_fast_block);
+        builder.set_cold_block(reenter_block);
+        builder.set_cold_block(slow_block);
+        let done_block = builder.create_block();
+
+        let cur_obj = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            abi.ctx_thin_lock_obj,
+        );
+        let mw32 = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            obj,
+            heap.mark_word_offset as i32,
+        );
+        let lock_bits = builder
+            .ins()
+            .band_imm_s(mw32, header_bits::LOCK_MASK as i64);
+        let cur_zero = builder.ins().icmp_imm_u(IntCC::Equal, cur_obj, 0);
+        let unlocked = builder.ins().icmp_imm_u(IntCC::Equal, lock_bits, 0);
+        let fast_ok = builder.ins().band(cur_zero, unlocked);
+        builder
+            .ins()
+            .brif(fast_ok, fast_acquire_block, &[], non_fast_block, &[]);
+
+        builder.switch_to_block(fast_acquire_block);
+        let locked_mw32 = builder
+            .ins()
+            .bor_imm_s(mw32, header_bits::THIN_LOCK_BIT as i64);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            locked_mw32,
+            obj,
+            heap.mark_word_offset as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            obj64,
+            ctx_ptr,
+            abi.ctx_thin_lock_obj,
+        );
+        let one = builder.ins().iconst(types::I32, 1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            one,
+            ctx_ptr,
+            abi.ctx_thin_lock_depth,
+        );
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(non_fast_block);
+        let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj64);
+        let depth = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            abi.ctx_thin_lock_depth,
+        );
+        let not_max = builder
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, depth, i64::from(u32::MAX));
+        let can_reenter = builder.ins().band(is_same, not_max);
+        builder
+            .ins()
+            .brif(can_reenter, reenter_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(reenter_block);
+        let next_depth = builder.ins().iadd_imm_s(depth, 1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            next_depth,
+            ctx_ptr,
+            abi.ctx_thin_lock_depth,
+        );
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(slow_block);
+        emit_slow_spill(builder)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        builder
+            .ins()
+            .call(monitorenter_helper, &[ctx_ptr, bci_v, obj64]);
+        emit_slow_after_call(builder, done_block);
+
+        builder.switch_to_block(done_block);
+        return Ok(());
+    }
+
     let reenter_block = builder.create_block();
     let inc_block = builder.create_block();
     let try_fresh_block = builder.create_block();
@@ -1981,9 +2950,9 @@ pub(super) fn emit_inline_thin_monitorenter(
         types::I64,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+        abi.ctx_thin_lock_obj,
     );
-    let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj);
+    let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj64);
     builder
         .ins()
         .brif(is_same, reenter_block, &[], try_fresh_block, &[]);
@@ -1993,7 +2962,7 @@ pub(super) fn emit_inline_thin_monitorenter(
         types::I32,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
     let not_max = builder
         .ins()
@@ -2006,7 +2975,7 @@ pub(super) fn emit_inline_thin_monitorenter(
         MemFlagsData::trusted(),
         next_depth,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
     builder.ins().jump(done_block, &[]);
 
@@ -2023,7 +2992,7 @@ pub(super) fn emit_inline_thin_monitorenter(
         types::I32,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+        abi.ctx_thin_lock_prev_len,
     );
     let has_prev_space = builder.ins().icmp_imm_u(
         IntCC::UnsignedLessThan,
@@ -2072,29 +3041,27 @@ pub(super) fn emit_inline_thin_monitorenter(
         types::I32,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+        abi.ctx_thin_lock_prev_len,
     );
     let cur_depth = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
-    let push_len64 = builder.ins().uextend(types::I64, push_len);
-    let obj_off = builder.ins().ishl_imm_s(push_len64, 3);
-    let obj_base = builder.ins().iadd_imm_s(
-        ctx_ptr,
-        i64::from(FastJitContext::THIN_LOCK_PREV_OBJS_OFFSET),
-    );
+    let push_len_ptr = i32_to_ptr_unsigned(builder, ptr_type, push_len);
+    let obj_off = builder.ins().ishl_imm_s(push_len_ptr, 3);
+    let obj_base = builder
+        .ins()
+        .iadd_imm_s(ctx_ptr, i64::from(abi.ctx_thin_lock_prev_objs));
     let obj_slot = builder.ins().iadd(obj_base, obj_off);
     builder
         .ins()
         .store(MemFlagsData::trusted(), cur_obj, obj_slot, 0);
-    let depth_off = builder.ins().ishl_imm_s(push_len64, 2);
-    let depth_base = builder.ins().iadd_imm_s(
-        ctx_ptr,
-        i64::from(FastJitContext::THIN_LOCK_PREV_DEPTHS_OFFSET),
-    );
+    let depth_off = builder.ins().ishl_imm_s(push_len_ptr, 2);
+    let depth_base = builder
+        .ins()
+        .iadd_imm_s(ctx_ptr, i64::from(abi.ctx_thin_lock_prev_depths));
     let depth_slot = builder.ins().iadd(depth_base, depth_off);
     builder
         .ins()
@@ -2104,23 +3071,23 @@ pub(super) fn emit_inline_thin_monitorenter(
         MemFlagsData::trusted(),
         next_len,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+        abi.ctx_thin_lock_prev_len,
     );
     builder.ins().jump(store_top_block, &[]);
 
     builder.switch_to_block(store_top_block);
     builder.ins().store(
         MemFlagsData::trusted(),
-        obj,
+        obj64,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+        abi.ctx_thin_lock_obj,
     );
     let one = builder.ins().iconst(types::I32, 1);
     builder.ins().store(
         MemFlagsData::trusted(),
         one,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
     builder.ins().jump(done_block, &[]);
 
@@ -2129,7 +3096,7 @@ pub(super) fn emit_inline_thin_monitorenter(
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     builder
         .ins()
-        .call(monitorenter_helper, &[ctx_ptr, bci_v, obj]);
+        .call(monitorenter_helper, &[ctx_ptr, bci_v, obj64]);
     emit_slow_after_call(builder, done_block);
 
     builder.switch_to_block(done_block);
@@ -2153,6 +3120,119 @@ pub(super) fn emit_inline_thin_monitorexit(
     emit_slow_spill: impl FnOnce(&mut FunctionBuilder<'_>) -> Result<()>,
     emit_slow_after_call: impl FnOnce(&mut FunctionBuilder<'_>, Block),
 ) -> Result<()> {
+    let ptr_type = builder.func.dfg.value_type(ctx_ptr);
+    let abi = AbiLayout::for_ptr_type(ptr_type);
+    let obj64 = ptr_to_i64(builder, ptr_type, obj);
+
+    if abi.is_wasm32 {
+        // Single-threaded cooperative `wasm32` fast path: combine unnested thin-lock release into
+        // one branch with a direct 32-bit mark-word store (no redundant `atomic_cas`), preserving
+        // inline re-entrant depth decrement and full slow-path fallback for nested/inflated/unbalanced.
+        let fast_release_block = builder.create_block();
+        let non_fast_block = builder.create_block();
+        let dec_block = builder.create_block();
+        let slow_block = builder.create_block();
+        builder.set_cold_block(non_fast_block);
+        builder.set_cold_block(dec_block);
+        builder.set_cold_block(slow_block);
+        let done_block = builder.create_block();
+
+        let cur_obj = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            abi.ctx_thin_lock_obj,
+        );
+        let depth = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            abi.ctx_thin_lock_depth,
+        );
+        let prev_len = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ctx_ptr,
+            abi.ctx_thin_lock_prev_len,
+        );
+        let mw32 = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            obj,
+            heap.mark_word_offset as i32,
+        );
+        let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj64);
+        let depth_one = builder.ins().icmp_imm_u(IntCC::Equal, depth, 1);
+        let no_prev = builder.ins().icmp_imm_u(IntCC::Equal, prev_len, 0);
+        let lock_bits = builder
+            .ins()
+            .band_imm_s(mw32, header_bits::LOCK_MASK as i64);
+        let is_thin =
+            builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, lock_bits, header_bits::THIN_LOCK_BIT as i64);
+        let ok1 = builder.ins().band(is_same, depth_one);
+        let ok2 = builder.ins().band(no_prev, is_thin);
+        let fast_ok = builder.ins().band(ok1, ok2);
+        builder
+            .ins()
+            .brif(fast_ok, fast_release_block, &[], non_fast_block, &[]);
+
+        builder.switch_to_block(fast_release_block);
+        let unlocked_mw32 = builder
+            .ins()
+            .band_imm_s(mw32, i64::from(!(header_bits::LOCK_MASK as i32)));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            unlocked_mw32,
+            obj,
+            heap.mark_word_offset as i32,
+        );
+        let zero64 = builder.ins().iconst(types::I64, 0);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            zero64,
+            ctx_ptr,
+            abi.ctx_thin_lock_obj,
+        );
+        let zero32 = builder.ins().iconst(types::I32, 0);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            zero32,
+            ctx_ptr,
+            abi.ctx_thin_lock_depth,
+        );
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(non_fast_block);
+        let is_reentrant = builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThan, depth, 1);
+        let can_dec = builder.ins().band(is_same, is_reentrant);
+        builder.ins().brif(can_dec, dec_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(dec_block);
+        let dec_depth = builder.ins().iadd_imm_s(depth, -1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            dec_depth,
+            ctx_ptr,
+            abi.ctx_thin_lock_depth,
+        );
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(slow_block);
+        emit_slow_spill(builder)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        builder
+            .ins()
+            .call(monitorexit_helper, &[ctx_ptr, bci_v, obj64]);
+        emit_slow_after_call(builder, done_block);
+
+        builder.switch_to_block(done_block);
+        return Ok(());
+    }
+
     let check_depth_block = builder.create_block();
     let dec_block = builder.create_block();
     let release_check_block = builder.create_block();
@@ -2168,9 +3248,9 @@ pub(super) fn emit_inline_thin_monitorexit(
         types::I64,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+        abi.ctx_thin_lock_obj,
     );
-    let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj);
+    let is_same = builder.ins().icmp(IntCC::Equal, cur_obj, obj64);
     builder
         .ins()
         .brif(is_same, check_depth_block, &[], slow_block, &[]);
@@ -2180,7 +3260,7 @@ pub(super) fn emit_inline_thin_monitorexit(
         types::I32,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
     let is_reentrant = builder
         .ins()
@@ -2195,7 +3275,7 @@ pub(super) fn emit_inline_thin_monitorexit(
         MemFlagsData::trusted(),
         dec_depth,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
     builder.ins().jump(done_block, &[]);
 
@@ -2236,7 +3316,7 @@ pub(super) fn emit_inline_thin_monitorexit(
         types::I32,
         MemFlagsData::trusted(),
         ctx_ptr,
-        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+        abi.ctx_thin_lock_prev_len,
     );
     builder
         .ins()
@@ -2248,23 +3328,21 @@ pub(super) fn emit_inline_thin_monitorexit(
         MemFlagsData::trusted(),
         new_len,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_PREV_LEN_OFFSET,
+        abi.ctx_thin_lock_prev_len,
     );
-    let new_len64 = builder.ins().uextend(types::I64, new_len);
-    let pop_obj_off = builder.ins().ishl_imm_s(new_len64, 3);
-    let pop_obj_base = builder.ins().iadd_imm_s(
-        ctx_ptr,
-        i64::from(FastJitContext::THIN_LOCK_PREV_OBJS_OFFSET),
-    );
+    let new_len_ptr = i32_to_ptr_unsigned(builder, ptr_type, new_len);
+    let pop_obj_off = builder.ins().ishl_imm_s(new_len_ptr, 3);
+    let pop_obj_base = builder
+        .ins()
+        .iadd_imm_s(ctx_ptr, i64::from(abi.ctx_thin_lock_prev_objs));
     let pop_obj_slot = builder.ins().iadd(pop_obj_base, pop_obj_off);
     let pop_obj = builder
         .ins()
         .load(types::I64, MemFlagsData::trusted(), pop_obj_slot, 0);
-    let pop_depth_off = builder.ins().ishl_imm_s(new_len64, 2);
-    let pop_depth_base = builder.ins().iadd_imm_s(
-        ctx_ptr,
-        i64::from(FastJitContext::THIN_LOCK_PREV_DEPTHS_OFFSET),
-    );
+    let pop_depth_off = builder.ins().ishl_imm_s(new_len_ptr, 2);
+    let pop_depth_base = builder
+        .ins()
+        .iadd_imm_s(ctx_ptr, i64::from(abi.ctx_thin_lock_prev_depths));
     let pop_depth_slot = builder.ins().iadd(pop_depth_base, pop_depth_off);
     let pop_depth = builder
         .ins()
@@ -2273,13 +3351,13 @@ pub(super) fn emit_inline_thin_monitorexit(
         MemFlagsData::trusted(),
         pop_obj,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+        abi.ctx_thin_lock_obj,
     );
     builder.ins().store(
         MemFlagsData::trusted(),
         pop_depth,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
     builder.ins().jump(done_block, &[]);
 
@@ -2289,14 +3367,14 @@ pub(super) fn emit_inline_thin_monitorexit(
         MemFlagsData::trusted(),
         zero64,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_OBJ_OFFSET,
+        abi.ctx_thin_lock_obj,
     );
     let zero32 = builder.ins().iconst(types::I32, 0);
     builder.ins().store(
         MemFlagsData::trusted(),
         zero32,
         ctx_ptr,
-        FastJitContext::THIN_LOCK_DEPTH_OFFSET,
+        abi.ctx_thin_lock_depth,
     );
     builder.ins().jump(done_block, &[]);
 
@@ -2305,7 +3383,7 @@ pub(super) fn emit_inline_thin_monitorexit(
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     builder
         .ins()
-        .call(monitorexit_helper, &[ctx_ptr, bci_v, obj]);
+        .call(monitorexit_helper, &[ctx_ptr, bci_v, obj64]);
     emit_slow_after_call(builder, done_block);
 
     builder.switch_to_block(done_block);

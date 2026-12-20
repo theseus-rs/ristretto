@@ -18,12 +18,19 @@ ahash = { workspace = true }
 ristretto_classfile = { path = "../ristretto_classfile", version = "0.37.0" }
 thiserror = { workspace = true }
 
+[target.'cfg(any(target_family = "wasm", all(target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris")))))'.dependencies]
+cranelift = { workspace = true }
+libm = { workspace = true }
+target-lexicon = { workspace = true }
+wasm-encoder = { workspace = true }
+
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris"))))'.dependencies]
 cranelift = { workspace = true, features = ["jit", "module", "native"] }
-libm = { workspace = true }
 
 [target.'cfg(all(not(target_family = "wasm"), target_endian = "little", target_pointer_width = "64", not(any(target_arch = "mips", target_arch = "mips64", target_os = "dragonfly", target_os = "solaris"))))'.dev-dependencies]
 cranelift-codegen = { workspace = true, features = ["x86", "arm64"] }
+wasmparser = { workspace = true }
+wasmtime = { workspace = true }
 
 [dev-dependencies]
 indexmap = { workspace = true }

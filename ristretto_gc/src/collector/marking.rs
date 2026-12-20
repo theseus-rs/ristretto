@@ -292,7 +292,22 @@ impl GarbageCollector {
             let los = lock(&self.arena.external_los);
             los.iter()
                 .filter_map(|entry| {
-                    (entry.generation == GEN_OLD && entry.dirty_card.swap(false, Ordering::AcqRel))
+                    if entry.generation != GEN_OLD {
+                        return None;
+                    }
+                    // Clear the inline dirty bit before the SeqCst fence and `dirty_card` swap so
+                    // any concurrent mutator storing a young ref after this point re-enters
+                    // `mark_external_los_card`.
+                    // SAFETY: `entry.header` is live while `external_los` is held before Sweep.
+                    unsafe {
+                        (*entry.header)
+                            .mark_word
+                            .fetch_and(!crate::header::EXTERNAL_LOS_DIRTY_BIT, Ordering::AcqRel);
+                    }
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    entry
+                        .dirty_card
+                        .swap(false, Ordering::AcqRel)
                         .then_some(entry.header)
                 })
                 .collect()

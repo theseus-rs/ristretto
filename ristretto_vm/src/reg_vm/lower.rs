@@ -2717,8 +2717,20 @@ pub(crate) fn lower_method(
         (pc != u32::MAX).then_some(pc)
     };
 
+    let mut osr_headers: Vec<(u32, u32)> = Vec::new();
     for patch in l.patches {
         let target_pc = resolve_pc(patch.target_jvm_idx)?;
+        if (target_pc as usize) <= patch.op_idx
+            && cfg
+                .entry_cats
+                .get(patch.target_jvm_idx)
+                .and_then(Option::as_ref)
+                .is_some_and(Vec::is_empty)
+            && jvm_to_reg_pc.get(patch.target_jvm_idx).copied() == Some(target_pc)
+            && let Ok(target_jvm_u32) = u32::try_from(patch.target_jvm_idx)
+        {
+            osr_headers.push((target_pc, target_jvm_u32));
+        }
         let op = l.ops.get_mut(patch.op_idx)?;
         match op {
             RegOp::Goto { target }
@@ -2784,6 +2796,8 @@ pub(crate) fn lower_method(
         });
     }
 
+    osr_headers.sort_unstable();
+    osr_headers.dedup_by_key(|entry| entry.0);
     let call_site_count = l.call_sites.len();
     Some(Arc::new(RegProgram {
         ops: l.ops.into_boxed_slice(),
@@ -2801,6 +2815,7 @@ pub(crate) fn lower_method(
         sync_slots: l.sync_slots.into_boxed_slice(),
         jvm_to_reg_pc: jvm_to_reg_pc.into_boxed_slice(),
         jvm_entry_sp: jvm_entry_sp.into_boxed_slice(),
+        osr_headers: osr_headers.into_boxed_slice(),
         profile: RegProfile::new(call_site_count),
     }))
 }

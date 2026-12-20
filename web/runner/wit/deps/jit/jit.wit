@@ -1,0 +1,10 @@
+package ristretto:jit;
+
+interface compiler {
+    /// Compiles a Wasm JIT module linked against the guest linear memory and
+    /// `__indirect_function_table`, installs its exported function `f` into a table slot,
+    /// and returns the allocated `funcref` table slot index.
+    compile: func(module: list<u8>) -> result<u32, string>;
+    /// Releases a previously allocated `__indirect_function_table` slot for reuse.
+    release: func(slot: u32);
+}

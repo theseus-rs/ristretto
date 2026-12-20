@@ -1,7 +1,7 @@
 //! Instance/static field access, type check (`checkcast`/`instanceof`), and `ldc` emitters.
 
-use super::EmitCtx;
 use super::dispatch::{pop_field_value, push_field_bits, stack_live_refs};
+use super::{EmitCtx, i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64};
 use crate::Result;
 use crate::fast::abi::{FastFieldKind, FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc};
 use crate::instruction::{FieldKind, resolve_field_descriptor};
@@ -13,6 +13,7 @@ use ristretto_classfile::Constant;
 
 fn emit_plain_field_load(
     builder: &mut FunctionBuilder<'_>,
+    ptr_type: Type,
     base: Value,
     offset: i32,
     field_byte: u8,
@@ -44,12 +45,17 @@ fn emit_plain_field_load(
             let v = builder.ins().load(types::I32, flags, base, offset);
             builder.ins().uextend(types::I64, v)
         }
+        b'L' | b'[' => {
+            let v = builder.ins().load(ptr_type, flags, base, offset);
+            ptr_to_i64(builder, ptr_type, v)
+        }
         _ => builder.ins().load(types::I64, flags, base, offset),
     }
 }
 
 fn emit_volatile_field_load(
     builder: &mut FunctionBuilder<'_>,
+    ptr_type: Type,
     addr: Value,
     field_byte: u8,
 ) -> Value {
@@ -83,6 +89,12 @@ fn emit_volatile_field_load(
                 .ins()
                 .atomic_load(types::I32, MemFlagsData::trusted(), addr);
             builder.ins().uextend(types::I64, v)
+        }
+        b'L' | b'[' => {
+            let v = builder
+                .ins()
+                .atomic_load(ptr_type, MemFlagsData::trusted(), addr);
+            ptr_to_i64(builder, ptr_type, v)
         }
         _ => builder
             .ins()
@@ -238,30 +250,58 @@ pub(super) fn emit_getfield(
         }
         emit.emit_null_check(builder, locals, &refs, obj, bci)?;
         emit.barrier_elision.record_non_null(obj);
+        let field_off = resolved.byte_offset as i32;
+        if !resolved.is_volatile
+            && let Some(cached) = emit.barrier_elision.known_field_load(obj, field_off)
+        {
+            let expected_ty = match kind {
+                FieldKind::Int => types::I32,
+                FieldKind::Long => types::I64,
+                FieldKind::Float => types::F32,
+                FieldKind::Double => types::F64,
+                FieldKind::Object => emit.ptr_type,
+            };
+            if builder.func.dfg.value_type(cached) == expected_ty {
+                match kind {
+                    FieldKind::Int => stack.push_int(builder, cached)?,
+                    FieldKind::Long => stack.push_long(builder, cached)?,
+                    FieldKind::Float => stack.push_float(builder, cached)?,
+                    FieldKind::Double => stack.push_double(builder, cached)?,
+                    FieldKind::Object => stack.push_object(builder, cached)?,
+                }
+                return Ok(());
+            }
+        }
         let is_readonly =
             resolved.is_final && !emit.has_calls && emit.method_kind_flags != (1 << 30);
         let bits = if resolved.is_volatile {
             let addr = builder
                 .ins()
                 .iadd_imm_s(obj, i64::from(resolved.byte_offset));
-            emit_volatile_field_load(builder, addr, field_byte)
+            emit_volatile_field_load(builder, emit.ptr_type, addr, field_byte)
         } else {
             emit_plain_field_load(
                 builder,
+                emit.ptr_type,
                 obj,
-                resolved.byte_offset as i32,
+                field_off,
                 field_byte,
                 is_readonly,
             )
         };
+        let pushed = push_field_bits(builder, stack, kind, bits)?;
+        if !resolved.is_volatile {
+            emit.barrier_elision
+                .record_field_load(obj, field_off, pushed);
+        }
         if descriptor.as_bytes() == b"[B" {
             emit.barrier_elision
-                .record_type_id(bits, emit.heap.type_id_byte_array);
+                .record_type_id(pushed, emit.heap.type_id_byte_array);
         } else if descriptor.as_bytes() == b"[Z" {
             emit.barrier_elision
-                .record_type_id(bits, emit.heap.type_id_boolean_array);
+                .record_type_id(pushed, emit.heap.type_id_boolean_array);
         }
-        return push_field_bits(builder, stack, kind, bits);
+        return Ok(());
     }
 
     let ic_ptr = emit.next_field_ic(builder)?;
@@ -271,6 +311,7 @@ pub(super) fn emit_getfield(
             .spill_and_link(builder, locals, &refs, &[obj], bci)?;
         let bci_v = builder.ins().iconst(types::I32, bci as i64);
         let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+        let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
         let call = builder.ins().call(
             emit.helpers.getfield_slow,
             &[
@@ -278,17 +319,18 @@ pub(super) fn emit_getfield(
                 bci_v,
                 emit.class_ptr,
                 cp_v,
-                obj,
+                obj64,
                 ic_ptr,
                 emit.ic_table_ptr,
             ],
         );
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
         let slow_bits = builder.inst_results(call)[0];
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         emit.barrier_elision.record_non_null(obj);
-        return push_field_bits(builder, stack, kind, slow_bits);
+        let _ = push_field_bits(builder, stack, kind, slow_bits)?;
+        return Ok(());
     }
 
     let state = builder
@@ -318,8 +360,8 @@ pub(super) fn emit_getfield(
         ic_ptr,
         FieldIc::BYTE_OFFSET_OFFSET,
     );
-    let off64 = builder.ins().uextend(types::I64, off32);
-    let addr = builder.ins().iadd(obj, off64);
+    let off_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, off32);
+    let addr = builder.ins().iadd(obj, off_ptr);
     let is_vol = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, state, i64::from(FieldIc::READY_VOLATILE));
@@ -330,13 +372,13 @@ pub(super) fn emit_getfield(
         .brif(is_vol, vol_load_block, &[], plain_load_block, &[]);
 
     builder.switch_to_block(plain_load_block);
-    let plain_bits = emit_plain_field_load(builder, addr, 0, field_byte, false);
+    let plain_bits = emit_plain_field_load(builder, emit.ptr_type, addr, 0, field_byte, false);
     builder
         .ins()
         .jump(done_block, &[BlockArg::Value(plain_bits)]);
 
     builder.switch_to_block(vol_load_block);
-    let vol_bits = emit_volatile_field_load(builder, addr, field_byte);
+    let vol_bits = emit_volatile_field_load(builder, emit.ptr_type, addr, field_byte);
     builder.ins().jump(done_block, &[BlockArg::Value(vol_bits)]);
 
     builder.switch_to_block(slow_block);
@@ -345,6 +387,7 @@ pub(super) fn emit_getfield(
         .spill_and_link(builder, locals, &refs, &[obj], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
     let call = builder.ins().call(
         emit.helpers.getfield_slow,
         &[
@@ -352,14 +395,14 @@ pub(super) fn emit_getfield(
             bci_v,
             emit.class_ptr,
             cp_v,
-            obj,
+            obj64,
             ic_ptr,
             emit.ic_table_ptr,
         ],
     );
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
     let slow_bits = builder.inst_results(call)[0];
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder
         .ins()
         .jump(done_block, &[BlockArg::Value(slow_bits)]);
@@ -368,14 +411,15 @@ pub(super) fn emit_getfield(
     emit.barrier_elision.on_safepoint_or_call();
     emit.barrier_elision.record_non_null(obj);
     let bits = builder.block_params(done_block)[0];
+    let pushed = push_field_bits(builder, stack, kind, bits)?;
     if descriptor.as_bytes() == b"[B" {
         emit.barrier_elision
-            .record_type_id(bits, emit.heap.type_id_byte_array);
+            .record_type_id(pushed, emit.heap.type_id_byte_array);
     } else if descriptor.as_bytes() == b"[Z" {
         emit.barrier_elision
-            .record_type_id(bits, emit.heap.type_id_boolean_array);
+            .record_type_id(pushed, emit.heap.type_id_boolean_array);
     }
-    push_field_bits(builder, stack, kind, bits)
+    Ok(())
 }
 
 pub(super) fn emit_putfield(
@@ -436,6 +480,7 @@ pub(super) fn emit_putfield(
         npe_refs.extend_from_slice(extra_for_npe);
         emit.emit_null_check(builder, locals, &npe_refs, obj, bci)?;
         emit.barrier_elision.record_non_null(obj);
+        let field_off = resolved.byte_offset as i32;
         if matches!(kind, FieldKind::Object) {
             let addr = builder
                 .ins()
@@ -459,7 +504,11 @@ pub(super) fn emit_putfield(
                 .iadd_imm_s(obj, i64::from(resolved.byte_offset));
             emit_volatile_field_store(builder, addr, val, field_byte);
         } else {
-            emit_plain_field_store(builder, obj, resolved.byte_offset as i32, val, field_byte);
+            emit_plain_field_store(builder, obj, field_off, val, field_byte);
+        }
+        emit.barrier_elision.invalidate_field_offset(field_off);
+        if !resolved.is_volatile && matches!(field_byte, b'I' | b'J' | b'F' | b'D' | b'L' | b'[') {
+            emit.barrier_elision.record_field_load(obj, field_off, val);
         }
         return Ok(());
     }
@@ -496,8 +545,8 @@ pub(super) fn emit_putfield(
         ic_ptr,
         FieldIc::BYTE_OFFSET_OFFSET,
     );
-    let off64 = builder.ins().uextend(types::I64, off32);
-    let addr = builder.ins().iadd(obj, off64);
+    let off_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, off32);
+    let addr = builder.ins().iadd(obj, off_ptr);
     let is_vol = builder
         .ins()
         .icmp_imm_s(IntCC::Equal, state, i64::from(FieldIc::READY_VOLATILE));
@@ -567,6 +616,7 @@ pub(super) fn emit_putfield(
         .iconst(types::I32, i64::from((bci as i32) | emit.method_kind_flags));
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
     let val_bits = kind.bits(builder, val);
+    let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
     builder.ins().call(
         emit.helpers.putfield_slow,
         &[
@@ -574,14 +624,14 @@ pub(super) fn emit_putfield(
             bci_v,
             emit.class_ptr,
             cp_v,
-            obj,
+            obj64,
             val_bits,
             ic_ptr,
             emit.ic_table_ptr,
         ],
     );
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
@@ -606,16 +656,22 @@ pub(super) fn emit_getstatic(
         .inliner
         .resolve_static_field(emit.declaring_class_ptr, cp_idx)
     {
-        if let Some(const_bits) = resolved.constant_bits {
-            let bits = builder.ins().iconst(types::I64, const_bits as i64);
-            return push_field_bits(builder, stack, kind, bits);
-        }
         if let Some(owner) = resolved.owner {
             emit.ic_table.retain_owner(owner);
         }
-        let cell_ptr = builder.ins().iconst(types::I64, resolved.cell_ptr as i64);
+        if let Some(const_bits) = resolved.constant_bits {
+            let bits = builder.ins().iconst(types::I64, const_bits as i64);
+            let pushed = push_field_bits(builder, stack, kind, bits)?;
+            if matches!(kind, FieldKind::Object) && const_bits != 0 {
+                emit.barrier_elision.record_non_null(pushed);
+            }
+            return Ok(());
+        }
+        let cell_ptr = builder
+            .ins()
+            .iconst(emit.ptr_type, resolved.cell_ptr as i64);
         let static_flags =
-            if resolved.is_final && !emit.has_calls && emit.method_kind_flags != (1 << 29) {
+            if resolved.is_final && !resolved.is_volatile && emit.method_kind_flags != (1 << 29) {
                 MemFlagsData::trusted().with_readonly(true)
             } else {
                 MemFlagsData::trusted()
@@ -627,14 +683,15 @@ pub(super) fn emit_getstatic(
         } else {
             builder.ins().load(types::I64, static_flags, cell_ptr, 0)
         };
+        let pushed = push_field_bits(builder, stack, kind, bits)?;
         if descriptor.as_bytes() == b"[B" {
             emit.barrier_elision
-                .record_type_id(bits, emit.heap.type_id_byte_array);
+                .record_type_id(pushed, emit.heap.type_id_byte_array);
         } else if descriptor.as_bytes() == b"[Z" {
             emit.barrier_elision
-                .record_type_id(bits, emit.heap.type_id_boolean_array);
+                .record_type_id(pushed, emit.heap.type_id_boolean_array);
         }
-        return push_field_bits(builder, stack, kind, bits);
+        return Ok(());
     }
 
     let ic_ptr = emit.next_static_ic(builder)?;
@@ -657,9 +714,10 @@ pub(super) fn emit_getstatic(
         );
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
         let slow_bits = builder.inst_results(call)[0];
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
-        return push_field_bits(builder, stack, kind, slow_bits);
+        let _ = push_field_bits(builder, stack, kind, slow_bits)?;
+        return Ok(());
     }
 
     let state = builder
@@ -679,10 +737,10 @@ pub(super) fn emit_getstatic(
 
     builder.switch_to_block(fast_block);
     let cell_ptr = builder.ins().load(
-        types::I64,
+        emit.ptr_type,
         MemFlagsData::trusted(),
         ic_ptr,
-        StaticIc::CELL_PTR_OFFSET,
+        emit.abi.static_ic_cell_ptr,
     );
     let is_vol = builder.ins().load(
         types::I32,
@@ -725,7 +783,7 @@ pub(super) fn emit_getstatic(
     );
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
     let slow_bits = builder.inst_results(call)[0];
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder
         .ins()
         .jump(done_block, &[BlockArg::Value(slow_bits)]);
@@ -733,7 +791,8 @@ pub(super) fn emit_getstatic(
     builder.switch_to_block(done_block);
     emit.barrier_elision.on_safepoint_or_call();
     let bits = builder.block_params(done_block)[0];
-    push_field_bits(builder, stack, kind, bits)
+    let _ = push_field_bits(builder, stack, kind, bits)?;
+    Ok(())
 }
 
 pub(super) fn emit_putstatic(
@@ -762,7 +821,9 @@ pub(super) fn emit_putstatic(
             emit.ic_table.retain_owner(owner);
         }
         let normalized = emit_normalize_static_primitive(builder, field_byte, kind, val);
-        let cell_ptr = builder.ins().iconst(types::I64, resolved.cell_ptr as i64);
+        let cell_ptr = builder
+            .ins()
+            .iconst(emit.ptr_type, resolved.cell_ptr as i64);
         if resolved.is_volatile {
             builder
                 .ins()
@@ -786,6 +847,7 @@ pub(super) fn emit_putstatic(
             .ins()
             .iconst(types::I32, i64::from((bci as i32) | emit.method_kind_flags));
         let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+        let val64 = ptr_to_i64(builder, emit.ptr_type, val);
         builder.ins().call(
             emit.helpers.putstatic_slow,
             &[
@@ -793,13 +855,13 @@ pub(super) fn emit_putstatic(
                 bci_v,
                 emit.class_ptr,
                 cp_v,
-                val,
+                val64,
                 ic_ptr,
                 emit.ic_table_ptr,
             ],
         );
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         return Ok(());
     }
@@ -819,10 +881,10 @@ pub(super) fn emit_putstatic(
     builder.switch_to_block(fast_block);
     let normalized = emit_normalize_static_primitive(builder, field_byte, kind, val);
     let cell_ptr = builder.ins().load(
-        types::I64,
+        emit.ptr_type,
         MemFlagsData::trusted(),
         ic_ptr,
-        StaticIc::CELL_PTR_OFFSET,
+        emit.abi.static_ic_cell_ptr,
     );
     let is_vol = builder.ins().load(
         types::I32,
@@ -867,7 +929,7 @@ pub(super) fn emit_putstatic(
         ],
     );
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(done_block);
@@ -892,6 +954,7 @@ pub(super) fn emit_checkcast(
             .spill_and_link(builder, locals, &refs, &[obj], bci)?;
         let bci_v = builder.ins().iconst(types::I32, bci as i64);
         let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+        let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
         builder.ins().call(
             emit.helpers.checkcast_slow,
             &[
@@ -899,13 +962,13 @@ pub(super) fn emit_checkcast(
                 bci_v,
                 emit.class_ptr,
                 cp_v,
-                obj,
+                obj64,
                 ic_ptr,
                 emit.ic_table_ptr,
             ],
         );
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         return stack.push_object(builder, obj);
     }
@@ -986,6 +1049,7 @@ pub(super) fn emit_checkcast(
         .spill_and_link(builder, locals, &refs, &[obj], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
     builder.ins().call(
         emit.helpers.checkcast_slow,
         &[
@@ -993,13 +1057,13 @@ pub(super) fn emit_checkcast(
             bci_v,
             emit.class_ptr,
             cp_v,
-            obj,
+            obj64,
             ic_ptr,
             emit.ic_table_ptr,
         ],
     );
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[]);
 
     builder.seal_block(done_block);
@@ -1025,6 +1089,7 @@ pub(super) fn emit_instanceof(
             .spill_and_link(builder, locals, &refs, &[obj], bci)?;
         let bci_v = builder.ins().iconst(types::I32, bci as i64);
         let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+        let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
         let call = builder.ins().call(
             emit.helpers.instanceof_slow,
             &[
@@ -1032,14 +1097,14 @@ pub(super) fn emit_instanceof(
                 bci_v,
                 emit.class_ptr,
                 cp_v,
-                obj,
+                obj64,
                 ic_ptr,
                 emit.ic_table_ptr,
             ],
         );
         let slow_val = builder.inst_results(call)[0];
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         return stack.push_int(builder, slow_val);
     }
@@ -1160,6 +1225,7 @@ pub(super) fn emit_instanceof(
         .spill_and_link(builder, locals, &refs, &[obj], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
     let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+    let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
     let call = builder.ins().call(
         emit.helpers.instanceof_slow,
         &[
@@ -1167,14 +1233,14 @@ pub(super) fn emit_instanceof(
             bci_v,
             emit.class_ptr,
             cp_v,
-            obj,
+            obj64,
             ic_ptr,
             emit.ic_table_ptr,
         ],
     );
     let slow_val = builder.inst_results(call)[0];
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(slow_val)]);
 
     builder.seal_block(done_block);
@@ -1229,9 +1295,9 @@ pub(super) fn emit_ldc(
                         emit.ic_table_ptr,
                     ],
                 );
-                let slow_obj = builder.inst_results(call)[0];
+                let slow_obj = i64_to_ptr(builder, emit.ptr_type, builder.inst_results(call)[0]);
                 emit.shadow.unlink_if_leaf(builder, leaf_prev);
-                emit.emit_pending_exception_check(builder, bci);
+                emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
                 emit.barrier_elision.on_safepoint_or_call();
                 return stack.push_object(builder, slow_obj);
             }
@@ -1270,13 +1336,14 @@ pub(super) fn emit_ldc(
             );
             let slow_obj = builder.inst_results(call)[0];
             emit.shadow.unlink_if_leaf(builder, leaf_prev);
-            emit.emit_pending_exception_check(builder, bci);
+            emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
             builder.ins().jump(done_block, &[BlockArg::Value(slow_obj)]);
 
             builder.seal_block(done_block);
             builder.switch_to_block(done_block);
             emit.barrier_elision.on_safepoint_or_call();
-            let obj = builder.block_params(done_block)[0];
+            let raw_obj = builder.block_params(done_block)[0];
+            let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
             stack.push_object(builder, obj)
         }
     }

@@ -77,7 +77,7 @@ pub(super) fn log_fast_jit_outcome(
     }
 }
 
-pub(super) fn is_jdk_class_name(name: &str) -> bool {
+pub(crate) fn is_jdk_class_name(name: &str) -> bool {
     name.starts_with("java/")
         || name.starts_with("javax/")
         || name.starts_with("jdk/")

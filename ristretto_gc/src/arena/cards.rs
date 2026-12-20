@@ -171,6 +171,11 @@ impl Arena {
 
     pub(crate) fn mark_external_los_card(&self, header_ptr: *mut ObjectHeader) {
         std::sync::atomic::fence(Ordering::SeqCst);
+        // SAFETY: caller guarantees `header_ptr` is a live external LOS `ObjectHeader`.
+        let hdr = unsafe { &*header_ptr };
+        if (hdr.mark_word.load(Ordering::Relaxed) & crate::header::EXTERNAL_LOS_DIRTY_BIT) != 0 {
+            return;
+        }
         let guard = self
             .external_los
             .lock()
@@ -178,6 +183,8 @@ impl Arena {
         for entry in guard.iter() {
             if entry.header == header_ptr {
                 entry.dirty_card.store(true, Ordering::SeqCst);
+                hdr.mark_word
+                    .fetch_or(crate::header::EXTERNAL_LOS_DIRTY_BIT, Ordering::Release);
                 return;
             }
         }
