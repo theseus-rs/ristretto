@@ -82,3 +82,17 @@ spec = ["io"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "ObjectInputStream resolves classes via VM.latestUserDefinedLoader() when deserializing from a custom ClassLoader."
+
+[[case]]
+id = "API.STDLIB.INTRINSIC_BOOLEAN_RETURN"
+spec = ["net"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Native boolean intrinsic returns (DefaultProxySelector.init) store accurate boolean values into static fields."
+
+[[case]]
+id = "API.STDLIB.INTRINSIC_NULL_RETURN"
+spec = ["io"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Native null-returning timezone lookup falls back cleanly when user.timezone specifies an invalid ID."

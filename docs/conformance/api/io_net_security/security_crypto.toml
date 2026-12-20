@@ -128,3 +128,18 @@ java = ["8", "11", "17", "21"]
 isolated = true
 evidence = ["Test.java#main"]
 expect = "Legacy SecurityManager installation enforces custom checkPermission denials on Java 8 through 21 (or throws UnsupportedOperationException where disallowed by default)."
+
+[[case]]
+id = "API.SECURITY.MESSAGE_DIGEST_VECTORS"
+spec = ["sec"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "MD5, SHA-1, SHA-256, and SHA-512 match RFC vectors across chunked updates, ByteBuffer input, clone, reset, and guarded output arrays."
+
+[[case]]
+id = "API.SECURITY.APPLE_KEYCHAIN_STORE"
+spec = ["sec"]
+java = "$jdk17_plus"
+os = "macos"
+evidence = ["Test.java#main"]
+expect = "macOS KeychainStore backed by Security.framework loads and queries aliases identically to reference OpenJDK."

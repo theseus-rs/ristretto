@@ -431,3 +431,25 @@ spec = ["s2_12"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Resolve and call a required platform class from application code using its standard binary name."
+
+[[case]]
+id = "JVMS.OUT_OF_MEMORY_ERROR"
+spec = ["s2_10"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Array allocation limits, initialization failures, and Unsafe memory exhaustion throw OutOfMemoryError matching reference behavior."
+
+[[case]]
+id = "JVMS.RESOURCE_ERROR_CONTRACT"
+spec = ["s2_10"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Negative array sizes, zero-outer multi-arrays, and explicit resource errors preserve exception identity and finally unwinding."
+
+[[case]]
+id = "JVMS.STACK_OVERFLOW_ERROR"
+spec = ["s2_5_2", "s2_10"]
+java = "$all"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Deep recursion across static, virtual, interface, reflective, method-handle, lambda, and thread frames throws StackOverflowError and unwinds monitors cleanly."

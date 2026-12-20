@@ -1,16 +1,20 @@
 use crate::Error::{ArchiveError, ClassNotFound, FileNotFound, ParseError};
 use crate::Result;
 use crate::class_path_entry::manifest::Manifest;
-use ahash::AHashMap;
+use ahash::RandomState;
+use dashmap::DashMap;
 use ristretto_classfile::ClassFile;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs, io};
 use tokio::sync::RwLock;
 use zip::ZipArchive;
+
+type JarClassCache = DashMap<Box<str>, Arc<ClassFile<'static>>, RandomState>;
 
 /// A jar or zip in the class path.
 ///
@@ -20,6 +24,8 @@ use zip::ZipArchive;
 pub struct Jar {
     name: OsString,
     archive: Arc<RwLock<Archive>>,
+    classes: Arc<JarClassCache>,
+    no_classes: Arc<AtomicBool>,
 }
 
 /// Implement the `Jar` struct.
@@ -32,6 +38,8 @@ impl Jar {
         Self {
             name: path.to_os_string(),
             archive: Arc::new(RwLock::new(archive)),
+            classes: Arc::new(DashMap::with_hasher(RandomState::new())),
+            no_classes: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -44,6 +52,8 @@ impl Jar {
         Self {
             name: OsString::from(url),
             archive: Arc::new(RwLock::new(archive)),
+            classes: Arc::new(DashMap::with_hasher(RandomState::new())),
+            no_classes: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -55,6 +65,8 @@ impl Jar {
         Self {
             name: name.to_os_string(),
             archive: Arc::new(RwLock::new(archive)),
+            classes: Arc::new(DashMap::with_hasher(RandomState::new())),
+            no_classes: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -139,9 +151,15 @@ impl Jar {
         name: S,
     ) -> Result<Arc<ClassFile<'static>>> {
         let name = name.as_ref();
+        if let Some(cached) = self.classes.get(name) {
+            return Ok(Arc::clone(cached.value()));
+        }
+        if self.no_classes.load(Ordering::Acquire) {
+            return Err(ClassNotFound(name.to_string()));
+        }
         let mut archive = self.archive.write().await;
-        if let Some(class_file) = archive.classes.get(name) {
-            return Ok(class_file.clone());
+        if let Some(cached) = self.classes.get(name) {
+            return Ok(Arc::clone(cached.value()));
         }
         let class_file = if archive.is_module().await? {
             let name = ["classes/", name].concat();
@@ -150,10 +168,14 @@ impl Jar {
             archive.load_class_file(name).await?
         };
         let Some(class_file) = class_file else {
+            if archive.has_no_class_entries().await? {
+                self.no_classes.store(true, Ordering::Release);
+            }
             return Err(ClassNotFound(name.to_string()));
         };
         let class_file = Arc::new(class_file);
-        archive.classes.insert(name.to_owned(), class_file.clone());
+        self.classes
+            .insert(Box::from(name), Arc::clone(&class_file));
         Ok(class_file)
     }
 
@@ -220,9 +242,7 @@ struct Archive {
     zip_archive: Option<ZipArchive<io::Cursor<Vec<u8>>>>,
     is_module: Option<bool>,
     has_signature_files: Option<bool>,
-    // The archive's bytes are already retained for its lifetime. Cache only
-    // successful definitions from those bytes, never mutable loader state.
-    classes: AHashMap<String, Arc<ClassFile<'static>>>,
+    has_class_entries: Option<bool>,
 }
 
 /// Implement the `Archive` enum.
@@ -237,7 +257,7 @@ impl Archive {
             zip_archive: None,
             is_module: None,
             has_signature_files: None,
-            classes: AHashMap::new(),
+            has_class_entries: None,
         }
     }
 
@@ -251,7 +271,7 @@ impl Archive {
             zip_archive: None,
             is_module: None,
             has_signature_files: None,
-            classes: AHashMap::new(),
+            has_class_entries: None,
         }
     }
 
@@ -268,7 +288,7 @@ impl Archive {
             zip_archive: None,
             is_module: None,
             has_signature_files: None,
-            classes: AHashMap::new(),
+            has_class_entries: None,
         }
     }
 
@@ -389,6 +409,25 @@ impl Archive {
         })
     }
 
+    async fn has_no_class_entries(&mut self) -> Result<bool> {
+        if let Some(has_classes) = self.has_class_entries {
+            return Ok(!has_classes);
+        }
+        let zip_archive = self.zip_archive().await?;
+        let mut has_classes = false;
+        for i in 0..zip_archive.len() {
+            if let Ok(file) = zip_archive.by_index(i)
+                && let Ok(name) = file.name()
+                && name.ends_with(".class")
+            {
+                has_classes = true;
+                break;
+            }
+        }
+        self.has_class_entries = Some(has_classes);
+        Ok(!has_classes)
+    }
+
     async fn has_signature_files(&mut self) -> Result<bool> {
         if let Some(has_sig) = self.has_signature_files {
             return Ok(has_sig);
@@ -415,6 +454,8 @@ impl Clone for Jar {
         Self {
             name: self.name.clone(),
             archive: Arc::clone(&self.archive),
+            classes: Arc::clone(&self.classes),
+            no_classes: Arc::clone(&self.no_classes),
         }
     }
 }
@@ -479,7 +520,7 @@ mod tests {
         for _ in 0..2 {
             assert!(jar.read_class_shared("missing").await.is_err());
         }
-        assert_eq!(1, jar.archive.read().await.classes.len());
+        assert_eq!(1, jar.classes.len());
         Ok(())
     }
 
@@ -669,7 +710,7 @@ mod tests {
             zip_archive: None,
             is_module: None,
             has_signature_files: None,
-            classes: AHashMap::new(),
+            has_class_entries: None,
         };
         let result = archive.zip_archive().await;
         assert!(matches!(result, Err(ArchiveError(_))));

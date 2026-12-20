@@ -1,0 +1,352 @@
+# Deterministic algorithmic workload suite exercising interpreter and JIT execution end-to-end.
+version = 2
+suite = "jvms/algorithms"
+id_prefix = "JVMS.ALGO."
+inventory = true
+
+[spec]
+jvms6 = "https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html"
+jls15 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html"
+
+[[case]]
+id = "JVMS.ALGO.A_STAR_SEARCH"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic a star search workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.ALPHA_BETA_PRUNING"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic alpha beta pruning workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BACKTRACKING"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic backtracking workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BELLMAN_FORD"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic bellman ford workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BINARY_SEARCH"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic binary search workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BOYER_MOORE_STRING_SEARCH"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic boyer moore string search workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BRANCH_AND_BOUND"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic branch and bound workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BREADTH_FIRST_SEARCH"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic breadth first search workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BUBBLE_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic bubble sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.BUCKET_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic bucket sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.COUNTING_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic counting sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.DEPTH_FIRST_SEARCH"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic depth first search workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.DIJKSTRA_ALGORITHM"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic dijkstra algorithm workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.DYNAMIC_PROGRAMMING"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic dynamic programming workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.EDIT_DISTANCE"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic edit distance workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.EDMONDS_KARP"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic edmonds karp workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.EUCLIDEAN"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic euclidean workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.EXTENDED_EUCLIDEAN"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic extended euclidean workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.FAST_FOURIER_TRANSFORM"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic fast fourier transform workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.FIBONACCI"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic fibonacci workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.FLOYD_WARSHALL"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic floyd warshall workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.FORD_FULKERSON"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic ford fulkerson workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.GREEDY"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic greedy workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.HEAP_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic heap sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.HOPCROFT_KARP"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic hopcroft karp workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.HUFFMAN_CODING"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic huffman coding workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.INSERTION_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic insertion sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.KAHN"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic kahn workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.KMP_STRING_SEARCH"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic kmp string search workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.KRUSKAL"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic kruskal workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.LINEAR_SEARCH"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic linear search workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.LONGEST_COMMON_SUBSEQUENCE"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic longest common subsequence workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.LONGEST_INCREASING_SUBSEQUENCE"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic longest increasing subsequence workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.LZW_COMPRESSION"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic lzw compression workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.MILLER_RABIN_PRIMALITY_TEST"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic miller rabin primality test workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.MINIMAX"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic minimax workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.MONTE_CARLO_METHODS"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic monte carlo methods workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.PAGERANK"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic pagerank workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.PRIM"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic prim workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.QUICK_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic quick sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.RABIN_KARP"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic rabin karp workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.RADIX_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic radix sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.SELECTION_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic selection sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.SHELL_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic shell sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.SIEVE_OF_ERATOSTHENES"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic sieve of eratosthenes workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.TARJAN"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic tarjan workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.TOPOLOGICAL_SORT"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic topological sort workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.UNION_FIND"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic union find workload produces identical output under interpreted and JIT execution."
+
+[[case]]
+id = "JVMS.ALGO.Z"
+spec = ["jvms6", "jls15"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Deterministic z workload produces identical output under interpreted and JIT execution."

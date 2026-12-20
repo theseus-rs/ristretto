@@ -4,12 +4,14 @@ use crate::Error;
 use crate::runtime::http::DownloadedArchive;
 use crate::runtime::util;
 use crate::{Class, ClassLoader, ClassLoaderType, ClassPath, Result};
+use ahash::AHashMap;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use flate2::bufread::GzDecoder;
+use parking_lot::RwLock;
 use ristretto_classfile::Error::IoError;
 use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_1_0_2, JAVA_8};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::{env, io};
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -381,13 +383,26 @@ fn create_primitive_class(class_loader: &Weak<ClassLoader>, primitive: &str) -> 
     Ok(class)
 }
 
+/// Process-wide cache of immutable Java 8 bootstrap `ClassPath`s (rt.jar, resources.jar, etc.).
+/// Sharing these `Jar` entries across VM instances avoids re-reading and re-parsing the ~65 MiB
+/// `rt.jar` ZIP archive and its bootstrap classes on every `VM::new()`.
+static RUNTIME_JAR_CLASS_PATH_CACHE: LazyLock<RwLock<AHashMap<PathBuf, ClassPath>>> =
+    LazyLock::new(|| RwLock::new(AHashMap::new()));
+
 /// Get the class path for the given version.
 ///
 /// # Errors
 ///
 /// An error will be returned if the class path cannot be determined.
 fn get_class_path(version: &str, installation_dir: &Path) -> Result<ClassPath> {
-    let class_path = if util::parse_major_version(version) <= JAVA_8.java() {
+    if util::parse_major_version(version) <= JAVA_8.java() {
+        let cached = RUNTIME_JAR_CLASS_PATH_CACHE
+            .read()
+            .get(installation_dir)
+            .cloned();
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
         let jre_path = installation_dir.join("jre");
         let library_path = jre_path.join("lib");
         let mut class_path = Vec::with_capacity(8);
@@ -409,23 +424,28 @@ fn get_class_path(version: &str, installation_dir: &Path) -> Result<ClassPath> {
         if classes_path.is_dir() {
             class_path.push(classes_path);
         }
-        class_path
+        let built = ClassPath::from(&class_path);
+        let mut cache = RUNTIME_JAR_CLASS_PATH_CACHE.write();
+        return Ok(cache
+            .entry(installation_dir.to_path_buf())
+            .or_insert(built)
+            .clone());
+    }
+
+    let modules_path = installation_dir.join("lib").join("modules");
+    let class_path = if modules_path.exists() {
+        vec![modules_path]
     } else {
-        let modules_path = installation_dir.join("lib").join("modules");
-        if modules_path.exists() {
-            vec![modules_path]
-        } else {
-            let jmods_path = installation_dir.join("jmods");
-            let mut class_paths = std::fs::read_dir(jmods_path)?
-                .filter_map(|entry| {
-                    let entry = entry.ok()?;
-                    let path = entry.path();
-                    (path.extension()?.to_string_lossy() == "jmod").then_some(path)
-                })
-                .collect::<Vec<_>>();
-            class_paths.sort_by(Ord::cmp);
-            class_paths
-        }
+        let jmods_path = installation_dir.join("jmods");
+        let mut class_paths = std::fs::read_dir(jmods_path)?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let path = entry.path();
+                (path.extension()?.to_string_lossy() == "jmod").then_some(path)
+            })
+            .collect::<Vec<_>>();
+        class_paths.sort_by(Ord::cmp);
+        class_paths
     };
     Ok(ClassPath::from(&class_path))
 }
@@ -1075,6 +1095,38 @@ mod tests {
         assert!(result.is_err());
         assert!(!out_dir.path().join("25.0.5.1.2").exists());
         assert_eq!(std::fs::read_dir(out_dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_class_path_java8_cache_and_jmods_fallback() -> Result<()> {
+        // Java 8 path: covers both initial build + cache insert and cached fast-path hit.
+        let jdk8_dir = TempDir::new()?;
+        let lib_dir = jdk8_dir.path().join("jre").join("lib");
+        let classes_dir = jdk8_dir.path().join("jre").join("classes");
+        std::fs::create_dir_all(&lib_dir)?;
+        std::fs::create_dir_all(&classes_dir)?;
+        std::fs::write(lib_dir.join("rt.jar"), b"")?;
+
+        let first = get_class_path("8.0.412.08.1", jdk8_dir.path())?;
+        let second = get_class_path("8.0.412.08.1", jdk8_dir.path())?;
+        assert_eq!(first, second);
+
+        // Java 9+ fallback when `lib/modules` is absent: sorted `jmods/*.jmod` entries.
+        let jdk21_dir = TempDir::new()?;
+        let jmods_dir = jdk21_dir.path().join("jmods");
+        std::fs::create_dir_all(&jmods_dir)?;
+        std::fs::write(jmods_dir.join("java.xml.jmod"), b"")?;
+        std::fs::write(jmods_dir.join("java.base.jmod"), b"")?;
+        std::fs::write(jmods_dir.join("README.txt"), b"ignored")?;
+
+        let jmods_cp = get_class_path("21.0.5.11.1", jdk21_dir.path())?;
+        let rendered = jmods_cp.to_string();
+        let base_pos = rendered.find("java.base.jmod");
+        let xml_pos = rendered.find("java.xml.jmod");
+        assert!(base_pos.is_some() && xml_pos.is_some());
+        assert!(base_pos < xml_pos);
+        assert!(!rendered.contains("README.txt"));
         Ok(())
     }
 }

@@ -22,6 +22,7 @@ BUILTIN_SETS = {
 }
 VALID_ORACLES = {"differential", "spec", "exit_code"}
 VALID_ENGINES = {"int", "jit", "cli", "all"}
+VALID_OS = {"linux", "macos", "windows"}
 VALID_TOOLS = {
     "jar", "jarsigner", "java", "javac", "javadoc", "javap", "jdb", "jdeprscan",
     "jdeps", "jfr", "jimage", "jlink", "jmod", "jnativescan", "jshell",
@@ -177,6 +178,14 @@ def catalog(path: Path, data: dict, ids: set[str]):
 
         match_engine = case.get("match_engine", False)
         require(isinstance(match_engine, bool), f"{key}: match_engine must be a boolean")
+
+        os_filter = case.get("os")
+        if os_filter is not None:
+            require(os_filter in VALID_OS, f"{key}: invalid os {os_filter!r}")
+
+        cache_ref = case.get("cache_reference")
+        if cache_ref is not None:
+            require(isinstance(cache_ref, bool), f"{key}: cache_reference must be a boolean")
 
         native_libs = case.get("native_libs", [])
         require(
@@ -367,15 +376,73 @@ def print_scorecard(catalogs, case_meta, results):
     print(f"| **Total** | **{totals_impl}** | **{totals_plan}** | | " + " | ".join("" for _ in ALL_LTS) + " |")
 
 
+def export_timings(results_paths: list[Path], output_path: Path, prev_path: Path | None):
+    merged: dict[str, int] = {}
+    if prev_path and prev_path.is_file():
+        prev_data = json.loads(prev_path.read_text(encoding="utf-8"))
+        if isinstance(prev_data, dict):
+            for k, v in prev_data.items():
+                if isinstance(k, str) and isinstance(v, int) and v > 0:
+                    merged[k] = v
+    fresh: dict[str, int] = defaultdict(int)
+    for path in results_paths:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        for rec in payload.get("records", []):
+            key = f"{rec['id']}@java{rec['java']}"
+            fresh[key] += max(1, int(rec.get("duration_ms", 1)))
+    merged.update(fresh)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(dict(sorted(merged.items())), indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def merge_ref_cache(input_paths: list[Path], output_path: Path, refresh: bool):
+    merged: dict[str, list] = {}
+    for path in input_paths:
+        if path.is_dir():
+            files = sorted(p for p in path.iterdir() if p.is_file() and p.suffix == ".json")
+        elif path.is_file():
+            files = [path]
+        else:
+            continue
+        for file_path in files:
+            try:
+                data = json.loads(file_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("version") == 1 and isinstance(data.get("entries"), dict):
+                if not refresh or file_path.name.startswith("ref-cache-updates"):
+                    merged.update(data["entries"])
+    if not merged:
+        return
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": 1, "entries": dict(sorted(merged.items()))}
+    output_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--failures", action="store_true", help="export failure/xpass diagnostics as TSV")
     output.add_argument("--tsv", action="store_true", help="write expanded condition rows as TSV")
     output.add_argument("--scorecard", action="store_true", help="write per-suite, per-JDK Markdown scorecard")
+    output.add_argument("--export-timings", type=Path, help="export merged per-(id,java) duration_ms map JSON")
+    output.add_argument("--merge-ref-cache", type=Path, help="merge reference cache snapshots and shard updates")
+    parser.add_argument("--prev-timings", type=Path, help="optional previous timings.json to preserve")
+    parser.add_argument("--ref-cache-input", type=Path, action="append", default=[], help="ref-cache dir or update JSON")
+    parser.add_argument("--ref-cache-refresh", action="store_true", help="discard prior ref-cache entries and keep only updates")
     parser.add_argument("--id", help="select a single requirement after validating all catalogs")
     parser.add_argument("--results", type=Path, action="append", default=[], help="conformance.rs JSON report(s)")
     args = parser.parse_args()
+
+    if args.export_timings:
+        export_timings(args.results, args.export_timings, args.prev_timings)
+        return
+    if args.merge_ref_cache:
+        merge_ref_cache(args.ref_cache_input, args.merge_ref_cache, args.ref_cache_refresh)
+        return
 
     catalogs = discover_catalogs()
     ids = set()

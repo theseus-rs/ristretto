@@ -107,3 +107,39 @@ java = "$jdk11_plus"
 timeout_secs = 240
 evidence = ["Test.java#main"]
 expect = "Boot-layer ModuleReference reports jrt:/<module> location and opens a working ModuleReader supporting find, open, read, and list consistently with ModuleFinder.ofSystem."
+
+[[case]]
+id = "API.MODULES.JPMS_AUTOMATIC_MODULES"
+spec = ["jpms", "layer"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "System modules report non-automatic descriptors while ModuleDescriptor.newAutomaticModule and newOpenModule follow JPMS naming rules."
+
+[[case]]
+id = "API.MODULES.JPMS_CYCLIC_DETECTION"
+spec = ["jpms", "layer"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "The live boot ModuleLayer requires graph is acyclic, self-readable, and satisfies implicit java.base readability."
+
+[[case]]
+id = "API.MODULES.JPMS_PATCH_MODULE"
+spec = ["jpms", "layer"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "java.base package ownership, Module.addExports/addOpens/addReads access denials from unnamed modules, and annotations match reference."
+
+[[case]]
+id = "API.MODULES.JPMS_RESOURCES"
+spec = ["jpms", "layer"]
+java = "$jdk25"
+cache_reference = false
+evidence = ["Test.java#main"]
+expect = "Module path properties, class/module resource lookups, primitive module identity, and ModuleReference locations match reference."
+
+[[case]]
+id = "API.MODULES.JPMS_SPLIT_PACKAGES"
+spec = ["jpms", "layer"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "The boot ModuleLayer contains zero split packages and Configuration.resolve rejects overlapping packages."

@@ -12,6 +12,9 @@
 )]
 
 #[cfg(not(target_family = "wasm"))]
+#[path = "conformance_support/cache.rs"]
+mod cache;
+#[cfg(not(target_family = "wasm"))]
 mod common;
 #[cfg(not(target_family = "wasm"))]
 #[path = "conformance_support/display.rs"]
@@ -35,7 +38,7 @@ use ristretto_gc::GarbageCollector;
 use ristretto_vm::Error::InternalError;
 use ristretto_vm::{
     AssertionConfiguration, ClassPath, ConfigurationBuilder, JavaAgent, MainModule, ModuleExport,
-    ModuleOpens, ModuleRead, Result, VM, VerifyMode,
+    ModuleOpens, ModuleRead, Result, ShareMode, VM, VerifyMode,
 };
 #[cfg(not(target_family = "wasm"))]
 use serde::{Deserialize, Serialize};
@@ -138,6 +141,8 @@ struct ConformanceCase {
     java_version: String,
     java_release: Option<String>,
     java_home: PathBuf,
+    cds_archive: Option<PathBuf>,
+    cache_reference: Option<bool>,
     javac_args: Vec<String>,
     jvm_args: Vec<String>,
     main_module: Option<String>,
@@ -216,7 +221,9 @@ struct IsolatedRequest {
     module_path: Option<PathBuf>,
     main_module: Option<String>,
     source_dir: PathBuf,
+    java_home: PathBuf,
     java_version: String,
+    cds_archive: Option<PathBuf>,
     jvm_args: Vec<String>,
     system_properties: Vec<(String, String)>,
     arguments: Vec<String>,
@@ -433,13 +440,32 @@ struct HarnessConfig {
     javac_mode: CompilerMode,
     ristretto_javac_bin: Option<PathBuf>,
     shard: Option<(usize, usize)>,
+    weights_path: Option<PathBuf>,
+    cds_dir: PathBuf,
+    ref_cache_dir: Option<PathBuf>,
+    ref_cache_updates: Option<PathBuf>,
+    ref_cache_refresh: bool,
     report_path: PathBuf,
     num_threads: usize,
     timeout_scale: u64,
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+struct ReferenceContext<'a> {
+    workspace_dir: &'a Path,
+    cache: cache::ReferenceCache,
+    jdk_identities: HashMap<String, String>,
+    global_support_hash: String,
+    suite_support_hashes: HashMap<String, String>,
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl HarnessConfig {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parses all conformance harness environment variables in one place"
+    )]
     fn from_env(workspace_dir: &Path) -> Result<Self> {
         let pattern = std::env::var("CONFORMANCE_FILTER")
             .or_else(|_| std::env::var("TEST_FILTER"))
@@ -507,6 +533,54 @@ impl HarnessConfig {
             |p| workspace_dir.join(PathBuf::from(p)),
         );
 
+        let weights_path = std::env::var_os("CONFORMANCE_WEIGHTS")
+            .filter(|v| !v.is_empty())
+            .map(|p| workspace_dir.join(PathBuf::from(p)))
+            .or_else(|| {
+                let default = workspace_dir.join("target/conformance/timings.json");
+                default.exists().then_some(default)
+            });
+
+        let cds_dir = std::env::var_os("CONFORMANCE_CDS_DIR")
+            .filter(|v| !v.is_empty())
+            .map_or_else(
+                || {
+                    workspace_dir
+                        .join("target/conformance")
+                        .join(format!(
+                            "{}-{}",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ))
+                        .join("cds")
+                },
+                |p| workspace_dir.join(PathBuf::from(p)),
+            );
+
+        let ref_cache_dir = match std::env::var("CONFORMANCE_REF_CACHE_DIR") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "0" | "off" | "none" | "false" | "disabled"
+                    )
+                {
+                    None
+                } else {
+                    Some(workspace_dir.join(PathBuf::from(trimmed)))
+                }
+            }
+            Err(_) => Some(workspace_dir.join("target/conformance/ref-cache")),
+        };
+
+        let ref_cache_updates = std::env::var_os("CONFORMANCE_REF_CACHE_UPDATES")
+            .filter(|v| !v.is_empty())
+            .map(|p| workspace_dir.join(PathBuf::from(p)));
+
+        let ref_cache_refresh = std::env::var("CONFORMANCE_REF_CACHE_REFRESH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+
         let available_threads = std::thread::available_parallelism().map_or(1, NonZero::get);
         let default_threads = if cfg!(target_os = "windows") {
             1
@@ -533,6 +607,11 @@ impl HarnessConfig {
             javac_mode,
             ristretto_javac_bin,
             shard,
+            weights_path,
+            cds_dir,
+            ref_cache_dir,
+            ref_cache_updates,
+            ref_cache_refresh,
             report_path,
             num_threads,
             timeout_scale,
@@ -606,12 +685,17 @@ fn conformance_tests() -> Result<()> {
 
     initialize_tracing();
 
-    let (all_cases, java_homes) = load_conformance_cases(workspace_dir, &config)?;
+    let (mut all_cases, java_homes) = load_conformance_cases(workspace_dir, &config)?;
     info!(
         "Loaded {} conformance case/JDK runs across {} JDK(s)",
         all_cases.len(),
         java_homes.len()
     );
+
+    let cds_archives = prepare_cds_archives(&config.cds_dir, &java_homes);
+    for case in &mut all_cases {
+        case.cds_archive = cds_archives.get(&case.java_version).cloned();
+    }
 
     let output_root = workspace_dir
         .join("target")
@@ -635,6 +719,8 @@ fn conformance_tests() -> Result<()> {
 
     let ristretto_compile_errors =
         compile_self_hosting_artifacts(workspace_dir, &config, &java_homes, &all_cases)?;
+
+    let ref_ctx = build_reference_context(workspace_dir, &config, &java_homes, &all_cases);
 
     let passed = AtomicUsize::new(0);
     let xfailed = AtomicUsize::new(0);
@@ -662,6 +748,7 @@ fn conformance_tests() -> Result<()> {
                 &config.engines,
                 config.javac_mode,
                 compile_error,
+                &ref_ctx,
                 &passed,
                 &xfailed,
                 &skipped,
@@ -670,6 +757,8 @@ fn conformance_tests() -> Result<()> {
             );
         });
     });
+
+    ref_ctx.cache.flush();
 
     let mut all_records = std::mem::take(&mut *records.lock().expect("records lock"));
     all_records.sort_by(|a, b| {
@@ -688,24 +777,31 @@ fn conformance_tests() -> Result<()> {
     info!(
         "Conformance summary: {passed_count} passed, {xfail_count} xfailed, {skip_count} skipped, {fail_count} failed/xpassed"
     );
-    if fail_count > 0 {
-        error!("=== Conformance failures / unexpected passes ===");
-        for (i, rec) in failed_records.iter().enumerate() {
-            error!(
-                "[{}/{}] ({:?}, {}) {}@java{}: {}",
-                i + 1,
-                fail_count,
-                rec.outcome,
-                rec.engine,
-                rec.id,
-                rec.java,
-                rec.diagnostic.as_deref().unwrap_or("(no diagnostic)")
-            );
-        }
-        error!("=== End of conformance failures ({fail_count} total) ===");
-    }
+    log_conformance_failures(&failed_records);
     assert_eq!(fail_count, 0, "{fail_count} conformance check(s) failed");
     Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn log_conformance_failures(failed_records: &[ResultRecord]) {
+    let fail_count = failed_records.len();
+    if fail_count == 0 {
+        return;
+    }
+    error!("=== Conformance failures / unexpected passes ===");
+    for (i, rec) in failed_records.iter().enumerate() {
+        error!(
+            "[{}/{}] ({:?}, {}) {}@java{}: {}",
+            i + 1,
+            fail_count,
+            rec.outcome,
+            rec.engine,
+            rec.id,
+            rec.java,
+            rec.diagnostic.as_deref().unwrap_or("(no diagnostic)")
+        );
+    }
+    error!("=== End of conformance failures ({fail_count} total) ===");
 }
 
 /// Isolated worker process invoked by `conformance_tests` when a case sets `isolated = true`.
@@ -732,11 +828,16 @@ fn conformance_isolated_worker() {
         let stdout = fs::File::create(stdout_path).expect("open isolated Java stdout");
         let mut builder = ConfigurationBuilder::new()
             .class_path(class_path)
-            .java_version(&request.java_version)
+            .java_home(request.java_home.clone())
             .garbage_collector(gc)
             .add_system_property("user.dir", user_dir)
             .stdout(Arc::new(sync::Mutex::new(stdout)))
             .interpreted(request.interpreted);
+        if let Some(cds_archive) = &request.cds_archive {
+            builder = builder
+                .class_data_archive(cds_archive.clone())
+                .share_mode(ShareMode::Auto);
+        }
         if let Some(module_path) = &request.module_path {
             builder = builder.add_module_path(module_path);
         }
@@ -777,6 +878,7 @@ fn conformance_isolated_worker() {
             }
         }
     });
+    runtime.shutdown_timeout(Duration::from_secs(5));
     if code != 0 {
         #[expect(
             clippy::exit,
@@ -939,6 +1041,7 @@ struct RawCaseSpec {
     source_dir: PathBuf,
     java_version: String,
     java_release: Option<String>,
+    cache_reference: Option<bool>,
     javac_args: Vec<String>,
     jvm_args: Vec<String>,
     main_module: Option<String>,
@@ -1138,6 +1241,7 @@ fn parse_single_case(
         .get("match_engine")
         .and_then(toml::Value::as_bool)
         .unwrap_or(false);
+    let cache_reference = case.get("cache_reference").and_then(toml::Value::as_bool);
     let string_array = |key: &str| -> Vec<String> {
         case.get(key)
             .and_then(toml::Value::as_array)
@@ -1199,6 +1303,7 @@ fn parse_single_case(
             source_dir: source_dir.clone(),
             java_version,
             java_release: java_release.clone(),
+            cache_reference,
             javac_args: javac_args.clone(),
             jvm_args: jvm_args.clone(),
             main_module: main_module.clone(),
@@ -1230,6 +1335,10 @@ fn parse_single_case(
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "catalog discovery, timing-weighted LPT sharding, and case construction"
+)]
 fn load_conformance_cases(
     workspace_dir: &Path,
     config: &HarnessConfig,
@@ -1266,14 +1375,39 @@ fn load_conformance_cases(
         parse_catalog_cases(&catalog_path, &tests_root, config, &mut raw_cases)?;
     }
 
+    let timing_weights = config
+        .weights_path
+        .as_deref()
+        .map_or_default(cache::load_timing_weights);
+    if !timing_weights.is_empty() {
+        info!(
+            "Loaded {} historical timing weights for duration-balanced sharding",
+            timing_weights.len()
+        );
+    }
+
+    let weights: Vec<u64> = raw_cases
+        .iter()
+        .map(|item| {
+            timing_weights
+                .get(&(item.id.clone(), item.java_version.clone()))
+                .copied()
+                .unwrap_or_else(|| estimated_case_weight_ms(item))
+        })
+        .collect();
+
+    let selected_indices: Vec<usize> = match config.shard {
+        Some((shard_idx, shard_total)) => cache::select_lpt_shard(&weights, shard_idx, shard_total),
+        None => (0..raw_cases.len()).collect(),
+    };
+
+    let mut raw_slots: Vec<Option<RawCaseSpec>> = raw_cases.into_iter().map(Some).collect();
     let mut java_homes: HashMap<String, PathBuf> = HashMap::new();
-    let mut selected = Vec::new();
-    for (idx, item) in raw_cases.into_iter().enumerate() {
-        if let Some((shard_idx, shard_total)) = config.shard
-            && (idx % shard_total) + 1 != shard_idx
-        {
+    let mut selected = Vec::with_capacity(selected_indices.len());
+    for idx in selected_indices {
+        let Some(item) = raw_slots.get_mut(idx).and_then(Option::take) else {
             continue;
-        }
+        };
         let java_home = if let Some(home) = java_homes.get(&item.java_version) {
             home.clone()
         } else {
@@ -1307,6 +1441,8 @@ fn load_conformance_cases(
             java_version: item.java_version,
             java_release: item.java_release,
             java_home,
+            cds_archive: None,
+            cache_reference: item.cache_reference,
             javac_args: item.javac_args,
             jvm_args: item.jvm_args,
             main_module: item.main_module,
@@ -1394,6 +1530,143 @@ fn parse_pipeline_steps(case: &toml::Value, id: &str) -> Result<Vec<tools::Pipel
         });
     }
     Ok(steps)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn estimated_case_weight_ms(item: &RawCaseSpec) -> u64 {
+    let base: u64 = if item.isolated {
+        4_000
+    } else if item.tool.is_some() {
+        1_500
+    } else if item.contended {
+        1_200
+    } else {
+        400
+    };
+    let sets = u64::try_from(item.argument_sets.len().max(1)).unwrap_or(1);
+    base.saturating_mul(sets)
+}
+
+/// Ensures a valid CDS archive (`.rcds`) exists for each modular JDK in `java_homes` and
+/// pre-warms `IMAGE_CACHE` + boot JPMS resolution once up front before parallel execution.
+#[cfg(not(target_family = "wasm"))]
+fn prepare_cds_archives(
+    cds_dir: &Path,
+    java_homes: &HashMap<String, PathBuf>,
+) -> HashMap<String, PathBuf> {
+    let mut archives = HashMap::new();
+    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+    else {
+        return archives;
+    };
+    let mut versions: Vec<(&String, &PathBuf)> = java_homes.iter().collect();
+    versions.sort_by(|a, b| a.0.cmp(b.0));
+
+    for (version, java_home) in versions {
+        let jimage_path = java_home.join("lib").join("modules");
+        if !jimage_path.is_file() {
+            continue;
+        }
+        let archive_path = cds_dir.join(format!("java{version}.rcds"));
+        let ready = runtime.block_on(async {
+            if archive_path.is_file() {
+                let gc = build_conformance_gc(&[]);
+                if let Ok(cfg) = ConfigurationBuilder::new()
+                    .java_home(java_home.clone())
+                    .class_data_archive(archive_path.clone())
+                    .share_mode(ShareMode::On)
+                    .interpreted(true)
+                    .garbage_collector(gc)
+                    .build()
+                    && VM::new(cfg).await.is_ok()
+                {
+                    info!(
+                        "Preloaded CDS archive for Java {version} from {}",
+                        archive_path.display()
+                    );
+                    return true;
+                }
+                warn!(
+                    "Cached CDS archive for Java {version} is stale/invalid; regenerating {}",
+                    archive_path.display()
+                );
+            }
+            let tmp_path = cds_dir.join(format!("java{version}.{}.tmp.rcds", std::process::id()));
+            let gc = build_conformance_gc(&[]);
+            let Ok(cfg) = ConfigurationBuilder::new()
+                .java_home(java_home.clone())
+                .class_data_archive(tmp_path.clone())
+                .share_mode(ShareMode::Dump)
+                .interpreted(true)
+                .garbage_collector(gc)
+                .build()
+            else {
+                return false;
+            };
+            match VM::new(cfg).await {
+                Ok(vm) => {
+                    drop(vm);
+                    if fs::rename(&tmp_path, &archive_path).is_err() && !archive_path.is_file() {
+                        let _ = fs::remove_file(&tmp_path);
+                        return false;
+                    }
+                    let _ = fs::remove_file(&tmp_path);
+                    info!(
+                        "Dumped CDS archive for Java {version} to {}",
+                        archive_path.display()
+                    );
+                    true
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    warn!("Failed to dump CDS archive for Java {version}: {error}");
+                    false
+                }
+            }
+        });
+        if ready {
+            archives.insert(version.clone(), archive_path);
+        }
+    }
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    archives
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn build_reference_context<'a>(
+    workspace_dir: &'a Path,
+    config: &HarnessConfig,
+    java_homes: &HashMap<String, PathBuf>,
+    cases: &[ConformanceCase],
+) -> ReferenceContext<'a> {
+    let ref_cache = cache::ReferenceCache::load(
+        config.ref_cache_dir.clone(),
+        config.ref_cache_updates.clone(),
+        config.ref_cache_refresh,
+    );
+    let jdk_identities: HashMap<String, String> = java_homes
+        .iter()
+        .map(|(ver, home)| (ver.clone(), cache::read_jdk_identity(home, ver)))
+        .collect();
+    let tests_root = workspace_dir.join("tests/conformance");
+    let global_support_hash = cache::hash_directory(&tests_root.join("support"));
+    let mut suite_support_hashes = HashMap::new();
+    for case in cases {
+        if case.suite_support_dir.is_some() && !suite_support_hashes.contains_key(&case.suite) {
+            let hash = cache::hash_directory(&tests_root.join(&case.suite).join("_support"));
+            suite_support_hashes.insert(case.suite.clone(), hash);
+        }
+    }
+    ReferenceContext {
+        workspace_dir,
+        cache: ref_cache,
+        jdk_identities,
+        global_support_hash,
+        suite_support_hashes,
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1886,6 +2159,7 @@ fn run_conformance_case(
     engines: &[Engine],
     javac_mode: CompilerMode,
     compile_error: Option<&str>,
+    ref_ctx: &ReferenceContext<'_>,
     passed: &AtomicUsize,
     xfailed: &AtomicUsize,
     skipped: &AtomicUsize,
@@ -1988,7 +2262,7 @@ fn run_conformance_case(
     let shared_reference = if case.oracle == OracleMode::Spec || case.match_engine {
         Ok(None)
     } else {
-        obtain_reference(case, None, true).map(Some)
+        obtain_reference(case, None, true, Some(ref_ctx)).map(Some)
     };
 
     let shared_reference = match shared_reference {
@@ -2046,7 +2320,7 @@ fn run_conformance_case(
     for &engine in &vm_engines {
         let start = Instant::now();
         let engine_reference = if case.match_engine && case.oracle != OracleMode::Spec {
-            match obtain_reference(case, Some(engine), true) {
+            match obtain_reference(case, Some(engine), true, None) {
                 Ok(r) => Some(r),
                 Err(err) => {
                     let msg = format!(
@@ -2112,7 +2386,7 @@ fn verify_ristretto_classes_on_openjdk(
     engine: Option<Engine>,
     reference: Option<&ReferenceOutcome>,
 ) -> std::result::Result<(), String> {
-    let actual = obtain_reference(case, engine, false)
+    let actual = obtain_reference(case, engine, false, None)
         .map_err(|err| format!("[ristretto_javac -> OpenJDK execution failed] {err:?}"))?;
     match case.oracle {
         OracleMode::Spec => {}
@@ -2299,17 +2573,61 @@ fn expand_case_system_properties(case: &ConformanceCase) -> Vec<(String, String)
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn obtain_reference(
+fn reference_cache_key_for_case(
+    case: &ConformanceCase,
+    ref_ctx: &ReferenceContext<'_>,
+) -> Option<String> {
+    if !ref_ctx.cache.is_enabled()
+        || case.cache_reference == Some(false)
+        || case.isolated
+        || case.headful
+        || !case.native_libs.is_empty()
+        || case.tool.is_some()
+        || !cache::is_source_dir_deterministic(&case.source_dir)
+    {
+        return None;
+    }
+    let oracle_str = match case.oracle {
+        OracleMode::Differential => "differential",
+        OracleMode::Spec => "spec",
+        OracleMode::ExitCode => "exit_code",
+    };
+    let jdk_identity = ref_ctx
+        .jdk_identities
+        .get(&case.java_version)
+        .map_or(case.java_version.as_str(), String::as_str);
+    let suite_support_hash = ref_ctx
+        .suite_support_hashes
+        .get(&case.suite)
+        .map_or("", String::as_str);
+    Some(cache::compute_reference_cache_key(
+        jdk_identity,
+        &cache::FixtureHashInput {
+            id: &case.id,
+            suite: &case.suite,
+            java_version: &case.java_version,
+            java_release: case.java_release.as_deref(),
+            oracle: oracle_str,
+            main_module: case.main_module.as_deref(),
+            javac_args: &case.javac_args,
+            jvm_args: &case.jvm_args,
+            system_properties: &case.system_properties,
+            argument_sets: &case.argument_sets,
+            stdin: case.stdin.as_deref(),
+            source_dir: &case.source_dir,
+            global_support_hash: &ref_ctx.global_support_hash,
+            suite_support_hash,
+        },
+    ))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn build_reference_java_args(
     case: &ConformanceCase,
     engine: Option<Engine>,
     use_ref_dirs: bool,
-) -> Result<ReferenceOutcome> {
-    let start = Instant::now();
-    let class_dir = if use_ref_dirs {
-        &case.ref_class_dir
-    } else {
-        &case.class_dir
-    };
+    class_dir: &Path,
+) -> Result<Vec<String>> {
     let cps = case_classpaths_for(case, use_ref_dirs);
     let cp_str = std::env::join_paths(&cps).map_err(|e| InternalError(e.to_string()))?;
     let mut base_args = vec![
@@ -2342,6 +2660,51 @@ fn obtain_reference(
         base_args.push(cp_str.to_string_lossy().into_owned());
         base_args.push(TEST_CLASS_NAME.to_string());
     }
+    Ok(base_args)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn obtain_reference(
+    case: &ConformanceCase,
+    engine: Option<Engine>,
+    use_ref_dirs: bool,
+    ref_ctx: Option<&ReferenceContext<'_>>,
+) -> Result<ReferenceOutcome> {
+    let start = Instant::now();
+    let cache_key = if use_ref_dirs && engine.is_none() {
+        ref_ctx.and_then(|ctx| {
+            let key = reference_cache_key_for_case(case, ctx);
+            if key.is_none() && ctx.cache.is_enabled() {
+                ctx.cache.record_bypass();
+            }
+            key
+        })
+    } else {
+        None
+    };
+    if let (Some(ctx), Some(key)) = (ref_ctx, &cache_key)
+        && let Some(cached_runs) = ctx.cache.get(key)
+    {
+        let runs = cached_runs
+            .into_iter()
+            .map(|r| ReferenceRun {
+                exit_code: r.exit_code,
+                stdout: r.stdout,
+                stderr: r.stderr,
+            })
+            .collect();
+        return Ok(ReferenceOutcome {
+            duration: start.elapsed(),
+            runs,
+        });
+    }
+
+    let class_dir = if use_ref_dirs {
+        &case.ref_class_dir
+    } else {
+        &case.class_dir
+    };
+    let base_args = build_reference_java_args(case, engine, use_ref_dirs, class_dir)?;
 
     let mut runs = Vec::with_capacity(case.argument_sets.len());
     for main_args in &case.argument_sets {
@@ -2368,6 +2731,29 @@ fn obtain_reference(
             stderr: output.stderr,
         });
     }
+
+    if let (Some(ref_ctx), Some(key)) = (ref_ctx, cache_key) {
+        let cacheable: Vec<cache::CachedReferenceRun> = runs
+            .iter()
+            .map(|r| cache::CachedReferenceRun {
+                exit_code: r.exit_code,
+                stdout: r.stdout.clone(),
+                stderr: r.stderr.clone(),
+            })
+            .collect();
+        let machine_paths = [
+            ref_ctx.workspace_dir,
+            case.source_dir.as_path(),
+            class_dir.as_path(),
+            case.java_home.as_path(),
+        ];
+        if cache::output_contains_machine_path(&cacheable, &machine_paths) {
+            ref_ctx.cache.record_bypass();
+        } else {
+            ref_ctx.cache.insert(key, cacheable);
+        }
+    }
+
     Ok(ReferenceOutcome {
         duration: start.elapsed(),
         runs,
@@ -2467,7 +2853,9 @@ fn run_isolated(
                 .map(|_| case.class_dir.join("modules")),
             main_module: case.main_module.clone(),
             source_dir: case.source_dir.clone(),
+            java_home: case.java_home.clone(),
             java_version: case.java_version.clone(),
+            cds_archive: case.cds_archive.clone(),
             jvm_args: expand_case_jvm_args(case),
             system_properties: expand_case_system_properties(case),
             arguments: args.clone(),
@@ -2555,7 +2943,9 @@ fn isolated_java_output_survives_nonzero_exit_and_libtest_progress() -> Result<(
         module_path: None,
         main_module: None,
         source_dir: dir.path().to_path_buf(),
+        java_home: jdk,
         java_version: version.into(),
+        cds_archive: None,
         jvm_args: vec![],
         system_properties: vec![],
         arguments: vec![message.into()],
@@ -2576,18 +2966,24 @@ fn run_in_process(
     engine: Engine,
     worker_threads: usize,
 ) -> std::result::Result<Vec<ReferenceRun>, String> {
+    let display_name = case.display_name();
     let case = case.clone();
     let timeout = case.timeout;
-    let join_res = std::thread::Builder::new()
+    let arg_count = u32::try_from(case.argument_sets.len().max(1)).unwrap_or(u32::MAX);
+    let outer_timeout = timeout
+        .saturating_mul(arg_count)
+        .saturating_add(Duration::from_secs(30));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
         .stack_size(TEST_THREAD_STACK_SIZE)
         .spawn(move || {
-            std::panic::catch_unwind(|| {
+            let outcome = std::panic::catch_unwind(|| {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(worker_threads)
                     .enable_all()
                     .build()
                     .map_err(|e| e.to_string())?;
-                runtime.block_on(async {
+                let result = runtime.block_on(async {
                     let mut runs = Vec::with_capacity(case.argument_sets.len());
                     for args in &case.argument_sets {
                         let stdout = Arc::new(sync::Mutex::new(Vec::new()));
@@ -2611,16 +3007,36 @@ fn run_in_process(
                         }
                     }
                     Ok(runs)
-                })
-            })
+                });
+                // Bound runtime shutdown so daemon threads blocked in `spawn_blocking`
+                // cannot stall `Runtime::drop` indefinitely after main returns or times out.
+                runtime.shutdown_timeout(Duration::from_secs(5));
+                result
+            });
+            let _ = tx.send(outcome);
         })
-        .expect("spawn conformance thread")
-        .join()
-        .expect("conformance thread panicked");
+        .expect("spawn conformance thread");
 
-    match join_res {
-        Ok(res) => res,
-        Err(panic_payload) => Err(format!("panic: {panic_payload:?}")),
+    match rx.recv_timeout(outer_timeout) {
+        Ok(join_res) => {
+            let _ = handle.join();
+            match join_res {
+                Ok(res) => res,
+                Err(panic_payload) => Err(format!("panic: {panic_payload:?}")),
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "Test thread timed out after {}s ({display_name}, {})",
+            outer_timeout.as_secs(),
+            engine.as_str()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match handle.join() {
+            Ok(()) => Err(format!(
+                "Test thread exited without reporting a result ({display_name}, {})",
+                engine.as_str()
+            )),
+            Err(panic_payload) => Err(format!("panic: {panic_payload:?}")),
+        },
     }
 }
 
@@ -2642,12 +3058,17 @@ async fn run_vm_invocation(
 
     let mut builder = ConfigurationBuilder::new()
         .class_path(class_path)
-        .java_version(&case.java_version)
+        .java_home(case.java_home.clone())
         .stdout(stdout.clone())
         .stderr(stderr.clone())
         .garbage_collector(gc)
         .add_system_property("user.dir", user_dir)
         .interpreted(interpreted);
+    if let Some(cds_archive) = &case.cds_archive {
+        builder = builder
+            .class_data_archive(cds_archive.clone())
+            .share_mode(ShareMode::Auto);
+    }
     builder = if let Some(data) = &case.stdin {
         builder.stdin(Arc::new(sync::Mutex::new(std::io::Cursor::new(
             data.as_bytes().to_vec(),
@@ -2662,7 +3083,6 @@ async fn run_vm_invocation(
     } else {
         builder = builder.main_class(TEST_CLASS_NAME);
     }
-    let expanded_jvm_args = expand_case_jvm_args(case);
     let expanded_props = expand_case_system_properties(case);
     builder = apply_jvm_args(builder, &expanded_jvm_args, &expanded_props);
     if !interpreted {

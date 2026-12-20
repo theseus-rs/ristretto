@@ -31,10 +31,19 @@ concurrency:
 
 jobs:
   miri:
-    name: Miri (strict provenance)
+    name: Miri (${{ matrix.group }})
     runs-on: ubuntu-latest
-    # Strict provenance alone can take over 30 minutes before the compatibility tests.
-    timeout-minutes: 45
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: lib
+            mode: lib
+          - group: integration-core
+            mode: integration-core
+          - group: integration-ownership
+            mode: integration-ownership
     env:
       CARGO_TERM_COLOR: always
     steps:
@@ -47,27 +56,33 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          key: gc-miri
+          key: gc-miri-${{ matrix.group }}
           shared-key: gc-miri
 
-      - name: Run Miri strict-provenance unit and integration tests
+      - name: Run Miri strict-provenance unit tests
+        if: ${{ matrix.mode == 'lib' }}
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
         run: |
           cargo +nightly miri test -p ristretto_gc --lib -- \
             --skip type_table_registers_past_legacy_65k_cap
-          cargo +nightly miri test -p ristretto_gc \
-            --test old_gen_recycling \
-            --test weak_references \
-            --test immix_core \
-            --test clone_ownership \
-            --test drop_mechanism \
-            --test cycles
 
-      - name: Run Miri exposed-provenance compatibility tests
+      - name: Run Miri strict-provenance core integration tests
+        if: ${{ matrix.mode == 'integration-core' }}
         env:
-          MIRIFLAGS: "-Zmiri-permissive-provenance -Zmiri-disable-isolation"
-        run: cargo +nightly miri test -p ristretto_gc --test edge_identity
+          MIRIFLAGS: "-Zmiri-strict-provenance -Zmiri-disable-isolation"
+        run: |
+          cargo +nightly miri test -p ristretto_gc --test gc -- \
+            old_gen_recycling:: weak_references:: immix_core::
+
+      - name: Run Miri strict-provenance and exposed-provenance ownership tests
+        if: ${{ matrix.mode == 'integration-ownership' }}
+        run: |
+          MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation" \
+            cargo +nightly miri test -p ristretto_gc --test gc -- \
+              clone_ownership:: drop_mechanism:: cycles::
+          MIRIFLAGS="-Zmiri-permissive-provenance -Zmiri-disable-isolation" \
+            cargo +nightly miri test -p ristretto_gc --test gc -- edge_identity::
 
   loom:
     name: Loom (concurrency model checking)
@@ -96,7 +111,7 @@ jobs:
   tsan:
     name: TSan (Unix mmap arena)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
@@ -122,8 +137,5 @@ jobs:
             --target x86_64-unknown-linux-gnu \
             --profile release-tests \
             -p ristretto_gc \
-            --test concurrent \
-            --test immix_core \
-            --test old_gen_recycling \
-            --test generational \
-            --test memory_leak_regression
+            --test gc -- \
+            concurrent:: immix_core:: old_gen_recycling:: generational:: memory_leak_regression::

@@ -203,3 +203,31 @@ spec = ["mh", "mhs"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Lookup.unreflect, unreflectSpecial, unreflectConstructor, and revealDirect report accurate reference kinds (REF_invokeStatic, REF_invokeVirtual, REF_invokeSpecial, REF_invokeInterface, REF_newInvokeSpecial) and preserve non-virtual dispatch for private methods."
+
+[[case]]
+id = "API.INVOKE.INHERITED_VIRTUAL_LOOKUP"
+spec = ["mh", "mhs"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Lookup.findVirtual resolves inherited and overridden methods on subclasses as well as java.lang.reflect.Method.canAccess."
+
+[[case]]
+id = "API.INVOKE.PRIMITIVE_CONSTANTS"
+spec = ["mh", "mhs"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "MethodHandles.constant and invokeExact return exact int, long, float, double, boolean, and String constants."
+
+[[case]]
+id = "API.INVOKE.REPEATED_DISPATCH"
+spec = ["mh", "mhs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Repeated invocation of distinct handles sharing the same (I)I descriptor dispatches to each target without stale cache bleed."
+
+[[case]]
+id = "API.INVOKE.SPECULATIVE_RESOLVE"
+spec = ["mh", "mhs"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Failed speculative MethodHandles.Lookup member lookups do not poison subsequent resolution of inherited default interface methods."

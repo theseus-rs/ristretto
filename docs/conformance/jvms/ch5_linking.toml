@@ -643,3 +643,123 @@ spec = ["s5_4_6", "s5_4_2"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Method overriding preparation and virtual/interface dispatch selection impose loading constraints on parameter and return reference types across defining loaders, including inherited superclass implementations of superinterface methods."
+
+[[case]]
+id = "JVMS.CONSTANT_POOL_LOADER"
+spec = ["s5_3", "s5_4"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "jdk.internal.reflect.ConstantPool resolves classes, fields, methods, and constructors within the defining custom class loader."
+
+[[case]]
+id = "JVMS.GENERATED_NAME_LOOKUP"
+spec = ["s5_3_5"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Generated ordinary class names containing $$ and +0x remain discoverable via Class.forName and preserve shared UTF-8 literals."
+
+[[case]]
+id = "JVMS.HIDDEN_ARRAY_IDENTITY"
+spec = ["s5_3_3"]
+java = ["17", "25"]
+evidence = ["Test.java#main"]
+expect = "Array classes of hidden classes preserve identity regardless of whether single-dim or multi-dim Array.newInstance populates the cache first."
+
+[[case]]
+id = "JVMS.LOADER_METADATA"
+spec = ["s5_3"]
+java = ["17", "25"]
+release = "17"
+evidence = ["Test.java#main"]
+expect = "Nestmate, enclosing-class, declared-class, and record-component metadata resolve through the defining custom class loader."
+
+[[case]]
+id = "JVMS.ORDINARY_HEX_NAME"
+spec = ["s5_3_5"]
+java = ["17", "25"]
+evidence = ["Test.java#main"]
+expect = "Ordinary class names containing hex suffixes are not mistaken for hidden classes during lookup or array creation."
+
+[[case]]
+id = "JVMS.ARRAY_COMPONENT_FALLBACK"
+spec = ["s5_3_3"]
+java = ["17", "25"]
+evidence = ["Test.java#main"]
+expect = "anewarray for a custom-loader component delegates findClass for the element name rather than the array descriptor."
+
+[[case]]
+id = "JVMS.ARRAY_FOR_NAME_CACHE"
+spec = ["s5_3_3"]
+java = ["8", "17", "25"]
+evidence = ["Test.java#main"]
+expect = "Class.forName array resolution caches per initiating loader without cross-loader leakage and resolves primitive arrays directly."
+
+[[case]]
+id = "JVMS.BOOTSTRAP_LOADER_IDENTITY"
+spec = ["s5_4_3_6"]
+java = ["17", "25"]
+evidence = ["Test.java#main"]
+expect = "invokedynamic bootstrap method owners, Class, MethodType, and MethodHandle arguments preserve the caller's defining loader."
+
+[[case]]
+id = "JVMS.FOR_NAME_APPLICATION"
+spec = ["s5_3_1", "s5_3_2"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Class.forName resolves application classes via the caller loader while rejecting them under a null bootstrap loader."
+
+[[case]]
+id = "JVMS.FOR_NAME_LOADER_SCOPE"
+spec = ["s5_3_2", "s5_3_3"]
+java = ["17", "25"]
+evidence = ["Test.java#main"]
+expect = "Class.forName(name, initialize, loader) honors the explicit initiating loader for both ordinary and array types."
+
+[[case]]
+id = "JVMS.SIBLING_PARENT_DELEGATION"
+spec = ["s5_3_2"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Sibling custom class loaders override parent delegation consistently across static calls, array class literals, anewarray, and multianewarray."
+
+[[case]]
+id = "JVMS.METHOD_DISPATCH_EDGE_CASES"
+spec = ["s5_4_5", "s5_4_6"]
+java = ["11", "25"]
+evidence = ["Test.java#main"]
+expect = "Private/static shadow overrides, abstract override rejection, and invokeinterface access-before-abstract checks match JVMS selection rules."
+
+[[case]]
+id = "JVMS.INHERITED_BOOTSTRAP"
+spec = ["s5_4_3_6"]
+java = ["11", "25"]
+evidence = ["Test.java#main"]
+expect = "invokedynamic resolves inherited static bootstrap methods on subclasses and supports CallSite subclass hierarchies."
+
+[[case]]
+id = "JVMS.INTERFACE_PRIVATE_DISPATCH"
+spec = ["s5_4_6"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Default interface methods dispatch to private interface methods directly and via bound method references even when overridden publicly."
+
+[[case]]
+id = "JVMS.CLASSIC_INHERITED_MAIN"
+spec = ["s5_2", "s5_5"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Launcher invokes an inherited public static void main(String[]) with proper class initialization ordering and without instantiation."
+
+[[case]]
+id = "JVMS.LOADER_DISPATCH"
+spec = ["s5_3_2"]
+java = ["11", "25"]
+evidence = ["Test.java#main"]
+expect = "VM class loading callbacks dispatch to direct and inherited ClassLoader.loadClass overrides for Class.forName and ldc."
+
+[[case]]
+id = "JVMS.PROXY_BOOTSTRAP_LOADER"
+spec = ["s5_3_1"]
+java = ["8", "11", "17", "25"]
+evidence = ["Test.java#main"]
+expect = "Dynamic proxies defined with a null bootstrap loader and their array classes remain discoverable via Class.forName with null loader."

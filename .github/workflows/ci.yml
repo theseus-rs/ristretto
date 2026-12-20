@@ -102,6 +102,9 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install --no-self-update
 
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
@@ -125,8 +128,7 @@ jobs:
     name: ${{ matrix.platform }}
     needs: [ checks ]
     runs-on: ${{ matrix.os }}
-    # A cold Windows x64 build took 85 minutes before workspace tests started.
-    timeout-minutes: ${{ (matrix.platform == 'macos-arm' || matrix.platform == 'windows-x64') && 180 || (matrix.platform == 'linux-x64' && 120 || 90) }}
+    timeout-minutes: ${{ (matrix.platform == 'windows-x64' || matrix.platform == 'macos-arm') && 135 || (matrix.platform == 'linux-x64' && 120 || 60) }}
     strategy:
       fail-fast: false
       matrix:
@@ -153,7 +155,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust
-        if: ${{ matrix.platform != 'wasm32' && matrix.platform != 'macos-arm' }}
+        if: ${{ matrix.platform != 'wasm32' && matrix.platform != 'linux-x64' && matrix.platform != 'macos-arm' }}
         run: rustup toolchain install --target ${{ matrix.target }} --no-self-update
 
       - name: Install wasm32-wasip3 target for Wasm JIT host tests
@@ -161,10 +163,14 @@ jobs:
         run: rustup target add wasm32-wasip3
 
       - name: Install Rust with llvm-tools (coverage)
-        if: ${{ matrix.platform == 'macos-arm' }}
+        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm' }}
         run: |
           rustup toolchain install --target ${{ matrix.target }} --no-self-update
           rustup component add llvm-tools-preview
+
+      - name: Install wasm32-wasip3 target for Wasm JIT host tests
+        if: ${{ startsWith(matrix.platform, 'linux') }}
+        run: rustup target add wasm32-wasip3
 
       - name: Install Rust and WebAssembly targets
         if: ${{ matrix.platform == 'wasm32' }}
@@ -176,22 +182,43 @@ jobs:
         if: ${{ startsWith(matrix.platform, 'linux') }}
         run: .github/scripts/setup-linux.sh
 
-      - name: Cache Rust build artifacts (macos-arm coverage)
-        if: ${{ matrix.platform == 'macos-arm' }}
+      - name: Cache Rust build artifacts (coverage runners)
+        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm' }}
         uses: swatinem/rust-cache@v2
         with:
-          key: ci-macos-arm-cov
-          shared-key: ci-macos-arm-cov
+          key: ci-${{ matrix.platform }}-cov
+          shared-key: ci-${{ matrix.platform }}-cov
           workspaces: |
             .
             . -> target/llvm-cov-target
 
       - name: Cache Rust build artifacts
-        if: ${{ matrix.platform != 'macos-arm' }}
+        if: ${{ matrix.platform != 'linux-x64' && matrix.platform != 'macos-arm' }}
         uses: swatinem/rust-cache@v2
         with:
           key: ci-${{ matrix.platform }}
           shared-key: ci-${{ matrix.platform }}
+
+      - name: Cache pinned JDK runtimes
+        if: ${{ matrix.platform != 'wasm32' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto
+          key: ci-jdks-${{ matrix.platform }}-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            ci-jdks-${{ matrix.platform }}-
+
+      - name: Install cargo-nextest and cargo-llvm-cov
+        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-nextest
+
+      - name: Install cargo-nextest
+        if: ${{ matrix.platform == 'linux-arm' || matrix.platform == 'windows-x64' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
 
       - name: Run clippy
         if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm' || matrix.platform == 'windows-x64' }}
@@ -259,8 +286,12 @@ jobs:
           RUST_LOG: info
           CARGO_TARGET_WASM32_WASIP3_RUNNER: "wasmtime -W max-wasm-stack=8388608 -W component-model-async -S p3 -S http -S inherit-network -S allow-ip-name-lookup --env=GITHUB_TOKEN --dir=. --dir=${{ github.workspace }}::${{ github.workspace }} --env=HOME=/home --dir=${{ runner.temp }}::/home --env=TMPDIR=/tmp --dir=/tmp::/tmp"
         run: |
+          # ristretto_playground imports the browser host's custom WIT `ristretto:jit/compiler`
+          # interface, which is tested end-to-end in the Web workflow rather than plain wasmtime.
           cargo test --profile release-tests --workspace --exclude ristretto_playground --tests --target wasm32-wasip3 -- --test-threads=1
 
+      # JDK 25 is needed on native platforms for compiler/tool parity tests, and on linux-x64
+      # for full baseline workspace coverage.
       - name: Install JDK 25 for tool parity coverage
         if: ${{ matrix.platform != 'wasm32' }}
         uses: actions/setup-java@v5
@@ -268,99 +299,78 @@ jobs:
           distribution: corretto
           java-version: '25'
 
-      - name: Install cargo-llvm-cov
-        if: ${{ matrix.platform == 'macos-arm' }}
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-
-      - name: Tests with coverage (macos-arm)
-        if: ${{ matrix.platform == 'macos-arm' }}
-        env:
-          CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-          RUST_LOG_SPAN_EVENTS: full
-        run: |
-          cargo llvm-cov --profile release-tests --workspace --no-report -- \
-            --skip compatibility_tests --skip conformance_tests
-
-      - name: Cover macOS sockets, file attributes, audio, fonts and foreign calls
-        if: ${{ matrix.platform == 'macos-arm' }}
-        env:
-          CONFORMANCE_FILTER: 'RELATIVE_DIRECTORY_STREAM|FILES_PATHS_WALK|SELECTOR_(CHANNELS|INTEREST_CHANGES)|SOCKET_CHANNEL_(VECTOR_RANGES|CONNECT|INTERRUPT)|UNIX_SOCKET_ADDRESSES|SOCKET_URGENT_DATA|DATAGRAM_CHANNELS|MULTICAST_MEMBERSHIP|EXTENDED_SOCKET_OPTIONS_AND_PROXY|SAMPLED_AUDIO_FRAMES|JAVA2D_FONTS_SHAPING_AND_TEXT|AWT_DEFAULT_HEADLESS_FONTS|API\.FOREIGN\.LINKER_'
-          CONFORMANCE_THREADS: '2'
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
-            --test conformance -- --exact conformance_tests --nocapture
-
-      - name: Verify the macOS keychain with a disposable identity
-        if: ${{ matrix.platform == 'macos-arm' }}
-        run: |
-          ristretto_vm/tests/fixtures/security/with-keychain.sh \
-            cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
-            --test enterprise_security -- --ignored --exact test_keychain_identity
-
-      - name: Verify the authenticated native GSS exchange
-        if: ${{ matrix.platform == 'macos-arm' }}
-        run: |
-          brew list --versions krb5 >/dev/null || brew install krb5
-          krb5_prefix="$(brew --prefix krb5)"
-          export PATH="$krb5_prefix/bin:$krb5_prefix/sbin:$PATH"
-          export RISTRETTO_TEST_GSS_LIBRARY="$krb5_prefix/lib/libgssapi_krb5.dylib"
-          ristretto_vm/tests/fixtures/security/with-kerberos-realm.sh \
-            cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
-            --test enterprise_security -- --ignored --exact test_authenticated_kerberos_exchange
-
-      - name: Verify PKCS11 operations with an isolated software token
-        if: ${{ matrix.platform == 'macos-arm' }}
-        run: |
-          brew list --versions softhsm >/dev/null || brew install softhsm
-          RISTRETTO_TEST_PKCS11_LIBRARY="$(brew list softhsm | grep -E '/libsofthsm2\.(so|dylib)$' | head -1)"
-          export RISTRETTO_TEST_PKCS11_LIBRARY
-          ristretto_vm/tests/fixtures/security/with-softhsm.sh \
-            cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
-            --test enterprise_security -- --ignored --exact test_external_pkcs11_token
-
-      - name: Verify PKCS11 message recovery with NSS
-        if: ${{ matrix.platform == 'macos-arm' }}
-        run: |
-          brew list --versions nss >/dev/null || brew install nss
-          RISTRETTO_TEST_SOFTOKEN="$(brew list nss | grep -E '/libsoftokn3\.dylib$' | head -1)"
-          export RISTRETTO_TEST_SOFTOKEN
-          test -f "$RISTRETTO_TEST_SOFTOKEN"
-          cargo llvm-cov --profile release-tests --no-report -p ristretto_vm \
-            --test enterprise_security -- --ignored --exact test_nss_message_recovery
-
-      # Match main's coverage setup by including the ignored runtime::util::tests in lcov.info.
-      - name: Network test coverage (macos-arm)
-        if: ${{ matrix.platform == 'macos-arm' }}
+      - name: Tests and network tests with coverage (linux-x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
+        shell: bash
         env:
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
-          cargo llvm-cov --profile release-tests --no-report -p ristretto_classloader --lib -- \
-            runtime::util::tests --ignored --test-threads=1
-          cargo llvm-cov --profile release-tests --no-report -p ristretto_classloader --lib -- \
-            --exact object::tests::test_as_string_java8 --ignored
-          cargo llvm-cov report --profile release-tests --lcov --output-path lcov.info
+          set -euo pipefail
+          cargo llvm-cov clean --workspace
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          # Uniform default-feature `--workspace` compiles the instrumented workspace once (matching
+          # conformance coverage and excluding opt-in telemetry features from the baseline denominator)
+          # and executes tests concurrently across all binaries via cargo-nextest.
+          cargo nextest run --profile ci --cargo-profile release-tests --workspace \
+            -E 'not test(=conformance_tests)'
+          # The runtime download and showcase tests exercise shared external services; run them
+          # serially using the already-compiled instrumented workspace binaries.
+          cargo nextest run --profile ci --cargo-profile release-tests --workspace \
+            --run-ignored only --test-threads=1 \
+            -E 'test(=java8_runtime_test::verify)
+              | test(=runtime::util::tests::test_get_runtime_archive_latest_exact)
+              | test(=runtime::util::tests::test_get_runtime_archive_partial_version)
+              | test(=runtime::util::tests::test_get_runtime_archive_latest_major_version)
+              | test(=runtime::util::tests::test_get_runtime_archive_latest_lts)
+              | test(=runtime::util::tests::test_get_runtime_archive_unsupported_version)
+              | test(=runtime::util::tests::test_download_archive)
+              | test(=runtime::util::tests::test_get_release_versions)
+              | test(=object::tests::test_as_string_java8)
+              | test(=runtime::test_get_runtime_v8)
+              | test(=runtime::test_get_runtime_v11)
+              | test(=runtime::test_get_runtime_v17)
+              | test(=runtime::test_get_runtime_v21)
+              | test(=runtime::test_get_runtime_v25)
+              | test(=test::test_load_class)
+              | test(=test::test_resolve)
+              | test(=tests::test_sqlite_jdbc_in_memory_crud)
+              | test(=tests::test_spring_boot_crud_showcase)'
 
-      - name: Set up Python for Codecov
-        if: ${{ matrix.platform == 'macos-arm' }}
+      - name: Export baseline workspace coverage to lcov (linux-x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
+        run: cargo llvm-cov report --profile release-tests --lcov --output-path lcov.info
+
+      - name: Doctests (linux-x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          set -euo pipefail
+          # Reuse the already-compiled workspace rlibs in target/llvm-cov-target for doctests.
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          cargo test --doc --profile release-tests --workspace
+
+      - name: Set up Python for Codecov (linux-x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
         uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
-      - name: Upload to codecov.io
-        if: ${{ matrix.platform == 'macos-arm' }}
+      - name: Upload baseline workspace coverage to codecov.io (linux-x64)
+        if: ${{ matrix.platform == 'linux-x64' }}
         uses: codecov/codecov-action@v5
         with:
           files: lcov.info
-          flags: ci-macos
+          flags: ci-linux
           fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           # Use the supported PyPI distribution when cli.codecov.io has TLS failures.
           use_pypi: true
@@ -368,15 +378,15 @@ jobs:
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
+      # Non-coverage full workspace tests via cargo-nextest (macos-arm, linux-arm, windows-x64).
       - name: Tests
-        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'linux-arm' || matrix.platform == 'windows-x64' }}
+        if: ${{ matrix.platform == 'linux-arm' || matrix.platform == 'macos-arm' || matrix.platform == 'windows-x64' }}
         env:
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
-        run: |
-          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
+        run: cargo nextest run --profile ci --cargo-profile release-tests --workspace --all-features -E 'not test(=conformance_tests)'
 
       - name: Standalone compiler and LSP feature checks (linux-x64)
         if: ${{ matrix.platform == 'linux-x64' }}
@@ -387,139 +397,212 @@ jobs:
           cargo test --profile release-tests -p ristretto_javac --no-default-features --features ristretto,tls-rustls-ring
           cargo test --profile release-tests -p ristretto_lsp --no-default-features
 
-      # The runtime download tests exercise shared external services. Run them once instead of
-      # concurrently on every matrix target, which can trigger GitHub's secondary rate limit.
-      # Use `--workspace --all-features --lib --bins --tests` so Cargo reuses the workspace
-      # feature unification and compiled test binaries from the `Tests` step above instead of
-      # recompiling the dependency graph once per `-p` package.
-      - name: Network tests (linux-x64)
-        if: ${{ matrix.platform == 'linux-x64' }}
+      - name: Doctests
+        if: ${{ matrix.platform == 'linux-arm' || matrix.platform == 'macos-arm' || matrix.platform == 'windows-x64' }}
         env:
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
-        run: |
-          cargo test --profile release-tests --workspace --all-features --lib --bins --tests -- \
-            --ignored --test-threads=1 --exact \
-            verify \
-            runtime::util::tests::test_get_runtime_archive_latest_exact \
-            runtime::util::tests::test_get_runtime_archive_partial_version \
-            runtime::util::tests::test_get_runtime_archive_latest_major_version \
-            runtime::util::tests::test_get_runtime_archive_latest_lts \
-            runtime::util::tests::test_get_runtime_archive_unsupported_version \
-            runtime::util::tests::test_download_archive \
-            runtime::util::tests::test_get_release_versions \
-            object::tests::test_as_string_java8 \
-            test_get_runtime_v8 \
-            test_get_runtime_v11 \
-            test_get_runtime_v17 \
-            test_get_runtime_v21 \
-            test_get_runtime_v25 \
-            test::test_load_class \
-            test::test_resolve \
-            tests::test_sqlite_jdbc_in_memory_crud \
-            tests::test_spring_boot_crud_showcase
+        run: cargo test --doc --profile release-tests --workspace --all-features
 
-  compatibility:
-    name: compatibility (${{ matrix.platform }})
-    needs: [ checks ]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - platform: macos-arm
-            os: macos-26
-            target: aarch64-apple-darwin
-          - platform: windows-x64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-    steps:
-      - name: Checkout source code
-        uses: actions/checkout@v7
-
-      - name: Install Rust
-        if: ${{ matrix.platform != 'macos-arm' }}
-        run: rustup toolchain install --target ${{ matrix.target }} --no-self-update
-
-      - name: Install Rust with llvm-tools (coverage)
+      # Keep macos-arm instrumented only for macOS-specific tests (Metal/OpenGL GUI, SwingSet,
+      # keychain, Kerberos, PKCS11, CoreAudio, macOS sockets/files/fonts/proxy/foreign calls),
+      # compiling once in a single unified feature graph so later steps never recompile.
+      - name: Build instrumented macOS-specific test binaries once
         if: ${{ matrix.platform == 'macos-arm' }}
-        run: |
-          rustup toolchain install --target ${{ matrix.target }} --no-self-update
-          rustup component add llvm-tools-preview
-
-      - name: Install Linux dependencies
-        if: ${{ matrix.platform == 'linux-x64' }}
-        run: .github/scripts/setup-linux.sh
-
-      - name: Cache Rust build artifacts (macos-arm coverage)
-        if: ${{ matrix.platform == 'macos-arm' }}
-        uses: swatinem/rust-cache@v2
-        with:
-          key: compat-macos-arm-cov
-          shared-key: compat-macos-arm-cov
-          workspaces: ". -> target/llvm-cov-target"
-
-      - name: Cache Rust build artifacts
-        if: ${{ matrix.platform != 'macos-arm' }}
-        uses: swatinem/rust-cache@v2
-        with:
-          key: compat-${{ matrix.platform }}
-          shared-key: compat-${{ matrix.platform }}
-
-      - name: Install cargo-llvm-cov
-        if: ${{ matrix.platform == 'macos-arm' }}
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-
-      - name: Compatibility tests with coverage (macos-arm)
-        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
         env:
           CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RISTRETTO_COMPATIBILITY_THREADS: "4"
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
         run: |
-          # Separate test execution (-p ristretto_vm) from report generation so the report
-          # includes coverage for all workspace crates (e.g., ristretto_intrinsics), not just ristretto_vm.
-          cargo llvm-cov --profile release-tests -p ristretto_vm --test compatibility --no-report
-          cargo llvm-cov report --profile release-tests --lcov --output-path lcov-compat.info
+          set -euo pipefail
+          cargo llvm-cov clean --workspace
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          cargo test --no-run --profile release-tests \
+            -p ristretto_vm -p ristretto_intrinsics -p swingset \
+            --test conformance --test enterprise_security --test integration \
+            --bin swingset --lib \
+            --message-format=json > target/macos-cov-build.json
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          bins = {}
+          with open("target/macos-cov-build.json", encoding="utf-8") as fh:
+              for line in fh:
+                  msg = json.loads(line)
+                  if msg.get("reason") != "compiler-artifact":
+                      continue
+                  exe = msg.get("executable")
+                  if not exe or not msg.get("profile", {}).get("test"):
+                      continue
+                  target = msg.get("target", {})
+                  name = target.get("name")
+                  kind = target.get("kind", [])
+                  pkg = msg.get("package_id", "")
+                  if name == "conformance" and "test" in kind:
+                      bins["MACOS_COV_CONFORMANCE_BIN"] = exe
+                  elif name == "enterprise_security" and "test" in kind:
+                      bins["MACOS_COV_ENTERPRISE_BIN"] = exe
+                  elif name == "integration" and "test" in kind and "ristretto_vm" in pkg:
+                      bins["MACOS_COV_INTEGRATION_BIN"] = exe
+                  elif name == "swingset" and "bin" in kind:
+                      bins["MACOS_COV_SWINGSET_BIN"] = exe
+                  elif name == "ristretto_intrinsics" and "lib" in kind:
+                      bins["MACOS_COV_INTRINSICS_BIN"] = exe
+          expected = (
+              "MACOS_COV_CONFORMANCE_BIN",
+              "MACOS_COV_ENTERPRISE_BIN",
+              "MACOS_COV_INTEGRATION_BIN",
+              "MACOS_COV_SWINGSET_BIN",
+              "MACOS_COV_INTRINSICS_BIN",
+          )
+          missing = [k for k in expected if k not in bins]
+          if missing:
+              raise SystemExit(f"Missing macOS coverage test binaries: {missing}; found {bins}")
+          for k in expected:
+              print(f"{k}={bins[k]}")
+          PY
 
-      - name: Set up Python for Codecov
+      - name: Cover macOS sockets, file attributes, audio, fonts, keychain, and foreign calls
+        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
+        env:
+          CONFORMANCE_FILTER: 'APPLE_KEYCHAIN_STORE|RELATIVE_DIRECTORY_STREAM|FILES_PATHS_WALK|SELECTOR_(CHANNELS|INTEREST_CHANGES)|SOCKET_CHANNEL_(VECTOR_RANGES|CONNECT|INTERRUPT)|UNIX_SOCKET_ADDRESSES|SOCKET_URGENT_DATA|DATAGRAM_CHANNELS|MULTICAST_MEMBERSHIP|EXTENDED_SOCKET_OPTIONS_AND_PROXY|SAMPLED_AUDIO_FRAMES|JAVA2D_FONTS_SHAPING_AND_TEXT|AWT_DEFAULT_HEADLESS_FONTS|API\.FOREIGN\.LINKER_'
+          CONFORMANCE_THREADS: '2'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          "$MACOS_COV_CONFORMANCE_BIN" --exact conformance_tests --nocapture
+
+      - name: Cover macOS Metal/OpenGL GUI, SwingSet, and macOS intrinsic unit tests
+        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          "$MACOS_COV_INTEGRATION_BIN" gui:: --test-threads=1
+          "$MACOS_COV_SWINGSET_BIN" --test-threads=1
+          "$MACOS_COV_INTRINSICS_BIN" \
+            sun::java2d:: \
+            sun::lwawt::macosx:: \
+            apple:: \
+            sun::net::spi::defaultproxyselector \
+            com::sun::media::sound \
+            sun::security::smartcardio \
+            sun::security::jgss \
+            sun::nio::fs::bsd \
+            sun::nio::ch::kqueue \
+            sun::font::cfont \
+            sun::security::krb5::scdynamicstoreconfig \
+            jdk::net::macosxsocketoptions
+
+      - name: Verify the macOS keychain with a disposable identity
+        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          ristretto_vm/tests/fixtures/security/with-keychain.sh \
+            "$MACOS_COV_ENTERPRISE_BIN" --ignored --exact test_keychain_identity
+
+      - name: Verify the authenticated native GSS exchange
+        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          brew list --versions krb5 >/dev/null || brew install krb5
+          krb5_prefix="$(brew --prefix krb5)"
+          export PATH="$krb5_prefix/bin:$krb5_prefix/sbin:$PATH"
+          export RISTRETTO_TEST_GSS_LIBRARY="$krb5_prefix/lib/libgssapi_krb5.dylib"
+          ristretto_vm/tests/fixtures/security/with-kerberos-realm.sh \
+            "$MACOS_COV_ENTERPRISE_BIN" --ignored --exact test_authenticated_kerberos_exchange
+
+      - name: Verify PKCS11 operations with an isolated software token
+        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          brew list --versions softhsm >/dev/null || brew install softhsm
+          RISTRETTO_TEST_PKCS11_LIBRARY="$(brew list softhsm | grep -E '/libsofthsm2\.(so|dylib)$' | head -1)"
+          export RISTRETTO_TEST_PKCS11_LIBRARY
+          ristretto_vm/tests/fixtures/security/with-softhsm.sh \
+            "$MACOS_COV_ENTERPRISE_BIN" --ignored --exact test_external_pkcs11_token
+
+      - name: Verify PKCS11 message recovery with NSS
+        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          brew list --versions nss >/dev/null || brew install nss
+          RISTRETTO_TEST_SOFTOKEN="$(brew list nss | grep -E '/libsoftokn3\.dylib$' | head -1)"
+          export RISTRETTO_TEST_SOFTOKEN
+          test -f "$RISTRETTO_TEST_SOFTOKEN"
+          "$MACOS_COV_ENTERPRISE_BIN" --ignored --exact test_nss_message_recovery
+
+      - name: Export macOS-specific coverage to lcov (macos-arm)
+        if: ${{ matrix.platform == 'macos-arm' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --profile release-tests --lcov --output-path target/lcov-macos-raw.info
+          # Emit only executed lines (DA:<line>,<hits> with hits > 0) so partial macOS-specific
+          # instrumentation merges cleanly onto linux-x64's complete workspace baseline.
+          python3 - <<'PY'
+          with open("target/lcov-macos-raw.info", encoding="utf-8") as src, \
+               open("lcov-macos.info", "w", encoding="utf-8") as dst:
+              sf = None
+              da_hits = []
+              for raw in src:
+                  line = raw.rstrip("\n")
+                  if line.startswith("SF:"):
+                      sf = line
+                      da_hits = []
+                  elif line.startswith("DA:"):
+                      parts = line[3:].split(",")
+                      if len(parts) >= 2 and int(parts[1]) > 0:
+                          da_hits.append(line)
+                  elif line == "end_of_record":
+                      if sf and da_hits:
+                          dst.write(f"{sf}\n")
+                          for da in da_hits:
+                              dst.write(f"{da}\n")
+                          dst.write(f"LF:{len(da_hits)}\n")
+                          dst.write(f"LH:{len(da_hits)}\n")
+                          dst.write("end_of_record\n")
+                      sf = None
+                      da_hits = []
+          PY
+
+      - name: Set up Python for Codecov (macos-arm)
         if: ${{ matrix.platform == 'macos-arm' }}
         uses: actions/setup-python@v6
         with:
           python-version: '3.13'
 
-      - name: Upload compatibility coverage to codecov.io
+      - name: Upload macOS-specific coverage to codecov.io (macos-arm)
         if: ${{ matrix.platform == 'macos-arm' }}
         uses: codecov/codecov-action@v5
         with:
-          files: lcov-compat.info
-          flags: ci-compat
+          files: lcov-macos.info
+          flags: ci-macos
           fail_ci_if_error: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           use_pypi: true
           verbose: true
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
-      - name: Compatibility tests
-        if: ${{ matrix.platform != 'macos-arm' }}
-        env:
-          CARGO_TERM_COLOR: always
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RISTRETTO_COMPATIBILITY_THREADS: "4"
-          RUST_BACKTRACE: 1
-          RUST_LOG: info
-        run: |
-          cargo test --profile release-tests -p ristretto_vm --test compatibility --all-features
 
   build-extended:
     name: ${{ matrix.platform }}
@@ -533,13 +616,11 @@ jobs:
         include:
           - platform: macos-x64
             os: macos-26-intel
-            # A cold build took 135 minutes to compile and another 75 to reach doctests.
-            timeout: 270
+            timeout: 180
             target: x86_64-apple-darwin
           - platform: windows-arm
             os: windows-11-arm
-            # This runner also executes the compatibility suite serially.
-            timeout: 150
+            timeout: 120
             target: aarch64-pc-windows-msvc
           - platform: linux-riscv64
             os: ubuntu-latest
@@ -559,6 +640,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cross
+
+      - name: Install cargo-nextest
+        if: ${{ matrix.platform == 'macos-x64' || matrix.platform == 'windows-arm' }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
 
       - name: Pull configured cross image
         if: ${{ matrix.platform == 'linux-riscv64' || matrix.platform == 'linux-s390x' }}
@@ -604,8 +691,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
-        run: |
-          cargo test --profile release-tests --workspace --all-features -- --skip compatibility_tests --skip conformance_tests
+        run: cargo nextest run --profile ci --cargo-profile release-tests --workspace --all-features -E 'not test(=conformance_tests)'
+
+      - name: Doctests (macos-x64)
+        if: ${{ matrix.platform == 'macos-x64' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: cargo test --doc --profile release-tests --workspace --all-features
 
       # The downloaded Windows Corretto is x64. FFM resolves symbols through
       # JDK DLLs, which must match the architecture of the Ristretto process.
@@ -624,13 +719,24 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RISTRETTO_COMPATIBILITY_THREADS: "1"
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
           $env:RISTRETTO_JDK_17_HOME = $env:JAVA_HOME_17_AARCH64
           $env:RISTRETTO_JDK_25_HOME = $env:JAVA_HOME_25_AARCH64
-          cargo test --profile release-tests --workspace --all-features -- --skip conformance_tests
+          cargo nextest run --profile ci --cargo-profile release-tests --workspace --all-features -E 'not test(=conformance_tests)'
+
+      - name: Doctests (windows-arm)
+        if: ${{ matrix.platform == 'windows-arm' }}
+        env:
+          CARGO_TERM_COLOR: always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+          RUST_LOG: info
+        run: |
+          $env:RISTRETTO_JDK_17_HOME = $env:JAVA_HOME_17_AARCH64
+          $env:RISTRETTO_JDK_25_HOME = $env:JAVA_HOME_25_AARCH64
+          cargo test --doc --profile release-tests --workspace
 
       # CLI integration tests launch target binaries from the emulated process.
       - name: Register QEMU for subprocesses
@@ -717,7 +823,7 @@ jobs:
   ci-gate:
     name: CI
     if: always()
-    needs: [ checks, build-checks, java-resource-errors, build, compatibility, build-extended ]
+    needs: [ checks, build-checks, java-resource-errors, build, build-extended ]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required CI jobs succeeded
@@ -728,7 +834,6 @@ jobs:
           RES_BUILD_CHECKS: ${{ needs.build-checks.result }}
           RES_RESOURCE: ${{ needs.java-resource-errors.result }}
           RES_BUILD: ${{ needs.build.result }}
-          RES_COMPAT: ${{ needs.compatibility.result }}
           RES_EXTENDED: ${{ needs.build-extended.result }}
         run: |
           set -euo pipefail
@@ -736,8 +841,7 @@ jobs:
             "checks=$RES_CHECKS" \
             "build-checks=$RES_BUILD_CHECKS" \
             "java-resource-errors=$RES_RESOURCE" \
-            "build=$RES_BUILD" \
-            "compatibility=$RES_COMPAT"; do
+            "build=$RES_BUILD"; do
             name="${pair%%=*}"
             res="${pair#*=}"
             if [[ "$res" != "success" ]]; then

@@ -19,8 +19,10 @@ use crate::keycodes;
 use crate::virtual_backend::{VirtualDisplayBackend, monotonic_millis};
 use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex, RwLock};
+#[cfg(target_os = "macos")]
+use ristretto_types::Error;
 use ristretto_types::{
-    AudioBridge, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent, Error,
+    AudioBridge, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent,
     FileDialogMode, FileDialogRequest, JsBridge, Modifiers, MouseButton, Rect, Result, ScreenInfo,
     SelectedFile, TrayIconConfig, WindowConfig, WindowGeometry, WindowId, WindowState,
 };
@@ -28,6 +30,8 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+#[cfg(not(target_os = "macos"))]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::warn;
 use winit::application::ApplicationHandler;
@@ -146,6 +150,8 @@ struct CommandHub {
     gui_requested: AtomicBool,
     finished: AtomicBool,
     flush_pending: AtomicBool,
+    #[cfg(not(target_os = "macos"))]
+    lazy_background: Mutex<Option<(Weak<VirtualDisplayBackend>, Weak<Self>)>>,
 }
 
 impl CommandHub {
@@ -157,6 +163,8 @@ impl CommandHub {
             gui_requested: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             flush_pending: AtomicBool::new(false),
+            #[cfg(not(target_os = "macos"))]
+            lazy_background: Mutex::new(None),
         }
     }
 
@@ -180,12 +188,32 @@ impl CommandHub {
         }
         if matches!(cmd, NativeCommand::Shutdown) {
             self.finished.store(true, Ordering::Release);
+            #[cfg(not(target_os = "macos"))]
+            {
+                *self.lazy_background.lock() = None;
+            }
         }
         if let Some(proxy) = self.proxy.read().as_ref() {
             let _ = proxy.send_event(cmd);
             return;
         }
         self.queue.lock().push_back(cmd);
+        #[cfg(not(target_os = "macos"))]
+        if activates_gui
+            && !self.finished.load(Ordering::Acquire)
+            && let Some((weak_inner, weak_hub)) = self.lazy_background.lock().take()
+            && let (Some(inner), Some(hub)) = (weak_inner.upgrade(), weak_hub.upgrade())
+        {
+            let handle = NativeGuiHandle { inner, hub };
+            if let Err(error) = std::thread::Builder::new()
+                .name("ristretto-gui".to_string())
+                .spawn(move || {
+                    handle.run_event_loop_any_thread();
+                })
+            {
+                warn!("Failed to spawn lazy GUI event loop thread: {error}");
+            }
+        }
         if activates_gui || self.finished.load(Ordering::Acquire) {
             self.wake.notify_all();
         }
@@ -270,16 +298,10 @@ impl NativeDisplayBackend {
         {
             let (backend, handle) = Self::new();
             if backend.headful {
-                std::thread::Builder::new()
-                    .name("ristretto-gui".to_string())
-                    .spawn(move || {
-                        if handle.hub.wait_for_activation() {
-                            handle.run_event_loop_any_thread();
-                        }
-                    })
-                    .map_err(|e| {
-                        Error::InternalError(format!("Failed to spawn GUI thread: {e}"))
-                    })?;
+                // Defer spawning the native GUI thread until a visible window is actually
+                // requested so headless/CLI workloads incur zero background-thread overhead.
+                *backend.hub.lazy_background.lock() =
+                    Some((Arc::downgrade(&handle.inner), Arc::downgrade(&handle.hub)));
             }
             Ok(backend)
         }

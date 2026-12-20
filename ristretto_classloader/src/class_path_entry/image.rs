@@ -123,6 +123,10 @@ impl Image {
     /// archive, skipping `jimage::Image::package_modules()` scanning and serving archived
     /// bootstrap classes directly from memory (with background parallel pre-parsing on native).
     ///
+    /// If `path` is already cached without a CDS class blob (for example when opened earlier
+    /// before CDS was configured), attaches the CDS class blob and kicks off background parallel
+    /// pre-parsing for any not-yet-parsed bootstrap classes.
+    ///
     /// # Errors
     ///
     /// Returns an error if the underlying `jimage` file cannot be opened.
@@ -134,16 +138,10 @@ impl Image {
         class_entries: Vec<(String, usize, usize)>,
     ) -> Result<()> {
         let mut cache = IMAGE_CACHE.write();
-        if cache.contains_key(path.as_os_str()) {
+        if let Some(existing) = cache.get(path.as_os_str())
+            && existing.cds_blob.is_some()
+        {
             return Ok(());
-        }
-
-        let image = ristretto_jimage::Image::from_file(path)
-            .map_err(|error| ArchiveError(error.to_string()))?;
-        let mut packages =
-            AHashMap::with_capacity_and_hasher(pkg_entries.len(), RandomState::new());
-        for (package, module_index) in pkg_entries {
-            packages.entry(Box::from(package)).or_insert(module_index);
         }
 
         let ordered_names: Vec<Box<str>> = class_entries
@@ -159,19 +157,32 @@ impl Image {
             bytes: class_blob,
             entries,
         });
-        let classes = Arc::new(DashMap::with_capacity_and_hasher(
-            ordered_names.len(),
-            RandomState::new(),
-        ));
 
-        let cached = CachedImage {
-            image: Arc::new(image),
-            packages: Arc::new(packages),
-            modules: Arc::from(modules),
-            classes: Arc::clone(&classes),
-            cds_blob: Some(Arc::clone(&cds_blob)),
+        let classes = if let Some(existing) = cache.get_mut(path.as_os_str()) {
+            existing.cds_blob = Some(Arc::clone(&cds_blob));
+            Arc::clone(&existing.classes)
+        } else {
+            let image = ristretto_jimage::Image::from_file(path)
+                .map_err(|error| ArchiveError(error.to_string()))?;
+            let mut packages =
+                AHashMap::with_capacity_and_hasher(pkg_entries.len(), RandomState::new());
+            for (package, module_index) in pkg_entries {
+                packages.entry(Box::from(package)).or_insert(module_index);
+            }
+            let classes = Arc::new(DashMap::with_capacity_and_hasher(
+                ordered_names.len(),
+                RandomState::new(),
+            ));
+            let cached = CachedImage {
+                image: Arc::new(image),
+                packages: Arc::new(packages),
+                modules: Arc::from(modules),
+                classes: Arc::clone(&classes),
+                cds_blob: Some(Arc::clone(&cds_blob)),
+            };
+            cache.insert(path.as_os_str().to_os_string(), cached);
+            classes
         };
-        cache.insert(path.as_os_str().to_os_string(), cached);
         drop(cache);
 
         #[cfg(not(target_family = "wasm"))]
@@ -215,7 +226,7 @@ impl Image {
         }
 
         #[cfg(target_family = "wasm")]
-        let _ = ordered_names;
+        let _ = (ordered_names, classes);
 
         Ok(())
     }
@@ -236,6 +247,16 @@ impl Image {
             .collect();
         packages.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok((modules, packages))
+    }
+
+    /// Returns `true` if `path` has already been preloaded from a Class Data Sharing archive in
+    /// the process-wide `IMAGE_CACHE`.
+    #[must_use]
+    pub fn has_cds_loaded(path: &std::path::Path) -> bool {
+        IMAGE_CACHE
+            .read()
+            .get(path.as_os_str())
+            .is_some_and(|entry| entry.cds_blob.is_some())
     }
 
     /// Removes `path` from the process-wide `IMAGE_CACHE` (used when resetting state between
@@ -563,9 +584,21 @@ mod tests {
         let object_bytes = baseline.read_class_bytes("java/lang/Object").await?;
         assert_ne!(object_bytes.len(), 0);
 
-        Image::clear_cache_for_path(&image_path);
         let blob: Arc<[u8]> = Arc::from(object_bytes.as_slice());
         let entries = vec![("java/lang/Object".to_owned(), 0usize, object_bytes.len())];
+        // Attach CDS onto an already-cached Image without clearing it first.
+        Image::preload_cds_archive(
+            &image_path,
+            modules.clone(),
+            packages.clone(),
+            Arc::clone(&blob),
+            entries.clone(),
+        )?;
+        assert!(Image::has_cds_loaded(&image_path));
+
+        // Cold preload path after clearing the process-wide cache.
+        Image::clear_cache_for_path(&image_path);
+        assert!(!Image::has_cds_loaded(&image_path));
         Image::preload_cds_archive(
             &image_path,
             modules.clone(),
@@ -575,6 +608,7 @@ mod tests {
         )?;
         // Second call hits the already-cached early return cleanly.
         Image::preload_cds_archive(&image_path, modules, packages, blob, entries)?;
+        assert!(Image::has_cds_loaded(&image_path));
 
         let preloaded = Image::new(&image_path)?;
         assert_eq!(

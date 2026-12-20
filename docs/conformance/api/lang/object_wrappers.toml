@@ -76,3 +76,10 @@ spec = ["lang"]
 java = "$jdk17_plus"
 evidence = ["Test.java#main"]
 expect = "Helpful NullPointerException messages identify the failed field, array, method, throw or monitor operation and include nested field names, array subscripts, and overloaded method signatures, including when argument evaluation assigns a field or array element. User-constructed exceptions retain their explicit message."
+
+[[case]]
+id = "API.LANG.CUSTOM_LOADER_NPE"
+spec = ["lang"]
+java = ["17", "25"]
+evidence = ["Test.java#main"]
+expect = "Helpful NullPointerException messages decode bytecode from the throwing frame's defining custom ClassLoader."

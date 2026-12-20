@@ -133,3 +133,59 @@ spec = ["jls14_4", "jls14_30", "jls14_11"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "Unnamed patterns (_) inside deeply nested generic record deconstruction, guarded switch arms, instanceof, lambdas, and try-with-resources preserve exact evaluation and side-effect ordering."
+
+[[case]]
+id = "JLS.MAIN_COMPACT"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "JEP 512 compact source files with top-level fields, void main(), and java.lang.IO execute identically to reference OpenJDK."
+
+[[case]]
+id = "JLS.MAIN_INHERITED"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Inherited protected instance main(String[]) takes priority over static no-arg main() and dispatches virtually on the constructed subclass."
+
+[[case]]
+id = "JLS.MAIN_INSTANCE"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Package-private instance void main() constructs the class via a protected no-arg constructor after static initialization."
+
+[[case]]
+id = "JLS.MAIN_INSTANCE_ARGS"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Protected instance main(String... args) takes priority over public static void main() under JEP 512 launcher rules."
+
+[[case]]
+id = "JLS.MAIN_INTERFACE_DEFAULT"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "A default void main() inherited from an implemented interface is selected as the entry point on Java 25."
+
+[[case]]
+id = "JLS.MAIN_PRIVATE_ARGS"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "A private static void main(String[]) is ignored by the launcher and does not shadow an accessible instance void main()."
+
+[[case]]
+id = "JLS.MAIN_STATIC_ARGS"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Package-private static void main(String[]) takes priority over public instance void main() without instantiating the main class."
+
+[[case]]
+id = "JLS.MAIN_STATIC_NOARGS"
+spec = ["jls8_1"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Package-private static void main() runs without requiring an accessible no-arg constructor."
