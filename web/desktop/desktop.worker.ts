@@ -318,7 +318,10 @@ async function step() {
 
     const transfer: Transferable[] = [];
     const serializedFrames = frames.map((f) => {
-      const copy = new Uint8Array(f.rgba);
+      const copy =
+        f.rgba.byteOffset === 0 && f.rgba.byteLength === f.rgba.buffer.byteLength
+          ? f.rgba
+          : new Uint8Array(f.rgba);
       transfer.push(copy.buffer);
       return {
         window: Number(f.window),
@@ -358,6 +361,7 @@ async function step() {
         hostRequests: state.hostRequests ?? [],
         frames: serializedFrames,
         audio: serializedAudio,
+        jitStats: engine.getJitStats(),
       },
       transfer,
     );

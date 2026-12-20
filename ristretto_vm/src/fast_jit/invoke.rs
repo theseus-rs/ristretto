@@ -1,7 +1,7 @@
 use super::exceptions::record_error;
 use super::{
     arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
-    guard_ffi, refresh_vector_type_ids, run_async_gc_safe, with_fast_jit_stack,
+    guard_ffi, refresh_vector_type_ids, run_async_gc_safe_coop_then, with_fast_jit_stack,
 };
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
@@ -9,7 +9,7 @@ use crate::instruction::{select_interface_target_for_thread, select_virtual_targ
 use crate::intrinsic_methods::IntrinsicMethod;
 use crate::method_ref_cache::InvokeKind;
 use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags};
-use ristretto_classloader::{GcObject, Value};
+use ristretto_classloader::{Class, GcObject, Method, Value};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
@@ -128,254 +128,352 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let thread = vm_ctx.thread.clone();
             let vm = vm_ctx.vm.clone();
             let gc = vm_ctx.gc.clone();
+            let has_recv = invoke_kind != InvokeKind::Static;
+            // Synchronously parse the symbolic method descriptor and root every reference
+            // argument (including receiver) BEFORE entering the async future so cooperative
+            // `wasm32` suspension never leaves raw `ObjectHeader` pointers unrooted across `.await`.
+            let pre_rooted: Option<(Vec<Value>, Option<FieldType>, u32)> = u16::try_from(cp_idx)
+                .ok()
+                .and_then(|cp_index| {
+                    caller_cf
+                        .constant_pool
+                        .try_get_method_ref(cp_index)
+                        .or_else(|_| {
+                            caller_cf
+                                .constant_pool
+                                .try_get_interface_method_ref(cp_index)
+                        })
+                        .ok()
+                })
+                .and_then(|(_, nat_idx)| {
+                    caller_cf.constant_pool.try_get_name_and_type(*nat_idx).ok()
+                })
+                .and_then(|(_, desc_idx)| caller_cf.constant_pool.try_get_utf8(*desc_idx).ok())
+                .and_then(|desc| FieldType::parse_method_descriptor(desc).ok())
+                .map(|(param_types, ret_type)| {
+                    let mut parameters = Vec::with_capacity(raw_args.len());
+                    let mut arg_iter = raw_args.iter().copied();
+                    let recv_tid = if has_recv {
+                        let raw_recv = arg_iter.next().unwrap_or(0);
+                        let recv_ptr = raw_recv as usize as *mut ObjectHeader;
+                        let tid = if recv_ptr.is_null() {
+                            0
+                        } else {
+                            // SAFETY: receiver is live and rooted by caller's ShadowFrame.
+                            unsafe { (*recv_ptr).type_id }
+                        };
+                        parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
+                            &gc,
+                            HeapRef(recv_ptr),
+                        )));
+                        tid
+                    } else {
+                        0
+                    };
+                    for (ft, raw) in param_types.iter().zip(arg_iter) {
+                        parameters.push(decode_field_bits(&gc, ft, raw as i64));
+                    }
+                    (parameters, ret_type, recv_tid)
+                });
             let raw_args_for_async = raw_args.clone();
+            let thread_fin = thread.clone();
 
             let caller_final_non_finalizable = vm
                 .compiler()
                 .is_some_and(|c| c.can_elide_object_init(&vm, &caller_class));
-            let resolved_res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let resolved = resolve_method_ref_for_class_file(
-                    &thread,
-                    &caller_class,
-                    Some(&caller_cf),
-                    cp_index,
-                    invoke_kind,
-                )
-                .await?;
-                let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
-                let (param_types, ret_type) = FieldType::parse_method_descriptor(&desc)?;
-                let has_recv = invoke_kind != InvokeKind::Static;
-                let mut parameters = Vec::with_capacity(raw_args_for_async.len());
-                let mut arg_iter = raw_args_for_async.iter().copied();
-                let recv_tid = if has_recv {
-                    let raw_recv = arg_iter.next().unwrap_or(0);
-                    let recv_ptr = raw_recv as usize as *mut ObjectHeader;
-                    let tid = if recv_ptr.is_null() {
-                        0
+            let Some(resolved_res) = run_async_gc_safe_coop_then(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let resolved = resolve_method_ref_for_class_file(
+                        &thread,
+                        &caller_class,
+                        Some(&caller_cf),
+                        cp_index,
+                        invoke_kind,
+                    )
+                    .await?;
+                    let (parameters, ret_type, recv_tid) = if let Some(pre) = pre_rooted {
+                        pre
                     } else {
-                        // SAFETY: receiver is live and rooted by caller's ShadowFrame.
-                        unsafe { (*recv_ptr).type_id }
-                    };
-                    parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
-                        &gc,
-                        HeapRef(recv_ptr),
-                    )));
-                    tid
-                } else {
-                    0
-                };
-                for (ft, raw) in param_types.iter().zip(arg_iter) {
-                    parameters.push(decode_field_bits(&gc, ft, raw as i64));
-                }
-
-                let (target_class, target_method, intrinsic) = match invoke_kind {
-                    InvokeKind::Static => {
-                        if !resolved.declaring_class.is_initialized()? {
-                            thread.initialize_class(&resolved.declaring_class).await?;
-                        }
-                        (
-                            resolved.declaring_class.clone(),
-                            resolved.method.clone(),
-                            resolved.intrinsic,
-                        )
-                    }
-                    InvokeKind::Special => {
-                        let Some(recv) = parameters.first() else {
-                            return Err(InternalError("missing invokespecial receiver".to_owned()));
-                        };
-                        crate::instruction::receiver_class(recv)?;
-                        let (target, intr) =
-                            resolved.select_special(&caller_class, vm.method_registry())?;
-                        (target.declaring_class, target.method, intr)
-                    }
-                    InvokeKind::Virtual => {
-                        let Some(recv) = parameters.first() else {
-                            return Err(InternalError("missing invokevirtual receiver".to_owned()));
-                        };
-                        let (target, intr) =
-                            select_virtual_target_for_thread(&thread, &resolved, recv).await?;
-                        (target.declaring_class, target.method, intr)
-                    }
-                    InvokeKind::Interface => {
-                        let Some(recv) = parameters.first() else {
-                            return Err(InternalError(
-                                "missing invokeinterface receiver".to_owned(),
-                            ));
-                        };
-                        let (target, intr) =
-                            select_interface_target_for_thread(&thread, &resolved, recv).await?;
-                        (target.declaring_class, target.method, intr)
-                    }
-                };
-
-                if intrinsic.is_none() && !target_method.is_native() {
-                    thread.verify_class_if_needed(&vm, &target_class).await?;
-                }
-
-                if invoke_kind == InvokeKind::Special
-                    && target_class.name() == "java/lang/Object"
-                    && target_method.name() == "<init>"
-                    && caller_final_non_finalizable
-                {
-                    return Ok::<_, crate::Error>(InvokeSlowOutcome::NoopInit);
-                }
-
-                let recv_unloadable = has_recv
-                    && parameters
-                        .first()
-                        .and_then(|v| match v {
-                            Value::Object(Some(obj)) => obj.object_class().ok(),
-                            _ => None,
-                        })
-                        .is_some_and(|c| c.is_unloadable());
-                let cache_target_in_ic = caller_class.is_unloadable()
-                    || (!target_class.is_unloadable() && !recv_unloadable);
-
-                let static_devirt = invoke_kind == InvokeKind::Virtual
-                    && (resolved
-                        .declaring_class
-                        .class_file()
-                        .access_flags
-                        .contains(ClassAccessFlags::FINAL)
-                        || resolved
-                            .method
-                            .access_flags()
-                            .contains(MethodAccessFlags::FINAL)
-                        || resolved.method.is_private())
-                    && Arc::ptr_eq(&target_class, &resolved.declaring_class)
-                    && Arc::ptr_eq(&target_method, &resolved.method);
-                let cha_devirt = !static_devirt
-                    && root_caller_method_ptr != 0
-                    && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
-                    && vm.compiler().is_some_and(|c| {
-                        let rm = ristretto_classloader::ResolvedMethod {
-                            declaring_class: resolved.declaring_class.clone(),
-                            method: resolved.method.clone(),
-                        };
-                        let unique = if invoke_kind == InvokeKind::Virtual {
-                            c.cha_single_virtual_target(
-                                &resolved.referenced_class,
-                                &rm,
-                                root_caller_method_ptr,
-                                0,
-                            )
+                        let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
+                        let (param_types, ret_type) = FieldType::parse_method_descriptor(&desc)?;
+                        let mut parameters = Vec::with_capacity(raw_args_for_async.len());
+                        let mut arg_iter = raw_args_for_async.iter().copied();
+                        let recv_tid = if has_recv {
+                            let raw_recv = arg_iter.next().unwrap_or(0);
+                            let recv_ptr = raw_recv as usize as *mut ObjectHeader;
+                            let tid = if recv_ptr.is_null() {
+                                0
+                            } else {
+                                // SAFETY: fallback only reached when CP lookup failed synchronously.
+                                unsafe { (*recv_ptr).type_id }
+                            };
+                            parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
+                                &gc,
+                                HeapRef(recv_ptr),
+                            )));
+                            tid
                         } else {
-                            c.cha_single_interface_target(
-                                &resolved.referenced_class,
-                                &rm,
-                                root_caller_method_ptr,
-                                0,
-                            )
+                            0
                         };
-                        unique.is_some_and(|u| {
-                            Arc::ptr_eq(&u.declaring_class, &target_class)
-                                && Arc::ptr_eq(&u.method, &target_method)
-                        })
+                        for (ft, raw) in param_types.iter().zip(arg_iter) {
+                            parameters.push(decode_field_bits(&gc, ft, raw as i64));
+                        }
+                        (parameters, ret_type, recv_tid)
+                    };
+
+                    let (target_class, target_method, intrinsic) = match invoke_kind {
+                        InvokeKind::Static => {
+                            if !resolved.declaring_class.is_initialized()? {
+                                thread.initialize_class(&resolved.declaring_class).await?;
+                            }
+                            (
+                                resolved.declaring_class.clone(),
+                                resolved.method.clone(),
+                                resolved.intrinsic,
+                            )
+                        }
+                        InvokeKind::Special => {
+                            let Some(recv) = parameters.first() else {
+                                return Err(InternalError(
+                                    "missing invokespecial receiver".to_owned(),
+                                ));
+                            };
+                            crate::instruction::receiver_class(recv)?;
+                            let (target, intr) =
+                                resolved.select_special(&caller_class, vm.method_registry())?;
+                            (target.declaring_class, target.method, intr)
+                        }
+                        InvokeKind::Virtual => {
+                            let Some(recv) = parameters.first() else {
+                                return Err(InternalError(
+                                    "missing invokevirtual receiver".to_owned(),
+                                ));
+                            };
+                            let (target, intr) =
+                                select_virtual_target_for_thread(&thread, &resolved, recv).await?;
+                            (target.declaring_class, target.method, intr)
+                        }
+                        InvokeKind::Interface => {
+                            let Some(recv) = parameters.first() else {
+                                return Err(InternalError(
+                                    "missing invokeinterface receiver".to_owned(),
+                                ));
+                            };
+                            let (target, intr) =
+                                select_interface_target_for_thread(&thread, &resolved, recv)
+                                    .await?;
+                            (target.declaring_class, target.method, intr)
+                        }
+                    };
+
+                    if intrinsic.is_none() && !target_method.is_native() {
+                        thread.verify_class_if_needed(&vm, &target_class).await?;
+                    }
+
+                    if invoke_kind == InvokeKind::Special
+                        && target_class.name() == "java/lang/Object"
+                        && target_method.name() == "<init>"
+                        && caller_final_non_finalizable
+                    {
+                        return Ok::<_, crate::Error>(InvokeSlowOutcome::NoopInit);
+                    }
+
+                    let recv_unloadable = has_recv
+                        && parameters
+                            .first()
+                            .and_then(|v| match v {
+                                Value::Object(Some(obj)) => obj.object_class().ok(),
+                                _ => None,
+                            })
+                            .is_some_and(|c| c.is_unloadable());
+                    let cache_target_in_ic = caller_class.is_unloadable()
+                        || (!target_class.is_unloadable() && !recv_unloadable);
+
+                    let static_devirt = invoke_kind == InvokeKind::Virtual
+                        && (resolved
+                            .declaring_class
+                            .class_file()
+                            .access_flags
+                            .contains(ClassAccessFlags::FINAL)
+                            || resolved
+                                .method
+                                .access_flags()
+                                .contains(MethodAccessFlags::FINAL)
+                            || resolved.method.is_private())
+                        && Arc::ptr_eq(&target_class, &resolved.declaring_class)
+                        && Arc::ptr_eq(&target_method, &resolved.method);
+                    let ic_already_multi = ic_opt.is_some_and(|ic| {
+                        matches!(
+                            ic.state.load(Ordering::Relaxed),
+                            CallIc::POLYMORPHIC_FAST | CallIc::MEGAMORPHIC
+                        )
                     });
-                let devirtualizable = static_devirt || cha_devirt;
+                    let cha_devirt = !static_devirt
+                        && !ic_already_multi
+                        && root_caller_method_ptr != 0
+                        && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                        && vm.compiler().is_some_and(|c| {
+                            let rm = ristretto_classloader::ResolvedMethod {
+                                declaring_class: resolved.declaring_class.clone(),
+                                method: resolved.method.clone(),
+                            };
+                            let unique = if invoke_kind == InvokeKind::Virtual {
+                                c.cha_single_virtual_target(
+                                    &resolved.referenced_class,
+                                    &rm,
+                                    root_caller_method_ptr,
+                                    0,
+                                )
+                            } else {
+                                c.cha_single_interface_target(
+                                    &resolved.referenced_class,
+                                    &rm,
+                                    root_caller_method_ptr,
+                                    0,
+                                )
+                            };
+                            unique.is_some_and(|u| {
+                                Arc::ptr_eq(&u.declaring_class, &target_class)
+                                    && Arc::ptr_eq(&u.method, &target_method)
+                            })
+                        });
+                    let devirtualizable = static_devirt || cha_devirt;
+                    let ic_is_guarded_miss = ic_opt.is_some_and(CallIc::is_guarded_miss);
 
-                if recv_tid != 0
-                    && !devirtualizable
-                    && site_method_ptr != 0
-                    && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
-                    && let Some(c) = vm.compiler()
-                {
-                    c.record_call_receiver(
-                        site_method_ptr,
-                        u32::try_from(bci).unwrap_or(0),
-                        recv_tid,
-                    );
-                }
+                    if recv_tid != 0
+                        && (!devirtualizable || ic_is_guarded_miss)
+                        && site_method_ptr != 0
+                        && matches!(invoke_kind, InvokeKind::Virtual | InvokeKind::Interface)
+                        && let Some(c) = vm.compiler()
+                    {
+                        c.record_call_receiver(
+                            site_method_ptr,
+                            u32::try_from(bci).unwrap_or(0),
+                            recv_tid,
+                        );
+                    }
 
-                let sync_intrinsic_eligible = !vm.is_debug_active()
-                    && !thread.has_mounted_continuation()
-                    && !resolved.is_polymorphic
-                    && !resolved.has_call_site_type();
-                if sync_intrinsic_eligible
-                    && let Some(
-                        intr @ (IntrinsicMethod::Sync(_)
-                        | IntrinsicMethod::SyncFast { .. }
-                        | IntrinsicMethod::AsyncFast { .. }),
-                    ) = intrinsic
-                    && let Some(c) = vm.compiler()
-                    && let Some(callee_fn) =
-                        c.compile_sync_intrinsic(&thread, &target_class, &target_method, intr)
-                {
-                    return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
-                        callee_fn,
-                        recv_tid,
-                        cache_in_ic: cache_target_in_ic,
-                        devirtualizable,
-                    });
-                }
+                    let sync_intrinsic_eligible = !vm.is_debug_active()
+                        && !thread.has_mounted_continuation()
+                        && !resolved.is_polymorphic
+                        && !resolved.has_call_site_type();
+                    if sync_intrinsic_eligible
+                        && let Some(
+                            intr @ (IntrinsicMethod::Sync(_)
+                            | IntrinsicMethod::SyncFast { .. }
+                            | IntrinsicMethod::AsyncFast { .. }),
+                        ) = intrinsic
+                        && let Some(c) = vm.compiler()
+                        && let Some(callee_fn) =
+                            c.compile_sync_intrinsic(&thread, &target_class, &target_method, intr)
+                    {
+                        return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
+                            callee_fn,
+                            target_class,
+                            target_method,
+                            parameters,
+                            recv_tid,
+                            cache_in_ic: cache_target_in_ic,
+                            devirtualizable,
+                        });
+                    }
 
-                let direct_jit_eligible = !vm.is_debug_active()
-                    && !thread.has_mounted_continuation()
-                    && intrinsic.is_none()
-                    && !resolved.is_polymorphic
-                    && resolved.call_site_type.is_none()
-                    && !target_method.is_native();
+                    let direct_jit_eligible = !vm.is_debug_active()
+                        && !thread.has_mounted_continuation()
+                        && intrinsic.is_none()
+                        && !resolved.is_polymorphic
+                        && resolved.call_site_type.is_none()
+                        && !target_method.is_native();
 
-                // Reuse an already-compiled fast callee immediately without re-entering the
-                // interpreter, while letting cold callees warm up under `compile_fast`'s tiered
-                // invocation threshold instead of eagerly compiling the entire transitive JDK.
-                if direct_jit_eligible
-                    && let Some(c) = vm.compiler()
-                    && let Some(callee_fn) = c.lookup_fast_compiled(&target_method)
-                {
+                    // Reuse an already-compiled fast callee immediately without re-entering the
+                    // interpreter, while letting cold callees warm up under `compile_fast`'s tiered
+                    // invocation threshold instead of eagerly compiling the entire transitive JDK.
+                    if direct_jit_eligible
+                        && let Some(c) = vm.compiler()
+                        && let Some(callee_fn) = c.lookup_fast_compiled(&target_method)
+                    {
+                        if target_class.name().starts_with("jdk/incubator/vector/")
+                            || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
+                        {
+                            refresh_vector_type_ids(&vm, &gc).await;
+                        }
+                        return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
+                            callee_fn,
+                            target_class,
+                            target_method,
+                            parameters,
+                            recv_tid,
+                            cache_in_ic: cache_target_in_ic,
+                            devirtualizable,
+                        });
+                    }
+
+                    // Execute via normal VM dispatch (tiered compilation/interpreter, intrinsics,
+                    // native, `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by
+                    // `run_async_gc_safe`) has already mirrored the full active Fast-JIT / inlined
+                    // frame chain onto `thread.stack`.
+                    let call_site_type = resolved.call_site_type_value();
+                    let result = thread
+                        .execute_from_fast_jit(
+                            &target_class,
+                            &target_method,
+                            &parameters,
+                            call_site_type.as_ref(),
+                        )
+                        .await?;
                     if target_class.name().starts_with("jdk/incubator/vector/")
                         || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
                     {
                         refresh_vector_type_ids(&vm, &gc).await;
                     }
-                    return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
-                        callee_fn,
+                    let promoted_callee = if direct_jit_eligible && cache_target_in_ic {
+                        vm.compiler()
+                            .and_then(|c| c.lookup_fast_compiled(&target_method))
+                    } else {
+                        None
+                    };
+                    let permanently_slow = !direct_jit_eligible
+                        || vm
+                            .compiler()
+                            .is_none_or(|c| c.is_fast_rejected(&target_class, &target_method));
+                    Ok(InvokeSlowOutcome::Executed {
+                        result,
+                        ret_type,
+                        promoted_callee,
                         recv_tid,
-                        cache_in_ic: cache_target_in_ic,
                         devirtualizable,
-                    });
-                }
-
-                // Execute via normal VM dispatch (tiered compilation/interpreter, intrinsics,
-                // native, `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by
-                // `run_async_gc_safe`) has already mirrored the full active Fast-JIT / inlined
-                // frame chain onto `thread.stack`.
-                let call_site_type = resolved.call_site_type_value();
-                let result = thread
-                    .execute_from_fast_jit(
-                        &target_class,
-                        &target_method,
-                        &parameters,
-                        call_site_type.as_ref(),
-                    )
-                    .await?;
-                if target_class.name().starts_with("jdk/incubator/vector/")
-                    || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
-                {
-                    refresh_vector_type_ids(&vm, &gc).await;
-                }
-                let promoted_callee = if direct_jit_eligible && cache_target_in_ic {
-                    vm.compiler()
-                        .and_then(|c| c.lookup_fast_compiled(&target_method))
-                } else {
-                    None
-                };
-                let permanently_slow = !direct_jit_eligible
-                    || vm
-                        .compiler()
-                        .is_none_or(|c| c.is_fast_rejected(&target_class, &target_method));
-                Ok(InvokeSlowOutcome::Executed {
-                    result,
-                    ret_type,
-                    promoted_callee,
-                    recv_tid,
-                    devirtualizable,
-                    mark_slow_only: cache_target_in_ic
-                        && matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
-                        && permanently_slow,
-                })
-            });
+                        mark_slow_only: cache_target_in_ic
+                            && matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
+                            && permanently_slow,
+                    })
+                },
+                move |outcome| async move {
+                    match outcome {
+                        InvokeSlowOutcome::NoopInit => Ok(None),
+                        InvokeSlowOutcome::Executed { result, .. } => Ok(result),
+                        InvokeSlowOutcome::FastDirect {
+                            target_class,
+                            target_method,
+                            parameters,
+                            ..
+                        } => {
+                            thread_fin
+                                .execute_from_fast_jit(
+                                    &target_class,
+                                    &target_method,
+                                    &parameters,
+                                    None,
+                                )
+                                .await
+                        }
+                    }
+                },
+            ) else {
+                return 0;
+            };
 
             match resolved_res {
                 Ok(InvokeSlowOutcome::NoopInit) => {
@@ -389,6 +487,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     recv_tid,
                     cache_in_ic,
                     devirtualizable,
+                    ..
                 }) => {
                     // Populate CallIc atomically under its epoch-checked writer lock so concurrent
                     // resolvers never publish torn `(pic_type_ids[i], pic_fn_ptrs[i])` pairs and a
@@ -414,29 +513,20 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             };
                         if let Some(target) = ic_target {
                             let populated = ic_table.try_populate_call(ic, call_epoch, target);
-                            if populated
-                                && !devirtualizable
+                            if (!devirtualizable || ic.is_guarded_miss())
                                 && recv_tid != 0
                                 && matches!(
                                     invoke_kind,
                                     InvokeKind::Virtual | InvokeKind::Interface
                                 )
-                                && root_caller_class_ptr != 0
-                                && root_caller_method_ptr != 0
-                                && let Some(c) = vm_ctx.vm.compiler()
                             {
-                                // SAFETY: `root_caller_class_ptr` and `root_caller_method_ptr` live in
-                                // the active `FastShadowFrame` and are retained by `ic_table.owners`.
-                                let root_owner = unsafe {
-                                    arc_owner_from_ptr(root_caller_class_ptr as *const u8)
-                                };
-                                // SAFETY: retained by `ic_table.owners`.
-                                let root_method =
-                                    unsafe { arc_method_from_ptr(root_caller_method_ptr) };
-                                c.maybe_enqueue_tier2_from_ic(
+                                notify_call_ic_population(
                                     vm_ctx.vm,
-                                    &root_owner.class,
-                                    &root_method,
+                                    ic_table,
+                                    ic,
+                                    populated,
+                                    root_caller_class_ptr,
+                                    root_caller_method_ptr,
                                 );
                             }
                         }
@@ -451,6 +541,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 recv_tid,
                                 callee_fn.entry_point_addr(),
                                 callee_fn.clone(),
+                            );
+                            notify_call_ic_population(
+                                vm_ctx.vm,
+                                ic_table,
+                                ic,
+                                false,
+                                root_caller_class_ptr,
+                                root_caller_method_ptr,
                             );
                         }
                     }
@@ -491,28 +589,20 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 };
                             if let Some(target) = ic_target {
                                 let populated = ic_table.try_populate_call(ic, call_epoch, target);
-                                if populated
-                                    && !devirtualizable
+                                if (!devirtualizable || ic.is_guarded_miss())
                                     && recv_tid != 0
                                     && matches!(
                                         invoke_kind,
                                         InvokeKind::Virtual | InvokeKind::Interface
                                     )
-                                    && root_caller_class_ptr != 0
-                                    && root_caller_method_ptr != 0
-                                    && let Some(c) = vm_ctx.vm.compiler()
                                 {
-                                    // SAFETY: retained by `ic_table.owners`.
-                                    let root_owner = unsafe {
-                                        arc_owner_from_ptr(root_caller_class_ptr as *const u8)
-                                    };
-                                    // SAFETY: retained by `ic_table.owners`.
-                                    let root_method =
-                                        unsafe { arc_method_from_ptr(root_caller_method_ptr) };
-                                    c.maybe_enqueue_tier2_from_ic(
+                                    notify_call_ic_population(
                                         vm_ctx.vm,
-                                        &root_owner.class,
-                                        &root_method,
+                                        ic_table,
+                                        ic,
+                                        populated,
+                                        root_caller_class_ptr,
+                                        root_caller_method_ptr,
                                     );
                                 }
                             }
@@ -526,6 +616,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             {
                                 let _ = ic_table.insert_megamorphic(
                                     call_epoch, ic, recv_tid, fn_ptr, callee_fn,
+                                );
+                                notify_call_ic_population(
+                                    vm_ctx.vm,
+                                    ic_table,
+                                    ic,
+                                    false,
+                                    root_caller_class_ptr,
+                                    root_caller_method_ptr,
                                 );
                             }
                         } else if mark_slow_only {
@@ -544,10 +642,73 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
     )
 }
 
+#[inline]
+fn notify_call_ic_population(
+    vm: &crate::VM,
+    _ic_table: &FastIcTable,
+    ic: &CallIc,
+    populated: bool,
+    root_caller_class_ptr: usize,
+    root_caller_method_ptr: usize,
+) {
+    if root_caller_class_ptr == 0 || root_caller_method_ptr == 0 {
+        return;
+    }
+    let Some(compiler) = vm.compiler() else {
+        return;
+    };
+    let state = ic.state.load(Ordering::Acquire);
+    if !populated && state != CallIc::MEGAMORPHIC {
+        return;
+    }
+    // SAFETY: `root_caller_class_ptr` and `root_caller_method_ptr` live in the active
+    // `FastShadowFrame` and are retained by `ic_table.owners`.
+    let root_owner = unsafe { arc_owner_from_ptr(root_caller_class_ptr as *const u8) };
+    // SAFETY: retained by `ic_table.owners`.
+    let root_method = unsafe { arc_method_from_ptr(root_caller_method_ptr) };
+    if state == CallIc::MEGAMORPHIC {
+        if !cfg!(target_family = "wasm") || !crate::jit::is_jdk_class_name(root_owner.class.name())
+        {
+            compiler.register_reopt_candidate(&root_owner.class, &root_method);
+        }
+        return;
+    }
+    if populated {
+        if compiler.compiled_tier(&root_method).is_some_and(|t| t >= 2) {
+            // Register this Tier-2 function on the reopt watchlist when a speculatively guarded
+            // inline misses; `pic_miss_reopt_ready` itself is only set by compiled `miss_block`
+            // code once runtime guard misses cross `GUARDED_MISS_REOPT_THRESHOLD`.
+            if ic.is_guarded_miss()
+                && (!cfg!(target_family = "wasm")
+                    || !crate::jit::is_jdk_class_name(root_owner.class.name()))
+            {
+                compiler.register_reopt_candidate(&root_owner.class, &root_method);
+            }
+        } else if !cfg!(target_family = "wasm")
+            || (!crate::jit::is_jdk_class_name(root_owner.class.name())
+                && root_method.name() != "<init>"
+                && (root_method.code().len() <= 640
+                    || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())))
+        {
+            if cfg!(target_family = "wasm") && vm.configuration().batch_compilation() {
+                // On single-threaded `wasm32`, defer Tier-1 -> Tier-2 promotion until the function
+                // crosses `FastIcTable::T1_PROMOTE_THRESHOLD` invocations (or is sampled at a
+                // safepoint), preventing cold 1-shot methods from burning synchronous T2 compiles.
+                compiler.register_reopt_candidate(&root_owner.class, &root_method);
+            } else {
+                compiler.maybe_enqueue_tier2_from_ic(vm, &root_owner.class, &root_method);
+            }
+        }
+    }
+}
+
 enum InvokeSlowOutcome {
     NoopInit,
     FastDirect {
         callee_fn: Arc<FastFunction>,
+        target_class: Arc<Class>,
+        target_method: Arc<Method>,
+        parameters: Vec<Value>,
         recv_tid: u32,
         cache_in_ic: bool,
         devirtualizable: bool,

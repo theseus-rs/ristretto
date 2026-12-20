@@ -19,11 +19,11 @@ use super::{
     classify_intrinsic,
 };
 use crate::fast::abi::FastFieldKind;
+use crate::fast::wasm_backend::CompileTarget;
 use crate::instruction::{CallTarget, call_signature};
 use crate::local_type::LocalType;
 use crate::reference_liveness::ReferenceLiveness;
 use ahash::{AHashMap, AHashSet};
-use cranelift::codegen::isa::TargetIsa;
 use ristretto_classfile::attributes::{Attribute, Instruction};
 use ristretto_classfile::{BaseType, ClassFile, Constant, FieldType, Method, MethodAccessFlags};
 use std::collections::VecDeque;
@@ -148,7 +148,7 @@ impl EaPlan {
 }
 
 struct EaCollector<'a> {
-    isa: &'a dyn TargetIsa,
+    isa: CompileTarget<'a>,
     inliner: &'a dyn InlineProvider,
     inline_plan: &'a AHashMap<(usize, usize), InlinePlanEntry>,
     alloc_infos: AHashMap<AllocKey, Option<ResolvedAllocInfo>>,
@@ -307,6 +307,13 @@ impl EaCollector<'_> {
         let Some(plan_entry) = self.inline_plan.get(&(scope_id, bci)).cloned() else {
             for &a in &call_args {
                 self.mark_escaped(a);
+            }
+            if self.isa.name() == "wasm32" {
+                for &v in state.locals.iter().chain(state.stack.iter()) {
+                    if let AbsVal::Alloc(k) = v {
+                        self.not_scalar.insert(k);
+                    }
+                }
             }
             if rt.is_some() {
                 state.stack.push(if ret_is_ref {
@@ -1083,6 +1090,13 @@ impl EaCollector<'_> {
                 branch_targets.push(idx + 1);
             }
             for target_idx in branch_targets {
+                if self.isa.name() == "wasm32" && target_idx <= idx {
+                    for &v in state.locals.iter().chain(state.stack.iter()) {
+                        if let AbsVal::Alloc(k) = v {
+                            self.not_scalar.insert(k);
+                        }
+                    }
+                }
                 let changed = if let Some(existing) = &mut in_states[target_idx] {
                     existing.merge_from(&state, &mut self.escaped)
                 } else {
@@ -1151,7 +1165,7 @@ fn field_ref_is_object(cp: &ristretto_classfile::ConstantPool<'_>, cp_idx: u16) 
 /// Runs intraprocedural escape analysis across the root method and all planned inlined callees,
 /// producing the finalized [`EaPlan`] for Lock Elision and Scalar Replacement.
 pub(super) fn analyze_escape(
-    isa: &dyn TargetIsa,
+    isa: CompileTarget<'_>,
     inliner: &dyn InlineProvider,
     inline_plan: &AHashMap<(usize, usize), InlinePlanEntry>,
     root_cf: &ClassFile<'_>,
@@ -1251,6 +1265,7 @@ pub(super) fn analyze_escape(
 }
 
 #[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
 mod tests {
     use super::*;
     use cranelift::codegen::settings::{self, Configurable};
@@ -1344,7 +1359,7 @@ mod tests {
         for perm in [Instruction::Dup2, Instruction::Pop2] {
             let cf = build_method_with_perm(perm);
             let plan = analyze_escape(
-                isa.as_ref(),
+                CompileTarget::Native(isa.as_ref()),
                 &TestAllocProvider,
                 &inline_plan,
                 &cf,
@@ -1435,7 +1450,7 @@ mod tests {
         };
 
         let plan = analyze_escape(
-            isa.as_ref(),
+            CompileTarget::Native(isa.as_ref()),
             &TestAllocProvider,
             &inline_plan,
             &cf,

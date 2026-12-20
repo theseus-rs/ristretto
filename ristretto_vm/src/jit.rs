@@ -1,39 +1,59 @@
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 pub(crate) mod cha;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod inliner;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod policy;
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+pub(crate) use policy::is_jdk_class_name;
 
 #[cfg(all(
     test,
@@ -76,126 +96,144 @@ mod ic_tests;
 ))]
 mod tests;
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 pub(crate) use policy::is_stack_sensitive_method;
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 use crate::{Thread, VM};
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 use dashmap::DashMap;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 use inliner::{
-    InlineContext, VmInlineProvider, build_sync_inline_provider, preload_inline_provider,
+    InlineContext, MegaReoptMode, VmInlineProvider, build_sync_inline_provider,
+    preload_inline_provider,
 };
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 use policy::{
-    can_redefine_classes, is_daemon_blocking_method, is_jdk_class_name, log_fast_jit_outcome,
-    log_fast_jit_symbol,
+    can_redefine_classes, is_daemon_blocking_method, log_fast_jit_outcome, log_fast_jit_symbol,
 };
 use ristretto_classloader::Class;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 use ristretto_classloader::Method;
 use std::sync::Arc;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 use tracing::debug;
 
 /// Derives a cache key from the method pointer without allocating a string.
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 pub(crate) fn cache_key(method: &Arc<Method>) -> usize {
     Arc::as_ptr(method) as usize
 }
 
 /// Cached compilation result tagged with declaring and inlined class pointers for unloading.
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 struct FastCacheEntry {
     declaring_class_ptr: usize,
@@ -203,16 +241,18 @@ struct FastCacheEntry {
     function: Option<Arc<ristretto_jit::fast::FastFunction>>,
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 impl FastCacheEntry {
     fn rejected(declaring_class_ptr: usize) -> Self {
@@ -224,16 +264,18 @@ impl FastCacheEntry {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 fn collect_inlined_class_ptrs(
     function: &ristretto_jit::fast::FastFunction,
@@ -248,16 +290,18 @@ fn collect_inlined_class_ptrs(
         .collect()
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
     cache: &DashMap<K, FastCacheEntry>,
@@ -309,16 +353,18 @@ fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
 
 /// Retired fast-JIT function along with its method key, declaring class pointer, and inlined class
 /// pointers so CHA invalidation and class unloading can reset still-executing retired frames.
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 type RetiredFastEntry = (
     usize,
@@ -328,16 +374,18 @@ type RetiredFastEntry = (
 );
 
 /// RAII token tracking one in-flight compilation attempt in [`cha::ChaRegistry`].
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 struct ChaCompileGuard<'a> {
     cha: &'a std::sync::Mutex<cha::ChaRegistry>,
@@ -345,16 +393,18 @@ struct ChaCompileGuard<'a> {
     finished: bool,
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 impl<'a> ChaCompileGuard<'a> {
     fn begin(cha: &'a std::sync::Mutex<cha::ChaRegistry>) -> Self {
@@ -382,16 +432,18 @@ impl<'a> ChaCompileGuard<'a> {
     }
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 impl Drop for ChaCompileGuard<'_> {
     fn drop(&mut self) {
@@ -402,6 +454,18 @@ impl Drop for ChaCompileGuard<'_> {
                 .abort_compile(self.compile_id);
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, f)
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// Background Tier-2 recompilation job dispatched asynchronously off the mutator thread.
@@ -430,16 +494,18 @@ struct Tier2Job {
     generation: usize,
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 type OsrCacheKey = (usize, usize, Vec<ristretto_jit::fast::FastValueKind>);
 
@@ -447,153 +513,237 @@ type OsrCacheKey = (usize, usize, Vec<ristretto_jit::fast::FastValueKind>);
 /// Class Hierarchy Analysis (CHA), Tier-2 background specialization, OSR, and per-VM caching.
 pub struct Compiler {
     /// Production flat-heap fast-path Cranelift compiler.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[expect(clippy::struct_field_names)]
     fast_compiler: ristretto_jit::fast::FastCompiler,
     /// Per-VM cache of compiled flat-heap fast functions (`None` = rejected/uncompilable).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     fast_cache: Arc<DashMap<usize, FastCacheEntry>>,
     /// Per-VM cache of OSR-compiled loop-header entries keyed by `(method_ptr, osr_bci, local_kinds)`.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     osr_cache: DashMap<OsrCacheKey, FastCacheEntry>,
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    osr_bci_index: DashMap<(usize, usize), bool>,
     /// Invocation counters for tiered compilation of hot methods, tagged with declaring class ptr.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     fast_invocations: DashMap<usize, (usize, std::sync::atomic::AtomicU32)>,
     /// Retired `FastFunction`s kept alive after class redefinition/Tier-2 promotion so in-flight
     /// native frames remain valid while their `CallIc` tables have been reset.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     retired_fast_functions: std::sync::Mutex<Vec<RetiredFastEntry>>,
     /// Compilations which span a class redefinition or CHA invalidation cannot publish stale targets.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     generation: std::sync::atomic::AtomicUsize,
     /// Non-final classes (`Arc::as_ptr` addresses) assumed finalizer-free when eliding
     /// `java/lang/Object.<init>()V`; cleared and invalidated if a finalizable subclass is linked.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     non_finalizable_assumed_classes: std::sync::Mutex<ahash::AHashSet<usize>>,
     /// Class Hierarchy Analysis (CHA) registry tracking linked subclasses, interface implementors,
     /// and live single-implementation assumptions.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     cha: std::sync::Mutex<cha::ChaRegistry>,
     /// Accumulated concrete receiver `type_id` profiles per `(method_ptr, bci)` across Tier-1/Tier-2
     /// slow-path calls (up to 4 unique IDs; 5th saturates to megamorphic via `u32::MAX` sentinel).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
-    observed_call_receivers: DashMap<(usize, u32), [u32; 4]>,
+    observed_call_receivers: DashMap<(usize, u32), [u32; 8]>,
     /// Number of Tier-2 compilations attempted per `method_ptr` in the current generation (max 2).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     tier2_attempts: DashMap<usize, u8>,
     /// Methods currently queued or compiling on the background Tier-2 worker thread.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     tier2_in_flight: dashmap::DashSet<usize>,
+    /// Methods that have entered a Phase-2 unbiased megamorphic re-profile (`T3 -> T2`) so their
+    /// next megamorphic promotion compiles final Tier-4 code (`mega_profile_threshold = None`).
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    reprofiled_mega: dashmap::DashSet<usize>,
+    /// Methods whose active IC table has a `MEGAMORPHIC` site or a Tier-2 guard-miss PIC site,
+    /// polled on safepoints so loop-free leaf methods also promote without sitting on
+    /// `shadow_frame_top` at a safepoint.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    reopt_candidate_methods: DashMap<usize, (Arc<Class>, Arc<Method>)>,
+    /// Safepoint tick counter throttling `poll_reopt_candidates` watchlist scans on `wasm32`.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    reopt_poll_ticks: std::sync::atomic::AtomicU32,
     /// Lazily spawned background Tier-2 compilation channel (zero startup overhead when unused).
     #[cfg(all(
         not(target_family = "wasm"),
@@ -608,29 +758,33 @@ pub struct Compiler {
     ))]
     tier2_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Tier2Job>>>,
     /// Set during `VM::drop` so background Tier-2 workers stop accepting or publishing jobs.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     shut_down: std::sync::atomic::AtomicBool,
     /// Per-method deoptimization trap counts for infinite-deopt-loop protection.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     deopt_counts: DashMap<usize, u32>,
     /// Whether tiered threshold compilation is enabled (`false` = `-Xbatch`, compile on first call).
@@ -641,16 +795,18 @@ pub struct Compiler {
     /// startup runs through the zero-compile-latency Stage-3 Register VM.
     bootstrapping: std::sync::atomic::AtomicBool,
     /// Shared VM metrics for recording JIT compilation counts and durations.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     metrics: Arc<ristretto_types::VmMetrics>,
     #[cfg(feature = "execution-profile")]
@@ -660,22 +816,45 @@ pub struct Compiler {
 impl std::fmt::Debug for Compiler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Compiler");
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         s.field("fast_cache_size", &self.fast_cache.len());
         s.field("batch_compilation_enabled", &self.batch_compilation_enabled)
             .field("interpreted", &self.interpreted)
             .finish_non_exhaustive()
     }
+}
+
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+struct ReadyReopt {
+    class: Arc<Class>,
+    method: Arc<Method>,
+    func: Arc<ristretto_jit::fast::FastFunction>,
+    pic_heal_ready: bool,
+    t1_ready: bool,
 }
 
 impl Compiler {
@@ -721,6 +900,7 @@ impl Compiler {
                 fast_compiler,
                 fast_cache: Arc::new(DashMap::new()),
                 osr_cache: DashMap::new(),
+                osr_bci_index: DashMap::new(),
                 fast_invocations: DashMap::new(),
                 retired_fast_functions: std::sync::Mutex::new(Vec::new()),
                 generation: std::sync::atomic::AtomicUsize::new(0),
@@ -729,6 +909,9 @@ impl Compiler {
                 observed_call_receivers: DashMap::new(),
                 tier2_attempts: DashMap::new(),
                 tier2_in_flight: dashmap::DashSet::new(),
+                reprofiled_mega: dashmap::DashSet::new(),
+                reopt_candidate_methods: DashMap::new(),
+                reopt_poll_ticks: std::sync::atomic::AtomicU32::new(0),
                 tier2_tx: std::sync::Mutex::new(None),
                 shut_down: std::sync::atomic::AtomicBool::new(false),
                 deopt_counts: DashMap::new(),
@@ -757,20 +940,66 @@ impl Compiler {
         }
     }
 
+    /// Creates a new WebAssembly JIT compiler backed by `wasm_jit_host`.
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub fn with_metrics_and_wasm_host(
+        batch_compilation: bool,
+        interpreted: bool,
+        metrics: Arc<ristretto_types::VmMetrics>,
+        wasm_jit_host: Option<Arc<dyn ristretto_jit::fast::WasmJitHost>>,
+    ) -> Option<Self> {
+        let host = wasm_jit_host?;
+        let fast_compiler = match ristretto_jit::fast::FastCompiler::with_wasm_host(host) {
+            Ok(compiler) => compiler,
+            Err(error) => {
+                debug!("Wasm JIT compiler not available: {error:?}");
+                return None;
+            }
+        };
+        Some(Self {
+            fast_compiler,
+            fast_cache: Arc::new(DashMap::new()),
+            osr_cache: DashMap::new(),
+            osr_bci_index: DashMap::new(),
+            fast_invocations: DashMap::new(),
+            retired_fast_functions: std::sync::Mutex::new(Vec::new()),
+            generation: std::sync::atomic::AtomicUsize::new(0),
+            non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
+            cha: std::sync::Mutex::new(cha::ChaRegistry::default()),
+            observed_call_receivers: DashMap::new(),
+            tier2_attempts: DashMap::new(),
+            tier2_in_flight: dashmap::DashSet::new(),
+            reprofiled_mega: dashmap::DashSet::new(),
+            reopt_candidate_methods: DashMap::new(),
+            reopt_poll_ticks: std::sync::atomic::AtomicU32::new(0),
+            shut_down: std::sync::atomic::AtomicBool::new(false),
+            deopt_counts: DashMap::new(),
+            batch_compilation_enabled: batch_compilation,
+            interpreted,
+            bootstrapping: std::sync::atomic::AtomicBool::new(false),
+            metrics,
+            #[cfg(feature = "execution-profile")]
+            execution_recorder: Arc::new(crate::execution_profile::Recorder::default()),
+        })
+    }
+
     /// Evicts all compiled functions and resets every `CallIc` table so class redefinition,
     /// class retransformation, or native-method prefix updates take effect immediately even for
     /// callers that were previously compiled or statically inlined.
     #[cfg_attr(
-        not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )),
         expect(
             clippy::unused_self,
@@ -778,16 +1007,18 @@ impl Compiler {
         )
     )]
     pub(crate) fn invalidate_all(&self) {
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         {
             let mut retired = self
@@ -823,9 +1054,12 @@ impl Compiler {
             }
             self.fast_cache.clear();
             self.osr_cache.clear();
+            self.osr_bci_index.clear();
             self.fast_invocations.clear();
             self.tier2_attempts.clear();
             self.tier2_in_flight.clear();
+            self.reprofiled_mega.clear();
+            self.reopt_candidate_methods.clear();
             self.non_finalizable_assumed_classes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -841,16 +1075,18 @@ impl Compiler {
     /// Evicts compiled functions and resets inline caches referencing unloaded classes or
     /// `TypeTable` IDs before those `type_id`s are recycled.
     #[cfg_attr(
-        not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )),
         expect(
             clippy::unused_self,
@@ -862,16 +1098,18 @@ impl Compiler {
         unloaded_class_ptrs: &ahash::AHashSet<usize>,
         unloaded_type_ids: &ahash::AHashSet<u32>,
     ) {
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         {
             let mut retired = self
@@ -909,15 +1147,20 @@ impl Compiler {
             );
             for key in &evict_drop {
                 self.tier2_attempts.remove(key);
+                self.reprofiled_mega.remove(key);
+                self.reopt_candidate_methods.remove(key);
                 self.deopt_counts.remove(key);
             }
-            let _ = evict_cache_for_unloaded(
+            let evicted_osr = evict_cache_for_unloaded(
                 &self.osr_cache,
                 &mut retired,
                 unloaded_class_ptrs,
                 unloaded_type_ids,
                 |k| k.0,
             );
+            for (method_ptr, osr_bci, _) in evicted_osr {
+                self.osr_bci_index.remove(&(method_ptr, osr_bci));
+            }
             let dropped_methods: ahash::AHashSet<usize> = evict_drop.into_iter().collect();
             self.observed_call_receivers.retain(|(method_ptr, _), arr| {
                 !dropped_methods.contains(method_ptr)
@@ -936,16 +1179,18 @@ impl Compiler {
                 .on_classes_unloaded(unloaded_class_ptrs);
             drop(retired);
         }
-        #[cfg(not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )))]
         {
             let _ = (unloaded_class_ptrs, unloaded_type_ids);
@@ -960,16 +1205,18 @@ impl Compiler {
     /// re-checking `has_finalizable_subclass` (`SeqCst` Dekker ordering with
     /// [`Self::on_finalizable_class_linked`]) so linking any future finalizable subclass
     /// invalidates compiled code before any instance of that subclass can be constructed.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn can_elide_object_init(&self, vm: &VM, caller_class: &Arc<Class>) -> bool {
         self.can_elide_object_init_with_flag(
@@ -978,16 +1225,18 @@ impl Compiler {
         )
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn can_elide_object_init_with_flag(
         &self,
@@ -1034,16 +1283,18 @@ impl Compiler {
     /// invalidates compiled functions and resets inline caches before any subclass instance can
     /// be constructed.
     #[cfg_attr(
-        not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )),
         expect(
             clippy::unused_self,
@@ -1051,16 +1302,18 @@ impl Compiler {
         )
     )]
     pub(crate) fn on_finalizable_class_linked(&self, class: &Arc<Class>) {
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         {
             let needs_invalidation = {
@@ -1087,16 +1340,18 @@ impl Compiler {
                 self.invalidate_all();
             }
         }
-        #[cfg(not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )))]
         {
             let _ = class;
@@ -1107,16 +1362,18 @@ impl Compiler {
     /// compiled code + inline caches if any ancestor class or interface was currently assumed to
     /// have a unique CHA implementation.
     #[cfg_attr(
-        not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )),
         expect(
             clippy::unused_self,
@@ -1124,16 +1381,18 @@ impl Compiler {
         )
     )]
     pub(crate) fn on_class_linked(&self, class: &Arc<Class>) {
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         {
             let affected = self
@@ -1145,16 +1404,18 @@ impl Compiler {
                 self.invalidate_cha_dependents(&affected);
             }
         }
-        #[cfg(not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )))]
         {
             let _ = class;
@@ -1163,16 +1424,18 @@ impl Compiler {
 
     /// Evicts and resets `CallIc`s ONLY for compiled methods that depended on a newly invalidated
     /// CHA superclass/interface (zero collateral invalidation of unrelated compiled methods!).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     fn invalidate_cha_dependents(&self, method_keys: &[usize]) {
         let affected_set: ahash::AHashSet<usize> = method_keys.iter().copied().collect();
@@ -1189,6 +1452,8 @@ impl Compiler {
         }
         for &key in method_keys {
             self.tier2_attempts.remove(&key);
+            self.reprofiled_mega.remove(&key);
+            self.reopt_candidate_methods.remove(&key);
             if let Some((_, entry)) = self.fast_cache.remove(&key)
                 && let Some(func) = entry.function
             {
@@ -1218,6 +1483,7 @@ impl Compiler {
             }
         }
         for k in evicted_osr_keys {
+            self.osr_bci_index.remove(&(k.0, k.1));
             self.osr_cache.remove(&k);
         }
         for old_addr in evicted_addrs {
@@ -1234,16 +1500,18 @@ impl Compiler {
     }
 
     /// Queries the VM's CHA registry for a linked class matching `name` and `predicate`.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn find_linked_class(
         &self,
@@ -1259,16 +1527,18 @@ impl Compiler {
 
     /// Queries CHA for a unique concrete `invokevirtual` target across `base` and all linked
     /// subclasses, registering `dependent_method_key` (and `compile_id`) atomically under the CHA lock.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn cha_single_virtual_target(
         &self,
@@ -1286,16 +1556,18 @@ impl Compiler {
     /// Queries CHA for a unique concrete public `invokeinterface` target across all linked
     /// implementors of `iface`, registering `dependent_method_key` (and `compile_id`) atomically
     /// under the CHA lock.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn cha_single_interface_target(
         &self,
@@ -1312,16 +1584,18 @@ impl Compiler {
 
     /// Records a concrete observed receiver Immix `type_id` at polymorphic call site
     /// `(method_ptr, bci)` for Tier-2 monomorphic/bimorphic speculative inlining.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn record_call_receiver(&self, method_ptr: usize, bci: u32, type_id: u32) {
         if method_ptr == 0 || type_id == 0 || type_id == u32::MAX {
@@ -1330,7 +1604,7 @@ impl Compiler {
         let mut entry = self
             .observed_call_receivers
             .entry((method_ptr, bci))
-            .or_insert([0; 4]);
+            .or_insert([0; 8]);
         let arr = entry.value_mut();
         if arr[0] == u32::MAX {
             return;
@@ -1344,22 +1618,24 @@ impl Compiler {
                 return;
             }
         }
-        // More than 4 distinct concrete receiver classes observed -> mark megamorphic.
+        // More than 8 distinct concrete receiver classes observed -> mark megamorphic.
         arr[0] = u32::MAX;
     }
 
     /// Returns accumulated observed receiver `type_id`s at `(method_ptr, bci)` (empty if none or
     /// megamorphic).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn observed_call_receivers(&self, method_ptr: usize, bci: u32) -> Vec<u32> {
         let Some(entry) = self.observed_call_receivers.get(&(method_ptr, bci)) else {
@@ -1374,16 +1650,18 @@ impl Compiler {
 
     /// Returns `true` if `(method_ptr, bci)` has already been observed as megamorphic (more than 3
     /// distinct concrete receiver classes) so Tier-2 avoids speculative guarded inlining.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn is_call_site_megamorphic(&self, method_ptr: usize, bci: u32) -> bool {
         let Some(entry) = self.observed_call_receivers.get(&(method_ptr, bci)) else {
@@ -1395,16 +1673,18 @@ impl Compiler {
 
     /// Handles a Register-VM deoptimization trap for `method_ptr`, evicting the deoptimized
     /// compiled function, redirecting caller `CallIc`s, and preventing infinite deopt loops.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn on_deopt(&self, method_ptr: usize) {
         const MAX_DEOPTS_BEFORE_INTERP: u32 = 4;
@@ -1442,16 +1722,18 @@ impl Compiler {
     /// Enqueues a background Tier-2 profile-guided recompilation for `method` when called from a
     /// populated `CallIc` slow path (ensuring methods reached via direct JIT-to-JIT calls also
     /// promote to Tier-2).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn maybe_enqueue_tier2_from_ic(
         &self,
@@ -1475,55 +1757,227 @@ impl Compiler {
     /// Signals VM teardown so background Tier-2 workers discard pending jobs and exit cleanly
     /// without retaining an `Arc<VM>`.
     #[cfg_attr(
-        not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )),
         expect(clippy::unused_self, reason = "no-op on targets without native JIT")
     )]
     pub(crate) fn shutdown(&self) {
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         {
             self.shut_down
                 .store(true, std::sync::atomic::Ordering::Release);
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let mut slot = self
-                .tier2_tx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(slot.take());
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let mut slot = self
+                    .tier2_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(slot.take());
+            }
         }
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
+    /// Returns the currently compiled tier (`1..=4`) of `method`, if cached.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    #[must_use]
+    pub(crate) fn compiled_tier(&self, method: &Arc<Method>) -> Option<u8> {
+        let key = cache_key(method);
+        self.fast_cache
+            .get(&key)?
+            .function
+            .as_ref()
+            .map(|f| f.tier())
+    }
+
+    /// Registers `method` on the bounded safepoint re-optimization watchlist so loop-free leaf
+    /// methods with `MEGAMORPHIC` sites or Tier-2 guard misses still promote on safepoints.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    pub(crate) fn register_reopt_candidate(&self, class: &Arc<Class>, method: &Arc<Method>) {
+        let key = cache_key(method);
+        if !self.reopt_candidate_methods.contains_key(&key) {
+            self.reopt_candidate_methods
+                .insert(key, (class.clone(), method.clone()));
+        }
+    }
+
+    /// Polls registered megamorphic / Tier-2 guard-miss candidates during a safepoint so loop-free
+    /// leaf methods promote without sitting on `shadow_frame_top` at a safepoint.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    pub(crate) fn poll_reopt_candidates(&self, vm: &VM) {
+        if self.reopt_candidate_methods.is_empty()
+            || self.interpreted
+            || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if cfg!(target_family = "wasm")
+            && (self
+                .reopt_poll_ticks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                & 3)
+                != 0
+        {
+            return;
+        }
+        let mut stale_keys: Vec<usize> = Vec::new();
+        let mut ready: Vec<ReadyReopt> = Vec::new();
+        for entry in &self.reopt_candidate_methods {
+            let key = *entry.key();
+            let func = {
+                let Some(cached) = self.fast_cache.get(&key) else {
+                    stale_keys.push(key);
+                    continue;
+                };
+                let Some(func_ref) = cached.function.as_ref() else {
+                    stale_keys.push(key);
+                    continue;
+                };
+                if func_ref.tier() >= 4 {
+                    stale_keys.push(key);
+                    continue;
+                }
+                if !func_ref.ic_table().has_any_reopt_ready() {
+                    continue;
+                }
+                Arc::clone(func_ref)
+            };
+            let tier = func.tier();
+            let attempts = self.tier2_attempts.get(&key).map_or(0, |a| *a);
+            if attempts >= 5 {
+                stale_keys.push(key);
+                continue;
+            }
+            let (class, method) = entry.value();
+            let max_pic_heal_attempts: u8 = if cfg!(target_family = "wasm")
+                && method.code().len() > 48
+                && !ristretto_jit::fast::FastCompiler::has_loop(method.definition())
+            {
+                2
+            } else {
+                3
+            };
+            let is_reprof = self.reprofiled_mega.contains(&key);
+            if tier == 2
+                && attempts >= max_pic_heal_attempts
+                && !is_reprof
+                && !func.ic_table().has_megamorphic_sites()
+            {
+                stale_keys.push(key);
+                continue;
+            }
+            let mega_ready = func.ic_table().take_mega_profile_ready();
+            let t1_ready = !mega_ready && tier == 1 && func.ic_table().take_t1_promote_ready();
+            let pic_heal_ready = !mega_ready
+                && !t1_ready
+                && tier == 2
+                && attempts < max_pic_heal_attempts
+                && !is_reprof
+                && func.ic_table().take_pic_miss_reopt_ready();
+            if mega_ready || t1_ready || pic_heal_ready {
+                ready.push(ReadyReopt {
+                    class: class.clone(),
+                    method: method.clone(),
+                    func: func.clone(),
+                    pic_heal_ready,
+                    t1_ready,
+                });
+                if (t1_ready || pic_heal_ready) && !func.ic_table().has_megamorphic_sites() {
+                    stale_keys.push(key);
+                }
+                if cfg!(target_family = "wasm") && ready.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        for key in stale_keys {
+            self.reopt_candidate_methods.remove(&key);
+        }
+        for item in ready {
+            self.maybe_enqueue_tier2_inner(
+                vm,
+                &item.class,
+                &item.method,
+                &item.func,
+                item.pic_heal_ready,
+                item.t1_ready,
+            );
+        }
+    }
+
     pub(crate) fn maybe_enqueue_tier2(
         &self,
         vm: &VM,
@@ -1531,111 +1985,175 @@ impl Compiler {
         method: &Arc<Method>,
         old_fn: &Arc<ristretto_jit::fast::FastFunction>,
     ) {
-        const MAX_TIER2_ATTEMPTS: u8 = 2;
+        self.maybe_enqueue_tier2_inner(vm, class, method, old_fn, false, false);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tier-2 eligibility checks, wasm synchronous fallback, and native background worker dispatch"
+    )]
+    fn maybe_enqueue_tier2_inner(
+        &self,
+        vm: &VM,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        old_fn: &Arc<ristretto_jit::fast::FastFunction>,
+        pic_miss_reopt: bool,
+        t1_hot_promote: bool,
+    ) {
+        const MAX_TIER2_ATTEMPTS: u8 = 5;
+        let key = cache_key(method);
+        let attempts_so_far = self.tier2_attempts.get(&key).map_or(0, |a| *a);
+        if attempts_so_far >= MAX_TIER2_ATTEMPTS {
+            return;
+        }
+        let is_reprofile = old_fn.tier() == 2 && self.reprofiled_mega.contains(&key);
+        let has_hot_mega = match old_fn.tier() {
+            3 => old_fn.ic_table().has_hot_megamorphic_profile_above(
+                ristretto_jit::fast::CallIcMega::MEGA_PROFILE_RESPECIALIZE_THRESHOLD,
+            ),
+            2 if is_reprofile => old_fn.ic_table().has_hot_megamorphic_profile_above(
+                ristretto_jit::fast::CallIcMega::MEGA_PROFILE_REPROFILE_THRESHOLD,
+            ),
+            _ => old_fn.ic_table().has_hot_megamorphic_profile(),
+        };
+        let max_pic_heal_attempts: u8 = if cfg!(target_family = "wasm")
+            && method.code().len() > 48
+            && !ristretto_jit::fast::FastCompiler::has_loop(method.definition())
+        {
+            2
+        } else {
+            3
+        };
+        let has_new_t2_pic = pic_miss_reopt
+            && old_fn.tier() == 2
+            && !is_reprofile
+            && attempts_so_far < max_pic_heal_attempts
+            && old_fn.ic_table().has_populated_guarded_miss();
+        let eligible = match old_fn.tier() {
+            0 | 1 => {
+                old_fn.ic_table().has_populated_pic_sites()
+                    || has_hot_mega
+                    || (t1_hot_promote && old_fn.ic_table().has_t1_promotion_sites())
+            }
+            2 => has_hot_mega || has_new_t2_pic,
+            3 => has_hot_mega,
+            _ => false,
+        };
         if self.interpreted
             || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
-            || old_fn.tier() >= 2
+            || !eligible
             || !class.is_linked()
             || can_redefine_classes(vm)
-            || !old_fn.ic_table().has_populated_pic_sites()
         {
             return;
         }
+        #[cfg(not(target_family = "wasm"))]
         let Some(compiler_arc) = vm.compiler_arc() else {
             return;
         };
-        let key = cache_key(method);
-        if self
-            .tier2_attempts
-            .get(&key)
-            .is_some_and(|a| *a >= MAX_TIER2_ATTEMPTS)
-        {
-            return;
-        }
         if !self.tier2_in_flight.insert(key) {
             return;
         }
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
-        let job = Tier2Job {
-            compiler: Arc::downgrade(compiler_arc),
-            gc: Arc::downgrade(vm.garbage_collector()),
-            method_registry: Arc::clone(vm.method_registry_arc()),
-            reg_vm_cache: Arc::clone(vm.reg_vm_cache_arc()),
-            verify_mode: vm.configuration().verify_mode(),
-            finalization_enabled: ristretto_types::VM::finalization_enabled(vm),
-            jvmti: Arc::downgrade(vm.jvmti_manager()),
-            class: class.clone(),
-            method: method.clone(),
-            old_fn: old_fn.clone(),
-            generation,
-        };
-        let tx = {
-            let mut slot = self
-                .tier2_tx
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
-                self.tier2_in_flight.remove(&key);
-                return;
-            }
-            if slot.is_none() {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(512);
-                let _ = std::thread::Builder::new()
-                    .name("ristretto-jit-t2".to_owned())
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn(move || {
-                        while let Ok(job) = rx.recv() {
-                            let (Some(compiler), Some(gc), Some(jvmti)) = (
-                                job.compiler.upgrade(),
-                                job.gc.upgrade(),
-                                job.jvmti.upgrade(),
-                            ) else {
-                                continue;
-                            };
-                            if compiler
-                                .shut_down
-                                .load(std::sync::atomic::Ordering::Acquire)
-                                || jvmti.is_active()
-                            {
-                                continue;
+        #[cfg(target_family = "wasm")]
+        {
+            let ctx = InlineContext {
+                compiler: Some(self),
+                gc: vm.garbage_collector(),
+                method_registry: vm.method_registry_arc(),
+                reg_vm_cache: vm.reg_vm_cache_arc(),
+                verify_mode: vm.configuration().verify_mode(),
+                finalization_enabled: ristretto_types::VM::finalization_enabled(vm),
+                can_redefine_classes: can_redefine_classes(vm),
+            };
+            self.compile_tier2_sync(ctx, class, method, old_fn, generation);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let job = Tier2Job {
+                compiler: Arc::downgrade(compiler_arc),
+                gc: Arc::downgrade(vm.garbage_collector()),
+                method_registry: Arc::clone(vm.method_registry_arc()),
+                reg_vm_cache: Arc::clone(vm.reg_vm_cache_arc()),
+                verify_mode: vm.configuration().verify_mode(),
+                finalization_enabled: ristretto_types::VM::finalization_enabled(vm),
+                jvmti: Arc::downgrade(vm.jvmti_manager()),
+                class: class.clone(),
+                method: method.clone(),
+                old_fn: old_fn.clone(),
+                generation,
+            };
+            let tx = {
+                let mut slot = self
+                    .tier2_tx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
+                    self.tier2_in_flight.remove(&key);
+                    return;
+                }
+                if slot.is_none() {
+                    let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(512);
+                    let _ = std::thread::Builder::new()
+                        .name("ristretto-jit-t2".to_owned())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            while let Ok(job) = rx.recv() {
+                                let (Some(compiler), Some(gc), Some(jvmti)) = (
+                                    job.compiler.upgrade(),
+                                    job.gc.upgrade(),
+                                    job.jvmti.upgrade(),
+                                ) else {
+                                    continue;
+                                };
+                                if compiler
+                                    .shut_down
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    || jvmti.is_active()
+                                {
+                                    continue;
+                                }
+                                let ctx = InlineContext {
+                                    compiler: Some(&compiler),
+                                    gc: &gc,
+                                    method_registry: &job.method_registry,
+                                    reg_vm_cache: &job.reg_vm_cache,
+                                    verify_mode: job.verify_mode,
+                                    finalization_enabled: job.finalization_enabled,
+                                    can_redefine_classes: jvmti.is_active(),
+                                };
+                                compiler.compile_tier2_sync(
+                                    ctx,
+                                    &job.class,
+                                    &job.method,
+                                    &job.old_fn,
+                                    job.generation,
+                                );
                             }
-                            let ctx = InlineContext {
-                                compiler: Some(&compiler),
-                                gc: &gc,
-                                method_registry: &job.method_registry,
-                                reg_vm_cache: &job.reg_vm_cache,
-                                verify_mode: job.verify_mode,
-                                finalization_enabled: job.finalization_enabled,
-                                can_redefine_classes: jvmti.is_active(),
-                            };
-                            compiler.compile_tier2_sync(
-                                ctx,
-                                &job.class,
-                                &job.method,
-                                &job.old_fn,
-                                job.generation,
-                            );
-                        }
-                    });
-                *slot = Some(tx);
+                        });
+                    *slot = Some(tx);
+                }
+                slot.clone()
+            };
+            if tx.is_none_or(|sender| sender.try_send(job).is_err()) {
+                self.tier2_in_flight.remove(&key);
             }
-            slot.clone()
-        };
-        if tx.is_none_or(|sender| sender.try_send(job).is_err()) {
-            self.tier2_in_flight.remove(&key);
         }
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     fn retire_replaced_entry(
         &self,
@@ -1667,11 +2185,22 @@ impl Compiler {
                         .replace_target_addr(old_addr, new_addr, &new_owner);
                 }
             }
+            for entry in &self.osr_cache {
+                if let Some(func) = &entry.value().function {
+                    func.ic_table()
+                        .replace_target_addr(old_addr, new_addr, &new_owner);
+                }
+            }
         } else {
             for (_, _, _, existing) in retired.iter() {
                 existing.ic_table().invalidate_target_addr(old_addr);
             }
             for entry in self.fast_cache.iter() {
+                if let Some(func) = &entry.value().function {
+                    func.ic_table().invalidate_target_addr(old_addr);
+                }
+            }
+            for entry in &self.osr_cache {
                 if let Some(func) = &entry.value().function {
                     func.ic_table().invalidate_target_addr(old_addr);
                 }
@@ -1688,16 +2217,18 @@ impl Compiler {
     /// Executes a synchronous background Tier-2 compilation using accumulated PIC + Register-VM
     /// receiver profiles and atomically swaps the optimized function into `fast_cache`,
     /// redirecting callers' `CallIc` entries to the new Tier-2 entry point.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[expect(
         clippy::too_many_lines,
@@ -1725,13 +2256,22 @@ impl Compiler {
         {
             return;
         }
-        {
+        let _attempt_num = {
             let mut attempts = self.tier2_attempts.entry(key).or_insert(0);
-            if *attempts >= 2 {
+            if *attempts >= 5 {
                 return;
             }
             *attempts += 1;
-        }
+            *attempts
+        };
+        let mega_mode = if old_fn.tier() == 3 {
+            self.reprofiled_mega.insert(key);
+            MegaReoptMode::Reprofile
+        } else if old_fn.tier() == 2 && self.reprofiled_mega.contains(&key) {
+            MegaReoptMode::Final
+        } else {
+            MegaReoptMode::Normal
+        };
         let mut cha_guard = ChaCompileGuard::begin(&self.cha);
 
         let class_file = method
@@ -1749,13 +2289,16 @@ impl Compiler {
             method,
             Some(old_fn),
             cha_guard.id(),
+            mega_mode,
         );
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
-        let heap = crate::fast_jit::flat_heap_abi(ctx.gc.arena().is_always_contiguous());
+        let arena = ctx.gc.arena();
+        let heap =
+            crate::fast_jit::flat_heap_abi(arena.is_always_contiguous(), arena.uses_inline_cards());
         let compile_started = ristretto_types::metrics::monotonic_now();
-        let compiled = stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, || {
+        let compiled = with_compile_stack(|| {
             self.fast_compiler.compile_with_inliner(
                 &class_file,
                 method.definition(),
@@ -1778,13 +2321,29 @@ impl Compiler {
         function
             .ic_table()
             .retain_owner(Arc::new((root_owner, method.clone())));
+        let tag = match function.tier() {
+            4.. => "T4",
+            3 => "T3",
+            _ => "T2",
+        };
         log_fast_jit_symbol(
-            "T2",
+            tag,
             class,
             method,
             function.entry_point_addr(),
             function.code_bytes(),
         );
+        if cfg!(target_family = "wasm")
+            && old_fn.tier() == 2
+            && function.tier() == 2
+            && !self.reprofiled_mega.contains(&key)
+            && function.code_bytes() == old_fn.code_bytes()
+        {
+            // Guard-miss healing produced an identical Tier-2 body (e.g. missing target is
+            // non-inlineable); stop re-healing and skip walking all IC tables.
+            self.tier2_attempts.insert(key, 5);
+            return;
+        }
         let tier2_fn = Arc::new(function);
 
         let mut retired = self
@@ -1819,16 +2378,18 @@ impl Compiler {
 
     /// Compiles and caches an On-Stack Replacement (OSR) loop-header entry point for `(method,
     /// osr_bci, local_kinds)` so hot interpreted loops promote directly into native Cranelift code.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) async fn compile_osr(
         &self,
@@ -1855,7 +2416,8 @@ impl Compiler {
         }
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let declaring_class_ptr = Arc::as_ptr(class) as usize;
-        let osr_key = (cache_key(method), osr_bci, local_kinds.to_vec());
+        let method_key = cache_key(method);
+        let osr_key = (method_key, osr_bci, local_kinds.to_vec());
         if let Some(entry) = self.osr_cache.get(&osr_key) {
             return entry.function.clone();
         }
@@ -1864,6 +2426,7 @@ impl Compiler {
             .cloned()
             .unwrap_or_else(|| class.current_class_file());
         if !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition()) {
+            self.osr_bci_index.insert((method_key, osr_bci), false);
             self.osr_cache
                 .insert(osr_key, FastCacheEntry::rejected(declaring_class_ptr));
             return None;
@@ -1878,10 +2441,11 @@ impl Compiler {
         let class_ptr = Arc::as_ptr(&root_owner) as usize;
         let method_ptr = Arc::as_ptr(method) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
+        let arena = vm.garbage_collector().arena();
         let heap =
-            crate::fast_jit::flat_heap_abi(vm.garbage_collector().arena().is_always_contiguous());
+            crate::fast_jit::flat_heap_abi(arena.is_always_contiguous(), arena.uses_inline_cards());
         let compile = || {
-            stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, || {
+            with_compile_stack(|| {
                 self.fast_compiler.compile_osr(
                     &class_file,
                     method.definition(),
@@ -1918,6 +2482,8 @@ impl Compiler {
         {
             return None;
         }
+        let ok = compiled.is_some();
+        self.osr_bci_index.insert((method_key, osr_bci), ok);
         self.osr_cache
             .entry(osr_key)
             .or_insert(FastCacheEntry {
@@ -1927,6 +2493,30 @@ impl Compiler {
             })
             .function
             .clone()
+    }
+
+    /// Returns cached OSR status for `(method, osr_bci)`:
+    /// - `Some(true)`: at least one compiled OSR entry exists for this loop header
+    /// - `Some(false)`: OSR compilation was attempted and failed/rejected
+    /// - `None`: OSR has not been attempted for this loop header yet
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    #[inline]
+    pub(crate) fn osr_bci_status(&self, method: &Arc<Method>, osr_bci: usize) -> Option<bool> {
+        self.osr_bci_index
+            .get(&(cache_key(method), osr_bci))
+            .map(|entry| *entry.value())
     }
 
     /// Enables or disables VM bootstrap deferral mode.
@@ -1940,16 +2530,18 @@ impl Compiler {
     }
 
     /// Returns whether VM bootstrap deferral mode is active.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[inline]
     #[must_use]
@@ -1972,16 +2564,18 @@ impl Compiler {
     }
 
     /// Returns the cached compiled fast-JIT function for `method`, if it has already been compiled.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn lookup_fast_compiled(
         &self,
@@ -1994,16 +2588,18 @@ impl Compiler {
 
     /// Returns `true` if `method` is permanently ineligible for fast JIT compilation (interpreted
     /// mode, native/abstract, daemon-blocking, or already cached as rejected).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn is_fast_rejected(&self, class: &Class, method: &Arc<Method>) -> bool {
         if self.interpreted
@@ -2025,17 +2621,23 @@ impl Compiler {
     /// (`main`/`run`), application methods with loops, or once a method reaches the hot invocation
     /// threshold (`16` calls), avoiding cold JDK bootstrap compilation overhead. When batch
     /// compilation is disabled (`-Xbatch`), compiles eligible methods synchronously on first call.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fast-JIT cache lookup, tier promotion trigger, CHA registration, and synchronous compilation"
+    )]
     pub(crate) async fn compile_fast(
         &self,
         vm: &VM,
@@ -2058,23 +2660,45 @@ impl Compiler {
         if let Some(entry) = self.fast_cache.get(&key) {
             let cached = entry.function.clone();
             drop(entry);
-            if let Some(func) = &cached
-                && func.tier() == 1
-                && func.ic_table().has_populated_pic_sites()
-            {
-                let count = self
-                    .fast_invocations
-                    .entry(key)
-                    .or_insert_with(|| (declaring_class_ptr, std::sync::atomic::AtomicU32::new(0)))
-                    .1
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let threshold = if is_jdk_class_name(class.name()) {
-                    32
-                } else {
-                    4
-                };
-                if count + 1 >= threshold {
-                    self.maybe_enqueue_tier2(vm, class, method, func);
+            if let Some(func) = &cached {
+                let tier = func.tier();
+                let ic_tbl = func.ic_table();
+                let wants_promote = (tier == 1
+                    && (!cfg!(target_family = "wasm")
+                        || (method.name() != "<init>"
+                            && (method.code().len() <= 640
+                                || ristretto_jit::fast::FastCompiler::has_loop(
+                                    method.definition(),
+                                ))))
+                    && (ic_tbl.has_populated_pic_sites() || ic_tbl.has_hot_megamorphic_profile()))
+                    || (tier == 2 && ic_tbl.has_hot_megamorphic_profile());
+                if wants_promote {
+                    let count = self
+                        .fast_invocations
+                        .entry(key)
+                        .or_insert_with(|| {
+                            (declaring_class_ptr, std::sync::atomic::AtomicU32::new(0))
+                        })
+                        .1
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let threshold = if is_jdk_class_name(class.name()) {
+                        if cfg!(target_family = "wasm") {
+                            2_048
+                        } else {
+                            32
+                        }
+                    } else if self.batch_compilation_enabled {
+                        if cfg!(target_family = "wasm") {
+                            2_048
+                        } else {
+                            8
+                        }
+                    } else {
+                        4
+                    };
+                    if count + 1 >= threshold {
+                        self.maybe_enqueue_tier2(vm, class, method, func);
+                    }
                 }
             }
             return cached;
@@ -2109,9 +2733,25 @@ impl Compiler {
         let eager = name == "jdk/internal/vm/vector/VectorSupport"
             || (!is_jdk
                 && method_name != "<clinit>"
-                && (!self.batch_compilation_enabled || has_loop));
+                && (!self.batch_compilation_enabled
+                    || (has_loop && !cfg!(target_family = "wasm"))));
         if !eager {
-            let threshold = if is_jdk {
+            let code_len = method.code().len();
+            let threshold = if cfg!(target_family = "wasm") {
+                if is_jdk {
+                    if has_loop { 64 } else { 256 }
+                } else if has_loop {
+                    4
+                } else if method_name == "<init>" {
+                    512
+                } else if code_len <= 48 {
+                    128
+                } else if code_len <= 128 {
+                    256
+                } else {
+                    512
+                }
+            } else if is_jdk {
                 if has_loop { 32 } else { 128 }
             } else {
                 16
@@ -2131,16 +2771,18 @@ impl Compiler {
 
     /// Synchronously compiles `method` via the flat-heap fast JIT compiler with bytecode inlining
     /// of eligible hot callees (used by `CallIc`, `-Xbatch`, and hot/loop triggers).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     fn compile_fast_detached(
         &self,
@@ -2152,12 +2794,14 @@ impl Compiler {
         inliner: &VmInlineProvider<'_>,
     ) -> ristretto_jit::Result<ristretto_jit::fast::FastFunction> {
         let symbols = crate::fast_jit::fast_helper_symbols();
-        let heap = crate::fast_jit::flat_heap_abi(inliner.ctx.gc.arena().is_always_contiguous());
+        let arena = inliner.ctx.gc.arena();
+        let heap =
+            crate::fast_jit::flat_heap_abi(arena.is_always_contiguous(), arena.uses_inline_cards());
         // Detach this mutator thread's GC safepoint state while Cranelift compiles bytecode into
         // native code so concurrent GC handshakes never spin-wait on JIT compilation. Compilation
         // only reads immutable class/method metadata and never accesses GC heap objects.
         let compile = || {
-            stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, || {
+            with_compile_stack(|| {
                 self.fast_compiler.compile_with_inliner(
                     class_file, method_def, class_ptr, method_ptr, heap, &symbols, inliner,
                 )
@@ -2170,16 +2814,18 @@ impl Compiler {
         }
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[expect(
         clippy::too_many_lines,
@@ -2307,7 +2953,8 @@ impl Compiler {
         {
             return None;
         }
-        self.fast_cache
+        let published = self
+            .fast_cache
             .entry(key)
             .or_insert(FastCacheEntry {
                 declaring_class_ptr,
@@ -2315,7 +2962,19 @@ impl Compiler {
                 function: compiled,
             })
             .function
-            .clone()
+            .clone();
+        if cfg!(target_family = "wasm")
+            && let Some(func) = &published
+            && func.tier() == 1
+            && func.ic_table().has_t1_promotion_sites()
+            && method.name() != "<init>"
+            && (!is_jdk_class_name(class.name()) || method.code().len() <= 64)
+            && (method.code().len() <= 640
+                || ristretto_jit::fast::FastCompiler::has_loop(method.definition()))
+        {
+            self.register_reopt_candidate(class, method);
+        }
+        published
     }
 
     /// Compiles and caches a lightweight fast-JIT trampoline for any synchronous (`Sync`,
@@ -2324,16 +2983,18 @@ impl Compiler {
     ///
     /// Returns `None` if interpreted mode is active, the intrinsic is purely async, the method is
     /// `ACC_SYNCHRONIZED` (requires VM monitor acquisition), or the method is stack-sensitive.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn compile_sync_intrinsic(
         &self,
@@ -2382,16 +3043,23 @@ impl Compiler {
             || matches!(cname, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
             || cname.starts_with("java/lang/management/")
             || cname.starts_with("sun/management/");
+        let pure_no_gc = (cname == "java/lang/System"
+            && matches!(mname, "currentTimeMillis" | "nanoTime"))
+            || matches!(
+                cname,
+                "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"
+            );
         let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
             intrinsic,
             arg_kinds: arg_kinds.clone().into_boxed_slice(),
             ret_type,
             may_touch_monitors,
+            pure_no_gc,
         });
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
         let compile = || {
-            stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, || {
+            with_compile_stack(|| {
                 self.fast_compiler.compile_sync_intrinsic_trampoline(
                     arg_kinds,
                     return_kind,

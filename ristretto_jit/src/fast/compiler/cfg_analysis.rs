@@ -2,7 +2,7 @@
 
 use super::InlineProvider;
 use crate::Result;
-use crate::control_flow_graph::falls_through;
+use crate::control_flow_graph::{InstructionControlFlow, falls_through};
 use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::ConstantPool;
 use ristretto_classfile::attributes::{ExceptionTableEntry, Instruction};
@@ -31,6 +31,7 @@ impl BytecodeCfg {
         instructions: &[Instruction],
         blocks: &AHashMap<usize, cranelift::prelude::Block>,
         exception_table: &[ExceptionTableEntry],
+        entry_bci: usize,
     ) -> Result<Self> {
         let mut leaders: Vec<usize> = blocks.keys().copied().collect();
         leaders.sort_unstable();
@@ -44,12 +45,19 @@ impl BytecodeCfg {
         let mut block_ranges = vec![(0usize, 0usize); n];
         for (bi, &start_pc) in leaders.iter().enumerate() {
             let start_idx = pc_to_ins_idx.partition_point(|&pc| pc < start_pc);
-            let end_idx = if bi + 1 < n {
+            let next_leader_idx = if bi + 1 < n {
                 let next_pc = leaders[bi + 1];
                 pc_to_ins_idx.partition_point(|&pc| pc < next_pc)
             } else {
                 instructions.len()
             };
+            // Terminate the block at its first control-flow instruction so unreachable dead code
+            // immediately following an unconditional jump/throw/return (e.g. Scala 3's `nop; nop;
+            // athrow` after `goto`) does not mask the real terminator and erase outgoing CFG edges.
+            let end_idx = instructions[start_idx..next_leader_idx]
+                .iter()
+                .position(InstructionControlFlow::changes_control_flow)
+                .map_or(next_leader_idx, |rel| start_idx + rel + 1);
             block_ranges[bi] = (start_idx, end_idx);
         }
 
@@ -86,10 +94,10 @@ impl BytecodeCfg {
             }
         }
 
-        // Compute RPO over normal CFG starting at entry block `0`.
+        // Compute RPO over normal CFG starting at `entry_bci` (`0` for normal calls, `osr_bci` for OSR).
         let mut visited = vec![false; n];
         let mut postorder = Vec::with_capacity(n);
-        if let Some(&entry_bi) = leader_index.get(&0) {
+        if let Some(&entry_bi) = leader_index.get(&entry_bci) {
             let mut stack: Vec<(usize, usize)> = vec![(entry_bi, 0)];
             visited[entry_bi] = true;
             while let Some((node, next_edge)) = stack.last_mut() {
@@ -204,6 +212,78 @@ impl BytecodeCfg {
         Some(self.leaders[self.preds[bi][0]])
     }
 
+    /// Returns the unique live normal predecessor PC of `bci` after pruning unreachable blocks
+    /// and constant-folded branch edges in `analysis`.
+    pub(super) fn single_live_pred_pc(
+        &self,
+        bci: usize,
+        instructions: &[Instruction],
+        pc_of_ins: &[usize],
+        analysis: Option<&super::pipeline::BytecodeAnalysis>,
+    ) -> Option<usize> {
+        let Some(a) = analysis else {
+            return self.single_pred_pc(bci);
+        };
+        let &bi = self.leader_index.get(&bci)?;
+        if self.handler_blocks.contains(&bi) {
+            return None;
+        }
+        let mut live_pred: Option<usize> = None;
+        for &p in &self.preds[bi] {
+            let (start_idx, end_idx) = self.block_ranges[p];
+            if start_idx >= end_idx || !a.reachable[start_idx] {
+                continue;
+            }
+            let last_idx = end_idx - 1;
+            if let Some(taken) = a.folded_branch[last_idx] {
+                let edge_live = if taken {
+                    let last_pc = pc_of_ins[last_idx];
+                    instructions[last_idx].branch_offsets().any(|off| {
+                        i64::try_from(last_pc)
+                            .ok()
+                            .and_then(|pc| usize::try_from(pc + i64::from(off)).ok())
+                            == Some(bci)
+                    })
+                } else {
+                    pc_of_ins.get(end_idx).copied() == Some(bci)
+                };
+                if !edge_live {
+                    continue;
+                }
+            }
+            if live_pred.is_some() {
+                return None;
+            }
+            live_pred = Some(self.leaders[p]);
+        }
+        live_pred
+    }
+
+    /// Returns `true` if `bci` is an exception handler entry point in this CFG.
+    #[inline]
+    pub(super) fn is_handler_pc(&self, bci: usize) -> bool {
+        self.leader_index
+            .get(&bci)
+            .is_some_and(|bi| self.handler_blocks.contains(bi))
+    }
+
+    /// Returns `true` if `bci` is not an exception handler, has at least one normal predecessor,
+    /// and every normal predecessor block leader satisfies `pred_ok`.
+    #[inline]
+    pub(super) fn all_preds_satisfy(
+        &self,
+        bci: usize,
+        mut pred_ok: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let Some(&bi) = self.leader_index.get(&bci) else {
+            return false;
+        };
+        if self.handler_blocks.contains(&bi) || self.preds[bi].is_empty() {
+            return false;
+        }
+        self.preds[bi].iter().all(|&p| pred_ok(self.leaders[p]))
+    }
+
     /// Computes exact live JVM local variable types (`(slot, FastValueKind)`) at each requested
     /// bytecode offset in `target_bcis` via forward dataflow over the CFG (including exception
     /// edges). Handles `javac` local-slot reuse across disjoint loops and branches cleanly.
@@ -214,6 +294,7 @@ impl BytecodeCfg {
         max_locals: usize,
         param_slots: &[(usize, crate::control_flow_graph::StackType)],
         target_bcis: &AHashSet<usize>,
+        entry_bci: usize,
     ) -> AHashMap<usize, Vec<(u16, crate::fast::abi::FastValueKind)>> {
         use crate::control_flow_graph::StackType;
         use crate::fast::abi::FastValueKind;
@@ -305,10 +386,10 @@ impl BytecodeCfg {
             .map(|(pc, _)| pc)
             .collect();
         let mut in_states: Vec<Vec<SlotType>> = vec![vec![SlotType::Bot; max_locals]; n];
-        let Some(&entry_bi) = self.leader_index.get(&0) else {
+        let Some(&start_block_idx) = self.leader_index.get(&entry_bci) else {
             return out;
         };
-        in_states[entry_bi].fill(SlotType::Conflict);
+        in_states[start_block_idx].fill(SlotType::Conflict);
         for &(slot, st) in param_slots {
             if slot < max_locals {
                 let kind = match st {
@@ -319,14 +400,14 @@ impl BytecodeCfg {
                     StackType::Primitive(types::F64) => FastValueKind::Double,
                     StackType::Primitive(_) => continue,
                 };
-                in_states[entry_bi][slot] = SlotType::Exact(kind);
+                in_states[start_block_idx][slot] = SlotType::Exact(kind);
             }
         }
 
         let mut worklist = VecDeque::new();
         let mut in_queue = vec![false; n];
-        worklist.push_back(entry_bi);
-        in_queue[entry_bi] = true;
+        worklist.push_back(start_block_idx);
+        in_queue[start_block_idx] = true;
 
         let merge_into = |dst: &mut [SlotType], src: &[SlotType]| -> bool {
             let mut changed = false;

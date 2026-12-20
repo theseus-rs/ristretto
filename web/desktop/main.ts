@@ -246,6 +246,7 @@ function handleWorkerMessage(msg: {
     | { kind: 'pcm'; sampleRate: number; channels: number; pcm: Float32Array }
     | { kind: 'midi'; midi: Uint8Array }
   )[];
+  jitStats?: { compiled: number; released: number; tableLength: number };
 }) {
   if (msg.launchId !== undefined && msg.launchId !== activeLaunchId) {
     return;
@@ -280,6 +281,10 @@ function handleWorkerMessage(msg: {
       stopBtn.disabled = true;
       break;
     case 'tick': {
+      if (msg.jitStats) {
+        statusEl.dataset.jitCompiled = String(msg.jitStats.compiled);
+        statusEl.dataset.jitReleased = String(msg.jitStats.released);
+      }
       const windows = msg.windows ?? [];
       const hasVisible = windows.some((w) => w.visible);
       canvasHost.syncWindows(windows);

@@ -1,7 +1,8 @@
 use super::exceptions::record_error;
 use super::{
     arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
-    field_type_to_fast_kind, guard_ffi, root_thin_lock, run_async_gc_safe, with_fast_jit_stack,
+    field_type_to_fast_kind, guard_ffi, root_thin_lock, run_async_gc_safe_coop_then,
+    with_fast_jit_stack,
 };
 use crate::JavaError::NullPointerException;
 use crate::instruction::{
@@ -11,7 +12,7 @@ use crate::{Thread, VM};
 use ristretto_classfile::{
     BaseType, ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags, ReferenceKind,
 };
-use ristretto_classloader::{Class, GcObject, Value};
+use ristretto_classloader::{Class, GcObject, Method, Value};
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::MemberNameFlags;
 use ristretto_jit::fast::{FastFunction, FastIcTable, FastJitContext, FastValueKind, IndyIc};
 use ristretto_types::Assignable;
@@ -88,97 +89,190 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
             let thread = vm_ctx.thread.clone();
             let vm = vm_ctx.vm.clone();
             let gc = vm_ctx.gc.clone();
+            let pre_rooted_params: Option<Vec<Value>> = u16::try_from(cp_idx)
+                .ok()
+                .and_then(|cp_index| {
+                    caller_cf
+                        .constant_pool
+                        .try_get_invoke_dynamic(cp_index)
+                        .ok()
+                })
+                .and_then(|(_, nat_idx)| {
+                    caller_cf.constant_pool.try_get_name_and_type(*nat_idx).ok()
+                })
+                .and_then(|(_, desc_idx)| caller_cf.constant_pool.try_get_utf8(*desc_idx).ok())
+                .and_then(|desc| FieldType::parse_method_descriptor(desc).ok())
+                .map(|(param_types, _)| {
+                    param_types
+                        .iter()
+                        .zip(raw_args.iter().copied())
+                        .map(|(ft, raw)| decode_field_bits(&gc, ft, raw as i64))
+                        .collect()
+                });
             let raw_args_for_async = raw_args.clone();
+            let thread_fin = thread.clone();
+            let gc_fin = gc.clone();
             let site_bci = usize::try_from(bci).unwrap_or(0);
 
             let caller_unloadable = caller_class.is_unloadable();
-            let outcome = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let (_, nat_idx) = caller_cf.constant_pool.try_get_invoke_dynamic(cp_index)?;
-                let (_, desc_idx) = caller_cf.constant_pool.try_get_name_and_type(*nat_idx)?;
-                let desc = caller_cf.constant_pool.try_get_utf8(*desc_idx)?;
-                let indy_desc_str = desc.to_str_lossy().into_owned();
-                let (param_types, ret_type) = FieldType::parse_method_descriptor(desc)?;
+            let Some(outcome) = run_async_gc_safe_coop_then(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let (_, nat_idx) = caller_cf.constant_pool.try_get_invoke_dynamic(cp_index)?;
+                    let (_, desc_idx) = caller_cf.constant_pool.try_get_name_and_type(*nat_idx)?;
+                    let desc = caller_cf.constant_pool.try_get_utf8(*desc_idx)?;
+                    let indy_desc_str = desc.to_str_lossy().into_owned();
+                    let (param_types, ret_type) = FieldType::parse_method_descriptor(desc)?;
 
-                let call_site = resolve_call_site_for_class_file(
-                    &thread,
-                    &caller_class,
-                    &caller_method,
-                    &caller_cf,
-                    site_bci,
-                    cp_index,
-                )
-                .await?;
-
-                let is_frozen_constant_call_site = is_frozen_constant_call_site(&call_site);
-
-                let target_method_handle = thread
-                    .try_invoke(
-                        "java/lang/invoke/CallSite",
-                        "getTarget()Ljava/lang/invoke/MethodHandle;",
-                        std::slice::from_ref(&call_site),
+                    let call_site = resolve_call_site_for_class_file(
+                        &thread,
+                        &caller_class,
+                        &caller_method,
+                        &caller_cf,
+                        site_bci,
+                        cp_index,
                     )
                     .await?;
 
-                if is_frozen_constant_call_site {
-                    if let Some(const_val) = try_extract_constant_value(
-                        &target_method_handle,
-                        &param_types,
-                        ret_type.as_ref(),
-                    ) {
-                        return Ok::<_, crate::Error>(IndySlowOutcome::Constant {
-                            value: const_val,
-                            ret_type,
-                        });
-                    }
+                    let is_frozen_constant_call_site = is_frozen_constant_call_site(&call_site);
 
-                    if let Some((target_class, type_id, alloc_size, ctor_fn)) =
-                        try_resolve_constructor_fast(
-                            &vm,
-                            &thread,
-                            &gc,
+                    let target_method_handle = thread
+                        .try_invoke(
+                            "java/lang/invoke/CallSite",
+                            "getTarget()Ljava/lang/invoke/MethodHandle;",
+                            std::slice::from_ref(&call_site),
+                        )
+                        .await?;
+
+                    let parameters = if let Some(pre) = pre_rooted_params {
+                        pre
+                    } else {
+                        let mut p = Vec::with_capacity(param_types.len());
+                        for (ft, raw) in param_types.iter().zip(raw_args_for_async.iter().copied())
+                        {
+                            p.push(decode_field_bits(&gc, ft, raw as i64));
+                        }
+                        p
+                    };
+
+                    if is_frozen_constant_call_site {
+                        if let Some(const_val) = try_extract_constant_value(
                             &target_method_handle,
                             &param_types,
                             ret_type.as_ref(),
-                        )
-                        .await?
-                    {
-                        return Ok(IndySlowOutcome::ConstructFast {
-                            target_class,
-                            type_id,
-                            alloc_size,
-                            ctor_fn,
-                        });
-                    }
+                        ) {
+                            return Ok::<_, crate::Error>(IndySlowOutcome::Constant {
+                                value: const_val,
+                                ret_type,
+                            });
+                        }
 
-                    if let Some((callee_fn, has_receiver_null_check)) = try_resolve_direct_fast(
-                        &vm,
-                        &thread,
-                        &target_method_handle,
-                        &indy_desc_str,
-                        &param_types,
-                        ret_type.as_ref(),
-                        caller_unloadable,
-                    )
-                    .await?
-                    {
-                        return Ok(IndySlowOutcome::FastDirect {
+                        if let Some((target_class, ctor_method, type_id, alloc_size, ctor_fn)) =
+                            try_resolve_constructor_fast(
+                                &vm,
+                                &thread,
+                                &gc,
+                                &target_method_handle,
+                                &param_types,
+                                ret_type.as_ref(),
+                            )
+                            .await?
+                        {
+                            return Ok(IndySlowOutcome::ConstructFast {
+                                target_class,
+                                ctor_method,
+                                type_id,
+                                alloc_size,
+                                ctor_fn,
+                                parameters,
+                            });
+                        }
+
+                        if let Some((
+                            target_class,
+                            target_method,
                             callee_fn,
                             has_receiver_null_check,
-                        });
+                        )) = try_resolve_direct_fast(
+                            &vm,
+                            &thread,
+                            &target_method_handle,
+                            &indy_desc_str,
+                            &param_types,
+                            ret_type.as_ref(),
+                            caller_unloadable,
+                        )
+                        .await?
+                        {
+                            return Ok(IndySlowOutcome::FastDirect {
+                                target_class,
+                                target_method,
+                                callee_fn,
+                                has_receiver_null_check,
+                                parameters,
+                            });
+                        }
                     }
-                }
 
-                let mut parameters = Vec::with_capacity(param_types.len());
-                for (ft, raw) in param_types.iter().zip(raw_args_for_async.iter().copied()) {
-                    parameters.push(decode_field_bits(&gc, ft, raw as i64));
-                }
-
-                let result =
-                    invoke_method_handle_for_indy(&thread, &target_method_handle, parameters)
-                        .await?;
-                Ok(IndySlowOutcome::Executed { result, ret_type })
-            });
+                    let result =
+                        invoke_method_handle_for_indy(&thread, &target_method_handle, parameters)
+                            .await?;
+                    Ok(IndySlowOutcome::Executed { result, ret_type })
+                },
+                move |out| async move {
+                    match out {
+                        IndySlowOutcome::Constant { value, .. } => Ok(Some(value)),
+                        IndySlowOutcome::Executed { result, .. } => Ok(Some(result)),
+                        IndySlowOutcome::FastDirect {
+                            target_class,
+                            target_method,
+                            has_receiver_null_check,
+                            parameters,
+                            ..
+                        } => {
+                            if has_receiver_null_check
+                                && matches!(parameters.first(), None | Some(Value::Object(None)))
+                            {
+                                return Err(NullPointerException(None).into());
+                            }
+                            thread_fin
+                                .execute_from_fast_jit(
+                                    &target_class,
+                                    &target_method,
+                                    &parameters,
+                                    None,
+                                )
+                                .await
+                        }
+                        IndySlowOutcome::ConstructFast {
+                            target_class,
+                            ctor_method,
+                            parameters,
+                            ..
+                        } => {
+                            let obj =
+                                GcObject::try_new_instance_async(&gc_fin, &target_class).await?;
+                            let new_val = Value::Object(Some(obj));
+                            let mut ctor_params = Vec::with_capacity(parameters.len() + 1);
+                            ctor_params.push(new_val.clone());
+                            ctor_params.extend(parameters);
+                            let _ = thread_fin
+                                .execute_from_fast_jit(
+                                    &target_class,
+                                    &ctor_method,
+                                    &ctor_params,
+                                    None,
+                                )
+                                .await?;
+                            Ok(Some(new_val))
+                        }
+                    }
+                },
+            ) else {
+                return 0;
+            };
 
             match outcome {
                 Ok(IndySlowOutcome::Constant { value, ret_type }) => {
@@ -205,6 +299,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     type_id,
                     alloc_size,
                     ctor_fn,
+                    ..
                 }) => {
                     let ctor_fn_addr = ctor_fn.entry_point_addr();
                     populate_indy_construct(
@@ -229,6 +324,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                 Ok(IndySlowOutcome::FastDirect {
                     callee_fn,
                     has_receiver_null_check,
+                    ..
                 }) => {
                     populate_indy_direct(
                         ic,
@@ -267,13 +363,18 @@ enum IndySlowOutcome {
     },
     ConstructFast {
         target_class: Arc<Class>,
+        ctor_method: Arc<Method>,
         type_id: u32,
         alloc_size: u32,
         ctor_fn: Arc<FastFunction>,
+        parameters: Vec<Value>,
     },
     FastDirect {
+        target_class: Arc<Class>,
+        target_method: Arc<Method>,
         callee_fn: Arc<FastFunction>,
         has_receiver_null_check: bool,
+        parameters: Vec<Value>,
     },
     Executed {
         result: Value,
@@ -500,7 +601,7 @@ async fn try_resolve_constructor_fast(
     target_mh: &Value,
     param_types: &[FieldType],
     ret_type: Option<&FieldType>,
-) -> crate::Result<Option<(Arc<Class>, u32, u32, Arc<FastFunction>)>> {
+) -> crate::Result<Option<(Arc<Class>, Arc<Method>, u32, u32, Arc<FastFunction>)>> {
     if !matches!(ret_type, Some(FieldType::Object(_))) {
         return Ok(None);
     }
@@ -648,7 +749,13 @@ async fn try_resolve_constructor_fast(
     }
 
     let type_id = target_class.gc_type_id(gc)?;
-    Ok(Some((target_class, type_id, instance_size, ctor_fn)))
+    Ok(Some((
+        target_class,
+        resolved.method,
+        type_id,
+        instance_size,
+        ctor_fn,
+    )))
 }
 
 #[expect(
@@ -663,7 +770,7 @@ async fn try_resolve_direct_fast(
     param_types: &[FieldType],
     ret_type: Option<&FieldType>,
     caller_unloadable: bool,
-) -> crate::Result<Option<(Arc<FastFunction>, bool)>> {
+) -> crate::Result<Option<(Arc<Class>, Arc<Method>, Arc<FastFunction>, bool)>> {
     let (mh_class, member_class_val, member_type_val, member_name, member_desc_val, flags) = {
         let Ok(mh_obj) = target_mh.as_object_ref() else {
             return Ok(None);
@@ -830,7 +937,12 @@ async fn try_resolve_direct_fast(
         }
     }
 
-    Ok(Some((callee_fn, has_receiver_null_check)))
+    Ok(Some((
+        resolved.declaring_class,
+        resolved.method,
+        callee_fn,
+        has_receiver_null_check,
+    )))
 }
 
 fn populate_indy_constant(
@@ -943,7 +1055,7 @@ fn populate_indy_slow_only(ic: &IndyIc, ic_table: &FastIcTable, call_epoch: u64)
     ic.lock.store(0, Ordering::Release);
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::JavaObject;
@@ -1019,7 +1131,7 @@ mod tests {
             false,
         )
         .await?;
-        assert!(matches!(direct_virt, Some((_, true))));
+        assert!(matches!(direct_virt, Some((_, _, _, true))));
 
         // Mismatched receiver class or param arity returns Ok(None).
         let obj_ft = FieldType::Object(JavaStr::cow_from_str("java/lang/Object").into_owned());
@@ -1103,7 +1215,7 @@ mod tests {
             false,
         )
         .await?;
-        assert!(matches!(direct_intrinsic, Some((_, false))));
+        assert!(matches!(direct_intrinsic, Some((_, _, _, false))));
 
         // 5. Non-DirectMethodHandle / non-object return rejections.
         assert!(

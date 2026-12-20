@@ -622,6 +622,9 @@ impl Thread {
             .into());
         }
 
+        if class_name == "jdk/internal/vm/vector/VectorSupport" {
+            vm.mark_vector_support_loaded();
+        }
         if class.is_linked() {
             return Ok(class);
         }

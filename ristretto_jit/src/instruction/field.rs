@@ -1,7 +1,7 @@
 use crate::Error::InternalError;
 use crate::Result;
 use cranelift::codegen::ir::{MemFlagsData, Value};
-use cranelift::prelude::{FunctionBuilder, InstBuilder, types};
+use cranelift::prelude::{FunctionBuilder, InstBuilder, Type, types};
 use ristretto_classfile::{ConstantPool, JavaStr};
 
 /// Describes how a field value is represented in JIT code.
@@ -27,11 +27,23 @@ impl FieldKind {
             Self::Double => builder
                 .ins()
                 .bitcast(types::I64, MemFlagsData::new(), value),
-            Self::Long | Self::Object => value,
+            Self::Long => value,
+            Self::Object => {
+                if builder.func.dfg.value_type(value) == types::I32 {
+                    builder.ins().uextend(types::I64, value)
+                } else {
+                    value
+                }
+            }
         }
     }
 
-    pub(crate) fn value(self, builder: &mut FunctionBuilder<'_>, bits: Value) -> Value {
+    pub(crate) fn value(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        ptr_type: Type,
+        bits: Value,
+    ) -> Value {
         match self {
             Self::Int => builder.ins().ireduce(types::I32, bits),
             Self::Float => {
@@ -41,7 +53,14 @@ impl FieldKind {
                     .bitcast(types::F32, MemFlagsData::new(), value)
             }
             Self::Double => builder.ins().bitcast(types::F64, MemFlagsData::new(), bits),
-            Self::Long | Self::Object => bits,
+            Self::Long => bits,
+            Self::Object => {
+                if ptr_type == types::I32 {
+                    builder.ins().ireduce(types::I32, bits)
+                } else {
+                    bits
+                }
+            }
         }
     }
 

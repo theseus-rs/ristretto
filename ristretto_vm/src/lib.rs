@@ -81,16 +81,18 @@ mod configuration;
 pub mod execution_measurement;
 #[cfg(feature = "execution-profile")]
 pub mod execution_profile;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod fast_jit;
 mod field_ref_cache;
@@ -132,6 +134,8 @@ pub use configuration::{
     JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec, MainModule, ModuleExport, ModuleOpens,
     ModulePatch, ModuleRead, NativeAgent, VerifyMode, parse_memory_size,
 };
+#[cfg(target_family = "wasm")]
+pub use fast_jit::set_coop_turn_deadline;
 pub(crate) use frame::Frame;
 pub use java_object::JavaObject;
 pub(crate) use local_variables::LocalVariables;
@@ -149,6 +153,8 @@ pub use ristretto_gui::{
 pub use ristretto_gui::{
     NativeDisplayBackend, NativeGuiHandle, run_with_native_gui as run_with_gui,
 };
+#[cfg(target_family = "wasm")]
+pub use ristretto_jit::fast::WasmJitHost;
 pub use ristretto_types::{
     AudioBridge, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent, Error,
     FileDialogMode, FileDialogRequest, HeadlessDisplayBackend, JavaError, JsBridge, JsValue,

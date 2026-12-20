@@ -8,8 +8,8 @@ use super::{
     VECTOR_OP_UMAX, VECTOR_OP_UMIN, VECTOR_OP_URSHIFT, VECTOR_OP_XOR,
 };
 use crate::fast::abi::{FastJitContext, FastVectorTypeIds, FlatHeapAbi};
+use crate::fast::wasm_backend::CompileTarget;
 use cranelift::codegen::ir::{AtomicRmwOp, BlockArg, MemFlagsData};
-use cranelift::codegen::isa::TargetIsa;
 use cranelift::prelude::*;
 
 /// Helper combining `acc & (lhs <cc> imm)` without overlapping `&mut FunctionBuilder` borrows.
@@ -240,7 +240,7 @@ pub(super) fn emit_load_payload_vec(
 /// Portable `I8X16` lane-wise multiply: native `imul` on `AArch64` NEON, widen-mul-`unarrow` on x64.
 fn emit_i8x16_mul(
     builder: &mut FunctionBuilder<'_>,
-    isa: &dyn TargetIsa,
+    isa: CompileTarget<'_>,
     a: Value,
     b: Value,
 ) -> Value {
@@ -265,7 +265,7 @@ fn emit_i8x16_mul(
 /// Emits a known-opcode binary SIMD operation (for Tier 2 compile-time constant opcodes).
 pub(super) fn emit_binary_const_op(
     builder: &mut FunctionBuilder<'_>,
-    isa: &dyn TargetIsa,
+    isa: CompileTarget<'_>,
     kind: SimdLaneKind,
     op: i64,
     a: Value,
@@ -340,7 +340,7 @@ pub(super) fn emit_unary_const_op(
 /// Emits a runtime-dispatched binary SIMD operation for Tier 1 `VectorSupport.binaryOp`.
 pub(super) fn emit_binary_dispatch(
     builder: &mut FunctionBuilder<'_>,
-    isa: &dyn TargetIsa,
+    isa: CompileTarget<'_>,
     kind: SimdLaneKind,
     opr_id: Value,
     a: Value,

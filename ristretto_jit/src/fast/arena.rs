@@ -30,31 +30,45 @@
 //! [`SharedJitArena::drop`] invokes [`JITModule::free_memory`], releasing every OS mapping cleanly
 //! with zero leaks.
 
+#[cfg(not(target_family = "wasm"))]
 use crate::Error::InternalError;
 use crate::Result;
 use crate::fast::abi::symbols;
-use crate::fast::compiler::{FastHelpers, jit_cos, jit_drem, jit_frem, jit_sin};
+use crate::fast::compiler::FastHelpers;
+#[cfg(not(target_family = "wasm"))]
+use crate::fast::compiler::{jit_cos, jit_drem, jit_frem, jit_sin};
+use crate::fast::wasm_backend::CompileTarget;
+#[cfg(not(target_family = "wasm"))]
 use cranelift::codegen::MachReloc;
 use cranelift::codegen::ir::{ExtFuncData, ExternalName, Function, UserExternalName};
-use cranelift::codegen::isa::{OwnedTargetIsa, TargetIsa};
+#[cfg(not(target_family = "wasm"))]
+use cranelift::codegen::isa::OwnedTargetIsa;
+#[cfg(not(target_family = "wasm"))]
 use cranelift::jit::{
     ArenaMemoryProvider, BranchProtection, JITBuilder, JITMemoryKind, JITMemoryProvider, JITModule,
 };
-use cranelift::module::{
-    FuncId, Linkage, Module, ModuleReloc, ModuleResult, default_libcall_names,
-};
+#[cfg(not(target_family = "wasm"))]
+use cranelift::module::{Linkage, Module, ModuleReloc, ModuleResult, default_libcall_names};
 use cranelift::prelude::*;
+#[cfg(not(target_family = "wasm"))]
 use std::fmt::{Debug, Formatter};
+#[cfg(not(target_family = "wasm"))]
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::Ordering;
 
+#[cfg(not(target_family = "wasm"))]
 /// Starting size for the first executable arena chunk (512 KiB).
 ///
 /// Kept moderate because `region::alloc` uses `MEM_RESERVE | MEM_COMMIT` on Windows, so overly
 /// large initial reservations would consume commit charge up front.
 const INITIAL_CHUNK_BYTES: usize = 512 * 1024;
 
+#[cfg(not(target_family = "wasm"))]
 /// Maximum size for each dynamically grown executable arena chunk (4 MiB).
 const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
@@ -72,6 +86,7 @@ pub(crate) struct ArenaStats {
 }
 
 /// Growable multi-chunk [`JITMemoryProvider`] built on Cranelift's [`ArenaMemoryProvider`].
+#[cfg(not(target_family = "wasm"))]
 struct ChunkedArenaProvider {
     chunks: Vec<ArenaMemoryProvider>,
     /// Index of the first chunk that may hold newly allocated, unfinalized segments.
@@ -81,6 +96,7 @@ struct ChunkedArenaProvider {
     allocated_chunks: Arc<AtomicUsize>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl ChunkedArenaProvider {
     fn new(live_chunks: Arc<AtomicUsize>, allocated_chunks: Arc<AtomicUsize>) -> Self {
         Self {
@@ -103,6 +119,7 @@ impl ChunkedArenaProvider {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl JITMemoryProvider for ChunkedArenaProvider {
     fn allocate(&mut self, size: usize, align: u64, kind: JITMemoryKind) -> io::Result<*mut u8> {
         let clone_kind = |k: &JITMemoryKind| match k {
@@ -153,10 +170,10 @@ impl JITMemoryProvider for ChunkedArenaProvider {
     }
 }
 
-/// Pre-declared external runtime helper metadata stored once per [`SharedJitArena`].
+/// Pre-declared external runtime helper metadata stored once per [`SharedJitArena`] or Wasm JIT.
 #[derive(Clone)]
 struct HelperDecl {
-    func_id: FuncId,
+    index: u32,
     signature: Signature,
 }
 
@@ -165,7 +182,7 @@ impl HelperDecl {
         let signature = func.import_signature(self.signature.clone());
         let user_name_ref = func.declare_imported_user_function(UserExternalName {
             namespace: 0,
-            index: self.func_id.as_u32(),
+            index: self.index,
         });
         func.import_function(ExtFuncData {
             name: ExternalName::user(user_name_ref),
@@ -176,12 +193,13 @@ impl HelperDecl {
     }
 }
 
-/// Immutable table of pre-declared helper [`FuncId`]s and Cranelift [`Signature`]s.
+/// Immutable table of pre-declared helper IDs and Cranelift [`Signature`]s.
 ///
-/// Because every helper uses `Linkage::Import` and lives in the shared [`JITModule`], any thread
-/// can import all 26 helpers into its own [`Function`] lock-free without touching the `JITModule`.
+/// Because every helper uses `Linkage::Import` (or static table slots on `wasm32`), any thread
+/// can import all helpers into its own [`Function`] lock-free without touching the `JITModule`.
 #[derive(Clone)]
 pub(crate) struct HelperDecls {
+    symbol_names: Vec<&'static str>,
     safepoint_poll: HelperDecl,
     satb_barrier: HelperDecl,
     card_mark_slow: HelperDecl,
@@ -222,207 +240,220 @@ impl HelperDecls {
         clippy::too_many_lines,
         reason = "declares all 26 fixed runtime helper signatures in one table"
     )]
-    fn build<F>(isa: &dyn TargetIsa, mut declare: F) -> Result<Self>
+    fn build<F>(target: CompileTarget<'_>, mut declare: F) -> Result<Self>
     where
-        F: FnMut(&str, Signature) -> Result<FuncId>,
+        F: FnMut(&'static str, Signature) -> Result<u32>,
     {
-        let ptr = isa.pointer_type();
-        let call_conv = isa.default_call_conv();
-        let mut decl = |name: &str, params: &[Type], returns: &[Type]| -> Result<HelperDecl> {
-            let mut sig = Signature::new(call_conv);
-            for &p in params {
-                sig.params.push(AbiParam::new(p));
-            }
-            for &r in returns {
-                sig.returns.push(AbiParam::new(r));
-            }
-            let func_id = declare(name, sig.clone())?;
-            Ok(HelperDecl {
-                func_id,
-                signature: sig,
-            })
-        };
+        let ptr = target.pointer_type();
+        let call_conv = target.default_call_conv();
+        let mut symbol_names: Vec<&'static str> = Vec::with_capacity(33);
+        let mut decl =
+            |name: &'static str, params: &[Type], returns: &[Type]| -> Result<HelperDecl> {
+                let mut sig = Signature::new(call_conv);
+                for &p in params {
+                    sig.params.push(AbiParam::new(p));
+                }
+                for &r in returns {
+                    sig.returns.push(AbiParam::new(r));
+                }
+                let index = declare(name, sig.clone())?;
+                if usize::try_from(index).ok() == Some(symbol_names.len()) {
+                    symbol_names.push(name);
+                }
+                Ok(HelperDecl {
+                    index,
+                    signature: sig,
+                })
+            };
+
+        let safepoint_poll = decl(symbols::SAFEPOINT_POLL, &[ptr], &[])?;
+        let satb_barrier = decl(symbols::SATB_BARRIER, &[ptr, types::I64], &[])?;
+        let card_mark_slow = decl(symbols::CARD_MARK_SLOW, &[ptr, types::I64, types::I64], &[])?;
+        let alloc_object_slow = decl(
+            symbols::ALLOC_OBJECT_SLOW,
+            &[ptr, types::I32, ptr, types::I32, ptr, ptr],
+            &[types::I64],
+        )?;
+        let newarray_slow = decl(
+            symbols::NEWARRAY_SLOW,
+            &[ptr, types::I32, types::I32, types::I32],
+            &[types::I64],
+        )?;
+        let anewarray_slow = decl(
+            symbols::ANEWARRAY_SLOW,
+            &[ptr, types::I32, ptr, types::I32, types::I32, ptr, ptr],
+            &[types::I64],
+        )?;
+        let multianewarray_slow = decl(
+            symbols::MULTIANEWARRAY_SLOW,
+            &[ptr, types::I32, ptr, types::I32, ptr, types::I32],
+            &[types::I64],
+        )?;
+        let getfield_slow = decl(
+            symbols::GETFIELD_SLOW,
+            &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
+            &[types::I64],
+        )?;
+        let putfield_slow = decl(
+            symbols::PUTFIELD_SLOW,
+            &[
+                ptr,
+                types::I32,
+                ptr,
+                types::I32,
+                types::I64,
+                types::I64,
+                ptr,
+                ptr,
+            ],
+            &[],
+        )?;
+        let getstatic_slow = decl(
+            symbols::GETSTATIC_SLOW,
+            &[ptr, types::I32, ptr, types::I32, ptr, ptr],
+            &[types::I64],
+        )?;
+        let putstatic_slow = decl(
+            symbols::PUTSTATIC_SLOW,
+            &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
+            &[],
+        )?;
+        let aastore_slow = decl(
+            symbols::AASTORE_SLOW,
+            &[ptr, types::I32, types::I64, types::I32, types::I64, ptr],
+            &[],
+        )?;
+        let checkcast_slow = decl(
+            symbols::CHECKCAST_SLOW,
+            &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
+            &[],
+        )?;
+        let instanceof_slow = decl(
+            symbols::INSTANCEOF_SLOW,
+            &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
+            &[types::I32],
+        )?;
+        let ldc_slow = decl(
+            symbols::LDC_SLOW,
+            &[ptr, types::I32, ptr, types::I32, ptr, ptr],
+            &[types::I64],
+        )?;
+        let invoke_slow = decl(
+            symbols::INVOKE_SLOW,
+            &[
+                ptr,
+                types::I32,
+                ptr,
+                types::I32,
+                types::I32,
+                ptr,
+                ptr,
+                ptr,
+                types::I32,
+            ],
+            &[types::I64],
+        )?;
+        let invokedynamic_slow = decl(
+            symbols::INVOKEDYNAMIC_SLOW,
+            &[
+                ptr,
+                types::I32,
+                ptr,
+                ptr,
+                types::I32,
+                ptr,
+                ptr,
+                ptr,
+                types::I32,
+            ],
+            &[types::I64],
+        )?;
+        let monitorenter = decl(symbols::MONITORENTER, &[ptr, types::I32, types::I64], &[])?;
+        let monitorenter_static = decl(symbols::MONITORENTER_STATIC, &[ptr, ptr], &[types::I64])?;
+        let monitorexit = decl(symbols::MONITOREXIT, &[ptr, types::I32, types::I64], &[])?;
+        let throw_npe = decl(symbols::THROW_NPE, &[ptr, types::I32], &[])?;
+        let throw_aioobe = decl(
+            symbols::THROW_AIOOBE,
+            &[ptr, types::I32, types::I32, types::I32],
+            &[],
+        )?;
+        let throw_arith = decl(symbols::THROW_ARITH, &[ptr, types::I32], &[])?;
+        let throw_stack_overflow = decl(symbols::THROW_STACK_OVERFLOW, &[ptr, types::I32], &[])?;
+        let athrow = decl(symbols::ATHROW, &[ptr, types::I32, types::I64], &[])?;
+        let exception_matches = decl(
+            symbols::EXCEPTION_MATCHES,
+            &[ptr, ptr, types::I32],
+            &[types::I32],
+        )?;
+        let take_exception = decl(symbols::TAKE_EXCEPTION, &[ptr], &[types::I64])?;
+        let call_sync_intrinsic = decl(
+            symbols::CALL_SYNC_INTRINSIC,
+            &[ptr, ptr, ptr],
+            &[types::I64],
+        )?;
+        let deopt_trap = decl(
+            symbols::DEOPT_TRAP,
+            &[ptr, types::I32, ptr, ptr, types::I32],
+            &[types::I64],
+        )?;
+        let frem = decl(symbols::FREM, &[types::F32, types::F32], &[types::F32])?;
+        let drem = decl(symbols::DREM, &[types::F64, types::F64], &[types::F64])?;
+        let sin = decl(symbols::SIN, &[types::F64], &[types::F64])?;
+        let cos = decl(symbols::COS, &[types::F64], &[types::F64])?;
 
         Ok(Self {
-            // (ctx)
-            safepoint_poll: decl(symbols::SAFEPOINT_POLL, &[ptr], &[])?,
-            // (ctx, old_ref: i64)
-            satb_barrier: decl(symbols::SATB_BARRIER, &[ptr, types::I64], &[])?,
-            // (ctx, owner: i64, slot_addr: i64)
-            card_mark_slow: decl(symbols::CARD_MARK_SLOW, &[ptr, types::I64, types::I64], &[])?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            alloc_object_slow: decl(
-                symbols::ALLOC_OBJECT_SLOW,
-                &[ptr, types::I32, ptr, types::I32, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, atype_code: i32, count: i32) -> i64
-            newarray_slow: decl(
-                symbols::NEWARRAY_SLOW,
-                &[ptr, types::I32, types::I32, types::I32],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, count: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            anewarray_slow: decl(
-                symbols::ANEWARRAY_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I32, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, dims_ptr: ptr, dims_len: i32) -> i64
-            multianewarray_slow: decl(
-                symbols::MULTIANEWARRAY_SLOW,
-                &[ptr, types::I32, ptr, types::I32, ptr, types::I32],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            getfield_slow: decl(
-                symbols::GETFIELD_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, val: i64, ic_ptr: ptr, ic_table_ptr: ptr)
-            putfield_slow: decl(
-                symbols::PUTFIELD_SLOW,
-                &[
-                    ptr,
-                    types::I32,
-                    ptr,
-                    types::I32,
-                    types::I64,
-                    types::I64,
-                    ptr,
-                    ptr,
-                ],
-                &[],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            getstatic_slow: decl(
-                symbols::GETSTATIC_SLOW,
-                &[ptr, types::I32, ptr, types::I32, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, val: i64, ic_ptr: ptr, ic_table_ptr: ptr)
-            putstatic_slow: decl(
-                symbols::PUTSTATIC_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[],
-            )?,
-            // (ctx, bci: i32, arr: i64, idx: i32, val: i64, ic_ptr: ptr)
-            aastore_slow: decl(
-                symbols::AASTORE_SLOW,
-                &[ptr, types::I32, types::I64, types::I32, types::I64, ptr],
-                &[],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, ic_ptr: ptr, ic_table_ptr: ptr)
-            checkcast_slow: decl(
-                symbols::CHECKCAST_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, obj: i64, ic_ptr: ptr, ic_table_ptr: ptr) -> i32
-            instanceof_slow: decl(
-                symbols::INSTANCEOF_SLOW,
-                &[ptr, types::I32, ptr, types::I32, types::I64, ptr, ptr],
-                &[types::I32],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr) -> i64
-            ldc_slow: decl(
-                symbols::LDC_SLOW,
-                &[ptr, types::I32, ptr, types::I32, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, kind: i32, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr, args_ptr: ptr, nargs: i32) -> i64
-            invoke_slow: decl(
-                symbols::INVOKE_SLOW,
-                &[
-                    ptr,
-                    types::I32,
-                    ptr,
-                    types::I32,
-                    types::I32,
-                    ptr,
-                    ptr,
-                    ptr,
-                    types::I32,
-                ],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, class_ptr: ptr, method_ptr: ptr, cp_idx: i32, ic_ptr: ptr, ic_table_ptr: ptr, args_ptr: ptr, nargs: i32) -> i64
-            invokedynamic_slow: decl(
-                symbols::INVOKEDYNAMIC_SLOW,
-                &[
-                    ptr,
-                    types::I32,
-                    ptr,
-                    ptr,
-                    types::I32,
-                    ptr,
-                    ptr,
-                    ptr,
-                    types::I32,
-                ],
-                &[types::I64],
-            )?,
-            // (ctx, bci: i32, obj: i64)
-            monitorenter: decl(symbols::MONITORENTER, &[ptr, types::I32, types::I64], &[])?,
-            // (ctx, class_ptr: ptr) -> i64
-            monitorenter_static: decl(symbols::MONITORENTER_STATIC, &[ptr, ptr], &[types::I64])?,
-            // (ctx, bci: i32, obj: i64)
-            monitorexit: decl(symbols::MONITOREXIT, &[ptr, types::I32, types::I64], &[])?,
-            // (ctx, bci: i32)
-            throw_npe: decl(symbols::THROW_NPE, &[ptr, types::I32], &[])?,
-            // (ctx, bci: i32, idx: i32, len: i32)
-            throw_aioobe: decl(
-                symbols::THROW_AIOOBE,
-                &[ptr, types::I32, types::I32, types::I32],
-                &[],
-            )?,
-            // (ctx, bci: i32)
-            throw_arith: decl(symbols::THROW_ARITH, &[ptr, types::I32], &[])?,
-            // (ctx, bci: i32)
-            throw_stack_overflow: decl(symbols::THROW_STACK_OVERFLOW, &[ptr, types::I32], &[])?,
-            // (ctx, bci: i32, exc: i64)
-            athrow: decl(symbols::ATHROW, &[ptr, types::I32, types::I64], &[])?,
-            // (ctx, class_ptr: ptr, catch_type_idx: i32) -> i32
-            exception_matches: decl(
-                symbols::EXCEPTION_MATCHES,
-                &[ptr, ptr, types::I32],
-                &[types::I32],
-            )?,
-            // (ctx) -> i64
-            take_exception: decl(symbols::TAKE_EXCEPTION, &[ptr], &[types::I64])?,
-            // (ctx, desc_ptr: ptr, args_ptr: ptr) -> i64
-            call_sync_intrinsic: decl(
-                symbols::CALL_SYNC_INTRINSIC,
-                &[ptr, ptr, ptr],
-                &[types::I64],
-            )?,
-            // (ctx, site_id: i32, ic_table_ptr: ptr, vals_ptr: ptr, nvals: i32) -> i64
-            deopt_trap: decl(
-                symbols::DEOPT_TRAP,
-                &[ptr, types::I32, ptr, ptr, types::I32],
-                &[types::I64],
-            )?,
-            // (a: f32, b: f32) -> f32
-            frem: decl(symbols::FREM, &[types::F32, types::F32], &[types::F32])?,
-            // (a: f64, b: f64) -> f64
-            drem: decl(symbols::DREM, &[types::F64, types::F64], &[types::F64])?,
-            // (a: f64) -> f64
-            sin: decl(symbols::SIN, &[types::F64], &[types::F64])?,
-            // (a: f64) -> f64
-            cos: decl(symbols::COS, &[types::F64], &[types::F64])?,
+            symbol_names,
+            safepoint_poll,
+            satb_barrier,
+            card_mark_slow,
+            alloc_object_slow,
+            newarray_slow,
+            anewarray_slow,
+            multianewarray_slow,
+            getfield_slow,
+            putfield_slow,
+            getstatic_slow,
+            putstatic_slow,
+            aastore_slow,
+            checkcast_slow,
+            instanceof_slow,
+            ldc_slow,
+            invoke_slow,
+            invokedynamic_slow,
+            monitorenter,
+            monitorenter_static,
+            monitorexit,
+            throw_npe,
+            throw_aioobe,
+            throw_arith,
+            throw_stack_overflow,
+            athrow,
+            exception_matches,
+            take_exception,
+            call_sync_intrinsic,
+            deopt_trap,
+            frem,
+            drem,
+            sin,
+            cos,
         })
     }
 
-    /// Creates synthetic helper declarations for offline/cross-target codegen verification tests.
-    #[cfg(test)]
-    pub(crate) fn for_isa_only(isa: &dyn TargetIsa) -> Result<Self> {
+    /// Creates sequential helper declarations (`index = 0..N`) for Wasm backend compilation and
+    /// offline cross-target codegen verification.
+    pub(crate) fn for_target(target: CompileTarget<'_>) -> Result<Self> {
         let mut next_id = 0u32;
-        Self::build(isa, |_name, _sig| {
-            let id = FuncId::from_u32(next_id);
+        Self::build(target, |_name, _sig| {
+            let id = next_id;
             next_id = next_id.saturating_add(1);
             Ok(id)
         })
+    }
+
+    /// Resolves a sequential helper `UserExternalName::index` back to its runtime symbol name.
+    #[must_use]
+    pub(crate) fn symbol_name(&self, index: u32) -> Option<&'static str> {
+        self.symbol_names.get(usize::try_from(index).ok()?).copied()
     }
 
     pub(crate) fn import_call_sync_intrinsic(&self, func: &mut Function) -> codegen::ir::FuncRef {
@@ -469,6 +500,7 @@ impl HelperDecls {
 
 /// Shared [`JITModule`] arena owned jointly by [`FastCompiler`](super::FastCompiler) and all
 /// [`FastFunction`](super::abi::FastFunction)s published into it.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct SharedJitArena {
     helper_symbols: Vec<(String, usize)>,
     helper_decls: HelperDecls,
@@ -476,6 +508,7 @@ pub(crate) struct SharedJitArena {
     stats: Arc<ArenaStats>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Debug for SharedJitArena {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedJitArena")
@@ -484,6 +517,7 @@ impl Debug for SharedJitArena {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl SharedJitArena {
     pub(crate) fn new(
         target_isa: &OwnedTargetIsa,
@@ -505,11 +539,13 @@ impl SharedJitArena {
             Arc::clone(&stats.allocated_chunks),
         )));
         let mut jit_module = JITModule::new(jit_builder);
-        let helper_decls = HelperDecls::build(target_isa.as_ref(), |name, sig| {
-            jit_module
-                .declare_function(name, Linkage::Import, &sig)
-                .map_err(|e| InternalError(format!("Failed to declare {name}: {e}")))
-        })?;
+        let helper_decls =
+            HelperDecls::build(CompileTarget::Native(target_isa.as_ref()), |name, sig| {
+                jit_module
+                    .declare_function(name, Linkage::Import, &sig)
+                    .map(cranelift::module::FuncId::as_u32)
+                    .map_err(|e| InternalError(format!("Failed to declare {name}: {e}")))
+            })?;
         stats.module_count.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             helper_symbols: snapshot,
@@ -567,6 +603,7 @@ impl SharedJitArena {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Drop for SharedJitArena {
     fn drop(&mut self) {
         let module = match self.module.get_mut() {
@@ -583,7 +620,7 @@ impl Drop for SharedJitArena {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::fast::{FastCompiler, FastJitContext, FlatHeapAbi};
@@ -599,6 +636,7 @@ mod tests {
         aux_offset: 12,
         block_mask: 0x7FFF,
         obj_start_bitmap_offset: 0,
+        inline_cards_offset: 0,
         max_immix_object_size: 8192,
         card_shift: 9,
         card_dirty: 1,
@@ -730,6 +768,9 @@ mod tests {
             thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
             thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
             thin_lock_pad: 0,
+            jit_stack_ptr: std::ptr::null_mut(),
+            coop_budget: 0,
+            coop_yield_pending: 0,
         };
         for (func, offset) in &functions {
             // SAFETY: `func` still retains `Arc<SharedJitArena>` keeping code pages RX.

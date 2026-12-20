@@ -237,13 +237,14 @@ pub(crate) fn poll_gui(runtime: &tokio::runtime::Runtime) -> String {
 
         let mut busy = false;
         if let Some(task) = &mut session.task {
-            let turn_budget = if session.backend.has_dirty_frames() {
-                std::time::Duration::from_millis(16)
-            } else {
-                std::time::Duration::from_millis(24)
-            };
-            let (poll, was_idle) =
-                crate::host_turn::drive_for_status(runtime, task.as_mut(), turn_budget);
+            let turn_budget = std::time::Duration::from_millis(26);
+            let backend = &session.backend;
+            let (poll, was_idle) = crate::host_turn::drive_for_status_until(
+                runtime,
+                task.as_mut(),
+                turn_budget,
+                || backend.has_dirty_frames(),
+            );
             busy = !was_idle;
             if poll.is_ready() {
                 session.task = None;
@@ -743,7 +744,7 @@ async fn run_gui_session_with_paths(
 
             let mut builder = ConfigurationBuilder::new()
                 .java_home(java_home.clone())
-                .interpreted(true)
+                .interpreted(!cfg!(target_family = "wasm"))
                 .class_path(ClassPath::new(cp_entries))
                 .main_class(main_class)
                 .display_backend(backend_dyn)
@@ -758,7 +759,9 @@ async fn run_gui_session_with_paths(
                 .add_system_property("java.util.concurrent.ForkJoinPool.common.parallelism", "0");
             #[cfg(target_family = "wasm")]
             {
-                builder = builder.add_system_property("os.name", "Linux");
+                builder = builder
+                    .add_system_property("os.name", "Linux")
+                    .wasm_jit_host(crate::component::wasm_jit_host());
             }
 
             if !req.trust_all {

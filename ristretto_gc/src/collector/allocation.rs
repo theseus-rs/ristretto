@@ -813,20 +813,30 @@ impl GarbageCollector {
         let occupancy_trigger = self.pacing_occupancy_trigger.load(Ordering::Relaxed);
         let soft_target = self.pacing_soft_heap_target.load(Ordering::Relaxed);
         let projected = live.saturating_add(min_bytes);
+        let debt = self.allocation_debt.load(Ordering::Relaxed);
+        let debt_trigger = self.pacing_debt_trigger.load(Ordering::Relaxed);
+        let effective_cap = self
+            .config
+            .soft_max_heap_bytes
+            .min(self.config.max_heap_bytes);
+        let min_proactive_debt = (debt_trigger / 4).min(effective_cap / 8).max(BLOCK_SIZE);
 
-        let cycle_requested =
-            if projected >= occupancy_trigger && !self.cycle_active.load(Ordering::Relaxed) {
-                if let Ok(mut pacing) = self.pacing.try_lock() {
-                    pacing.record_request();
-                }
-                self.request_collection_with_reason(
-                    CollectionKind::Young,
-                    crate::diagnostics::CycleTriggerReason::HeapOccupancy,
-                );
-                true
-            } else {
-                false
-            };
+        let cycle_requested = if debt >= min_proactive_debt
+            && projected >= occupancy_trigger
+            && !self.cycle_active.load(Ordering::Relaxed)
+        {
+            self.allocation_debt.store(0, Ordering::Relaxed);
+            if let Ok(mut pacing) = self.pacing.try_lock() {
+                pacing.record_request();
+            }
+            self.request_collection_with_reason(
+                CollectionKind::Young,
+                crate::diagnostics::CycleTriggerReason::HeapOccupancy,
+            );
+            true
+        } else {
+            false
+        };
 
         // Smooth proportional mutator assist while a concurrent cycle is active (or newly
         // requested in cooperative mode with no background workers to wake up and start it),
@@ -913,7 +923,11 @@ impl GarbageCollector {
             && effective_cap >= BLOCK_SIZE * 4
             && self.arena.committed_blocks().saturating_mul(BLOCK_SIZE)
                 >= (effective_cap * 50) / 100;
-        if live >= occupancy_trigger || committed_trigger {
+        // Require a minimum allocation debt before re-triggering a proactive occupancy/committed
+        // cycle so steady-state workloads with >50% committed blocks never thrash synchronous GC
+        // on every 64 KiB TLAB refill (hard `max_heap_bytes` safety is enforced in `make_room()`).
+        let min_proactive_debt = (debt_trigger / 4).min(effective_cap / 8).max(BLOCK_SIZE);
+        if debt >= min_proactive_debt && (live >= occupancy_trigger || committed_trigger) {
             self.allocation_debt.store(0, Ordering::Relaxed);
             if let Ok(mut pacing) = self.pacing.try_lock() {
                 pacing.record_request();

@@ -1,7 +1,7 @@
 use super::exceptions::record_error;
 use super::{
     arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value, flat_kind_to_fast,
-    guard_ffi, run_async_gc_safe,
+    guard_ffi, run_async_gc_safe_coop,
 };
 use crate::Error::InternalError;
 use crate::JavaError::{ClassCastException, NullPointerException};
@@ -9,7 +9,7 @@ use crate::instruction::{
     is_instance_of, resolve_reference_constant_in_class_file, resolve_symbolic_class,
     store_reference_array,
 };
-use ristretto_classfile::ClassAccessFlags;
+use ristretto_classfile::{ClassAccessFlags, ClassFile, FieldType};
 use ristretto_classloader::{Class, FlatReference, GcObject, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
@@ -17,6 +17,26 @@ use ristretto_jit::fast::{
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+fn pre_root_field_value_if_ref(
+    gc: &Arc<GarbageCollector>,
+    caller_cf: &ClassFile<'_>,
+    cp_idx: i32,
+    val_bits: i64,
+) -> Option<GcObject> {
+    let idx = u16::try_from(cp_idx).ok()?;
+    let (_, nat_idx) = caller_cf.constant_pool.try_get_field_ref(idx).ok()?;
+    let (_, desc_idx) = caller_cf
+        .constant_pool
+        .try_get_name_and_type(*nat_idx)
+        .ok()?;
+    let desc = caller_cf.constant_pool.try_get_utf8(*desc_idx).ok()?;
+    if matches!(desc.as_bytes().first(), Some(b'L' | b'[')) {
+        GcObject::from_heap_ref_rooted(gc, HeapRef(val_bits as usize as *mut ObjectHeader))
+    } else {
+        None
+    }
+}
 
 pub(super) extern "C" fn jit_fast_getfield_slow(
     ctx: *mut FastJitContext,
@@ -46,36 +66,43 @@ pub(super) extern "C" fn jit_fast_getfield_slow(
             let obj_rooted =
                 GcObject::from_heap_ref_rooted(&gc, HeapRef(obj as usize as *mut ObjectHeader));
 
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let vm = thread.vm()?;
-                let field_refs = vm
-                    .field_ref_cache()
-                    .for_class_file(&caller_class, Some(&caller_cf));
-                let Some(entry) = field_refs.get(cp_index) else {
-                    return Err(
-                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                    );
-                };
-                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                    &thread,
-                    &caller_class,
-                    &caller_cf,
-                    entry,
-                    cp_index,
-                )
-                .await?;
-                resolved.check_kind(false)?;
-                let Some(owner) = obj_rooted else {
-                    return Err(NullPointerException(None).into());
-                };
-                let guard = owner.as_reference()?;
-                let FlatReference::Object(view) = &guard else {
-                    return Err(InternalError("getfield: expected object".to_owned()));
-                };
-                let val = resolved.get(view)?;
-                Ok::<_, crate::Error>((resolved, val))
-            });
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let vm = thread.vm()?;
+                    let field_refs = vm
+                        .field_ref_cache()
+                        .for_class_file(&caller_class, Some(&caller_cf));
+                    let Some(entry) = field_refs.get(cp_index) else {
+                        return Err(
+                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                        );
+                    };
+                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
+                        &thread,
+                        &caller_class,
+                        &caller_cf,
+                        entry,
+                        cp_index,
+                    )
+                    .await?;
+                    resolved.check_kind(false)?;
+                    let Some(owner) = obj_rooted else {
+                        return Err(NullPointerException(None).into());
+                    };
+                    let guard = owner.as_reference()?;
+                    let FlatReference::Object(view) = &guard else {
+                        return Err(InternalError("getfield: expected object".to_owned()));
+                    };
+                    let val = resolved.get(view)?;
+                    Ok::<_, crate::Error>((resolved, val))
+                },
+                |(_, val)| Some(val),
+            ) else {
+                return 0;
+            };
 
             let (resolved, val) = match res {
                 Ok(pair) => pair,
@@ -145,36 +172,47 @@ pub(super) extern "C" fn jit_fast_putfield_slow(
             };
             let obj_rooted =
                 GcObject::from_heap_ref_rooted(&gc, HeapRef(obj as usize as *mut ObjectHeader));
+            let val_rooted = pre_root_field_value_if_ref(&gc, &caller_cf, cp_idx, val_bits);
 
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let vm = thread.vm()?;
-                let field_refs = vm
-                    .field_ref_cache()
-                    .for_class_file(&caller_class, Some(&caller_cf));
-                let Some(entry) = field_refs.get(cp_index) else {
-                    return Err(
-                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                    );
-                };
-                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                    &thread,
-                    &caller_class,
-                    &caller_cf,
-                    entry,
-                    cp_index,
-                )
-                .await?;
-                resolved.check_kind(false)?;
-                resolved.check_write_from(&caller_class, method_hint)?;
-                let Some(owner) = obj_rooted else {
-                    return Err(NullPointerException(None).into());
-                };
-                let value = decode_field_bits(&gc, resolved.field_type(), val_bits);
-                let mut guard = owner.as_reference_mut()?;
-                resolved.put(&mut guard, value)?;
-                Ok::<_, crate::Error>(resolved)
-            });
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let vm = thread.vm()?;
+                    let field_refs = vm
+                        .field_ref_cache()
+                        .for_class_file(&caller_class, Some(&caller_cf));
+                    let Some(entry) = field_refs.get(cp_index) else {
+                        return Err(
+                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                        );
+                    };
+                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
+                        &thread,
+                        &caller_class,
+                        &caller_cf,
+                        entry,
+                        cp_index,
+                    )
+                    .await?;
+                    resolved.check_kind(false)?;
+                    resolved.check_write_from(&caller_class, method_hint)?;
+                    let Some(owner) = obj_rooted else {
+                        return Err(NullPointerException(None).into());
+                    };
+                    let value = match resolved.field_type() {
+                        FieldType::Object(_) | FieldType::Array(_) => Value::Object(val_rooted),
+                        ft @ FieldType::Base(_) => decode_field_bits(&gc, ft, val_bits),
+                    };
+                    let mut guard = owner.as_reference_mut()?;
+                    resolved.put(&mut guard, value)?;
+                    Ok::<_, crate::Error>(resolved)
+                },
+                |_| None,
+            ) else {
+                return;
+            };
 
             let resolved = match res {
                 Ok(r) => r,
@@ -231,32 +269,39 @@ pub(super) extern "C" fn jit_fast_getstatic_slow(
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
 
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let vm = thread.vm()?;
-                let field_refs = vm
-                    .field_ref_cache()
-                    .for_class_file(&caller_class, Some(&caller_cf));
-                let Some(entry) = field_refs.get(cp_index) else {
-                    return Err(
-                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                    );
-                };
-                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                    &thread,
-                    &caller_class,
-                    &caller_cf,
-                    entry,
-                    cp_index,
-                )
-                .await?;
-                resolved.check_kind(true)?;
-                if !resolved.declaring_class.is_initialized()? {
-                    thread.initialize_class(&resolved.declaring_class).await?;
-                }
-                let val = resolved.get_static()?;
-                Ok::<_, crate::Error>((resolved, val))
-            });
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let vm = thread.vm()?;
+                    let field_refs = vm
+                        .field_ref_cache()
+                        .for_class_file(&caller_class, Some(&caller_cf));
+                    let Some(entry) = field_refs.get(cp_index) else {
+                        return Err(
+                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                        );
+                    };
+                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
+                        &thread,
+                        &caller_class,
+                        &caller_cf,
+                        entry,
+                        cp_index,
+                    )
+                    .await?;
+                    resolved.check_kind(true)?;
+                    if !resolved.declaring_class.is_initialized()? {
+                        thread.initialize_class(&resolved.declaring_class).await?;
+                    }
+                    let val = resolved.get_static()?;
+                    Ok::<_, crate::Error>((resolved, val))
+                },
+                |(_, val)| Some(val),
+            ) else {
+                return 0;
+            };
 
             let (resolved, val) = match res {
                 Ok(pair) => pair,
@@ -317,34 +362,46 @@ pub(super) extern "C" fn jit_fast_putstatic_slow(
                 Some("")
             };
 
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let vm = thread.vm()?;
-                let field_refs = vm
-                    .field_ref_cache()
-                    .for_class_file(&caller_class, Some(&caller_cf));
-                let Some(entry) = field_refs.get(cp_index) else {
-                    return Err(
-                        ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                    );
-                };
-                let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                    &thread,
-                    &caller_class,
-                    &caller_cf,
-                    entry,
-                    cp_index,
-                )
-                .await?;
-                resolved.check_kind(true)?;
-                resolved.check_write_from(&caller_class, method_hint)?;
-                if !resolved.declaring_class.is_initialized()? {
-                    thread.initialize_class(&resolved.declaring_class).await?;
-                }
-                let value = decode_field_bits(&gc, resolved.field_type(), val_bits);
-                resolved.put_static(value)?;
-                Ok::<_, crate::Error>(resolved)
-            });
+            let val_rooted = pre_root_field_value_if_ref(&gc, &caller_cf, cp_idx, val_bits);
+
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let vm = thread.vm()?;
+                    let field_refs = vm
+                        .field_ref_cache()
+                        .for_class_file(&caller_class, Some(&caller_cf));
+                    let Some(entry) = field_refs.get(cp_index) else {
+                        return Err(
+                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
+                        );
+                    };
+                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
+                        &thread,
+                        &caller_class,
+                        &caller_cf,
+                        entry,
+                        cp_index,
+                    )
+                    .await?;
+                    resolved.check_kind(true)?;
+                    resolved.check_write_from(&caller_class, method_hint)?;
+                    if !resolved.declaring_class.is_initialized()? {
+                        thread.initialize_class(&resolved.declaring_class).await?;
+                    }
+                    let value = match resolved.field_type() {
+                        FieldType::Object(_) | FieldType::Array(_) => Value::Object(val_rooted),
+                        ft @ FieldType::Base(_) => decode_field_bits(&gc, ft, val_bits),
+                    };
+                    resolved.put_static(value)?;
+                    Ok::<_, crate::Error>(resolved)
+                },
+                |_| None,
+            ) else {
+                return;
+            };
 
             let resolved = match res {
                 Ok(r) => r,
@@ -395,9 +452,14 @@ pub(super) extern "C" fn jit_fast_aastore_slow(
             let val_obj = GcObject::from_heap_ref_rooted(&gc, HeapRef(val_ptr));
             let val_tid = val_obj.as_ref().map_or(0, GcObject::type_id);
             let thread = vm_ctx.thread.clone();
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                store_reference_array(&thread, &arr_obj, index, val_obj).await
-            });
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move { store_reference_array(&thread, &arr_obj, index, val_obj).await },
+                |()| None,
+            ) else {
+                return;
+            };
             match res {
                 Ok(()) => {
                     if val_tid != 0 && !ic_ptr.is_null() {
@@ -445,28 +507,41 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let obj_tid = obj_rooted.type_id();
+            let obj_for_coop = obj_rooted.clone();
             let thread = vm_ctx.thread.clone();
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
-                populate_type_check_ic(ic, ic_table, &target, &gc);
-                if !is_instance_of(&thread, &obj_rooted, &target).await? {
-                    let source_class_name = obj_rooted.class_name()?.replace('/', ".");
-                    let target_class_name = class_name.to_rust_string().replace('/', ".");
-                    return Err(ClassCastException {
-                        source_class_name,
-                        target_class_name,
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                    let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
+                    if !ok {
+                        let source_class_name = obj_rooted.class_name()?.replace('/', ".");
+                        let target_class_name = class_name.to_rust_string().replace('/', ".");
+                        return Err(ClassCastException {
+                            source_class_name,
+                            target_class_name,
+                        }
+                        .into());
                     }
-                    .into());
+                    Ok::<_, crate::Error>(target)
+                },
+                move |_| Some(Value::Object(Some(obj_for_coop))),
+            ) else {
+                return;
+            };
+            match res {
+                Ok(target) => {
+                    populate_type_check_ic(ic, ic_table, &target, &gc);
+                    if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                        ic.record_positive_tid(obj_tid);
+                    }
                 }
-                if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
-                    ic.record_positive_tid(obj_tid);
+                Err(err) => {
+                    record_error(jit_ctx, vm_ctx, bci, err);
                 }
-                Ok::<_, crate::Error>(())
-            });
-            if let Err(err) = res {
-                record_error(jit_ctx, vm_ctx, bci, err);
             }
         }),
     );
@@ -503,19 +578,28 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
             let ic_table = unsafe { &*ic_table_ptr };
             let obj_tid = obj_rooted.type_id();
             let thread = vm_ctx.thread.clone();
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
-                populate_type_check_ic(ic, ic_table, &target, &gc);
-                let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
-                if ok && obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
-                    ic.record_positive_tid(obj_tid);
-                }
-                Ok::<_, crate::Error>(i32::from(ok))
-            });
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                    let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
+                    Ok::<_, crate::Error>((target, ok))
+                },
+                |(_, ok)| Some(Value::Int(i32::from(ok))),
+            ) else {
+                return 0;
+            };
             match res {
-                Ok(v) => v,
+                Ok((target, ok)) => {
+                    populate_type_check_ic(ic, ic_table, &target, &gc);
+                    if ok && obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                        ic.record_positive_tid(obj_tid);
+                    }
+                    i32::from(ok)
+                }
                 Err(err) => {
                     record_error(jit_ctx, vm_ctx, bci, err);
                     0
@@ -593,16 +677,23 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
             let thread = vm_ctx.thread.clone();
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                resolve_reference_constant_in_class_file(
-                    &thread,
-                    &caller_class,
-                    &caller_cf,
-                    cp_index,
-                )
-                .await
-            });
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    resolve_reference_constant_in_class_file(
+                        &thread,
+                        &caller_class,
+                        &caller_cf,
+                        cp_index,
+                    )
+                    .await
+                },
+                Some,
+            ) else {
+                return 0;
+            };
             match res {
                 Ok(Value::Object(Some(obj))) => {
                     let addr = obj.header_ptr() as usize as u64;

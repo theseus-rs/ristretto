@@ -48,7 +48,7 @@ walkdir = { workspace = true }
 [target.'cfg(target_family = "wasm")'.dependencies]
 tokio = { workspace = true }
 
-[target.'cfg(target_os = "wasi")'.dependencies]
+[target.'cfg(all(target_os = "wasi", not(target_env = "p1")))'.dependencies]
 wstd = { workspace = true }
 
 [dev-dependencies]

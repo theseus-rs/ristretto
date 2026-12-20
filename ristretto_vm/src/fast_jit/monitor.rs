@@ -1,5 +1,8 @@
 use super::exceptions::record_error;
-use super::{FastVmContext, arc_owner_from_ptr, ctx_and_vm, guard_ffi, run_async_gc_safe};
+use super::{
+    FastVmContext, arc_owner_from_ptr, ctx_and_vm, guard_ffi, run_async_gc_safe_coop,
+    run_async_gc_safe_coop_prologue,
+};
 use crate::Error::InternalError;
 use crate::JavaError::NullPointerException;
 use crate::JavaObject;
@@ -181,9 +184,24 @@ pub(super) extern "C" fn jit_fast_monitorenter(ctx: *mut FastJitContext, bci: i3
                         return;
                     };
                     let thread = vm_ctx.thread.clone();
-                    let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                        thread.enter_monitor(&obj_gc).await
-                    });
+                    // `bci == 0` can only originate from an instance `ACC_SYNCHRONIZED` entry
+                    // prologue (operand stack is empty at BCI 0, so a `monitorenter` bytecode
+                    // cannot appear at offset 0); resume at BCI 0 instead of advancing PC.
+                    let maybe_res = if bci <= 0 {
+                        run_async_gc_safe_coop_prologue(jit_ctx, vm_ctx, async move {
+                            thread.enter_monitor(&obj_gc).await
+                        })
+                    } else {
+                        run_async_gc_safe_coop(
+                            jit_ctx,
+                            vm_ctx,
+                            async move { thread.enter_monitor(&obj_gc).await },
+                            |()| None,
+                        )
+                    };
+                    let Some(res) = maybe_res else {
+                        return;
+                    };
                     if let Err(err) = res {
                         record_error(jit_ctx, vm_ctx, bci, err);
                     }
@@ -223,9 +241,13 @@ pub(super) extern "C" fn jit_fast_monitorenter_static(
                     Ok(false) => {
                         let ptr = mirror.header_ptr() as usize as i64;
                         let thread = vm_ctx.thread.clone();
-                        let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                            thread.enter_monitor(&mirror).await
-                        });
+                        let Some(res) =
+                            run_async_gc_safe_coop_prologue(jit_ctx, vm_ctx, async move {
+                                thread.enter_monitor(&mirror).await
+                            })
+                        else {
+                            return 0;
+                        };
                         return match res {
                             Ok(()) => ptr,
                             Err(err) => {
@@ -243,7 +265,7 @@ pub(super) extern "C" fn jit_fast_monitorenter_static(
 
             // Slow path: lazily materialize the `java.lang.Class` mirror and acquire its monitor.
             let thread = vm_ctx.thread.clone();
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
+            let Some(res) = run_async_gc_safe_coop_prologue(jit_ctx, vm_ctx, async move {
                 let mirror = class.to_object(&thread).await?;
                 let Value::Object(Some(reference)) = mirror else {
                     return Err(InternalError(
@@ -253,7 +275,9 @@ pub(super) extern "C" fn jit_fast_monitorenter_static(
                 let ptr = reference.header_ptr() as usize as i64;
                 thread.enter_monitor(&reference).await?;
                 Ok(ptr)
-            });
+            }) else {
+                return 0;
+            };
             match res {
                 Ok(ptr) => ptr,
                 Err(err) => {
@@ -279,7 +303,7 @@ pub(super) extern "C" fn jit_fast_monitorexit(ctx: *mut FastJitContext, bci: i32
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let ptr = obj as usize as *mut ObjectHeader;
             if ptr.is_null() {
-                if jit_ctx.pending_exception != FastJitContext::HOST_ERROR_SENTINEL {
+                if !(1..=FastJitContext::COOP_YIELD_SENTINEL).contains(&jit_ctx.pending_exception) {
                     record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
                 }
                 return;
@@ -353,7 +377,7 @@ pub(super) extern "C" fn jit_fast_monitorexit(ctx: *mut FastJitContext, bci: i32
             if let Err(err) = vm_ctx
                 .thread
                 .exit_monitor_raw(vm_ctx.vm, vm_ctx.gc, HeapRef(ptr))
-                && jit_ctx.pending_exception != FastJitContext::HOST_ERROR_SENTINEL
+                && !(1..=FastJitContext::COOP_YIELD_SENTINEL).contains(&jit_ctx.pending_exception)
             {
                 record_error(jit_ctx, vm_ctx, bci, err);
             }
@@ -361,7 +385,7 @@ pub(super) extern "C" fn jit_fast_monitorexit(ctx: *mut FastJitContext, bci: i32
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use ristretto_classloader::Object;
@@ -416,6 +440,9 @@ mod tests {
             thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
             thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
             thin_lock_pad: 0,
+            jit_stack_ptr: std::ptr::null_mut(),
+            coop_budget: 0,
+            coop_yield_pending: 0,
         };
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
 

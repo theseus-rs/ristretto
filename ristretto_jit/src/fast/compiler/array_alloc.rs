@@ -1,10 +1,10 @@
 //! Flat-heap array access and object/array allocation IR emitters.
 
-use super::EmitCtx;
 use super::dispatch::stack_live_refs;
+use super::{EmitCtx, i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64};
 use crate::Error::InternalError;
 use crate::Result;
-use crate::fast::abi::{AastoreIc, AllocIc, FastFieldKind, FastJitContext};
+use crate::fast::abi::{AastoreIc, AbiLayout, AllocIc, FastFieldKind};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
 use cranelift::codegen::ir::{BlockArg, MemFlagsData};
@@ -24,12 +24,13 @@ pub(super) enum ArrayElemKind {
 }
 
 impl ArrayElemKind {
-    const fn shift(self) -> i64 {
+    const fn shift_for(self, abi: AbiLayout) -> i64 {
         match self {
             Self::Byte => 0,
             Self::Char | Self::Short => 1,
             Self::Int | Self::Float => 2,
-            Self::Long | Self::Double | Self::Object => 3,
+            Self::Long | Self::Double => 3,
+            Self::Object => abi.ref_shift as i64,
         }
     }
 }
@@ -92,34 +93,46 @@ pub(super) fn emit_array_load(
         };
         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
         let ok_block = builder.create_block();
-        let oob_block = builder.create_block();
         if emit.in_cold_bytecode {
             builder.set_cold_block(ok_block);
         }
-        builder.set_cold_block(oob_block);
-        builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
-        builder.seal_block(ok_block);
-        builder.seal_block(oob_block);
+        if let Some(handler_blk) = emit.direct_aioobe_handler(bci) {
+            let null_exc = builder.ins().iconst(emit.ptr_type, 0);
+            builder.ins().brif(
+                in_bounds,
+                ok_block,
+                &[],
+                handler_blk,
+                &[BlockArg::Value(null_exc)],
+            );
+            builder.seal_block(ok_block);
+        } else {
+            let oob_block = builder.create_block();
+            builder.set_cold_block(oob_block);
+            builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+            builder.seal_block(ok_block);
+            builder.seal_block(oob_block);
 
-        builder.switch_to_block(oob_block);
-        let leaf_prev = emit
-            .shadow
-            .spill_and_link(builder, locals, &refs, &[arr], bci)?;
-        let bci_v = builder.ins().iconst(types::I32, bci as i64);
-        builder.ins().call(
-            emit.helpers.throw_aioobe,
-            &[emit.ctx_ptr, bci_v, index, len],
-        );
-        emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.jump_to_throw(builder, bci);
-
+            builder.switch_to_block(oob_block);
+            let leaf_prev = emit
+                .shadow
+                .spill_and_link(builder, locals, &refs, &[arr], bci)?;
+            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            builder.ins().call(
+                emit.helpers.throw_aioobe,
+                &[emit.ctx_ptr, bci_v, index, len],
+            );
+            emit.shadow.unlink_if_leaf(builder, leaf_prev);
+            emit.jump_to_throw(builder, bci);
+        }
         builder.switch_to_block(ok_block);
     }
-    let idx64 = builder.ins().uextend(types::I64, index);
-    let byte_off = if kind.shift() == 0 {
-        idx64
+    let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, index);
+    let shift = kind.shift_for(emit.abi);
+    let byte_off = if shift == 0 {
+        idx_ptr
     } else {
-        builder.ins().ishl_imm_s(idx64, kind.shift())
+        builder.ins().ishl_imm_s(idx_ptr, shift)
     };
     let elem_addr = builder.ins().iadd(arr, byte_off);
     let hdr_off = emit.heap.header_size as i32;
@@ -169,7 +182,7 @@ pub(super) fn emit_array_load(
         ArrayElemKind::Object => {
             let v = builder
                 .ins()
-                .load(types::I64, MemFlagsData::trusted(), elem_addr, hdr_off);
+                .load(emit.ptr_type, MemFlagsData::trusted(), elem_addr, hdr_off);
             stack.push_object(builder, v)
         }
     }
@@ -220,34 +233,46 @@ pub(super) fn emit_prim_array_store(
         };
         let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
         let ok_block = builder.create_block();
-        let oob_block = builder.create_block();
         if emit.in_cold_bytecode {
             builder.set_cold_block(ok_block);
         }
-        builder.set_cold_block(oob_block);
-        builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
-        builder.seal_block(ok_block);
-        builder.seal_block(oob_block);
+        if let Some(handler_blk) = emit.direct_aioobe_handler(bci) {
+            let null_exc = builder.ins().iconst(emit.ptr_type, 0);
+            builder.ins().brif(
+                in_bounds,
+                ok_block,
+                &[],
+                handler_blk,
+                &[BlockArg::Value(null_exc)],
+            );
+            builder.seal_block(ok_block);
+        } else {
+            let oob_block = builder.create_block();
+            builder.set_cold_block(oob_block);
+            builder.ins().brif(in_bounds, ok_block, &[], oob_block, &[]);
+            builder.seal_block(ok_block);
+            builder.seal_block(oob_block);
 
-        builder.switch_to_block(oob_block);
-        let leaf_prev = emit
-            .shadow
-            .spill_and_link(builder, locals, &refs, &[arr], bci)?;
-        let bci_v = builder.ins().iconst(types::I32, bci as i64);
-        builder.ins().call(
-            emit.helpers.throw_aioobe,
-            &[emit.ctx_ptr, bci_v, index, len],
-        );
-        emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.jump_to_throw(builder, bci);
-
+            builder.switch_to_block(oob_block);
+            let leaf_prev = emit
+                .shadow
+                .spill_and_link(builder, locals, &refs, &[arr], bci)?;
+            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            builder.ins().call(
+                emit.helpers.throw_aioobe,
+                &[emit.ctx_ptr, bci_v, index, len],
+            );
+            emit.shadow.unlink_if_leaf(builder, leaf_prev);
+            emit.jump_to_throw(builder, bci);
+        }
         builder.switch_to_block(ok_block);
     }
-    let idx64 = builder.ins().uextend(types::I64, index);
-    let byte_off = if kind.shift() == 0 {
-        idx64
+    let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, index);
+    let shift = kind.shift_for(emit.abi);
+    let byte_off = if shift == 0 {
+        idx_ptr
     } else {
-        builder.ins().ishl_imm_s(idx64, kind.shift())
+        builder.ins().ishl_imm_s(idx_ptr, shift)
     };
     let elem_addr = builder.ins().iadd(arr, byte_off);
     let hdr_off = emit.heap.header_size as i32;
@@ -326,29 +351,40 @@ pub(super) fn emit_aastore(
     };
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
     let bounds_ok = builder.create_block();
-    let oob_block = builder.create_block();
     if emit.in_cold_bytecode {
         builder.set_cold_block(bounds_ok);
     }
-    builder.set_cold_block(oob_block);
-    builder
-        .ins()
-        .brif(in_bounds, bounds_ok, &[], oob_block, &[]);
-    builder.seal_block(bounds_ok);
-    builder.seal_block(oob_block);
+    if let Some(handler_blk) = emit.direct_aioobe_handler(bci) {
+        let null_exc = builder.ins().iconst(emit.ptr_type, 0);
+        builder.ins().brif(
+            in_bounds,
+            bounds_ok,
+            &[],
+            handler_blk,
+            &[BlockArg::Value(null_exc)],
+        );
+        builder.seal_block(bounds_ok);
+    } else {
+        let oob_block = builder.create_block();
+        builder.set_cold_block(oob_block);
+        builder
+            .ins()
+            .brif(in_bounds, bounds_ok, &[], oob_block, &[]);
+        builder.seal_block(bounds_ok);
+        builder.seal_block(oob_block);
 
-    builder.switch_to_block(oob_block);
-    let leaf_prev = emit
-        .shadow
-        .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
-    let bci_v = builder.ins().iconst(types::I32, bci as i64);
-    builder.ins().call(
-        emit.helpers.throw_aioobe,
-        &[emit.ctx_ptr, bci_v, index, len],
-    );
-    emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.jump_to_throw(builder, bci);
-
+        builder.switch_to_block(oob_block);
+        let leaf_prev = emit
+            .shadow
+            .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
+        let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        builder.ins().call(
+            emit.helpers.throw_aioobe,
+            &[emit.ctx_ptr, bci_v, index, len],
+        );
+        emit.shadow.unlink_if_leaf(builder, leaf_prev);
+        emit.jump_to_throw(builder, bci);
+    }
     builder.switch_to_block(bounds_ok);
     let ic_ptr = emit.next_aastore_ic(builder)?;
     if emit.in_throw_only_bytecode {
@@ -356,12 +392,14 @@ pub(super) fn emit_aastore(
             .shadow
             .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
         let bci_v = builder.ins().iconst(types::I32, bci as i64);
+        let arr64 = ptr_to_i64(builder, emit.ptr_type, arr);
+        let val64 = ptr_to_i64(builder, emit.ptr_type, val);
         builder.ins().call(
             emit.helpers.aastore_slow,
-            &[emit.ctx_ptr, bci_v, arr, index, val, ic_ptr],
+            &[emit.ctx_ptr, bci_v, arr64, index, val64, ic_ptr],
         );
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         return Ok(());
     }
@@ -386,7 +424,7 @@ pub(super) fn emit_aastore(
         types::I32,
         MemFlagsData::trusted(),
         emit.ctx_ptr,
-        FastJitContext::OBJECT_ARRAY_TYPE_ID_OFFSET,
+        emit.abi.ctx_object_array_type_id,
     );
     let is_obj_arr = builder.ins().icmp(IntCC::Equal, arr_tid, obj_arr_tid);
     builder
@@ -421,8 +459,10 @@ pub(super) fn emit_aastore(
     builder.ins().brif(hit1, store_fast, &[], slow_block, &[]);
 
     builder.switch_to_block(store_fast);
-    let idx64 = builder.ins().uextend(types::I64, index);
-    let byte_off = builder.ins().ishl_imm_s(idx64, 3);
+    let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, index);
+    let byte_off = builder
+        .ins()
+        .ishl_imm_s(idx_ptr, i64::from(emit.abi.ref_shift));
     let base = builder
         .ins()
         .iadd_imm_s(arr, i64::from(emit.heap.header_size));
@@ -447,12 +487,14 @@ pub(super) fn emit_aastore(
         .shadow
         .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
     let bci_v = builder.ins().iconst(types::I32, bci as i64);
+    let arr64 = ptr_to_i64(builder, emit.ptr_type, arr);
+    let val64 = ptr_to_i64(builder, emit.ptr_type, val);
     builder.ins().call(
         emit.helpers.aastore_slow,
-        &[emit.ctx_ptr, bci_v, arr, index, val, ic_ptr],
+        &[emit.ctx_ptr, bci_v, arr64, index, val64, ic_ptr],
     );
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[]);
 
     builder.seal_block(done_block);
@@ -479,9 +521,8 @@ pub(super) fn emit_new(
                 | FastFieldKind::Char
                 | FastFieldKind::Short
                 | FastFieldKind::Int => builder.ins().iconst(types::I32, 0),
-                FastFieldKind::Long | FastFieldKind::Reference => {
-                    builder.ins().iconst(types::I64, 0)
-                }
+                FastFieldKind::Long => builder.ins().iconst(types::I64, 0),
+                FastFieldKind::Reference => builder.ins().iconst(emit.ptr_type, 0),
                 FastFieldKind::Float => builder.ins().f32const(0.0),
                 FastFieldKind::Double => builder.ins().f64const(0.0),
             };
@@ -490,7 +531,7 @@ pub(super) fn emit_new(
         // Push a GC-safe dummy `0` handle (never dereferenced; all field accesses and null checks
         // on this allocation are intercepted via `ea_plan`, and its reference fields are rooted
         // directly in `ShadowState::virtual_ref_vars`).
-        let dummy = builder.ins().iconst(types::I64, 0);
+        let dummy = builder.ins().iconst(emit.ptr_type, 0);
         emit.barrier_elision.record_non_null(dummy);
         return stack.push_object(builder, dummy);
     }
@@ -514,9 +555,10 @@ pub(super) fn emit_new(
                 emit.ic_table_ptr,
             ],
         );
-        let obj = builder.inst_results(call)[0];
+        let raw_obj = builder.inst_results(call)[0];
+        let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         emit.barrier_elision.record_fresh_young(obj);
         return stack.push_object(builder, obj);
@@ -540,14 +582,16 @@ pub(super) fn emit_new(
         let slow_block = builder.create_block();
         let done_block = builder.create_block();
         builder.set_cold_block(slow_block);
-        builder.append_block_param(done_block, types::I64);
+        builder.append_block_param(done_block, emit.ptr_type);
 
         let tid_val = builder.ins().iconst(types::I32, i64::from(info.type_id));
-        let size64 = builder.ins().iconst(types::I64, i64::from(info.alloc_size));
+        let size_ptr = builder
+            .ins()
+            .iconst(emit.ptr_type, i64::from(info.alloc_size));
         let aux_zero = builder.ins().iconst(types::I32, 0);
         emit.emit_inline_tlab_alloc(
             builder,
-            size64,
+            size_ptr,
             Some(info.alloc_size as usize),
             tid_val,
             aux_zero,
@@ -572,9 +616,10 @@ pub(super) fn emit_new(
                 emit.ic_table_ptr,
             ],
         );
-        let obj = builder.inst_results(call)[0];
+        let raw_obj = builder.inst_results(call)[0];
+        let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
         builder.seal_block(done_block);
@@ -600,7 +645,7 @@ pub(super) fn emit_new(
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
     builder.set_cold_block(slow_block);
-    builder.append_block_param(done_block, types::I64);
+    builder.append_block_param(done_block, emit.ptr_type);
     builder.ins().brif(ready, fast_block, &[], slow_block, &[]);
 
     builder.switch_to_block(fast_block);
@@ -614,8 +659,8 @@ pub(super) fn emit_new(
         .inliner
         .resolve_alloc_size(emit.declaring_class_ptr, cp_idx)
         .map(|sz| sz as usize);
-    let size64 = if let Some(sz) = const_size {
-        builder.ins().iconst(types::I64, sz as i64)
+    let size_ptr = if let Some(sz) = const_size {
+        builder.ins().iconst(emit.ptr_type, sz as i64)
     } else {
         let size32 = builder.ins().load(
             types::I32,
@@ -623,11 +668,11 @@ pub(super) fn emit_new(
             ic_ptr,
             AllocIc::ALLOC_SIZE_OFFSET,
         );
-        builder.ins().uextend(types::I64, size32)
+        i32_to_ptr_unsigned(builder, emit.ptr_type, size32)
     };
     let aux_zero = builder.ins().iconst(types::I32, 0);
     emit.emit_inline_tlab_alloc(
-        builder, size64, const_size, type_id, aux_zero, slow_block, done_block,
+        builder, size_ptr, const_size, type_id, aux_zero, slow_block, done_block,
     );
 
     builder.switch_to_block(slow_block);
@@ -647,9 +692,10 @@ pub(super) fn emit_new(
             emit.ic_table_ptr,
         ],
     );
-    let obj = builder.inst_results(call)[0];
+    let raw_obj = builder.inst_results(call)[0];
+    let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
     builder.seal_block(done_block);
@@ -693,9 +739,10 @@ pub(super) fn emit_newarray(
             emit.helpers.newarray_slow,
             &[emit.ctx_ptr, bci_v, code_v, count],
         );
-        let obj = builder.inst_results(call)[0];
+        let raw_obj = builder.inst_results(call)[0];
+        let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         emit.barrier_elision.record_non_null(obj);
         emit.barrier_elision.record_array_length(obj, count);
@@ -715,17 +762,17 @@ pub(super) fn emit_newarray(
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
     builder.set_cold_block(slow_block);
-    builder.append_block_param(done_block, types::I64);
+    builder.append_block_param(done_block, emit.ptr_type);
     builder
         .ins()
         .brif(fast_ok, fast_block, &[], slow_block, &[]);
 
     builder.switch_to_block(fast_block);
-    let cnt64 = builder.ins().uextend(types::I64, count);
+    let cnt_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, count);
     let payload_bytes = if shift == 0 {
-        cnt64
+        cnt_ptr
     } else {
-        builder.ins().ishl_imm_s(cnt64, shift)
+        builder.ins().ishl_imm_s(cnt_ptr, shift)
     };
     let unaligned = builder
         .ins()
@@ -746,9 +793,10 @@ pub(super) fn emit_newarray(
         emit.helpers.newarray_slow,
         &[emit.ctx_ptr, bci_v, code_v, count],
     );
-    let obj = builder.inst_results(call)[0];
+    let raw_obj = builder.inst_results(call)[0];
+    let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
     builder.seal_block(done_block);
@@ -790,15 +838,17 @@ pub(super) fn emit_anewarray(
                 emit.ic_table_ptr,
             ],
         );
-        let obj = builder.inst_results(call)[0];
+        let raw_obj = builder.inst_results(call)[0];
+        let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
         emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.emit_pending_exception_check(builder, bci);
+        emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
         emit.barrier_elision.on_safepoint_or_call();
         emit.barrier_elision.record_non_null(obj);
         emit.barrier_elision.record_array_length(obj, count);
         return stack.push_object(builder, obj);
     }
-    let max_inline_elems = (emit.heap.max_immix_object_size - emit.heap.header_size) >> 3;
+    let max_inline_elems =
+        (emit.heap.max_immix_object_size - emit.heap.header_size) >> emit.abi.ref_shift;
 
     let state = builder
         .ins()
@@ -816,14 +866,16 @@ pub(super) fn emit_anewarray(
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
     builder.set_cold_block(slow_block);
-    builder.append_block_param(done_block, types::I64);
+    builder.append_block_param(done_block, emit.ptr_type);
     builder
         .ins()
         .brif(fast_ok, fast_block, &[], slow_block, &[]);
 
     builder.switch_to_block(fast_block);
-    let cnt64 = builder.ins().uextend(types::I64, count);
-    let payload_bytes = builder.ins().ishl_imm_s(cnt64, 3);
+    let cnt_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, count);
+    let payload_bytes = builder
+        .ins()
+        .ishl_imm_s(cnt_ptr, i64::from(emit.abi.ref_shift));
     let unaligned = builder
         .ins()
         .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
@@ -856,9 +908,10 @@ pub(super) fn emit_anewarray(
             emit.ic_table_ptr,
         ],
     );
-    let obj = builder.inst_results(call)[0];
+    let raw_obj = builder.inst_results(call)[0];
+    let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     builder.ins().jump(done_block, &[BlockArg::Value(obj)]);
 
     builder.seal_block(done_block);
@@ -912,9 +965,10 @@ pub(super) fn emit_multianewarray(
             dims_len,
         ],
     );
-    let obj = builder.inst_results(call)[0];
+    let raw_obj = builder.inst_results(call)[0];
+    let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
     emit.shadow.unlink_if_leaf(builder, leaf_prev);
-    emit.emit_pending_exception_check(builder, bci);
+    emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
     emit.barrier_elision.on_safepoint_or_call();
     emit.barrier_elision.record_non_null(obj);
     stack.push_object(builder, obj)

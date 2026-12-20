@@ -803,11 +803,30 @@ pub(crate) struct RegProgram {
     pub(crate) jvm_to_reg_pc: Box<[u32]>,
     /// Canonical operand-stack depth expected at each decoded JVM instruction index.
     pub(crate) jvm_entry_sp: Box<[u16]>,
+    /// Sorted `(reg_pc, jvm_idx)` pairs for empty-stack backward-branch loop headers whose first
+    /// lowered `RegOp` lives at `reg_pc` (preserving exact OSR entry points even when leading pure
+    /// virtual loads/constants pushed onto the virtual stack before the first emitted `RegOp`).
+    pub(crate) osr_headers: Box<[(u32, u32)]>,
     /// Lightweight per-method Tier-0 profiling counters.
     pub(crate) profile: RegProfile,
 }
 
 impl RegProgram {
+    /// Returns the exact empty-stack JVM loop-header instruction index for `reg_pc` if `reg_pc` is
+    /// a backward-branch target eligible for On-Stack Replacement (OSR).
+    #[inline]
+    #[must_use]
+    pub(crate) fn osr_header_jvm_idx(&self, reg_pc: usize) -> Option<usize> {
+        let key = u32::try_from(reg_pc).ok()?;
+        let pos = self
+            .osr_headers
+            .binary_search_by_key(&key, |&(pc, _)| pc)
+            .ok()?;
+        self.osr_headers
+            .get(pos)
+            .map(|&(_, jvm_idx)| jvm_idx as usize)
+    }
+
     /// Returns the `RegOp` program counter for resuming execution at decoded JVM instruction
     /// `jvm_idx`, if `jvm_idx` is a canonical entry boundary with matching stack depth.
     #[inline]

@@ -44,6 +44,9 @@ impl<T> ClassReferences<T> {
 #[derive(Debug)]
 pub(crate) struct ReferenceCache<T> {
     classes: DashMap<(usize, usize), Arc<ClassReferences<T>>>,
+    /// Secondary index containing only tables whose declaring class is unloadable so Young GC root
+    /// tracing runs in O(unloadable) instead of scanning all boot/app class tables.
+    unloadable: DashMap<(usize, usize), Arc<ClassReferences<T>>>,
     epoch: AtomicU64,
 }
 
@@ -51,6 +54,7 @@ impl<T: Default> ReferenceCache<T> {
     pub(crate) fn new() -> Self {
         Self {
             classes: DashMap::new(),
+            unloadable: DashMap::new(),
             epoch: AtomicU64::new(0),
         }
     }
@@ -86,7 +90,8 @@ impl<T: Default> ReferenceCache<T> {
         if let Some(entries) = self.classes.get(&identity) {
             return entries.clone();
         }
-        self.classes
+        let table = self
+            .classes
             .entry(identity)
             .or_insert_with(|| {
                 Arc::new(ClassReferences {
@@ -99,7 +104,13 @@ impl<T: Default> ReferenceCache<T> {
                         .collect(),
                 })
             })
-            .clone()
+            .clone();
+        if class.is_unloadable() {
+            self.unloadable
+                .entry(identity)
+                .or_insert_with(|| table.clone());
+        }
+        table
     }
 
     /// Invalidate all existing tables and remove them so subsequent lookups re-resolve cleanly.
@@ -109,11 +120,22 @@ impl<T: Default> ReferenceCache<T> {
             entry.value().invalidate();
         }
         self.classes.clear();
+        self.unloadable.clear();
     }
 
     /// Visits every cached table whose caller class satisfies `filter`.
     pub(crate) fn for_each_table(&self, mut f: impl FnMut(usize, &ClassReferences<T>)) {
         for entry in &self.classes {
+            f(entry.key().0, entry.value());
+        }
+    }
+
+    /// Visits only cached tables owned by unloadable classes (O(unloadable) Young GC fast path).
+    pub(crate) fn for_each_unloadable_table(&self, mut f: impl FnMut(usize, &ClassReferences<T>)) {
+        if self.unloadable.is_empty() {
+            return;
+        }
+        for entry in &self.unloadable {
             f(entry.key().0, entry.value());
         }
     }
@@ -124,11 +146,12 @@ impl<T: Default> ReferenceCache<T> {
         &self,
         mut keep: impl FnMut(usize, &ClassReferences<T>) -> bool,
     ) {
-        self.classes.retain(|&(class_ptr, _), table| {
+        self.classes.retain(|&identity @ (class_ptr, _), table| {
             if keep(class_ptr, table) {
                 true
             } else {
                 table.invalidate();
+                self.unloadable.remove(&identity);
                 false
             }
         });

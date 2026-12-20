@@ -1,13 +1,15 @@
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 use super::DeoptFrameInput;
 use super::debug::DebugStepOutcome;
@@ -409,16 +411,18 @@ impl Thread {
             .await
     }
 
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) async fn execute_from_fast_jit(
         &self,
@@ -640,16 +644,18 @@ impl Thread {
         if rust_method.is_none() && !method.is_native() {
             self.verify_class_if_needed(&vm, &class).await?;
         }
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         let fast_jit_method = if !vm.is_debug_active()
             && !self.has_mounted_continuation()
@@ -664,16 +670,18 @@ impl Thread {
         } else {
             None
         };
-        #[cfg(not(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         )))]
         let fast_jit_method: Option<()> = None;
 
@@ -688,16 +696,18 @@ impl Thread {
             );
         }
 
-        #[cfg(all(
-            not(target_family = "wasm"),
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
         ))]
         if let Some(fast_method) = fast_jit_method {
             let gc = vm.garbage_collector();
@@ -1338,16 +1348,18 @@ impl Thread {
                         BatchExit::Complete(ExecutionResult::Return(None))
                     }
                     crate::reg_vm::RegBatchOutcome::Exit(exit) => exit,
-                    #[cfg(all(
-                        not(target_family = "wasm"),
-                        target_endian = "little",
-                        target_pointer_width = "64",
-                        not(any(
-                            target_arch = "mips",
-                            target_arch = "mips64",
-                            target_os = "dragonfly",
-                            target_os = "solaris"
-                        ))
+                    #[cfg(any(
+                        target_family = "wasm",
+                        all(
+                            target_endian = "little",
+                            target_pointer_width = "64",
+                            not(any(
+                                target_arch = "mips",
+                                target_arch = "mips64",
+                                target_os = "dragonfly",
+                                target_os = "solaris"
+                            ))
+                        )
                     ))]
                     crate::reg_vm::RegBatchOutcome::Osr { osr_bci } => {
                         return Ok(InterpreterExit::Osr { osr_bci });
@@ -1485,7 +1497,7 @@ impl Thread {
 
     async fn service_safepoints(&self, base_depth: usize) -> Result<bool> {
         if let Ok(vm) = self.vm()
-            && let Ok(exit_state) = ristretto_types::VmExitState::for_vm(&*vm)
+            && let Some(exit_state) = vm.cached_exit_state()
             && let Some(code) = exit_state.exit_code()
             && exit_state.is_shutting_down_for(self.id)
         {
@@ -1609,21 +1621,23 @@ impl Thread {
                     }
                     continue;
                 }
-                #[cfg(all(
-                    not(target_family = "wasm"),
-                    target_endian = "little",
-                    target_pointer_width = "64",
-                    not(any(
-                        target_arch = "mips",
-                        target_arch = "mips64",
-                        target_os = "dragonfly",
-                        target_os = "solaris"
-                    ))
+                #[cfg(any(
+                    target_family = "wasm",
+                    all(
+                        target_endian = "little",
+                        target_pointer_width = "64",
+                        not(any(
+                            target_arch = "mips",
+                            target_arch = "mips64",
+                            target_os = "dragonfly",
+                            target_os = "solaris"
+                        ))
+                    )
                 ))]
                 Ok(InterpreterExit::Osr { osr_bci }) => {
                     if let Some(osr_outcome) = self.try_execute_osr(osr_bci).await {
                         match osr_outcome {
-                            Ok(value) => {
+                            crate::fast_jit::FastOsrOutcome::Completed(Ok(value)) => {
                                 let (has_return_type, monitor_result) =
                                     self.pop_frame_releasing_monitor()?;
                                 if let Err(error) = monitor_result {
@@ -1646,8 +1660,19 @@ impl Thread {
                                         .await?;
                                 }
                             }
-                            Err(error) => {
+                            crate::fast_jit::FastOsrOutcome::Completed(Err(error)) => {
                                 Box::pin(self.propagate_error(base_depth, error, true)).await?;
+                            }
+                            #[cfg(target_family = "wasm")]
+                            crate::fast_jit::FastOsrOutcome::CoopResume {
+                                frames,
+                                initial_error,
+                            } => {
+                                self.install_osr_coop_frames(frames)?;
+                                if let Some(error) = initial_error {
+                                    Box::pin(self.propagate_error(base_depth, error, false))
+                                        .await?;
+                                }
                             }
                         }
                     }
@@ -1770,21 +1795,46 @@ impl Thread {
 
     /// Reconstructs outer→inner Java frames from a Tier-2 fast-JIT deoptimization trap and
     /// executes them to completion in the Stage-3 Register VM.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) async fn execute_deopt_frames(
         &self,
         frames: Vec<DeoptFrameInput>,
         hide_top_jit_entry: bool,
+    ) -> Result<Option<Value>> {
+        self.execute_deopt_frames_with_error(frames, hide_top_jit_entry, None)
+            .await
+    }
+
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    pub(crate) async fn execute_deopt_frames_with_error(
+        &self,
+        mut frames: Vec<DeoptFrameInput>,
+        hide_top_jit_entry: bool,
+        initial_error: Option<crate::Error>,
     ) -> Result<Option<Value>> {
         use crate::local_variables::FrameValue;
 
@@ -1831,7 +1881,7 @@ impl Thread {
         };
         {
             let mut stack = self.stack.write();
-            for input in &frames {
+            for input in &mut frames {
                 let mut state = stack.take_state();
                 if self.gc_context.is_some() {
                     let _ = state.unpin_for_sync(&gc);
@@ -1849,19 +1899,28 @@ impl Thread {
                     input.stack.iter().map(FrameValue::from_value).collect();
                 state.stack.overwrite_from_frame_slice(&frame_stack);
                 let frame = stack.take_frame(&self.thread, &input.class, &input.method);
+                if input.method.instruction_index(input.bci).is_none() {
+                    return Err(InternalError(format!(
+                        "Invalid deopt/coop PC {} in {}.{}{}",
+                        input.bci,
+                        input.class.name(),
+                        input.method.name(),
+                        input.method.descriptor(),
+                    )));
+                }
                 frame.set_program_counter(input.bci);
-                stack.push(
-                    frame,
-                    state,
-                    input.has_return_type,
-                    MonitorGuard::default(),
-                    None,
-                    None,
-                )?;
+                #[cfg(target_family = "wasm")]
+                let guard = input.sync_monitor.take().unwrap_or_default();
+                #[cfg(not(target_family = "wasm"))]
+                let guard = MonitorGuard::default();
+                stack.push(frame, state, input.has_return_type, guard, None, None)?;
             }
         }
         // Drop rooted `Value` inputs strictly after `FrameRootScanner` can see the pushed frames.
         drop(frames);
+        if let Some(err) = initial_error {
+            Box::pin(self.propagate_error(base_depth, err, false)).await?;
+        }
         let result = Box::pin(self.run_interpreter(base_depth)).await;
         if result.is_ok() {
             boundary.completed = true;
@@ -1869,25 +1928,85 @@ impl Thread {
         result
     }
 
+    /// Replaces the top OSR `is_jit` placeholder entry with reconstructed cooperative-yield
+    /// frames so the enclosing `run_interpreter` loop resumes directly at O(1) stack depth.
+    #[cfg(target_family = "wasm")]
+    fn install_osr_coop_frames(&self, mut frames: Vec<DeoptFrameInput>) -> Result<()> {
+        let gc = self.vm()?.garbage_collector().clone();
+        {
+            let mut stack = self.stack.write();
+            let popped_has_return = if stack
+                .entries
+                .last()
+                .is_some_and(|e| e.is_jit && e.state.is_none())
+            {
+                stack.pop().map(|e| e.has_return_type)
+            } else {
+                None
+            };
+            for (idx, input) in frames.iter_mut().enumerate() {
+                let mut state = stack.take_state();
+                if self.gc_context.is_some() {
+                    let _ = state.unpin_for_sync(&gc);
+                }
+                let max_locals = input.method.max_locals();
+                let mut frame_locals = vec![FrameValue::Unused; max_locals];
+                for (slot, val) in &input.locals {
+                    if let Some(dst) = frame_locals.get_mut(usize::from(*slot)) {
+                        *dst = FrameValue::from_value(val);
+                    }
+                }
+                state.locals.overwrite_from_frame_slice(&frame_locals);
+                state.stack.reset(input.method.max_stack());
+                let frame_stack: Vec<FrameValue> =
+                    input.stack.iter().map(FrameValue::from_value).collect();
+                state.stack.overwrite_from_frame_slice(&frame_stack);
+                let frame = stack.take_frame(&self.thread, &input.class, &input.method);
+                if input.method.instruction_index(input.bci).is_none() {
+                    return Err(InternalError(format!(
+                        "Invalid OSR coop PC {} in {}.{}{}",
+                        input.bci,
+                        input.class.name(),
+                        input.method.name(),
+                        input.method.descriptor(),
+                    )));
+                }
+                frame.set_program_counter(input.bci);
+                let guard = input.sync_monitor.take().unwrap_or_default();
+                let has_return_type = if idx == 0 {
+                    popped_has_return.unwrap_or(input.has_return_type)
+                } else {
+                    input.has_return_type
+                };
+                stack.push(frame, state, has_return_type, guard, None, None)?;
+            }
+        }
+        // Drop rooted `Value` inputs strictly after `FrameRootScanner` can see the pushed frames.
+        drop(frames);
+        Ok(())
+    }
+
     /// Attempts Hot-Loop On-Stack Replacement (OSR) for the current top Register-VM frame at empty-
     /// stack loop header `osr_bci`. Returns `None` if OSR is unavailable/unsupported so the
     /// Register VM continues seamlessly.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[expect(
         clippy::cast_sign_loss,
         reason = "raw 64-bit OSR local cells preserve exact JVM bit patterns"
     )]
-    async fn try_execute_osr(&self, osr_bci: usize) -> Option<Result<Option<Value>>> {
+    async fn try_execute_osr(&self, osr_bci: usize) -> Option<crate::fast_jit::FastOsrOutcome> {
         use crate::local_variables::FrameValue;
         use ristretto_jit::fast::FastValueKind;
 
@@ -1976,7 +2095,7 @@ impl Thread {
             }
         }
 
-        let result = crate::fast_jit::execute_fast_osr(
+        let result = crate::fast_jit::execute_fast_osr_outcome(
             &osr_fn,
             &raw_locals,
             &rooted_refs,

@@ -45,6 +45,8 @@ pub(super) struct VmInlineProvider<'a> {
     pub(super) ctx: InlineContext<'a>,
     allow_inlining: bool,
     is_tier2: bool,
+    is_mega_specialized: bool,
+    mega_profile_threshold: Option<u32>,
     /// `cache_key` of the root method being compiled (recorded as CHA dependency owner).
     root_method_key: usize,
     /// Unique CHA compilation token for this compilation attempt (`ChaRegistry::begin_compile`).
@@ -54,12 +56,14 @@ pub(super) struct VmInlineProvider<'a> {
     root_is_clinit_ptr: Option<usize>,
     pub(super) by_ptr: ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
-    /// Profile-guided monomorphic/bimorphic/trimorphic concrete targets keyed by
-    /// `(caller_owner_ptr, cp_index, bci)`.
+    /// Profile-guided monomorphic/bimorphic/trimorphic (or Top-K partial megamorphic) concrete
+    /// targets keyed by `(caller_owner_ptr, cp_index, bci)`.
     speculative_by_site: ahash::AHashMap<(usize, u16, usize), Vec<SpeculativeTarget>>,
     /// Profiled megamorphic virtual/interface call sites `(caller_owner_ptr, bci)` so Tier-2
     /// checks `CallIc::mega_ptr` on the very first branch.
     megamorphic_sites: ahash::AHashSet<(usize, usize)>,
+    /// Subset of `megamorphic_sites` that also carry frequency-ordered Top-K guarded targets.
+    partial_megamorphic_sites: ahash::AHashSet<(usize, usize)>,
 }
 
 fn register_inline_owner(
@@ -298,13 +302,17 @@ fn collect_observed_tids(
     ctx: &InlineContext<'_>,
     cur_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
-    is_root: bool,
+    _is_root: bool,
     bci: u32,
 ) -> Vec<u32> {
+    let method_key = cache_key(cur_method);
     if ctx
         .compiler
-        .is_some_and(|c| c.is_call_site_megamorphic(cache_key(cur_method), bci))
-        || (is_root && old_fn.is_some_and(|old| old.ic_table().is_call_site_megamorphic_at(bci)))
+        .is_some_and(|c| c.is_call_site_megamorphic(method_key, bci))
+        || old_fn.is_some_and(|old| {
+            old.ic_table()
+                .is_call_site_megamorphic_for_method(method_key, bci)
+        })
     {
         return Vec::new();
     }
@@ -315,12 +323,15 @@ fn collect_observed_tids(
         }
     };
     if let Some(c) = ctx.compiler {
-        for tid in c.observed_call_receivers(cache_key(cur_method), bci) {
+        for tid in c.observed_call_receivers(method_key, bci) {
             push_unique(tid);
         }
     }
-    if is_root && let Some(old) = old_fn {
-        for tid in old.ic_table().observed_call_receivers_at(bci) {
+    if let Some(old) = old_fn {
+        for tid in old
+            .ic_table()
+            .observed_call_receivers_for_method(method_key, bci)
+        {
             push_unique(tid);
         }
     }
@@ -330,9 +341,63 @@ fn collect_observed_tids(
     tids
 }
 
+type ResolvedSpeculativeTargets = (Vec<(u32, Arc<Class>, Arc<Method>)>, usize);
+
+fn resolve_speculative_tids(
+    ctx: &InlineContext<'_>,
+    cur_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
+    target_class: &Arc<Class>,
+    resolved: &ristretto_classloader::ResolvedMethod,
+    is_interface: bool,
+    tids: &[u32],
+) -> ResolvedSpeculativeTargets {
+    let mut resolved_targets = Vec::with_capacity(tids.len());
+    let mut distinct_methods = ahash::AHashSet::default();
+    for &tid in tids {
+        let Some(recv_cls) = cha::class_for_type_id(ctx.gc, tid) else {
+            continue;
+        };
+        if !recv_cls.is_linked()
+            || recv_cls.is_interface()
+            || recv_cls.is_array()
+            || recv_cls
+                .class_file()
+                .access_flags
+                .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
+            || !cha::is_class_assignable_to(&recv_cls, target_class)
+        {
+            continue;
+        }
+        let Ok(selected) = recv_cls.select_concrete_method(resolved) else {
+            continue;
+        };
+        if is_interface && !selected.method.is_public() {
+            continue;
+        }
+        if !can_inline_target_method(
+            ctx,
+            &cur_owner.class,
+            &selected.declaring_class,
+            &selected.method,
+        ) {
+            continue;
+        }
+        distinct_methods.insert((
+            Arc::as_ptr(&selected.declaring_class) as usize,
+            cache_key(&selected.method),
+        ));
+        resolved_targets.push((tid, selected.declaring_class, selected.method));
+    }
+    (resolved_targets, distinct_methods.len())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared CHA + profile-guided speculative target preload helper"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles CHA, grouped method-monomorphic/bimorphic, and Tier-3 partial-megamorphic resolution"
 )]
 fn preload_speculative_and_cha_targets(
     ctx: &InlineContext<'_>,
@@ -342,6 +407,7 @@ fn preload_speculative_and_cha_targets(
     cur_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
     is_tier2: bool,
+    allow_partial_mega: bool,
     depth: usize,
     max_depth: usize,
     max_methods: usize,
@@ -356,6 +422,8 @@ fn preload_speculative_and_cha_targets(
     worklist: &mut VecDeque<(Arc<crate::fast_jit::CompiledClassOwner>, Arc<Method>, usize)>,
     speculative_by_site: &mut ahash::AHashMap<(usize, u16, usize), Vec<SpeculativeTarget>>,
     megamorphic_sites: &mut ahash::AHashSet<(usize, usize)>,
+    partial_megamorphic_sites: &mut ahash::AHashSet<(usize, usize)>,
+    used_mega_profile: &mut bool,
 ) {
     // JVMS §5.4.4: verify accessibility on the resolved method before preloading or
     // devirtualizing overrides (e.g., a public override of an inaccessible protected base method).
@@ -395,75 +463,129 @@ fn preload_speculative_and_cha_targets(
     }
 
     let bci_u32 = u32::try_from(bci).unwrap_or(0);
-    if ctx
+    let cur_method_key = cache_key(cur_method);
+    let site_is_mega = ctx
         .compiler
-        .is_some_and(|c| c.is_call_site_megamorphic(cache_key(cur_method), bci_u32))
-        || (depth == 0
-            && old_fn.is_some_and(|old| old.ic_table().is_call_site_megamorphic_at(bci_u32)))
-    {
+        .is_some_and(|c| c.is_call_site_megamorphic(cur_method_key, bci_u32))
+        || old_fn.is_some_and(|old| {
+            old.ic_table()
+                .is_call_site_megamorphic_for_method(cur_method_key, bci_u32)
+        });
+    let (resolved_targets, is_partial_mega) = if site_is_mega {
         megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
-        return;
-    }
-
-    // 2. Otherwise collect profile-guided concrete receiver classes (up to 4 so subclasses
-    //    inheriting the same base method can be grouped into one shared inlined body).
-    if depth > 3 {
-        return;
-    }
-    let tids = collect_observed_tids(ctx, cur_method, old_fn, depth == 0, bci_u32);
-    if tids.is_empty() || tids.len() > 4 {
-        if tids.len() > 4 {
-            megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
-        }
-        return;
-    }
-    let mut specs = Vec::with_capacity(tids.len());
-    for tid in tids {
-        let Some(recv_cls) = cha::class_for_type_id(ctx.gc, tid) else {
-            continue;
-        };
-        if !recv_cls.is_linked()
-            || recv_cls.is_interface()
-            || recv_cls.is_array()
-            || recv_cls
-                .class_file()
-                .access_flags
-                .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
-            || !cha::is_class_assignable_to(&recv_cls, target_class)
+        if depth <= 4
+            && let Some(old) = old_fn
         {
-            continue;
+            let (hot_entries, total_hits) =
+                old.ic_table()
+                    .hot_megamorphic_targets_for_method(cur_method_key, bci_u32, 16);
+            let min_total =
+                u64::from(ristretto_jit::fast::CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD);
+            // Fast path: if all observed receivers (5..=12 subclasses that overflowed the 4-entry
+            // PIC) inherit the exact same 1 or 2 concrete methods (e.g. `ProtectedModeSegment`
+            // subclasses sharing `Segment.getDoubleWord` / `translateAddressRead` / `checkAddress`),
+            // promote them immediately at Tier-2 as a normal grouped inline instead of waiting for
+            // Tier-3 or clamping child inline depth!
+            let all_tids: Vec<u32> = hot_entries.iter().map(|&(tid, _)| tid).collect();
+            let (grouped_targets, grouped_distinct) =
+                if total_hits >= 16 && !all_tids.is_empty() && all_tids.len() <= 12 {
+                    resolve_speculative_tids(
+                        ctx,
+                        cur_owner,
+                        target_class,
+                        resolved,
+                        is_interface,
+                        &all_tids,
+                    )
+                } else {
+                    (Vec::new(), usize::MAX)
+                };
+            if !grouped_targets.is_empty()
+                && grouped_targets.len() == all_tids.len()
+                && grouped_distinct <= 2
+            {
+                if total_hits >= min_total {
+                    *used_mega_profile = true;
+                }
+                (grouped_targets, false)
+            } else if allow_partial_mega && total_hits >= min_total {
+                // Mark the recompilation as megamorphic-specialized so Tier-3 drops dynamic
+                // hit-count profiling overhead even on flat N-way sites where no receiver is
+                // individually dominant.
+                *used_mega_profile = true;
+                // Select the top dominant receivers (>= 1.0% dynamic share each, up to 16 targets)
+                // for O(1) hash `br_table` partial megamorphic inlining (Tier-3).
+                let selected_tids: Vec<u32> = hot_entries
+                    .into_iter()
+                    .filter(|&(_, hits)| u64::from(hits).saturating_mul(100) >= total_hits)
+                    .take(16)
+                    .map(|(tid, _)| tid)
+                    .collect();
+                if selected_tids.is_empty() {
+                    return;
+                }
+                let (sel_targets, sel_distinct) = resolve_speculative_tids(
+                    ctx,
+                    cur_owner,
+                    target_class,
+                    resolved,
+                    is_interface,
+                    &selected_tids,
+                );
+                if sel_targets.is_empty() {
+                    return;
+                }
+                (sel_targets, sel_distinct > 2)
+            } else {
+                return;
+            }
+        } else {
+            return;
         }
-        let Ok(selected) = recv_cls.select_concrete_method(resolved) else {
-            continue;
-        };
-        if is_interface && !selected.method.is_public() {
-            continue;
+    } else {
+        // 2. Otherwise collect profile-guided concrete receiver classes (up to 4 arbitrary targets,
+        //    or up to 8 concrete subclasses when they collapse to <= 2 unique target methods).
+        if depth > 4 {
+            return;
         }
-        if !can_inline_target_method(
-            ctx,
-            &cur_owner.class,
-            &selected.declaring_class,
-            &selected.method,
-        ) {
-            continue;
+        let tids = collect_observed_tids(ctx, cur_method, old_fn, depth == 0, bci_u32);
+        if tids.is_empty() {
+            return;
         }
-        register_inline_class(&selected.declaring_class, by_ptr, by_name);
-        let Some(decl_owner) = by_name.get(selected.declaring_class.name()).cloned() else {
+        let (sel_targets, sel_distinct) =
+            resolve_speculative_tids(ctx, cur_owner, target_class, resolved, is_interface, &tids);
+        if tids.len() > 4 && (sel_distinct == 0 || sel_distinct > 2) {
+            megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
+            return;
+        }
+        if sel_targets.is_empty() {
+            return;
+        }
+        (sel_targets, false)
+    };
+    let mut specs = Vec::with_capacity(resolved_targets.len());
+    for (tid, declaring_class, method) in resolved_targets {
+        register_inline_class(&declaring_class, by_ptr, by_name);
+        let Some(decl_owner) = by_name.get(declaring_class.name()).cloned() else {
             continue;
         };
         if depth < max_depth
             && visited_methods.len() < max_methods
-            && visited_methods.insert(cache_key(&selected.method))
+            && visited_methods.insert(cache_key(&method))
         {
-            worklist.push_back((decl_owner.clone(), selected.method.clone(), depth + 1));
+            worklist.push_back((decl_owner.clone(), method.clone(), depth + 1));
         }
         specs.push(SpeculativeTarget {
             expected_type_id: tid,
             declaring_owner: decl_owner,
-            method: selected.method,
+            method,
         });
     }
     if !specs.is_empty() {
+        if is_partial_mega {
+            partial_megamorphic_sites.insert((Arc::as_ptr(cur_owner) as usize, bci));
+            *used_mega_profile = true;
+        }
         speculative_by_site.insert((Arc::as_ptr(cur_owner) as usize, cp_index, bci), specs);
     }
 }
@@ -479,19 +601,22 @@ pub(super) async fn preload_inline_provider<'a>(
     root_method: &Arc<Method>,
     root_compile_id: u64,
 ) -> VmInlineProvider<'a> {
-    const PRELOAD_MAX_DEPTH: usize = 3;
-    const PRELOAD_MAX_METHODS: usize = 32;
+    let root_is_jdk = is_jdk_class_name(root_owner.class.name());
+    let wasm_app_spec = cfg!(target_family = "wasm") && !root_is_jdk;
+    let preload_max_depth: usize = if wasm_app_spec { 5 } else { 3 };
+    let preload_max_methods: usize = if wasm_app_spec { 64 } else { 32 };
 
     let mut by_ptr = ahash::AHashMap::default();
     let mut by_name = ahash::AHashMap::default();
     let mut speculative_by_site = ahash::AHashMap::default();
     let mut megamorphic_sites = ahash::AHashSet::default();
+    let mut partial_megamorphic_sites = ahash::AHashSet::default();
+    let mut used_mega_profile = false;
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
 
     let root_is_builtin = is_builtin_loader(&root_owner.class);
-    let allow_speculative_preload = !is_jdk_class_name(root_owner.class.name())
-        && thread.active_security_manager().await.is_none()
-        && root_is_builtin;
+    let allow_speculative_preload =
+        !root_is_jdk && thread.active_security_manager().await.is_none() && root_is_builtin;
     let root_loader = root_owner.class.class_loader().ok().flatten();
     let ctx = InlineContext::from_vm(vm);
 
@@ -501,7 +626,7 @@ pub(super) async fn preload_inline_provider<'a>(
         let mut worklist = VecDeque::from([(root_owner.clone(), root_method.clone(), 0usize)]);
 
         while let Some((cur_owner, cur_method, depth)) = worklist.pop_front() {
-            if depth > PRELOAD_MAX_DEPTH {
+            if depth > preload_max_depth {
                 continue;
             }
             let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
@@ -624,10 +749,11 @@ pub(super) async fn preload_inline_provider<'a>(
                             &cur_owner,
                             &cur_method,
                             None,
+                            wasm_app_spec,
                             false,
                             depth,
-                            PRELOAD_MAX_DEPTH,
-                            PRELOAD_MAX_METHODS,
+                            preload_max_depth,
+                            preload_max_methods,
                             bci,
                             invoke_cp,
                             is_interface,
@@ -639,11 +765,13 @@ pub(super) async fn preload_inline_provider<'a>(
                             &mut worklist,
                             &mut speculative_by_site,
                             &mut megamorphic_sites,
+                            &mut partial_megamorphic_sites,
+                            &mut used_mega_profile,
                         );
                     }
                     if !is_interface
-                        && depth < PRELOAD_MAX_DEPTH
-                        && visited_methods.len() < PRELOAD_MAX_METHODS
+                        && depth < preload_max_depth
+                        && visited_methods.len() < preload_max_methods
                         && compatible_inline_loader(&cur_owner.class, &resolved.declaring_class)
                         && visited_methods.insert(cache_key(&resolved.method))
                     {
@@ -663,6 +791,10 @@ pub(super) async fn preload_inline_provider<'a>(
         ctx,
         allow_inlining: !ctx.can_redefine_classes,
         is_tier2: false,
+        is_mega_specialized: false,
+        mega_profile_threshold: Some(
+            ristretto_jit::fast::CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD,
+        ),
         root_method_key: cache_key(root_method),
         root_compile_id,
         root_is_clinit_ptr: (root_method.name() == "<clinit>")
@@ -671,7 +803,16 @@ pub(super) async fn preload_inline_provider<'a>(
         by_name,
         speculative_by_site,
         megamorphic_sites,
+        partial_megamorphic_sites,
     }
+}
+
+/// Megamorphic re-optimization phase for [`build_sync_inline_provider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MegaReoptMode {
+    Normal,
+    Reprofile,
+    Final,
 }
 
 /// Builds a Tier-2 [`VmInlineProvider`] purely synchronously from `ChaRegistry`'s linked-class
@@ -688,14 +829,17 @@ pub(super) fn build_sync_inline_provider<'a>(
     root_method: &Arc<Method>,
     old_fn: Option<&ristretto_jit::fast::FastFunction>,
     root_compile_id: u64,
+    mega_mode: MegaReoptMode,
 ) -> VmInlineProvider<'a> {
     const PRELOAD_MAX_DEPTH: usize = 6;
-    const PRELOAD_MAX_METHODS: usize = 96;
+    const PRELOAD_MAX_METHODS: usize = 192;
 
     let mut by_ptr = ahash::AHashMap::default();
     let mut by_name = ahash::AHashMap::default();
     let mut speculative_by_site = ahash::AHashMap::default();
     let mut megamorphic_sites = ahash::AHashSet::default();
+    let mut partial_megamorphic_sites = ahash::AHashSet::default();
+    let mut used_mega_profile = false;
     register_inline_owner(root_owner, &mut by_ptr, &mut by_name);
 
     if is_builtin_loader(&root_owner.class) {
@@ -822,6 +966,7 @@ pub(super) fn build_sync_inline_provider<'a>(
                             &cur_method,
                             old_fn,
                             true,
+                            mega_mode != MegaReoptMode::Reprofile,
                             depth,
                             PRELOAD_MAX_DEPTH,
                             PRELOAD_MAX_METHODS,
@@ -836,6 +981,8 @@ pub(super) fn build_sync_inline_provider<'a>(
                             &mut worklist,
                             &mut speculative_by_site,
                             &mut megamorphic_sites,
+                            &mut partial_megamorphic_sites,
+                            &mut used_mega_profile,
                         );
                     }
                     if !is_interface
@@ -856,10 +1003,23 @@ pub(super) fn build_sync_inline_provider<'a>(
         }
     }
 
+    let mega_profile_threshold = if mega_mode == MegaReoptMode::Reprofile {
+        Some(ristretto_jit::fast::CallIcMega::MEGA_PROFILE_REPROFILE_THRESHOLD)
+    } else if used_mega_profile {
+        if mega_mode == MegaReoptMode::Final {
+            None
+        } else {
+            Some(ristretto_jit::fast::CallIcMega::MEGA_PROFILE_RESPECIALIZE_THRESHOLD)
+        }
+    } else {
+        Some(ristretto_jit::fast::CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD)
+    };
     VmInlineProvider {
         ctx,
         allow_inlining: !ctx.can_redefine_classes,
         is_tier2: true,
+        is_mega_specialized: used_mega_profile,
+        mega_profile_threshold,
         root_method_key: cache_key(root_method),
         root_compile_id,
         root_is_clinit_ptr: (root_method.name() == "<clinit>")
@@ -868,6 +1028,7 @@ pub(super) fn build_sync_inline_provider<'a>(
         by_name,
         speculative_by_site,
         megamorphic_sites,
+        partial_megamorphic_sites,
     }
 }
 
@@ -1091,8 +1252,9 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         else {
             return 0;
         };
+        let limit = 16usize;
         let mut count = 0usize;
-        for spec in targets.iter().take(4) {
+        for spec in targets.iter().take(limit) {
             let declaring_ptr = Arc::as_ptr(&spec.declaring_owner) as usize;
             let method_ptr = Arc::as_ptr(&spec.method) as usize;
             let owner: Option<Arc<dyn std::any::Any + Send + Sync>> = Some(Arc::new((
@@ -1116,6 +1278,24 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         self.is_tier2
     }
 
+    fn is_mega_specialized(&self) -> bool {
+        self.is_mega_specialized
+    }
+
+    fn mega_profile_threshold(&self) -> Option<u32> {
+        self.mega_profile_threshold
+    }
+
+    fn is_partial_megamorphic_site(
+        &self,
+        caller_class_ptr: usize,
+        _caller_scope_id: usize,
+        bci: usize,
+    ) -> bool {
+        self.partial_megamorphic_sites
+            .contains(&(caller_class_ptr, bci))
+    }
+
     fn is_call_site_megamorphic(
         &self,
         caller_class_ptr: usize,
@@ -1123,6 +1303,89 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         bci: usize,
     ) -> bool {
         self.megamorphic_sites.contains(&(caller_class_ptr, bci))
+    }
+
+    fn is_direct_virtual_call(
+        &self,
+        caller_class_ptr: usize,
+        invoke_kind: u32,
+        cp_index: u16,
+    ) -> bool {
+        if invoke_kind != ristretto_jit::fast::FAST_INVOKE_VIRTUAL {
+            return false;
+        }
+        let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
+            return false;
+        };
+        let caller_class = &caller_owner.class;
+        let cp = &caller_owner.class_file.constant_pool;
+        let Some(ristretto_classfile::Constant::MethodRef {
+            class_index,
+            name_and_type_index,
+        }) = cp.get(cp_index)
+        else {
+            return false;
+        };
+        let Ok(target_class_name) = cp.try_get_class(*class_index) else {
+            return false;
+        };
+        let Ok((name_idx, desc_idx)) = cp.try_get_name_and_type(*name_and_type_index) else {
+            return false;
+        };
+        let (Ok(method_name), Ok(descriptor)) =
+            (cp.try_get_utf8(*name_idx), cp.try_get_utf8(*desc_idx))
+        else {
+            return false;
+        };
+        let Some(referenced_owner) = self.by_name.get(target_class_name.to_str_lossy().as_ref())
+        else {
+            return false;
+        };
+        let referenced_class = &referenced_owner.class;
+        if referenced_class.is_array() || referenced_class.is_interface() {
+            return false;
+        }
+        let Ok(resolved) = referenced_class
+            .resolve_method(&method_name.to_str_lossy(), &descriptor.to_str_lossy())
+        else {
+            return false;
+        };
+        if resolved.method.is_static()
+            || !is_resolved_method_accessible_for_inline(
+                caller_class,
+                referenced_class,
+                &resolved.declaring_class,
+                &resolved.method,
+            )
+        {
+            return false;
+        }
+        if referenced_class
+            .class_file()
+            .access_flags
+            .contains(ristretto_classfile::ClassAccessFlags::FINAL)
+            || resolved
+                .method
+                .access_flags()
+                .contains(ristretto_classfile::MethodAccessFlags::FINAL)
+            || resolved.method.is_private()
+        {
+            return true;
+        }
+        if self.ctx.can_redefine_classes {
+            return false;
+        }
+        self.ctx
+            .compiler
+            .and_then(|c| {
+                c.cha_single_virtual_target(
+                    referenced_class,
+                    &resolved,
+                    self.root_method_key,
+                    self.root_compile_id,
+                )
+            })
+            .is_some()
     }
 
     fn is_object_init_noop(&self, caller_class_ptr: usize) -> bool {
@@ -1197,12 +1460,25 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let cell_ptr = storage.raw_cell_ptr() as usize;
         let is_volatile = flags.contains(ristretto_classfile::FieldAccessFlags::VOLATILE);
         let is_final = flags.contains(ristretto_classfile::FieldAccessFlags::FINAL);
-        let constant_bits = (is_final
+        let is_enum_const = flags.contains(ristretto_classfile::FieldAccessFlags::ENUM);
+        let constant_bits = if is_final
             && !is_volatile
             && !compiling_own_clinit
             && matches!(declaring_class.is_initialized(), Ok(true))
-            && matches!(field.field_type(), ristretto_classfile::FieldType::Base(_)))
-        .then(|| storage.load_raw(false));
+        {
+            if matches!(field.field_type(), ristretto_classfile::FieldType::Base(_)) {
+                Some(storage.load_raw(false))
+            } else if is_enum_const {
+                // JLS §8.9 enum constants are immutable singleton objects on a non-moving GC heap,
+                // rooted by `declaring_class` (retained in `ic_table` via `owner`).
+                let raw = storage.load_raw(false);
+                (raw != 0).then_some(raw)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let declaring_ptr = self.owner_ptr_for_class(caller_class_ptr, &declaring_class);
         let owner: Arc<dyn std::any::Any + Send + Sync> = Arc::new((storage, declaring_class));
         Some(ristretto_jit::fast::ResolvedStaticField {
@@ -1752,6 +2028,9 @@ mod tests {
             by_name,
             speculative_by_site: ahash::AHashMap::default(),
             megamorphic_sites: ahash::AHashSet::default(),
+            partial_megamorphic_sites: ahash::AHashSet::default(),
+            is_mega_specialized: false,
+            mega_profile_threshold: None,
         };
 
         let [
@@ -2011,6 +2290,9 @@ mod tests {
             by_name: cha_by_name,
             speculative_by_site: ahash::AHashMap::default(),
             megamorphic_sites: ahash::AHashSet::default(),
+            partial_megamorphic_sites: ahash::AHashSet::default(),
+            is_mega_specialized: false,
+            mega_profile_threshold: None,
         };
         let can_inline_cha = |caller_ptr: usize, cp_idx: u16| -> bool {
             let mut called = false;

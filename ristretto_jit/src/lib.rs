@@ -13,14 +13,16 @@
 //!
 //! ## Platform Support
 //!
-//! Native JIT compilation is enabled on 64-bit little-endian platforms supported by Cranelift:
+//! JIT compilation is enabled on:
 //!
-//! - `x86_64` (Linux, macOS, Windows, BSD)
-//! - `aarch64` (Linux, macOS, Windows, BSD)
-//! - `riscv64` (Linux)
+//! - `x86_64` (Linux, macOS, Windows, BSD) — native Cranelift machine code
+//! - `aarch64` (Linux, macOS, Windows, BSD) — native Cranelift machine code
+//! - `riscv64` (Linux) — native Cranelift machine code
+//! - `wasm32` (`wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip3`) — Cranelift CLIF
+//!   mid-end with structured WebAssembly lowering and dynamic module instantiation
 //!
-//! Other platforms (including WebAssembly, 32-bit targets, and big-endian architectures) execute
-//! cleanly on the Ristretto VM interpreter.
+//! Other platforms (such as non-Wasm 32-bit targets and big-endian architectures) execute cleanly
+//! on the Ristretto VM interpreter.
 //!
 //! ## Exclusions
 //!
@@ -33,7 +35,29 @@
 #![cfg_attr(
     all(
         test,
-        not(target_family = "wasm"),
+        any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )
+    ),
+    expect(
+        clippy::panic_in_result_fn,
+        reason = "unit tests use assertions with Result-returning tests"
+    )
+)]
+
+#[cfg(any(
+    target_family = "wasm",
+    all(
         target_endian = "little",
         target_pointer_width = "64",
         not(any(
@@ -42,96 +66,92 @@
             target_os = "dragonfly",
             target_os = "solaris"
         ))
-    ),
-    expect(
-        clippy::panic_in_result_fn,
-        reason = "unit tests use assertions with Result-returning tests"
     )
-)]
-
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
 ))]
 mod control_flow_graph;
 mod error;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 pub mod fast;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod instruction;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod local_type;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod local_variables;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod operand_stack;
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    target_pointer_width = "64",
-    not(any(
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_os = "dragonfly",
-        target_os = "solaris"
-    ))
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
 ))]
 mod reference_liveness;
 #[cfg(all(
@@ -176,16 +196,18 @@ pub const HUGE_METHOD_BYTECODE_LIMIT: usize = 8000;
 /// this target, or `None` if it is eligible for compilation.
 #[must_use]
 pub fn rejection_in(class_file: &ClassFile<'_>, method: &Method) -> Option<CompilationRejection> {
-    if cfg!(not(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    if cfg!(not(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))) {
         return Some(CompilationRejection {
             reason: "unsupported_target",

@@ -14,9 +14,13 @@ pub(crate) enum StackType {
 
 impl StackType {
     pub(crate) fn machine_type(self) -> Type {
+        self.machine_type_for(types::I64)
+    }
+
+    pub(crate) fn machine_type_for(self, ptr_type: Type) -> Type {
         match self {
             Self::Primitive(value) => value,
-            Self::Reference => types::I64,
+            Self::Reference => ptr_type,
         }
     }
 

@@ -819,10 +819,17 @@ impl PacingController {
         let proactive_headroom = predicted_alloc
             .saturating_add(safety_reserve)
             .min((target * 55) / 100);
-        let mut occupancy_trigger = target.saturating_sub(proactive_headroom).max(target / 3);
+        // Never set `occupancy_trigger` below current `live_bytes` (plus minimum post-GC headroom),
+        // or a steady-state live set will re-trigger proactive collection on every single TLAB refill.
+        let min_post_gc_headroom = (target / 8).max(MIN_BOUNDED_TRIGGER_BYTES);
+        let floor_above_live = live_bytes.saturating_add(min_post_gc_headroom);
+        let mut occupancy_trigger = target
+            .saturating_sub(proactive_headroom)
+            .max(target / 3)
+            .max(floor_above_live);
         if soft_cap < usize::MAX {
-            // Never delay proactive trigger past 80% of the effective cap.
-            occupancy_trigger = occupancy_trigger.min((soft_cap * 80) / 100);
+            // Never delay proactive trigger past 85% of the effective cap.
+            occupancy_trigger = occupancy_trigger.min((soft_cap * 85) / 100);
         }
 
         // Adaptive young debt trigger scales with DATAS headroom (`target - live`) so large

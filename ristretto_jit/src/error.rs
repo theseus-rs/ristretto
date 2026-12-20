@@ -16,17 +16,19 @@ pub enum Error {
     /// An error occurred while inspecting a class file.
     #[error(transparent)]
     ClassFileError(#[from] ristretto_classfile::Error),
-    /// A compilation error occurred while generating native code.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    /// A compilation error occurred while generating native or WebAssembly code.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     #[error(transparent)]
     CodegenError(#[from] cranelift::codegen::CodegenError),

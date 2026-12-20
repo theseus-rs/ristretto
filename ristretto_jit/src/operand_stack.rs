@@ -13,15 +13,26 @@ pub struct OperandStack {
     // SSA identities keep reference categories through dup/swap and block resets.
     // These are compiler metadata, not runtime GC roots or payload pointers.
     references: AHashSet<Value>,
+    ptr_type: Type,
 }
 
 impl OperandStack {
-    /// Creates a new operand stack with the specified capacity.
+    /// Creates a new operand stack with the specified capacity using 64-bit reference pointers.
     pub fn with_capacity(capacity: u16) -> Self {
+        Self::with_capacity_and_ptr(capacity, types::I64)
+    }
+
+    /// Creates a new operand stack with the specified capacity and target reference pointer type.
+    pub(crate) fn with_capacity_and_ptr(capacity: u16, ptr_type: Type) -> Self {
         Self {
             stack: Vec::with_capacity(usize::from(capacity)),
             references: AHashSet::default(),
+            ptr_type,
         }
+    }
+
+    pub(crate) fn ptr_type(&self) -> Type {
+        self.ptr_type
     }
 
     pub(crate) fn capacity(&self) -> u16 {
@@ -91,7 +102,7 @@ impl OperandStack {
         function_builder: &FunctionBuilder<'_>,
         value: Value,
     ) -> Result<()> {
-        self.push_type(function_builder, types::I64, value)?;
+        self.push_type(function_builder, self.ptr_type, value)?;
         self.references.insert(value);
         Ok(())
     }
@@ -171,7 +182,7 @@ impl OperandStack {
 
     /// Pop an object reference (pointer) from the operand stack.
     pub fn pop_object(&mut self, function_builder: &FunctionBuilder<'_>) -> Result<Value> {
-        self.pop_type(function_builder, types::I64)
+        self.pop_type(function_builder, self.ptr_type)
     }
 
     /// Returns the number of values on the stack.
@@ -206,7 +217,6 @@ impl OperandStack {
     }
 
     /// Snapshots the operand stack from bottom to top with each slot's exact `FastValueKind`.
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn snapshot_typed(
         &self,
         function_builder: &FunctionBuilder<'_>,
@@ -243,7 +253,7 @@ impl OperandStack {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
     use crate::test::create_function_builder_contexts;

@@ -7,6 +7,7 @@
     reason = "small #[repr(C)] struct field offsets always fit in i32/u32"
 )]
 
+#[cfg(not(target_family = "wasm"))]
 use crate::fast::arena::SharedJitArena;
 use ahash::AHashMap;
 use std::any::Any;
@@ -16,7 +17,12 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Maximum native call depth for fast JIT-to-JIT calls before throwing `StackOverflowError`.
-pub const MAX_FAST_CALL_DEPTH: u32 = 512;
+///
+/// Sized above 1,000 frames so deep recursive compiler passes (such as Scala 3's
+/// `Scopes$MutableScope.enterAllInHash`, which recurses up to 1,000 entries before switching to
+/// a heap list) complete natively while still throwing `StackOverflowError` well before
+/// exhausting native or browser WebAssembly call stacks.
+pub const MAX_FAST_CALL_DEPTH: u32 = 1536;
 
 /// Maximum logical parameter count (including receiver) passed directly in CPU registers.
 pub const MAX_REG_ARGS: usize = 4;
@@ -36,6 +42,9 @@ pub mod header_bits {
     pub const THIN_CONTENDED_BITS: u64 = 0b11 << LOCK_SHIFT;
     /// Bit 14: bits 16..63 hold an initialized 48-bit identity hash / `ObjectId`.
     pub const HASH_BIT: u64 = 1 << 14;
+    /// Bit 15: object lives in external Large Object Space (not inside a 64 KiB Immix block).
+    pub const EXTERNAL_LOS_BIT: u64 = 1 << 15;
+    pub const EXTERNAL_LOS_DIRTY_BIT: u64 = 1 << 9;
     /// Bit shift of the 48-bit `ObjectId` stored in `mark_word[16..64]`.
     pub const ID_HASH_SHIFT: u32 = 16;
 }
@@ -76,6 +85,9 @@ pub struct FlatHeapAbi {
     pub aux_offset: u32,
     pub block_mask: u64,
     pub obj_start_bitmap_offset: u32,
+    /// Byte offset of inline per-block `cards` inside every 64 KiB Immix `BlockHeader` (`0` when
+    /// using the contiguous flat card table via `ctx.card_table_bias`).
+    pub inline_cards_offset: u32,
     pub max_immix_object_size: u32,
     pub card_shift: u32,
     pub card_dirty: u8,
@@ -187,6 +199,12 @@ pub struct FastJitContext {
     pub thin_lock_prev_depths: [u32; Self::THIN_LOCK_PREV_SLOTS],
     /// Reserved alignment padding.
     pub thin_lock_pad: u32,
+    /// Linear-memory stack pointer for Cranelift stack slots on `wasm32` targets (unused on native).
+    pub jit_stack_ptr: *mut u8,
+    /// Cooperative backedge yield countdown on single-threaded `wasm32` runtimes (`0` triggers poll).
+    pub coop_budget: u32,
+    /// Set to `1` when a `wasm32` slow-path helper encountered `Poll::Pending` or cooperative yield.
+    pub coop_yield_pending: u32,
 }
 
 impl FastJitContext {
@@ -196,6 +214,10 @@ impl FastJitContext {
     /// `System.exit` or runtime shutdown) must unwind straight out of JIT frames without being
     /// intercepted by Java `catch` or `finally` (`catch_type == 0`) handlers.
     pub const HOST_ERROR_SENTINEL: u64 = 1;
+    /// Sentinel value stored in [`Self::pending_exception`] when a single-threaded `wasm32` JIT
+    /// frame must yield cooperatively back to the async interpreter without invalidating compiled
+    /// code or entering Java `catch`/`finally` handlers.
+    pub const COOP_YIELD_SENTINEL: u64 = 2;
     pub const TLAB_CURSOR_OFFSET: i32 = offset_of!(Self, tlab_cursor) as i32;
     pub const TLAB_LIMIT_OFFSET: i32 = offset_of!(Self, tlab_limit) as i32;
     pub const ALLOC_MARK_WORD_OFFSET: i32 = offset_of!(Self, alloc_mark_word) as i32;
@@ -215,6 +237,9 @@ impl FastJitContext {
     pub const THIN_LOCK_PREV_LEN_OFFSET: i32 = offset_of!(Self, thin_lock_prev_len) as i32;
     pub const THIN_LOCK_PREV_OBJS_OFFSET: i32 = offset_of!(Self, thin_lock_prev_objs) as i32;
     pub const THIN_LOCK_PREV_DEPTHS_OFFSET: i32 = offset_of!(Self, thin_lock_prev_depths) as i32;
+    pub const JIT_STACK_PTR_OFFSET: i32 = offset_of!(Self, jit_stack_ptr) as i32;
+    pub const COOP_BUDGET_OFFSET: i32 = offset_of!(Self, coop_budget) as i32;
+    pub const COOP_YIELD_PENDING_OFFSET: i32 = offset_of!(Self, coop_yield_pending) as i32;
 }
 
 /// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.
@@ -246,6 +271,254 @@ impl FastShadowFrame {
     pub const CURRENT_BCI_OFFSET: i32 = offset_of!(Self, current_bci) as i32;
     pub const INLINE_FRAME_ID_OFFSET: i32 = offset_of!(Self, inline_frame_id) as i32;
 }
+
+/// Target-width-parameterized `#[repr(C)]` ABI struct offsets shared by `FastCompiler`.
+///
+/// Ensures both native 64-bit codegen and 32-bit `wasm32` codegen (including cross-compilation
+/// from 64-bit hosts in tests) emit bit-exact field offsets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AbiLayout {
+    pub is_wasm32: bool,
+    pub ptr_bytes: u32,
+    pub ref_shift: u32,
+    // FastJitContext offsets
+    pub ctx_tlab_cursor: i32,
+    pub ctx_tlab_limit: i32,
+    pub ctx_alloc_mark_word: i32,
+    pub ctx_local_alloc_objects: i32,
+    pub ctx_safepoint_flag: i32,
+    pub ctx_satb_active: i32,
+    pub ctx_card_table_bias: i32,
+    pub ctx_arena_base: i32,
+    pub ctx_arena_len: i32,
+    pub ctx_shadow_frame_top: i32,
+    pub ctx_pending_exception: i32,
+    pub ctx_object_array_type_id: i32,
+    pub ctx_call_depth: i32,
+    pub ctx_vector_tids: i32,
+    pub ctx_thin_lock_obj: i32,
+    pub ctx_thin_lock_depth: i32,
+    pub ctx_thin_lock_prev_len: i32,
+    pub ctx_thin_lock_prev_objs: i32,
+    pub ctx_thin_lock_prev_depths: i32,
+    pub ctx_jit_stack_ptr: i32,
+    pub ctx_coop_budget: i32,
+    pub ctx_coop_yield_pending: i32,
+    // FastShadowFrame layout
+    pub sf_size: u32,
+    pub sf_prev: i32,
+    pub sf_count: i32,
+    pub sf_slots: i32,
+    pub sf_class_ptr: i32,
+    pub sf_method_ptr: i32,
+    pub sf_ic_table_ptr: i32,
+    pub sf_current_bci: i32,
+    pub sf_inline_frame_id: i32,
+    // CallIc / CallIcPic / IndyIc / StaticIc pointer-width-dependent offsets
+    pub call_ic_fn_ptr: i32,
+    pub call_ic_pic_ptr: i32,
+    pub call_ic_mega_ptr: i32,
+    pub call_ic_pic_fns: i32,
+    pub indy_ic_fn_ptr: i32,
+    pub indy_ic_payload: i32,
+    pub static_ic_cell_ptr: i32,
+}
+
+impl AbiLayout {
+    /// Exact 64-bit little-endian native ABI layout.
+    pub const NATIVE64: Self = Self {
+        is_wasm32: false,
+        ptr_bytes: 8,
+        ref_shift: 3,
+        ctx_tlab_cursor: 0,
+        ctx_tlab_limit: 8,
+        ctx_alloc_mark_word: 24,
+        ctx_local_alloc_objects: 32,
+        ctx_safepoint_flag: 40,
+        ctx_satb_active: 48,
+        ctx_card_table_bias: 56,
+        ctx_arena_base: 64,
+        ctx_arena_len: 72,
+        ctx_shadow_frame_top: 80,
+        ctx_pending_exception: 88,
+        ctx_object_array_type_id: 104,
+        ctx_call_depth: 108,
+        ctx_vector_tids: 112,
+        ctx_thin_lock_obj: 120,
+        ctx_thin_lock_depth: 128,
+        ctx_thin_lock_prev_len: 132,
+        ctx_thin_lock_prev_objs: 136,
+        ctx_thin_lock_prev_depths: 192,
+        ctx_jit_stack_ptr: 224,
+        ctx_coop_budget: 232,
+        ctx_coop_yield_pending: 236,
+        sf_size: 56,
+        sf_prev: 0,
+        sf_count: 8,
+        sf_slots: 16,
+        sf_class_ptr: 24,
+        sf_method_ptr: 32,
+        sf_ic_table_ptr: 40,
+        sf_current_bci: 48,
+        sf_inline_frame_id: 52,
+        call_ic_fn_ptr: 16,
+        call_ic_pic_ptr: 24,
+        call_ic_mega_ptr: 32,
+        call_ic_pic_fns: 16,
+        indy_ic_fn_ptr: 16,
+        indy_ic_payload: 24,
+        static_ic_cell_ptr: 8,
+    };
+
+    /// Exact 32-bit `wasm32` ABI layout.
+    pub const WASM32: Self = Self {
+        is_wasm32: true,
+        ptr_bytes: 4,
+        ref_shift: 2,
+        ctx_tlab_cursor: 0,
+        ctx_tlab_limit: 4,
+        ctx_alloc_mark_word: 16,
+        ctx_local_alloc_objects: 24,
+        ctx_safepoint_flag: 28,
+        ctx_satb_active: 32,
+        ctx_card_table_bias: 36,
+        ctx_arena_base: 40,
+        ctx_arena_len: 44,
+        ctx_shadow_frame_top: 48,
+        ctx_pending_exception: 56,
+        ctx_object_array_type_id: 68,
+        ctx_call_depth: 72,
+        ctx_vector_tids: 76,
+        ctx_thin_lock_obj: 80,
+        ctx_thin_lock_depth: 88,
+        ctx_thin_lock_prev_len: 92,
+        ctx_thin_lock_prev_objs: 96,
+        ctx_thin_lock_prev_depths: 152,
+        ctx_jit_stack_ptr: 184,
+        ctx_coop_budget: 188,
+        ctx_coop_yield_pending: 192,
+        sf_size: 32,
+        sf_prev: 0,
+        sf_count: 4,
+        sf_slots: 8,
+        sf_class_ptr: 12,
+        sf_method_ptr: 16,
+        sf_ic_table_ptr: 20,
+        sf_current_bci: 24,
+        sf_inline_frame_id: 28,
+        call_ic_fn_ptr: 16,
+        call_ic_pic_ptr: 20,
+        call_ic_mega_ptr: 24,
+        call_ic_pic_fns: 16,
+        indy_ic_fn_ptr: 16,
+        indy_ic_payload: 24,
+        static_ic_cell_ptr: 8,
+    };
+
+    /// Selects the ABI layout matching a Cranelift pointer type (`I32` vs `I64`).
+    #[inline]
+    #[must_use]
+    pub fn for_ptr_type(ptr_type: cranelift::prelude::Type) -> Self {
+        if ptr_type == cranelift::prelude::types::I32 {
+            Self::WASM32
+        } else {
+            Self::NATIVE64
+        }
+    }
+
+    /// Byte offset of `CallIcPic::fns[slot]` for this target pointer width.
+    #[inline]
+    #[must_use]
+    pub const fn call_ic_pic_fn_offset(self, slot: usize) -> i32 {
+        self.call_ic_pic_fns + (slot as i32) * (self.ptr_bytes as i32)
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    let a = AbiLayout::NATIVE64;
+    assert!(a.ctx_tlab_cursor == FastJitContext::TLAB_CURSOR_OFFSET);
+    assert!(a.ctx_tlab_limit == FastJitContext::TLAB_LIMIT_OFFSET);
+    assert!(a.ctx_alloc_mark_word == FastJitContext::ALLOC_MARK_WORD_OFFSET);
+    assert!(a.ctx_local_alloc_objects == FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET);
+    assert!(a.ctx_safepoint_flag == FastJitContext::SAFEPOINT_FLAG_OFFSET);
+    assert!(a.ctx_satb_active == FastJitContext::SATB_ACTIVE_OFFSET);
+    assert!(a.ctx_card_table_bias == FastJitContext::CARD_TABLE_BIAS_OFFSET);
+    assert!(a.ctx_arena_base == FastJitContext::ARENA_BASE_OFFSET);
+    assert!(a.ctx_arena_len == FastJitContext::ARENA_LEN_OFFSET);
+    assert!(a.ctx_shadow_frame_top == FastJitContext::SHADOW_FRAME_TOP_OFFSET);
+    assert!(a.ctx_pending_exception == FastJitContext::PENDING_EXCEPTION_OFFSET);
+    assert!(a.ctx_object_array_type_id == FastJitContext::OBJECT_ARRAY_TYPE_ID_OFFSET);
+    assert!(a.ctx_call_depth == FastJitContext::CALL_DEPTH_OFFSET);
+    assert!(a.ctx_vector_tids == FastJitContext::VECTOR_TIDS_OFFSET);
+    assert!(a.ctx_thin_lock_obj == FastJitContext::THIN_LOCK_OBJ_OFFSET);
+    assert!(a.ctx_thin_lock_depth == FastJitContext::THIN_LOCK_DEPTH_OFFSET);
+    assert!(a.ctx_thin_lock_prev_len == FastJitContext::THIN_LOCK_PREV_LEN_OFFSET);
+    assert!(a.ctx_thin_lock_prev_objs == FastJitContext::THIN_LOCK_PREV_OBJS_OFFSET);
+    assert!(a.ctx_thin_lock_prev_depths == FastJitContext::THIN_LOCK_PREV_DEPTHS_OFFSET);
+    assert!(a.ctx_jit_stack_ptr == FastJitContext::JIT_STACK_PTR_OFFSET);
+    assert!(a.ctx_coop_budget == FastJitContext::COOP_BUDGET_OFFSET);
+    assert!(a.ctx_coop_yield_pending == FastJitContext::COOP_YIELD_PENDING_OFFSET);
+    assert!(a.sf_size == FastShadowFrame::SIZE);
+    assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
+    assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);
+    assert!(a.sf_slots == FastShadowFrame::SLOTS_OFFSET);
+    assert!(a.sf_class_ptr == FastShadowFrame::CLASS_PTR_OFFSET);
+    assert!(a.sf_method_ptr == FastShadowFrame::METHOD_PTR_OFFSET);
+    assert!(a.sf_ic_table_ptr == FastShadowFrame::IC_TABLE_PTR_OFFSET);
+    assert!(a.sf_current_bci == FastShadowFrame::CURRENT_BCI_OFFSET);
+    assert!(a.sf_inline_frame_id == FastShadowFrame::INLINE_FRAME_ID_OFFSET);
+    assert!(a.call_ic_fn_ptr == CallIc::FN_PTR_OFFSET);
+    assert!(a.call_ic_pic_ptr == CallIc::PIC_PTR_OFFSET);
+    assert!(a.call_ic_mega_ptr == CallIc::MEGA_PTR_OFFSET);
+    assert!(a.call_ic_pic_fns == CallIcPic::FNS_OFFSET);
+    assert!(a.indy_ic_fn_ptr == IndyIc::FN_PTR_OFFSET);
+    assert!(a.indy_ic_payload == IndyIc::PAYLOAD_OFFSET);
+    assert!(a.static_ic_cell_ptr == StaticIc::CELL_PTR_OFFSET);
+};
+
+#[cfg(target_pointer_width = "32")]
+const _: () = {
+    let a = AbiLayout::WASM32;
+    assert!(a.ctx_tlab_cursor == FastJitContext::TLAB_CURSOR_OFFSET);
+    assert!(a.ctx_tlab_limit == FastJitContext::TLAB_LIMIT_OFFSET);
+    assert!(a.ctx_alloc_mark_word == FastJitContext::ALLOC_MARK_WORD_OFFSET);
+    assert!(a.ctx_local_alloc_objects == FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET);
+    assert!(a.ctx_safepoint_flag == FastJitContext::SAFEPOINT_FLAG_OFFSET);
+    assert!(a.ctx_satb_active == FastJitContext::SATB_ACTIVE_OFFSET);
+    assert!(a.ctx_card_table_bias == FastJitContext::CARD_TABLE_BIAS_OFFSET);
+    assert!(a.ctx_arena_base == FastJitContext::ARENA_BASE_OFFSET);
+    assert!(a.ctx_arena_len == FastJitContext::ARENA_LEN_OFFSET);
+    assert!(a.ctx_shadow_frame_top == FastJitContext::SHADOW_FRAME_TOP_OFFSET);
+    assert!(a.ctx_pending_exception == FastJitContext::PENDING_EXCEPTION_OFFSET);
+    assert!(a.ctx_object_array_type_id == FastJitContext::OBJECT_ARRAY_TYPE_ID_OFFSET);
+    assert!(a.ctx_call_depth == FastJitContext::CALL_DEPTH_OFFSET);
+    assert!(a.ctx_vector_tids == FastJitContext::VECTOR_TIDS_OFFSET);
+    assert!(a.ctx_thin_lock_obj == FastJitContext::THIN_LOCK_OBJ_OFFSET);
+    assert!(a.ctx_thin_lock_depth == FastJitContext::THIN_LOCK_DEPTH_OFFSET);
+    assert!(a.ctx_thin_lock_prev_len == FastJitContext::THIN_LOCK_PREV_LEN_OFFSET);
+    assert!(a.ctx_thin_lock_prev_objs == FastJitContext::THIN_LOCK_PREV_OBJS_OFFSET);
+    assert!(a.ctx_thin_lock_prev_depths == FastJitContext::THIN_LOCK_PREV_DEPTHS_OFFSET);
+    assert!(a.ctx_jit_stack_ptr == FastJitContext::JIT_STACK_PTR_OFFSET);
+    assert!(a.ctx_coop_budget == FastJitContext::COOP_BUDGET_OFFSET);
+    assert!(a.ctx_coop_yield_pending == FastJitContext::COOP_YIELD_PENDING_OFFSET);
+    assert!(a.sf_size == FastShadowFrame::SIZE);
+    assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
+    assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);
+    assert!(a.sf_slots == FastShadowFrame::SLOTS_OFFSET);
+    assert!(a.sf_class_ptr == FastShadowFrame::CLASS_PTR_OFFSET);
+    assert!(a.sf_method_ptr == FastShadowFrame::METHOD_PTR_OFFSET);
+    assert!(a.sf_ic_table_ptr == FastShadowFrame::IC_TABLE_PTR_OFFSET);
+    assert!(a.sf_current_bci == FastShadowFrame::CURRENT_BCI_OFFSET);
+    assert!(a.sf_inline_frame_id == FastShadowFrame::INLINE_FRAME_ID_OFFSET);
+    assert!(a.call_ic_fn_ptr == CallIc::FN_PTR_OFFSET);
+    assert!(a.call_ic_pic_ptr == CallIc::PIC_PTR_OFFSET);
+    assert!(a.call_ic_mega_ptr == CallIc::MEGA_PTR_OFFSET);
+    assert!(a.call_ic_pic_fns == CallIcPic::FNS_OFFSET);
+    assert!(a.indy_ic_fn_ptr == IndyIc::FN_PTR_OFFSET);
+    assert!(a.indy_ic_payload == IndyIc::PAYLOAD_OFFSET);
+    assert!(a.static_ic_cell_ptr == StaticIc::CELL_PTR_OFFSET);
+};
 
 /// Metadata for a single inlined callee frame inside a [`FastFunction`].
 ///
@@ -491,26 +764,31 @@ impl CallIcPic {
 
 /// Single open-addressed slot in [`CallIcMega`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct CallIcMegaEntry {
     pub tid: u32,
-    pub pad: u32,
+    pub hit_count: AtomicU32,
     pub fn_ptr: usize,
+    #[cfg(target_pointer_width = "32")]
+    pub pad2: u32,
 }
 
 impl CallIcMegaEntry {
     pub const SIZE: usize = size_of::<Self>();
     pub const TID_OFFSET: i32 = offset_of!(Self, tid) as i32;
+    pub const HIT_COUNT_OFFSET: i32 = offset_of!(Self, hit_count) as i32;
     pub const FN_PTR_OFFSET: i32 = offset_of!(Self, fn_ptr) as i32;
 }
 
 const _: () = assert!(CallIcMegaEntry::SIZE == 16);
+const _: () = assert!(CallIcMegaEntry::HIT_COUNT_OFFSET == 4);
+const _: () = assert!(CallIcMegaEntry::FN_PTR_OFFSET == 8);
 
 /// Immutable single-allocation power-of-two open-addressed dispatch table for
 /// [`CallIc::MEGAMORPHIC`] virtual and interface sites.
 ///
 /// Layout of the contiguous `entries` buffer (`table_addr()` stored in [`CallIc::mega_ptr`]):
-/// - `entries[0]`: 16-byte header with `tid = mask`, `pad = len`, `fn_ptr = 0`.
+/// - `entries[0]`: 16-byte header with `tid = mask`, `hit_count = len`, `fn_ptr = 0`.
 /// - `entries[1..=cap]`: `cap` (power of two) open-addressed [`CallIcMegaEntry`] slots.
 ///
 /// Retained in `FastIcTable::owners` so megamorphic call sites probe inline in Cranelift JIT code
@@ -526,6 +804,15 @@ impl CallIcMega {
     pub const MASK_OFFSET: i32 = CallIcMegaEntry::TID_OFFSET;
     /// Byte offset of `entries[1]` (hash slot 0) from `table_addr()`.
     pub const ENTRIES_OFFSET: i32 = CallIcMegaEntry::SIZE as i32;
+    /// Per-receiver hit count at which an unspecialized megamorphic site signals readiness for
+    /// Top-K frequency-weighted partial megamorphic inlining.
+    pub const MEGA_PROFILE_PROMOTE_THRESHOLD: u32 = 16_384;
+    /// Per-receiver miss count on a Tier-3a partial-megamorphic fallback site that signals a
+    /// workload phase shift (triggering one unbiased Phase-2 re-profile and final Tier-3b compile).
+    pub const MEGA_PROFILE_RESPECIALIZE_THRESHOLD: u32 = 1_200_000;
+    /// Per-receiver hit count collected during an unbiased Phase-2 re-profile before promoting to
+    /// final Tier-3b specialization.
+    pub const MEGA_PROFILE_REPROFILE_THRESHOLD: u32 = 150_000;
 
     /// Computes the unmasked 2-cycle bucket hash for `tid` (mirrored in Cranelift IR in
     /// `compiler::calls`). Dense sequential Immix `type_id`s distribute collision-free.
@@ -543,6 +830,34 @@ impl CallIcMega {
         self.entries.as_ptr() as usize
     }
 
+    /// Snapshots non-zero `(tid, hit_count)` counters from a live contiguous `CallIcMega` buffer.
+    ///
+    /// # Safety
+    /// `table_addr` must be zero or a live pointer returned by [`Self::table_addr`] whose owning
+    /// `Arc<CallIcMega>` is still alive (e.g. retained in `FastIcTable::owners`).
+    #[must_use]
+    pub unsafe fn snapshot_hit_counts(table_addr: usize) -> AHashMap<u32, u32> {
+        let mut counts = AHashMap::default();
+        if table_addr == 0 {
+            return counts;
+        }
+        let base = table_addr as *const CallIcMegaEntry;
+        // SAFETY: `entries[0]` is always the header with `tid = mask`.
+        let mask = unsafe { (*base).tid as usize };
+        let cap = mask.saturating_add(1);
+        for i in 1..=cap {
+            // SAFETY: `entries` has length `cap + 1` (`0..=cap`).
+            let slot = unsafe { &*base.add(i) };
+            if slot.tid != 0 {
+                let hits = slot.hit_count.load(Ordering::Relaxed);
+                if hits != 0 {
+                    counts.insert(slot.tid, hits);
+                }
+            }
+        }
+        counts
+    }
+
     /// Builds an immutable single-allocation open-addressed table (load factor <= 25%) from
     /// `(tid, fn_ptr)` pairs.
     ///
@@ -550,6 +865,13 @@ impl CallIcMega {
     /// terminates without bounds checks.
     #[must_use]
     pub fn build(items: &[(u32, usize)]) -> Arc<Self> {
+        Self::build_with_hits(items, &AHashMap::default())
+    }
+
+    /// Builds an open-addressed megamorphic table while preserving existing per-receiver hit
+    /// counts from `prev_hits` across table growth or target replacement.
+    #[must_use]
+    pub fn build_with_hits(items: &[(u32, usize)], prev_hits: &AHashMap<u32, u32>) -> Arc<Self> {
         let valid_count = items
             .iter()
             .filter(|&&(tid, fn_ptr)| tid != 0 && fn_ptr != 0)
@@ -561,17 +883,22 @@ impl CallIcMega {
             .max(16);
         let mask = cap - 1;
         let max_entries = u32::try_from(cap - 1).unwrap_or(u32::MAX);
-        let mut table = vec![CallIcMegaEntry::default(); cap + 1].into_boxed_slice();
+        let mut table: Box<[CallIcMegaEntry]> = std::iter::repeat_with(CallIcMegaEntry::default)
+            .take(cap + 1)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         let mut count = 0u32;
         for &(tid, fn_ptr) in items {
             if tid == 0 || fn_ptr == 0 {
                 continue;
             }
+            let hits = prev_hits.get(&tid).copied().unwrap_or(0);
             let mut idx = (Self::hash_tid(tid) as usize) & mask;
             for _ in 0..cap {
                 if let Some(slot) = table.get_mut(idx + 1) {
                     if slot.tid == tid {
                         slot.fn_ptr = fn_ptr;
+                        slot.hit_count.store(hits, Ordering::Relaxed);
                         break;
                     }
                     if slot.tid == 0 {
@@ -581,6 +908,7 @@ impl CallIcMega {
                         count = count.saturating_add(1);
                         slot.tid = tid;
                         slot.fn_ptr = fn_ptr;
+                        slot.hit_count.store(hits, Ordering::Relaxed);
                         break;
                     }
                 }
@@ -589,7 +917,7 @@ impl CallIcMega {
         }
         if let Some(header) = table.first_mut() {
             header.tid = mask as u32;
-            header.pad = count;
+            header.hit_count.store(count, Ordering::Relaxed);
             header.fn_ptr = 0;
         }
         Arc::new(Self { entries: table })
@@ -620,7 +948,8 @@ pub struct CallIc {
     pub state: AtomicU32,
     pub pic_count: AtomicU32,
     pub lock: AtomicU32,
-    pub pad: u32,
+    /// Per-site static metadata flags (e.g. [`Self::FLAG_GUARDED_MISS`]).
+    pub flags: AtomicU32,
     /// `DIRECT_FAST` target function pointer.
     pub fn_ptr: AtomicUsize,
     /// `POLYMORPHIC_FAST` immutable [`CallIcPic`] pointer (`0` when empty or reset).
@@ -638,6 +967,9 @@ impl CallIc {
     pub const MEGAMORPHIC: u32 = 5;
     /// The compiled caller can enter the embedded bytecode until its call sites are invalidated.
     pub const INLINED: u32 = 6;
+    /// Flag bit indicating this `CallIc` is the fallback miss site of a speculatively guarded
+    /// virtual/interface inline (as opposed to an ordinary uninlined call site).
+    pub const FLAG_GUARDED_MISS: u32 = 1 << 0;
 
     pub const STATE_OFFSET: i32 = offset_of!(Self, state) as i32;
     pub const PIC_COUNT_OFFSET: i32 = offset_of!(Self, pic_count) as i32;
@@ -651,6 +983,20 @@ impl CallIc {
     #[must_use]
     pub fn state_value(&self) -> u32 {
         self.state.load(Ordering::Acquire)
+    }
+
+    /// Marks this `CallIc` as the fallback miss site of a guarded speculative inline.
+    #[inline]
+    pub fn mark_guarded_miss(&self) {
+        self.flags
+            .fetch_or(Self::FLAG_GUARDED_MISS, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if this `CallIc` is the fallback miss site of a guarded speculative inline.
+    #[inline]
+    #[must_use]
+    pub fn is_guarded_miss(&self) -> bool {
+        (self.flags.load(Ordering::Relaxed) & Self::FLAG_GUARDED_MISS) != 0
     }
 
     /// Returns the number of populated polymorphic receiver-type entries (`0..=PIC_ENTRIES`).
@@ -680,6 +1026,30 @@ impl CallIc {
             .copied()
             .filter(|&tid| tid != 0)
             .collect()
+    }
+
+    /// Returns the top `max_k` observed `(tid, hit_count)` receivers sorted by descending
+    /// `hit_count` along with the total observed hit count across all megamorphic entries.
+    #[must_use]
+    pub fn hot_megamorphic_targets(&self, max_k: usize) -> (Vec<(u32, u32)>, u64) {
+        if self.state.load(Ordering::Acquire) != Self::MEGAMORPHIC {
+            return (Vec::new(), 0);
+        }
+        let mega_addr = self.mega_ptr.load(Ordering::Acquire);
+        if mega_addr == 0 {
+            return (Vec::new(), 0);
+        }
+        // SAFETY: `mega_addr` points to an `Arc<CallIcMega>` retained in `FastIcTable::owners`.
+        let counts = unsafe { CallIcMega::snapshot_hit_counts(mega_addr) };
+        let mut total: u64 = 0;
+        let mut entries: Vec<(u32, u32)> = Vec::with_capacity(counts.len());
+        for (tid, hits) in counts {
+            total = total.saturating_add(u64::from(hits));
+            entries.push((tid, hits));
+        }
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(max_k);
+        (entries, total)
     }
 
     fn reset_locked(&self) {
@@ -975,6 +1345,11 @@ pub enum DeoptReason {
     TypeGuardFailed = 1,
     /// An uncommon-trap cold path was reached.
     UncommonTrap = 2,
+    /// Single-threaded `wasm32` cooperative yield (non-invalidating continuation capture).
+    CoopYield = 3,
+    /// Single-threaded `wasm32` cold `athrow`-only tail offloaded to the interpreter without
+    /// invalidating compiled code, keeping hot Wasm functions compact and L1i-resident.
+    ColdThrow = 4,
 }
 
 /// Static frame-reconstruction descriptor for one logical Java frame inside a [`DeoptSite`].
@@ -1016,8 +1391,9 @@ pub struct FastIcTable {
     pub calls: Box<[CallIc]>,
     pub indys: Box<[IndyIc]>,
     pub inline_frames: Box<[InlineFrameEntry]>,
-    /// Per-`CallIc` bytecode offset `(scope_id, bci)` metadata for Tier-2 profile extraction.
-    call_site_locations: OnceLock<Box<[(usize, u32)]>>,
+    /// Per-`CallIc` `(scope_id, declaring_method_ptr, bci)` metadata for Tier-2/Tier-3 profile
+    /// extraction across both root and inlined call scopes.
+    call_site_locations: OnceLock<Box<[(usize, usize, u32)]>>,
     /// Deoptimization descriptors indexed by `site_id` passed to [`symbols::DEOPT_TRAP`].
     deopt_sites: OnceLock<Box<[DeoptSite]>>,
     /// Number of times a deoptimization trap has fired on this compiled function.
@@ -1025,6 +1401,24 @@ pub struct FastIcTable {
     /// Per-function Class Hierarchy Analysis validity flag (`1` = valid, `0` = invalidated).
     /// Checked by speculative CHA-inlined sites and cleared by [`Self::reset_calls`].
     cha_valid: AtomicU32,
+    /// Set to `1` by an unspecialized megamorphic call site once a receiver hits
+    /// [`CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD`], signaling Top-K recompilation readiness.
+    mega_profile_ready: AtomicU32,
+    /// Set to `1` when a Tier-2 guarded function populates a fallback `POLYMORPHIC_FAST` site on
+    /// a newly observed receiver class and its guarded-miss counter crosses
+    /// [`Self::GUARDED_MISS_REOPT_THRESHOLD`], signaling batched safepoint re-specialization.
+    pic_miss_reopt_ready: AtomicU32,
+    /// Runtime count of speculative guard misses across guarded-inline `miss_block`s in this
+    /// function; triggers `pic_miss_reopt_ready` once it crosses
+    /// [`Self::GUARDED_MISS_REOPT_THRESHOLD`].
+    guarded_miss_hits: AtomicU32,
+    /// Tier-1 invocation counter on `wasm32`; triggers `t1_promote_ready` once it crosses
+    /// [`Self::T1_PROMOTE_THRESHOLD`] so cold 1-shot methods never pay synchronous T2 compile cost.
+    t1_invocations: AtomicU32,
+    /// Set to `1` when a Tier-1 `wasm32` function crosses [`Self::T1_PROMOTE_THRESHOLD`].
+    t1_promote_ready: AtomicU32,
+    /// One-shot flag ensuring safepoint-sampled Tier-2 checks fire at most once per IC table.
+    safepoint_tier2_checked: AtomicU32,
     /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
     /// call resolutions from populating [`CallIc`] slots after class redefinition.
     call_epoch: AtomicU64,
@@ -1132,14 +1526,21 @@ impl FastIcTable {
             deopt_sites: OnceLock::new(),
             deopt_count: AtomicU32::new(0),
             cha_valid: AtomicU32::new(1),
+            mega_profile_ready: AtomicU32::new(0),
+            pic_miss_reopt_ready: AtomicU32::new(0),
+            guarded_miss_hits: AtomicU32::new(0),
+            t1_invocations: AtomicU32::new(0),
+            t1_promote_ready: AtomicU32::new(0),
+            safepoint_tier2_checked: AtomicU32::new(0),
             call_epoch: AtomicU64::new(0),
             megamorphic: RwLock::new(AHashMap::default()),
             owners: Mutex::new(Vec::new()),
         }
     }
 
-    /// Publishes the `(scope_id, bci)` mapping for each [`CallIc`] slot once at compile end.
-    pub fn set_call_site_locations(&self, locations: Vec<(usize, u32)>) {
+    /// Publishes the `(scope_id, declaring_method_ptr, bci)` mapping for each [`CallIc`] slot once
+    /// at compile end.
+    pub fn set_call_site_locations(&self, locations: Vec<(usize, usize, u32)>) {
         let _ = self.call_site_locations.set(locations.into_boxed_slice());
     }
 
@@ -1150,7 +1551,7 @@ impl FastIcTable {
         let Some(locs) = self.call_site_locations.get() else {
             return Vec::new();
         };
-        for (idx, &(scope_id, site_bci)) in locs.iter().enumerate() {
+        for (idx, &(scope_id, _, site_bci)) in locs.iter().enumerate() {
             if scope_id == 0
                 && site_bci == bci
                 && let Some(ic) = self.calls.get(idx)
@@ -1161,24 +1562,283 @@ impl FastIcTable {
         Vec::new()
     }
 
-    /// Returns `true` if root-method call site `bci` has already observed more than 3 concrete
-    /// receiver classes (megamorphic or 4-entry PIC) so Tier-2 should keep fast `CallIc` dispatch
-    /// instead of speculative guarded inlining.
+    /// Returns all observed concrete receiver `type_id`s at `(method_ptr, bci)` across both root
+    /// and inlined call scopes in this function's populated [`CallIc`] PICs.
+    #[must_use]
+    pub fn observed_call_receivers_for_method(&self, method_ptr: usize, bci: u32) -> Vec<u32> {
+        let Some(locs) = self.call_site_locations.get() else {
+            return Vec::new();
+        };
+        let mut tids = Vec::new();
+        for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+            if mptr == method_ptr
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+            {
+                for tid in ic.observed_pic_type_ids() {
+                    if !tids.contains(&tid) {
+                        tids.push(tid);
+                    }
+                }
+            }
+        }
+        tids
+    }
+
+    /// Returns `true` if root-method call site `bci` has already observed more than 4 concrete
+    /// receiver classes (`CallIc::MEGAMORPHIC`).
     #[must_use]
     pub fn is_call_site_megamorphic_at(&self, bci: u32) -> bool {
         let Some(locs) = self.call_site_locations.get() else {
             return false;
         };
-        for (idx, &(scope_id, site_bci)) in locs.iter().enumerate() {
+        for (idx, &(scope_id, _, site_bci)) in locs.iter().enumerate() {
             if scope_id == 0
                 && site_bci == bci
                 && let Some(ic) = self.calls.get(idx)
             {
-                let st = ic.state_value();
-                return st == CallIc::MEGAMORPHIC;
+                return ic.state_value() == CallIc::MEGAMORPHIC;
             }
         }
         false
+    }
+
+    /// Returns the `(scope_id, method_ptr, bci)` metadata for call IC slot `idx`, if recorded.
+    #[inline]
+    #[must_use]
+    pub fn call_site_location(&self, idx: usize) -> Option<(usize, usize, u32)> {
+        self.call_site_locations.get()?.get(idx).copied()
+    }
+
+    /// Returns `true` if `(method_ptr, bci)` at any root or inlined scope is `CallIc::MEGAMORPHIC`.
+    #[must_use]
+    pub fn is_call_site_megamorphic_for_method(&self, method_ptr: usize, bci: u32) -> bool {
+        let Some(locs) = self.call_site_locations.get() else {
+            return false;
+        };
+        for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+            if mptr == method_ptr
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+                && ic.state_value() == CallIc::MEGAMORPHIC
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the top `max_k` observed `(tid, hit_count)` receivers and total observed hits at
+    /// root-method megamorphic call site `bci`.
+    #[must_use]
+    pub fn hot_megamorphic_targets_at(&self, bci: u32, max_k: usize) -> (Vec<(u32, u32)>, u64) {
+        let Some(locs) = self.call_site_locations.get() else {
+            return (Vec::new(), 0);
+        };
+        for (idx, &(scope_id, _, site_bci)) in locs.iter().enumerate() {
+            if scope_id == 0
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+            {
+                return ic.hot_megamorphic_targets(max_k);
+            }
+        }
+        (Vec::new(), 0)
+    }
+
+    /// Aggregates the top `max_k` observed `(tid, hit_count)` receivers and total hits at
+    /// `(method_ptr, bci)` across all root and inlined megamorphic call scopes in this table.
+    #[must_use]
+    pub fn hot_megamorphic_targets_for_method(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+        max_k: usize,
+    ) -> (Vec<(u32, u32)>, u64) {
+        let Some(locs) = self.call_site_locations.get() else {
+            return (Vec::new(), 0);
+        };
+        let mut combined: AHashMap<u32, u32> = AHashMap::default();
+        let mut total: u64 = 0;
+        for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+            if mptr == method_ptr
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+                && ic.state_value() == CallIc::MEGAMORPHIC
+            {
+                let mega_addr = ic.mega_ptr.load(Ordering::Acquire);
+                if mega_addr != 0 {
+                    // SAFETY: `mega_addr` points to an `Arc<CallIcMega>` retained in `owners`.
+                    let counts = unsafe { CallIcMega::snapshot_hit_counts(mega_addr) };
+                    for (tid, hits) in counts {
+                        total = total.saturating_add(u64::from(hits));
+                        let entry = combined.entry(tid).or_insert(0);
+                        *entry = entry.saturating_add(hits);
+                    }
+                }
+            }
+        }
+        if combined.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut entries: Vec<(u32, u32)> = combined.into_iter().collect();
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(max_k);
+        (entries, total)
+    }
+
+    /// Returns `true` if any megamorphic call site in this table has accumulated enough dynamic
+    /// receiver frequency samples to justify Top-K partial megamorphic specialization.
+    #[must_use]
+    pub fn has_hot_megamorphic_profile(&self) -> bool {
+        self.has_hot_megamorphic_profile_above(CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD)
+    }
+
+    /// Returns `true` if any megamorphic call site in this table has at least `threshold` hits on
+    /// its hottest receiver.
+    #[must_use]
+    pub fn has_hot_megamorphic_profile_above(&self, threshold: u32) -> bool {
+        for ic in &self.calls {
+            let (top, total) = ic.hot_megamorphic_targets(1);
+            if total >= u64::from(threshold)
+                && top.first().is_some_and(|&(_, hits)| hits >= threshold)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the pinned address of [`Self::mega_profile_ready`] for JIT profile triggers.
+    #[must_use]
+    pub fn mega_profile_ready_ptr(&self) -> *const AtomicU32 {
+        &raw const self.mega_profile_ready
+    }
+
+    /// Guarded-inline runtime miss threshold before a Tier-2 function re-specializes to include
+    /// newly observed receiver subclasses (prevents cold misses from triggering recompiles).
+    pub const GUARDED_MISS_REOPT_THRESHOLD: u32 = 65_536;
+    /// Tier-1 runtime invocation threshold before promoting a loop-free method to Tier-2 on
+    /// single-threaded `wasm32` (promotes hot leaf methods during warmup before steady state while
+    /// keeping 1-shot cold methods in compact Tier-1).
+    pub const T1_PROMOTE_THRESHOLD: u32 = 2_048;
+    /// Higher Tier-1 promotion threshold on `wasm32` for larger loop-free methods (`> 80`
+    /// instructions) so hot switch-heavy methods promote while cold factory/decoder methods stay
+    /// in compact Tier-1.
+    pub const T1_PROMOTE_LARGE_THRESHOLD: u32 = 8_192;
+    /// Tier-1 runtime invocation threshold before promoting a looping method to Tier-2 on
+    /// single-threaded `wasm32`.
+    pub const T1_PROMOTE_LOOP_THRESHOLD: u32 = 128;
+
+    /// Atomically consumes and returns whether a megamorphic call site signaled profile readiness.
+    #[inline]
+    #[must_use]
+    pub fn take_mega_profile_ready(&self) -> bool {
+        self.mega_profile_ready.load(Ordering::Relaxed) != 0
+            && self.mega_profile_ready.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Returns the pinned address of [`Self::pic_miss_reopt_ready`] for JIT guard-miss triggers.
+    #[must_use]
+    pub fn pic_miss_reopt_ready_ptr(&self) -> *const AtomicU32 {
+        &raw const self.pic_miss_reopt_ready
+    }
+
+    /// Returns the pinned address of [`Self::guarded_miss_hits`] for JIT guard-miss counting.
+    #[must_use]
+    pub fn guarded_miss_hits_ptr(&self) -> *const AtomicU32 {
+        &raw const self.guarded_miss_hits
+    }
+
+    /// Returns the current runtime count of guarded-inline misses recorded on this table.
+    #[inline]
+    #[must_use]
+    pub fn guarded_miss_hits_count(&self) -> u32 {
+        self.guarded_miss_hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns the pinned address of [`Self::t1_invocations`] for `wasm32` Tier-1 hotness counting.
+    #[must_use]
+    pub fn t1_invocations_ptr(&self) -> *const AtomicU32 {
+        &raw const self.t1_invocations
+    }
+
+    /// Returns the pinned address of [`Self::t1_promote_ready`] for `wasm32` Tier-1->Tier-2 promotion.
+    #[must_use]
+    pub fn t1_promote_ready_ptr(&self) -> *const AtomicU32 {
+        &raw const self.t1_promote_ready
+    }
+
+    /// Returns `true` if this table has any call/indy IC sites that benefit from Tier-2 deeper
+    /// inlining or profile-guided specialization (matching the `wasm32` Tier-1 prologue counter
+    /// guard; 0-call methods already fold field/static layouts at Tier-1 compile time).
+    #[inline]
+    #[must_use]
+    pub fn has_t1_promotion_sites(&self) -> bool {
+        !self.calls.is_empty() || !self.indys.is_empty()
+    }
+
+    /// Atomically consumes and returns whether a `wasm32` Tier-1 function crossed
+    /// [`Self::T1_PROMOTE_THRESHOLD`].
+    #[inline]
+    #[must_use]
+    pub fn take_t1_promote_ready(&self) -> bool {
+        self.t1_promote_ready.load(Ordering::Relaxed) != 0
+            && self.t1_promote_ready.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Signals that a fallback `POLYMORPHIC_FAST` call site on a Tier-2 function observed a new
+    /// receiver class and should be re-specialized at the next safepoint.
+    #[inline]
+    pub fn mark_pic_miss_reopt_ready(&self) {
+        self.pic_miss_reopt_ready.store(1, Ordering::Release);
+    }
+
+    /// Atomically consumes and returns whether a Tier-2 guard-miss PIC site signaled readiness.
+    #[inline]
+    #[must_use]
+    pub fn take_pic_miss_reopt_ready(&self) -> bool {
+        self.pic_miss_reopt_ready.load(Ordering::Relaxed) != 0
+            && self.pic_miss_reopt_ready.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Fast relaxed check for whether any tier-up or re-specialization signal is pending on this
+    /// table, allowing `poll_reopt_candidates` to skip cold entries in three word loads.
+    #[inline]
+    #[must_use]
+    pub fn has_any_reopt_ready(&self) -> bool {
+        (self.mega_profile_ready.load(Ordering::Relaxed)
+            | self.t1_promote_ready.load(Ordering::Relaxed)
+            | self.pic_miss_reopt_ready.load(Ordering::Relaxed))
+            != 0
+    }
+
+    /// Returns `true` if any `CallIc` in this table is currently in `MEGAMORPHIC` state.
+    #[must_use]
+    pub fn has_megamorphic_sites(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|ic| ic.state_value() == CallIc::MEGAMORPHIC)
+    }
+
+    /// Returns `true` if any guarded-inline fallback `CallIc` in this table has been populated
+    /// with a runtime target (indicating an unguarded receiver class missed the speculative guard).
+    #[must_use]
+    pub fn has_populated_guarded_miss(&self) -> bool {
+        self.calls.iter().any(|ic| {
+            ic.is_guarded_miss()
+                && matches!(
+                    ic.state_value(),
+                    CallIc::DIRECT_FAST | CallIc::POLYMORPHIC_FAST | CallIc::MEGAMORPHIC
+                )
+        })
+    }
+
+    /// Atomically claims the one-shot safepoint-sampled Tier-2 promotion check for this table.
+    #[inline]
+    #[must_use]
+    pub fn try_claim_safepoint_tier2_check(&self) -> bool {
+        self.safepoint_tier2_checked.swap(1, Ordering::AcqRel) == 0
     }
 
     /// Returns `true` if this Tier-1 function has populated polymorphic call sites, unfolded
@@ -1263,7 +1923,10 @@ impl FastIcTable {
                 .filter_map(|(&(addr, tid), &f)| (addr == ic_addr).then_some((tid, f)))
                 .collect()
         };
-        let mega = CallIcMega::build(&items);
+        let prev_mega_addr = ic.mega_ptr.load(Ordering::Acquire);
+        // SAFETY: `prev_mega_addr` is either 0 or an `Arc<CallIcMega>` retained in `self.owners`.
+        let prev_hits = unsafe { CallIcMega::snapshot_hit_counts(prev_mega_addr) };
+        let mega = CallIcMega::build_with_hits(&items, &prev_hits);
         let mega_addr = mega.table_addr();
         self.retain_owner(mega);
         ic.mega_ptr.store(mega_addr, Ordering::Release);
@@ -1399,7 +2062,10 @@ impl FastIcTable {
         if let Some((_, new_owner)) = replacement {
             self.retain_owner(Arc::clone(new_owner));
         }
-        let mega = CallIcMega::build(&items);
+        let prev_mega_addr = ic.mega_ptr.load(Ordering::Acquire);
+        // SAFETY: `prev_mega_addr` is either 0 or an `Arc<CallIcMega>` retained in `self.owners`.
+        let prev_hits = unsafe { CallIcMega::snapshot_hit_counts(prev_mega_addr) };
+        let mega = CallIcMega::build_with_hits(&items, &prev_hits);
         let mega_addr = mega.table_addr();
         self.retain_owner(mega);
         ic.mega_ptr.store(mega_addr, Ordering::Release);
@@ -1547,6 +2213,11 @@ impl FastIcTable {
     /// to publish a stale pre-redefinition target.
     pub fn reset_calls(&self) {
         self.cha_valid.store(0, Ordering::SeqCst);
+        self.mega_profile_ready.store(0, Ordering::Release);
+        self.pic_miss_reopt_ready.store(0, Ordering::Release);
+        self.guarded_miss_hits.store(0, Ordering::Release);
+        self.t1_invocations.store(0, Ordering::Release);
+        self.t1_promote_ready.store(0, Ordering::Release);
         self.call_epoch.fetch_add(1, Ordering::SeqCst);
         self.megamorphic
             .write()
@@ -1667,7 +2338,45 @@ pub mod symbols {
     pub const COS: &str = "__ristretto_cos";
 }
 
-/// Owning handle to a compiled flat-heap fast native function.
+/// Host-side dynamic WebAssembly module compiler backing `ristretto:jit/compiler` on `wasm32`.
+///
+/// The host compiles and instantiates each emitted `.wasm` module against the shared linear memory,
+/// `__indirect_function_table`, and exception tag, installs its exported entry function into a
+/// free table slot, and returns that `u32` slot index (= a valid `wasm32` function pointer).
+pub trait WasmJitHost: Send + Sync + Debug {
+    /// Compiles and instantiates `wasm_bytes`, installing its exported entry function into the
+    /// shared `__indirect_function_table` and returning its table slot index (`> 0`).
+    ///
+    /// # Errors
+    /// Returns an error message if compilation or instantiation fails.
+    fn compile_module(&self, wasm_bytes: &[u8]) -> Result<u32, String>;
+
+    /// Releases a previously allocated `__indirect_function_table` slot so the host can null and
+    /// recycle it once the owning [`FastFunction`] drops.
+    fn release_slot(&self, slot: u32);
+}
+
+/// RAII guard owning a dynamically installed `__indirect_function_table` slot on `wasm32`.
+pub(crate) struct WasmFunctionSlot {
+    slot: u32,
+    host: Arc<dyn WasmJitHost>,
+}
+
+impl Drop for WasmFunctionSlot {
+    fn drop(&mut self) {
+        self.host.release_slot(self.slot);
+    }
+}
+
+/// Backing executable code lifetime owner for a [`FastFunction`].
+#[derive(Clone)]
+pub(crate) enum CodeOwner {
+    #[cfg(not(target_family = "wasm"))]
+    NativeArena(Arc<SharedJitArena>),
+    WasmSlot(Arc<WasmFunctionSlot>),
+}
+
+/// Owning handle to a compiled flat-heap fast native or Wasm function.
 #[derive(Clone)]
 pub struct FastFunction {
     entry_point: usize,
@@ -1676,7 +2385,7 @@ pub struct FastFunction {
     arg_kinds: Arc<[FastValueKind]>,
     return_kind: FastValueKind,
     ic_table: Arc<FastIcTable>,
-    _arena: Arc<SharedJitArena>,
+    _code_owner: CodeOwner,
 }
 
 impl Debug for FastFunction {
@@ -1690,8 +2399,9 @@ impl Debug for FastFunction {
 }
 
 impl FastFunction {
-    /// Creates a finalized [`FastFunction`] sharing ownership of its [`SharedJitArena`] and pinned
-    /// [`FastIcTable`].
+    /// Creates a finalized native [`FastFunction`] sharing ownership of its [`SharedJitArena`] and
+    /// pinned [`FastIcTable`].
+    #[cfg(not(target_family = "wasm"))]
     #[must_use]
     pub(crate) fn new(
         entry_point: *const u8,
@@ -1708,7 +2418,32 @@ impl FastFunction {
             arg_kinds: Arc::from(arg_kinds),
             return_kind,
             ic_table,
-            _arena: arena,
+            _code_owner: CodeOwner::NativeArena(arena),
+        }
+    }
+
+    /// Creates a finalized WebAssembly [`FastFunction`] backed by a host-managed
+    /// `__indirect_function_table` slot.
+    #[must_use]
+    pub(crate) fn new_wasm(
+        table_slot: u32,
+        code_bytes: usize,
+        arg_kinds: Vec<FastValueKind>,
+        return_kind: FastValueKind,
+        ic_table: Arc<FastIcTable>,
+        host: Arc<dyn WasmJitHost>,
+    ) -> Self {
+        Self {
+            entry_point: table_slot as usize,
+            code_bytes,
+            tier: 1,
+            arg_kinds: Arc::from(arg_kinds),
+            return_kind,
+            ic_table,
+            _code_owner: CodeOwner::WasmSlot(Arc::new(WasmFunctionSlot {
+                slot: table_slot,
+                host,
+            })),
         }
     }
 

@@ -7,8 +7,8 @@ use super::ops::{
 };
 use super::{BT_NE, BT_OVERFLOW, SimdLaneKind, VECTOR_OP_FMA};
 use crate::fast::abi::FlatHeapAbi;
+use crate::fast::wasm_backend::CompileTarget;
 use cranelift::codegen::ir::{BlockArg, MemFlagsData};
-use cranelift::codegen::isa::TargetIsa;
 use cranelift::prelude::*;
 
 /// Emits Tier 1 Cranelift 128-bit SIMD fast-path preamble for `jdk/internal/vm/vector/VectorSupport`
@@ -16,7 +16,7 @@ use cranelift::prelude::*;
 /// (on fast-path hit) or `block_zero` (on guard miss) and returns `true`.
 pub(crate) fn emit_vector_support_preamble(
     builder: &mut FunctionBuilder<'_>,
-    isa: &dyn TargetIsa,
+    isa: CompileTarget<'_>,
     heap: &FlatHeapAbi,
     ctx_ptr: Value,
     method_name: &str,

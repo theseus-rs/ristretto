@@ -1,11 +1,14 @@
 use super::exceptions::record_error;
-use super::{arc_owner_from_ptr, ctx_and_vm, guard_ffi, root_thin_lock, run_async_gc_safe};
+use super::{
+    arc_owner_from_ptr, ctx_and_vm, guard_ffi, root_thin_lock, run_async_gc_safe_coop,
+    run_async_gc_safe_coop_then,
+};
 use crate::Error::InternalError;
 use crate::JavaError::NegativeArraySizeException;
 use crate::instruction::{check_new_target, create_multidimensional_array, resolve_symbolic_class};
 use ristretto_classfile::BaseType;
-use ristretto_classloader::Value;
 use ristretto_classloader::gc_object::{flat_array_alloc_size, primitive_array_type_info};
+use ristretto_classloader::{GcObject, Value};
 use ristretto_gc::{HeapRef, IS_REFERENCE_BIT};
 use ristretto_jit::fast::{AllocIc, FastIcTable, FastJitContext};
 use ristretto_types::array::validate_multianewarray_dimensions;
@@ -73,24 +76,35 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
             let gc = vm_ctx.gc.clone();
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
-                check_new_target(&target)?;
-                if !target.is_initialized()? {
-                    thread.initialize_class(&target).await?;
-                }
-                let type_id = target.gc_type_id(&gc)?;
-                let layout = target.instance_layout()?;
-                let size = layout.instance_size as usize;
-                let extra = if layout.reference_kind.is_some() {
-                    IS_REFERENCE_BIT
-                } else {
-                    0
-                };
-                Ok::<_, crate::Error>((target, type_id, size, extra))
-            });
+            let gc_fin = gc.clone();
+            let Some(res) = run_async_gc_safe_coop_then(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                    let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    check_new_target(&target)?;
+                    if !target.is_initialized()? {
+                        thread.initialize_class(&target).await?;
+                    }
+                    let type_id = target.gc_type_id(&gc)?;
+                    let layout = target.instance_layout()?;
+                    let size = layout.instance_size as usize;
+                    let extra = if layout.reference_kind.is_some() {
+                        IS_REFERENCE_BIT
+                    } else {
+                        0
+                    };
+                    Ok::<_, crate::Error>((target, type_id, size, extra))
+                },
+                move |(target, _, _, _)| async move {
+                    let obj = GcObject::try_new_instance_async(&gc_fin, &target).await?;
+                    Ok(Some(Value::Object(Some(obj))))
+                },
+            ) else {
+                return 0;
+            };
 
             let (target, type_id, size, extra) = match res {
                 Ok(tuple) => tuple,
@@ -233,6 +247,10 @@ pub(super) extern "C" fn jit_fast_newarray_slow(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "anewarray slow path handles resolution, array class loading, IC population, and allocation"
+)]
 pub(super) extern "C" fn jit_fast_anewarray_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -267,15 +285,34 @@ pub(super) extern "C" fn jit_fast_anewarray_slow(
                 let ic_table = unsafe { &*ic_table_ptr };
                 let thread = vm_ctx.thread.clone();
                 let gc = vm_ctx.gc.clone();
-                let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                    let cp_index = u16::try_from(cp_idx)?;
-                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                    let component =
-                        resolve_symbolic_class(&thread, &caller_class, class_name).await?;
-                    let array_class = thread.array_class(&component, 1).await?;
-                    let tid = array_class.gc_type_id(&gc)?;
-                    Ok::<_, crate::Error>((array_class, tid))
-                });
+                let gc_fin = gc.clone();
+                let Some(res) = run_async_gc_safe_coop_then(
+                    jit_ctx,
+                    vm_ctx,
+                    async move {
+                        let cp_index = u16::try_from(cp_idx)?;
+                        let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                        let component =
+                            resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                        let array_class = thread.array_class(&component, 1).await?;
+                        let tid = array_class.gc_type_id(&gc)?;
+                        Ok::<_, crate::Error>((array_class, tid))
+                    },
+                    move |(array_class, _)| async move {
+                        if count < 0 {
+                            return Err(NegativeArraySizeException(count.to_string()).into());
+                        }
+                        let arr = Value::try_new_reference_array_async(
+                            &gc_fin,
+                            &array_class,
+                            count as usize,
+                        )
+                        .await?;
+                        Ok(Some(arr))
+                    },
+                ) else {
+                    return 0;
+                };
                 match res {
                     Ok((array_class, tid)) => {
                         ic_table.retain_owner(array_class);
@@ -371,14 +408,21 @@ pub(super) extern "C" fn jit_fast_multianewarray_slow(
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
             let thread = vm_ctx.thread.clone();
-            let res = run_async_gc_safe(jit_ctx, vm_ctx, async move {
-                let cp_index = u16::try_from(cp_idx)?;
-                let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                let array_class =
-                    resolve_symbolic_class(&thread, &caller_class, class_name).await?;
-                let sizes = validate_multianewarray_dimensions(&dims)?;
-                create_multidimensional_array(&thread, array_class, &sizes, 0).await
-            });
+            let Some(res) = run_async_gc_safe_coop(
+                jit_ctx,
+                vm_ctx,
+                async move {
+                    let cp_index = u16::try_from(cp_idx)?;
+                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                    let array_class =
+                        resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    let sizes = validate_multianewarray_dimensions(&dims)?;
+                    create_multidimensional_array(&thread, array_class, &sizes, 0).await
+                },
+                Some,
+            ) else {
+                return 0;
+            };
             match res {
                 Ok(Value::Object(Some(obj))) => obj.header_ptr() as usize as i64,
                 Ok(_) => 0,

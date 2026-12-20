@@ -87,6 +87,8 @@ pub struct ConfigurationBuilder {
     stderr_redirected: bool,
     display_backend: Option<Arc<dyn DisplayBackend>>,
     sandbox_policy: Option<Arc<SandboxPolicy>>,
+    #[cfg(target_family = "wasm")]
+    wasm_jit_host: Option<Arc<dyn ristretto_jit::fast::WasmJitHost>>,
 }
 
 impl ConfigurationBuilder {
@@ -151,6 +153,8 @@ impl ConfigurationBuilder {
             stderr_redirected: false,
             display_backend: None,
             sandbox_policy: None,
+            #[cfg(target_family = "wasm")]
+            wasm_jit_host: None,
         }
     }
 
@@ -559,6 +563,14 @@ impl ConfigurationBuilder {
         self
     }
 
+    /// Configure the host bridge for WebAssembly dynamic JIT compilation.
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub fn wasm_jit_host(mut self, host: Arc<dyn ristretto_jit::fast::WasmJitHost>) -> Self {
+        self.wasm_jit_host = Some(host);
+        self
+    }
+
     /// Build the configuration
     ///
     /// # Errors
@@ -656,6 +668,8 @@ impl ConfigurationBuilder {
             sandbox_policy: self
                 .sandbox_policy
                 .unwrap_or_else(|| Arc::new(SandboxPolicy::unrestricted())),
+            #[cfg(target_family = "wasm")]
+            wasm_jit_host: self.wasm_jit_host,
         })
     }
 }

@@ -508,6 +508,10 @@ impl GarbageCollector {
                             unsafe {
                                 let h = &*entry.header;
                                 h.set_old();
+                                h.mark_word.fetch_or(
+                                    crate::header::EXTERNAL_LOS_DIRTY_BIT,
+                                    Ordering::Release,
+                                );
                                 if !h.is_rust_gc()
                                     && let Some(tentry) = self.types.get_compiled(h.type_id)
                                 {

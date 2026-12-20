@@ -212,35 +212,65 @@ impl Drop for BlockedStatus<'_> {
 
 impl Thread {
     /// Returns the current monotonic checkpoint for explicit monitor acquisitions on this thread.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn explicit_monitors_checkpoint(&self) -> u64 {
         self.explicit_monitors.checkpoint()
     }
 
     /// Releases any explicit monitors acquired at or after `checkpoint` (used on host unwind).
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn cancel_explicit_monitors_since(&self, checkpoint: u64) {
         self.explicit_monitors.cancel_since(checkpoint);
+    }
+
+    /// Transfers the most recently acquired explicit monitor on `obj` from `explicit_monitors`
+    /// into a `MonitorGuard` (used on `wasm32` when a suspended `ACC_SYNCHRONIZED` JIT frame
+    /// resumes in the async interpreter).
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn take_explicit_monitor_as_guard(
+        &self,
+        obj: &GcObject,
+        gc: &Arc<GarbageCollector>,
+    ) -> Option<super::MonitorGuard> {
+        let target_id = get_monitor_id(obj)?;
+        let mut state = self.explicit_monitors.state.lock();
+        let pos = state
+            .held
+            .iter()
+            .rposition(|entry| entry.monitor_id == target_id && entry.monitor.is_some())?;
+        let mut entry = state.held.remove(pos);
+        let monitor = entry.monitor.take()?;
+        let val = entry.object.to_value(Some(gc));
+        Some(super::MonitorGuard::held(
+            entry.monitor_id,
+            monitor,
+            entry.thread_id,
+            val,
+        ))
     }
 
     /// Zero-refcount synchronous uncontended fast path for interpreted `monitorenter`.
@@ -398,16 +428,18 @@ impl Thread {
 
     /// Inflates a thin lock currently owned `depth` times by this thread into `monitor_registry`
     /// and `explicit_monitors` BEFORE publishing `INFLATED_LOCK_BIT` in `mark_word`.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        target_endian = "little",
-        target_pointer_width = "64",
-        not(any(
-            target_arch = "mips",
-            target_arch = "mips64",
-            target_os = "dragonfly",
-            target_os = "solaris"
-        ))
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
     ))]
     pub(crate) fn acquire_inflated_monitor_for_thin_lock(
         &self,
@@ -435,11 +467,12 @@ impl Thread {
                 // `01`/`11` until after this loop succeeds, those transient holders never block
                 // and must release promptly.
                 spins = spins.saturating_add(1);
-                if spins < 64 {
-                    std::hint::spin_loop();
-                } else {
+                #[cfg(not(target_family = "wasm"))]
+                if spins >= 64 {
                     std::thread::yield_now();
+                    continue;
                 }
+                std::hint::spin_loop();
             }
             let serial = self
                 .explicit_monitors

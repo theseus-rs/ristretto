@@ -75,6 +75,8 @@ pub struct Configuration {
     // Display backend and sandbox policy
     pub(super) display_backend: Option<Arc<dyn DisplayBackend>>,
     pub(super) sandbox_policy: Arc<SandboxPolicy>,
+    #[cfg(target_family = "wasm")]
+    pub(super) wasm_jit_host: Option<Arc<dyn ristretto_jit::fast::WasmJitHost>>,
 }
 
 impl Configuration {
@@ -488,6 +490,13 @@ impl Configuration {
     #[must_use]
     pub fn sandbox_policy(&self) -> &Arc<SandboxPolicy> {
         &self.sandbox_policy
+    }
+
+    /// Returns the WebAssembly JIT host bridge (`ristretto:jit/compiler`), if configured.
+    #[cfg(target_family = "wasm")]
+    #[must_use]
+    pub fn wasm_jit_host(&self) -> Option<Arc<dyn ristretto_jit::fast::WasmJitHost>> {
+        self.wasm_jit_host.clone()
     }
 }
 

@@ -147,6 +147,10 @@ const _: () = assert!(core::mem::offset_of!(BlockHeader, obj_start_bitmap).is_mu
 const _: () = assert!(core::mem::offset_of!(BlockHeader, mark_bitmap).is_multiple_of(64));
 const _: () = assert!(core::mem::offset_of!(BlockHeader, scanned_bitmap).is_multiple_of(64));
 
+/// Byte offset of [`BlockHeader::cards`] within every 64 KiB Immix block
+/// (exported for inline slab-target Cranelift JIT card marking).
+pub const INLINE_CARDS_OFFSET: usize = core::mem::offset_of!(BlockHeader, cards);
+
 /// Byte offset of [`BlockHeader::obj_start_bitmap`] within every 64 KiB Immix block
 /// (exported for inline Cranelift JIT allocation).
 pub const OBJ_START_BITMAP_OFFSET: usize = core::mem::offset_of!(BlockHeader, obj_start_bitmap);
