@@ -1147,22 +1147,13 @@ impl Frame {
                         if let Ok(FrameValue::Object(href)) = stack.peek_frame_at(0) {
                             if href.is_null() {
                                 cursor += 1;
-                            } else if let Ok(entries) = self.alloc_refs()
+                            } else if let Some(gc) = stack.collector()
+                                && let Ok(entries) = self.alloc_refs()
                                 && let Some(entry) = entries.get(*index)
-                                && let Some(&check) = entry.type_check.get()
+                                && let Some(check) = entry.type_check.get()
+                                && flat_fast::matches_type_check_sync(gc, check, href) == Some(true)
                             {
-                                let matched = match check {
-                                    flat_fast::CachedTypeCheck::AnyObject => true,
-                                    flat_fast::CachedTypeCheck::PrimitiveArray(tid)
-                                    | flat_fast::CachedTypeCheck::ExactClass {
-                                        type_id: tid, ..
-                                    } => flat_fast::header_type_id(href) == tid,
-                                };
-                                if matched {
-                                    cursor += 1;
-                                } else {
-                                    break 'batch Ok(BatchExit::Async(instruction.clone()));
-                                }
+                                cursor += 1;
                             } else {
                                 break 'batch Ok(BatchExit::Async(instruction.clone()));
                             }
@@ -1178,36 +1169,17 @@ impl Frame {
                                     Ok(()) => cursor += 1,
                                     Err(error) => break 'batch Ok(BatchExit::Fault(error)),
                                 }
-                            } else if let Ok(entries) = self.alloc_refs()
+                            } else if let Some(gc) = stack.collector()
+                                && let Ok(entries) = self.alloc_refs()
                                 && let Some(entry) = entries.get(*index)
-                                && let Some(&check) = entry.type_check.get()
+                                && let Some(check) = entry.type_check.get()
+                                && let Some(matched) =
+                                    flat_fast::matches_type_check_sync(gc, check, href)
                             {
-                                let result = match check {
-                                    flat_fast::CachedTypeCheck::AnyObject => Some(1),
-                                    flat_fast::CachedTypeCheck::PrimitiveArray(tid) => {
-                                        Some(i32::from(flat_fast::header_type_id(href) == tid))
-                                    }
-                                    flat_fast::CachedTypeCheck::ExactClass {
-                                        type_id: tid,
-                                        is_final_non_array,
-                                    } => {
-                                        if flat_fast::header_type_id(href) == tid {
-                                            Some(1)
-                                        } else if is_final_non_array {
-                                            Some(0)
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                };
-                                if let Some(flag) = result {
-                                    stack.discard(1);
-                                    match stack.push_int(flag) {
-                                        Ok(()) => cursor += 1,
-                                        Err(error) => break 'batch Ok(BatchExit::Fault(error)),
-                                    }
-                                } else {
-                                    break 'batch Ok(BatchExit::Async(instruction.clone()));
+                                stack.discard(1);
+                                match stack.push_int(i32::from(matched)) {
+                                    Ok(()) => cursor += 1,
+                                    Err(error) => break 'batch Ok(BatchExit::Fault(error)),
                                 }
                             } else {
                                 break 'batch Ok(BatchExit::Async(instruction.clone()));

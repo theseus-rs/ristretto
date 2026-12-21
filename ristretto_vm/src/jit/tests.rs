@@ -1,3 +1,4 @@
+use super::policy::is_stack_sensitive_method;
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -390,5 +391,319 @@ async fn test_policy_helpers_and_logging() -> crate::Result<()> {
 
     log_fast_jit_outcome(&object_class, &hash_method, None);
     log_fast_jit_outcome(&object_class, &hash_method, Some(&"unsupported opcode"));
+    Ok(())
+}
+
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+#[expect(
+    clippy::assert_is_empty,
+    reason = "white-box coverage test for reopt activity and mega-profile merging"
+)]
+#[test]
+fn test_poll_reopt_activity_and_merge_mega_profile() {
+    use std::sync::atomic::AtomicU64;
+
+    // 1. poll_reopt_activity: initial pending -> idle polls -> IdleExpired.
+    let slot = AtomicU64::new(0);
+    assert!(matches!(
+        poll_reopt_activity(&slot, 10, 100, 2, false),
+        ReoptActivityState::Pending
+    ));
+    assert!(matches!(
+        poll_reopt_activity(&slot, 10, 100, 2, false),
+        ReoptActivityState::Pending
+    ));
+    assert!(matches!(
+        poll_reopt_activity(&slot, 10, 100, 2, false),
+        ReoptActivityState::IdleExpired
+    ));
+    assert_eq!(slot.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // 2. poll_reopt_activity: accumulating deltas -> Active.
+    assert!(matches!(
+        poll_reopt_activity(&slot, 10, 50, 4, false),
+        ReoptActivityState::Pending
+    ));
+    assert!(matches!(
+        poll_reopt_activity(&slot, 30, 50, 4, false),
+        ReoptActivityState::Pending
+    ));
+    assert!(matches!(
+        poll_reopt_activity(&slot, 65, 50, 4, false),
+        ReoptActivityState::Active
+    ));
+
+    // 3. poll_reopt_activity: count_all_polls=true expires even with small non-zero deltas.
+    let slot2 = AtomicU64::new(0);
+    assert!(matches!(
+        poll_reopt_activity(&slot2, 1, 100, 2, true),
+        ReoptActivityState::Pending
+    ));
+    assert!(matches!(
+        poll_reopt_activity(&slot2, 2, 100, 2, true),
+        ReoptActivityState::Pending
+    ));
+    assert!(matches!(
+        poll_reopt_activity(&slot2, 3, 100, 2, true),
+        ReoptActivityState::IdleExpired
+    ));
+
+    // 4. Compiler::merge_mega_profile, has_cached_mega_targets, select_cached_mega_targets,
+    //    is_stabilized_mega_callee, is_method_reopt_eligible.
+    let compiler = Compiler::new(false, false).expect("compiler");
+    let mkey = 0x1234usize;
+    assert!(!compiler.has_cached_mega_targets(mkey, 12));
+    assert!(
+        compiler
+            .select_cached_mega_targets(mkey, 12, 4, 100)
+            .is_empty()
+    );
+    assert!(!compiler.is_stabilized_mega_callee(mkey));
+    assert!(compiler.is_method_reopt_eligible(mkey));
+
+    // Empty / zero fresh entries are ignored.
+    compiler.merge_mega_profile(mkey, 12, &[(0, 100), (5, 0)], 10);
+    assert!(!compiler.has_cached_mega_targets(mkey, 12));
+
+    // Initial insert filters out low-share noise (tid 99 with 1/1000 < 1/10).
+    compiler.merge_mega_profile(mkey, 12, &[(10, 600), (20, 399), (99, 1)], 10);
+    assert!(compiler.has_cached_mega_targets(mkey, 12));
+    assert_eq!(
+        compiler.select_cached_mega_targets(mkey, 12, 4, 10),
+        vec![10, 20]
+    );
+
+    // Miss-merge with larger fresh_total rescales existing weights and admits >= 4096 hits even
+    // when below share_denom.
+    compiler.merge_mega_profile(mkey, 12, &[(30, 50_000), (40, 5_000), (50, 10)], 2);
+    let selected = compiler.select_cached_mega_targets(mkey, 12, 5, 2);
+    assert!(selected.contains(&10));
+    assert!(selected.contains(&30));
+    assert!(selected.contains(&40));
+    assert!(!selected.contains(&50));
+
+    // Attempt exhaustion disables reopt eligibility.
+    compiler.tier2_attempts.insert(mkey, 10);
+    assert!(!compiler.is_method_reopt_eligible(mkey));
+}
+
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+#[expect(
+    unsafe_code,
+    clippy::too_many_lines,
+    reason = "white-box test writes FastIcTable atomic counter pointers directly"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_poll_wasm_reopt_entry_states() -> crate::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let (vm, thread) = crate::test::thread().await?;
+    let compiler = vm.compiler().expect("compiler");
+    let object_class = thread.class("java/lang/Object").await?;
+    let hash_method = object_class.try_get_method("hashCode", "()I")?;
+    let class_ref = Arc::clone(&object_class);
+    let key = cache_key(&hash_method);
+
+    // Compile a simple synthetic method to get a real Arc<FastFunction>.
+    let synth_class = build_gc_detach_compile_class()?;
+    thread.register_class(synth_class.clone()).await?;
+    let synth_method = synth_class.try_get_method("compute_0", "(I)I")?;
+    let fast_fn = compiler
+        .compile_fast_eager(&vm, &thread, &synth_class, &synth_method)
+        .await
+        .expect("compiled fast function");
+    compiler.register_reopt_candidate(&synth_class, &synth_method);
+
+    // 1. Mega-profile ready -> immediately pushes to `ready` and returns true.
+    // SAFETY: pointer refers to pinned atomic inside `fast_fn.ic_table()`.
+    unsafe {
+        (*fast_fn.ic_table().mega_profile_ready_ptr()).store(1, Ordering::Release);
+    }
+    let t1_last = AtomicU64::new(0);
+    let pic_last = AtomicU64::new(0);
+    let mut stale = Vec::new();
+    let mut ready = Vec::new();
+    let mut fallback = None;
+    let promoted = compiler.poll_wasm_reopt_entry(
+        key,
+        &class_ref,
+        &hash_method,
+        false,
+        &t1_last,
+        &pic_last,
+        Arc::clone(&fast_fn),
+        0,
+        0,
+        3,
+        false,
+        &mut stale,
+        &mut ready,
+        &mut fallback,
+    );
+    assert!(promoted);
+    assert_eq!(ready.len(), 1);
+
+    // 2. Tier-1 promote ready: Pending -> Active -> populates wasm_fallback; and IdleExpired -> stale.
+    // SAFETY: pointers refer to pinned atomics inside `fast_fn.ic_table()`.
+    unsafe {
+        (*fast_fn.ic_table().t1_promote_ready_ptr()).store(1, Ordering::Release);
+        (*fast_fn.ic_table().t1_invocations_ptr()).store(100, Ordering::Release);
+    }
+    let _ = compiler.poll_wasm_reopt_entry(
+        key,
+        &class_ref,
+        &hash_method,
+        false,
+        &t1_last,
+        &pic_last,
+        Arc::clone(&fast_fn),
+        0,
+        0,
+        3,
+        false,
+        &mut stale,
+        &mut ready,
+        &mut fallback,
+    );
+    assert!(fallback.is_none());
+    // Bump invocations >= 256 so poll_reopt_activity returns Active.
+    // SAFETY: pointer refers to pinned atomic inside `fast_fn.ic_table()`.
+    unsafe {
+        (*fast_fn.ic_table().t1_invocations_ptr()).store(500, Ordering::Release);
+    }
+    let _ = compiler.poll_wasm_reopt_entry(
+        key,
+        &class_ref,
+        &hash_method,
+        false,
+        &t1_last,
+        &pic_last,
+        Arc::clone(&fast_fn),
+        0,
+        0,
+        3,
+        false,
+        &mut stale,
+        &mut ready,
+        &mut fallback,
+    );
+    assert!(fallback.is_some());
+    // Idle expiration path on a fresh slot.
+    let t1_idle = AtomicU64::new(0);
+    let mut stale_idle = Vec::new();
+    let mut fb_idle = None;
+    for _ in 0..3 {
+        let _ = compiler.poll_wasm_reopt_entry(
+            key,
+            &class_ref,
+            &hash_method,
+            false,
+            &t1_idle,
+            &pic_last,
+            Arc::clone(&fast_fn),
+            0,
+            0,
+            3,
+            false,
+            &mut stale_idle,
+            &mut ready,
+            &mut fb_idle,
+        );
+    }
+    assert!(stale_idle.contains(&key));
+
+    // 3. PIC-miss reopt ready: Pending -> Active (tier 1 -> has_new_guarded_miss_receiver is true)
+    //    and IdleExpired.
+    // SAFETY: pointers refer to pinned atomics inside `fast_fn.ic_table()`.
+    unsafe {
+        (*fast_fn.ic_table().pic_miss_reopt_ready_ptr()).store(1, Ordering::Release);
+        (*fast_fn.ic_table().guarded_miss_hits_ptr()).store(10, Ordering::Release);
+    }
+    let pic_slot = AtomicU64::new(0);
+    let mut fb_pic = None;
+    let _ = compiler.poll_wasm_reopt_entry(
+        key,
+        &class_ref,
+        &hash_method,
+        true,
+        &AtomicU64::new(0),
+        &pic_slot,
+        Arc::clone(&fast_fn),
+        0,
+        0,
+        3,
+        false,
+        &mut stale,
+        &mut ready,
+        &mut fb_pic,
+    );
+    // SAFETY: pointer refers to pinned atomic inside `fast_fn.ic_table()`.
+    unsafe {
+        (*fast_fn.ic_table().guarded_miss_hits_ptr()).store(400, Ordering::Release);
+    }
+    let _ = compiler.poll_wasm_reopt_entry(
+        key,
+        &class_ref,
+        &hash_method,
+        true,
+        &AtomicU64::new(0),
+        &pic_slot,
+        Arc::clone(&fast_fn),
+        0,
+        0,
+        3,
+        false,
+        &mut stale,
+        &mut ready,
+        &mut fb_pic,
+    );
+    assert!(fb_pic.is_some());
+
+    // PIC-miss IdleExpired when has_loop=false (max_idle_polls=1).
+    let pic_idle = AtomicU64::new(0);
+    let mut stale_pic = Vec::new();
+    for _ in 0..3 {
+        let _ = compiler.poll_wasm_reopt_entry(
+            key,
+            &class_ref,
+            &hash_method,
+            false,
+            &AtomicU64::new(0),
+            &pic_idle,
+            Arc::clone(&fast_fn),
+            0,
+            0,
+            3,
+            false,
+            &mut stale_pic,
+            &mut ready,
+            &mut None,
+        );
+    }
+    assert!(stale_pic.contains(&key));
     Ok(())
 }

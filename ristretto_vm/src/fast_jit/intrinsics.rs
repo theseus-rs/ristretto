@@ -1,6 +1,8 @@
 use super::exceptions::{FastStackSyncGuard, record_error};
 use super::monitor::inflate_current_thread_thin_lock;
-use super::{ctx_and_vm, encode_opt_value, guard_ffi, run_async_gc_safe_coop, tlab_sync_in};
+use super::{
+    FastVmContext, ctx_and_vm, encode_opt_value, guard_ffi, run_async_gc_safe_coop, tlab_sync_in,
+};
 use crate::intrinsic_methods::{IntrinsicMethod, SyncCustomHandler, validate_custom_return_kind};
 use ristretto_classfile::FieldType;
 use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, GcObject, Value};
@@ -30,6 +32,8 @@ pub(crate) struct SyncIntrinsicDesc {
     /// `Float.*`, `Double.*`) that never allocate, never touch GC/TLAB state, and never call back
     /// into Java, allowing direct invocation without lazy TLAB flush or mark-word reload checks.
     pub(crate) pure_no_gc: bool,
+    #[cfg(target_family = "wasm")]
+    pub(crate) debug_name: String,
 }
 
 /// Packs up to 8 raw Fast-JIT arguments into zero-refcount [`BorrowedValue`] cells.
@@ -92,7 +96,7 @@ fn build_owned_parameters(
 #[cold]
 fn record_intrinsic_error(
     jit_ctx: &mut FastJitContext,
-    vm_ctx: &mut super::FastVmContext<'_>,
+    vm_ctx: &mut FastVmContext<'_>,
     err: crate::Error,
 ) -> i64 {
     let bci = if jit_ctx.shadow_frame_top.is_null() {
@@ -105,27 +109,50 @@ fn record_intrinsic_error(
     0
 }
 
-fn run_sync_with_lazy_tlab_flush(
-    jit_ctx: &mut FastJitContext,
-    vm_ctx: &super::FastVmContext<'_>,
-    call: impl FnOnce() -> crate::Result<Option<Value>>,
-) -> crate::Result<Option<Value>> {
-    let (sync_res, tlab_mutated) = vm_ctx.gc_ctx.with_lazy_jit_tlab_flush(
-        jit_ctx.tlab_cursor,
-        jit_ctx.tlab_span_start,
-        jit_ctx.local_alloc_objects,
-        jit_ctx.shadow_frame_top.cast(),
-        call,
+/// Runs `f` via `with_lazy_jit_tlab_flush` without holding `&mut FastJitContext` or
+/// `&mut FastVmContext` across `f` (so safepoint/detach hooks triggered inside synchronous
+/// intrinsics never alias an active mutable borrow).
+///
+/// # Safety
+/// `ctx` must point to the live `FastJitContext` pinned on `execute_fast`'s stack, with no active
+/// `&mut FastJitContext` or `&mut FastVmContext` references live in the caller.
+#[inline]
+unsafe fn run_with_lazy_tlab_flush_raw<R>(ctx: *mut FastJitContext, f: impl FnOnce() -> R) -> R {
+    let (gc_ctx, gc, cursor, span_start, local_alloc_objects, shadow_frame_top, alloc_mw) = {
+        // SAFETY: caller guarantees `ctx` is live and unaliased.
+        let jit_ctx = unsafe { &*ctx };
+        // SAFETY: `vm_ctx` outlives `jit_ctx`.
+        let vm_ctx = unsafe { &*jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
+        (
+            vm_ctx.gc_ctx,
+            vm_ctx.gc,
+            jit_ctx.tlab_cursor,
+            jit_ctx.tlab_span_start,
+            jit_ctx.local_alloc_objects,
+            jit_ctx.shadow_frame_top.cast(),
+            jit_ctx.alloc_mark_word,
+        )
+    };
+    let (res, tlab_mutated) = gc_ctx.with_lazy_jit_tlab_flush(
+        cursor,
+        span_start,
+        local_alloc_objects,
+        shadow_frame_top,
+        f,
     );
-    if tlab_mutated || vm_ctx.gc.current_alloc_mark_word() != jit_ctx.alloc_mark_word {
+    if tlab_mutated || gc.current_alloc_mark_word() != alloc_mw {
+        // SAFETY: `f` has returned; safe to reborrow `&mut FastJitContext` to sync TLAB in.
+        let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
         tlab_sync_in(jit_ctx, vm_ctx);
     }
-    sync_res
+    res
 }
 
-fn dispatch_trampoline_intrinsic(
-    jit_ctx: &mut FastJitContext,
-    vm_ctx: &mut super::FastVmContext<'_>,
+/// # Safety
+/// `ctx` must point to the live `FastJitContext` pinned on `execute_fast`'s stack, with no active
+/// `&mut FastJitContext` or `&mut FastVmContext` references live in the caller.
+unsafe fn dispatch_trampoline_intrinsic(
+    ctx: *mut FastJitContext,
     desc: &SyncIntrinsicDesc,
     params: Parameters,
 ) -> Option<crate::Result<Option<Value>>> {
@@ -133,10 +160,10 @@ fn dispatch_trampoline_intrinsic(
         SyncTrampolineIntrinsic::Builtin(
             IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. },
         ) => {
-            let thread = vm_ctx.thread.clone();
-            Some(run_sync_with_lazy_tlab_flush(jit_ctx, vm_ctx, || {
-                func(thread, params)
-            }))
+            // SAFETY: `vm_ctx` outlives `ctx`; take only a shared reference.
+            let thread = unsafe { (*(*ctx).vm_ctx.cast::<FastVmContext<'_>>()).thread.clone() };
+            // SAFETY: caller guarantees no `&mut FastJitContext`/`&mut FastVmContext` is active.
+            Some(unsafe { run_with_lazy_tlab_flush_raw(ctx, || func(thread, params)) })
         }
         SyncTrampolineIntrinsic::Builtin(
             IntrinsicMethod::Async(async_fn)
@@ -145,6 +172,8 @@ fn dispatch_trampoline_intrinsic(
                 ..
             },
         ) => {
+            // SAFETY: caller guarantees `ctx` is live and unaliased.
+            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             let async_fn = *async_fn;
             let thread = vm_ctx.thread.clone();
             run_async_gc_safe_coop(
@@ -155,11 +184,21 @@ fn dispatch_trampoline_intrinsic(
             )
         }
         SyncTrampolineIntrinsic::CustomSync(handler) => {
-            let _stack_sync = FastStackSyncGuard::enter(jit_ctx, vm_ctx);
-            let thread = vm_ctx.thread.clone();
-            Some(run_sync_with_lazy_tlab_flush(jit_ctx, vm_ctx, || {
-                validate_custom_return_kind(desc.ret_type.as_ref(), handler(thread, params)?)
-            }))
+            // SAFETY: take shared references only for stack sync and thread cloning.
+            let (_stack_sync, thread) = unsafe {
+                let jit_ctx = &*ctx;
+                let vm_ctx = &*jit_ctx.vm_ctx.cast::<FastVmContext<'_>>();
+                (
+                    FastStackSyncGuard::enter(jit_ctx, vm_ctx),
+                    vm_ctx.thread.clone(),
+                )
+            };
+            // SAFETY: caller guarantees no `&mut FastJitContext`/`&mut FastVmContext` is active.
+            Some(unsafe {
+                run_with_lazy_tlab_flush_raw(ctx, || {
+                    validate_custom_return_kind(desc.ret_type.as_ref(), handler(thread, params)?)
+                })
+            })
         }
     }
 }
@@ -180,16 +219,18 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
         ctx,
         "jit_fast_call_sync_intrinsic",
         std::panic::AssertUnwindSafe(|| {
-            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
-            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: `desc_ptr` points to an `Arc<SyncIntrinsicDesc>` pinned by the trampoline's `FastIcTable`.
             let desc = unsafe { &*desc_ptr.cast::<SyncIntrinsicDesc>() };
 
             // Inflate active thin locks only for intrinsics that may query or mutate monitor
             // ownership (`Object.notify*`, `Thread.holdsLock`, `Unsafe.monitor*`, etc.); pure
             // intrinsics like `System.nanoTime` or `System.arraycopy` leave thin locks intact.
-            if desc.may_touch_monitors && jit_ctx.thin_lock_obj != 0 {
-                inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+            // SAFETY: `ctx` is live; inflate inside a short borrow before any intrinsic runs.
+            unsafe {
+                if desc.may_touch_monitors && (*ctx).thin_lock_obj != 0 {
+                    let (jit_ctx, vm_ctx) = ctx_and_vm(ctx);
+                    inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+                }
             }
 
             let raw_args = if desc.arg_kinds.is_empty() {
@@ -200,26 +241,39 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
                 unsafe { std::slice::from_raw_parts(args_ptr, desc.arg_kinds.len()) }
             };
 
+            // SAFETY: shared reference to `vm_ctx` (never mutated until error recording).
+            let vm_ctx_ref = unsafe { &*(*ctx).vm_ctx.cast::<FastVmContext<'_>>() };
+
             // Ultra-fast direct path for pure non-allocating leaf intrinsics (`currentTimeMillis`,
             // `nanoTime`, `Math.*`, `Float.*`, `Double.*`): skip TLAB flush, mark-word check, and
             // monitor inflation completely.
             if desc.pure_no_gc
-                && let SyncTrampolineIntrinsic::Builtin(IntrinsicMethod::SyncFast {
-                    try_fast, ..
-                }) = desc.intrinsic
+                && let SyncTrampolineIntrinsic::Builtin(
+                    IntrinsicMethod::SyncFast { try_fast, .. }
+                    | IntrinsicMethod::AsyncFast { try_fast, .. },
+                ) = desc.intrinsic
             {
                 let fast_res = if desc.arg_kinds.is_empty() {
-                    Some(try_fast(vm_ctx.thread, &[]))
+                    Some(try_fast(vm_ctx_ref.thread, &[]))
                 } else {
                     let mut borrowed_buf = [BorrowedValue::Int(0); 8];
-                    decode_borrowed_args(vm_ctx.gc, &desc.arg_kinds, raw_args, &mut borrowed_buf)
-                        .and_then(|n| borrowed_buf.get(..n))
-                        .map(|borrowed_args| try_fast(vm_ctx.thread, borrowed_args))
+                    decode_borrowed_args(
+                        vm_ctx_ref.gc,
+                        &desc.arg_kinds,
+                        raw_args,
+                        &mut borrowed_buf,
+                    )
+                    .and_then(|n| borrowed_buf.get(..n))
+                    .map(|borrowed_args| try_fast(vm_ctx_ref.thread, borrowed_args))
                 };
                 if let Some(res) = fast_res {
                     match res {
                         Ok(Some(ret)) => return BorrowedReturn::into_raw_bits(ret) as i64,
-                        Err(err) => return record_intrinsic_error(jit_ctx, vm_ctx, err),
+                        Err(err) => {
+                            // SAFETY: `try_fast` has returned.
+                            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+                            return record_intrinsic_error(jit_ctx, vm_ctx, err);
+                        }
                         Ok(None) => {}
                     }
                 }
@@ -232,38 +286,43 @@ pub(super) extern "C" fn jit_fast_call_sync_intrinsic(
             ) = desc.intrinsic
             {
                 let mut borrowed_buf = [BorrowedValue::Int(0); 8];
-                if let Some(n) =
-                    decode_borrowed_args(vm_ctx.gc, &desc.arg_kinds, raw_args, &mut borrowed_buf)
-                    && let Some(borrowed_args) = borrowed_buf.get(..n)
+                if let Some(n) = decode_borrowed_args(
+                    vm_ctx_ref.gc,
+                    &desc.arg_kinds,
+                    raw_args,
+                    &mut borrowed_buf,
+                ) && let Some(borrowed_args) = borrowed_buf.get(..n)
                 {
-                    let (fast_res, tlab_mutated) = vm_ctx.gc_ctx.with_lazy_jit_tlab_flush(
-                        jit_ctx.tlab_cursor,
-                        jit_ctx.tlab_span_start,
-                        jit_ctx.local_alloc_objects,
-                        jit_ctx.shadow_frame_top.cast(),
-                        || try_fast(vm_ctx.thread, borrowed_args),
-                    );
-                    if tlab_mutated
-                        || vm_ctx.gc.current_alloc_mark_word() != jit_ctx.alloc_mark_word
-                    {
-                        tlab_sync_in(jit_ctx, vm_ctx);
-                    }
+                    let thread = vm_ctx_ref.thread;
+                    // SAFETY: no `&mut FastJitContext` or `&mut FastVmContext` is active.
+                    let fast_res = unsafe {
+                        run_with_lazy_tlab_flush_raw(ctx, || try_fast(thread, borrowed_args))
+                    };
                     match fast_res {
                         Ok(Some(ret)) => return BorrowedReturn::into_raw_bits(ret) as i64,
-                        Err(err) => return record_intrinsic_error(jit_ctx, vm_ctx, err),
+                        Err(err) => {
+                            // SAFETY: `try_fast` has returned.
+                            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+                            return record_intrinsic_error(jit_ctx, vm_ctx, err);
+                        }
                         Ok(None) => {}
                     }
                 }
             }
 
-            let params = build_owned_parameters(vm_ctx.gc, &desc.arg_kinds, raw_args);
-            let Some(result) = dispatch_trampoline_intrinsic(jit_ctx, vm_ctx, desc, params) else {
+            let params = build_owned_parameters(vm_ctx_ref.gc, &desc.arg_kinds, raw_args);
+            // SAFETY: no `&mut FastJitContext` or `&mut FastVmContext` is active.
+            let Some(result) = (unsafe { dispatch_trampoline_intrinsic(ctx, desc, params) }) else {
                 return 0;
             };
 
             match result {
                 Ok(opt_val) => encode_opt_value(opt_val, desc.ret_type.as_ref()) as i64,
-                Err(err) => record_intrinsic_error(jit_ctx, vm_ctx, err),
+                Err(err) => {
+                    // SAFETY: `dispatch_trampoline_intrinsic` has returned.
+                    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+                    record_intrinsic_error(jit_ctx, vm_ctx, err)
+                }
             }
         }),
     )

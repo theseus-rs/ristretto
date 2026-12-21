@@ -2,7 +2,7 @@ use super::REFERENCE_SIZE;
 use crate::java::lang::thread::{ThreadState, set_thread_status};
 use ristretto_classfile::VersionSpecification::{Between, Equal, GreaterThanOrEqual};
 use ristretto_classfile::{JAVA_11, JAVA_17};
-use ristretto_classloader::{FlatReferenceMut, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, FlatReferenceMut, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Parameters, Result, Thread, VM};
 use std::sync::Arc;
@@ -198,9 +198,44 @@ pub fn unaligned_access_0<T: Thread + 'static>(
     Ok(Some(Value::from(false)))
 }
 
+/// Zero-refcount fast path for `Unsafe.unpark(Object)` avoiding async dispatch when the target
+/// thread's `eetop` field and `thread_handles` map are uncontended.
+///
+/// # Errors
+/// Returns an error if the VM cannot be accessed.
+pub fn unpark_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [_, BorrowedValue::Object(target)] = args else {
+        return Ok(None);
+    };
+    let Some(target) = target else {
+        return Ok(Some(BorrowedReturn::Void));
+    };
+    let Some(thread_id) = target.field_i64_fast("eetop") else {
+        return Ok(None);
+    };
+    if thread_id == 0 {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    let Ok(tid) = u64::try_from(thread_id) else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let Some(_) = vm
+        .thread_handles()
+        .try_with_sync(&tid, |handle| handle.thread.unpark())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(BorrowedReturn::Void))
+}
+
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.unpark(Ljava/lang/Object;)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = unpark_fast
 )]
 pub async fn unpark<T: Thread + 'static>(
     thread: Arc<T>,

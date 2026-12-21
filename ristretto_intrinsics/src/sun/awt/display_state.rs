@@ -732,37 +732,33 @@ impl AwtDisplayState {
     /// Registers a `SurfaceData.pData` pointer directly for a backend [`WindowId`] (used by
     /// macOS `OSXOffScreenSurfaceData` / Windows `GDIWindowSurfaceData`).
     pub(crate) fn register_surface_for_backend_window(&self, wid: WindowId) -> i64 {
-        let native_handle = self
-            .backend_to_native
-            .read()
-            .get(&wid)
-            .copied()
-            .unwrap_or_else(|| {
-                let h = self.next_handle();
-                self.windows.write().insert(
-                    h,
-                    ManagedWindowRecord {
-                        backend_window: Some(wid),
-                        parent: VIRTUAL_ROOT_WINDOW,
-                        children: Vec::new(),
-                        x: 0,
-                        y: 0,
-                        width: 800,
-                        height: 600,
-                        mapped: true,
-                        override_redirect: false,
-                        background: 0xFF_EE_EE_EE,
-                        event_mask: 0,
-                        properties: AHashMap::new(),
-                        back_buffer: None,
-                        title: String::new(),
-                        widget_label: String::new(),
-                        widget_checked: false,
-                    },
-                );
-                self.backend_to_native.write().insert(wid, h);
-                h
-            });
+        let existing = self.backend_to_native.read().get(&wid).copied();
+        let native_handle = existing.unwrap_or_else(|| {
+            let h = self.next_handle();
+            self.windows.write().insert(
+                h,
+                ManagedWindowRecord {
+                    backend_window: Some(wid),
+                    parent: VIRTUAL_ROOT_WINDOW,
+                    children: Vec::new(),
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                    mapped: true,
+                    override_redirect: false,
+                    background: 0xFF_EE_EE_EE,
+                    event_mask: 0,
+                    properties: AHashMap::new(),
+                    back_buffer: None,
+                    title: String::new(),
+                    widget_label: String::new(),
+                    widget_checked: false,
+                },
+            );
+            self.backend_to_native.write().insert(wid, h);
+            h
+        });
         self.register_surface_for_drawable(native_handle)
     }
 
@@ -959,9 +955,50 @@ impl AwtDisplayState {
         res
     }
 
+    #[inline]
+    #[expect(clippy::too_many_arguments)]
+    fn copy_argb_rect_rows(
+        src_pixels: &[u32],
+        dst_pixels: &mut [u32],
+        src_stride: usize,
+        dst_stride: usize,
+        src_col0: usize,
+        src_row0: usize,
+        dst_col0: usize,
+        dst_row0: usize,
+        copy_w: usize,
+        copy_h: usize,
+    ) {
+        for row in 0..copy_h {
+            let Some(s_start) = src_row0
+                .checked_add(row)
+                .and_then(|r| r.checked_mul(src_stride))
+                .and_then(|o| o.checked_add(src_col0))
+            else {
+                break;
+            };
+            let Some(d_start) = dst_row0
+                .checked_add(row)
+                .and_then(|r| r.checked_mul(dst_stride))
+                .and_then(|o| o.checked_add(dst_col0))
+            else {
+                break;
+            };
+            if let (Some(s_end), Some(d_end)) =
+                (s_start.checked_add(copy_w), d_start.checked_add(copy_w))
+                && let (Some(src_row), Some(dst_row)) = (
+                    src_pixels.get(s_start..s_end),
+                    dst_pixels.get_mut(d_start..d_end),
+                )
+            {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+    }
+
     /// Copies a rectangle from one drawable (window or pixmap) into another, snapshotting only the
     /// requested source sub-rectangle and marking only the destination sub-rectangle dirty.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(crate) fn copy_drawable_area<V: VM + ?Sized>(
         &self,
         vm: &V,
@@ -976,6 +1013,81 @@ impl AwtDisplayState {
     ) {
         if width <= 0 || height <= 0 {
             return;
+        }
+        // Zero-allocation fast path for Pixmap -> Window blits (Swing double-buffer flushes):
+        // pixmaps and display backend surfaces are disjoint locks (`pixmaps` -> `backend`), so
+        // rows can be copied directly without allocating or double-copying a temporary patch `Vec`.
+        if let Some((wid, dox, doy, _, _)) = self.resolve_window_target(dst_drawable)
+            && let Some(backend) = Self::backend(vm)
+        {
+            let copied = {
+                let pixmaps = self.pixmaps.read();
+                if let Some(p) = pixmaps.get(&src_drawable) {
+                    let src_max_x = p.width.cast_signed();
+                    let src_max_y = p.height.cast_signed();
+                    let cx0 = src_x.max(0).min(src_max_x);
+                    let cy0 = src_y.max(0).min(src_max_y);
+                    let cx1 = src_x.saturating_add(width).max(0).min(src_max_x);
+                    let cy1 = src_y.saturating_add(height).max(0).min(src_max_y);
+                    if cx0 < cx1 && cy0 < cy1 {
+                        let cw = (cx1 - cx0).cast_unsigned() as usize;
+                        let ch = (cy1 - cy0).cast_unsigned() as usize;
+                        let off_x = cx0 - src_x;
+                        let off_y = cy0 - src_y;
+                        let dx0 = dox.saturating_add(dst_x).saturating_add(off_x);
+                        let dy0 = doy.saturating_add(dst_y).saturating_add(off_y);
+                        let mapped_dirty = Rect::new(
+                            dx0,
+                            dy0,
+                            u32::try_from(cw).unwrap_or(0),
+                            u32::try_from(ch).unwrap_or(0),
+                        );
+                        let sw_u = p.width as usize;
+                        let src_pixels = &p.pixels;
+                        let patch_w = i32::try_from(cw).unwrap_or(0);
+                        let patch_h = i32::try_from(ch).unwrap_or(0);
+                        backend.with_surface_mut_dirty(
+                            wid,
+                            Some(mapped_dirty),
+                            &mut |dst_pixels, dw, dh| {
+                                let dst_max_x = dw.cast_signed();
+                                let dst_max_y = dh.cast_signed();
+                                let rx0 = dx0.max(0).min(dst_max_x);
+                                let ry0 = dy0.max(0).min(dst_max_y);
+                                let rx1 = dx0.saturating_add(patch_w).max(0).min(dst_max_x);
+                                let ry1 = dy0.saturating_add(patch_h).max(0).min(dst_max_y);
+                                if rx0 >= rx1 || ry0 >= ry1 {
+                                    return;
+                                }
+                                let copy_w = (rx1 - rx0).cast_unsigned() as usize;
+                                let copy_h = (ry1 - ry0).cast_unsigned() as usize;
+                                let src_col0 = cx0.cast_unsigned() as usize
+                                    + (rx0 - dx0).cast_unsigned() as usize;
+                                let src_row0 = cy0.cast_unsigned() as usize
+                                    + (ry0 - dy0).cast_unsigned() as usize;
+                                let dw_u = dw as usize;
+                                let dst_col0 = rx0.cast_unsigned() as usize;
+                                let dst_row0 = ry0.cast_unsigned() as usize;
+                                Self::copy_argb_rect_rows(
+                                    src_pixels, dst_pixels, sw_u, dw_u, src_col0, src_row0,
+                                    dst_col0, dst_row0, copy_w, copy_h,
+                                );
+                            },
+                        );
+                        Some(true)
+                    } else {
+                        Some(false)
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(did_copy) = copied {
+                if did_copy {
+                    backend.flush(Some(wid));
+                }
+                return;
+            }
         }
         // Snapshot only the clipped source sub-rectangle to avoid cloning full framebuffers and
         // to avoid deadlocking when src == dst.
@@ -1374,4 +1486,444 @@ fn encode_xsettings_property() -> Vec<u8> {
     push_str(&mut out, "Xft/HintStyle", hint_style);
     push_int(&mut out, "Xft/DPI", 98_304); // 96 * 1024
     out
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use ristretto_types::{
+        ClipboardData, CursorKind, DesktopAction, FileDialogRequest, SelectedFile, WindowState,
+    };
+    use std::any::Any;
+
+    type MockSurfaceMap = AHashMap<WindowId, (u32, u32, Vec<u32>)>;
+
+    #[derive(Debug)]
+    pub(crate) struct MockHeadfulBackend {
+        pub surfaces: RwLock<MockSurfaceMap>,
+        pub events: RwLock<VecDeque<DisplayEvent>>,
+    }
+
+    impl MockHeadfulBackend {
+        pub(crate) fn new() -> Self {
+            let mut map = AHashMap::new();
+            map.insert(WindowId(1), (8, 8, vec![0xFF_11_22_33; 64]));
+            map.insert(WindowId(2), (8, 8, vec![0xFF_44_55_66; 64]));
+            Self {
+                surfaces: RwLock::new(map),
+                events: RwLock::new(VecDeque::new()),
+            }
+        }
+    }
+
+    impl DisplayBackend for MockHeadfulBackend {
+        fn is_headful(&self) -> bool {
+            true
+        }
+        fn screens(&self) -> Vec<ScreenInfo> {
+            vec![ScreenInfo::default()]
+        }
+        fn create_window(&self, config: WindowConfig) -> Result<WindowId> {
+            let id = WindowId(3);
+            let w = config.width.max(1);
+            let h = config.height.max(1);
+            self.surfaces
+                .write()
+                .insert(id, (w, h, vec![0xFF_00_00_00; (w * h) as usize]));
+            Ok(id)
+        }
+        fn destroy_window(&self, window: WindowId) -> Result<()> {
+            self.surfaces.write().remove(&window);
+            Ok(())
+        }
+        fn set_visible(&self, _: WindowId, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn set_bounds(&self, _: WindowId, _: i32, _: i32, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn geometry(&self, window: WindowId) -> Option<WindowGeometry> {
+            let guard = self.surfaces.read();
+            let (w, h, _) = guard.get(&window)?;
+            Some(WindowGeometry {
+                x: 10,
+                y: 20,
+                width: *w,
+                height: *h,
+                inset_top: 0,
+                inset_left: 0,
+                inset_bottom: 0,
+                inset_right: 0,
+                scale_factor: 1.0,
+            })
+        }
+        fn set_title(&self, _: WindowId, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn set_resizable(&self, _: WindowId, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn set_decorated(&self, _: WindowId, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn set_always_on_top(&self, _: WindowId, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn set_state(&self, _: WindowId, _: WindowState) -> Result<()> {
+            Ok(())
+        }
+        fn state(&self, _: WindowId) -> WindowState {
+            WindowState::Normal
+        }
+        fn set_min_max_size(
+            &self,
+            _: WindowId,
+            _: Option<(u32, u32)>,
+            _: Option<(u32, u32)>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn set_icon(&self, _: WindowId, _: u32, _: u32, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn set_cursor(&self, _: WindowId, _: CursorKind) -> Result<()> {
+            Ok(())
+        }
+        fn set_opacity(&self, _: WindowId, _: f32) -> Result<()> {
+            Ok(())
+        }
+        fn focus_window(&self, _: WindowId) -> Result<()> {
+            Ok(())
+        }
+        fn to_front(&self, _: WindowId) -> Result<()> {
+            Ok(())
+        }
+        fn to_back(&self, _: WindowId) -> Result<()> {
+            Ok(())
+        }
+        fn focused_window(&self) -> Option<WindowId> {
+            Some(WindowId(1))
+        }
+        fn window_list(&self) -> Vec<WindowId> {
+            vec![WindowId(1), WindowId(2)]
+        }
+        fn with_surface_mut(
+            &self,
+            window: WindowId,
+            f: &mut dyn FnMut(&mut [u32], u32, u32),
+        ) -> bool {
+            if let Some((w, h, pixels)) = self.surfaces.write().get_mut(&window) {
+                let (w, h) = (*w, *h);
+                f(pixels, w, h);
+                true
+            } else {
+                false
+            }
+        }
+        fn with_surface(&self, window: WindowId, f: &mut dyn FnMut(&[u32], u32, u32)) -> bool {
+            if let Some((w, h, pixels)) = self.surfaces.read().get(&window) {
+                f(pixels, *w, *h);
+                true
+            } else {
+                false
+            }
+        }
+        fn mark_dirty(&self, _: WindowId, _: Option<Rect>) {}
+        fn flush(&self, _: Option<WindowId>) {}
+        fn poll_event(&self) -> Option<DisplayEvent> {
+            self.events.write().pop_front()
+        }
+        fn wait_event(&self, _: u64) -> Option<DisplayEvent> {
+            self.poll_event()
+        }
+        fn push_event(&self, event: DisplayEvent) {
+            self.events.write().push_back(event);
+        }
+        fn wakeup(&self) {}
+        fn pointer_position(&self) -> (i32, i32) {
+            (0, 0)
+        }
+        fn modifier_state(&self) -> Modifiers {
+            Modifiers::empty()
+        }
+        fn set_pointer_position(&self, _: i32, _: i32) -> Result<()> {
+            Ok(())
+        }
+        fn capture_screen(&self, _: Rect) -> Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+        fn beep(&self) {}
+        fn clipboard_get(&self) -> Option<ClipboardData> {
+            None
+        }
+        fn clipboard_set(&self, _: ClipboardData) -> Result<()> {
+            Ok(())
+        }
+        fn show_file_dialog(&self, _: FileDialogRequest) -> Result<Option<Vec<SelectedFile>>> {
+            Ok(None)
+        }
+        fn desktop_action(&self, _: DesktopAction) -> Result<bool> {
+            Ok(false)
+        }
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::MockHeadfulBackend;
+    use super::*;
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "white-box AwtDisplayState coverage test exercises surfaces, copies, geometry, hit testing, and events"
+    )]
+    async fn test_display_state_surfaces_copy_geometry_and_hit_testing() -> Result<()> {
+        let backend = Arc::new(MockHeadfulBackend::new());
+        let cargo_manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let class_path =
+            ristretto_classloader::ClassPath::from(&[cargo_manifest.join("..").join("classes")]);
+        let gc = ristretto_gc::GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let config = ristretto_vm::ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(ristretto_classloader::DEFAULT_JAVA_VERSION)
+            .verify_mode(ristretto_classfile::VerifyMode::None)
+            .garbage_collector(gc)
+            .batch_compilation(false)
+            .display_backend(backend.clone())
+            .build()?;
+        let vm = ristretto_vm::VM::new(config).await?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        assert!(AwtDisplayState::is_headful(vm.as_ref()));
+
+        // Register backend windows + child + focus proxy child.
+        let surf1 = state.register_surface_for_backend_window(WindowId(1));
+        let surf2 = state.register_surface_for_backend_window(WindowId(2));
+        let win1 = state.native_handle_for_backend(WindowId(1)).expect("win1");
+        let win2 = state.native_handle_for_backend(WindowId(2)).expect("win2");
+        if let Some(rec) = state.windows.write().get_mut(&win1) {
+            rec.x = 5;
+            rec.y = 6;
+            rec.width = 8;
+            rec.height = 8;
+        }
+        let child = state.next_handle();
+        let focus_proxy = state.next_handle();
+        state.windows.write().insert(
+            child,
+            ManagedWindowRecord {
+                backend_window: None,
+                parent: win1,
+                children: Vec::new(),
+                x: 2,
+                y: 2,
+                width: 4,
+                height: 4,
+                mapped: true,
+                override_redirect: false,
+                background: 0xFF_00_00_00,
+                event_mask: 0,
+                properties: AHashMap::new(),
+                back_buffer: None,
+                title: String::new(),
+                widget_label: String::new(),
+                widget_checked: false,
+            },
+        );
+        state.windows.write().insert(
+            focus_proxy,
+            ManagedWindowRecord {
+                backend_window: None,
+                parent: win1,
+                children: Vec::new(),
+                x: -1,
+                y: -1,
+                width: 1,
+                height: 1,
+                mapped: false,
+                override_redirect: false,
+                background: 0,
+                event_mask: 0,
+                properties: AHashMap::new(),
+                back_buffer: None,
+                title: String::new(),
+                widget_label: String::new(),
+                widget_checked: false,
+            },
+        );
+        if let Some(rec) = state.windows.write().get_mut(&win1) {
+            rec.children.push(focus_proxy);
+            rec.children.push(child);
+        }
+
+        // Window bounds, hit-testing, focus/keyboard targeting, geometry, dimensions.
+        assert_eq!(state.window_screen_bounds(child), Some((7, 8, 4, 4)));
+        assert_eq!(state.hit_test_window(WindowId(1), 3, 4), (child, 1, 2));
+        assert_eq!(state.hit_test_window(WindowId(99), 1, 1), (0, 1, 1));
+        assert_eq!(state.focus_target_for_top(win1), focus_proxy);
+        assert_eq!(state.focus_target_for_top(0), 0);
+        assert_eq!(state.keyboard_target_for_backend(WindowId(1)), focus_proxy);
+        *state.focused_native.write() = child;
+        assert_eq!(state.keyboard_target_for_backend(WindowId(1)), child);
+        assert_eq!(state.keyboard_target_for_backend(WindowId(99)), 0);
+        assert!(state.window_geometry(vm.as_ref(), win1).is_some());
+        assert!(state.window_geometry(vm.as_ref(), child).is_some());
+        assert_eq!(state.surface_dimensions(vm.as_ref(), surf1), Some((8, 8)));
+
+        // Offscreen pixmap + surfaces + snapshot (pixmap, top-level window, offset child window).
+        let pix1 = state.create_pixmap(6, 6, 32);
+        let pix2 = state.create_pixmap(6, 6, 32);
+        let pix_surf = state.register_surface_for_drawable(pix1);
+        let child_surf = state.register_surface_for_drawable(child);
+        assert_eq!(
+            state.surface_dimensions(vm.as_ref(), pix_surf),
+            Some((6, 6))
+        );
+        assert!(
+            state
+                .with_surface_pixels_mut(vm.as_ref(), pix_surf, |px, _, _, _, _| {
+                    px.fill(0xFF_AA_BB_CC);
+                })
+                .is_some()
+        );
+        assert_eq!(
+            state
+                .snapshot_surface(vm.as_ref(), pix_surf)
+                .map(|(w, h, _)| (w, h)),
+            Some((6, 6))
+        );
+        assert_eq!(
+            state
+                .snapshot_surface(vm.as_ref(), surf1)
+                .map(|(w, h, _)| (w, h)),
+            Some((8, 8))
+        );
+        assert_eq!(
+            state
+                .snapshot_surface(vm.as_ref(), child_surf)
+                .map(|(w, h, _)| (w, h)),
+            Some((4, 4))
+        );
+        let _ = state.with_surface_pixels_mut_rect(
+            vm.as_ref(),
+            surf2,
+            Some(Rect::new(0, 0, 2, 2)),
+            |px, _, _, _, _| {
+                if let Some(first) = px.first_mut() {
+                    *first = 0xFF_DE_AD_00;
+                }
+            },
+        );
+
+        // copy_drawable_area:
+        // 1) zero/negative width early return
+        state.copy_drawable_area(vm.as_ref(), pix1, win1, 0, 0, 0, 0, 0, 4);
+        // 2) Pixmap -> Window direct zero-alloc fast path (in-bounds & out-of-bounds)
+        state.copy_drawable_area(vm.as_ref(), pix1, win1, 0, 0, 1, 1, 4, 4);
+        state.copy_drawable_area(vm.as_ref(), pix1, win1, 20, 20, 0, 0, 4, 4);
+        state.copy_drawable_area(vm.as_ref(), pix1, win1, 0, 0, 20, 20, 4, 4);
+        // 3) Window -> Window (snapshot subrect path)
+        state.copy_drawable_area(vm.as_ref(), win1, win2, 1, 1, 2, 2, 4, 4);
+        // 4) Pixmap -> Pixmap (snapshot subrect path)
+        state.copy_drawable_area(vm.as_ref(), pix1, pix2, 0, 0, 1, 1, 3, 3);
+        // 5) Window -> Pixmap & invalid source
+        state.copy_drawable_area(vm.as_ref(), win2, pix2, 0, 0, 0, 0, 3, 3);
+        state.copy_drawable_area(vm.as_ref(), 999_999, pix2, 0, 0, 0, 0, 3, 3);
+
+        // Verify copied pixel landed in win1 surface at (1, 1) -> index 1 * 8 + 1 = 9.
+        let (_, _, snap) = state.snapshot_surface(vm.as_ref(), surf1).expect("snap");
+        assert_eq!(snap.get(9).copied(), Some(0xFF_AA_BB_CC));
+
+        // Modifiers, mouse button, and X11 event polling (synthetic + Wakeup skip + DisplayEvent).
+        let all_mods = Modifiers::SHIFT
+            | Modifiers::CAPS_LOCK
+            | Modifiers::CTRL
+            | Modifiers::ALT
+            | Modifiers::NUM_LOCK
+            | Modifiers::META
+            | Modifiers::BUTTON1
+            | Modifiers::BUTTON2
+            | Modifiers::BUTTON3;
+        assert_ne!(AwtDisplayState::modifiers_to_x11_state(all_mods), 0);
+        assert_eq!(AwtDisplayState::button_to_x11(MouseButton::Left), 1);
+        state.push_x11_event(QueuedX11Event::DestroyNotify { window: child });
+        assert!(matches!(
+            state.poll_x11_event(vm.as_ref()),
+            Some(QueuedX11Event::DestroyNotify { .. })
+        ));
+        backend.push_event(DisplayEvent::Wakeup);
+        backend.push_event(DisplayEvent::WindowResized {
+            window: WindowId(1),
+            width: 12,
+            height: 10,
+            scale_factor: 1.0,
+        });
+        assert!(matches!(
+            state.poll_x11_event(vm.as_ref()),
+            Some(QueuedX11Event::Display(DisplayEvent::WindowResized { .. }))
+        ));
+        assert!(state.poll_x11_event(vm.as_ref()).is_none());
+
+        // Exercise remaining MockHeadfulBackend trait methods so test support stays 100% covered.
+        let tmp_win = backend.create_window(WindowConfig {
+            title: "t".to_string(),
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+            resizable: false,
+            decorated: false,
+            always_on_top: false,
+            visible: false,
+            modal: false,
+            kind: WindowKind::Normal,
+            parent: None,
+            transparent: false,
+        })?;
+        backend.set_visible(tmp_win, true)?;
+        backend.set_bounds(tmp_win, 0, 0, 4, 4)?;
+        backend.set_title(tmp_win, "t")?;
+        backend.set_resizable(tmp_win, true)?;
+        backend.set_decorated(tmp_win, true)?;
+        backend.set_always_on_top(tmp_win, false)?;
+        backend.set_state(tmp_win, ristretto_types::WindowState::Normal)?;
+        let _ = backend.state(tmp_win);
+        backend.set_min_max_size(tmp_win, None, None)?;
+        backend.set_icon(tmp_win, 1, 1, &[0, 0, 0, 0])?;
+        backend.set_cursor(tmp_win, ristretto_types::CursorKind::Default)?;
+        backend.set_opacity(tmp_win, 1.0)?;
+        backend.focus_window(tmp_win)?;
+        backend.to_front(tmp_win)?;
+        backend.to_back(tmp_win)?;
+        let _ = backend.focused_window();
+        let _ = backend.window_list();
+        let _ = backend.wait_event(0);
+        backend.wakeup();
+        let _ = backend.pointer_position();
+        let _ = backend.modifier_state();
+        backend.set_pointer_position(0, 0)?;
+        let _ = backend.capture_screen(Rect::new(0, 0, 1, 1))?;
+        backend.beep();
+        let _ = backend.clipboard_get();
+        backend.clipboard_set(ristretto_types::ClipboardData::Text(String::new()))?;
+        let _ = backend.show_file_dialog(ristretto_types::FileDialogRequest {
+            mode: ristretto_types::FileDialogMode::Open,
+            title: String::new(),
+            directory: None,
+            default_file: None,
+            filters: Vec::new(),
+            parent: None,
+        })?;
+        let _ = backend.desktop_action(ristretto_types::DesktopAction::Browse(String::new()))?;
+        let _ = backend.as_any();
+        backend.destroy_window(tmp_win)?;
+        let _ = backend.with_surface_mut(WindowId(999), &mut |_, _, _| {});
+        let _ = backend.with_surface(WindowId(999), &mut |_, _, _| {});
+        Ok(())
+    }
 }

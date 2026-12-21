@@ -1,15 +1,15 @@
-use super::{Arena, GEN_YOUNG};
+use super::{Arena, CARD_CLEAN, GEN_YOUNG};
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 use super::{
     BLOCK_HEADER_SIZE, BLOCK_SIZE, BLOCK_STATE_FREE, BLOCK_STATE_LARGE, BLOCK_STATE_LARGE_CONT,
-    BlockHeader, CARD_CLEAN, CARD_SIZE, CARDS_PER_BLOCK, ContiguousState, GEN_OLD,
-    USABLE_BLOCK_BYTES, coalesce_free_span,
+    BlockHeader, CARD_SIZE, CARDS_PER_BLOCK, ContiguousState, GEN_OLD, USABLE_BLOCK_BYTES,
+    coalesce_free_span,
 };
 use crate::error::{Error, Result};
 use crate::header::{EXTERNAL_LOS_BIT, HEADER_SIZE, LOS_BIT, ObjectHeader, align_granule};
 use portable_atomic::AtomicU64;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// First card index covering usable object payload (`1536 / 512 == 3`).
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
@@ -33,7 +33,7 @@ pub(crate) struct ExternalLosEntry {
     pub born_cycle_id: u64,
     pub tams_cycle_id: u64,
     pub marked_cycle_id: AtomicU64,
-    pub dirty_card: AtomicBool,
+    pub dirty_card: AtomicU8,
 }
 
 // SAFETY: heap-owned raw pointer synchronized by collector lock/sweep.
@@ -217,7 +217,7 @@ impl Arena {
             born_cycle_id,
             tams_cycle_id,
             marked_cycle_id: AtomicU64::new(0),
-            dirty_card: AtomicBool::new(false),
+            dirty_card: AtomicU8::new(CARD_CLEAN),
         };
         Ok(LargeAllocation {
             arena: self,

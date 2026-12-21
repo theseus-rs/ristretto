@@ -384,7 +384,10 @@ fn cache_type_check(
                         .class_file()
                         .access_flags
                         .contains(ClassAccessFlags::FINAL),
+                target: (!target.is_array()).then(|| target.clone()),
             })
+    } else if !target.is_array() {
+        Some(flat_fast::CachedTypeCheck::Hierarchy(target.clone()))
     } else {
         None
     };

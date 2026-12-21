@@ -1,7 +1,7 @@
 use super::{CollectionKind, CycleStage, GarbageCollector, lock};
 use crate::arena::{
     Arena, BLOCK_HEADER_SIZE, BLOCK_MASK, BLOCK_SIZE, BLOCK_STATE_ALLOCATING, BLOCK_STATE_FULL,
-    BlockHeader, DropEntry, GEN_MIXED, GEN_OLD, GEN_YOUNG, OLD_RECYCLE_LINE_LIMIT,
+    BlockHeader, CARD_DIRTY, DropEntry, GEN_MIXED, GEN_OLD, GEN_YOUNG, OLD_RECYCLE_LINE_LIMIT,
     RECYCLE_LINE_LIMIT,
 };
 use crate::header::{HEADER_SIZE, ObjectHeader, rust_type_descriptor};
@@ -396,6 +396,7 @@ impl GarbageCollector {
                                 {
                                     entry.record_promotion();
                                     if !entry.is_leaf {
+                                        hdr.has_ref_objects.store(true, Ordering::Release);
                                         let size = entry
                                             .descriptor
                                             .total_alloc_size(obj.aux)
@@ -403,6 +404,12 @@ impl GarbageCollector {
                                         self.arena.mark_card_range_for_addr(obj_hdr, 0, size);
                                     }
                                 } else {
+                                    if !obj.is_rust_gc()
+                                        || rust_type_descriptor(obj.type_id)
+                                            .is_none_or(|desc| desc.may_contain_refs)
+                                    {
+                                        hdr.has_ref_objects.store(true, Ordering::Release);
+                                    }
                                     let size = self.object_total_size(obj_hdr);
                                     self.arena.mark_card_range_for_addr(obj_hdr, 0, size);
                                 }
@@ -505,20 +512,30 @@ impl GarbageCollector {
                         entry.age = entry.age.saturating_add(1);
                         if usize::from(entry.age) >= promotion_age {
                             // SAFETY: `entry.header` is live.
-                            unsafe {
+                            let may_contain_refs = unsafe {
                                 let h = &*entry.header;
                                 h.set_old();
-                                h.mark_word.fetch_or(
-                                    crate::header::EXTERNAL_LOS_DIRTY_BIT,
-                                    Ordering::Release,
-                                );
                                 if !h.is_rust_gc()
                                     && let Some(tentry) = self.types.get_compiled(h.type_id)
                                 {
                                     tentry.record_promotion();
+                                    !tentry.is_leaf
+                                } else {
+                                    !h.is_rust_gc()
+                                        || rust_type_descriptor(h.type_id)
+                                            .is_none_or(|desc| desc.may_contain_refs)
                                 }
+                            };
+                            if may_contain_refs {
+                                // SAFETY: `entry.header` is live.
+                                unsafe {
+                                    (&*entry.header).mark_word.fetch_or(
+                                        crate::header::EXTERNAL_LOS_DIRTY_BIT,
+                                        Ordering::Release,
+                                    );
+                                }
+                                entry.dirty_card.store(CARD_DIRTY, Ordering::Release);
                             }
-                            entry.dirty_card.store(true, Ordering::Release);
                             entry.generation = GEN_OLD;
                             los_promoted += 1;
                             los_promoted_bytes =
@@ -840,12 +857,19 @@ impl GarbageCollector {
                         } else {
                             cycle.young_since_full >= self.config.full_collection_interval
                         };
-                    let occupancy_due = pacing_out.should_trigger_old_gc
-                        || (self.config.allocation_threshold != usize::MAX
-                            && effective_soft_limit != usize::MAX
-                            && (post_live > (effective_soft_limit * 65) / 100
-                                || (effective_soft_limit >= BLOCK_SIZE * 4
-                                    && post_committed_bytes >= (effective_soft_limit * 75) / 100)));
+                    let hard_occupancy = self.config.allocation_threshold != usize::MAX
+                        && effective_soft_limit != usize::MAX
+                        && (post_live > crate::pacing::mul_percent(effective_soft_limit, 88)
+                            || (cycle.young_since_full >= 4
+                                && (post_live
+                                    > crate::pacing::mul_percent(effective_soft_limit, 80)
+                                    || (effective_soft_limit >= BLOCK_SIZE * 4
+                                        && post_committed_bytes
+                                            >= crate::pacing::mul_percent(
+                                                effective_soft_limit,
+                                                85,
+                                            )))));
+                    let occupancy_due = pacing_out.should_trigger_old_gc || hard_occupancy;
                     if interval_due || occupancy_due {
                         cycle.pending_full = true;
                         cycle.pending_trigger = if interval_due && !occupancy_due {

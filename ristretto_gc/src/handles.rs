@@ -7,7 +7,7 @@
 use crate::header::{HeapRef, ObjectHeader};
 use portable_atomic::AtomicU64;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Root registry occupancy statistics (preserved for public API compatibility).
@@ -356,12 +356,16 @@ const GLOBAL_CHUNK_MASK: usize = GLOBAL_CHUNK_SLOTS - 1;
 const LOCAL_ROOT_CACHE_CAP: usize = 32;
 
 struct GlobalChunk {
+    dirty: AtomicBool,
+    has_young: AtomicBool,
     slots: [AtomicPtr<ObjectHeader>; GLOBAL_CHUNK_SLOTS],
 }
 
 impl GlobalChunk {
     fn new_boxed() -> Box<Self> {
         Box::new(Self {
+            dirty: AtomicBool::new(true),
+            has_young: AtomicBool::new(true),
             slots: [const { AtomicPtr::new(std::ptr::null_mut()) }; GLOBAL_CHUNK_SLOTS],
         })
     }
@@ -424,7 +428,7 @@ impl GlobalShard {
     }
 
     #[inline]
-    fn cell_for(&self, index: usize) -> Option<&AtomicPtr<ObjectHeader>> {
+    fn cell_and_dirty_for(&self, index: usize) -> Option<(&AtomicPtr<ObjectHeader>, &AtomicBool)> {
         let chunk_idx = index >> GLOBAL_CHUNK_SHIFT;
         let slot_idx = index & GLOBAL_CHUNK_MASK;
         let ptr = self.chunks.get(chunk_idx)?.load(Ordering::Acquire);
@@ -432,7 +436,8 @@ impl GlobalShard {
             return None;
         }
         // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
-        unsafe { (&*ptr).slots.get(slot_idx) }
+        let chunk = unsafe { &*ptr };
+        Some((chunk.slots.get(slot_idx)?, &chunk.dirty))
     }
 
     fn ensure_chunk(&self, chunk_idx: usize) -> Option<&GlobalChunk> {
@@ -448,8 +453,6 @@ impl GlobalShard {
             ) {
                 Ok(_) => {
                     ptr = fresh;
-                    self.allocated_chunks
-                        .fetch_max(chunk_idx + 1, Ordering::Release);
                 }
                 Err(existing) => {
                     // SAFETY: `fresh` was never published.
@@ -460,11 +463,25 @@ impl GlobalShard {
                 }
             }
         }
+        // Always ensure `allocated_chunks > chunk_idx` before returning so a thread that observed
+        // `ptr != null` before the winning thread ran `fetch_max` can never insert a root into a
+        // chunk invisible to `snapshot_chunks_for_root_scan` / `visit_dirty_chunks` / `visit_all`.
+        if self.allocated_chunks.load(Ordering::Acquire) <= chunk_idx {
+            self.allocated_chunks
+                .fetch_max(chunk_idx + 1, Ordering::Release);
+        }
         // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
         Some(unsafe { &*ptr })
     }
 
-    fn alloc_slot(&self) -> Option<(usize, *const AtomicPtr<ObjectHeader>, bool)> {
+    fn alloc_slot(
+        &self,
+    ) -> Option<(
+        usize,
+        *const AtomicPtr<ObjectHeader>,
+        *const AtomicBool,
+        bool,
+    )> {
         let mut free_guard = self
             .free_list
             .lock()
@@ -485,7 +502,12 @@ impl GlobalShard {
         let slot_idx = index & GLOBAL_CHUNK_MASK;
         let chunk = self.ensure_chunk(chunk_idx)?;
         let cell = chunk.slots.get(slot_idx)?;
-        Some((index, std::ptr::from_ref(cell), reused))
+        Some((
+            index,
+            std::ptr::from_ref(cell),
+            std::ptr::from_ref(&chunk.dirty),
+            reused,
+        ))
     }
 
     fn push_free(&self, index: usize) {
@@ -578,6 +600,7 @@ impl GlobalRootsInner {
 struct CachedRootSlot {
     slot: GlobalRootSlot,
     cell: *const AtomicPtr<ObjectHeader>,
+    dirty: *const AtomicBool,
 }
 
 struct ThreadRootCache {
@@ -700,10 +723,11 @@ impl GlobalRoots {
                 };
                 cache.ensure_bound(&self.inner);
                 if let Some(entry) = cache.slots.pop() {
-                    // SAFETY: `cache.roots_id == self.inner.id` guarantees `entry.cell` belongs to
-                    // `self.inner`, which is borrowed live for the duration of `insert`.
+                    // SAFETY: `cache.roots_id == self.inner.id` guarantees `entry.cell` and
+                    // `entry.dirty` belong to `self.inner`, which is borrowed live for `insert`.
                     unsafe {
                         (*entry.cell).store(header, Ordering::Release);
+                        (*entry.dirty).store(true, Ordering::Release);
                     }
                     if let Some(counters) = cache.counters.as_ref() {
                         counters.record_insert(true);
@@ -714,13 +738,13 @@ impl GlobalRoots {
                 let Some(shard) = self.inner.shards.get(shard_idx) else {
                     return Some(Some(GlobalRootSlot(0)));
                 };
-                let Some((index, slot_ptr, reused)) = shard.alloc_slot() else {
+                let Some((index, slot_ptr, dirty_ptr, reused)) = shard.alloc_slot() else {
                     return Some(Some(GlobalRootSlot(0)));
                 };
-                // SAFETY: `slot_ptr` points into a freshly allocated or recycled chunk slot owned
-                // by `self.inner`.
+                // SAFETY: `slot_ptr` and `dirty_ptr` point into a published chunk owned by `self.inner`.
                 unsafe {
                     (*slot_ptr).store(header, Ordering::Release);
+                    (*dirty_ptr).store(true, Ordering::Release);
                 }
                 if let Some(counters) = cache.counters.as_ref() {
                     counters.record_insert(reused);
@@ -739,12 +763,13 @@ impl GlobalRoots {
         let Some(shard) = self.inner.shards.get(shard_idx) else {
             return GlobalRootSlot(0);
         };
-        let Some((index, slot_ptr, reused)) = shard.alloc_slot() else {
+        let Some((index, slot_ptr, dirty_ptr, reused)) = shard.alloc_slot() else {
             return GlobalRootSlot(0);
         };
-        // SAFETY: `slot_ptr` points into a chunk slot owned by `self.inner`.
+        // SAFETY: `slot_ptr` and `dirty_ptr` point into a chunk owned by `self.inner`.
         unsafe {
             (*slot_ptr).store(header, Ordering::Release);
+            (*dirty_ptr).store(true, Ordering::Release);
         }
         self.inner.shared_active.fetch_add(1, Ordering::Relaxed);
         self.inner
@@ -763,6 +788,7 @@ impl GlobalRoots {
         index: usize,
         slot: GlobalRootSlot,
         cell_ptr: *const AtomicPtr<ObjectHeader>,
+        dirty_ptr: *const AtomicBool,
     ) {
         let handled = THREAD_ROOT_CACHE
             .try_with(|tls| {
@@ -779,6 +805,7 @@ impl GlobalRoots {
                     cache.slots.push(CachedRootSlot {
                         slot,
                         cell: cell_ptr,
+                        dirty: dirty_ptr,
                     });
                 } else {
                     shard.push_free(index);
@@ -792,18 +819,35 @@ impl GlobalRoots {
         }
     }
 
+    /// Reads the header currently stored in `slot` without removing it.
+    #[inline]
+    #[must_use]
+    pub fn peek(&self, slot: GlobalRootSlot) -> Option<*mut ObjectHeader> {
+        let (shard_idx, index) = slot.decode()?;
+        let shard = self.inner.shards.get(shard_idx)?;
+        let (cell, _) = shard.cell_and_dirty_for(index)?;
+        let current = cell.load(Ordering::Acquire);
+        (!current.is_null()).then_some(current)
+    }
+
     /// Removes a previously registered `slot` and returns the header it held (if any).
     #[inline]
     #[must_use]
     pub fn remove(&self, slot: GlobalRootSlot) -> Option<*mut ObjectHeader> {
         let (shard_idx, index) = slot.decode()?;
         let shard = self.inner.shards.get(shard_idx)?;
-        let cell = shard.cell_for(index)?;
+        let (cell, dirty) = shard.cell_and_dirty_for(index)?;
         let prev = cell.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if prev.is_null() {
             return None;
         }
-        self.recycle_slot(shard, index, slot, std::ptr::from_ref(cell));
+        self.recycle_slot(
+            shard,
+            index,
+            slot,
+            std::ptr::from_ref(cell),
+            std::ptr::from_ref(dirty),
+        );
         Some(prev)
     }
 
@@ -834,13 +878,129 @@ impl GlobalRoots {
                     {
                         let index = (chunk_idx << GLOBAL_CHUNK_SHIFT) | slot_idx;
                         let encoded = GlobalRootSlot::encode(shard_idx, index);
-                        self.recycle_slot(shard, index, encoded, std::ptr::from_ref(cell));
+                        self.recycle_slot(
+                            shard,
+                            index,
+                            encoded,
+                            std::ptr::from_ref(cell),
+                            std::ptr::from_ref(&chunk.dirty),
+                        );
                         return true;
                     }
                 }
             }
         }
         false
+    }
+
+    /// Snapshots allocated chunk indices that need scanning in this collection cycle and clears
+    /// each chunk's `dirty` flag (called before the `RootScan` handshake so concurrent inserts
+    /// racing the clear either precede the handshake or re-dirty the chunk for `Remark`).
+    pub(crate) fn snapshot_chunks_for_root_scan(&self, full: bool) -> Vec<(u8, u16)> {
+        let mut chunks = Vec::new();
+        for (shard_idx, shard) in self.inner.shards.iter().enumerate() {
+            let chunk_count = shard.allocated_chunks.load(Ordering::Acquire);
+            for (chunk_idx, chunk_slot) in shard.chunks.iter().take(chunk_count).enumerate() {
+                let chunk_ptr = chunk_slot.load(Ordering::Acquire);
+                if chunk_ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
+                let chunk = unsafe { &*chunk_ptr };
+                let was_dirty = chunk.dirty.swap(false, Ordering::SeqCst);
+                if full || was_dirty || chunk.has_young.load(Ordering::Acquire) {
+                    chunks.push((
+                        u8::try_from(shard_idx).unwrap_or(0),
+                        u16::try_from(chunk_idx).unwrap_or(0),
+                    ));
+                }
+            }
+        }
+        chunks
+    }
+
+    /// Scans one 512-slot `GlobalChunk` incrementally during `Marking`, updating `has_young` on
+    /// Young collections so pure-old chunks are skipped in O(1) on subsequent minor cycles.
+    pub(crate) fn visit_chunk(
+        &self,
+        shard_idx: usize,
+        chunk_idx: usize,
+        track_young: bool,
+        mut visitor: impl FnMut(*mut ObjectHeader),
+    ) -> usize {
+        let Some(shard) = self.inner.shards.get(shard_idx) else {
+            return 0;
+        };
+        let Some(chunk_slot) = shard.chunks.get(chunk_idx) else {
+            return 0;
+        };
+        let chunk_ptr = chunk_slot.load(Ordering::Acquire);
+        if chunk_ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
+        let chunk = unsafe { &*chunk_ptr };
+        if track_young {
+            chunk.has_young.store(false, Ordering::SeqCst);
+        }
+        let mut saw_young = false;
+        let mut visited = 0usize;
+        for cell in &chunk.slots {
+            let obj = cell.load(Ordering::Acquire);
+            if !obj.is_null() {
+                if track_young {
+                    // SAFETY: `obj` points to a live header (Sweep cannot run before Remark).
+                    if !unsafe { &*obj }.is_old() {
+                        saw_young = true;
+                    }
+                }
+                visitor(obj);
+                visited += 1;
+            }
+        }
+        if track_young && saw_young {
+            chunk.has_young.store(true, Ordering::Release);
+        }
+        visited
+    }
+
+    /// Scans only chunks dirtied since `snapshot_chunks_for_root_scan` (plus any chunks allocated
+    /// during `Marking`, which start `dirty = true`) for `execute_remark`.
+    pub(crate) fn visit_dirty_chunks(
+        &self,
+        track_young: bool,
+        mut visitor: impl FnMut(*mut ObjectHeader),
+    ) {
+        for shard in &self.inner.shards {
+            let chunk_count = shard.allocated_chunks.load(Ordering::Acquire);
+            for chunk_slot in shard.chunks.iter().take(chunk_count) {
+                let chunk_ptr = chunk_slot.load(Ordering::Acquire);
+                if chunk_ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
+                let chunk = unsafe { &*chunk_ptr };
+                if !chunk.dirty.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut saw_young = false;
+                for cell in &chunk.slots {
+                    let obj = cell.load(Ordering::Acquire);
+                    if !obj.is_null() {
+                        if track_young {
+                            // SAFETY: `obj` points to a live header (Sweep cannot run before Remark).
+                            if !unsafe { &*obj }.is_old() {
+                                saw_young = true;
+                            }
+                        }
+                        visitor(obj);
+                    }
+                }
+                if track_young && saw_young {
+                    chunk.has_young.store(true, Ordering::Release);
+                }
+            }
+        }
     }
 
     /// Visits every currently registered global root across all 16 shards without taking any lock.
@@ -1082,6 +1242,88 @@ mod tests {
         }
         let s3 = table.insert(p1);
         assert_eq!(table.remove(s3), Some(p1));
+        assert_eq!(table.active_count(), 0);
+    }
+
+    #[test]
+    fn global_roots_incremental_chunk_scan_dirty_and_young_skipping() {
+        let table = GlobalRoots::default();
+        let mut old_hdr = ObjectHeader {
+            mark_word: AtomicU64::new(crate::header::OLD_BIT),
+            type_id: 1,
+            aux: 0,
+        };
+        let mut young_hdr = header();
+        let old_ptr = &raw mut old_hdr;
+        let young_ptr = &raw mut young_hdr;
+
+        let old_slot = table.insert(old_ptr);
+        assert_eq!(table.peek(old_slot), Some(old_ptr));
+
+        // Initial Young snapshot includes the newly dirtied chunk; visiting with `track_young`
+        // sees only old-gen objects and clears `has_young`.
+        let first_chunks = table.snapshot_chunks_for_root_scan(false);
+        assert_eq!(first_chunks.len(), 1);
+        let mut visited = Vec::new();
+        for (s, c) in first_chunks {
+            table.visit_chunk(usize::from(s), usize::from(c), true, |p| visited.push(p));
+        }
+        assert_eq!(visited, [old_ptr]);
+
+        // With no mutations since snapshot, Remark's `visit_dirty_chunks` scans zero roots,
+        // and the next Young cycle skips the pure-old chunk completely in O(1).
+        let mut dirty_visited = Vec::new();
+        table.visit_dirty_chunks(true, |p| dirty_visited.push(p));
+        assert_eq!(dirty_visited, [] as [*mut ObjectHeader; 0]);
+        assert_eq!(
+            table.snapshot_chunks_for_root_scan(false),
+            [] as [(u8, u16); 0]
+        );
+
+        // Full GC still scans pure-old chunks.
+        let full_chunks = table.snapshot_chunks_for_root_scan(true);
+        assert_eq!(full_chunks.len(), 1);
+
+        // Inserting a young root re-dirties its chunk so Remark catches it and sets `has_young`.
+        let young_slot = table.insert(young_ptr);
+        assert_eq!(table.peek(young_slot), Some(young_ptr));
+        let mut remark_visited = Vec::new();
+        table.visit_dirty_chunks(true, |p| remark_visited.push(p));
+        assert!(remark_visited.contains(&young_ptr));
+
+        // Subsequent Young snapshot includes the chunk because `has_young` is now true.
+        let young_chunks = table.snapshot_chunks_for_root_scan(false);
+        assert_ne!(young_chunks, [] as [(u8, u16); 0]);
+
+        assert_eq!(table.remove(young_slot), Some(young_ptr));
+        assert_eq!(table.peek(young_slot), None);
+        assert_eq!(table.remove(old_slot), Some(old_ptr));
+        assert_eq!(table.active_count(), 0);
+    }
+
+    #[test]
+    fn global_roots_multi_chunk_growth_is_immediately_visible() {
+        let table = GlobalRoots::default();
+        let mut hdr = header();
+        let ptr = &raw mut hdr;
+        // Insert enough roots to cross at least 2 chunks in a shard.
+        let mut slots = Vec::with_capacity(GLOBAL_CHUNK_SLOTS + 64);
+        for _ in 0..(GLOBAL_CHUNK_SLOTS + 64) {
+            slots.push(table.insert(ptr));
+        }
+        let chunks = table.snapshot_chunks_for_root_scan(true);
+        let mut seen = 0usize;
+        for (s, c) in chunks {
+            table.visit_chunk(usize::from(s), usize::from(c), false, |p| {
+                if p == ptr {
+                    seen += 1;
+                }
+            });
+        }
+        assert_eq!(seen, slots.len());
+        for s in slots {
+            assert_eq!(table.remove(s), Some(ptr));
+        }
         assert_eq!(table.active_count(), 0);
     }
 }

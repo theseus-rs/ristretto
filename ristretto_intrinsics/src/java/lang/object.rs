@@ -15,9 +15,27 @@ use ristretto_types::{Parameters, Result};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Zero-refcount fast path for `java/lang/Object.<init>()V` when finalization is disabled or the
+/// receiver's linked class has no non-empty finalizer.
+///
+/// # Errors
+/// Returns an error if the VM cannot be accessed.
+pub fn init_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(object))] = args else {
+        return Ok(None);
+    };
+    if !thread.vm()?.finalization_enabled() || object.has_finalizer_fast() == Some(false) {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    Ok(None)
+}
+
 /// Register finalizable instances when Object's constructor successfully completes.
 /// A subclass constructor may subsequently fail; that does not undo finalizability.
-#[intrinsic_method("java/lang/Object.<init>()V", Any)]
+#[intrinsic_method("java/lang/Object.<init>()V", Any, fast_sync = init_fast)]
 pub async fn init<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -32,9 +50,10 @@ async fn register_finalizer<T: Thread + 'static>(thread: &Arc<T>, value: &Value)
         return Ok(());
     }
     let class = value.as_object_ref()?.class().clone();
-    if let Ok(method) = class.resolve_method("finalize", "()V")
-        && method.declaring_class.name() != "java/lang/Object"
-    {
+    let has_finalizer = class
+        .has_finalizer_fast()
+        .unwrap_or_else(|| class.instance_layout().is_ok_and(|l| l.has_finalizer));
+    if has_finalizer {
         thread
             .invoke(
                 "java/lang/ref/Finalizer",
@@ -53,12 +72,30 @@ pub fn get_monitor_id(reference: &GcObject) -> Option<i64> {
     (id != 0).then_some(id)
 }
 
+/// Zero-refcount fast path for `java/lang/Object.clone()` on arrays and linked non-finalizable
+/// `Cloneable` instances, bypassing async dispatch and `Cloneable` class resolution.
+///
+/// # Errors
+/// Returns an error if the VM cannot be accessed.
+pub fn clone_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(object))] = args else {
+        return Ok(None);
+    };
+    let finalization_enabled = thread.vm()?.finalization_enabled();
+    Ok(object
+        .try_clone_fast(finalization_enabled)
+        .map(BorrowedReturn::Object))
+}
+
 /// Intrinsic methods for `java/lang/Object.clone()`.
 ///
 /// # References
 ///
 /// - [java.lang.Object.clone()](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/Object.html#clone())
-#[intrinsic_method("java/lang/Object.clone()Ljava/lang/Object;", Any)]
+#[intrinsic_method("java/lang/Object.clone()Ljava/lang/Object;", Any, fast_sync = clone_fast)]
 pub async fn clone<T: Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,

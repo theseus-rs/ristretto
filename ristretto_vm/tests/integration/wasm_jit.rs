@@ -12,8 +12,9 @@
 //!    `tests/conformance/jvms/ch5_linking/s5_4_4_protected`,
 //!    `tests/conformance/jvms/ch6_instructions/s6_5_arith_edge_jit_parity`) verified against the
 //!    reference JDK `java` oracle.
-//! 4. Headless JPC x86 Shareware DOOM v1.9 benchmark verifying Mode 13h rendering and sustained
-//!    `>= 30.0 MHz` throughput under Wasm JIT.
+//! 4. WASI Preview 3 JPC x86 Shareware DOOM v1.9 benchmarks (`wasi_jpc_doom_sustains_50mhz` and
+//!    `wasi_jpc_doom_gui_sustains_35fps`) executed via `jco` + Node.js >= 24 (V8) at full
+//!    optimization (avoiding Wasmtime 51's `config.guest_debug(true)` instrumentation overhead).
 #![expect(
     clippy::expect_used,
     clippy::panic_in_result_fn,
@@ -167,7 +168,7 @@ fn ensure_guest_wasm_path() -> Result<PathBuf> {
         .env("CARGO_TARGET_DIR", &target_dir)
         .env(
             "RUSTFLAGS",
-            "-C link-arg=-zstack-size=8388608 -C link-arg=--export-table -C link-arg=--growable-table",
+            "-C link-arg=-zstack-size=8388608 -C link-arg=--export-table -C link-arg=--growable-table -C target-feature=+simd128,+bulk-memory",
         )
         .args([
             "build",
@@ -365,6 +366,7 @@ fn run_guest(
     argv.extend(guest_args.iter().cloned());
     wasi_builder
         .args(&argv)
+        .env("DISPLAY", ":0")
         .stdout(stdout_pipe.clone())
         .stderr(stderr_pipe.clone());
     if let Ok(val) = std::env::var("RISTRETTO_FAST_JIT_TRACE") {
@@ -761,9 +763,29 @@ fn find_cached_jpc_doom_jar() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let web_jar = workspace_root().join("web/public/runtime/apps/jpc-doom.jar");
-    if web_jar.exists() {
-        return Some(web_jar);
+    let web_runtime = workspace_root().join("web/public/runtime");
+    if let Ok(entries) = std::fs::read_dir(&web_runtime) {
+        let mut best_web: Option<(std::time::SystemTime, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.ends_with("-jpc.jar") {
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                if best_web
+                    .as_ref()
+                    .is_none_or(|(t, p)| mtime > *t || (mtime == *t && path > *p))
+                {
+                    best_web = Some((mtime, path));
+                }
+            }
+        }
+        if let Some((_, path)) = best_web {
+            return Some(path);
+        }
     }
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     let jpc_dir = home.join(".ristretto/jpc");
@@ -771,7 +793,7 @@ fn find_cached_jpc_doom_jar() -> Option<PathBuf> {
     for entry in std::fs::read_dir(jpc_dir).ok()?.flatten() {
         let path = entry.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name.starts_with("jpc-doom-")
+        if name.starts_with("jpc-")
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
@@ -789,11 +811,97 @@ fn find_cached_jpc_doom_jar() -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
+fn find_jspi_node_runner() -> Option<(PathBuf, PathBuf)> {
+    static NODE_RUNNER: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    NODE_RUNNER
+        .get_or_init(|| {
+            let root = workspace_root();
+            let script = root.join("web/scripts/run-wasi-jit-guest.mjs");
+            let jco_pkg = root.join("web/node_modules/@bytecodealliance/jco-transpile");
+            if !script.exists() || !jco_pkg.exists() {
+                return None;
+            }
+            let node_bin = std::env::var_os("RISTRETTO_NODE_BIN")
+                .map_or_else(|| PathBuf::from("node"), PathBuf::from);
+            let ok = Command::new(&node_bin)
+                .args([
+                    "-e",
+                    "process.exit(typeof WebAssembly.Suspending === 'function' ? 0 : 1)",
+                ])
+                .status()
+                .is_ok_and(|s| s.success());
+            ok.then_some((node_bin, script))
+        })
+        .clone()
+}
+
+fn run_guest_jco_node(
+    node_bin: &Path,
+    script: &Path,
+    jdk_home: &Path,
+    preopens: &[(&Path, &str)],
+    guest_args: &[String],
+) -> Result<GuestRunOutput> {
+    let wasm_path = ensure_guest_wasm_path()?;
+    let mut cmd = Command::new(node_bin);
+    cmd.current_dir(workspace_root())
+        .arg(script)
+        .arg("--wasm")
+        .arg(&wasm_path)
+        .arg("--dir")
+        .arg(format!("{}:/jdk", jdk_home.display()));
+    for (host_path, guest_path) in preopens {
+        cmd.arg("--dir")
+            .arg(format!("{}:{guest_path}", host_path.display()));
+    }
+    if let Ok(val) = std::env::var("RISTRETTO_FAST_JIT_TRACE") {
+        cmd.arg("--env")
+            .arg(format!("RISTRETTO_FAST_JIT_TRACE={val}"));
+    }
+    cmd.arg("--").args(guest_args);
+    let output = cmd
+        .output()
+        .map_err(|e| InternalError(format!("failed to spawn jco Node WASI runner: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let mut host_compiled = 0u64;
+    let mut host_released = 0u64;
+    let mut host_compile_ms = 0.0f64;
+    for line in stderr.lines().rev() {
+        if let Some(rest) = line.strip_prefix("[jco-wasi-jit-host] ") {
+            for tok in rest.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("compiled=") {
+                    host_compiled = v.parse().unwrap_or(0);
+                } else if let Some(v) = tok.strip_prefix("released=") {
+                    host_released = v.parse().unwrap_or(0);
+                } else if let Some(v) = tok.strip_prefix("compile_ms=") {
+                    host_compile_ms = v.parse().unwrap_or(0.0);
+                }
+            }
+            break;
+        }
+    }
+    Ok(GuestRunOutput {
+        exit_code: output.status.code().unwrap_or(1),
+        stdout,
+        stderr,
+        host_compiled,
+        host_released,
+        host_compile_ms,
+    })
+}
+
 #[test]
-fn wasmtime_jpc_doom_sustains_30mhz() -> Result<()> {
+fn wasi_jpc_doom_sustains_50mhz() -> Result<()> {
     let Some(jar_path) = find_cached_jpc_doom_jar() else {
         eprintln!(
-            "[wasmtime_jpc_doom] skipping: no cached jpc-doom.jar found (build via examples/jpc or web/scripts/build-runtime.mjs)"
+            "[wasi_jpc_doom] skipping: no cached jpc-doom.jar found (build via examples/jpc or web/scripts/build-runtime.mjs)"
+        );
+        return Ok(());
+    };
+    let Some((node_bin, script)) = find_jspi_node_runner() else {
+        eprintln!(
+            "[wasi_jpc_doom] skipping: requires Node.js >= 24 (with WebAssembly.Suspending) and web/node_modules (set RISTRETTO_NODE_BIN to override)"
         );
         return Ok(());
     };
@@ -805,7 +913,9 @@ fn wasmtime_jpc_doom_sustains_30mhz() -> Result<()> {
         .expect("jar file name");
 
     let started = Instant::now();
-    let out = run_guest(
+    let out = run_guest_jco_node(
+        &node_bin,
+        &script,
         &jdk_home,
         &[(jar_dir, "/jpc")],
         &[
@@ -822,14 +932,18 @@ fn wasmtime_jpc_doom_sustains_30mhz() -> Result<()> {
         ],
     )?;
     eprintln!(
-        "[wasmtime_jpc_doom] wall={:.2}s exit={} host_compiled={} host_released={} host_compile_ms={:.1}",
+        "[wasi_jpc_doom] wall={:.2}s exit={} host_compiled={} host_released={} host_compile_ms={:.1}",
         started.elapsed().as_secs_f64(),
         out.exit_code,
         out.host_compiled,
         out.host_released,
         out.host_compile_ms,
     );
-    assert_eq!(out.exit_code, 0, "JPC DOOM headless test failed");
+    assert_eq!(
+        out.exit_code, 0,
+        "WASI P3 JPC DOOM headless test failed\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        out.stdout, out.stderr
+    );
     assert!(
         out.stdout.contains("DOOM VGA frame rendered: 640x400"),
         "DOOM did not render Mode 13h frame:\n{}",
@@ -853,10 +967,89 @@ fn wasmtime_jpc_doom_sustains_30mhz() -> Result<()> {
                 out.stdout
             ))
         })?;
-    eprintln!("[wasmtime_jpc_doom] MEASURED SUSTAINED SPEED: {mhz:.2} MHz");
+    eprintln!("[wasi_jpc_doom] MEASURED SUSTAINED SPEED: {mhz:.2} MHz");
     assert!(
-        mhz >= 30.0,
-        "expected DOOM sustained speed >= 30.0 MHz in Wasmtime Wasm JIT, got {mhz:.2} MHz"
+        mhz > 50.0,
+        "expected DOOM sustained speed > 50.0 MHz in WASI P3 Wasm JIT, got {mhz:.2} MHz"
+    );
+    Ok(())
+}
+
+#[test]
+fn wasi_jpc_doom_gui_sustains_35fps() -> Result<()> {
+    let Some(jar_path) = find_cached_jpc_doom_jar() else {
+        eprintln!("[wasi_jpc_doom_gui] skipping: no cached jpc-doom.jar found");
+        return Ok(());
+    };
+    let Some((node_bin, script)) = find_jspi_node_runner() else {
+        eprintln!(
+            "[wasi_jpc_doom_gui] skipping: requires Node.js >= 24 (with WebAssembly.Suspending) and web/node_modules (set RISTRETTO_NODE_BIN to override)"
+        );
+        return Ok(());
+    };
+    let jdk_home = common::java::home(JAVA_25_VERSION)?;
+    let jar_dir = jar_path.parent().expect("jar parent dir");
+    let jar_name = jar_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .expect("jar file name");
+
+    let mut preopens: Vec<(&Path, &str)> = vec![(jar_dir, "/jpc")];
+    let fonts_dir = Path::new("/usr/share/fonts");
+    if fonts_dir.exists() {
+        preopens.push((fonts_dir, "/usr/share/fonts"));
+    }
+
+    let started = Instant::now();
+    let out = run_guest_jco_node(
+        &node_bin,
+        &script,
+        &jdk_home,
+        &preopens,
+        &[
+            "--java-home".to_owned(),
+            "/jdk".to_owned(),
+            "--jar".to_owned(),
+            format!("/jpc/{jar_name}"),
+            "--heap-mib".to_owned(),
+            "256".to_owned(),
+            "--suite".to_owned(),
+            "jpc_gui_fps".to_owned(),
+        ],
+    )?;
+    eprintln!(
+        "[wasi_jpc_doom_gui] wall={:.2}s exit={} host_compiled={} host_released={} host_compile_ms={:.1}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        started.elapsed().as_secs_f64(),
+        out.exit_code,
+        out.host_compiled,
+        out.host_released,
+        out.host_compile_ms,
+        out.stdout,
+        out.stderr,
+    );
+    assert_eq!(out.exit_code, 0, "WASI P3 GUI DOOM benchmark failed");
+    let summary = out
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("WASI_GUI_DOOM_SUMMARY:"))
+        .ok_or_else(|| InternalError(format!("missing summary line:\n{}", out.stdout)))?;
+    let avg_mhz = summary
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("avgMhz="))
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let true_fps = summary
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("trueFps="))
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    assert!(
+        avg_mhz > 50.0,
+        "expected WASI P3 GUI DOOM > 50.0 MHz, got {avg_mhz:.2} MHz ({summary})"
+    );
+    assert!(
+        true_fps >= 35.0,
+        "expected WASI P3 GUI DOOM >= 35.0 fps, got {true_fps:.2} fps ({summary})"
     );
     Ok(())
 }

@@ -1340,6 +1340,28 @@ async fn deopt_frame_reconstruction_and_direct_osr_entry() -> crate::Result<()> 
                 attributes: vec![],
             }],
         },
+        // static String callToString(Object o) { return o.toString(); } (virtual, non-inlined CallIc)
+        {
+            let obj_to_str =
+                pool.add_method_ref(super_class, "toString", "()Ljava/lang/String;")?;
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: pool.add_utf8("callToString")?,
+                descriptor_index: pool.add_utf8("(Ljava/lang/Object;)Ljava/lang/String;")?,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokevirtual(obj_to_str),
+                        Instruction::Areturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            }
+        },
     ];
     let class = Class::from(
         None,
@@ -1361,6 +1383,8 @@ async fn deopt_frame_reconstruction_and_direct_osr_entry() -> crate::Result<()> 
     let inner = class.try_get_method("inner", "(I)I")?;
     let outer = class.try_get_method("outer", "(II)I")?;
     let loop_sum = class.try_get_method("loopSum", "(I)I")?;
+    let call_to_str =
+        class.try_get_method("callToString", "(Ljava/lang/Object;)Ljava/lang/String;")?;
 
     // 1. Nested 2-frame Register-VM deoptimization: `outer` suspended at `bci=2` (with `a=10`
     //    on its operand stack waiting for `inner`'s return!) + `inner` suspended mid-body at
@@ -1409,6 +1433,71 @@ async fn deopt_frame_reconstruction_and_direct_osr_entry() -> crate::Result<()> 
     )
     .await?;
     assert_eq!(osr_res, Some(Value::Int(4950)));
+
+    // 3. `invalidate_cha_dependents` also invalidates target addresses cached in `osr_cache`,
+    //    and `on_classes_unloaded` cleans `observed_mega_hits`, `loop_caller_methods`,
+    //    `rebundled_caller_pairs`, and `stabilized_mega_callees`.
+    let inner_fn = compiler
+        .compile_fast(&vm, &thread, &class, &inner)
+        .await
+        .expect("inner compiled");
+    let call_fn = compiler
+        .compile_fast(&vm, &thread, &class, &call_to_str)
+        .await
+        .expect("callToString compiled");
+    let inner_addr = inner_fn.entry_point_addr();
+    let inner_key = cache_key(&inner);
+    let loop_key = cache_key(&loop_sum);
+    let call_table = call_fn.ic_table();
+    let call_epoch = call_table.call_epoch();
+    let call0 = call_table.calls.first().expect("call slot 0");
+    assert!(call_table.try_populate_call(
+        call0,
+        call_epoch,
+        ristretto_jit::fast::CallIcTarget::DirectFast {
+            fn_ptr: inner_addr,
+            owner: inner_fn.clone(),
+        },
+    ));
+    compiler.osr_cache.insert(
+        (loop_key, 4, Vec::new()),
+        FastCacheEntry {
+            declaring_class_ptr: Arc::as_ptr(&class) as usize,
+            inlined_class_ptrs: Vec::new(),
+            function: Some(call_fn.clone()),
+            compiled_recv_gen: 0,
+        },
+    );
+    compiler.invalidate_cha_dependents(&[inner_key]);
+    assert_eq!(
+        call0.state_value(),
+        ristretto_jit::fast::CallIc::UNRESOLVED,
+        "invalidate_cha_dependents must invalidate CallIc entries inside osr_cache"
+    );
+
+    compiler
+        .observed_mega_hits
+        .insert((inner_key, 0), ahash::AHashMap::from([(777u32, 10u64)]));
+    compiler.loop_caller_methods.insert(
+        loop_key,
+        (Arc::downgrade(&class), Arc::downgrade(&loop_sum)),
+    );
+    compiler
+        .rebundled_caller_pairs
+        .insert((loop_key, inner_key));
+    compiler.stabilized_mega_callees.insert(inner_key);
+    compiler.on_classes_unloaded(
+        &ahash::AHashSet::from([Arc::as_ptr(&class) as usize]),
+        &ahash::AHashSet::from([777u32]),
+    );
+    assert!(!compiler.observed_mega_hits.contains_key(&(inner_key, 0)));
+    assert!(!compiler.loop_caller_methods.contains_key(&loop_key));
+    assert!(
+        !compiler
+            .rebundled_caller_pairs
+            .contains(&(loop_key, inner_key))
+    );
+    assert!(!compiler.stabilized_mega_callees.contains(&inner_key));
 
     Ok(())
 }

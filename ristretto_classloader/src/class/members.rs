@@ -500,10 +500,14 @@ impl Class {
             self.mirror_header.store(new_header, Ordering::Release);
             std::mem::replace(&mut *object_guard, new_entry)
         };
+        let old_collector = old.as_ref().and_then(|entry| match entry.to_value() {
+            Some(Value::Object(Some(obj))) => obj.collector().upgrade(),
+            _ => None,
+        });
         if let Some(old) = old {
             old.fire_overwrite_barrier();
         }
-        if let Some(gc) = collector {
+        if let Some(gc) = collector.or(old_collector) {
             self.sync_type_table_mirrors(&gc);
         }
         Ok(())

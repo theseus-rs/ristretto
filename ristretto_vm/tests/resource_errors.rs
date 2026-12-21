@@ -721,8 +721,20 @@ fn oom_stack_trace_reflection_and_string_do_not_panic() -> Result<()> {
             gc.collect_full_async().await?;
 
             let overhead = Gc::allocation_size(&LiveBytes(Vec::new()))?;
-            let remaining = limit.saturating_sub(gc.managed_bytes()).saturating_sub(overhead);
-            let ballast = Gc::try_new_async(&gc, LiveBytes(vec![1u8; remaining])).await?;
+            let mut attempts = 0usize;
+            let ballast = loop {
+                attempts += 1;
+                tokio::task::yield_now().await;
+                gc.collect_full_async().await?;
+                let remaining = limit
+                    .saturating_sub(gc.managed_bytes())
+                    .saturating_sub(overhead);
+                let candidate = Gc::try_new_async(&gc, LiveBytes(vec![1u8; remaining])).await?;
+                gc.collect_full_async().await?;
+                if gc.managed_bytes() == limit || attempts >= 16 {
+                    break candidate;
+                }
+            };
 
             let trace_result = thread
                 .try_invoke(

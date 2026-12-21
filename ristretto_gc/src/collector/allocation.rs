@@ -9,8 +9,9 @@ use crate::gc::Gc;
 use crate::handles::GlobalRootSlot;
 use crate::handshake::MutatorSlot;
 use crate::header::{
-    FlatObjectKind, HAS_DROP_BIT, HASH_BIT, HEADER_SIZE, HeapRef, ID_HASH_SHIFT, IS_REFERENCE_BIT,
-    OLD_BIT, ObjectHeader, RUST_KIND_BIT, align_granule, rust_type_id,
+    FlatObjectKind, HAS_DROP_BIT, HASH_BIT, HEADER_SIZE, HeapRef, ID_HASH_SHIFT,
+    ID_HASH_VALUE_MASK, IS_REFERENCE_BIT, OLD_BIT, ObjectHeader, RUST_KIND_BIT, align_granule,
+    rust_type_id,
 };
 use crate::identity::ObjectId;
 use crate::root_guard::GcRootGuard;
@@ -145,6 +146,231 @@ impl GarbageCollector {
         alloc
     }
 
+    /// Copies `aligned_payload_len` bytes of an `Instance` payload from `src_bytes` to `dst_bytes`,
+    /// preserving pointer provenance via `AtomicPtr` for reference fields and using atomic word
+    /// loads/stores for non-reference fields.
+    ///
+    /// # Safety
+    /// Both `src_bytes` and `dst_bytes` must point to 8-byte-aligned payloads of live instances
+    /// described by `desc`, with at least `aligned_payload_len` bytes (a multiple of 8).
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn copy_instance_payload_atomic(
+        src_bytes: *const u8,
+        dst_bytes: *mut u8,
+        desc: &crate::header::TypeDescriptor,
+        aligned_payload_len: usize,
+    ) {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
+        let ref_size = size_of::<*mut ObjectHeader>();
+        let is_ref_slot = |abs_off: usize| -> bool {
+            desc.ref_offsets.iter().any(|&ro| {
+                let r = ro as usize;
+                abs_off < r + ref_size && r < abs_off + ref_size
+            })
+        };
+        let mut rel = 0usize;
+        while rel + 8 <= aligned_payload_len {
+            let abs_off = HEADER_SIZE + rel;
+            if is_ref_slot(abs_off) {
+                // SAFETY: reference fields are pointer-aligned inside both live instances.
+                unsafe {
+                    let val = (*src_bytes.add(rel).cast::<AtomicPtr<ObjectHeader>>())
+                        .load(Ordering::Relaxed);
+                    (*dst_bytes.add(rel).cast::<AtomicPtr<ObjectHeader>>())
+                        .store(val, Ordering::Relaxed);
+                }
+            } else {
+                // SAFETY: 8-byte aligned non-reference slice inside both live instances.
+                unsafe {
+                    let val = (*src_bytes.add(rel).cast::<AtomicU64>()).load(Ordering::Relaxed);
+                    (*dst_bytes.add(rel).cast::<AtomicU64>()).store(val, Ordering::Relaxed);
+                }
+            }
+            rel += 8;
+        }
+    }
+
+    /// 32-bit target implementation of [`Self::copy_instance_payload_atomic`] (e.g. `wasm32`),
+    /// where reference slots are 4-byte aligned while `long`/`double` slots are 8-byte aligned.
+    ///
+    /// # Safety
+    /// Both `src_bytes` and `dst_bytes` must point to 8-byte-aligned payloads of live instances
+    /// described by `desc`, with at least `aligned_payload_len` bytes (a multiple of 8).
+    #[cfg(not(target_pointer_width = "64"))]
+    unsafe fn copy_instance_payload_atomic(
+        src_bytes: *const u8,
+        dst_bytes: *mut u8,
+        desc: &crate::header::TypeDescriptor,
+        aligned_payload_len: usize,
+    ) {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+        let ref_size = size_of::<*mut ObjectHeader>();
+        let is_ref_slot = |abs_off: usize| -> bool {
+            desc.ref_offsets.iter().any(|&ro| {
+                let r = ro as usize;
+                abs_off < r + ref_size && r < abs_off + ref_size
+            })
+        };
+        let mut rel = 0usize;
+        while rel + 8 <= aligned_payload_len {
+            let abs0 = HEADER_SIZE + rel;
+            let abs1 = abs0 + 4;
+            let r0 = is_ref_slot(abs0);
+            let r1 = is_ref_slot(abs1);
+            if !r0 && !r1 {
+                // SAFETY: 8-byte aligned non-reference chunk inside both live instances.
+                unsafe {
+                    let val = (*src_bytes.add(rel).cast::<AtomicU64>()).load(Ordering::Relaxed);
+                    (*dst_bytes.add(rel).cast::<AtomicU64>()).store(val, Ordering::Relaxed);
+                }
+            } else {
+                for (sub_rel, is_r) in [(rel, r0), (rel + 4, r1)] {
+                    if is_r {
+                        // SAFETY: 4-byte aligned reference slot on 32-bit targets.
+                        unsafe {
+                            let val = (*src_bytes.add(sub_rel).cast::<AtomicPtr<ObjectHeader>>())
+                                .load(Ordering::Relaxed);
+                            (*dst_bytes.add(sub_rel).cast::<AtomicPtr<ObjectHeader>>())
+                                .store(val, Ordering::Relaxed);
+                        }
+                    } else {
+                        // SAFETY: 4-byte aligned non-reference slot on 32-bit targets.
+                        unsafe {
+                            let val = (*src_bytes.add(sub_rel).cast::<AtomicU32>())
+                                .load(Ordering::Relaxed);
+                            (*dst_bytes.add(sub_rel).cast::<AtomicU32>())
+                                .store(val, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            rel += 8;
+        }
+    }
+
+    /// Copies `payload_len` bytes from `src` to `dst` using strictly atomic loads/stores that
+    /// preserve pointer provenance (for Miri strict provenance) and avoid Rust/LLVM data-race UB
+    /// against concurrent mutator field writes and concurrent GC marker reads on `dst`.
+    ///
+    /// # Safety
+    /// Both `src` and `dst` must point to live, rooted, 16-byte-aligned flat objects whose
+    /// descriptor is `desc` with granule-aligned `aligned_payload_len` (a multiple of 8 bytes).
+    unsafe fn copy_flat_payload_atomic(
+        src: *const ObjectHeader,
+        dst: *mut ObjectHeader,
+        desc: &crate::header::TypeDescriptor,
+        aux: u32,
+        aligned_payload_len: usize,
+    ) {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
+        if aligned_payload_len == 0 {
+            return;
+        }
+        let src_bytes = ObjectHeader::payload_ptr(src.cast_mut());
+        let dst_bytes = ObjectHeader::payload_ptr(dst);
+
+        match desc.kind {
+            FlatObjectKind::ReferenceArray => {
+                let len = aux as usize;
+                let src_ptrs = src_bytes.cast::<AtomicPtr<ObjectHeader>>();
+                let dst_ptrs = dst_bytes.cast::<AtomicPtr<ObjectHeader>>();
+                for i in 0..len {
+                    // SAFETY: `i < aux` lies within both `ReferenceArray` payloads.
+                    unsafe {
+                        let val = (*src_ptrs.add(i)).load(Ordering::Relaxed);
+                        (*dst_ptrs.add(i)).store(val, Ordering::Relaxed);
+                    }
+                }
+            }
+            FlatObjectKind::PrimitiveArray { .. } => {
+                let words = aligned_payload_len / 8;
+                let src_words = src_bytes.cast::<AtomicU64>();
+                let dst_words = dst_bytes.cast::<AtomicU64>();
+                for i in 0..words {
+                    // SAFETY: `aligned_payload_len` is granule-aligned (multiple of 16 bytes) and
+                    // lies within both `src` and `dst` allocations.
+                    unsafe {
+                        let val = (*src_words.add(i)).load(Ordering::Relaxed);
+                        (*dst_words.add(i)).store(val, Ordering::Relaxed);
+                    }
+                }
+            }
+            FlatObjectKind::Instance => {
+                // SAFETY: caller guarantees `src` and `dst` are live instances matching `desc`
+                // with at least `aligned_payload_len` granule-aligned payload bytes.
+                unsafe {
+                    Self::copy_instance_payload_atomic(
+                        src_bytes,
+                        dst_bytes,
+                        desc,
+                        aligned_payload_len,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Synchronously clones a flat JVM object or array directly into Immix storage without blocking
+    /// recovery, preserving exact payload contents while issuing a fresh unlocked header.
+    ///
+    /// Returns [`Error::OutOfMemory`] when the non-blocking fast path cannot reserve bytes or a
+    /// TLAB/arena block (or for `java.lang.ref.Reference` subclasses) so the caller can fall back
+    /// to [`Self::alloc_flat_clone_rooted_async`].
+    ///
+    /// # Errors
+    /// Returns [`Error::OutOfMemory`] if non-blocking allocation cannot be satisfied immediately.
+    ///
+    /// # Safety
+    /// `src` must point to a valid, rooted flat JVM `ObjectHeader` belonging to this collector.
+    pub unsafe fn alloc_flat_clone_try_fast(
+        &self,
+        src: HeapRef,
+    ) -> Result<(*mut ObjectHeader, GlobalRootSlot)> {
+        // SAFETY: caller guarantees `src` is a live rooted flat JVM header.
+        let (type_id, aux, desc, total_size, has_refs) = unsafe {
+            let hdr = &*src.0;
+            if hdr.is_reference_object() {
+                return Err(Error::OutOfMemory);
+            }
+            let Some(desc) = self.types.get(hdr.type_id) else {
+                return Err(Error::OutOfMemory);
+            };
+            let total = desc.total_alloc_size(hdr.aux);
+            let refs = match desc.kind {
+                FlatObjectKind::Instance => !desc.ref_offsets.is_empty(),
+                FlatObjectKind::ReferenceArray => hdr.aux > 0,
+                FlatObjectKind::PrimitiveArray { .. } => false,
+            };
+            (hdr.type_id, hdr.aux, desc, total, refs)
+        };
+        let (dst, slot) = self.alloc_flat_raw(total_size, type_id, aux, 0, false, true)?;
+        let aligned_total = align_granule(total_size.max(HEADER_SIZE));
+        let aligned_payload_len = aligned_total.saturating_sub(HEADER_SIZE);
+        if aligned_payload_len > 0 {
+            // SAFETY: both `src` and `dst` are rooted live flat allocations of `aligned_total` bytes.
+            unsafe {
+                Self::copy_flat_payload_atomic(src.0, dst, desc, aux, aligned_payload_len);
+            }
+        }
+        if has_refs && aligned_payload_len > 0 {
+            // SAFETY: `dst` is a rooted live flat allocation of `aligned_total` bytes.
+            unsafe {
+                self.arena
+                    .mark_card_range_for_addr(dst, HEADER_SIZE, aligned_total);
+            }
+        }
+        if has_refs {
+            self.enqueue_trace_children_if_active(dst);
+        }
+        Ok((dst, slot))
+    }
+
     /// Asynchronously clones a flat JVM object or array directly into Immix storage,
     /// preserving exact payload contents while issuing a fresh unlocked header.
     ///
@@ -158,7 +384,7 @@ impl GarbageCollector {
         src: HeapRef,
     ) -> Result<(*mut ObjectHeader, GlobalRootSlot)> {
         // SAFETY: caller guarantees `src` is a live rooted flat JVM header.
-        let (type_id, aux, is_ref, total_size, has_refs) = unsafe {
+        let (type_id, aux, is_ref, desc, total_size, has_refs) = unsafe {
             let hdr = &*src.0;
             let Some(desc) = self.types.get(hdr.type_id) else {
                 return Err(Error::OutOfMemory);
@@ -169,28 +395,32 @@ impl GarbageCollector {
                 FlatObjectKind::ReferenceArray => hdr.aux > 0,
                 FlatObjectKind::PrimitiveArray { .. } => false,
             };
-            (hdr.type_id, hdr.aux, hdr.is_reference_object(), total, refs)
+            (
+                hdr.type_id,
+                hdr.aux,
+                hdr.is_reference_object(),
+                desc,
+                total,
+                refs,
+            )
         };
         let extra_flags = if is_ref { IS_REFERENCE_BIT } else { 0 };
         let (dst, slot) = self
             .alloc_flat_zeroed_rooted_async(total_size, type_id, aux, extra_flags)
             .await?;
-        let payload_len = total_size.saturating_sub(HEADER_SIZE);
-        if payload_len > 0 {
-            // SAFETY: both `src` and `dst` are rooted live flat allocations of `total_size` bytes.
+        let aligned_total = align_granule(total_size.max(HEADER_SIZE));
+        let aligned_payload_len = aligned_total.saturating_sub(HEADER_SIZE);
+        if aligned_payload_len > 0 {
+            // SAFETY: both `src` and `dst` are rooted live flat allocations of `aligned_total` bytes.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    ObjectHeader::payload_ptr(src.0),
-                    ObjectHeader::payload_ptr(dst),
-                    payload_len,
-                );
+                Self::copy_flat_payload_atomic(src.0, dst, desc, aux, aligned_payload_len);
             }
         }
-        if has_refs && payload_len > 0 {
-            // SAFETY: `dst` is a rooted live flat allocation of `total_size` bytes.
+        if has_refs && aligned_payload_len > 0 {
+            // SAFETY: `dst` is a rooted live flat allocation of `aligned_total` bytes.
             unsafe {
                 self.arena
-                    .mark_card_range_for_addr(dst, HEADER_SIZE, total_size);
+                    .mark_card_range_for_addr(dst, HEADER_SIZE, aligned_total);
             }
         }
         if has_refs {
@@ -526,10 +756,12 @@ impl GarbageCollector {
         let drop_flag = if needs_drop { HAS_DROP_BIT } else { 0 };
         let aux = u32::try_from(charged).unwrap_or(0);
 
-        // Assign a unique 48-bit ObjectId eagerly on Rust Gc<T> allocations (1 thread-local add)
+        // Assign a unique 36-bit ObjectId eagerly on Rust Gc<T> allocations (1 thread-local add)
         // so stale-edge checks and post-reclamation `Gc::identity()` never dereference dead memory.
+        // Mask with `ID_HASH_VALUE_MASK` BEFORE the zero-sentinel check so multiples of `2^36`
+        // never store `0` into `mark_word` with `HASH_BIT` set.
         let raw_id =
-            ObjectId::allocate().map_or(1, |id| id.to_i64().cast_unsigned()) & ((1u64 << 48) - 1);
+            ObjectId::allocate().map_or(1, |id| id.to_i64().cast_unsigned()) & ID_HASH_VALUE_MASK;
         let raw_id = if raw_id == 0 { 1 } else { raw_id };
         let base_flags = RUST_KIND_BIT | drop_flag | HASH_BIT | (raw_id << ID_HASH_SHIFT);
 
@@ -927,9 +1159,9 @@ impl GarbageCollector {
         let committed_trigger = effective_cap != usize::MAX
             && effective_cap >= BLOCK_SIZE * 4
             && self.arena.committed_blocks().saturating_mul(BLOCK_SIZE)
-                >= (effective_cap * 50) / 100;
+                >= crate::pacing::mul_percent(effective_cap, 75);
         // Require a minimum allocation debt before re-triggering a proactive occupancy/committed
-        // cycle so steady-state workloads with >50% committed blocks never thrash synchronous GC
+        // cycle so steady-state workloads with >75% committed blocks never thrash synchronous GC
         // on every 64 KiB TLAB refill (hard `max_heap_bytes` safety is enforced in `make_room()`).
         let min_proactive_debt = (debt_trigger / 4).min(effective_cap / 8).max(BLOCK_SIZE);
         if debt >= min_proactive_debt && (live >= occupancy_trigger || committed_trigger) {

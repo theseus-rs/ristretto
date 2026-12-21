@@ -82,6 +82,12 @@ pub trait Thread: Send + Sync {
     /// Set the name of the thread.
     fn set_name<'a>(&'a self, name: &'a str) -> crate::BoxFuture<'a, ()>;
 
+    /// Zero-refcount fast path returning the currently mounted logical `java.lang.Thread` object
+    /// (`Thread.currentThread()`) when already initialized.
+    fn java_object_fast_return(&self) -> Option<ristretto_classloader::BorrowedReturn> {
+        None
+    }
+
     /// Get the Java object associated with the currently mounted logical thread
     /// (`Thread.currentThread()`).
     fn java_object(&self) -> crate::BoxFuture<'_, Value>;
@@ -89,11 +95,23 @@ pub trait Thread: Send + Sync {
     /// Set the carrier Java thread object associated with this platform thread.
     fn set_java_object(&self, value: Value) -> crate::BoxFuture<'_, ()>;
 
+    /// Zero-refcount fast path returning the platform carrier `java.lang.Thread` object
+    /// (`Thread.currentCarrierThread()`) when already initialized.
+    fn carrier_object_fast_return(&self) -> Option<ristretto_classloader::BorrowedReturn> {
+        None
+    }
+
     /// Get the underlying platform carrier Java thread object (`Thread.currentCarrierThread()`).
     fn carrier_object(&self) -> crate::BoxFuture<'_, Value>;
 
     /// Set the currently mounted logical Java thread (`Thread.setCurrentThread(Thread)`).
     fn set_current_thread(&self, value: Value) -> crate::BoxFuture<'_, ()>;
+
+    /// Zero-refcount fast path returning the carrier thread's `ScopedValue` cache array
+    /// (`Thread.scopedValueCache()`) when uncontended.
+    fn scoped_value_cache_fast_return(&self) -> Option<ristretto_classloader::BorrowedReturn> {
+        None
+    }
 
     /// Get the carrier thread's `ScopedValue` cache array (`Thread.scopedValueCache()`).
     fn scoped_value_cache(&self) -> crate::BoxFuture<'_, Value>;
@@ -534,6 +552,10 @@ impl<T: Thread> Thread for Arc<T> {
         (**self).set_name(name)
     }
 
+    fn java_object_fast_return(&self) -> Option<ristretto_classloader::BorrowedReturn> {
+        (**self).java_object_fast_return()
+    }
+
     fn java_object(&self) -> crate::BoxFuture<'_, Value> {
         (**self).java_object()
     }
@@ -542,12 +564,20 @@ impl<T: Thread> Thread for Arc<T> {
         (**self).set_java_object(value)
     }
 
+    fn carrier_object_fast_return(&self) -> Option<ristretto_classloader::BorrowedReturn> {
+        (**self).carrier_object_fast_return()
+    }
+
     fn carrier_object(&self) -> crate::BoxFuture<'_, Value> {
         (**self).carrier_object()
     }
 
     fn set_current_thread(&self, value: Value) -> crate::BoxFuture<'_, ()> {
         (**self).set_current_thread(value)
+    }
+
+    fn scoped_value_cache_fast_return(&self) -> Option<ristretto_classloader::BorrowedReturn> {
+        (**self).scoped_value_cache_fast_return()
     }
 
     fn scoped_value_cache(&self) -> crate::BoxFuture<'_, Value> {

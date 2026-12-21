@@ -18,7 +18,7 @@ use ristretto_types::{
 use ristretto_vm::{ConfigurationBuilder, VM};
 use serde::Deserialize;
 #[cfg(any(test, target_family = "wasm"))]
-use serde_json::json;
+use serde::Serialize;
 use std::cell::RefCell;
 use std::future::Future;
 use std::io::{self, Write};
@@ -192,6 +192,10 @@ pub(crate) fn start_gui(request_json: &str) -> Result<(), String> {
         req.viewport_width.max(320),
         req.viewport_height.max(240),
     ));
+    #[cfg(any(test, target_family = "wasm"))]
+    backend
+        .virtual_backend()
+        .set_flush_callback(Arc::new(|_| crate::host_turn::wake_driver()));
     let console = Arc::new(SharedConsole::default());
     let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let vm_slot: Arc<Mutex<Option<Weak<VM>>>> = Arc::new(Mutex::new(None));
@@ -223,21 +227,95 @@ pub(crate) fn start_gui(request_json: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(test, target_family = "wasm"))]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON wire payload mirrors independent AWT window state flags"
+)]
+struct PollWindow {
+    id: u64,
+    title: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    visible: bool,
+    decorated: bool,
+    resizable: bool,
+    always_on_top: bool,
+    kind: String,
+    focused: bool,
+    cursor: String,
+    z_index: usize,
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+#[derive(Serialize)]
+struct PollConsole {
+    stream: String,
+    text: String,
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum PollHostRequest {
+    OpenUrl {
+        url: String,
+    },
+    DownloadFile {
+        filename: String,
+        bytes: Vec<u8>,
+    },
+    SetClipboardText {
+        text: String,
+    },
+    Beep,
+    Notify {
+        caption: String,
+        text: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    JsEval {
+        request_id: u64,
+        script: String,
+    },
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON wire payload carries independent session lifecycle and media dirty flags"
+)]
+struct PollSnapshot {
+    running: bool,
+    busy: bool,
+    error: Option<String>,
+    has_frames: bool,
+    has_audio: bool,
+    windows: Vec<PollWindow>,
+    console: Vec<PollConsole>,
+    host_requests: Vec<PollHostRequest>,
+}
+
 /// Cooperatively advances the active GUI session on `runtime` and returns JSON state snapshot.
 #[cfg(any(test, target_family = "wasm"))]
 pub(crate) fn poll_gui(runtime: &tokio::runtime::Runtime) -> String {
     GUI_SESSION.with(|slot| {
         let Ok(mut guard) = slot.try_borrow_mut() else {
-            return json!({ "running": false, "error": "GUI session busy" }).to_string();
+            return r#"{"running":false,"error":"GUI session busy"}"#.to_owned();
         };
         let Some(session) = guard.as_mut() else {
-            return json!({ "running": false, "windows": [], "console": [], "hostRequests": [] })
-                .to_string();
+            return r#"{"running":false,"windows":[],"console":[],"hostRequests":[]}"#.to_owned();
         };
 
         let mut busy = false;
         if let Some(task) = &mut session.task {
-            let turn_budget = std::time::Duration::from_millis(26);
+            let turn_budget = std::time::Duration::from_millis(45);
             let backend = &session.backend;
             let (poll, was_idle) = crate::host_turn::drive_for_status_until(
                 runtime,
@@ -253,73 +331,67 @@ pub(crate) fn poll_gui(runtime: &tokio::runtime::Runtime) -> String {
             }
         }
 
-        let windows: Vec<serde_json::Value> = session
+        let windows: Vec<PollWindow> = session
             .backend
             .window_snapshots()
             .into_iter()
-            .map(|w| {
-                json!({
-                    "id": w.id.0,
-                    "title": w.title,
-                    "x": w.x,
-                    "y": w.y,
-                    "width": w.width,
-                    "height": w.height,
-                    "visible": w.visible,
-                    "decorated": w.decorated,
-                    "resizable": w.resizable,
-                    "alwaysOnTop": w.always_on_top,
-                    "kind": format!("{:?}", w.kind),
-                    "focused": w.focused,
-                    "cursor": format!("{:?}", w.cursor),
-                    "zIndex": w.z_index,
-                })
+            .map(|w| PollWindow {
+                id: w.id.0,
+                title: w.title,
+                x: w.x,
+                y: w.y,
+                width: w.width,
+                height: w.height,
+                visible: w.visible,
+                decorated: w.decorated,
+                resizable: w.resizable,
+                always_on_top: w.always_on_top,
+                kind: format!("{:?}", w.kind),
+                focused: w.focused,
+                cursor: format!("{:?}", w.cursor),
+                z_index: w.z_index,
             })
             .collect();
 
-        let console: Vec<serde_json::Value> = session
+        let console: Vec<PollConsole> = session
             .console
             .drain()
             .into_iter()
-            .map(|(stream, text)| json!({ "stream": stream, "text": text }))
+            .map(|(stream, text)| PollConsole { stream, text })
             .collect();
 
-        let host_requests: Vec<serde_json::Value> = session
+        let host_requests: Vec<PollHostRequest> = session
             .backend
             .take_host_requests()
             .into_iter()
             .map(|r| match r {
-                HostRequest::OpenUrl { url } => json!({ "type": "OpenUrl", "url": url }),
+                HostRequest::OpenUrl { url } => PollHostRequest::OpenUrl { url },
                 HostRequest::DownloadFile { filename, bytes } => {
-                    json!({ "type": "DownloadFile", "filename": filename, "bytes": bytes })
+                    PollHostRequest::DownloadFile { filename, bytes }
                 }
                 HostRequest::SetClipboardText { text } => {
-                    json!({ "type": "SetClipboardText", "text": text })
+                    PollHostRequest::SetClipboardText { text }
                 }
-                HostRequest::Beep => json!({ "type": "Beep" }),
-                HostRequest::Notify { caption, text } => {
-                    json!({ "type": "Notify", "caption": caption, "text": text })
-                }
+                HostRequest::Beep => PollHostRequest::Beep,
+                HostRequest::Notify { caption, text } => PollHostRequest::Notify { caption, text },
                 HostRequest::JsEval { request_id, script } => {
-                    json!({ "type": "JsEval", "requestId": request_id, "script": script })
+                    PollHostRequest::JsEval { request_id, script }
                 }
             })
             .collect();
 
-        let has_frames = session.backend.has_dirty_frames();
-        let has_audio = session.backend.has_pending_audio();
-
-        json!({
-            "running": !session.finished,
-            "busy": busy,
-            "error": session.error.lock().ok().and_then(|g| g.clone()),
-            "hasFrames": has_frames,
-            "hasAudio": has_audio,
-            "windows": windows,
-            "console": console,
-            "hostRequests": host_requests,
-        })
-        .to_string()
+        let snapshot = PollSnapshot {
+            running: !session.finished,
+            busy,
+            error: session.error.lock().ok().and_then(|g| g.clone()),
+            has_frames: session.backend.has_dirty_frames(),
+            has_audio: session.backend.has_pending_audio(),
+            windows,
+            console,
+            host_requests,
+        };
+        serde_json::to_string(&snapshot)
+            .unwrap_or_else(|_| r#"{"running":false,"error":"serialize failed"}"#.to_owned())
     })
 }
 
@@ -760,6 +832,7 @@ async fn run_gui_session_with_paths(
             #[cfg(target_family = "wasm")]
             {
                 builder = builder
+                    .max_heap_size(512 * 1024 * 1024)
                     .add_system_property("os.name", "Linux")
                     .wasm_jit_host(crate::component::wasm_jit_host());
             }

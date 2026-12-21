@@ -324,4 +324,297 @@ mod tests {
             "expected JPC GUI to render DOOM VGA frame (> 50000 bright pixels), got vga_non_black={best_vga_non_black}, total_painted={best_total_painted}"
         );
     }
+
+    fn hash_vga_region(width: u32, height: u32, pixels: &[u32]) -> u32 {
+        let w = width as usize;
+        let h = height as usize;
+        let start = 48.min(h).saturating_mul(w);
+        let Some(vga) = pixels.get(start..) else {
+            return 0;
+        };
+        if vga.is_empty() {
+            return 0;
+        }
+        let step = (vga.len() / 512).max(1);
+        let mut hash = 2_166_136_261u32;
+        for &px in vga.iter().step_by(step) {
+            hash = (hash ^ (px & 0x00FF_FFFF)).wrapping_mul(16_777_619);
+        }
+        hash
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires network access"]
+    #[expect(
+        clippy::panic_in_result_fn,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines,
+        reason = "benchmark integration test logs per-second FPS and MHz telemetry"
+    )]
+    async fn jpc_gui_doom_sustains_35fps() -> ristretto_vm::Result<()> {
+        use ristretto_types::VM as _;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let backend = Arc::new(VirtualDisplayBackend::new(1024, 768));
+        let audio = Arc::new(CapturingAudioBridge::default());
+        backend.set_audio_bridge(audio);
+
+        let recording = Arc::new(AtomicBool::new(false));
+        let frame_events: Arc<Mutex<Vec<(Instant, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let backend_cb = Arc::clone(&backend);
+            let recording_cb = Arc::clone(&recording);
+            let events_cb = Arc::clone(&frame_events);
+            backend.set_flush_callback(Arc::new(move |win| {
+                if !recording_cb.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(wid) = win else {
+                    return;
+                };
+                let mut hash = 0u32;
+                let mut ok = false;
+                backend_cb.with_surface(wid, &mut |pixels, w, h| {
+                    if w >= 300 && h >= 200 {
+                        hash = hash_vga_region(w, h, pixels);
+                        ok = true;
+                    }
+                });
+                if ok && let Ok(mut guard) = events_cb.lock() {
+                    guard.push((Instant::now(), hash));
+                }
+            }));
+        }
+
+        let args: Vec<String> = Vec::new();
+        let vm = start_jpc(Some(backend.clone()), &args).await?;
+
+        let mut rendered_wid = None;
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for wid in backend.window_list() {
+                if !backend.is_window_visible(wid) {
+                    continue;
+                }
+                let Some((w, h, pixels)) = backend.snapshot_window(wid) else {
+                    continue;
+                };
+                let metrics = analyze_jpc_frame(w, h, &pixels);
+                if metrics.toolbar_dark > 2000
+                    && metrics.vga_doom_pixels > 50_000
+                    && metrics.distinct_colors >= 16
+                {
+                    rendered_wid = Some(wid);
+                    break;
+                }
+            }
+            if rendered_wid.is_some() {
+                break;
+            }
+        }
+        let Some(wid) = rendered_wid else {
+            let _ = vm.shutdown(0).await;
+            panic!("DOOM did not reach VGA graphics mode");
+        };
+
+        // Enter E1M1 gameplay (same 4x Enter sequence as browser benchmark).
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        for step in 0..4i64 {
+            backend.push_event(ristretto_types::DisplayEvent::KeyPressed {
+                window: wid,
+                key_code: 0x0A,
+                key_location: 1,
+                key_char: Some('\n'),
+                raw_code: 0,
+                modifiers: ristretto_types::Modifiers::empty(),
+                timestamp_ms: step * 10 + 1,
+            });
+            backend.push_event(ristretto_types::DisplayEvent::KeyReleased {
+                window: wid,
+                key_code: 0x0A,
+                key_location: 1,
+                key_char: Some('\n'),
+                raw_code: 0,
+                modifiers: ristretto_types::Modifiers::empty(),
+                timestamp_ms: step * 10 + 2,
+            });
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        // Warm up steady state.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        // Hold Right Arrow so every single DOOM tic produces a distinct rotated frame, and let
+        // the key press reach DOS/DOOM before starting pixel-hash frame recording.
+        backend.push_event(ristretto_types::DisplayEvent::KeyPressed {
+            window: wid,
+            key_code: 0x27, // VK_RIGHT
+            key_location: 1,
+            key_char: None,
+            raw_code: 0,
+            modifiers: ristretto_types::Modifiers::empty(),
+            timestamp_ms: 100,
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        recording.store(true, Ordering::Relaxed);
+        let measure_start = Instant::now();
+        let mut prev_idx = 0usize;
+        let mut last_hash = 0u32;
+        let mut has_last_hash = false;
+        let mut total_flushes = 0usize;
+        let mut total_distinct = 0usize;
+        let mut total_over40 = 0usize;
+        let mut min_sec_distinct = usize::MAX;
+        let mut mhz_samples = Vec::new();
+        let mut distinct_times_s = Vec::with_capacity(400);
+        let mut first_distinct_t: Option<Instant> = None;
+        let mut last_distinct_t: Option<Instant> = None;
+        let mut prev_distinct_t: Option<Instant> = None;
+        let mut prev_compiled = vm.metrics().total_compiles.load(Ordering::Relaxed);
+        let mut prev_jit_ms = vm.metrics().total_compile_time_ms();
+        let _ = vm.garbage_collector().drain_completed_cycles();
+
+        for sec in 1..=10u64 {
+            let target = measure_start + Duration::from_secs(sec);
+            let now = Instant::now();
+            if target > now {
+                tokio::time::sleep(target - now).await;
+            }
+            let title = backend
+                .all_window_snapshots()
+                .into_iter()
+                .find(|w| w.id == wid)
+                .map_or_default(|w| w.title);
+            if let Some(mhz_str) = title
+                .rsplit("— ")
+                .next()
+                .and_then(|s| s.strip_suffix(" MHz"))
+                && let Ok(mhz) = mhz_str.trim().parse::<f64>()
+            {
+                mhz_samples.push(mhz);
+            }
+            let slice: Vec<(Instant, u32)> = {
+                let guard = frame_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let out = guard.get(prev_idx..).unwrap_or_default().to_vec();
+                prev_idx = guard.len();
+                out
+            };
+            let mut distinct = 0usize;
+            let mut dts_ms = Vec::new();
+            for (t, h) in &slice {
+                if !has_last_hash || *h != last_hash {
+                    distinct += 1;
+                    last_hash = *h;
+                    has_last_hash = true;
+                    if first_distinct_t.is_none() {
+                        first_distinct_t = Some(*t);
+                    }
+                    last_distinct_t = Some(*t);
+                    distinct_times_s.push(t.saturating_duration_since(measure_start).as_secs_f64());
+                    if let Some(prev_t) = prev_distinct_t {
+                        let dt = t.saturating_duration_since(prev_t).as_secs_f64() * 1000.0;
+                        if dt > 40.0 {
+                            eprintln!(
+                                "[native_gui_doom] STALL at t={:.3}s: dt={dt:.2}ms",
+                                t.saturating_duration_since(measure_start).as_secs_f64()
+                            );
+                        }
+                        dts_ms.push(dt);
+                    }
+                    prev_distinct_t = Some(*t);
+                }
+            }
+            dts_ms.sort_by(f64::total_cmp);
+            let med_dt = dts_ms.get(dts_ms.len() / 2).copied().unwrap_or(0.0);
+            let max_dt = dts_ms.last().copied().unwrap_or(0.0);
+            let over40 = dts_ms.iter().filter(|&&d| d > 40.0).count();
+            total_flushes += slice.len();
+            total_distinct += distinct;
+            total_over40 += over40;
+            min_sec_distinct = min_sec_distinct.min(distinct);
+            let cur_compiled = vm.metrics().total_compiles.load(Ordering::Relaxed);
+            let delta_compiled = cur_compiled.saturating_sub(prev_compiled);
+            prev_compiled = cur_compiled;
+            let cur_jit_ms = vm.metrics().total_compile_time_ms();
+            let delta_jit_ms = cur_jit_ms.saturating_sub(prev_jit_ms);
+            prev_jit_ms = cur_jit_ms;
+            let gc_cycles = vm.garbage_collector().drain_completed_cycles();
+            eprintln!(
+                "[native_gui_doom] sec {sec}: title=\"{title}\" flushes={}/s distinct={distinct}/s dt(med={med_dt:.1}ms max={max_dt:.1}ms >40ms={over40}) comp=+{delta_compiled} jit_ms=+{delta_jit_ms} gc=+{}",
+                slice.len(),
+                gc_cycles.len(),
+            );
+        }
+        let elapsed_s = measure_start.elapsed().as_secs_f64();
+        recording.store(false, Ordering::Relaxed);
+        backend.push_event(ristretto_types::DisplayEvent::KeyReleased {
+            window: wid,
+            key_code: 0x27,
+            key_location: 1,
+            key_char: None,
+            raw_code: 0,
+            modifiers: ristretto_types::Modifiers::empty(),
+            timestamp_ms: 200,
+        });
+        backend.push_event(ristretto_types::DisplayEvent::WindowCloseRequested { window: wid });
+        let _ =
+            tokio::time::timeout(Duration::from_secs(10), vm.wait_for_non_daemon_threads()).await;
+        let _ = vm.shutdown(0).await;
+
+        let span_s = match (first_distinct_t, last_distinct_t) {
+            (Some(a), Some(b)) => b.saturating_duration_since(a).as_secs_f64(),
+            _ => 0.0,
+        };
+        let true_fps = if span_s > 0.0 && total_distinct >= 2 {
+            (total_distinct - 1) as f64 / span_s
+        } else {
+            0.0
+        };
+        let ols_fps = if distinct_times_s.len() >= 2 {
+            let n = distinct_times_s.len() as f64;
+            let mean_i = (n - 1.0) * 0.5;
+            let mean_t = distinct_times_s.iter().sum::<f64>() / n;
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for (idx, &t_s) in distinct_times_s.iter().enumerate() {
+                let di = idx as f64 - mean_i;
+                num = di.mul_add(t_s - mean_t, num);
+                den = di.mul_add(di, den);
+            }
+            if num > 0.0 { den / num } else { 0.0 }
+        } else {
+            0.0
+        };
+        let avg_fps = total_distinct as f64 / elapsed_s;
+        let avg_mhz = if mhz_samples.is_empty() {
+            0.0
+        } else {
+            mhz_samples.iter().sum::<f64>() / mhz_samples.len() as f64
+        };
+        let first_ms = first_distinct_t.map_or(0.0, |t| {
+            t.saturating_duration_since(measure_start).as_secs_f64() * 1000.0
+        });
+        let last_ms = last_distinct_t.map_or(0.0, |t| {
+            t.saturating_duration_since(measure_start).as_secs_f64() * 1000.0
+        });
+        eprintln!(
+            "[native_gui_doom] SUMMARY: elapsed={elapsed_s:.3}s span={span_s:.6}s (first={first_ms:.1}ms last={last_ms:.1}ms) avgMhz={avg_mhz:.2} MHz totalFlushes={total_flushes} totalDistinct={total_distinct} avgDistinct={avg_fps:.2} fps olsFps={ols_fps:.4} fps trueFps={true_fps:.4} fps minSec={min_sec_distinct} fps over40={total_over40}",
+        );
+        assert!(
+            avg_mhz > 60.0,
+            "expected native GUI DOOM > 60.0 MHz, got {avg_mhz:.2} MHz"
+        );
+        // DOOM's PIT runs at 1_193_182 / 34_090 = 35.0009 Hz; over an unanchored 10.000 s window
+        // on a 12.000 ms VGA polling grid, zero-drop 35.00 fps produces either 349 or 350 distinct
+        // frames depending on initial phase alignment within the first 28.57 ms frame interval.
+        let true_fps_rounded = (true_fps * 100.0).round() / 100.0;
+        assert!(
+            total_distinct >= 349 && true_fps_rounded >= 35.0 && total_over40 == 0,
+            "expected native GUI DOOM >= 35.00 fps with >=349 distinct frames and 0 stalls, got trueFps={true_fps:.4} (rounded={true_fps_rounded:.2}) olsFps={ols_fps:.4} totalDistinct={total_distinct} minSec={min_sec_distinct} over40={total_over40}"
+        );
+        Ok(())
+    }
 }

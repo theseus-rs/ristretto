@@ -621,20 +621,26 @@ async fn invoke_var_handle_access_mode<T: Thread + 'static>(
         .resolve_member(&**thread, &handle, storage.as_ref(), mismatch.is_some())
         .await?;
     if let Some(site) = mismatch {
-        let convertible = thread
-            .try_invoke(
-                "java/lang/invoke/MethodType",
-                "isConvertibleTo(Ljava/lang/invoke/MethodType;)Z",
-                &[target_type.clone(), site.clone()],
-            )
-            .await?;
-        if !convertible.as_bool()? {
-            return Err(
-                WrongMethodTypeException("Cannot adapt VarHandle access mode type".into()).into(),
-            );
-        }
         let (sources, site_return) = signature(&site)?;
         let (targets, actual_return) = signature(&target_type)?;
+        let discard = get_class_name(&*site_return.as_object_ref()?)? == "void";
+        let trivially_convertible = (discard || same_erasure(&actual_return, &site_return)?)
+            && same_parameter_erasure(&sources, &targets)?;
+        if !trivially_convertible {
+            let convertible = thread
+                .try_invoke(
+                    "java/lang/invoke/MethodType",
+                    "isConvertibleTo(Ljava/lang/invoke/MethodType;)Z",
+                    &[target_type.clone(), site.clone()],
+                )
+                .await?;
+            if !convertible.as_bool()? {
+                return Err(WrongMethodTypeException(
+                    "Cannot adapt VarHandle access mode type".into(),
+                )
+                .into());
+            }
+        }
         // The direct JDK entry checks the receiver, index, and values in the order
         // required by the access mode. An asType adapter casts arguments earlier.
         if let Some(member) = &direct_member
@@ -642,21 +648,17 @@ async fn invoke_var_handle_access_mode<T: Thread + 'static>(
             && !matches!((&storage, mode), (Some(VarHandleStorage::Array), AccessMode::Set))
             && let Some(last) = targets.last()
             && wrapper(&get_class_name(&*last.as_object_ref()?)?).is_none()
+            && trivially_convertible
         {
-            let discard = get_class_name(&*site_return.as_object_ref()?)? == "void";
-            if (discard || same_erasure(&site_return, &actual_return)?)
-                && same_parameter_erasure(&sources, &targets)?
-            {
-                // Static accessors call target() on the original lazy wrapper before casting.
-                let result =
-                    super::methodhandle::call_method_handle_target(thread.clone(), member, args)
-                        .await?;
-                return if discard {
-                    Ok(None)
-                } else {
-                    adapt_value(&**thread, &actual_return, &site_return, Some(result)).await
-                };
-            }
+            // Static accessors call target() on the original lazy wrapper before casting.
+            let result =
+                super::methodhandle::call_method_handle_target(thread.clone(), member, args)
+                    .await?;
+            return if discard {
+                Ok(None)
+            } else {
+                adapt_value(&**thread, &actual_return, &site_return, Some(result)).await
+            };
         }
         let operands = args
             .get_mut(1..)
@@ -1281,18 +1283,31 @@ fn cached_member_name(form: &Value, access_mode: AccessMode) -> Result<Option<Va
     array_element_if_non_null(&table, access_mode as usize)
 }
 
-/// Read the unbound access handle cached by the JDK. Java 11/17 keep the table
-/// in `TypesAndInvokers`; newer JDKs store it on the `VarHandle` itself.
-fn cached_access_handle(var_handle: &Value, access_mode: AccessMode) -> Result<Option<Value>> {
-    let table = {
+/// Read the unbound access handle cached by the JDK together with the direct `VarHandle` receiver
+/// expected by that handle (`asDirect()`). Java 11/17 keep the table in `TypesAndInvokers`; newer
+/// JDKs store it on the `VarHandle` itself.
+fn cached_access_handle(
+    var_handle: &Value,
+    access_mode: AccessMode,
+) -> Result<Option<(Value, Value)>> {
+    let (table, direct_receiver) = {
         let handle = var_handle.as_object_ref()?;
-        let form = handle.value("vform")?;
-        if form.as_object_ref()?.value("memberName_table")?.is_null() {
-            // Indirect handles can bind a different receiver through asDirect().
-            // Leave their adapters to the JDK's toMethodHandle implementation.
-            return Ok(None);
-        }
-        if let Ok(table) = handle.value("methodHandleTable") {
+        let direct_receiver = if handle.class().name() == "java/lang/invoke/IndirectVarHandle" {
+            let target = handle.value("directTarget")?;
+            if target.is_null() {
+                return Ok(None);
+            }
+            target
+        } else {
+            let form = handle.value("vform")?;
+            if form.is_null() || form.as_object_ref()?.value("memberName_table")?.is_null() {
+                // Unknown indirect handles may bind a different receiver through asDirect().
+                // Leave their adapters to the JDK's toMethodHandle implementation.
+                return Ok(None);
+            }
+            var_handle.clone()
+        };
+        let table = if let Ok(table) = handle.value("methodHandleTable") {
             table
         } else {
             let invokers = handle.value("typesAndInvokers")?;
@@ -1300,16 +1315,17 @@ fn cached_access_handle(var_handle: &Value, access_mode: AccessMode) -> Result<O
                 return Ok(None);
             }
             invokers.as_object_ref()?.value("methodHandle_table")?
-        }
+        };
+        (table, direct_receiver)
     };
-    array_element_if_non_null(&table, access_mode as usize)
+    Ok(array_element_if_non_null(&table, access_mode as usize)?.map(|mh| (mh, direct_receiver)))
 }
 
 /// Invoke an access handle for storage types implemented by the JDK.
 ///
 /// On the first access, retain the ordinary `toMethodHandle` path so the JDK
 /// resolves the mode and reports unsupported operations. Subsequent accesses
-/// reuse its unbound handle and pass the receiver explicitly. This avoids
+/// reuse its unbound handle and pass the direct receiver explicitly. This avoids
 /// allocating a bound adapter and interpreting its `LambdaForm` on every access,
 /// while retaining the JDK's casts, bounds, alignment, and memory ordering.
 #[async_method]
@@ -1322,10 +1338,34 @@ async fn invoke_via_method_handle<T: Thread + 'static>(
     let (var_handle, remaining_args) = all_params.split_first().ok_or_else(|| {
         InternalError("VarHandle fallback requires at least the VarHandle".to_string())
     })?;
-    if let Some(method_handle) = cached_access_handle(var_handle, access_mode)? {
+    let direct_member = {
+        let handle = var_handle.as_object_ref()?;
+        if handle.class().name() == "java/lang/invoke/IndirectVarHandle" {
+            None
+        } else {
+            let form = handle.value("vform")?;
+            if form.is_null() {
+                None
+            } else {
+                cached_member_name(&form, access_mode)?
+            }
+        }
+    };
+    if let Some(member) = direct_member {
+        let result =
+            super::methodhandle::call_method_handle_target(thread.clone(), &member, all_params)
+                .await?;
+        return if access_mode.store_ordering().is_some() {
+            Ok(None)
+        } else {
+            Ok(Some(result))
+        };
+    }
+    if let Some((method_handle, direct_receiver)) = cached_access_handle(var_handle, access_mode)? {
         let mut invoke_args = Vec::with_capacity(all_params.len() + 1);
         invoke_args.push(method_handle);
-        invoke_args.extend_from_slice(&all_params);
+        invoke_args.push(direct_receiver);
+        invoke_args.extend_from_slice(remaining_args);
         return super::methodhandle::invoke(thread.clone(), Parameters::new(invoke_args)).await;
     }
     let var_handle = var_handle.clone();

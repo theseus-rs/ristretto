@@ -6,7 +6,7 @@ use tracing::{debug, info};
 #[inline]
 pub(super) fn fast_jit_trace_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("RISTRETTO_FAST_JIT_TRACE").is_some())
+    *ENABLED.get_or_init(|| std::env::var("RISTRETTO_FAST_JIT_TRACE").is_ok())
 }
 
 pub(super) fn log_fast_jit_symbol(
@@ -102,11 +102,11 @@ pub(super) fn is_daemon_blocking_method(class: &Class, method: &Method) -> bool 
             "processPendingReferences" | "waitForReferenceProcessing" | "tryHandlePending"
         ))
         || cname.starts_with("java/lang/ref/Reference$")
-        || cname == "java/lang/ref/Finalizer"
+        || (cname == "java/lang/ref/Finalizer" && mname == "runAllFinalizers")
         || cname.starts_with("java/lang/ref/Finalizer$")
-        || cname == "java/lang/ref/ReferenceQueue"
+        || (cname == "java/lang/ref/ReferenceQueue" && mname == "remove")
         || cname.starts_with("java/lang/ref/ReferenceQueue$")
-        || cname == "java/lang/ref/NativeReferenceQueue"
+        || (cname == "java/lang/ref/NativeReferenceQueue" && mname == "remove")
         || cname.starts_with("java/lang/ref/NativeReferenceQueue$")
         || cname.starts_with("jdk/internal/ref/CleanerImpl")
         || (cname == "java/lang/Object" && matches!(mname, "wait" | "wait0"))

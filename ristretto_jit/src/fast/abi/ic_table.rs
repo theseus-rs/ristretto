@@ -1,0 +1,1596 @@
+//! Pinned per-function inline-cache table ([`FastIcTable`]) shared between compiled code and the VM.
+
+use super::inline_cache::CallIcLockGuard;
+use super::{
+    AastoreIc, AllocIc, CallIc, CallIcMega, CallIcPic, CallIcPopulateGuard, CallIcTarget,
+    DeoptSite, DeoptTrapSite, FieldIc, IndyIc, InlineFrameEntry, InvokeSlowSite, LdcIc,
+    PIC_ENTRIES, StaticIc, TypeCheckIc,
+};
+use ahash::AHashMap;
+use std::any::Any;
+use std::fmt::{Debug, Formatter};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+/// Pinned inline-cache storage owned by a single [`FastFunction`](super::FastFunction).
+pub struct FastIcTable {
+    pub allocs: Box<[AllocIc]>,
+    pub fields: Box<[FieldIc]>,
+    pub statics: Box<[StaticIc]>,
+    pub type_checks: Box<[TypeCheckIc]>,
+    pub aastores: Box<[AastoreIc]>,
+    pub ldcs: Box<[LdcIc]>,
+    pub calls: Box<[CallIc]>,
+    pub indys: Box<[IndyIc]>,
+    pub inline_frames: Box<[InlineFrameEntry]>,
+    /// Per-`CallIc` `(scope_id, declaring_method_ptr, bci)` metadata for Tier-2/Tier-3 profile
+    /// extraction across both root and inlined call scopes.
+    call_site_locations: OnceLock<Box<[(usize, usize, u32)]>>,
+    /// Deoptimization descriptors indexed by `site_id` passed to [`symbols::DEOPT_TRAP`](super::symbols::DEOPT_TRAP).
+    deopt_sites: OnceLock<Box<[DeoptSite]>>,
+    /// Number of times a deoptimization trap has fired on this compiled function.
+    deopt_count: AtomicU32,
+    /// Per-function Class Hierarchy Analysis validity flag (`1` = valid, `0` = invalidated).
+    /// Checked by speculative CHA-inlined sites and cleared by [`Self::reset_calls`].
+    cha_valid: AtomicU32,
+    /// Set to `1` by an unspecialized megamorphic call site once a receiver hits
+    /// [`CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD`], signaling Top-K recompilation readiness.
+    mega_profile_ready: AtomicU32,
+    /// Set to `1` when a Tier-2 guarded function populates a fallback `POLYMORPHIC_FAST` site on
+    /// a newly observed receiver class and its guarded-miss counter crosses
+    /// [`Self::GUARDED_MISS_REOPT_THRESHOLD`], signaling batched safepoint re-specialization.
+    pic_miss_reopt_ready: AtomicU32,
+    /// Runtime count of speculative guard misses across guarded-inline `miss_block`s in this
+    /// function; triggers `pic_miss_reopt_ready` once it crosses
+    /// [`Self::GUARDED_MISS_REOPT_THRESHOLD`].
+    guarded_miss_hits: AtomicU32,
+    /// Tier-1 invocation counter on `wasm32`; triggers `t1_promote_ready` once it crosses
+    /// [`Self::T1_PROMOTE_THRESHOLD`] so cold 1-shot methods never pay synchronous T2 compile cost.
+    t1_invocations: AtomicU32,
+    /// Set to `1` when a Tier-1 `wasm32` function crosses [`Self::T1_PROMOTE_THRESHOLD`].
+    t1_promote_ready: AtomicU32,
+    /// One-shot flag ensuring safepoint-sampled Tier-2 checks fire at most once per IC table.
+    safepoint_tier2_checked: AtomicU32,
+    /// `true` when this function was compiled with wide Tier-2 inline budgets (e.g. native
+    /// background Tier-1), so Tier-1->Tier-2 promotion only fires when PIC/indy sites exist.
+    used_wide_budget: AtomicBool,
+    /// `true` when this Tier-1 function can benefit from Tier-2 promotion (either narrow Tier-1
+    /// inline budgets with calls/indys, or wide-budget Tier-1 with speculatable virtual/interface
+    /// or `invokedynamic` sites).
+    needs_t1_promotion: AtomicBool,
+    /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
+    /// call resolutions from populating [`CallIc`] slots after class redefinition.
+    pub(super) call_epoch: AtomicU64,
+    /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping `(ic_addr, recv_tid) -> fn_ptr`.
+    /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
+    pub(super) megamorphic: RwLock<AHashMap<(usize, u32), usize>>,
+    /// Sub-tables for intra-module bundled functions compiled alongside this root function on
+    /// `wasm32`, kept pinned and synchronized on invalidation/unloading/target replacement.
+    bundled_ic_tables: OnceLock<Box<[Arc<Self>]>>,
+    /// Declaring `CompiledClassOwner` pointers for intra-module bundled callees (used by class
+    /// unloading to evict the enclosing bundle when any bundled callee's class is unloaded).
+    bundled_class_ptrs: OnceLock<Box<[usize]>>,
+    /// Method pointers for all intra-module bundled callees compiled alongside this root function.
+    bundled_method_ptrs: OnceLock<Box<[usize]>>,
+    /// Pinned compile-time metadata descriptors passed by pointer to `jit_fast_invoke_slow`.
+    #[expect(
+        clippy::vec_box,
+        reason = "each descriptor must stay at a pinned heap address while the Vec grows"
+    )]
+    invoke_slow_sites: Mutex<Vec<Box<InvokeSlowSite>>>,
+    /// Pinned compile-time metadata descriptors passed by pointer to `jit_fast_deopt_trap`.
+    #[expect(
+        clippy::vec_box,
+        reason = "each descriptor must stay at a pinned heap address while the Vec grows"
+    )]
+    deopt_trap_sites: Mutex<Vec<Box<DeoptTrapSite>>>,
+    pub(super) owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl Debug for FastIcTable {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastIcTable")
+            .field("allocs", &self.allocs.len())
+            .field("fields", &self.fields.len())
+            .field("statics", &self.statics.len())
+            .field("type_checks", &self.type_checks.len())
+            .field("aastores", &self.aastores.len())
+            .field("ldcs", &self.ldcs.len())
+            .field("calls", &self.calls.len())
+            .field("indys", &self.indys.len())
+            .field("inline_frames", &self.inline_frames.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: All IC slots use atomics; `megamorphic` uses `RwLock`; `owners` uses `Mutex`.
+unsafe impl Send for FastIcTable {}
+// SAFETY: All IC slots use atomics; `megamorphic` uses `RwLock`; `owners` uses `Mutex`.
+unsafe impl Sync for FastIcTable {}
+
+impl FastIcTable {
+    /// Creates a new pinned IC table with the given per-kind site counts and inline-frame entries.
+    #[must_use]
+    pub fn new(
+        alloc_count: usize,
+        field_count: usize,
+        static_count: usize,
+        type_check_count: usize,
+        call_count: usize,
+        indy_count: usize,
+        inline_frames: Vec<InlineFrameEntry>,
+    ) -> Self {
+        Self::with_extended(
+            alloc_count,
+            field_count,
+            static_count,
+            type_check_count,
+            0,
+            0,
+            call_count,
+            indy_count,
+            inline_frames,
+        )
+    }
+
+    /// Creates a new pinned IC table including typed `aastore` and `ldc` inline-cache slots.
+    #[expect(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn with_extended(
+        alloc_count: usize,
+        field_count: usize,
+        static_count: usize,
+        type_check_count: usize,
+        aastore_count: usize,
+        ldc_count: usize,
+        call_count: usize,
+        indy_count: usize,
+        inline_frames: Vec<InlineFrameEntry>,
+    ) -> Self {
+        Self {
+            allocs: std::iter::repeat_with(AllocIc::default)
+                .take(alloc_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            fields: std::iter::repeat_with(FieldIc::default)
+                .take(field_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            statics: std::iter::repeat_with(StaticIc::default)
+                .take(static_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            type_checks: std::iter::repeat_with(TypeCheckIc::default)
+                .take(type_check_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            aastores: std::iter::repeat_with(AastoreIc::default)
+                .take(aastore_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            ldcs: std::iter::repeat_with(LdcIc::default)
+                .take(ldc_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            calls: std::iter::repeat_with(CallIc::default)
+                .take(call_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            indys: std::iter::repeat_with(IndyIc::default)
+                .take(indy_count)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            inline_frames: inline_frames.into_boxed_slice(),
+            call_site_locations: OnceLock::new(),
+            deopt_sites: OnceLock::new(),
+            deopt_count: AtomicU32::new(0),
+            cha_valid: AtomicU32::new(1),
+            mega_profile_ready: AtomicU32::new(0),
+            pic_miss_reopt_ready: AtomicU32::new(0),
+            guarded_miss_hits: AtomicU32::new(0),
+            t1_invocations: AtomicU32::new(0),
+            t1_promote_ready: AtomicU32::new(0),
+            safepoint_tier2_checked: AtomicU32::new(0),
+            used_wide_budget: AtomicBool::new(false),
+            needs_t1_promotion: AtomicBool::new(true),
+            call_epoch: AtomicU64::new(0),
+            megamorphic: RwLock::new(AHashMap::default()),
+            bundled_ic_tables: OnceLock::new(),
+            bundled_class_ptrs: OnceLock::new(),
+            bundled_method_ptrs: OnceLock::new(),
+            invoke_slow_sites: Mutex::new(Vec::new()),
+            deopt_trap_sites: Mutex::new(Vec::new()),
+            owners: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Allocates a pinned [`InvokeSlowSite`] descriptor owned by this IC table and returns its
+    /// stable raw address for embedding in compiled code.
+    #[must_use]
+    pub fn alloc_invoke_slow_site(&self, site: InvokeSlowSite) -> usize {
+        let boxed = Box::new(site);
+        let addr = std::ptr::from_ref(boxed.as_ref()) as usize;
+        self.invoke_slow_sites
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(boxed);
+        addr
+    }
+
+    /// Allocates a pinned pre-populated [`AllocIc`] in [`AllocIc::READY`] state owned by this IC
+    /// table and returns its stable raw address (used for compile-time folded `invokedynamic`
+    /// constructor allocations and cold CHA-invalidation virtual-object materialization).
+    #[must_use]
+    pub fn alloc_ready_alloc_ic(&self, type_id: u32, alloc_size: u32) -> usize {
+        let ic = Arc::new(AllocIc {
+            state: AtomicU32::new(AllocIc::READY),
+            type_id: AtomicU32::new(type_id),
+            alloc_size: AtomicU32::new(alloc_size),
+            extra_flags: AtomicU32::new(0),
+        });
+        let addr = Arc::as_ptr(&ic) as usize;
+        self.retain_owner(ic);
+        addr
+    }
+
+    /// Allocates a pinned [`DeoptTrapSite`] descriptor owned by this IC table and returns its
+    /// stable raw address for embedding in compiled code.
+    #[must_use]
+    pub fn alloc_deopt_trap_site(&self, site: DeoptTrapSite) -> usize {
+        let boxed = Box::new(site);
+        let addr = std::ptr::from_ref(boxed.as_ref()) as usize;
+        self.deopt_trap_sites
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(boxed);
+        addr
+    }
+
+    /// Looks up a [`DeoptTrapSite`] by its low-32-bit address (used by host-side `wasm32` tests).
+    #[must_use]
+    pub fn find_deopt_trap_site_by_addr32(&self, addr32: u32) -> Option<DeoptTrapSite> {
+        let guard = self
+            .deopt_trap_sites
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.iter().find_map(|b| {
+            let a = std::ptr::from_ref(b.as_ref()) as usize;
+            ((a as u32) == addr32).then_some(**b)
+        })
+    }
+
+    /// Publishes sub-tables and declaring class/method pointers for intra-module bundled Wasm
+    /// functions compiled alongside this root function once at compile end.
+    pub fn set_bundled_ic_tables(
+        &self,
+        tables: Vec<Arc<Self>>,
+        class_ptrs: Vec<usize>,
+        method_ptrs: Vec<usize>,
+    ) {
+        if !tables.is_empty() {
+            let _ = self.bundled_ic_tables.set(tables.into_boxed_slice());
+        }
+        if !class_ptrs.is_empty() {
+            let _ = self.bundled_class_ptrs.set(class_ptrs.into_boxed_slice());
+        }
+        if !method_ptrs.is_empty() {
+            let _ = self.bundled_method_ptrs.set(method_ptrs.into_boxed_slice());
+        }
+    }
+
+    /// Returns the sub-tables of intra-module bundled Wasm callees owned by this root table.
+    #[must_use]
+    pub fn bundled_ic_tables(&self) -> &[Arc<Self>] {
+        self.bundled_ic_tables.get().map_or(&[], Box::as_ref)
+    }
+
+    /// Returns the declaring class pointers of intra-module bundled Wasm callees.
+    #[must_use]
+    pub fn bundled_class_ptrs(&self) -> &[usize] {
+        self.bundled_class_ptrs.get().map_or(&[], Box::as_ref)
+    }
+
+    /// Returns the method pointers of all intra-module bundled Wasm callees.
+    #[must_use]
+    pub fn bundled_method_ptrs(&self) -> &[usize] {
+        self.bundled_method_ptrs.get().map_or(&[], Box::as_ref)
+    }
+
+    /// Publishes the `(scope_id, declaring_method_ptr, bci)` mapping for each [`CallIc`] slot once
+    /// at compile end.
+    pub fn set_call_site_locations(&self, locations: Vec<(usize, usize, u32)>) {
+        let _ = self.call_site_locations.set(locations.into_boxed_slice());
+    }
+
+    /// Returns all observed concrete receiver `type_id`s at root-method call site `bci` from this
+    /// function's populated [`CallIc`] PICs (used by Tier-2 speculative recompilation).
+    #[must_use]
+    pub fn observed_call_receivers_at(&self, bci: u32) -> Vec<u32> {
+        let Some(locs) = self.call_site_locations.get() else {
+            return Vec::new();
+        };
+        for (idx, &(scope_id, _, site_bci)) in locs.iter().enumerate() {
+            if scope_id == 0
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+            {
+                return ic.observed_pic_type_ids();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Returns all observed concrete receiver `type_id`s at `(method_ptr, bci)` across both root
+    /// and inlined call scopes in this function's populated [`CallIc`] PICs.
+    #[must_use]
+    pub fn observed_call_receivers_for_method(&self, method_ptr: usize, bci: u32) -> Vec<u32> {
+        self.observed_call_receivers_filtered(method_ptr, bci, None)
+    }
+
+    /// Returns observed receiver `type_id`s from non-guarded [`CallIc`] slots only (complete
+    /// caller-local PIC profiles, excluding partial `guarded_miss` fallback slots).
+    #[must_use]
+    pub fn observed_non_guarded_call_receivers_for_method(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+    ) -> Vec<u32> {
+        self.observed_call_receivers_filtered(method_ptr, bci, Some(false))
+    }
+
+    /// Returns observed receiver `type_id`s from `guarded_miss` fallback [`CallIc`] slots only.
+    #[must_use]
+    pub fn observed_guarded_miss_call_receivers_for_method(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+    ) -> Vec<u32> {
+        self.observed_call_receivers_filtered(method_ptr, bci, Some(true))
+    }
+
+    fn observed_call_receivers_filtered(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+        want_guarded_miss: Option<bool>,
+    ) -> Vec<u32> {
+        let mut tids = Vec::new();
+        if let Some(locs) = self.call_site_locations.get() {
+            for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+                if mptr == method_ptr
+                    && site_bci == bci
+                    && let Some(ic) = self.calls.get(idx)
+                    && want_guarded_miss.is_none_or(|want| ic.is_guarded_miss() == want)
+                {
+                    for tid in ic.observed_pic_type_ids() {
+                        if !tids.contains(&tid) {
+                            tids.push(tid);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                for tid in sub.observed_call_receivers_filtered(method_ptr, bci, want_guarded_miss)
+                {
+                    if !tids.contains(&tid) {
+                        tids.push(tid);
+                    }
+                }
+            }
+        }
+        tids
+    }
+
+    /// Returns up to `max_k` observed receiver `type_id`s from non-guarded [`CallIc`] slots only
+    /// (both `POLYMORPHIC_FAST` and `MEGAMORPHIC`), excluding partial `guarded_miss` fallback slots.
+    #[must_use]
+    pub fn observed_all_non_guarded_call_receivers_for_method(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+        max_k: usize,
+    ) -> Vec<u32> {
+        self.observed_all_call_receivers_filtered(method_ptr, bci, max_k, Some(false))
+    }
+
+    /// Returns up to `max_k` observed receiver `type_id`s from `guarded_miss` fallback [`CallIc`]
+    /// slots only (both `POLYMORPHIC_FAST` and `MEGAMORPHIC`).
+    #[must_use]
+    pub fn observed_all_guarded_miss_call_receivers_for_method(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+        max_k: usize,
+    ) -> Vec<u32> {
+        self.observed_all_call_receivers_filtered(method_ptr, bci, max_k, Some(true))
+    }
+
+    /// Returns up to `max_k` observed concrete receiver `type_id`s at `(method_ptr, bci)` across
+    /// root, inlined, and bundled call scopes, reading both `POLYMORPHIC_FAST` and `MEGAMORPHIC`
+    /// call ICs so grouped method-monomorphic/bimorphic specialization preserves all observed
+    /// subclasses even after a site overflows 4 PIC entries.
+    #[must_use]
+    pub fn observed_all_call_receivers_for_method(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+        max_k: usize,
+    ) -> Vec<u32> {
+        self.observed_all_call_receivers_filtered(method_ptr, bci, max_k, None)
+    }
+
+    fn observed_all_call_receivers_filtered(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+        max_k: usize,
+        want_guarded_miss: Option<bool>,
+    ) -> Vec<u32> {
+        let mut tids = Vec::new();
+        if max_k == 0 {
+            return tids;
+        }
+        if let Some(locs) = self.call_site_locations.get() {
+            for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+                if mptr == method_ptr
+                    && site_bci == bci
+                    && let Some(ic) = self.calls.get(idx)
+                    && want_guarded_miss.is_none_or(|want| ic.is_guarded_miss() == want)
+                {
+                    for tid in ic.observed_all_type_ids(max_k) {
+                        if !tids.contains(&tid) {
+                            tids.push(tid);
+                            if tids.len() >= max_k {
+                                return tids;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                for tid in sub.observed_all_call_receivers_filtered(
+                    method_ptr,
+                    bci,
+                    max_k,
+                    want_guarded_miss,
+                ) {
+                    if !tids.contains(&tid) {
+                        tids.push(tid);
+                        if tids.len() >= max_k {
+                            return tids;
+                        }
+                    }
+                }
+            }
+        }
+        tids
+    }
+
+    /// Returns `true` if root-method call site `bci` has already observed more than 4 concrete
+    /// receiver classes (`CallIc::MEGAMORPHIC`).
+    #[must_use]
+    pub fn is_call_site_megamorphic_at(&self, bci: u32) -> bool {
+        let Some(locs) = self.call_site_locations.get() else {
+            return false;
+        };
+        for (idx, &(scope_id, _, site_bci)) in locs.iter().enumerate() {
+            if scope_id == 0
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+            {
+                return ic.state_value() == CallIc::MEGAMORPHIC;
+            }
+        }
+        false
+    }
+
+    /// Returns the `(scope_id, method_ptr, bci)` metadata for call IC slot `idx`, if recorded.
+    #[inline]
+    #[must_use]
+    pub fn call_site_location(&self, idx: usize) -> Option<(usize, usize, u32)> {
+        self.call_site_locations.get()?.get(idx).copied()
+    }
+
+    /// Returns `true` if `(method_ptr, bci)` at any root or inlined scope is `CallIc::MEGAMORPHIC`.
+    #[must_use]
+    pub fn is_call_site_megamorphic_for_method(&self, method_ptr: usize, bci: u32) -> bool {
+        if let Some(locs) = self.call_site_locations.get() {
+            for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+                if mptr == method_ptr
+                    && site_bci == bci
+                    && let Some(ic) = self.calls.get(idx)
+                    && ic.state_value() == CallIc::MEGAMORPHIC
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                if sub.is_call_site_megamorphic_for_method(method_ptr, bci) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns the top `max_k` observed `(tid, hit_count)` receivers and total observed hits at
+    /// root-method megamorphic call site `bci`.
+    #[must_use]
+    pub fn hot_megamorphic_targets_at(&self, bci: u32, max_k: usize) -> (Vec<(u32, u32)>, u64) {
+        let Some(locs) = self.call_site_locations.get() else {
+            return (Vec::new(), 0);
+        };
+        for (idx, &(scope_id, _, site_bci)) in locs.iter().enumerate() {
+            if scope_id == 0
+                && site_bci == bci
+                && let Some(ic) = self.calls.get(idx)
+            {
+                return ic.hot_megamorphic_targets(max_k);
+            }
+        }
+        (Vec::new(), 0)
+    }
+
+    /// Aggregates the top `max_k` observed `(tid, hit_count)` receivers and total hits at
+    /// `(method_ptr, bci)` across all root and inlined megamorphic call scopes in this table.
+    #[must_use]
+    pub fn hot_megamorphic_targets_for_method(
+        &self,
+        method_ptr: usize,
+        bci: u32,
+        max_k: usize,
+    ) -> (Vec<(u32, u32)>, u64) {
+        let mut combined: AHashMap<u32, u32> = AHashMap::default();
+        let mut total: u64 = 0;
+        let mut accumulate = |table: &Self| {
+            let Some(locs) = table.call_site_locations.get() else {
+                return;
+            };
+            for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+                if mptr == method_ptr
+                    && site_bci == bci
+                    && let Some(ic) = table.calls.get(idx)
+                    && ic.state_value() == CallIc::MEGAMORPHIC
+                {
+                    let mega_addr = ic.mega_ptr.load(Ordering::Acquire);
+                    if mega_addr != 0 {
+                        // SAFETY: `mega_addr` points to an `Arc<CallIcMega>` retained in `owners`.
+                        let counts = unsafe { CallIcMega::snapshot_hit_counts(mega_addr) };
+                        for (tid, hits) in counts {
+                            total = total.saturating_add(u64::from(hits));
+                            let entry = combined.entry(tid).or_insert(0);
+                            *entry = entry.saturating_add(hits);
+                        }
+                    }
+                }
+            }
+        };
+        accumulate(self);
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                accumulate(sub);
+            }
+        }
+        if combined.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut entries: Vec<(u32, u32)> = combined.into_iter().collect();
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(max_k);
+        (entries, total)
+    }
+
+    /// Returns `true` if any megamorphic call site in this table has accumulated enough dynamic
+    /// receiver frequency samples to justify Top-K partial megamorphic specialization.
+    #[must_use]
+    pub fn has_hot_megamorphic_profile(&self) -> bool {
+        self.has_hot_megamorphic_profile_above(CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD)
+    }
+
+    /// Returns `true` if any megamorphic call site in this table (or any bundled intra-module
+    /// sub-table) has at least `threshold` hits on its hottest receiver.
+    #[must_use]
+    pub fn has_hot_megamorphic_profile_above(&self, threshold: u32) -> bool {
+        let check = |table: &Self| {
+            for ic in &table.calls {
+                let (top, total) = ic.hot_megamorphic_targets(1);
+                if total >= u64::from(threshold)
+                    && top.first().is_some_and(|&(_, hits)| hits >= threshold)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        if check(self) {
+            return true;
+        }
+        self.bundled_ic_tables
+            .get()
+            .is_some_and(|subs| subs.iter().any(|sub| check(sub)))
+    }
+
+    /// Cost-scaled megamorphic promotion check: requires both the hottest receiver to reach
+    /// `threshold` AND total site volume to reach `distinct_receivers * min_total_per_receiver`
+    /// so wide, cold dispatch tables (e.g. hundreds of low-frequency decoder handlers) do not
+    /// trigger expensive multi-hundred-KB megamorphic bundles during steady-state execution.
+    #[must_use]
+    pub fn has_hot_megamorphic_profile_cost_scaled(
+        &self,
+        threshold: u32,
+        min_total_per_receiver: u64,
+    ) -> bool {
+        let check = |table: &Self| {
+            for ic in &table.calls {
+                let (top, total) = ic.hot_megamorphic_targets(256);
+                let Some(&(_, top_hits)) = top.first() else {
+                    continue;
+                };
+                if top_hits < threshold {
+                    continue;
+                }
+                let required_total = u64::from(threshold)
+                    .max((top.len() as u64).saturating_mul(min_total_per_receiver));
+                if total >= required_total {
+                    return true;
+                }
+            }
+            false
+        };
+        if check(self) {
+            return true;
+        }
+        self.bundled_ic_tables
+            .get()
+            .is_some_and(|subs| subs.iter().any(|sub| check(sub)))
+    }
+
+    /// Returns the pinned address of `Self::mega_profile_ready` for JIT profile triggers.
+    #[must_use]
+    pub fn mega_profile_ready_ptr(&self) -> *const AtomicU32 {
+        &raw const self.mega_profile_ready
+    }
+
+    /// Guarded-inline runtime miss threshold before a Tier-2 function re-specializes to include
+    /// newly observed receiver subclasses (prevents cold misses from triggering recompiles).
+    pub const GUARDED_MISS_REOPT_THRESHOLD: u32 = 65_536;
+    /// Tier-1 runtime invocation threshold before promoting a loop-free method to Tier-2 on
+    /// single-threaded `wasm32` (promotes hot leaf and per-frame methods during warmup before
+    /// steady state while keeping 1-shot cold methods in compact Tier-1).
+    pub const T1_PROMOTE_THRESHOLD: u32 = 2_048;
+    /// Higher Tier-1 promotion threshold on `wasm32` for larger loop-free methods (`> 80`
+    /// instructions) so hot switch-heavy methods promote while cold factory/decoder methods stay
+    /// in compact Tier-1.
+    pub const T1_PROMOTE_LARGE_THRESHOLD: u32 = 8_192;
+    /// Tier-1 runtime invocation threshold before promoting a looping method to Tier-2 on native.
+    pub const T1_PROMOTE_LOOP_THRESHOLD: u32 = 128;
+    /// On `wasm32`, looping Tier-1 methods count both entries and loop backedges toward this
+    /// combined threshold so genuinely hot loops promote within their first few calls while
+    /// low-iteration UI layout loops and infrequent helper loops stay in Tier-1 without
+    /// causing mid-session synchronous compile stalls.
+    pub const T1_PROMOTE_LOOP_BACKEDGE_THRESHOLD: u32 = 32_768;
+
+    /// Atomically consumes and returns whether a megamorphic call site in this table (or any
+    /// bundled intra-module sub-table) signaled profile readiness.
+    #[inline]
+    #[must_use]
+    pub fn take_mega_profile_ready(&self) -> bool {
+        let mut ready = self.mega_profile_ready.load(Ordering::Relaxed) != 0
+            && self.mega_profile_ready.swap(0, Ordering::AcqRel) != 0;
+        if let Some(subs) = self.bundled_ic_tables.get() {
+            for sub in subs {
+                if sub.take_mega_profile_ready() {
+                    ready = true;
+                }
+            }
+        }
+        ready
+    }
+
+    /// Returns the pinned address of `Self::pic_miss_reopt_ready` for JIT guard-miss triggers.
+    #[must_use]
+    pub fn pic_miss_reopt_ready_ptr(&self) -> *const AtomicU32 {
+        &raw const self.pic_miss_reopt_ready
+    }
+
+    /// Returns the pinned address of `Self::guarded_miss_hits` for JIT guard-miss counting.
+    #[must_use]
+    pub fn guarded_miss_hits_ptr(&self) -> *const AtomicU32 {
+        &raw const self.guarded_miss_hits
+    }
+
+    /// Returns the current runtime count of guarded-inline misses recorded on this table.
+    #[inline]
+    #[must_use]
+    pub fn guarded_miss_hits_count(&self) -> u32 {
+        self.guarded_miss_hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns the pinned address of `Self::t1_invocations` for `wasm32` Tier-1 hotness counting.
+    #[must_use]
+    pub fn t1_invocations_ptr(&self) -> *const AtomicU32 {
+        &raw const self.t1_invocations
+    }
+
+    /// Returns the current runtime Tier-1 invocation/backedge count recorded on this table.
+    #[inline]
+    #[must_use]
+    pub fn t1_invocations_count(&self) -> u32 {
+        self.t1_invocations.load(Ordering::Relaxed)
+    }
+
+    /// Returns the pinned address of `Self::t1_promote_ready` for `wasm32` Tier-1->Tier-2 promotion.
+    #[must_use]
+    pub fn t1_promote_ready_ptr(&self) -> *const AtomicU32 {
+        &raw const self.t1_promote_ready
+    }
+
+    /// Records whether this function was compiled using wide Tier-2 inline budgets.
+    #[inline]
+    pub fn set_used_wide_budget(&self, wide: bool) {
+        self.used_wide_budget.store(wide, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if this function was already compiled with wide Tier-2 inline budgets.
+    #[inline]
+    #[must_use]
+    pub fn used_wide_budget(&self) -> bool {
+        self.used_wide_budget.load(Ordering::Relaxed)
+    }
+
+    /// Records whether this function needs Tier-1->Tier-2 promotion tracking.
+    #[inline]
+    pub fn set_needs_t1_promotion(&self, needs: bool) {
+        self.needs_t1_promotion.store(needs, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if this function needs Tier-1->Tier-2 promotion tracking.
+    #[inline]
+    #[must_use]
+    pub fn needs_t1_promotion(&self) -> bool {
+        self.needs_t1_promotion.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if this table has any call/indy IC sites that benefit from Tier-2 deeper
+    /// inlining or profile-guided specialization (matching the `wasm32` Tier-1 prologue counter
+    /// guard; 0-call methods already fold field/static layouts at Tier-1 compile time).
+    #[inline]
+    #[must_use]
+    pub fn has_t1_promotion_sites(&self) -> bool {
+        !self.calls.is_empty() || !self.indys.is_empty()
+    }
+
+    /// Atomically consumes and returns whether a `wasm32` Tier-1 function crossed
+    /// [`Self::T1_PROMOTE_THRESHOLD`].
+    #[inline]
+    #[must_use]
+    pub fn take_t1_promote_ready(&self) -> bool {
+        self.t1_promote_ready.load(Ordering::Relaxed) != 0
+            && self.t1_promote_ready.swap(0, Ordering::AcqRel) != 0
+    }
+
+    /// Signals that a fallback `POLYMORPHIC_FAST` call site on a Tier-2 function observed a new
+    /// receiver class and should be re-specialized at the next safepoint.
+    #[inline]
+    pub fn mark_pic_miss_reopt_ready(&self) {
+        self.pic_miss_reopt_ready.store(1, Ordering::Release);
+    }
+
+    /// Atomically consumes and returns whether a Tier-2 guard-miss PIC site in this table (or any
+    /// bundled intra-module sub-table) signaled readiness.
+    #[inline]
+    #[must_use]
+    pub fn take_pic_miss_reopt_ready(&self) -> bool {
+        let mut ready = self.pic_miss_reopt_ready.load(Ordering::Relaxed) != 0
+            && self.pic_miss_reopt_ready.swap(0, Ordering::AcqRel) != 0;
+        if let Some(subs) = self.bundled_ic_tables.get() {
+            for sub in subs {
+                if sub.take_pic_miss_reopt_ready() {
+                    ready = true;
+                }
+            }
+        }
+        ready
+    }
+
+    /// Fast relaxed check for whether a megamorphic profile promotion signal is pending on this
+    /// table (or any bundled intra-module sub-table) without consuming it.
+    #[inline]
+    #[must_use]
+    pub fn has_mega_profile_ready(&self) -> bool {
+        if self.mega_profile_ready.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        self.bundled_ic_tables
+            .get()
+            .is_some_and(|subs| subs.iter().any(|sub| sub.has_mega_profile_ready()))
+    }
+
+    /// Fast relaxed check for whether a Tier-1 promotion signal is pending on this table without
+    /// consuming it.
+    #[inline]
+    #[must_use]
+    pub fn has_t1_promote_ready(&self) -> bool {
+        self.t1_promote_ready.load(Ordering::Relaxed) != 0
+    }
+
+    /// Fast relaxed check for whether a Tier-2 guard-miss re-specialization signal is pending on
+    /// this table (or any bundled intra-module sub-table) without consuming it.
+    #[inline]
+    #[must_use]
+    pub fn has_pic_miss_reopt_ready(&self) -> bool {
+        if self.pic_miss_reopt_ready.load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        self.bundled_ic_tables
+            .get()
+            .is_some_and(|subs| subs.iter().any(|sub| sub.has_pic_miss_reopt_ready()))
+    }
+
+    /// Fast relaxed check for whether any tier-up or re-specialization signal is pending on this
+    /// table (or any bundled intra-module sub-table), allowing `poll_reopt_candidates` to skip
+    /// cold entries in a handful of word loads.
+    #[inline]
+    #[must_use]
+    pub fn has_any_reopt_ready(&self) -> bool {
+        if (self.mega_profile_ready.load(Ordering::Relaxed)
+            | self.t1_promote_ready.load(Ordering::Relaxed)
+            | self.pic_miss_reopt_ready.load(Ordering::Relaxed))
+            != 0
+        {
+            return true;
+        }
+        self.bundled_ic_tables
+            .get()
+            .is_some_and(|subs| subs.iter().any(|sub| sub.has_any_reopt_ready()))
+    }
+
+    /// Returns `true` if any `CallIc` in this table (or any bundled sub-table) is currently in
+    /// `MEGAMORPHIC` state.
+    #[must_use]
+    pub fn has_megamorphic_sites(&self) -> bool {
+        if self
+            .calls
+            .iter()
+            .any(|ic| ic.state_value() == CallIc::MEGAMORPHIC)
+        {
+            return true;
+        }
+        self.bundled_ic_tables
+            .get()
+            .is_some_and(|subs| subs.iter().any(|sub| sub.has_megamorphic_sites()))
+    }
+
+    /// Returns `true` if this table contains any speculatively guarded-inline fallback `CallIc`.
+    #[must_use]
+    pub fn has_guarded_miss_sites(&self) -> bool {
+        self.calls.iter().any(CallIc::is_guarded_miss)
+    }
+
+    /// Returns `true` if any populated guarded-miss `CallIc` in this table or its bundled
+    /// sub-tables has a `(method_ptr, bci)` call site matching `pred`.
+    #[must_use]
+    pub fn any_guarded_miss_site_matching(&self, mut pred: impl FnMut(usize, u32) -> bool) -> bool {
+        let mut check_table = |tbl: &Self| -> bool {
+            let Some(locs) = tbl.call_site_locations.get() else {
+                return false;
+            };
+            for (idx, &(_, mptr, bci)) in locs.iter().enumerate() {
+                if let Some(ic) = tbl.calls.get(idx)
+                    && ic.is_guarded_miss()
+                    && matches!(
+                        ic.state_value(),
+                        CallIc::DIRECT_FAST | CallIc::POLYMORPHIC_FAST | CallIc::MEGAMORPHIC
+                    )
+                    && pred(mptr, bci)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        if check_table(self) {
+            return true;
+        }
+        if let Some(subs) = self.bundled_ic_tables.get() {
+            for sub in subs {
+                if check_table(sub) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any guarded-inline fallback `CallIc` in this table has been populated
+    /// with a runtime target (indicating an unguarded receiver class missed the speculative guard).
+    #[must_use]
+    pub fn has_populated_guarded_miss(&self) -> bool {
+        if self.calls.iter().any(|ic| {
+            ic.is_guarded_miss()
+                && matches!(
+                    ic.state_value(),
+                    CallIc::DIRECT_FAST | CallIc::POLYMORPHIC_FAST | CallIc::MEGAMORPHIC
+                )
+        }) {
+            return true;
+        }
+        self.bundled_ic_tables
+            .get()
+            .is_some_and(|subs| subs.iter().any(|sub| sub.has_populated_guarded_miss()))
+    }
+
+    /// Atomically claims the one-shot safepoint-sampled Tier-2 promotion check for this table.
+    #[inline]
+    #[must_use]
+    pub fn try_claim_safepoint_tier2_check(&self) -> bool {
+        self.safepoint_tier2_checked.swap(1, Ordering::AcqRel) == 0
+    }
+
+    /// Returns `true` if this Tier-1 function has populated polymorphic call sites, unfolded
+    /// runtime `FieldIc`/`StaticIc` slots, or `CONSTRUCT_FAST` indy sites that will benefit from
+    /// Tier-2 profile-guided specialization, constant folding, and deeper inlining.
+    #[must_use]
+    pub fn has_populated_pic_sites(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|ic| ic.state_value() == CallIc::POLYMORPHIC_FAST && ic.pic_len() <= 4)
+            || self
+                .fields
+                .iter()
+                .any(|ic| ic.state.load(Ordering::Acquire) != FieldIc::UNRESOLVED)
+            || self
+                .statics
+                .iter()
+                .any(|ic| ic.state.load(Ordering::Acquire) != StaticIc::UNRESOLVED)
+            || self.indys.iter().any(|ic| {
+                matches!(
+                    ic.state_value(),
+                    IndyIc::CONSTRUCT_FAST | IndyIc::CONSTANT_VALUE
+                )
+            })
+    }
+
+    /// Publishes finalized [`DeoptSite`] descriptors for this function once at compile end.
+    pub fn set_deopt_sites(&self, sites: Vec<DeoptSite>) {
+        let _ = self.deopt_sites.set(sites.into_boxed_slice());
+    }
+
+    /// Looks up a [`DeoptSite`] by index during [`symbols::DEOPT_TRAP`](super::symbols::DEOPT_TRAP).
+    #[must_use]
+    pub fn deopt_site(&self, site_id: usize) -> Option<&DeoptSite> {
+        let sites = self.deopt_sites.get()?;
+        sites.get(site_id)
+    }
+
+    /// Increments and returns the deoptimization count for this compiled function.
+    pub fn record_deopt(&self) -> u32 {
+        self.deopt_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Looks up a previously cached fast-JIT entry point for a `CallIc::MEGAMORPHIC` site.
+    #[inline]
+    #[must_use]
+    pub fn lookup_megamorphic(&self, ic_addr: usize, recv_tid: u32) -> Option<usize> {
+        let guard = self
+            .megamorphic
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&(ic_addr, recv_tid)).copied()
+    }
+
+    /// Inserts a compiled target into both the megamorphic dispatch map and `ic`'s inline
+    /// open-addressed [`CallIcMega`] table under `call_epoch` fencing.
+    pub fn insert_megamorphic(
+        &self,
+        expected_epoch: u64,
+        ic: &CallIc,
+        recv_tid: u32,
+        fn_ptr: usize,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> bool {
+        if recv_tid == 0 || fn_ptr == 0 {
+            return false;
+        }
+        let Some(_lock_guard) = self.begin_populate_call(ic, expected_epoch) else {
+            return false;
+        };
+        let ic_addr = std::ptr::from_ref(ic) as usize;
+        let items: Vec<(u32, usize)> = {
+            let mut guard = self
+                .megamorphic
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
+                return false;
+            }
+            self.retain_owner(owner);
+            guard.insert((ic_addr, recv_tid), fn_ptr);
+            guard
+                .iter()
+                .filter_map(|(&(addr, tid), &f)| (addr == ic_addr).then_some((tid, f)))
+                .collect()
+        };
+        let prev_mega_addr = ic.mega_ptr.load(Ordering::Acquire);
+        // SAFETY: `prev_mega_addr` is either 0 or an `Arc<CallIcMega>` retained in `self.owners`.
+        let prev_hits = unsafe { CallIcMega::snapshot_hit_counts(prev_mega_addr) };
+        let mega = CallIcMega::build_with_hits(&items, &prev_hits);
+        let mega_addr = mega.table_addr();
+        self.retain_owner(mega);
+        ic.mega_ptr.store(mega_addr, Ordering::Release);
+        true
+    }
+
+    /// Retains a strong reference (`Arc<Class>`, `Arc<StaticFieldStorage>`, `Arc<FastFunction>`,
+    /// etc.) so raw pointers cached inside this table stay valid for the table's lifetime.
+    /// Deduplicates by raw allocation address so repeated recompilation/IC updates cannot grow
+    /// `owners` without bound.
+    pub fn retain_owner(&self, owner: Arc<dyn Any + Send + Sync>) {
+        let new_ptr = Arc::as_ptr(&owner);
+        let mut guard = self
+            .owners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard
+            .iter()
+            .any(|existing| std::ptr::addr_eq(Arc::as_ptr(existing), new_ptr))
+        {
+            guard.push(owner);
+        }
+    }
+
+    /// Returns the current call-site invalidation epoch for this IC table.
+    ///
+    /// Callers must capture this epoch *before* resolving a target method so
+    /// [`Self::try_populate_call`] / [`Self::begin_populate_call`] can reject stale resolutions if
+    /// [`Self::reset_calls`] runs concurrently (e.g. during class redefinition).
+    #[inline]
+    #[must_use]
+    pub fn call_epoch(&self) -> u64 {
+        self.call_epoch.load(Ordering::Acquire)
+    }
+
+    /// Claims exclusive writer access (`ic.lock`) to `ic` if no call-site invalidation occurred
+    /// since `expected_epoch` was captured.
+    #[must_use]
+    pub fn begin_populate_call<'a>(
+        &'a self,
+        ic: &'a CallIc,
+        expected_epoch: u64,
+    ) -> Option<CallIcPopulateGuard<'a>> {
+        if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return None;
+        }
+        ic.lock
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Acquire)
+            .ok()?;
+        let guard = CallIcPopulateGuard {
+            table: self,
+            ic,
+            expected_epoch,
+        };
+        if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// Atomically populates `ic` with `target` if no [`Self::reset_calls`] invalidation occurred
+    /// since `expected_epoch` was captured.
+    pub fn try_populate_call(
+        &self,
+        ic: &CallIc,
+        expected_epoch: u64,
+        target: CallIcTarget,
+    ) -> bool {
+        let Some(guard) = self.begin_populate_call(ic, expected_epoch) else {
+            return false;
+        };
+        guard.commit(target)
+    }
+
+    /// Removes any `DIRECT_FAST`, `POLYMORPHIC_FAST`, or `MEGAMORPHIC` entry pointing at
+    /// `old_fn_ptr` without disturbing unrelated receiver classes cached at polymorphic or
+    /// megamorphic sites (and without disturbing `CallIc::INLINED` slots).
+    pub fn invalidate_target_addr(&self, old_fn_ptr: usize) {
+        self.replace_or_invalidate_target_addr(old_fn_ptr, None);
+    }
+
+    /// Patches any `DIRECT_FAST`, `POLYMORPHIC_FAST`, or `MEGAMORPHIC` entry pointing at
+    /// `old_fn_ptr` in place to dispatch directly to `new_fn_ptr` (retaining `new_owner`),
+    /// avoiding IC resets and megamorphic table wipes during Tier-2 promotions.
+    pub fn replace_target_addr(
+        &self,
+        old_fn_ptr: usize,
+        new_fn_ptr: usize,
+        new_owner: &Arc<dyn Any + Send + Sync>,
+    ) -> bool {
+        if new_fn_ptr == 0 || new_fn_ptr == old_fn_ptr {
+            return false;
+        }
+        self.replace_or_invalidate_target_addr(old_fn_ptr, Some((new_fn_ptr, new_owner)))
+    }
+
+    /// Returns `true` if any live `DIRECT_FAST`, `POLYMORPHIC_FAST`, or `MEGAMORPHIC` call IC in
+    /// this table (or any bundled intra-module IC table) currently dispatches to `target_addr`.
+    #[must_use]
+    pub fn references_target_addr(&self, target_addr: usize) -> bool {
+        if target_addr == 0 {
+            return false;
+        }
+        for ic in &self.calls {
+            match ic.state.load(Ordering::Acquire) {
+                CallIc::DIRECT_FAST => {
+                    if ic.fn_ptr.load(Ordering::Acquire) == target_addr {
+                        return true;
+                    }
+                }
+                CallIc::POLYMORPHIC_FAST => {
+                    let pic_addr = ic.pic_ptr.load(Ordering::Acquire);
+                    if pic_addr != 0 {
+                        let count =
+                            (ic.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
+                        // SAFETY: `pic_addr` is an immutable `Arc<CallIcPic>` retained in `owners`.
+                        let pic = unsafe { &*(pic_addr as *const CallIcPic) };
+                        if pic.fns.iter().take(count).any(|&f| f == target_addr) {
+                            return true;
+                        }
+                    }
+                }
+                CallIc::MEGAMORPHIC => {
+                    let guard = self
+                        .megamorphic
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.values().any(|&f| f == target_addr) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                if sub.references_target_addr(target_addr) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Collects all populated megamorphic `(method_ptr, bci, hot_entries)` profiles across this
+    /// table and any bundled intra-module IC tables.
+    #[must_use]
+    #[expect(
+        clippy::type_complexity,
+        reason = "compact internal snapshot of (method_ptr, bci, [(tid, hits)]) per mega call site"
+    )]
+    pub fn all_megamorphic_profiles(&self, max_k: usize) -> Vec<(usize, u32, Vec<(u32, u32)>)> {
+        let mut out = Vec::new();
+        if let Some(locs) = self.call_site_locations.get() {
+            for (idx, &(_, mptr, site_bci)) in locs.iter().enumerate() {
+                if let Some(ic) = self.calls.get(idx)
+                    && ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+                {
+                    let (entries, total) = ic.hot_megamorphic_targets(max_k);
+                    if total > 0 && !entries.is_empty() {
+                        out.push((mptr, site_bci, entries));
+                    }
+                }
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                out.extend(sub.all_megamorphic_profiles(max_k));
+            }
+        }
+        out
+    }
+
+    /// Returns the distinct method pointers recorded at root (`scope_id == 0`) call sites across
+    /// all bundled intra-module IC tables (even before any runtime misses occur on those sites).
+    #[must_use]
+    pub fn bundled_root_method_ptrs(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                if let Some(locs) = sub.call_site_locations.get() {
+                    for &(scope_id, mptr, _) in locs {
+                        if scope_id == 0 && mptr != 0 && !out.contains(&mptr) {
+                            out.push(mptr);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn update_megamorphic_locked(
+        &self,
+        ic: &CallIc,
+        old_fn_ptr: usize,
+        replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
+    ) -> bool {
+        let ic_addr = std::ptr::from_ref(ic) as usize;
+        let items: Option<Vec<(u32, usize)>> = {
+            let mut guard = self
+                .megamorphic
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut changed = false;
+            if let Some((new_fn_ptr, _)) = replacement {
+                for (&(addr, _), fn_ptr) in guard.iter_mut() {
+                    if addr == ic_addr && *fn_ptr == old_fn_ptr {
+                        *fn_ptr = new_fn_ptr;
+                        changed = true;
+                    }
+                }
+            } else {
+                guard.retain(|&(addr, _), &mut fn_ptr| {
+                    if addr == ic_addr && fn_ptr == old_fn_ptr {
+                        changed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            changed.then(|| {
+                guard
+                    .iter()
+                    .filter_map(|(&(addr, tid), &f)| (addr == ic_addr).then_some((tid, f)))
+                    .collect()
+            })
+        };
+        let Some(items) = items else {
+            return false;
+        };
+        if items.is_empty() {
+            ic.reset_locked();
+            return true;
+        }
+        if let Some((_, new_owner)) = replacement {
+            self.retain_owner(Arc::clone(new_owner));
+        }
+        let prev_mega_addr = ic.mega_ptr.load(Ordering::Acquire);
+        // SAFETY: `prev_mega_addr` is either 0 or an `Arc<CallIcMega>` retained in `self.owners`.
+        let prev_hits = unsafe { CallIcMega::snapshot_hit_counts(prev_mega_addr) };
+        let mega = CallIcMega::build_with_hits(&items, &prev_hits);
+        let mega_addr = mega.table_addr();
+        self.retain_owner(mega);
+        ic.mega_ptr.store(mega_addr, Ordering::Release);
+        true
+    }
+
+    fn update_polymorphic_locked(
+        &self,
+        ic: &CallIc,
+        old_fn_ptr: usize,
+        replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
+    ) -> bool {
+        let cur_pic_addr = ic.pic_ptr.load(Ordering::Acquire);
+        if cur_pic_addr == 0 {
+            return false;
+        }
+        let cur_count = (ic.pic_count.load(Ordering::Acquire) as usize).min(PIC_ENTRIES);
+        // SAFETY: `cur_pic_addr` is an immutable `Arc<CallIcPic>` retained in `owners`.
+        let cur_pic = unsafe { &*(cur_pic_addr as *const CallIcPic) };
+        let mut next_pic = CallIcPic::default();
+        let mut next_count = 0usize;
+        let mut changed = false;
+        for (&tid, &f) in cur_pic.tids.iter().zip(cur_pic.fns.iter()).take(cur_count) {
+            if f == old_fn_ptr {
+                changed = true;
+                if let Some((new_fn_ptr, _)) = replacement
+                    && let (Some(t_slot), Some(f_slot)) = (
+                        next_pic.tids.get_mut(next_count),
+                        next_pic.fns.get_mut(next_count),
+                    )
+                {
+                    *t_slot = tid;
+                    *f_slot = new_fn_ptr;
+                    next_count += 1;
+                }
+            } else if let (Some(t_slot), Some(f_slot)) = (
+                next_pic.tids.get_mut(next_count),
+                next_pic.fns.get_mut(next_count),
+            ) {
+                *t_slot = tid;
+                *f_slot = f;
+                next_count += 1;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        if next_count == 0 {
+            ic.reset_locked();
+            return true;
+        }
+        if let Some((_, new_owner)) = replacement {
+            self.retain_owner(Arc::clone(new_owner));
+        }
+        let arc_pic = Arc::new(next_pic);
+        let next_pic_addr = Arc::as_ptr(&arc_pic) as usize;
+        self.retain_owner(arc_pic);
+        ic.pic_ptr.store(next_pic_addr, Ordering::Release);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "next_count <= PIC_ENTRIES (4) always fits in u32"
+        )]
+        ic.pic_count.store(next_count as u32, Ordering::Release);
+        true
+    }
+
+    fn replace_or_invalidate_target_addr(
+        &self,
+        old_fn_ptr: usize,
+        replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
+    ) -> bool {
+        if old_fn_ptr == 0 {
+            return false;
+        }
+        let mut any_changed = false;
+        for ic in &self.calls {
+            let state = ic.state.load(Ordering::Acquire);
+            match state {
+                CallIc::DIRECT_FAST => {
+                    if ic.fn_ptr.load(Ordering::Acquire) != old_fn_ptr
+                        && ic.state.load(Ordering::Acquire) == CallIc::DIRECT_FAST
+                    {
+                        continue;
+                    }
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    match ic.state.load(Ordering::Acquire) {
+                        CallIc::DIRECT_FAST if ic.fn_ptr.load(Ordering::Acquire) == old_fn_ptr => {
+                            any_changed = true;
+                            if let Some((new_fn_ptr, new_owner)) = replacement {
+                                self.retain_owner(Arc::clone(new_owner));
+                                ic.fn_ptr.store(new_fn_ptr, Ordering::Release);
+                            } else {
+                                ic.reset_locked();
+                            }
+                        }
+                        CallIc::POLYMORPHIC_FAST => {
+                            if self.update_polymorphic_locked(ic, old_fn_ptr, replacement) {
+                                any_changed = true;
+                            }
+                        }
+                        CallIc::MEGAMORPHIC
+                            if self.update_megamorphic_locked(ic, old_fn_ptr, replacement) =>
+                        {
+                            any_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                CallIc::POLYMORPHIC_FAST => {
+                    let pic_addr = ic.pic_ptr.load(Ordering::Acquire);
+                    // Inspect all `PIC_ENTRIES` non-zero slots rather than gating on a separately
+                    // loaded `pic_count`, and recheck if `ic` concurrently promoted to megamorphic.
+                    let needs_lock = if pic_addr == 0 {
+                        ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+                    } else {
+                        // SAFETY: `pic_addr` is an immutable `Arc<CallIcPic>` retained in `owners`.
+                        let pic = unsafe { &*(pic_addr as *const CallIcPic) };
+                        pic.fns.contains(&old_fn_ptr)
+                            || ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+                    };
+                    if !needs_lock {
+                        continue;
+                    }
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    match ic.state.load(Ordering::Acquire) {
+                        CallIc::POLYMORPHIC_FAST => {
+                            if self.update_polymorphic_locked(ic, old_fn_ptr, replacement) {
+                                any_changed = true;
+                            }
+                        }
+                        CallIc::MEGAMORPHIC
+                            if self.update_megamorphic_locked(ic, old_fn_ptr, replacement) =>
+                        {
+                            any_changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                CallIc::MEGAMORPHIC => {
+                    // Acquire `CallIcLockGuard` directly so concurrent `populate_call` promotions
+                    // to megamorphic can never race against a stale pre-loop snapshot.
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    if ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
+                        && self.update_megamorphic_locked(ic, old_fn_ptr, replacement)
+                    {
+                        any_changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                if sub.replace_or_invalidate_target_addr(old_fn_ptr, replacement) {
+                    any_changed = true;
+                }
+            }
+        }
+        any_changed
+    }
+
+    /// Returns the pinned address of the per-function CHA validity flag (`1` = valid, `0` = invalidated).
+    #[must_use]
+    pub fn cha_valid_ptr(&self) -> *const AtomicU32 {
+        &raw const self.cha_valid
+    }
+
+    /// Resets all direct/polymorphic call and `invokedynamic` inline-cache slots back to
+    /// `UNRESOLVED` (used after class redefinition or native-method prefix updates).
+    ///
+    /// Increments [`Self::call_epoch`] before resetting slots so any in-flight resolver refuses
+    /// to publish a stale pre-redefinition target.
+    pub fn reset_calls(&self) {
+        self.cha_valid.store(0, Ordering::SeqCst);
+        self.mega_profile_ready.store(0, Ordering::Release);
+        self.pic_miss_reopt_ready.store(0, Ordering::Release);
+        self.guarded_miss_hits.store(0, Ordering::Release);
+        self.t1_invocations.store(0, Ordering::Release);
+        self.t1_promote_ready.store(0, Ordering::Release);
+        self.call_epoch.fetch_add(1, Ordering::SeqCst);
+        self.megamorphic
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        for ic in &self.calls {
+            ic.reset();
+        }
+        for ic in &self.indys {
+            ic.reset();
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                sub.reset_calls();
+            }
+        }
+    }
+
+    /// Returns `true` if any populated `CallIc`, `AllocIc`, or `TypeCheckIc` slot in this table
+    /// caches a `type_id` matched by `contains_type_id`.
+    #[must_use]
+    pub fn references_type_ids(&self, contains_type_id: impl Fn(u32) -> bool) -> bool {
+        self.references_type_ids_dyn(&contains_type_id)
+    }
+
+    fn references_type_ids_dyn(&self, contains_type_id: &dyn Fn(u32) -> bool) -> bool {
+        for ic in &self.calls {
+            let pic_addr = ic.pic_ptr.load(Ordering::Acquire);
+            if pic_addr != 0 {
+                let count = ic.pic_len().min(PIC_ENTRIES);
+                // SAFETY: `pic_addr` points to an immutable `CallIcPic` retained in `self.owners`
+                // for the lifetime of `self`.
+                let pic = unsafe { &*(pic_addr as *const CallIcPic) };
+                for &tid in pic.tids.iter().take(count) {
+                    if tid != 0 && contains_type_id(tid) {
+                        return true;
+                    }
+                }
+            }
+        }
+        {
+            let mega = self
+                .megamorphic
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(_, tid) in mega.keys() {
+                if tid != 0 && contains_type_id(tid) {
+                    return true;
+                }
+            }
+        }
+        for ic in &self.allocs {
+            if ic.state.load(Ordering::Acquire) != AllocIc::UNRESOLVED {
+                let tid = ic.type_id.load(Ordering::Acquire);
+                if tid != 0 && contains_type_id(tid) {
+                    return true;
+                }
+            }
+        }
+        for ic in &self.type_checks {
+            let state = ic.state.load(Ordering::Acquire);
+            if state != TypeCheckIc::UNRESOLVED && state != TypeCheckIc::ANY_OBJECT {
+                let tid = ic.target_type_id.load(Ordering::Acquire);
+                if tid != 0 && contains_type_id(tid) {
+                    return true;
+                }
+                for slot in ic.pos_tids.iter().chain(ic.neg_tids.iter()) {
+                    let cached = slot.load(Ordering::Acquire);
+                    if cached != 0 && contains_type_id(cached) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for ic in &self.aastores {
+            for slot in [&ic.pair0, &ic.pair1] {
+                let packed = slot.load(Ordering::Acquire);
+                if packed != 0 {
+                    let arr_tid = (packed >> 32) as u32;
+                    let val_tid = packed as u32;
+                    if (arr_tid != 0 && contains_type_id(arr_tid))
+                        || (val_tid != 0 && contains_type_id(val_tid))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                if sub.references_type_ids_dyn(contains_type_id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resets all call/indy sites and any allocation or type-check sites matching an unloaded
+    /// `type_id` so recycled `TypeTable` IDs can never alias a previously unloaded class.
+    pub fn reset_for_unloaded_types(&self, contains_type_id: impl Fn(u32) -> bool) {
+        self.reset_for_unloaded_types_dyn(&contains_type_id);
+    }
+
+    fn reset_for_unloaded_types_dyn(&self, contains_type_id: &dyn Fn(u32) -> bool) {
+        self.reset_calls();
+        for ic in &self.allocs {
+            let tid = ic.type_id.load(Ordering::Acquire);
+            if tid != 0 && contains_type_id(tid) {
+                ic.state.store(AllocIc::UNRESOLVED, Ordering::Release);
+                ic.type_id.store(0, Ordering::Release);
+            }
+        }
+        for ic in &self.type_checks {
+            let tid = ic.target_type_id.load(Ordering::Acquire);
+            if tid != 0 && contains_type_id(tid) {
+                ic.state.store(TypeCheckIc::UNRESOLVED, Ordering::Release);
+                ic.target_type_id.store(0, Ordering::Release);
+                for slot in ic.pos_tids.iter().chain(ic.neg_tids.iter()) {
+                    slot.store(0, Ordering::Release);
+                }
+            } else {
+                for slot in ic.pos_tids.iter().chain(ic.neg_tids.iter()) {
+                    let cached = slot.load(Ordering::Acquire);
+                    if cached != 0 && contains_type_id(cached) {
+                        slot.store(0, Ordering::Release);
+                    }
+                }
+            }
+        }
+        for ic in &self.aastores {
+            for slot in [&ic.pair0, &ic.pair1] {
+                let packed = slot.load(Ordering::Acquire);
+                if packed != 0 {
+                    let arr_tid = (packed >> 32) as u32;
+                    let val_tid = packed as u32;
+                    if (arr_tid != 0 && contains_type_id(arr_tid))
+                        || (val_tid != 0 && contains_type_id(val_tid))
+                    {
+                        slot.store(0, Ordering::Release);
+                    }
+                }
+            }
+        }
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                sub.reset_for_unloaded_types_dyn(contains_type_id);
+            }
+        }
+    }
+}

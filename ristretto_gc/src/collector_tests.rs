@@ -802,3 +802,343 @@ fn flat_weak_phantom_survives_finalization_and_identity_checks_do_not_resurrect(
     assert!(jweak_a.same_target(&jweak_other));
     Ok(())
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn fence_handshake_runs_hooks_without_scanning_roots_in_idle() {
+    use std::sync::atomic::AtomicUsize;
+
+    fn on_sp(ctx: *mut ()) {
+        // SAFETY: `hook_hits` stays alive on the test stack until after the worker joins.
+        unsafe { &*ctx.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+    }
+    #[derive(Clone, Copy)]
+    struct SendPtr(*mut ());
+    // SAFETY: The target `AtomicUsize` stays alive until after `worker.join()`.
+    unsafe impl Send for SendPtr {}
+    fn on_det(_: *mut ()) {}
+
+    let gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+    let ctx = gc.register_context();
+    let root_scans = Arc::new(AtomicUsize::new(0));
+    let root_scans_clone = Arc::clone(&root_scans);
+    *ctx.slot()
+        .frame_root_scanner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move |_visitor| {
+        root_scans_clone.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let hook_hits = Arc::new(AtomicUsize::new(0));
+    let hook_hits_ptr = SendPtr(Arc::as_ptr(&hook_hits).cast_mut().cast::<()>());
+    let ready = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready_worker = Arc::clone(&ready);
+    let stop_worker = Arc::clone(&stop);
+
+    let worker = thread::spawn(move || {
+        let hook_hits_ptr = hook_hits_ptr;
+        ctx.with(|| {
+            // SAFETY: `hook_hits_ptr` remains valid until after `worker.join()`.
+            let _guard = unsafe {
+                crate::handshake::SafepointHookGuard::push(on_sp, on_det, hook_hits_ptr.0)
+            };
+            ready_worker.store(true, Ordering::Release);
+            while !stop_worker.load(Ordering::Acquire) {
+                ctx.poll_safepoint_if_needed();
+                thread::yield_now();
+            }
+        });
+    });
+
+    while !ready.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    gc.execute_fence_handshake();
+    stop.store(true, Ordering::Release);
+    worker.join().expect("worker joined");
+
+    assert!(
+        hook_hits.load(Ordering::Relaxed) >= 1,
+        "fence handshake must invoke thread-local safepoint hooks"
+    );
+    assert_eq!(
+        root_scans.load(Ordering::Relaxed),
+        0,
+        "fence handshake must NOT scan mutator roots during Idle"
+    );
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn revoke_biased_lock_handles_unheld_inflated_and_aba() {
+    use crate::FlatObjectKind;
+    use crate::header::{
+        BIAS_OWNER_MASK, BIAS_OWNER_SHIFT, HASH_BIT, INFLATED_LOCK_BIT, LOCK_MASK,
+        THIN_CONTENDED_BITS, THIN_LOCK_BIT,
+    };
+
+    fn inflate_if_contended(ptr: *mut ()) {
+        let h = ptr.cast::<ObjectHeader>();
+        // SAFETY: `h` stays rooted on the main thread until after `worker.join()`.
+        let mw = unsafe { &(*h).mark_word };
+        let mut word = mw.load(Ordering::Acquire);
+        if (word & LOCK_MASK) == THIN_CONTENDED_BITS {
+            loop {
+                let next = (word & !(LOCK_MASK | BIAS_OWNER_MASK)) | INFLATED_LOCK_BIT;
+                match mw.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(obs) => word = obs,
+                }
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    struct SendPtr(*mut ());
+    // SAFETY: `hdr` stays rooted on the main thread until after `worker.join()`.
+    unsafe impl Send for SendPtr {}
+    fn noop_det(_: *mut ()) {}
+
+    let gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+    let tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: 24,
+        ref_offsets: Box::new([]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 1,
+        klass_owner: None,
+    });
+    let (hdr, slot) = gc
+        .alloc_flat_zeroed_rooted(24, tid, 0, 0)
+        .expect("alloc instance");
+
+    // 1. Unheld biased header with identity hash: revocation clears bias + lock bits, preserves hash.
+    // SAFETY: `hdr` is rooted by `slot`.
+    let id = unsafe { gc.flat_object_identity(hdr) };
+    let owner7 = 7u64 << BIAS_OWNER_SHIFT;
+    // SAFETY: `hdr` is rooted by `slot`.
+    unsafe {
+        (*hdr)
+            .mark_word
+            .fetch_or(owner7 | THIN_LOCK_BIT, Ordering::AcqRel);
+        gc.revoke_biased_lock(hdr);
+        let after = (*hdr).mark_word.load(Ordering::Acquire);
+        assert_eq!(after & (LOCK_MASK | BIAS_OWNER_MASK), 0);
+        assert_ne!(after & HASH_BIT, 0);
+        assert_eq!(gc.flat_object_identity(hdr), id);
+    }
+
+    // 2. When a concurrent safepoint hook inflates a held biased lock (`11 -> 10` with owner cleared),
+    //    `revoke_biased_lock` preserves `INFLATED_LOCK_BIT` instead of clearing to `00`.
+    let ctx = gc.register_context();
+    let ready = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let ready_w = Arc::clone(&ready);
+    let stop_w = Arc::clone(&stop);
+    let hdr_ptr = SendPtr(hdr.cast::<()>());
+
+    // SAFETY: `hdr` is rooted by `slot`.
+    unsafe {
+        (*hdr)
+            .mark_word
+            .fetch_or(owner7 | THIN_LOCK_BIT, Ordering::AcqRel);
+    }
+    let worker = thread::spawn(move || {
+        let hdr_ptr = hdr_ptr;
+        ctx.with(|| {
+            // SAFETY: `hdr_ptr` stays valid until after `worker.join()`.
+            let _hook = unsafe {
+                crate::handshake::SafepointHookGuard::push(
+                    inflate_if_contended,
+                    noop_det,
+                    hdr_ptr.0,
+                )
+            };
+            ready_w.store(true, Ordering::Release);
+            while !stop_w.load(Ordering::Acquire) {
+                ctx.poll_safepoint_if_needed();
+                thread::yield_now();
+            }
+        });
+    });
+    while !ready.load(Ordering::Acquire) {
+        thread::yield_now();
+    }
+    // SAFETY: `hdr` is rooted by `slot`.
+    unsafe {
+        gc.revoke_biased_lock(hdr);
+        let after = (*hdr).mark_word.load(Ordering::Acquire);
+        assert_eq!(after & LOCK_MASK, INFLATED_LOCK_BIT);
+        assert_eq!(after & BIAS_OWNER_MASK, 0);
+    }
+    stop.store(true, Ordering::Release);
+    worker.join().expect("worker joined");
+
+    gc.unroot_flat_header(slot, hdr);
+}
+
+#[test]
+fn alloc_flat_clone_try_fast_copies_short_arrays_instances_and_rejects_refs() {
+    use crate::header::{HEADER_SIZE, IS_REFERENCE_BIT, TYPE_ID_BYTE_ARRAY};
+    use crate::{FlatObjectKind, HeapRef};
+
+    let gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+
+    // 1. Short primitive array (< 8 bytes payload) preserves every byte cleanly.
+    let (arr_hdr, arr_slot) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE + 3, TYPE_ID_BYTE_ARRAY, 3, 0)
+        .expect("alloc byte array");
+    // SAFETY: `arr_hdr` is rooted and has 3 payload bytes.
+    unsafe {
+        let p = ObjectHeader::payload_ptr(arr_hdr);
+        *p = 0x11;
+        *p.add(1) = 0x22;
+        *p.add(2) = 0x33;
+    }
+    // SAFETY: `arr_hdr` is rooted.
+    let (arr_clone, arr_clone_slot) =
+        unsafe { gc.alloc_flat_clone_try_fast(HeapRef(arr_hdr)) }.expect("clone byte array");
+    // SAFETY: `arr_clone` is rooted.
+    unsafe {
+        let p = ObjectHeader::payload_ptr(arr_clone);
+        assert_eq!([*p, *p.add(1), *p.add(2)], [0x11, 0x22, 0x33]);
+    }
+
+    // 2. Instance with both primitive and reference fields preserves references and primitives.
+    let ref_off = u32::try_from(HEADER_SIZE).expect("header size fits u32");
+    let prim_off =
+        u32::try_from(HEADER_SIZE + size_of::<*mut ObjectHeader>()).expect("offset fits u32");
+    let inst_size = (prim_off as usize) + 8;
+    let inst_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: u32::try_from(inst_size).expect("instance size fits u32"),
+        ref_offsets: Box::new([ref_off]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 42,
+        klass_owner: None,
+    });
+    let (inst_hdr, inst_slot) = gc
+        .alloc_flat_zeroed_rooted(inst_size, inst_tid, 0, 0)
+        .expect("alloc instance");
+    // SAFETY: `inst_hdr` is rooted and field offsets are within `inst_size`.
+    unsafe {
+        let base = inst_hdr.cast::<u8>();
+        base.add(ref_off as usize)
+            .cast::<*mut ObjectHeader>()
+            .write(arr_hdr);
+        base.add(prim_off as usize)
+            .cast::<u64>()
+            .write(0xDEAD_BEEF_CAFE_BABE);
+    }
+    // SAFETY: `inst_hdr` is rooted.
+    let (inst_clone, inst_clone_slot) =
+        unsafe { gc.alloc_flat_clone_try_fast(HeapRef(inst_hdr)) }.expect("clone instance");
+    // SAFETY: `inst_clone` is rooted.
+    unsafe {
+        let base = inst_clone.cast::<u8>();
+        assert_eq!(
+            base.add(ref_off as usize)
+                .cast::<*mut ObjectHeader>()
+                .read(),
+            arr_hdr
+        );
+        assert_eq!(
+            base.add(prim_off as usize).cast::<u64>().read(),
+            0xDEAD_BEEF_CAFE_BABE
+        );
+    }
+
+    // 3. `IS_REFERENCE_BIT` object is rejected by fast sync clone so async path registers it.
+    let (ref_hdr, ref_slot) = gc
+        .alloc_flat_zeroed_rooted(inst_size, inst_tid, 0, IS_REFERENCE_BIT)
+        .expect("alloc reference subclass");
+    // SAFETY: `ref_hdr` is rooted.
+    assert!(unsafe { gc.alloc_flat_clone_try_fast(HeapRef(ref_hdr)) }.is_err());
+
+    gc.unroot_flat_header(ref_slot, ref_hdr);
+    gc.unroot_flat_header(inst_clone_slot, inst_clone);
+    gc.unroot_flat_header(inst_slot, inst_hdr);
+    gc.unroot_flat_header(arr_clone_slot, arr_clone);
+    gc.unroot_flat_header(arr_slot, arr_hdr);
+}
+
+#[test]
+fn collector_status_cloning_and_bias_revocation_edge_paths() {
+    use crate::header::{
+        BIAS_OWNER_MASK, BIAS_OWNER_SHIFT, HEADER_SIZE, LOCK_MASK, THIN_CONTENDED_BITS,
+    };
+    use crate::{FlatObjectKind, HeapRef};
+
+    let gc = GarbageCollector::with_config(Configuration::builder().threads(0).build());
+    assert!(!gc.is_cycle_active());
+    let base_bytes = gc.live_bytes();
+
+    // 1. Zero-payload instance fast clone (`aligned_payload_len == 0`).
+    let empty_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::Instance,
+        instance_size: u32::try_from(HEADER_SIZE).expect("header size fits u32"),
+        ref_offsets: Box::new([]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 99,
+        klass_owner: None,
+    });
+    let (empty_hdr, empty_slot) = gc
+        .alloc_flat_zeroed_rooted(HEADER_SIZE, empty_tid, 0, 0)
+        .expect("alloc empty instance");
+    assert!(gc.live_bytes() > base_bytes);
+    // SAFETY: `empty_hdr` is rooted.
+    let (empty_clone, empty_clone_slot) =
+        unsafe { gc.alloc_flat_clone_try_fast(HeapRef(empty_hdr)) }.expect("clone empty instance");
+    assert_ne!(empty_clone, empty_hdr);
+
+    // 2. Reference array fast clone preserves every element pointer.
+    let ref_arr_tid = gc.types().register(TypeDescriptor {
+        kind: FlatObjectKind::ReferenceArray,
+        instance_size: u32::try_from(HEADER_SIZE).expect("header size fits u32"),
+        ref_offsets: Box::new([]),
+        reference_kind: None,
+        referent_offset: 0,
+        klass_token: 100,
+        klass_owner: None,
+    });
+    let ref_arr_bytes = HEADER_SIZE + 2 * size_of::<*mut ObjectHeader>();
+    let (rarr_hdr, rarr_slot) = gc
+        .alloc_flat_zeroed_rooted(ref_arr_bytes, ref_arr_tid, 2, 0)
+        .expect("alloc ref array");
+    // SAFETY: `rarr_hdr` is rooted with space for 2 reference slots.
+    unsafe {
+        let elems = ObjectHeader::payload_ptr(rarr_hdr).cast::<*mut ObjectHeader>();
+        elems.write(empty_hdr);
+        elems.add(1).write(std::ptr::null_mut());
+    }
+    // SAFETY: `rarr_hdr` is rooted.
+    let (rarr_clone, rarr_clone_slot) =
+        unsafe { gc.alloc_flat_clone_try_fast(HeapRef(rarr_hdr)) }.expect("clone ref array");
+    // SAFETY: `rarr_clone` is rooted with 2 reference slots.
+    unsafe {
+        let elems = ObjectHeader::payload_ptr(rarr_clone).cast::<*mut ObjectHeader>();
+        assert_eq!(elems.read(), empty_hdr);
+        assert!(elems.add(1).read().is_null());
+    }
+
+    // 3. `revoke_biased_lock` fast-returns on unbiased headers and revokes `THIN_CONTENDED_BITS`.
+    // SAFETY: `empty_hdr` is rooted.
+    unsafe {
+        gc.revoke_biased_lock(empty_hdr);
+        let biased_contended = (7u64 << BIAS_OWNER_SHIFT) | THIN_CONTENDED_BITS;
+        (*empty_hdr)
+            .mark_word
+            .store(biased_contended, Ordering::Release);
+        gc.revoke_biased_lock(empty_hdr);
+        let after = (*empty_hdr).mark_word.load(Ordering::Acquire);
+        assert_eq!(after & (LOCK_MASK | BIAS_OWNER_MASK), 0);
+    }
+
+    gc.unroot_flat_header(rarr_clone_slot, rarr_clone);
+    gc.unroot_flat_header(rarr_slot, rarr_hdr);
+    gc.unroot_flat_header(empty_clone_slot, empty_clone);
+    gc.unroot_flat_header(empty_slot, empty_hdr);
+}

@@ -625,6 +625,12 @@ pub(crate) enum RegOp {
         obj: u8,
         cp: u16,
     },
+    MonitorEnter {
+        obj: u8,
+    },
+    MonitorExit {
+        obj: u8,
+    },
 
     // --- Calls, returns, and cold-opcode fallback ---
     Invoke {
@@ -637,8 +643,8 @@ pub(crate) enum RegOp {
         src: u8,
         narrow: ReturnNarrow,
     },
-    /// Delegates rare/async opcodes (`athrow`, `invokedynamic`, `monitorenter`, `monitorexit`,
-    /// `multianewarray`, etc.) seamlessly to the canonical interpreter/async handler.
+    /// Delegates rare/async opcodes (`athrow`, `invokedynamic`, `multianewarray`, etc.) seamlessly
+    /// to the canonical interpreter/async handler.
     Fallback {
         jvm_idx: u32,
     },

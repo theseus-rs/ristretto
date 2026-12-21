@@ -625,7 +625,7 @@ impl GcObject {
     #[must_use]
     pub unsafe fn try_inflate_header_sync(header: *const ObjectHeader) -> bool {
         use ristretto_gc::header::{
-            INFLATED_LOCK_BIT, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT,
+            BIAS_OWNER_MASK, INFLATED_LOCK_BIT, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT,
         };
         use std::sync::atomic::Ordering;
 
@@ -636,7 +636,7 @@ impl GcObject {
             match word & LOCK_MASK {
                 INFLATED_LOCK_BIT => return true,
                 0 => {
-                    let next = (word & !LOCK_MASK) | INFLATED_LOCK_BIT;
+                    let next = (word & !(LOCK_MASK | BIAS_OWNER_MASK)) | INFLATED_LOCK_BIT;
                     match mw.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire)
                     {
                         Ok(_) => return true,
@@ -644,6 +644,13 @@ impl GcObject {
                     }
                 }
                 THIN_LOCK_BIT => {
+                    // Never transition a biased header (`BIAS_OWNER_MASK != 0`) to
+                    // `THIN_CONTENDED_BITS` outside `GarbageCollector::revoke_biased_lock`;
+                    // serializing biased `01 -> 11` transitions under `bias_revoke_lock` prevents
+                    // revocation ABA.
+                    if (word & BIAS_OWNER_MASK) != 0 {
+                        return false;
+                    }
                     let next = (word & !LOCK_MASK) | THIN_CONTENDED_BITS;
                     match mw.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire)
                     {
@@ -699,11 +706,50 @@ impl GcObject {
     #[must_use]
     pub fn try_inflate_monitor_sync(&self) -> bool {
         // SAFETY: `self` keeps `self.header` rooted and live.
-        unsafe { Self::try_inflate_header_sync(self.header) }
+        if unsafe { Self::try_inflate_header_sync(self.header) } {
+            return true;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.is_monitor_biased() {
+            // SAFETY: `self` keeps `self.header` rooted and live.
+            unsafe {
+                self.collector.revoke_biased_lock(self.header);
+                return Self::try_inflate_header_sync(self.header);
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if this object's monitor header is currently biased to a thread
+    /// (`(mark_word & BIAS_OWNER_MASK) != 0`).
+    #[inline]
+    #[must_use]
+    pub fn is_monitor_biased(&self) -> bool {
+        // SAFETY: `self` keeps `self.header` rooted and live.
+        unsafe { (&*self.header).is_monitor_biased() }
+    }
+
+    /// Clears any biased-lock owner ID in `mark_word[52..64]` while preserving the active
+    /// `LOCK_MASK` (`01`/`11`), `HASH_BIT`, `ID_HASH_MASK`, and GC bits.
+    #[inline]
+    pub fn clear_monitor_bias(&self) {
+        use ristretto_gc::header::BIAS_OWNER_MASK;
+        use std::sync::atomic::Ordering;
+
+        // SAFETY: `self` keeps `self.header` rooted and live.
+        let mw = unsafe { &(*self.header).mark_word };
+        let mut word = mw.load(Ordering::Acquire);
+        while (word & BIAS_OWNER_MASK) != 0 {
+            let next = word & !BIAS_OWNER_MASK;
+            match mw.compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(observed) => word = observed,
+            }
+        }
     }
 
     /// Ensures this object's monitor header state is inflated (`INFLATED_LOCK_BIT`), cooperatively
-    /// waiting if another thread currently owns a Fast-JIT thin lock on this object.
+    /// waiting if another thread currently owns a Fast-JIT thin or biased lock on this object.
     pub async fn inflate_monitor_async(&self) {
         #[cfg(not(target_family = "wasm"))]
         {
@@ -726,17 +772,18 @@ impl GcObject {
     }
 
     /// Atomically publishes the inflated monitor state (`10`) in this object's `mark_word` after
-    /// the current thin-lock owner has already acquired the heavy `Monitor`.
+    /// the current thin-lock owner has already acquired the heavy `Monitor`, clearing any
+    /// biased-lock owner bits in `mark_word[52..64]` while preserving `HASH_BIT` and `ObjectId`.
     #[inline]
     pub fn mark_monitor_inflated(&self) {
-        use ristretto_gc::header::{INFLATED_LOCK_BIT, LOCK_MASK};
+        use ristretto_gc::header::{BIAS_OWNER_MASK, INFLATED_LOCK_BIT, LOCK_MASK};
         use std::sync::atomic::Ordering;
 
         // SAFETY: `self` keeps `self.header` rooted and live.
         let mw = unsafe { &(*self.header).mark_word };
         let mut word = mw.load(Ordering::Relaxed);
         loop {
-            let next = (word & !LOCK_MASK) | INFLATED_LOCK_BIT;
+            let next = (word & !(LOCK_MASK | BIAS_OWNER_MASK)) | INFLATED_LOCK_BIT;
             match mw.compare_exchange_weak(word, next, Ordering::Release, Ordering::Relaxed) {
                 Ok(_) => return,
                 Err(observed) => word = observed,

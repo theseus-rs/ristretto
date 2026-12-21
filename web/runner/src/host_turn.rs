@@ -51,6 +51,14 @@ pub(super) fn drive_for_status<F: Future + ?Sized>(
     drive_for_status_until(runtime, request, max_turn, || false)
 }
 
+/// Wakes the active [`drive_for_status_until`] host-turn driver immediately (for example, when a
+/// GUI thread flushes a newly painted framebuffer) without marking the Tokio scheduler as idle.
+pub(super) fn wake_driver() {
+    if let Some(waker) = DRIVER.take() {
+        waker.wake();
+    }
+}
+
 /// Drives `request` up to `max_turn`, until the Tokio scheduler parks idle, or until
 /// `should_stop` returns `true` after at least one poll (for example, to flush newly painted
 /// GUI frames to the host canvas immediately instead of waiting for the rest of `max_turn`).
@@ -81,10 +89,8 @@ pub(super) fn drive_for_status_until<F: Future + ?Sized>(
                 return Poll::Ready((Poll::Pending, idle));
             }
         }
-        if !polled {
-            DRIVER.set(Some(cx.waker().clone()));
-            polled = true;
-        }
+        polled = true;
+        DRIVER.set(Some(cx.waker().clone()));
         match request.as_mut().poll(cx) {
             Poll::Ready(value) => Poll::Ready((Poll::Ready(value), true)),
             Poll::Pending => Poll::Pending,

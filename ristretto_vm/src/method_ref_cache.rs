@@ -355,14 +355,17 @@ pub struct ReceiverTarget {
     pub can_inline_interpret: bool,
 }
 
-/// The first slot is monomorphic; three additional slots cover small polymorphic sites.
-/// Once full, misses use normal lookup without replacing or growing the cache.
+/// The first slot is monomorphic; seven additional slots cover polymorphic OOP hierarchies
+/// (such as UI component trees and collection implementations). Once full, misses use normal
+/// lookup without replacing or growing the cache.
 #[derive(Debug, Default)]
 pub struct ReceiverCache {
-    targets: [OnceLock<ReceiverTarget>; 4],
+    targets: [OnceLock<ReceiverTarget>; Self::CAPACITY],
 }
 
 impl ReceiverCache {
+    /// Maximum number of distinct concrete receiver classes cached inline per call site.
+    pub const CAPACITY: usize = 8;
     pub fn get(&self, receiver_class: &Arc<Class>) -> Option<&ReceiverTarget> {
         self.get_by_ref(receiver_class.as_ref())
     }
@@ -380,7 +383,7 @@ impl ReceiverCache {
         for (idx, slot) in self.targets.iter().enumerate() {
             let target = slot.get()?;
             if target.receiver_type_id == tid {
-                #[expect(clippy::cast_possible_truncation, reason = "targets has 4 slots")]
+                #[expect(clippy::cast_possible_truncation, reason = "targets has 8 slots")]
                 return Some((idx as u8, target));
             }
         }
@@ -393,7 +396,7 @@ impl ReceiverCache {
         for (idx, slot) in self.targets.iter().enumerate() {
             let target = slot.get()?;
             if std::ptr::eq(Arc::as_ptr(&target.receiver_class), ptr) {
-                #[expect(clippy::cast_possible_truncation, reason = "targets has 4 slots")]
+                #[expect(clippy::cast_possible_truncation, reason = "targets has 8 slots")]
                 return Some((idx as u8, target));
             }
         }

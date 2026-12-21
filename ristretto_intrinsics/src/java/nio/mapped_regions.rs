@@ -161,25 +161,34 @@ impl MappedRegions {
                 .allocate(length.max(1))
                 .ok_or_else(|| OutOfMemoryError(format!("Unable to map {length} bytes")))?;
             if length > 0 {
-                let mut buf = Vec::new();
-                if buf.try_reserve_exact(length).is_err() {
-                    vm.native_memory().free(address);
-                    return Err(OutOfMemoryError(format!("Unable to map {length} bytes")).into());
-                }
-                buf.resize(length, 0);
-                let n = match managed_files::read_at(vm, fd, &mut buf, position).await {
-                    Ok(n) => n,
-                    Err(error) => {
-                        vm.native_memory().free(address);
-                        return Err(IoException(format!("map0: {error}")).into());
+                // Read in bounded 256 KiB chunks directly into `native_memory` so we never
+                // double peak allocation or exceed WASI single-hostcall `fd_pread` fuel limits,
+                // and loop until EOF so partial reads don't silently truncate mapped regions.
+                const CHUNK_BYTES: usize = 256 * 1024;
+                let mut chunk = vec![0u8; length.min(CHUNK_BYTES)];
+                let mut offset: usize = 0;
+                while offset < length {
+                    let want = (length - offset).min(chunk.len());
+                    let file_pos = position.saturating_add(offset as u64);
+                    let Some(buf) = chunk.get_mut(..want) else {
+                        break;
+                    };
+                    let n = match managed_files::read_at(vm, fd, buf, file_pos).await {
+                        Ok(n) => n,
+                        Err(error) => {
+                            vm.native_memory().free(address);
+                            return Err(IoException(format!("map0: {error}")).into());
+                        }
+                    };
+                    if n == 0 {
+                        break;
                     }
-                };
-                if n < length {
-                    for byte in buf.iter_mut().skip(n) {
-                        *byte = 0;
+                    let dst = address.saturating_add(i64::try_from(offset).unwrap_or(i64::MAX));
+                    if let Some(read_bytes) = chunk.get(..n) {
+                        vm.native_memory().write_bytes(dst, read_bytes);
                     }
+                    offset += n;
                 }
-                vm.native_memory().write_bytes(address, &buf);
             }
             address
         };

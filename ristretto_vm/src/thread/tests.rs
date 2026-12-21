@@ -107,6 +107,25 @@ async fn test_unpark() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_sleep_completes_accurately_and_wakes_on_interrupt() {
+    let thread = Arc::new(Thread::new(&Weak::new(), 77));
+    let start = std::time::Instant::now();
+    let interrupted = thread.sleep(Duration::from_millis(12)).await;
+    assert!(!interrupted);
+    assert!(start.elapsed() >= Duration::from_millis(12));
+
+    // Interruption during a long sleep must wake promptly without waiting for the timer.
+    let sleeper = Arc::clone(&thread);
+    let handle = tokio::spawn(async move { sleeper.sleep(Duration::from_secs(10)).await });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let interrupt_start = std::time::Instant::now();
+    thread.interrupt();
+    let was_interrupted = handle.await.expect("sleep task");
+    assert!(was_interrupted);
+    assert!(interrupt_start.elapsed() < Duration::from_secs(1));
+}
+
 fn classes_jar_path() -> PathBuf {
     let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     cargo_manifest
@@ -1684,5 +1703,38 @@ async fn test_verifier_preserves_exact_error_classes() -> Result<()> {
     )?;
     iface_class.set_parent(Some(object_class))?;
     thread.verify_class_if_needed(&vm, &iface_class).await?;
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn sleep_and_past_park_and_hrtimer_compaction_complete_cleanly() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+    // 1. Short sleep via `native_hrtimer` completes cleanly without hanging.
+    let interrupted = tokio::time::timeout(
+        Duration::from_secs(5),
+        thread.sleep(Duration::from_millis(5)),
+    )
+    .await
+    .expect("sleep must complete promptly");
+    assert!(!interrupted);
+
+    // 2. Absolute `park` in the past (`duration == Duration::ZERO`) returns immediately.
+    tokio::time::timeout(Duration::from_secs(5), thread.park(true, 1))
+        .await
+        .expect("past absolute park must return immediately")?;
+
+    // 3. Burst of canceled long-deadline timers triggers heap compaction without unbounded growth.
+    let far = std::time::Instant::now() + Duration::from_secs(30);
+    let mut guards = Vec::with_capacity(400);
+    for _ in 0..400 {
+        guards.push(super::native_hrtimer::schedule(far));
+    }
+    assert_eq!(guards.len(), 400);
+    guards.clear();
+    // Scheduling one more timer after dropping all 400 triggers tombstone pruning cleanly.
+    let next =
+        super::native_hrtimer::schedule(std::time::Instant::now() + Duration::from_millis(2));
+    drop(next);
     Ok(())
 }

@@ -48,7 +48,9 @@ use cranelift::jit::{
     ArenaMemoryProvider, BranchProtection, JITBuilder, JITMemoryKind, JITMemoryProvider, JITModule,
 };
 #[cfg(not(target_family = "wasm"))]
-use cranelift::module::{Linkage, Module, ModuleReloc, ModuleResult, default_libcall_names};
+use cranelift::module::{
+    Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult, default_libcall_names,
+};
 use cranelift::prelude::*;
 #[cfg(not(target_family = "wasm"))]
 use std::fmt::{Debug, Formatter};
@@ -60,6 +62,10 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::Ordering;
+
+/// Dedicated `UserExternalName` namespace for direct intra-function recursive self-calls
+/// (`colocated: true`), remapped to `ModuleRelocTarget::FunctionOffset(func_id, 0)` on publish.
+pub(crate) const SELF_CALL_NAMESPACE: u32 = 1;
 
 #[cfg(not(target_family = "wasm"))]
 /// Starting size for the first executable arena chunk (512 KiB).
@@ -338,21 +344,7 @@ impl HelperDecls {
             &[ptr, types::I32, ptr, types::I32, ptr, ptr],
             &[types::I64],
         )?;
-        let invoke_slow = decl(
-            symbols::INVOKE_SLOW,
-            &[
-                ptr,
-                types::I32,
-                ptr,
-                types::I32,
-                types::I32,
-                ptr,
-                ptr,
-                ptr,
-                types::I32,
-            ],
-            &[types::I64],
-        )?;
+        let invoke_slow = decl(symbols::INVOKE_SLOW, &[ptr, ptr, ptr], &[types::I64])?;
         let invokedynamic_slow = decl(
             symbols::INVOKEDYNAMIC_SLOW,
             &[
@@ -391,11 +383,7 @@ impl HelperDecls {
             &[ptr, ptr, ptr],
             &[types::I64],
         )?;
-        let deopt_trap = decl(
-            symbols::DEOPT_TRAP,
-            &[ptr, types::I32, ptr, ptr, types::I32],
-            &[types::I64],
-        )?;
+        let deopt_trap = decl(symbols::DEOPT_TRAP, &[ptr, ptr, ptr], &[types::I64])?;
         let frem = decl(symbols::FREM, &[types::F32, types::F32], &[types::F32])?;
         let drem = decl(symbols::DREM, &[types::F64, types::F64], &[types::F64])?;
         let sin = decl(symbols::SIN, &[types::F64], &[types::F64])?;
@@ -591,7 +579,19 @@ impl SharedJitArena {
         let func_id = jit_module.declare_anonymous_function(signature)?;
         let relocs: Vec<ModuleReloc> = mach_relocs
             .iter()
-            .map(|reloc| ModuleReloc::from_mach_reloc(reloc, func, func_id))
+            .map(|reloc| {
+                let mut mr = ModuleReloc::from_mach_reloc(reloc, func, func_id);
+                if matches!(
+                    mr.name,
+                    ModuleRelocTarget::User {
+                        namespace: SELF_CALL_NAMESPACE,
+                        index: 0,
+                    }
+                ) {
+                    mr.name = ModuleRelocTarget::FunctionOffset(func_id, 0);
+                }
+                mr
+            })
             .collect();
         jit_module.define_function_bytes(func_id, alignment, code_bytes, &relocs)?;
         jit_module.finalize_definitions()?;
@@ -771,6 +771,8 @@ mod tests {
             jit_stack_ptr: std::ptr::null_mut(),
             coop_budget: 0,
             coop_yield_pending: 0,
+            bias_mark_pattern: 0,
+            class_mirrors: std::ptr::null(),
         };
         for (func, offset) in &functions {
             // SAFETY: `func` still retains `Arc<SharedJitArena>` keeping code pages RX.
@@ -781,6 +783,147 @@ mod tests {
         // Dropping the final `FastFunction` releases `SharedJitArena` and frees every chunk.
         drop(functions);
         assert_eq!(live_chunks.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end direct self-call JIT compilation and execution test"
+    )]
+    fn direct_recursive_self_call_executes_without_call_ic() -> Result<()> {
+        struct SelfCallInliner;
+        impl crate::fast::InlineProvider for SelfCallInliner {
+            fn with_inline_callee(
+                &self,
+                _caller_class_ptr: usize,
+                _invoke_kind: u32,
+                _cp_index: u16,
+                _f: &mut crate::fast::InlineCalleeCallback<'_>,
+            ) -> bool {
+                false
+            }
+
+            fn is_tier2(&self) -> bool {
+                true
+            }
+
+            fn is_statically_bound_self_call(
+                &self,
+                _caller_class_ptr: usize,
+                _invoke_kind: u32,
+                _cp_index: u16,
+            ) -> bool {
+                true
+            }
+        }
+
+        extern "C" fn panic_invoke_slow() -> i64 {
+            panic!("direct self-call must not invoke CallIc slow path");
+        }
+
+        let mut syms = stub_symbols();
+        for (name, ptr) in &mut syms {
+            if *name == symbols::INVOKE_SLOW {
+                *ptr = panic_invoke_slow as *const u8;
+            }
+        }
+        let compiler = FastCompiler::new()?;
+
+        // `static int fib(int n) { if (n <= 1) return n; return fib(n - 1) + fib(n - 2); }`
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("DirectFib")?;
+        let code_idx = pool.add_utf8("Code")?;
+        let name_idx = pool.add_utf8("fib")?;
+        let desc_idx = pool.add_utf8("(I)I")?;
+        let self_ref = pool.add_method_ref(this_class, "fib", "(I)I")?;
+        let instructions = vec![
+            Instruction::Iload_0,
+            Instruction::Iconst_1,
+            Instruction::If_icmpgt(5),
+            Instruction::Iload_0,
+            Instruction::Ireturn,
+            Instruction::Iload_0,
+            Instruction::Iconst_1,
+            Instruction::Isub,
+            Instruction::Invokestatic(self_ref),
+            Instruction::Iload_0,
+            Instruction::Iconst_2,
+            Instruction::Isub,
+            Instruction::Invokestatic(self_ref),
+            Instruction::Iadd,
+            Instruction::Ireturn,
+        ];
+        let max_stack = instructions.max_stack(&pool)?;
+        let mut method = Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: vec![],
+        };
+        let max_locals = instructions.max_locals(&pool, &method)?;
+        method.attributes.push(Attribute::Code {
+            name_index: code_idx,
+            max_stack,
+            max_locals,
+            code: instructions,
+            exception_table: vec![],
+            attributes: vec![],
+        });
+        let cf = ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC,
+            constant_pool: pool,
+            this_class,
+            methods: vec![method],
+            ..Default::default()
+        };
+        let Some(fib_method) = cf.methods.first() else {
+            return Err(InternalError("missing fib test method".to_owned()));
+        };
+        let func = compiler.compile_with_inliner(
+            &cf,
+            fib_method,
+            1,
+            1,
+            TEST_HEAP,
+            &syms,
+            &SelfCallInliner,
+        )?;
+        let flag = 0u8;
+        let mut ctx = FastJitContext {
+            tlab_cursor: std::ptr::null_mut(),
+            tlab_limit: std::ptr::null_mut(),
+            tlab_span_start: std::ptr::null_mut(),
+            alloc_mark_word: 0,
+            local_alloc_objects: 0,
+            safepoint_flag: std::ptr::from_ref(&flag),
+            satb_active: std::ptr::from_ref(&flag),
+            card_table_bias: std::ptr::null_mut(),
+            arena_base: 0,
+            arena_len: 0,
+            shadow_frame_top: std::ptr::null(),
+            pending_exception: 0,
+            vm_ctx: std::ptr::null_mut(),
+            object_array_type_id: 0,
+            call_depth: 0,
+            vector_tids: std::ptr::null(),
+            thin_lock_obj: 0,
+            thin_lock_depth: 0,
+            thin_lock_prev_len: 0,
+            thin_lock_prev_objs: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_prev_depths: [0; FastJitContext::THIN_LOCK_PREV_SLOTS],
+            thin_lock_pad: 0,
+            jit_stack_ptr: std::ptr::null_mut(),
+            coop_budget: 0,
+            coop_yield_pending: 0,
+            bias_mark_pattern: 0,
+            class_mirrors: std::ptr::null(),
+        };
+        // SAFETY: `func` is a finalized native JIT function compiled in `compiler`'s arena.
+        let out = unsafe { func.call_raw(&raw mut ctx, &[10]) };
+        assert_eq!(i32::try_from(out).ok(), Some(55));
+        assert_eq!(ctx.call_depth, 0);
+        assert!(ctx.shadow_frame_top.is_null());
         Ok(())
     }
 }

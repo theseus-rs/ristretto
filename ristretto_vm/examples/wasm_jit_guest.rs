@@ -40,9 +40,10 @@ fn main() -> std::process::ExitCode {
 mod guest {
     use ristretto_classloader::Value;
     use ristretto_gc::{Configuration as GcConfig, GarbageCollector};
-    use ristretto_types::VM as _;
+    use ristretto_types::{DisplayBackend, DisplayEvent, Modifiers, VM as _};
     use ristretto_vm::{
-        ClassPath, ConfigurationBuilder, Error, Result, VM, VerifyMode, WasmJitHost,
+        ClassPath, ConfigurationBuilder, Error, Result, VM, VerifyMode, VirtualDisplayBackend,
+        WasmJitHost,
     };
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -714,8 +715,349 @@ mod guest {
         match res {
             Ok(_) | Err(Error::Exit(0)) => Ok(()),
             Err(Error::Exit(code)) => Err(format!("Java main exited with non-zero code {code}")),
+            Err(Error::Throwable(t)) => {
+                let _ = vm
+                    .invoke(
+                        "java.lang.Throwable",
+                        "printStackTrace()V",
+                        std::slice::from_ref(&t),
+                    )
+                    .await;
+                Err(format!("Java main failed: Throwable({t:?})"))
+            }
             Err(err) => Err(format!("Java main failed: {err:?}")),
         }
+    }
+
+    fn hash_vga_region(width: u32, height: u32, pixels: &[u32]) -> u32 {
+        let w = width as usize;
+        let h = height as usize;
+        let start = 48.min(h).saturating_mul(w);
+        let Some(vga) = pixels.get(start..) else {
+            return 0;
+        };
+        if vga.is_empty() {
+            return 0;
+        }
+        let step = (vga.len() / 512).max(1);
+        let mut hash = 2_166_136_261u32;
+        for &px in vga.iter().step_by(step) {
+            hash = (hash ^ (px & 0x00FF_FFFF)).wrapping_mul(16_777_619);
+        }
+        hash
+    }
+
+    fn count_doom_vga_metrics(width: u32, height: u32, pixels: &[u32]) -> (usize, usize, usize) {
+        let stride = width as usize;
+        let rows = height as usize;
+        let mut toolbar_dark = 0usize;
+        for row_y in 0..36.min(rows) {
+            if let Some(row) = pixels.get(row_y * stride..(row_y + 1) * stride) {
+                toolbar_dark += row
+                    .iter()
+                    .filter(|&&px| (px & 0x00FF_FFFF) == 0x001E_293B)
+                    .count();
+            }
+        }
+        let mut doom_pixels = 0usize;
+        let mut colors = std::collections::HashSet::new();
+        for row_y in 48.min(rows)..rows {
+            let Some(row) = pixels.get(row_y * stride..(row_y + 1) * stride) else {
+                continue;
+            };
+            for &px in row {
+                let rgb = px & 0x00FF_FFFF;
+                if rgb == 0 || rgb == 0x00EE_EEEE {
+                    continue;
+                }
+                let r = (rgb >> 16) & 0xFF;
+                let g = (rgb >> 8) & 0xFF;
+                let b = rgb & 0xFF;
+                if r > 30 || g > 30 || b > 30 {
+                    doom_pixels += 1;
+                }
+                if colors.len() < 32 {
+                    colors.insert(rgb);
+                }
+            }
+        }
+        (toolbar_dark, doom_pixels, colors.len())
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "FPS and MHz telemetry computes floating-point averages"
+    )]
+    async fn run_jpc_gui_fps_suite(
+        args: &GuestArgs,
+        host: &Arc<WasmtimeGuestJitHost>,
+    ) -> std::result::Result<(), String> {
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let backend = Arc::new(VirtualDisplayBackend::new(1024, 768));
+        let recording = Arc::new(AtomicBool::new(false));
+        let frame_events: Arc<Mutex<Vec<(Instant, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let backend_cb = Arc::clone(&backend);
+            let recording_cb = Arc::clone(&recording);
+            let events_cb = Arc::clone(&frame_events);
+            backend.set_flush_callback(Arc::new(move |win| {
+                if !recording_cb.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(wid) = win else {
+                    return;
+                };
+                let mut hash = 0u32;
+                let mut ok = false;
+                backend_cb.with_surface(wid, &mut |pixels, w, h| {
+                    if w >= 300 && h >= 200 {
+                        hash = hash_vga_region(w, h, pixels);
+                        ok = true;
+                    }
+                });
+                if ok && let Ok(mut guard) = events_cb.lock() {
+                    guard.push((Instant::now(), hash));
+                }
+            }));
+        }
+
+        let gc = GarbageCollector::with_config(
+            GcConfig::builder()
+                .max_heap_bytes(args.heap_mib.saturating_mul(1024 * 1024))
+                .threads(0)
+                .build(),
+        );
+        let mut builder = ConfigurationBuilder::new()
+            .java_home(args.java_home.clone())
+            .garbage_collector(gc)
+            .interpreted(args.interpreted)
+            .batch_compilation(!args.xbatch)
+            .add_system_property("os.name", "Linux")
+            .display_backend(Arc::clone(&backend) as Arc<dyn DisplayBackend>);
+        if !args.interpreted {
+            builder = builder.wasm_jit_host(Arc::clone(host) as Arc<dyn WasmJitHost>);
+        }
+        if let Some(jar) = &args.jar {
+            builder = builder.jar(jar.clone());
+        }
+        let config = builder
+            .build()
+            .map_err(|e| format!("config error: {e:?}"))?;
+        let vm = VM::new(config)
+            .await
+            .map_err(|e| format!("VM::new failed: {e:?}"))?;
+
+        let arg_refs: Vec<&str> = args.main_args.iter().map(String::as_str).collect();
+        vm.invoke_main(&arg_refs)
+            .await
+            .map_err(|e| format!("invoke_main failed: {e:?}"))?;
+
+        let vm_bg = Arc::clone(&vm);
+        let measure_fut = async {
+            let mut rendered_wid = None;
+            for _ in 0..600 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                for wid in backend.window_list() {
+                    if !backend.is_window_visible(wid) {
+                        continue;
+                    }
+                    let Some((w, h, pixels)) = backend.snapshot_window(wid) else {
+                        continue;
+                    };
+                    let (toolbar_dark, doom_pixels, colors) = count_doom_vga_metrics(w, h, &pixels);
+                    if toolbar_dark > 2000 && doom_pixels > 50_000 && colors >= 16 {
+                        rendered_wid = Some(wid);
+                        break;
+                    }
+                }
+                if rendered_wid.is_some() {
+                    break;
+                }
+            }
+            let Some(wid) = rendered_wid else {
+                return Err("DOOM did not reach VGA graphics mode in WASI GUI".to_owned());
+            };
+
+            // Enter E1M1 gameplay (same 4x Enter sequence as native and browser benchmarks).
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            for step in 0..4i64 {
+                backend.push_event(DisplayEvent::KeyPressed {
+                    window: wid,
+                    key_code: 0x0A,
+                    key_location: 1,
+                    key_char: Some('\n'),
+                    raw_code: 0,
+                    modifiers: Modifiers::empty(),
+                    timestamp_ms: step * 10 + 1,
+                });
+                backend.push_event(DisplayEvent::KeyReleased {
+                    window: wid,
+                    key_code: 0x0A,
+                    key_location: 1,
+                    key_char: Some('\n'),
+                    raw_code: 0,
+                    modifiers: Modifiers::empty(),
+                    timestamp_ms: step * 10 + 2,
+                });
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+            // Warm up steady state.
+            tokio::time::sleep(Duration::from_secs(8)).await;
+
+            backend.push_event(DisplayEvent::KeyPressed {
+                window: wid,
+                key_code: 0x27,
+                key_location: 1,
+                key_char: None,
+                raw_code: 0,
+                modifiers: Modifiers::empty(),
+                timestamp_ms: 100,
+            });
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            recording.store(true, Ordering::Relaxed);
+            let measure_start = Instant::now();
+            let mut prev_idx = 0usize;
+            let mut last_hash = 0u32;
+            let mut has_last_hash = false;
+            let mut total_flushes = 0usize;
+            let mut total_distinct = 0usize;
+            let mut min_sec_distinct = usize::MAX;
+            let mut mhz_samples = Vec::new();
+            let mut first_distinct_t: Option<Instant> = None;
+            let mut last_distinct_t: Option<Instant> = None;
+            let mut prev_distinct_t: Option<Instant> = None;
+            let mut prev_host_compiled = host.compiled.load(Ordering::Relaxed);
+            let mut prev_jit_compile_ms = vm.metrics().total_compile_time_ms();
+            let _ = vm.garbage_collector().drain_completed_cycles();
+
+            for sec in 1..=10u64 {
+                let target = measure_start + Duration::from_secs(sec);
+                let now = Instant::now();
+                if target > now {
+                    tokio::time::sleep(target - now).await;
+                }
+                let title = backend
+                    .all_window_snapshots()
+                    .into_iter()
+                    .find(|w| w.id == wid)
+                    .map_or_default(|w| w.title);
+                if let Some(mhz_str) = title
+                    .rsplit("— ")
+                    .next()
+                    .and_then(|s| s.strip_suffix(" MHz"))
+                    && let Ok(mhz) = mhz_str.trim().parse::<f64>()
+                {
+                    mhz_samples.push(mhz);
+                }
+                let slice: Vec<(Instant, u32)> = {
+                    let guard = frame_events
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let out = guard.get(prev_idx..).unwrap_or_default().to_vec();
+                    prev_idx = guard.len();
+                    out
+                };
+                let mut distinct = 0usize;
+                let mut dts_ms = Vec::new();
+                for &(t, h) in &slice {
+                    if !has_last_hash || h != last_hash {
+                        distinct += 1;
+                        last_hash = h;
+                        has_last_hash = true;
+                        if first_distinct_t.is_none() {
+                            first_distinct_t = Some(t);
+                        }
+                        last_distinct_t = Some(t);
+                        if let Some(prev_t) = prev_distinct_t {
+                            let dt = t.saturating_duration_since(prev_t).as_secs_f64() * 1000.0;
+                            dts_ms.push(dt);
+                        }
+                        prev_distinct_t = Some(t);
+                    }
+                }
+                dts_ms.sort_by(f64::total_cmp);
+                let med_dt = dts_ms.get(dts_ms.len() / 2).copied().unwrap_or(0.0);
+                let max_dt = dts_ms.last().copied().unwrap_or(0.0);
+                let over40 = dts_ms.iter().filter(|&&d| d > 40.0).count();
+                total_flushes += slice.len();
+                total_distinct += distinct;
+                min_sec_distinct = min_sec_distinct.min(distinct);
+                let cur_host_compiled = host.compiled.load(Ordering::Relaxed);
+                let delta_compiled = cur_host_compiled.saturating_sub(prev_host_compiled);
+                prev_host_compiled = cur_host_compiled;
+                let cur_jit_compile_ms = vm.metrics().total_compile_time_ms();
+                let delta_jit_ms = cur_jit_compile_ms.saturating_sub(prev_jit_compile_ms);
+                prev_jit_compile_ms = cur_jit_compile_ms;
+                let cycles = vm.garbage_collector().drain_completed_cycles();
+                eprintln!(
+                    "[wasi_gui_doom] sec {sec}: title=\"{title}\" flushes={}/s distinct={distinct}/s dt(med={med_dt:.1}ms max={max_dt:.1}ms >40ms={over40}) comp=+{delta_compiled} jit_ms=+{delta_jit_ms} gc=+{}",
+                    slice.len(),
+                    cycles.len(),
+                );
+            }
+            let elapsed_s = measure_start.elapsed().as_secs_f64();
+            recording.store(false, Ordering::Relaxed);
+            backend.push_event(DisplayEvent::KeyReleased {
+                window: wid,
+                key_code: 0x27,
+                key_location: 1,
+                key_char: None,
+                raw_code: 0,
+                modifiers: Modifiers::empty(),
+                timestamp_ms: 200,
+            });
+            backend.push_event(DisplayEvent::WindowCloseRequested { window: wid });
+
+            let span_s = match (first_distinct_t, last_distinct_t) {
+                (Some(a), Some(b)) => b.saturating_duration_since(a).as_secs_f64(),
+                _ => 0.0,
+            };
+            let true_fps = if span_s > 0.0 && total_distinct >= 2 {
+                (total_distinct - 1) as f64 / span_s
+            } else {
+                0.0
+            };
+            let avg_fps = total_distinct as f64 / elapsed_s;
+            let avg_mhz = if mhz_samples.is_empty() {
+                0.0
+            } else {
+                mhz_samples.iter().sum::<f64>() / mhz_samples.len() as f64
+            };
+            Ok((
+                elapsed_s,
+                avg_mhz,
+                total_flushes,
+                total_distinct,
+                avg_fps,
+                true_fps,
+                min_sec_distinct,
+            ))
+        };
+
+        let result = tokio::select! {
+            _ = vm_bg.drive_background_tasks() => {
+                Err("VM background tasks exited unexpectedly".to_owned())
+            }
+            res = measure_fut => res,
+        };
+        vm.cancel_background_tasks();
+        let (
+            elapsed_s,
+            avg_mhz,
+            total_flushes,
+            total_distinct,
+            avg_fps,
+            true_fps,
+            min_sec_distinct,
+        ) = result?;
+        report_metrics("jpc_gui_fps", &vm, host);
+        println!(
+            "WASI_GUI_DOOM_SUMMARY: elapsed={elapsed_s:.3}s avgMhz={avg_mhz:.2} totalFlushes={total_flushes} totalDistinct={total_distinct} avgDistinct={avg_fps:.2} trueFps={true_fps:.2} minSec={min_sec_distinct}",
+        );
+        Ok(())
     }
 
     pub(super) fn run_guest() -> std::result::Result<(), String> {
@@ -723,12 +1065,14 @@ mod guest {
         let host = Arc::new(WasmtimeGuestJitHost::default());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
+            .event_interval(1)
             .build()
             .map_err(|err| format!("tokio runtime failed: {err}"))?;
         runtime.block_on(async {
             match args.suite.as_deref() {
                 Some("fast_jit") => run_fast_jit_suite(&args, &host).await,
                 Some("tier2_jit") => run_tier2_jit_suite(&args, &host).await,
+                Some("jpc_gui_fps") => run_jpc_gui_fps_suite(&args, &host).await,
                 Some(other) => Err(format!("unknown --suite {other}")),
                 None => run_main_entry(&args, &host).await,
             }

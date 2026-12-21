@@ -100,7 +100,7 @@ pub struct VM {
     /// The VM member handles used for dynamic invocation
     member_handles: HandleManager<String, MemberHandle>,
     /// The string pool for interned strings
-    string_pool: StringPool,
+    string_pool: Arc<StringPool>,
     /// Call site cache for caching resolved call sites.
     call_site_cache: CallSiteCache,
     pub(crate) resolved_constants: ReferenceCache<OnceLock<Result<ClassHeapValue, ClassHeapValue>>>,
@@ -1211,6 +1211,10 @@ impl VM {
 
     /// The string pool is used to store and intern strings for the VM.
     pub(crate) fn string_pool(&self) -> &StringPool {
+        &self.string_pool
+    }
+
+    pub(crate) fn string_pool_arc(&self) -> &Arc<StringPool> {
         &self.string_pool
     }
 

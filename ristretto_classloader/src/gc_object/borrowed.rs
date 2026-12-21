@@ -5,7 +5,7 @@ use super::{
     primitive_array_element_size,
 };
 use crate::Error::InvalidValueType;
-use crate::{Result, Value};
+use crate::{Class, FlatFieldKind, Result, Value};
 use ristretto_gc::{
     FlatObjectKind, GarbageCollector, HeapRef, ObjectHeader, ObjectId, TYPE_ID_DOUBLE_ARRAY,
 };
@@ -102,6 +102,14 @@ impl<'a> BorrowedObject<'a> {
         unsafe { (&*self.header).aux as usize }
     }
 
+    /// Returns `true` if this object's monitor header is currently biased to a thread.
+    #[inline]
+    #[must_use]
+    pub fn is_monitor_biased(self) -> bool {
+        // SAFETY: `self.header` is live for `'a`.
+        unsafe { (&*self.header).is_monitor_biased() }
+    }
+
     /// Returns or lazily initializes the stable 48-bit [`ObjectId`] in `ObjectHeader::mark_word`.
     #[inline]
     #[must_use]
@@ -150,6 +158,49 @@ impl<'a> BorrowedObject<'a> {
         let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
         let mirror_hdr = class.cached_object_header();
         (!mirror_hdr.is_null()).then_some(BorrowedReturn::PinnedHeader(mirror_hdr))
+    }
+
+    /// Returns whether this borrowed object's linked class declares a non-empty finalizer, or
+    /// `None` if the class layout is not yet linked. Arrays never have finalizers.
+    #[inline]
+    #[must_use]
+    pub fn has_finalizer_fast(self) -> Option<bool> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return Some(false);
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        class.has_finalizer_fast()
+    }
+
+    /// Non-blocking synchronous shallow clone for arrays and linked non-finalizable `Cloneable`
+    /// instances. Returns `None` if `CloneNotSupportedException`, finalizer registration, or async
+    /// GC recovery is needed so the caller can fall back to the async `Object.clone()` intrinsic.
+    #[inline]
+    #[must_use]
+    pub fn try_clone_fast(self, finalization_enabled: bool) -> Option<GcObject> {
+        let tid = self.type_id();
+        if tid > TYPE_ID_DOUBLE_ARRAY {
+            let desc = self.collector.types().get(tid)?;
+            if desc.kind == FlatObjectKind::Instance {
+                // SAFETY: `self.header` is live for `'a`.
+                let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+                if class.is_cloneable_fast() != Some(true) {
+                    return None;
+                }
+                if finalization_enabled && class.has_finalizer_fast() != Some(false) {
+                    return None;
+                }
+            }
+        }
+        // SAFETY: `self.header` is live and caller-rooted for `'a`.
+        let (dst, slot) = unsafe {
+            self.collector
+                .alloc_flat_clone_try_fast(HeapRef(self.header))
+                .ok()?
+        };
+        Some(GcObject::from_owned_root(self.collector, dst, slot))
     }
 
     /// Copies `length` elements from `self[src_pos..]` into `dst[dst_pos..]` using raw atomic
@@ -218,6 +269,51 @@ impl<'a> BorrowedObject<'a> {
             );
         }
         Ok(())
+    }
+
+    /// Returns a borrowed [`Class`] for non-primitive-array flat heap objects with zero
+    /// `Arc` refcount or `GlobalRoots` churn. Returns `None` for primitive arrays.
+    #[inline]
+    #[must_use]
+    pub fn class_ref_fast(self) -> Option<&'a Class> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        unsafe { flat_header_class_ref(self.collector, self.header) }
+    }
+
+    /// Reads an inline `long` instance field by name from a linked flat heap object without
+    /// allocating or updating `GlobalRoots`. Returns `None` for arrays, unlinked classes, or
+    /// missing/non-`long` fields.
+    #[inline]
+    #[must_use]
+    pub fn field_i64_fast(self, name: &str) -> Option<i64> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let slot = class.field_offset(name).ok()?;
+        let (byte_offset, kind) = class.field_byte_offset(slot).ok()?;
+        if kind != FlatFieldKind::Long {
+            return None;
+        }
+        // SAFETY: `byte_offset` is a verified 8-byte-aligned `i64` slot within `self.header`'s
+        // flat layout. Use `AtomicI64::load(Acquire)` so concurrent `AtomicI64::store` (e.g.,
+        // `volatile long Thread.eetop`) has no data-race UB, preserves JMM Acquire ordering on
+        // ARM64, and never tears on 32-bit targets.
+        let val = unsafe {
+            let ptr = self
+                .header
+                .cast::<u8>()
+                .add(byte_offset as usize)
+                .cast::<portable_atomic::AtomicI64>();
+            (*ptr).load(std::sync::atomic::Ordering::Acquire)
+        };
+        Some(val)
     }
 
     /// Promotes this borrowed reference into an owning rooted [`GcObject`].

@@ -147,12 +147,134 @@ struct MergeChildren {
     inner: AHashMap<Block, Vec<Block>>,
 }
 
+/// Marks cold blocks dominated by hot blocks in reducible CFGs as wrapped Wasm `block` targets,
+/// prioritizing loop-exiting and shallowest-dominator cold blocks while staying within Wasm's
+/// nesting-depth limits.
+fn wrap_reducible_cold_blocks(
+    func: &Function,
+    entry: Block,
+    rpo: &[Block],
+    idom: &AHashMap<Block, Block>,
+    resolve_attach_parent: &impl Fn(Block, Block) -> (Block, bool),
+    is_block_wrapped: &mut AHashSet<Block>,
+) {
+    const MAX_EXTRA_COLD_PER_PARENT: usize = 160;
+    // Keep total Wasm structured control-flow nesting safely below Wasm's 1,000-block limit
+    // across all descendants (including `BrTable` target ladders, `if`, and `loop` scopes).
+    const MAX_TOTAL_SUBTREE_NESTING: usize = 800;
+    let mut dom_depth: AHashMap<Block, usize> = AHashMap::with_capacity(rpo.len());
+    let mut dom_children: AHashMap<Block, Vec<Block>> = AHashMap::with_capacity(rpo.len());
+    dom_depth.insert(entry, 0);
+    for &b in rpo {
+        if b != entry
+            && let Some(&p) = idom.get(&b)
+        {
+            let d = dom_depth.get(&p).copied().unwrap_or(0) + 1;
+            dom_depth.insert(b, d);
+            dom_children.entry(p).or_default().push(b);
+        }
+    }
+    // Account for per-block Wasm wrappers (`if`/`loop` + `BrTable` unique target block ladder).
+    let mut base_weight: AHashMap<Block, usize> = AHashMap::with_capacity(rpo.len());
+    for &b in rpo {
+        let mut w = 2usize; // conservative margin for `loop` / `if` nesting at `b`
+        if is_br_table_block(func, b) {
+            let mut uniq: AHashSet<Block> = AHashSet::default();
+            for succ in block_successors(func, b) {
+                uniq.insert(succ);
+            }
+            w = w.saturating_add(uniq.len() + 2);
+        }
+        base_weight.insert(b, w);
+    }
+    let mut wrapped_per_parent: AHashMap<Block, usize> = AHashMap::default();
+    for &b in is_block_wrapped.iter() {
+        if let Some(&parent) = idom.get(&b) {
+            let (attach, _) = resolve_attach_parent(b, parent);
+            *wrapped_per_parent.entry(attach).or_insert(0) += 1;
+        }
+    }
+    // Bottom-up DP: `subtree_max_nesting[u]` = maximum Wasm block nesting added by `u` and any
+    // descendant in `u`'s dominator subtree.
+    let mut subtree_max_nesting: AHashMap<Block, usize> = AHashMap::with_capacity(rpo.len());
+    for &u in rpo.iter().rev() {
+        let child_max = dom_children.get(&u).map_or(0, |cs| {
+            cs.iter()
+                .map(|c| subtree_max_nesting.get(c).copied().unwrap_or(0))
+                .max()
+                .unwrap_or(0)
+        });
+        let self_w = base_weight.get(&u).copied().unwrap_or(2)
+            + wrapped_per_parent.get(&u).copied().unwrap_or(0);
+        subtree_max_nesting.insert(u, self_w.saturating_add(child_max));
+    }
+    let mut extra_per_parent: AHashMap<Block, usize> = AHashMap::default();
+    let mut candidates: Vec<(bool, usize, usize, Block, Block)> = Vec::new();
+    for (rpo_idx, &b) in rpo.iter().enumerate() {
+        if b != entry
+            && !is_block_wrapped.contains(&b)
+            && func.layout.is_cold(b)
+            && let Some(&parent) = idom.get(&b)
+            && !func.layout.is_cold(parent)
+        {
+            let (attach, exits_loop) = resolve_attach_parent(b, parent);
+            let depth = dom_depth.get(&attach).copied().unwrap_or(0);
+            candidates.push((!exits_loop, depth, rpo_idx, b, attach));
+        }
+    }
+    candidates.sort_unstable_by_key(|&(not_exit, depth, rpo_idx, _, _)| (not_exit, depth, rpo_idx));
+    for (_, _, _, b, attach) in candidates {
+        let cur_extra = extra_per_parent.get(&attach).copied().unwrap_or(0);
+        if cur_extra >= MAX_EXTRA_COLD_PER_PARENT {
+            continue;
+        }
+        // Compute strict ancestor nesting above `attach` PLUS the full max nesting of `attach`'s
+        // dominator subtree (including any `BrTable` blocks below `attach`).
+        let mut ancestor_nesting = 0usize;
+        let mut cur = idom.get(&attach).copied();
+        while let Some(node) = cur {
+            ancestor_nesting = ancestor_nesting
+                .saturating_add(base_weight.get(&node).copied().unwrap_or(2))
+                .saturating_add(wrapped_per_parent.get(&node).copied().unwrap_or(0));
+            cur = idom.get(&node).copied();
+        }
+        let projected_max = ancestor_nesting
+            .saturating_add(subtree_max_nesting.get(&attach).copied().unwrap_or(0))
+            .saturating_add(1);
+        if projected_max >= MAX_TOTAL_SUBTREE_NESTING {
+            continue;
+        }
+        is_block_wrapped.insert(b);
+        *extra_per_parent.entry(attach).or_insert(0) += 1;
+        *wrapped_per_parent.entry(attach).or_insert(0) += 1;
+        // Propagate the +1 weight increase up `attach`'s ancestor chain.
+        let mut upd = Some(attach);
+        while let Some(u) = upd {
+            let child_max = dom_children.get(&u).map_or(0, |cs| {
+                cs.iter()
+                    .map(|c| subtree_max_nesting.get(c).copied().unwrap_or(0))
+                    .max()
+                    .unwrap_or(0)
+            });
+            let self_w = base_weight.get(&u).copied().unwrap_or(2)
+                + wrapped_per_parent.get(&u).copied().unwrap_or(0);
+            subtree_max_nesting.insert(u, self_w.saturating_add(child_max));
+            upd = idom.get(&u).copied();
+        }
+    }
+}
+
 /// Identifies block-wrapped merge targets and partitions them into inner-loop and outer-loop
 /// dominator-tree merge children (sorted in ascending RPO order).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CFG merge partitioning needs layout, RPO positions, dominators, and natural loops"
+)]
 fn compute_merge_children(
     func: &Function,
     entry: Block,
     rpo: &[Block],
+    rpo_pos: &AHashMap<Block, usize>,
     forward_pred_count: &AHashMap<Block, usize>,
     idom: &AHashMap<Block, Block>,
     is_reducible: bool,
@@ -173,6 +295,33 @@ fn compute_merge_children(
             }
         }
     }
+    // Out-of-line cold blocks (e.g. NPE/AIOOBE/deopt/slow-path handlers dominated by hot blocks)
+    // as wrapped Wasm `block` targets so hot checks lower to straight-line `br_if $cold`
+    // fallthroughs instead of `if/else` arms that wedge 150-350B of cold code into hot loops
+    // (and trigger Wasmtime LICM spills of cold `vmctx`/`bci` constants in loop preheaders).
+    let resolve_attach_parent = |child: Block, parent: Block| -> (Block, bool) {
+        let mut hoisted_loop: Option<(usize, Block)> = None;
+        for (&header, members) in loop_nodes {
+            if members.contains(&parent) && !members.contains(&child) {
+                let h_pos = rpo_pos.get(&header).copied().unwrap_or(usize::MAX);
+                if hoisted_loop.is_none_or(|(best_pos, _)| h_pos < best_pos) {
+                    hoisted_loop = Some((h_pos, header));
+                }
+            }
+        }
+        hoisted_loop.map_or((parent, false), |(_, h)| (h, true))
+    };
+
+    if is_reducible {
+        wrap_reducible_cold_blocks(
+            func,
+            entry,
+            rpo,
+            idom,
+            &resolve_attach_parent,
+            &mut is_block_wrapped,
+        );
+    }
 
     let mut outer_merge_children: AHashMap<Block, Vec<Block>> = AHashMap::default();
     let mut inner_merge_children: AHashMap<Block, Vec<Block>> = AHashMap::default();
@@ -184,7 +333,10 @@ fn compute_merge_children(
             let Some(&parent) = idom.get(&child) else {
                 continue;
             };
-            if loop_nodes
+            let (attach, exits_loop) = resolve_attach_parent(child, parent);
+            if exits_loop {
+                outer_merge_children.entry(attach).or_default().push(child);
+            } else if loop_nodes
                 .get(&parent)
                 .is_some_and(|members| members.contains(&child))
             {
@@ -282,6 +434,7 @@ impl StructuredCfg {
             func,
             entry,
             &rpo,
+            &rpo_pos,
             &forward_pred_count,
             &idom,
             is_reducible,
