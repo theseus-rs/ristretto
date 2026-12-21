@@ -100,8 +100,9 @@ Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tes
 1. **Single source of truth**: Every catalog (`version = 2`) declares its `suite`, `id_prefix`,
    applicable `java` versions (`$all`, `$jdk11_plus`, `$jdk17_plus`, `$jdk21_plus`, `$jdk25`),
    optional compilation/runtime settings (`release`, `javac_args`, `jvm_args`, `main_module`,
-   `system_properties`, `test_arguments`, `os`, `oracle`, `isolated`, `contended`, `headful`,
-   `skip_compile`, `native_libs`, `tool`, `tool_args`, `tool_stdin`, `stdin`, `timeout_secs`),
+   `system_properties`, `test_arguments`, `os`, `oracle`, `match_engine`, `isolated`, `contended`,
+   `headful`, `skip_compile`, `native_libs`, `tool`, `tool_args`, `tool_stdin`, `pipeline`,
+   `stdin`, `timeout_secs`),
    and scoped `[[case.xfail]]` entries. Supported `jvm_args` include `--finalization=enabled|disabled`
    (JEP 421), assertion flags (`-ea`, `-da`, `-esa`, `-dsa`, `-enableassertions`, `-disableassertions`,
    `-enablesystemassertions`, `-disablesystemassertions`), `-D` properties, JPMS flags
@@ -120,16 +121,26 @@ Key architectural rules enforced by [matrix.py](matrix.py) and `ristretto_vm/tes
    suite-local helpers live under `<suite>/_support/`.
 4. **Dual-mode differential oracle**: By default (`oracle = "differential"`), `conformance.rs`
    compares exit code and stdout against the matching OpenJDK release for both interpreter (`int`)
-   and JIT (`jit`). Cases may opt into `oracle = "exit_code"` (matching non-zero exit codes) or
-   `oracle = "spec"` (self-checking invariants).
-5. **Scoped `xfail` with automatic `xpass` failure**: Known Ristretto VM/JIT/CLI gaps are declared with
+   and JIT (`jit`). Cases may opt into `oracle = "exit_code"` (matching non-zero exit codes),
+   `oracle = "spec"` (self-checking invariants), or `match_engine = true` (passing `-Xint` to
+   reference OpenJDK when evaluating the `int` engine).
+5. **Self-hosting `ristretto_javac` mode (`CONFORMANCE_JAVAC=ristretto`)**: Compiles the entire
+   conformance suite with Ristretto's own `javac` (`--backend=ristretto`) into a separate artifact
+   tree and executes the resulting `.class` files on **both** reference OpenJDK and Ristretto VM
+   engines (`int` / `jit`), verifying bytecode parity against the OpenJDK-compiled oracle.
+6. **Wasm JIT differential parity**: `ristretto_vm/tests/wasm_jit.rs`
+   (`wasmtime_conformance_jit_and_protected_suite`) runs all non-contended `jvms/jit_runtime` cases
+   through the Wasm JIT backend and asserts three-way parity against both the Wasm interpreter
+   (`--interpreted`) and reference OpenJDK.
+7. **Scoped `xfail` with automatic `xpass` failure**: Known Ristretto VM/JIT/CLI gaps are declared with
    `[[case.xfail]]` scoped by `java` and `engine` (`int`, `jit`, `cli`, or `all`) plus a `reason`. When a
    fix resolves an `xfail`, the harness fails with `xpass` so stale entries are removed.
-6. **Native C libraries, headful desktop, and CLI tools**: Cases with `native_libs = ["...c"]`
+8. **Native C libraries, headful desktop, and CLI tools / pipelines**: Cases with `native_libs = ["...c"]`
    compile platform shared libraries with JDK JNI headers and expose them via `-Djava.library.path`.
    Cases with `headful = true` run when a graphical display (or virtual Xvfb framebuffer) is present
-   and record `skip` otherwise. Cases under `docs/conformance/tools/` declare `tool` to test Ristretto
-   CLI binaries differentially against OpenJDK tools.
+   and record `skip` otherwise. Cases under `docs/conformance/tools/` declare `tool` (and optional
+   `[[case.pipeline]]` multi-step pipelines such as `javac → jar → jarsigner → java` and
+   `jmod → jlink → jimage`) to test Ristretto CLI binaries differentially against OpenJDK tools.
 
 ## Validate & Run
 
@@ -145,6 +156,15 @@ python3 docs/conformance/matrix.py --scorecard --results target/conformance/resu
 CONFORMANCE_SUITE='jvms/ch5_linking' CONFORMANCE_JAVA='8,11,17,21,25' \
   cargo test --profile release-tests -p ristretto_vm --test conformance \
   -- --exact conformance_tests --nocapture
+
+# Self-hosting mode: compile conformance fixtures with ristretto_javac and run on OpenJDK + Ristretto
+CONFORMANCE_JAVAC='ristretto' CONFORMANCE_ENGINE='vm' CONFORMANCE_JAVA='25' \
+  cargo test --profile release-tests -p ristretto_vm --test conformance \
+  -- --exact conformance_tests --nocapture
+
+# Wasm JIT differential parity (Wasm JIT vs Wasm interpreter vs OpenJDK)
+cargo test --profile release-tests -p ristretto_vm --test wasm_jit \
+  wasmtime_conformance_jit_and_protected_suite -- --exact --nocapture
 
 # Export expanded TSV or failures from JSON report(s)
 python3 docs/conformance/matrix.py --tsv --results target/conformance/results.json > target/conformance/matrix.tsv

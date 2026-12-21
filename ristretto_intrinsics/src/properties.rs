@@ -147,8 +147,33 @@ fn takes_separate_option_value(arg: &str) -> bool {
             | "--describe-module"
             | "--source"
             | "--finalization"
+            | "--illegal-access"
             | "--sun-misc-unsafe-memory-access"
     )
+}
+
+/// Parses JEP 261 `--illegal-access=<mode>` runtime argument (last flag wins).
+fn parse_illegal_access_runtime_arg(runtime_args: &[String]) -> Option<String> {
+    let mut illegal_mode: Option<String> = None;
+    let mut idx = 0;
+    while let Some(arg) = runtime_args.get(idx) {
+        if let Some(mode) = arg.strip_prefix("--illegal-access=") {
+            if !mode.is_empty() {
+                illegal_mode = Some(mode.to_string());
+            }
+        } else if arg == "--illegal-access" {
+            if let Some(mode) = runtime_args.get(idx + 1) {
+                if !mode.is_empty() {
+                    illegal_mode = Some(mode.clone());
+                }
+                idx += 1;
+            }
+        } else if takes_separate_option_value(arg) {
+            idx += 1;
+        }
+        idx += 1;
+    }
+    illegal_mode
 }
 
 /// Parses JEP 472 `--illegal-native-access` (last flag wins) and `--enable-native-access`
@@ -203,6 +228,10 @@ pub(crate) fn apply_native_access_properties<V: VM>(
     vm: &V,
     properties: &mut AHashMap<String, String>,
 ) {
+    if let Some(mode) = parse_illegal_access_runtime_arg(vm.runtime_arguments()) {
+        properties.insert("jdk.module.illegalAccess".to_string(), mode);
+    }
+
     let (explicit_mode, enable_specs) = parse_native_access_runtime_args(vm.runtime_arguments());
     if let Some(mode) = explicit_mode {
         properties.insert("jdk.module.illegal.native.access".to_string(), mode);
@@ -739,6 +768,39 @@ mod tests {
         let (illegal, enables) = parse_native_access_runtime_args(&args);
         assert_eq!(illegal.as_deref(), Some("deny"));
         assert_eq!(enables, vec!["ALL-UNNAMED", "my.mod"]);
+    }
+
+    #[test]
+    fn test_parse_illegal_access_runtime_arg() {
+        let args = vec![
+            "-cp".to_string(),
+            "--illegal-access=ignored".to_string(),
+            "--illegal-access=".to_string(),
+            "--illegal-access=permit".to_string(),
+            "--illegal-access".to_string(),
+            "warn".to_string(),
+            "--illegal-access".to_string(),
+            String::new(),
+            "--illegal-access=deny".to_string(),
+        ];
+        assert_eq!(
+            parse_illegal_access_runtime_arg(&args).as_deref(),
+            Some("deny")
+        );
+        assert_eq!(
+            parse_illegal_access_runtime_arg(&[
+                "--illegal-access".to_string(),
+                "debug".to_string()
+            ])
+            .as_deref(),
+            Some("debug")
+        );
+        assert_eq!(
+            parse_illegal_access_runtime_arg(&["--illegal-access".to_string()]),
+            None
+        );
+        assert_eq!(parse_illegal_access_runtime_arg(&[]), None);
+        assert!(takes_separate_option_value("--illegal-access"));
     }
 
     #[tokio::test]

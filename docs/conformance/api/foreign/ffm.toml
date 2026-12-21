@@ -113,3 +113,62 @@ native_libs = ["ffm_helper.c"]
 jvm_args = ["--enable-native-access=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
 expect = "FFM SymbolLookup.libraryLookup loads a freshly compiled platform C shared library and executes primitive, struct, string, and upcall callback invocations."
+
+[[case]]
+id = "API.FOREIGN.JDK21_ARENA_SEGMENTS_AND_LAYOUTS"
+spec = ["foreign"]
+java = ["21"]
+javac_args = ["--enable-preview", "--release", "21"]
+jvm_args = ["--enable-preview"]
+evidence = ["Test.java#main"]
+expect = "Java 21 preview FFM Arenas (confined, shared, auto), MemorySegment slices/UTF-8 strings/bulk copy/mismatch, StructLayout/UnionLayout/SequenceLayout offsets and VarHandles, and reinterpret cleanup actions match OpenJDK."
+
+[[case]]
+id = "API.FOREIGN.JDK21_LINKER_DOWNCALL_AND_ERRNO"
+spec = ["foreign"]
+java = ["21"]
+native_libs = ["ffm21_abi.c"]
+javac_args = ["--enable-preview", "--release", "21"]
+jvm_args = ["--enable-preview", "--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Java 21 preview Linker downcalls execute custom shared-library primitives, floating-point math, Linker.Option.isTrivial(), and Linker.Option.captureCallState(errno) via stdlib strtol overflow."
+
+[[case]]
+id = "API.FOREIGN.JDK21_LINKER_UPCALLS_AND_CUSTOM_LIB"
+spec = ["foreign"]
+java = ["21"]
+native_libs = ["ffm21_upcall.c"]
+javac_args = ["--enable-preview", "--release", "21"]
+jvm_args = ["--enable-preview", "--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Java 21 preview Linker upcallStub invokes integer, floating-point, and pointer-bearing Java MethodHandles from custom C code including nested downcall->upcall->downcall re-entrancy."
+
+[[case]]
+id = "API.FOREIGN.JDK21_STRUCT_UNION_AND_VARARGS"
+spec = ["foreign"]
+java = ["21"]
+native_libs = ["ffm21_structs.c"]
+javac_args = ["--enable-preview", "--release", "21"]
+jvm_args = ["--enable-preview", "--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Java 21 preview Linker handles by-value small structs, large 32-byte sret structs, UnionLayout by-value pass/return, and Linker.Option.firstVariadicArg custom C variadic functions."
+
+[[case]]
+id = "API.FOREIGN.UNION_VARARGS_UPCALL_AND_ERRNO_LIB"
+spec = ["foreign"]
+java = "$jdk25"
+native_libs = ["ffm25_abi.c"]
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+evidence = ["Test.java#main"]
+expect = "Java 25 FFM Linker handles custom C shared-library union by-value pass/return, 32-byte sret structs, mixed-type custom variadic functions, captureCallState(errno), and FP/pointer upcalls."
+
+[[case]]
+id = "API.FOREIGN.UPCALL_CONFINED_AND_REINTERPRET"
+spec = ["foreign"]
+java = "$jdk25"
+native_libs = ["ffm25_life.c"]
+jvm_args = ["--enable-native-access=ALL-UNNAMED"]
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Java 25 FFM enforces confined Arena WrongThreadException, shared Arena concurrent access and post-close IllegalStateException, LIFO reinterpret cleanup actions, and Linker.Option.critical(true) on heap primitive arrays."

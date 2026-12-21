@@ -6,6 +6,7 @@ use indexmap::IndexMap;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{ClassAccessFlags, ClassFile, JavaStr, MethodAccessFlags};
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -249,6 +250,106 @@ impl Class {
                 return Err(format!("method modifiers changed for {old_name}.{on}{od}"));
             }
         }
+
+        // JVMTI / Instrumentation.redefineClasses prohibits adding, removing, or modifying
+        // NestHost, NestMembers, PermittedSubclasses, and Record attributes.
+        let extract_nest_host =
+            |cf: &ClassFile<'static>| -> std::result::Result<Option<String>, String> {
+                for attr in &cf.attributes {
+                    if let Attribute::NestHost {
+                        host_class_index, ..
+                    } = attr
+                    {
+                        let name = cf
+                            .constant_pool
+                            .try_get_class(*host_class_index)
+                            .map_err(|e| e.to_string())?
+                            .to_rust_string();
+                        return Ok(Some(name));
+                    }
+                }
+                Ok(None)
+            };
+        if extract_nest_host(&current)? != extract_nest_host(new_class_file)? {
+            return Err(format!("NestHost attribute changed for {old_name}"));
+        }
+
+        let extract_nest_members =
+            |cf: &ClassFile<'static>| -> std::result::Result<Option<BTreeSet<String>>, String> {
+                for attr in &cf.attributes {
+                    if let Attribute::NestMembers { class_indexes, .. } = attr {
+                        let mut members = BTreeSet::new();
+                        for &idx in class_indexes {
+                            let name = cf
+                                .constant_pool
+                                .try_get_class(idx)
+                                .map_err(|e| e.to_string())?
+                                .to_rust_string();
+                            members.insert(name);
+                        }
+                        return Ok(Some(members));
+                    }
+                }
+                Ok(None)
+            };
+        if extract_nest_members(&current)? != extract_nest_members(new_class_file)? {
+            return Err(format!("NestMembers attribute changed for {old_name}"));
+        }
+
+        let extract_permitted_subclasses =
+            |cf: &ClassFile<'static>| -> std::result::Result<Option<BTreeSet<String>>, String> {
+                for attr in &cf.attributes {
+                    if let Attribute::PermittedSubclasses { class_indexes, .. } = attr {
+                        let mut subclasses = BTreeSet::new();
+                        for &idx in class_indexes {
+                            let name = cf
+                                .constant_pool
+                                .try_get_class(idx)
+                                .map_err(|e| e.to_string())?
+                                .to_rust_string();
+                            subclasses.insert(name);
+                        }
+                        return Ok(Some(subclasses));
+                    }
+                }
+                Ok(None)
+            };
+        if extract_permitted_subclasses(&current)? != extract_permitted_subclasses(new_class_file)?
+        {
+            return Err(format!(
+                "PermittedSubclasses attribute changed for {old_name}"
+            ));
+        }
+
+        let extract_record_components = |cf: &ClassFile<'static>| -> std::result::Result<
+            Option<Vec<(String, String)>>,
+            String,
+        > {
+            for attr in &cf.attributes {
+                if let Attribute::Record { records, .. } = attr {
+                    let mut components = Vec::with_capacity(records.len());
+                    for record in records {
+                        let name = cf
+                            .constant_pool
+                            .try_get_utf8(record.name_index)
+                            .map_err(|e| e.to_string())?
+                            .to_rust_string();
+                        let desc = cf
+                            .constant_pool
+                            .try_get_utf8(record.descriptor_index)
+                            .map_err(|e| e.to_string())?
+                            .to_rust_string();
+                        components.push((name, desc));
+                    }
+                    return Ok(Some(components));
+                }
+            }
+            Ok(None)
+        };
+        if extract_record_components(&current)? != extract_record_components(new_class_file)? {
+            return Err(format!("Record attribute changed for {old_name}"));
+        }
+
         Ok(())
     }
 

@@ -655,7 +655,12 @@ impl ClassSymbol {
                 is_polymorphic_signature: m
                     .annotations
                     .iter()
-                    .any(|a| a.type_name == "java/lang/invoke/MethodHandle$PolymorphicSignature"),
+                    .any(|a| a.type_name == "java/lang/invoke/MethodHandle$PolymorphicSignature")
+                    || crate::classpath::class_reader::is_jvms_polymorphic_signature(
+                        &info.internal_name,
+                        m.access_flags,
+                        &m.descriptor,
+                    ),
                 span: Span::SYNTHETIC,
             });
         }

@@ -108,6 +108,21 @@ pub fn normalize_output(
     normalized
 }
 
+/// A single step inside a multi-tool conformance pipeline (`[[case.pipeline]]`).
+#[derive(Clone, Debug)]
+pub struct PipelineStep {
+    pub tool: String,
+    pub args: Vec<String>,
+    pub stdin: Option<String>,
+    pub expect_exit_code: Option<i32>,
+    pub stdout_contains: Vec<String>,
+    pub stderr_contains: Vec<String>,
+    pub stdout_excludes: Vec<String>,
+    pub expect_files: Vec<String>,
+    pub verify_with_openjdk: bool,
+    pub use_openjdk: bool,
+}
+
 /// Parameters for executing a CLI tool conformance case against `OpenJDK` and Ristretto.
 pub struct ToolExecution<'a> {
     pub workspace_dir: &'a Path,
@@ -118,6 +133,7 @@ pub struct ToolExecution<'a> {
     pub class_dir: &'a Path,
     pub tool_args: &'a [String],
     pub tool_stdin: Option<&'a str>,
+    pub pipeline: &'a [PipelineStep],
     pub oracle: &'a str,
     pub expect_exit_code: Option<i32>,
     pub stdout_contains: &'a [String],
@@ -136,6 +152,10 @@ pub struct ToolExecution<'a> {
     reason = "single end-to-end tool invocation and oracle verification routine"
 )]
 pub fn execute_tool_case(exec: &ToolExecution<'_>) -> std::result::Result<(), String> {
+    if !exec.pipeline.is_empty() {
+        return execute_tool_pipeline(exec);
+    }
+
     let ristretto_bin =
         resolve_ristretto_tool(exec.workspace_dir, exec.tool).map_err(|e| e.to_string())?;
 
@@ -281,42 +301,221 @@ pub fn execute_tool_case(exec: &ToolExecution<'_>) -> std::result::Result<(), St
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential multi-step CLI pipeline executor with optional OpenJDK cross-verification"
+)]
+fn execute_tool_pipeline(exec: &ToolExecution<'_>) -> std::result::Result<(), String> {
+    let work_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    for (idx, step) in exec.pipeline.iter().enumerate() {
+        let step_args: Vec<String> = step
+            .args
+            .iter()
+            .map(|arg| {
+                expand_placeholders(
+                    arg,
+                    exec.class_dir,
+                    exec.source_dir,
+                    work_dir.path(),
+                    exec.java_home,
+                    exec.java_version,
+                )
+            })
+            .collect();
+        let step_stdin = step.stdin.as_deref().map(|s| {
+            expand_placeholders(
+                s,
+                exec.class_dir,
+                exec.source_dir,
+                work_dir.path(),
+                exec.java_home,
+                exec.java_version,
+            )
+        });
+
+        let mut cmd = if step.use_openjdk {
+            java::command(exec.java_home, &step.tool)
+        } else {
+            let bin = resolve_ristretto_tool(exec.workspace_dir, &step.tool)
+                .map_err(|e| e.to_string())?;
+            let mut c = Command::new(&bin);
+            c.env("JAVA_VERSION", exec.java_version)
+                .env("JAVA_HOME", exec.java_home);
+            c
+        };
+        cmd.args(&step_args).current_dir(work_dir.path());
+        let out = process::run_with_stdin(
+            &mut cmd,
+            step_stdin.as_deref().map(str::as_bytes),
+            exec.timeout,
+        )
+        .map_err(|e| format!("pipeline[{idx}] failed to run '{}': {e}", step.tool))?;
+        if out.timed_out {
+            return Err(format!(
+                "pipeline[{idx}] tool '{}' timed out after {}s\nstdout: {}\nstderr: {}",
+                step.tool,
+                exec.timeout.as_secs(),
+                out.stdout,
+                out.stderr
+            ));
+        }
+
+        let stdout = normalize_output(
+            &out.stdout,
+            exec.class_dir,
+            exec.source_dir,
+            work_dir.path(),
+            exec.java_home,
+        );
+        let stderr = normalize_output(
+            &out.stderr,
+            exec.class_dir,
+            exec.source_dir,
+            work_dir.path(),
+            exec.java_home,
+        );
+
+        let expected_code = step.expect_exit_code.unwrap_or(0);
+        if expected_code < 0 {
+            if out.exit_code == Some(0) {
+                return Err(format!(
+                    "pipeline[{idx}] tool '{}' expected non-zero exit, got 0\nstdout: {stdout}\nstderr: {stderr}",
+                    step.tool
+                ));
+            }
+        } else if out.exit_code != Some(expected_code) {
+            return Err(format!(
+                "pipeline[{idx}] tool '{}' exit mismatch: expected {expected_code}, actual {:?}\nstdout: {stdout}\nstderr: {stderr}",
+                step.tool, out.exit_code
+            ));
+        }
+
+        verify_step_assertions(
+            &format!("pipeline[{idx}]:{}", step.tool),
+            work_dir.path(),
+            &stdout,
+            &stderr,
+            &step.stdout_contains,
+            &step.stderr_contains,
+            &step.stdout_excludes,
+            &step.expect_files,
+        )?;
+
+        if step.verify_with_openjdk && !step.use_openjdk {
+            let mut ref_cmd = java::command(exec.java_home, &step.tool);
+            ref_cmd.args(&step_args).current_dir(work_dir.path());
+            let ref_out = process::run_with_stdin(
+                &mut ref_cmd,
+                step_stdin.as_deref().map(str::as_bytes),
+                exec.timeout,
+            )
+            .map_err(|e| {
+                format!(
+                    "pipeline[{idx}] OpenJDK cross-verify '{}' failed to start: {e}",
+                    step.tool
+                )
+            })?;
+            if ref_out.timed_out {
+                return Err(format!(
+                    "pipeline[{idx}] OpenJDK cross-verify '{}' timed out",
+                    step.tool
+                ));
+            }
+            let ref_stdout = normalize_output(
+                &ref_out.stdout,
+                exec.class_dir,
+                exec.source_dir,
+                work_dir.path(),
+                exec.java_home,
+            );
+            let ref_stderr = normalize_output(
+                &ref_out.stderr,
+                exec.class_dir,
+                exec.source_dir,
+                work_dir.path(),
+                exec.java_home,
+            );
+            if expected_code < 0 {
+                if ref_out.exit_code == Some(0) {
+                    return Err(format!(
+                        "pipeline[{idx}] OpenJDK cross-verify '{}' unexpectedly exited 0\nstdout: {ref_stdout}\nstderr: {ref_stderr}",
+                        step.tool
+                    ));
+                }
+            } else if ref_out.exit_code != out.exit_code {
+                return Err(format!(
+                    "pipeline[{idx}] OpenJDK cross-verify '{}' exit mismatch: openjdk={:?}, ristretto={:?}\nopenjdk stdout: {ref_stdout}\nopenjdk stderr: {ref_stderr}\nristretto stdout: {stdout}\nristretto stderr: {stderr}",
+                    step.tool, ref_out.exit_code, out.exit_code
+                ));
+            }
+            if step.tool == "java" && ref_stdout != stdout {
+                return Err(format!(
+                    "pipeline[{idx}] OpenJDK cross-verify 'java' stdout mismatch:\nopenjdk:   {ref_stdout:?}\nristretto: {stdout:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn verify_tool_assertions(
     exec: &ToolExecution<'_>,
     work_dir: &Path,
     stdout: &str,
     stderr: &str,
 ) -> std::result::Result<(), String> {
-    for needle in exec.stdout_contains {
+    verify_step_assertions(
+        exec.tool,
+        work_dir,
+        stdout,
+        stderr,
+        exec.stdout_contains,
+        exec.stderr_contains,
+        exec.stdout_excludes,
+        exec.expect_files,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared CLI output and artifact assertion checker"
+)]
+fn verify_step_assertions(
+    label: &str,
+    work_dir: &Path,
+    stdout: &str,
+    stderr: &str,
+    stdout_contains: &[String],
+    stderr_contains: &[String],
+    stdout_excludes: &[String],
+    expect_files: &[String],
+) -> std::result::Result<(), String> {
+    for needle in stdout_contains {
         if !stdout.contains(needle) {
             return Err(format!(
-                "tool '{}' stdout missing expected substring {needle:?}\nstdout: {stdout}\nstderr: {stderr}",
-                exec.tool
+                "tool '{label}' stdout missing expected substring {needle:?}\nstdout: {stdout}\nstderr: {stderr}"
             ));
         }
     }
-    for needle in exec.stderr_contains {
+    for needle in stderr_contains {
         if !stderr.contains(needle) {
             return Err(format!(
-                "tool '{}' stderr missing expected substring {needle:?}\nstdout: {stdout}\nstderr: {stderr}",
-                exec.tool
+                "tool '{label}' stderr missing expected substring {needle:?}\nstdout: {stdout}\nstderr: {stderr}"
             ));
         }
     }
-    for forbidden in exec.stdout_excludes {
+    for forbidden in stdout_excludes {
         if stdout.contains(forbidden) {
             return Err(format!(
-                "tool '{}' stdout contained forbidden substring {forbidden:?}\nstdout: {stdout}",
-                exec.tool
+                "tool '{label}' stdout contained forbidden substring {forbidden:?}\nstdout: {stdout}"
             ));
         }
     }
-    for rel in exec.expect_files {
+    for rel in expect_files {
         let path = work_dir.join(rel);
         if !path.exists() {
             return Err(format!(
-                "tool '{}' did not create expected output file '{rel}' in {}",
-                exec.tool,
+                "tool '{label}' did not create expected output file '{rel}' in {}",
                 work_dir.display()
             ));
         }

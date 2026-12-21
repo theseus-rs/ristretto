@@ -34,3 +34,125 @@ stdout_contains = [
   "compress",
 ]
 expect = "Lists standard built-in jlink transformation plugins."
+
+[[case]]
+id = "TOOL.JLINK.STRIP_COMPRESS_AND_OPTIONS"
+spec = ["jlink"]
+java = "$jdk11_plus"
+tool = "jlink"
+oracle = "exit_code"
+tool_args = [
+  "--module-path",
+  "{java_home}/jmods",
+  "--add-modules",
+  "java.base,java.logging",
+  "--strip-debug",
+  "--no-header-files",
+  "--no-man-pages",
+  "--compress=2",
+  "--output",
+  "{work_dir}/stripped-img",
+]
+expect_files = ["stripped-img/release", "stripped-img/lib/modules"]
+expect = "Links java.base and java.logging with --strip-debug, --no-header-files, --no-man-pages, and --compress=2."
+
+[[case]]
+id = "TOOL.JLINK.MISSING_OUTPUT_ERROR"
+spec = ["jlink"]
+java = "$jdk11_plus"
+tool = "jlink"
+oracle = "exit_code"
+tool_args = [
+  "--module-path",
+  "{java_home}/jmods",
+  "--add-modules",
+  "java.base",
+]
+expect = "Exits with a non-zero status matching reference jlink when --output is omitted."
+
+[[case]]
+id = "TOOL.JLINK.UNKNOWN_MODULE_ERROR"
+spec = ["jlink"]
+java = "$jdk11_plus"
+tool = "jlink"
+oracle = "exit_code"
+tool_args = [
+  "--module-path",
+  "{java_home}/jmods",
+  "--add-modules",
+  "com.nonexistent.missing.module",
+  "--output",
+  "{work_dir}/bad-img",
+]
+expect = "Exits with a non-zero status matching reference jlink when an unknown module is requested."
+
+[[case]]
+id = "TOOL.JLINK.VERSION_AND_HELP"
+spec = ["jlink"]
+java = "$jdk11_plus"
+tool = "jlink"
+oracle = "spec"
+tool_args = ["--help"]
+stdout_contains = [
+  "--module-path",
+  "--add-modules",
+  "--output",
+]
+expect = "Prints standard jlink usage help containing --module-path, --add-modules, and --output."
+
+[[case]]
+id = "TOOL.JLINK.PIPELINE_JMOD_JLINK_JIMAGE"
+spec = ["jlink"]
+java = "$jdk11_plus"
+tool = "jlink"
+skip_compile = true
+oracle = "spec"
+timeout_secs = 240
+expect = "End-to-end round-trip pipeline: ristretto javac -> jmod create -> jlink -> jimage list/verify builds a custom modular runtime image validated by both Ristretto and OpenJDK jimage."
+[[case.pipeline]]
+tool = "javac"
+args = [
+  "-d",
+  "{work_dir}/build/classes",
+  "{source_dir}/src/module-info.java",
+  "{source_dir}/src/demo/Hello.java",
+]
+expect_files = ["build/classes/module-info.class", "build/classes/demo/Hello.class"]
+[[case.pipeline]]
+tool = "jmod"
+args = [
+  "create",
+  "--class-path",
+  "{work_dir}/build/classes",
+  "--main-class",
+  "demo.Hello",
+  "{work_dir}/demo.app.jmod",
+]
+expect_files = ["demo.app.jmod"]
+[[case.pipeline]]
+tool = "jlink"
+args = [
+  "--module-path",
+  "{work_dir}{path_sep}{java_home}/jmods",
+  "--add-modules",
+  "demo.app",
+  "--strip-debug",
+  "--no-header-files",
+  "--no-man-pages",
+  "--output",
+  "{work_dir}/image",
+]
+expect_files = ["image/release", "image/lib/modules"]
+[[case.pipeline]]
+tool = "jimage"
+args = ["list", "{work_dir}/image/lib/modules"]
+verify_with_openjdk = true
+stdout_contains = [
+  "Module: demo.app",
+  "demo/Hello.class",
+  "module-info.class",
+]
+[[case.pipeline]]
+tool = "jimage"
+args = ["verify", "{work_dir}/image/lib/modules"]
+verify_with_openjdk = true

@@ -140,6 +140,11 @@ pub async fn vm_properties<T: Thread + 'static>(
     system_properties.insert("java.vm.vendor".to_string(), "ristretto".to_string());
     system_properties.insert("java.vm.version".to_string(), vm_version.to_string());
     system_properties.insert("java.vm.name".to_string(), vm_name);
+    if vm.is_jit_enabled() {
+        system_properties
+            .entry("sun.management.compiler".to_string())
+            .or_insert_with(|| "Ristretto JIT Compiler".to_string());
+    }
     system_properties
         .entry("java.library.path".to_string())
         .or_insert_with(|| properties::default_java_library_path(&*vm));

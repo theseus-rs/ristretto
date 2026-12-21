@@ -39,3 +39,60 @@ tool = "jdeps"
 oracle = "exit_code"
 tool_args = ["{work_dir}/nonexistent.jar"]
 expect = "Exits with a non-zero status matching reference jdeps when given a missing archive path."
+
+[[case]]
+id = "TOOL.JDEPS.PRINT_MODULE_DEPS"
+spec = ["jdeps"]
+java = "$jdk11_plus"
+tool = "jdeps"
+oracle = "differential"
+tool_args = ["--print-module-deps", "{class_dir}"]
+stdout_contains = [
+  "java.base",
+  "java.logging",
+]
+expect = "Outputs comma-separated module dependencies via --print-module-deps matching reference jdeps."
+
+[[case]]
+id = "TOOL.JDEPS.API_ONLY_AND_FILTER"
+spec = ["jdeps"]
+java = "$all"
+tool = "jdeps"
+oracle = "spec"
+tool_args = ["-apionly", "-v", "{class_dir}"]
+stdout_contains = ["java.util.List"]
+stdout_excludes = ["java.util.logging.Logger"]
+expect = "Restricts analysis with -apionly to public/protected API signatures while excluding method-body dependencies."
+
+[[case]]
+id = "TOOL.JDEPS.DOT_OUTPUT"
+spec = ["jdeps"]
+java = "$all"
+tool = "jdeps"
+oracle = "exit_code"
+tool_args = ["-dotoutput", "{work_dir}/dots", "{class_dir}"]
+expect_files = ["dots/summary.dot"]
+expect = "Generates Graphviz DOT dependency graph output in the -dotoutput directory."
+
+[[case]]
+id = "TOOL.JDEPS.LIST_DEPS_AND_REDUCED"
+spec = ["jdeps"]
+java = "$jdk11_plus"
+tool = "jdeps"
+oracle = "spec"
+tool_args = ["--list-deps", "{class_dir}"]
+stdout_contains = [
+  "java.base",
+  "java.logging",
+  "java.sql",
+]
+expect = "Lists transitive module dependencies (java.base, java.logging, java.sql) with --list-deps."
+
+[[case]]
+id = "TOOL.JDEPS.INVALID_OPTION_ERROR"
+spec = ["jdeps"]
+java = "$all"
+tool = "jdeps"
+oracle = "exit_code"
+tool_args = ["--not-a-valid-jdeps-option"]
+expect = "Exits with a non-zero status matching reference jdeps when given an unknown option."

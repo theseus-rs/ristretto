@@ -340,10 +340,6 @@ spec = ["lang"]
 java = "$jdk11_plus"
 evidence = ["Test.java#main"]
 expect = "Default StackWalker omits hidden synthetic lambda frames when SHOW_HIDDEN_FRAMES is not enabled."
-[[case.xfail]]
-java = "$jdk11_plus"
-engine = ["all"]
-reason = "Default StackWalker leaks synthetic $$Lambda frames instead of hiding them when Option.SHOW_HIDDEN_FRAMES is unset"
 
 [[case]]
 id = "API.LANG.STACK_TRACE_ELEMENT_MODULE_INFO"
@@ -396,7 +392,21 @@ spec = ["lang"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Package.getPackages() and ClassLoader.getPackages() return arrays containing no null entries and include java.lang."
-[[case.xfail]]
-java = ["8"]
-engine = ["all"]
-reason = "Package.getPackages() on Java 8 omits bootstrap package java.lang"
+
+[[case]]
+id = "API.LANG.VIRTUAL_THREAD_JEP491_UNPINNING"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "JDK 25 virtual threads holding nested synchronized blocks and synchronized methods unmount carriers without deadlock when parking or calling Object.wait/notifyAll, and interoperate with ReentrantLock."
+
+[[case]]
+id = "API.LANG.SCOPED_VALUE_DEEP_SEMANTICS"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "ScopedValue handles unbound NoSuchElementException, null bindings vs orElse/orElseThrow, multi-key rebinding, restoration after checked/unchecked exceptions, and virtual-thread isolation."

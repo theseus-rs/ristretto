@@ -156,6 +156,10 @@ jobs:
         if: ${{ matrix.platform != 'wasm32' && matrix.platform != 'macos-arm' }}
         run: rustup toolchain install --target ${{ matrix.target }} --no-self-update
 
+      - name: Install wasm32-wasip3 target for Wasm JIT host tests
+        if: ${{ startsWith(matrix.platform, 'linux') }}
+        run: rustup target add wasm32-wasip3
+
       - name: Install Rust with llvm-tools (coverage)
         if: ${{ matrix.platform == 'macos-arm' }}
         run: |

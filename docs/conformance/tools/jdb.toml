@@ -37,3 +37,61 @@ stdout_contains = [
   "SocketListen",
 ]
 expect = "Lists standard JDI socket transport connectors."
+
+[[case]]
+id = "TOOL.JDB.HELP_AND_COMMANDS"
+spec = ["jdb"]
+java = "$all"
+tool = "jdb"
+oracle = "spec"
+tool_args = ["-help"]
+stdout_contains = [
+  "-attach",
+  "-listen",
+  "-sourcepath",
+]
+expect = "Displays standard jdb CLI flags under -help."
+
+[[case]]
+id = "TOOL.JDB.INVALID_OPTION_ERROR"
+spec = ["jdb"]
+java = "$all"
+tool = "jdb"
+oracle = "spec"
+expect_exit_code = 2
+tool_args = ["-not-a-valid-jdb-option"]
+stderr_contains = [
+  "-not-a-valid-jdb-option",
+  "Usage: jdb",
+]
+expect = "Exits with command-line error status 2 and usage diagnostics when given an unknown flag."
+
+[[case]]
+id = "TOOL.JDB.MISSING_ARG_VALUE_ERROR"
+spec = ["jdb"]
+java = "$all"
+tool = "jdb"
+oracle = "spec"
+expect_exit_code = 2
+tool_args = ["-sourcepath"]
+stderr_contains = [
+  "-sourcepath",
+  "Usage: jdb",
+]
+expect = "Exits with command-line error status 2 and usage diagnostics when -sourcepath is missing its value."
+
+[[case]]
+id = "TOOL.JDB.INTERACTIVE_HELP_AND_EXIT"
+spec = ["jdb"]
+java = "$all"
+tool = "jdb"
+oracle = "spec"
+tool_args = []
+tool_stdin = "help\nquit\n"
+stdout_contains = [
+  "** command list **",
+  "stop [go|thread]",
+  "cont",
+  "quit",
+]
+expect = "Prints interactive debugger commands on 'help' and exits cleanly on 'quit'."

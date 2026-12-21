@@ -36,3 +36,43 @@ isolated = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "Object arrays and all 8 primitive array types support creation, element copy with 0/JNI_COMMIT/JNI_ABORT modes, region copy, critical pinning, ArrayStoreException, and ArrayIndexOutOfBoundsException."
+
+[[case]]
+id = "JNI.DATA.PRIMITIVE_ARRAY_CRITICAL_PINNING"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_crit_pin.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "GetPrimitiveArrayCritical and ReleasePrimitiveArrayCritical handle all 8 primitive array types, nested multi-array pins in LIFO and FIFO release orders, 0/JNI_COMMIT/JNI_ABORT release modes, NULL isCopy, and zero-length arrays."
+
+[[case]]
+id = "JNI.DATA.GLOBAL_WEAK_REF_GC_LIFECYCLE"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_refs_gc.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "NewGlobalRef keeps referents reachable across GC pressure while companion jweak handles upgrade via NewLocalRef and NewGlobalRef; after DeleteGlobalRef, GC clears the jweak handle so IsSameObject(weak, NULL) is true and upgrades return NULL; GetObjectRefType classifies local, global, weak-global, and NULL handles accurately."
+
+[[case]]
+id = "JNI.DATA.STRING_CRITICAL_AND_REGIONS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_str_crit.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "GetStringCritical supports nested pinning across empty, ASCII, BMP, supplementary surrogate, and embedded-NUL strings; GetStringRegion and GetStringUTFRegion enforce exact boundary checks; NewString and NewStringUTF round-trip Modified UTF-8 sequences."
+
+[[case]]
+id = "JNI.DATA.OBJECT_ARRAY_COVARIANCE_AND_NULLS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_obj_arr.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "NewObjectArray supports null and non-null initializers, zero length, negative length (NegativeArraySizeException), nested 2D arrays, subtype and interface covariance, ArrayStoreException without clobbering existing elements, and ArrayIndexOutOfBoundsException on get/set."

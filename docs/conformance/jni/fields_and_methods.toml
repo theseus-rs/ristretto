@@ -36,3 +36,43 @@ isolated = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "Native methods and JNI upcalls with 14+ mixed integer, floating-point, and object parameters preserve all register and stack-spilled argument values accurately."
+
+[[case]]
+id = "JNI.CALL.PENDING_EXCEPTION_PROPAGATION"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_pending_exc.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "Pending exceptions from Call*Method, ThrowNew, and nested Java-JNI-Java upcalls are detected by ExceptionCheck/ExceptionOccurred, cleared by ExceptionClear, and propagate intact across native frames."
+
+[[case]]
+id = "JNI.CALL.REFLECTED_FIELD_AND_METHOD_IDS"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_reflect_ids.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "FromReflectedField, ToReflectedField, FromReflectedMethod, and ToReflectedMethod round-trip static/instance fields, methods, and constructors accurately."
+
+[[case]]
+id = "JNI.CALL.CONSTRUCTOR_AND_ALLOC_OBJECT"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_ctor_alloc.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "NewObject, NewObjectV, NewObjectA, AllocObject + <init>, and multi-level CallNonvirtual*Method dispatch construct and invoke hierarchy targets accurately."
+
+[[case]]
+id = "JNI.CALL.STATIC_AND_VOLATILE_FIELD_EDGES"
+spec = ["jni_functions"]
+java = "$all"
+native_libs = ["jni_field_edges.c"]
+isolated = true
+timeout_secs = 30
+evidence = ["Test.java#main"]
+expect = "JNI subword volatile field reads/writes preserve sign and zero extension, resolve inherited interface static fields, and clear NoSuchMethodError cleanly."

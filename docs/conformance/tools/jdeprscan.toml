@@ -50,3 +50,60 @@ oracle = "exit_code"
 tool_args = ["{work_dir}/missing.jar"]
 stderr_contains = ["error:"]
 expect = "Exits with a non-zero status matching reference jdeprscan when given a missing JAR."
+
+[[case]]
+id = "TOOL.JDEPRSCAN.FOR_REMOVAL_SCAN"
+spec = ["jdeprscan"]
+java = "$jdk17_plus"
+tool = "jdeprscan"
+oracle = "differential"
+tool_args = [
+  "--for-removal",
+  "--release",
+  "{java_version}",
+  "{class_dir}/RemovalMix.class",
+]
+stdout_contains = ["java/lang/System::getSecurityManager"]
+stdout_excludes = ["java/util/Date::getYear"]
+expect = "Filters scan output with --for-removal to report only APIs deprecated for removal, matching reference jdeprscan."
+
+[[case]]
+id = "TOOL.JDEPRSCAN.CLEAN_CLASS_NO_WARNINGS"
+spec = ["jdeprscan"]
+java = "$jdk11_plus"
+tool = "jdeprscan"
+oracle = "differential"
+tool_args = [
+  "--release",
+  "{java_version}",
+  "{class_dir}/CleanApi.class",
+]
+stdout_excludes = ["deprecated"]
+expect = "Produces zero deprecation warnings and identical output to reference jdeprscan for a clean class."
+
+[[case]]
+id = "TOOL.JDEPRSCAN.RELEASE_8_FOR_REMOVAL_ERROR"
+spec = ["jdeprscan"]
+java = "$jdk11_plus"
+tool = "jdeprscan"
+oracle = "exit_code"
+tool_args = [
+  "--list",
+  "--release",
+  "8",
+  "--for-removal",
+]
+expect = "Rejects combining --release 8 with --for-removal with a non-zero exit code matching reference jdeprscan."
+
+[[case]]
+id = "TOOL.JDEPRSCAN.INVALID_RELEASE_ERROR"
+spec = ["jdeprscan"]
+java = "$jdk11_plus"
+tool = "jdeprscan"
+oracle = "exit_code"
+tool_args = [
+  "--list",
+  "--release",
+  "99",
+]
+expect = "Rejects an unsupported --release target with a non-zero exit code matching reference jdeprscan."

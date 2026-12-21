@@ -1037,6 +1037,28 @@ fn scan_field_annotations(
     }
 }
 
+/// Returns `true` if the method satisfies JVMS §2.9.3 signature-polymorphic
+/// criteria: declared in `java/lang/invoke/MethodHandle` or
+/// `java/lang/invoke/VarHandle`, with `ACC_VARARGS | ACC_NATIVE` and a single
+/// `Object[]` formal parameter.
+///
+/// Checked alongside `@MethodHandle.PolymorphicSignature` because `lib/ct.sym`
+/// `.sig` files (used by `--release`) strip non-public annotations such as
+/// package-private `MethodHandle$PolymorphicSignature`.
+#[must_use]
+pub(crate) fn is_jvms_polymorphic_signature(
+    owner: &str,
+    access_flags: u16,
+    descriptor: &str,
+) -> bool {
+    const ACC_VARARGS_NATIVE: u16 = 0x0080 | 0x0100;
+    matches!(
+        owner,
+        "java/lang/invoke/MethodHandle" | "java/lang/invoke/VarHandle"
+    ) && (access_flags & ACC_VARARGS_NATIVE) == ACC_VARARGS_NATIVE
+        && descriptor.starts_with("([Ljava/lang/Object;)")
+}
+
 fn scan_method_annotations(
     bytes: &[u8],
     cp: &RawCp<'_>,
@@ -1708,6 +1730,9 @@ pub(crate) fn parse_class_symbol(bytes: &[u8], module_name: Option<String>) -> O
             (Vec::new(), Vec::new(), Type::Void, Vec::new())
         };
 
+        let is_polymorphic_signature =
+            is_polymorphic_signature || is_jvms_polymorphic_signature(&this_name, m_flags, &m_desc);
+
         methods.push(MethodSymbol {
             owner: internal_sym,
             name: Symbol::intern(&m_name),
@@ -2196,5 +2221,43 @@ mod tests {
             Some(&["TYPE".to_string()][..])
         );
         assert_eq!(sym.retention.as_deref(), Some("RUNTIME"));
+    }
+
+    #[test]
+    fn test_jvms_polymorphic_signature_detection() {
+        const VARARGS_NATIVE: u16 = 0x0080 | 0x0100;
+        assert!(is_jvms_polymorphic_signature(
+            "java/lang/invoke/MethodHandle",
+            VARARGS_NATIVE | 0x0011,
+            "([Ljava/lang/Object;)Ljava/lang/Object;"
+        ));
+        assert!(is_jvms_polymorphic_signature(
+            "java/lang/invoke/VarHandle",
+            VARARGS_NATIVE | 0x0011,
+            "([Ljava/lang/Object;)V"
+        ));
+        assert!(is_jvms_polymorphic_signature(
+            "java/lang/invoke/VarHandle",
+            VARARGS_NATIVE | 0x0011,
+            "([Ljava/lang/Object;)Z"
+        ));
+        // Non-native varargs helper (e.g. invokeWithArguments) is NOT signature-polymorphic.
+        assert!(!is_jvms_polymorphic_signature(
+            "java/lang/invoke/MethodHandle",
+            0x0081,
+            "([Ljava/lang/Object;)Ljava/lang/Object;"
+        ));
+        // Unrelated owner class is NOT signature-polymorphic.
+        assert!(!is_jvms_polymorphic_signature(
+            "java/lang/Object",
+            VARARGS_NATIVE,
+            "([Ljava/lang/Object;)Ljava/lang/Object;"
+        ));
+        // Wrong parameter descriptor is NOT signature-polymorphic.
+        assert!(!is_jvms_polymorphic_signature(
+            "java/lang/invoke/VarHandle",
+            VARARGS_NATIVE,
+            "(I[Ljava/lang/Object;)V"
+        ));
     }
 }

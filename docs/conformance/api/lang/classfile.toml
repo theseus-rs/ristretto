@@ -34,3 +34,31 @@ spec = ["cf"]
 java = "$jdk25"
 evidence = ["Test.java#main"]
 expect = "ClassFile.of().verify accepts valid class bytes with zero errors and reports VerifyError diagnostics for malformed bytecode."
+
+[[case]]
+id = "API.CLASSFILE.STACK_MAPS_SWITCH_AND_EXCEPTIONS"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassFile.of().build generates valid StackMapTable frames across tableswitch, lookupswitch, exception handlers, and branch type merges that pass verify() and execute accurately."
+
+[[case]]
+id = "API.CLASSFILE.ANNOTATIONS_SIGNATURES_AND_RECORDS"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassFile builds and parses RecordAttribute, SignatureAttribute, RuntimeVisibleAnnotationsAttribute, DeprecatedAttribute, and MethodParametersAttribute with reflection parity."
+
+[[case]]
+id = "API.CLASSFILE.CLASS_TRANSFORM_ADD_DROP_REWRITE"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Composed ClassTransform pipelines drop fields/methods, add synthetic members via endHandler, and rewrite method bodies via transformingMethodBodies."
+
+[[case]]
+id = "API.CLASSFILE.DYNAMIC_CONSTANTS_AND_INDY"
+spec = ["cf"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassFile emits ConstantDynamic (ldc DynamicConstantDesc) and invokedynamic (DynamicCallSiteDesc) instructions with BootstrapMethods that verify, link, cache, and execute accurately."

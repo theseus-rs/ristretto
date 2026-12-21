@@ -33,3 +33,39 @@ javac_args = ["--add-modules", "jdk.incubator.vector"]
 jvm_args = ["--add-modules", "jdk.incubator.vector", "-ea"]
 evidence = ["Test.java#main"]
 expect = "JDK 25 saturating/unsigned vector operators, transcendental math ops, and CPUFeatures under -ea match OpenJDK."
+
+[[case]]
+id = "API.VECTOR.CROSS_SPECIES_CONVERT_AND_CAST"
+spec = ["vector"]
+java = "$jdk17_plus"
+javac_args = ["--add-modules", "jdk.incubator.vector"]
+jvm_args = ["--add-modules", "jdk.incubator.vector"]
+evidence = ["Test.java#main"]
+expect = "Cross-species convert, convertShape, castShape, and reinterpretShape across SPECIES_64/128/256 preserve lane widening, narrowing, signed/unsigned conversion, and part offsets."
+
+[[case]]
+id = "API.VECTOR.MASKED_LOAD_STORE_AND_MEMORY_SEGMENT"
+spec = ["vector"]
+java = "$jdk25"
+javac_args = ["--add-modules", "jdk.incubator.vector"]
+jvm_args = ["--add-modules", "jdk.incubator.vector"]
+evidence = ["Test.java#main"]
+expect = "Masked array loads/stores with VectorMask.indexInRange, gather/scatter index maps, and native/heap MemorySegment loads/stores in BIG_ENDIAN and LITTLE_ENDIAN match OpenJDK."
+
+[[case]]
+id = "API.VECTOR.FP_NAN_ZERO_AND_TRANSCENDENTALS"
+spec = ["vector"]
+java = "$jdk17_plus"
+javac_args = ["--add-modules", "jdk.incubator.vector"]
+jvm_args = ["--add-modules", "jdk.incubator.vector"]
+evidence = ["Test.java#main"]
+expect = "FloatVector and DoubleVector preserve IEEE-754 NaN, +0.0/-0.0, +/-Infinity, subnormals, FMA, MIN/MAX, comparisons, and transcendental SIN/COS/EXP/LOG/POW within tight tolerances."
+
+[[case]]
+id = "API.VECTOR.MULTI_SHAPE_SLICE_COMPRESS_EXPAND"
+spec = ["vector"]
+java = "$jdk21_plus"
+javac_args = ["--add-modules", "jdk.incubator.vector"]
+jvm_args = ["--add-modules", "jdk.incubator.vector"]
+evidence = ["Test.java#main"]
+expect = "Vector slice/unslice, compress/expand, masked rearrange, VectorShuffle index wrapping/validation, and VectorMask queries match OpenJDK across 64/128/256-bit shapes."

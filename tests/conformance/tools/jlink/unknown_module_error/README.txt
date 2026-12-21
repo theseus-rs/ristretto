@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JLINK.UNKNOWN_MODULE_ERROR.

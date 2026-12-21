@@ -27,3 +27,82 @@ oracle = "exit_code"
 timeout_secs = 240
 tool_args = ["-d", "{work_dir}/doc", "{source_dir}/MissingFile.java"]
 expect = "Exits with a non-zero status matching reference javadoc when given a nonexistent source file."
+
+[[case]]
+id = "TOOL.JAVADOC.VISIBILITY_AND_TITLES"
+spec = ["javadoc"]
+java = "$all"
+tool = "javadoc"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-private",
+  "-author",
+  "-version",
+  "-doctitle",
+  "Ristretto Docs",
+  "-windowtitle",
+  "Ristretto API",
+  "-d",
+  "{work_dir}/doc",
+  "{source_dir}/demo/Service.java",
+]
+expect_files = ["doc/index.html", "doc/demo/Service.html"]
+expect = "Generates documentation with -private, -author, -version, -doctitle, and -windowtitle options."
+
+[[case]]
+id = "TOOL.JAVADOC.PUBLIC_ONLY_FILTER"
+spec = ["javadoc"]
+java = "$all"
+tool = "javadoc"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-public",
+  "-d",
+  "{work_dir}/doc",
+  "{source_dir}/demo/PublicApi.java",
+  "{source_dir}/demo/PackageHelper.java",
+]
+expect_files = ["doc/index.html", "doc/demo/PublicApi.html"]
+expect = "Documents public types with -public while filtering package-private classes."
+
+[[case]]
+id = "TOOL.JAVADOC.DEPRECATED_AND_INDEX"
+spec = ["javadoc"]
+java = "$all"
+tool = "javadoc"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = [
+  "-d",
+  "{work_dir}/doc",
+  "{source_dir}/demo/LegacyApi.java",
+]
+expect_files = ["doc/index.html", "doc/deprecated-list.html", "doc/demo/LegacyApi.html"]
+expect = "Generates deprecated-list.html and documents @deprecated, @param, @return, and @throws tags."
+
+[[case]]
+id = "TOOL.JAVADOC.NO_INPUT_ERROR"
+spec = ["javadoc"]
+java = "$all"
+tool = "javadoc"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}/doc"]
+expect = "Exits with a non-zero status matching reference javadoc when no packages or source files are supplied."
+
+[[case]]
+id = "TOOL.JAVADOC.UNKNOWN_FLAG_ERROR"
+spec = ["javadoc"]
+java = "$all"
+tool = "javadoc"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["--not-a-real-javadoc-option"]
+expect = "Exits with a non-zero status matching reference javadoc when given an unrecognized flag."

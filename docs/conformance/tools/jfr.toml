@@ -44,3 +44,114 @@ tool = "jfr"
 oracle = "exit_code"
 tool_args = ["summary", "{work_dir}/missing.jfr"]
 expect = "Exits with a non-zero status matching reference jfr when the recording file does not exist."
+
+[[case]]
+id = "TOOL.JFR.RECORD_AND_SUMMARY"
+spec = ["jfr"]
+java = "$jdk17_plus"
+tool = "jfr"
+oracle = "spec"
+timeout_secs = 180
+expect = "Summarizes a live .jfr recording containing custom JFR events and reports event counts matching OpenJDK jfr."
+[[case.pipeline]]
+tool = "java"
+args = ["-cp", "{class_dir}", "RecordSample", "{work_dir}/sample.jfr"]
+expect_files = ["sample.jfr"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["summary", "{work_dir}/sample.jfr"]
+verify_with_openjdk = true
+stdout_contains = ["conformance.SampleEvent"]
+
+[[case]]
+id = "TOOL.JFR.PRINT_JSON_AND_XML"
+spec = ["jfr"]
+java = "$jdk17_plus"
+tool = "jfr"
+oracle = "spec"
+timeout_secs = 180
+expect = "Prints filtered JFR events in both JSON (--json) and XML (--xml) formats."
+[[case.pipeline]]
+tool = "java"
+args = ["-cp", "{class_dir}", "RecordSample", "{work_dir}/sample.jfr"]
+expect_files = ["sample.jfr"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["print", "--json", "--events", "conformance.JsonEvent", "{work_dir}/sample.jfr"]
+stdout_contains = [
+  "conformance.JsonEvent",
+  "jfr-structured-ok",
+]
+[[case.pipeline]]
+tool = "jfr"
+args = ["print", "--xml", "--events", "conformance.JsonEvent", "{work_dir}/sample.jfr"]
+stdout_contains = [
+  "conformance.JsonEvent",
+  "jfr-structured-ok",
+]
+
+[[case]]
+id = "TOOL.JFR.METADATA_INSPECT"
+spec = ["jfr"]
+java = "$jdk17_plus"
+tool = "jfr"
+oracle = "spec"
+timeout_secs = 180
+expect = "Inspects custom event type metadata from a .jfr recording via jfr metadata."
+[[case.pipeline]]
+tool = "java"
+args = ["-cp", "{class_dir}", "RecordSample", "{work_dir}/meta.jfr"]
+expect_files = ["meta.jfr"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["metadata", "--events", "conformance.MetaEvent", "{work_dir}/meta.jfr"]
+verify_with_openjdk = true
+stdout_contains = [
+  "conformance.MetaEvent",
+  "counter",
+]
+
+[[case]]
+id = "TOOL.JFR.SCRUB_AND_DISASSEMBLE_ASSEMBLE"
+spec = ["jfr"]
+java = "$jdk21_plus"
+tool = "jfr"
+oracle = "spec"
+timeout_secs = 180
+expect = "Scrubs excluded events from a .jfr recording and round-trips chunks through jfr disassemble and jfr assemble."
+[[case.pipeline]]
+tool = "java"
+args = ["-cp", "{class_dir}", "RecordSample", "{work_dir}/raw.jfr"]
+expect_files = ["raw.jfr"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["scrub", "--exclude-events", "conformance.DropEvent", "{work_dir}/raw.jfr", "{work_dir}/scrubbed.jfr"]
+expect_files = ["scrubbed.jfr"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["print", "{work_dir}/scrubbed.jfr"]
+stdout_contains = ["keep-me-1", "keep-me-2"]
+stdout_excludes = ["drop-me"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["disassemble", "--max-chunks", "1", "--output", "{work_dir}/chunks", "{work_dir}/scrubbed.jfr"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["assemble", "{work_dir}/chunks", "{work_dir}/reassembled.jfr"]
+expect_files = ["reassembled.jfr"]
+[[case.pipeline]]
+tool = "jfr"
+args = ["summary", "{work_dir}/reassembled.jfr"]
+verify_with_openjdk = true
+stdout_contains = ["conformance.KeepEvent"]
+
+[[case]]
+id = "TOOL.JFR.UNKNOWN_SUBCOMMAND_ERROR"
+spec = ["jfr"]
+java = "$jdk17_plus"
+tool = "jfr"
+oracle = "spec"
+expect_exit_code = 1
+tool_args = ["not-a-valid-subcommand"]
+stderr_contains = ["unknown command", "not-a-valid-subcommand"]
+expect = "Exits with a non-zero status and unknown-command diagnostic when given an unknown subcommand."

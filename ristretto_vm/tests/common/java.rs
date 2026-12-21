@@ -22,6 +22,29 @@ pub fn command(home: &Path, tool: &str) -> Command {
         home.join("bin")
             .join(format!("{tool}{}", std::env::consts::EXE_SUFFIX)),
     );
+    strip_ambient_java_env(&mut command);
+    command
+}
+
+/// Build a command invoking Ristretto's `javac` binary against a target JDK home/version.
+pub fn ristretto_javac_command(
+    javac_bin: &Path,
+    home: &Path,
+    java_version: &str,
+    force_ristretto_backend: bool,
+) -> Command {
+    let mut command = Command::new(javac_bin);
+    strip_ambient_java_env(&mut command);
+    command
+        .env("JAVA_HOME", home)
+        .env("JAVA_VERSION", java_version);
+    if force_ristretto_backend {
+        command.arg("--backend=ristretto");
+    }
+    command
+}
+
+fn strip_ambient_java_env(command: &mut Command) {
     for variable in [
         "JAVA_TOOL_OPTIONS",
         "JDK_JAVA_OPTIONS",
@@ -30,7 +53,17 @@ pub fn command(home: &Path, tool: &str) -> Command {
     ] {
         command.env_remove(variable);
     }
-    command
+}
+
+fn should_force_ristretto_backend(extra_javac_args: &[String]) -> bool {
+    !extra_javac_args.iter().any(|arg| {
+        arg == "--enable-preview"
+            || arg == "-processor"
+            || arg == "-processorpath"
+            || arg == "-proc:only"
+            || arg == "-proc:full"
+            || arg.starts_with("-Xplugin:")
+    })
 }
 
 pub fn compile(
@@ -95,8 +128,48 @@ pub fn compile_sources_with_args(
     java8_bytecode: bool,
     timeout: Duration,
 ) -> Result<Output> {
+    compile_sources_with_compiler(
+        None,
+        "",
+        home,
+        source_dir,
+        class_dir,
+        sources,
+        extra_classpath,
+        extra_javac_args,
+        java_release,
+        java8_bytecode,
+        timeout,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit javac invocation parameters with optional self-hosting compiler override"
+)]
+pub fn compile_sources_with_compiler(
+    ristretto_javac: Option<&Path>,
+    java_version: &str,
+    home: &Path,
+    source_dir: &Path,
+    class_dir: &Path,
+    sources: &[PathBuf],
+    extra_classpath: &[PathBuf],
+    extra_javac_args: &[String],
+    java_release: Option<&str>,
+    java8_bytecode: bool,
+    timeout: Duration,
+) -> Result<Output> {
     std::fs::create_dir_all(class_dir)?;
-    let mut javac = command(home, "javac");
+    let mut javac = match ristretto_javac {
+        Some(bin) => ristretto_javac_command(
+            bin,
+            home,
+            java_version,
+            should_force_ristretto_backend(extra_javac_args),
+        ),
+        None => command(home, "javac"),
+    };
     javac.args(["-parameters", "-encoding", "UTF-8"]);
     if let Some(release) = java_release {
         if release == "8" && is_jdk8_home(home) {
@@ -140,8 +213,46 @@ pub fn compile_modules(
     java_release: Option<&str>,
     timeout: Duration,
 ) -> Result<Output> {
+    compile_modules_with_compiler(
+        None,
+        "",
+        home,
+        source_dir,
+        module_source_dir,
+        module_out_dir,
+        sources,
+        extra_javac_args,
+        java_release,
+        timeout,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit javac module compilation parameters with optional self-hosting compiler override"
+)]
+pub fn compile_modules_with_compiler(
+    ristretto_javac: Option<&Path>,
+    java_version: &str,
+    home: &Path,
+    source_dir: &Path,
+    module_source_dir: &Path,
+    module_out_dir: &Path,
+    sources: &[PathBuf],
+    extra_javac_args: &[String],
+    java_release: Option<&str>,
+    timeout: Duration,
+) -> Result<Output> {
     std::fs::create_dir_all(module_out_dir)?;
-    let mut javac = command(home, "javac");
+    let mut javac = match ristretto_javac {
+        Some(bin) => ristretto_javac_command(
+            bin,
+            home,
+            java_version,
+            should_force_ristretto_backend(extra_javac_args),
+        ),
+        None => command(home, "javac"),
+    };
     javac.args(["-parameters", "-encoding", "UTF-8"]);
     if let Some(release) = java_release {
         javac.args(["--release", release]);

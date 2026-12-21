@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JDEPRSCAN.INVALID_RELEASE_ERROR.

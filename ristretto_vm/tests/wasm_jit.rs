@@ -148,23 +148,28 @@ fn ensure_guest_wasm_path() -> Result<PathBuf> {
         }
     }
     let root = workspace_root();
-    let target_dir = root.join("target");
+    let target_dir = if std::env::var_os("CARGO_LLVM_COV").is_some() {
+        root.join("target")
+    } else {
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
+    };
     let mut cmd = Command::new("cargo");
-    for var in [
-        "CARGO_ENCODED_RUSTFLAGS",
-        "CARGO_TARGET_WASM32_WASIP3_RUSTFLAGS",
-        "RUSTC_WRAPPER",
-        "RUSTC_WORKSPACE_WRAPPER",
-        "LLVM_PROFILE_FILE",
-        "CARGO_LLVM_COV",
-        "CARGO_LLVM_COV_SHOW_ENV",
-        "CARGO_LLVM_COV_TARGET_DIR",
-        "CARGO_LLVM_COV_BUILD_DIR",
-        "__CARGO_LLVM_COV_RUSTC_WRAPPER",
-        "__CARGO_LLVM_COV_RUSTC_WRAPPER_RUSTFLAGS",
-        "__CARGO_LLVM_COV_RUSTC_WRAPPER_CRATE_NAMES",
-    ] {
-        cmd.env_remove(var);
+    for (key, _) in std::env::vars_os() {
+        let key_str = key.to_string_lossy();
+        if key_str.starts_with("CARGO_LLVM_COV")
+            || key_str.starts_with("__CARGO_LLVM_COV")
+            || matches!(
+                key_str.as_ref(),
+                "RUSTC_WRAPPER"
+                    | "RUSTC_WORKSPACE_WRAPPER"
+                    | "CARGO_ENCODED_RUSTFLAGS"
+                    | "CARGO_TARGET_WASM32_WASIP3_RUSTFLAGS"
+                    | "LLVM_PROFILE_FILE"
+                    | "CARGO_INCREMENTAL"
+            )
+        {
+            cmd.env_remove(&key);
+        }
     }
     cmd.current_dir(&root)
         .env("CARGO_TARGET_DIR", &target_dir)
@@ -498,7 +503,7 @@ fn run_reference_java(jdk_home: &Path, class_paths: &[&Path], main_class: &str) 
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"))
 }
 
 #[test]
@@ -591,56 +596,101 @@ fn wasmtime_tier2_jit_suite() -> Result<()> {
     Ok(())
 }
 
+/// Returns the JDK home mounted at `/jdk` inside the `wasm32-wasip1` guest.
+///
+/// The WASI guest runs with Unix-flavored intrinsics, so on Windows hosts we prefer a cached
+/// Unix JDK (`linux-x64` / `macos-aarch64`) alongside the Windows host JDK used for `javac` and
+/// reference `java`.
+fn guest_jdk_home(host_jdk: &Path) -> PathBuf {
+    if let Ok(explicit) = std::env::var("RISTRETTO_WASM_JDK_HOME") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            return p;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(ristretto_root) = host_jdk.parent().and_then(Path::parent) {
+            for platform in ["linux-x64", "macos-aarch64"] {
+                let candidate_root = ristretto_root.join(platform);
+                let direct = candidate_root.join(JAVA_25_VERSION);
+                if direct.is_dir() {
+                    return direct;
+                }
+                if let Ok(entries) = std::fs::read_dir(&candidate_root) {
+                    let mut matches: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.is_dir()
+                                && p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n == "25" || n.starts_with("25."))
+                        })
+                        .collect();
+                    matches.sort();
+                    if let Some(found) = matches.pop() {
+                        return found;
+                    }
+                }
+            }
+        }
+    }
+    host_jdk.to_path_buf()
+}
+
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "differential conformance harness across Wasm JIT, Wasm interpreter, and OpenJDK"
+)]
 fn wasmtime_conformance_jit_and_protected_suite() -> Result<()> {
     let jdk_home = common::java::home(JAVA_25_VERSION)?;
+    let guest_jdk = guest_jdk_home(&jdk_home);
     let root = workspace_root();
     let support_out = compile_conformance_support(&jdk_home)?;
 
-    let cases: &[(&str, &str)] = &[
-        (
-            "jit_arith_fp",
-            "tests/conformance/jvms/jit_runtime/arithmetic_and_floating_point",
-        ),
-        (
-            "jit_catch_resolution",
-            "tests/conformance/jvms/jit_runtime/catch_resolution_error_propagation",
-        ),
-        (
-            "jit_escape_identity",
-            "tests/conformance/jvms/jit_runtime/escape_and_object_identity",
-        ),
-        (
-            "jit_exception_osr",
-            "tests/conformance/jvms/jit_runtime/exception_unwind_and_osr",
-        ),
-        (
-            "jit_intrinsics",
-            "tests/conformance/jvms/jit_runtime/intrinsic_edge_cases",
-        ),
-        (
-            "jit_loops_bounds",
-            "tests/conformance/jvms/jit_runtime/loop_optimizations_and_bounds",
-        ),
-        (
-            "jit_polymorphic",
-            "tests/conformance/jvms/jit_runtime/polymorphic_and_inlined_dispatch",
-        ),
-        (
-            "jit_protected_inlining",
-            "tests/conformance/jvms/jit_runtime/protected_access_inlining",
-        ),
-        (
-            "jvms_5_4_4_protected",
-            "tests/conformance/jvms/ch5_linking/s5_4_4_protected",
-        ),
-        (
-            "jvms_6_5_arith_parity",
-            "tests/conformance/jvms/ch6_instructions/s6_5_arith_edge_jit_parity",
-        ),
-    ];
+    // Dynamically include every non-contended fixture under `tests/conformance/jvms/jit_runtime/`
+    // (single-threaded WASI skips `monitor_async_contention` which requires concurrent OS
+    // threads) plus the linked JVMS protection and arithmetic parity cases.
+    let mut cases: Vec<(String, String)> = Vec::new();
+    let jit_runtime_dir = root.join("tests/conformance/jvms/jit_runtime");
+    let mut jit_dirs: Vec<String> = std::fs::read_dir(&jit_runtime_dir)
+        .map_err(|e| InternalError(format!("read_dir jit_runtime failed: {e}")))?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_owned();
+            if name.starts_with('_') || name == "monitor_async_contention" {
+                return None;
+            }
+            Some(name)
+        })
+        .collect();
+    jit_dirs.sort();
+    assert!(
+        jit_dirs.len() >= 15,
+        "expected expanded jvms/jit_runtime fixtures (>= 15), found {}",
+        jit_dirs.len()
+    );
+    for dir_name in jit_dirs {
+        cases.push((
+            format!("jit_{dir_name}"),
+            format!("tests/conformance/jvms/jit_runtime/{dir_name}"),
+        ));
+    }
+    cases.push((
+        "jvms_5_4_4_protected".to_owned(),
+        "tests/conformance/jvms/ch5_linking/s5_4_4_protected".to_owned(),
+    ));
+    cases.push((
+        "jvms_6_5_arith_parity".to_owned(),
+        "tests/conformance/jvms/ch6_instructions/s6_5_arith_edge_jit_parity".to_owned(),
+    ));
 
-    for (name, rel_dir) in cases {
+    for (name, rel_dir) in &cases {
         let src_dir = root.join(rel_dir);
         let out_dir = root.join(format!("target/wasm-jit-conformance/{name}"));
         compile_dir_all_java(
@@ -651,37 +701,62 @@ fn wasmtime_conformance_jit_and_protected_suite() -> Result<()> {
         )?;
 
         let expected = run_reference_java(&jdk_home, &[&out_dir, &support_out], "Test")?;
+        let base_args = vec![
+            "--java-home".to_owned(),
+            "/jdk".to_owned(),
+            "--cp".to_owned(),
+            "/cp".to_owned(),
+            "--cp".to_owned(),
+            "/support".to_owned(),
+            "--main".to_owned(),
+            "Test".to_owned(),
+        ];
         let wasm_out = run_guest(
-            &jdk_home,
+            &guest_jdk,
             &[(&out_dir, "/cp"), (&support_out, "/support")],
-            &[
-                "--java-home".to_owned(),
-                "/jdk".to_owned(),
-                "--cp".to_owned(),
-                "/cp".to_owned(),
-                "--cp".to_owned(),
-                "/support".to_owned(),
-                "--main".to_owned(),
-                "Test".to_owned(),
-            ],
+            &base_args,
+        )?;
+        let mut interp_args = base_args;
+        interp_args.push("--interpreted".to_owned());
+        let wasm_int_out = run_guest(
+            &guest_jdk,
+            &[(&out_dir, "/cp"), (&support_out, "/support")],
+            &interp_args,
         )?;
         eprintln!(
-            "[conformance:{name}] exit={} compiled={} host_compile_ms={:.1}",
-            wasm_out.exit_code, wasm_out.host_compiled, wasm_out.host_compile_ms
+            "[conformance:{name}] jit_exit={} int_exit={} compiled={} host_compile_ms={:.1}",
+            wasm_out.exit_code,
+            wasm_int_out.exit_code,
+            wasm_out.host_compiled,
+            wasm_out.host_compile_ms
+        );
+        assert_eq!(
+            wasm_int_out.exit_code, 0,
+            "conformance {name} (wasm interpreter) failed:\nstdout:\n{}\nstderr:\n{}",
+            wasm_int_out.stdout, wasm_int_out.stderr
         );
         assert_eq!(
             wasm_out.exit_code, 0,
-            "conformance {name} failed:\nstdout:\n{}\nstderr:\n{}",
+            "conformance {name} (wasm JIT) failed:\nstdout:\n{}\nstderr:\n{}",
             wasm_out.stdout, wasm_out.stderr
         );
         assert_eq!(
             wasm_out.stdout.replace("\r\n", "\n"),
             expected.replace("\r\n", "\n"),
-            "conformance {name} output mismatch vs reference JDK"
+            "conformance {name} Wasm JIT output mismatch vs reference OpenJDK"
+        );
+        assert_eq!(
+            wasm_out.stdout.replace("\r\n", "\n"),
+            wasm_int_out.stdout.replace("\r\n", "\n"),
+            "conformance {name} Wasm JIT output mismatch vs Wasm interpreter"
         );
         assert!(
             wasm_out.host_compiled > 0,
             "conformance {name} did not invoke Wasm JIT"
+        );
+        assert_eq!(
+            wasm_int_out.host_compiled, 0,
+            "conformance {name} interpreter unexpectedly invoked Wasm JIT"
         );
     }
     Ok(())

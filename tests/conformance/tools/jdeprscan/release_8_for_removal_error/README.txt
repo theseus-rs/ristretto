@@ -1,0 +1,1 @@
+Fixture directory for TOOL.JDEPRSCAN.RELEASE_8_FOR_REMOVAL_ERROR.

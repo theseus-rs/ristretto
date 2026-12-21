@@ -61,7 +61,7 @@ pub async fn get_generic_signature_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     let constant_pool = &class_file.constant_pool;
 
     for attribute in &class_file.attributes {
@@ -92,7 +92,7 @@ async fn resolve_nest_host<T: Thread + 'static>(
     if class.is_hidden() {
         return Ok(class.clone());
     }
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     for attribute in &class_file.attributes {
         if let Attribute::NestHost {
             host_class_index, ..
@@ -114,7 +114,7 @@ async fn resolve_nest_host<T: Thread + 'static>(
             {
                 return Ok(class.clone());
             }
-            let host_file = host_class.class_file();
+            let host_file = host_class.current_class_file();
             let listed = Arc::ptr_eq(class, &host_class)
                 || host_file.attributes.iter().any(|attr| {
                     if let Attribute::NestMembers { class_indexes, .. } = attr {
@@ -169,7 +169,7 @@ pub async fn get_nest_members_0<T: Thread + 'static>(
     let ignore_invalid = *vm.java_class_file_version() >= JAVA_15;
     let mut member_classes = vec![host.clone()];
 
-    let host_file = host.class_file();
+    let host_file = host.current_class_file();
     for attribute in &host_file.attributes {
         if let Attribute::NestMembers { class_indexes, .. } = attribute {
             let constant_pool = &host_file.constant_pool;
@@ -265,7 +265,7 @@ pub async fn get_permitted_subclasses_0<T: Thread + 'static>(
     if class.is_array() || class.is_primitive() {
         return Ok(Some(Value::Object(None)));
     }
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     if class_file.access_flags.contains(ClassAccessFlags::FINAL) {
         return Ok(Some(Value::Object(None)));
     }
@@ -328,7 +328,7 @@ pub async fn get_raw_annotations<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     let mut bytes = Vec::new();
     let annotations = class_file
         .attributes
@@ -364,7 +364,7 @@ pub async fn get_raw_type_annotations<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let object = parameters.pop()?;
     let class = get_class_no_init(&thread, &object).await?;
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     let mut bytes = Vec::new();
     let annotations = class_file
         .attributes
@@ -413,7 +413,7 @@ pub async fn get_record_components_0<T: Thread + 'static>(
         return Ok(Some(Value::Object(None)));
     }
     let class_object = class.to_object(&thread).await?;
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     let constant_pool = &class_file.constant_pool;
     let mut record_components = Vec::new();
 
@@ -580,7 +580,7 @@ async fn create_accessor_method<T: Thread + 'static>(
                 Attribute::Signature {
                     signature_index, ..
                 } => {
-                    let class_file = class.class_file();
+                    let class_file = class.current_class_file();
                     let constant_pool = &class_file.constant_pool;
                     let signature = constant_pool.try_get_utf8(*signature_index)?;
                     method_signature = signature.to_object(thread).await?;
@@ -668,7 +668,7 @@ fn is_valid_record(class: &Class) -> Result<bool> {
     if class.is_array() || class.is_primitive() || class.is_interface() {
         return Ok(false);
     }
-    let class_file = class.class_file();
+    let class_file = class.current_class_file();
     if !class_file.access_flags.contains(ClassAccessFlags::FINAL) {
         return Ok(false);
     }

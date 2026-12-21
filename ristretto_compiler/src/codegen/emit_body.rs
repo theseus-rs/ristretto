@@ -2635,7 +2635,14 @@ impl<'a> BodyEmitter<'a> {
             .cp
             .method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
         let bsm_idx = self.cp.add_bootstrap_method(bsm_handle, bsm_args)?;
-        let indy_desc = format!("({}I)I", erased_sel.descriptor());
+        // OpenJDK 21's SwitchBootstraps.typeSwitch returns a MethodHandle(Object, int)int without
+        // adapting a narrower reference parameter type; match javac by erasing reference selectors
+        // to Ljava/lang/Object;.
+        let indy_desc = if erased_sel.is_reference() {
+            "(Ljava/lang/Object;I)I".to_string()
+        } else {
+            format!("({}I)I", erased_sel.descriptor())
+        };
         let indy = self.cp.invoke_dynamic(bsm_idx, "typeSwitch", &indy_desc)?;
         self.code.emit(Instruction::Invokedynamic(indy));
 

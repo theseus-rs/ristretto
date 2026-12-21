@@ -1662,22 +1662,24 @@ where
     let stack_sync = OwnedFastStackSyncGuard::enter(jit_ctx, vm_ctx, exclude_top_frame);
     tlab_sync_out(jit_ctx, vm_ctx);
 
+    // Wrap the entire `async move` block (including `tokio::select!`) in `coop::unconstrained` so
+    // `tokio::select!`'s own cooperative budget check never returns spurious `Poll::Pending` when
+    // the enclosing Tokio task entered Fast-JIT with an exhausted coop budget.
     let mut wrapped: std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'static>> =
-        Box::pin(async move {
+        Box::pin(tokio::task::coop::unconstrained(async move {
             let _sync = stack_sync;
-            let fut = tokio::task::coop::unconstrained(future);
             if let Some(state) = exit_state {
                 tokio::select! {
                     biased;
                     () = state.notified_shutdown_for(thread_id) => {
                         Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
                     }
-                    res = fut => res,
+                    res = future => res,
                 }
             } else {
-                fut.await
+                future.await
             }
-        });
+        }));
 
     let suppress = ignore_deadline || wasm_rt::is_coop_yield_suppressed();
     let _suppress_coop = ignore_deadline.then(wasm_rt::SuppressCoopYieldGuard::enter);
