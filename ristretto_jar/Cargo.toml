@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "2537C935-3319-460D-883A-CA0B1D310B3E"
-path-guid = "5554504C-9136-4C19-A77A-402FAE45A60A"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jar"

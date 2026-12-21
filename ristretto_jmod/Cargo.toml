@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "35C513D0-5645-486B-B4AB-1991A70CDF76"
-path-guid = "D1A119DA-8162-465C-8E1C-9437BB43A375"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jmod"

@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "A3D9E4C1-7B28-4F6E-91A4-5E8C3B2D6F10"
-path-guid = "C7F2A8E5-4D19-4A3B-8E62-1B9D4C7F3A28"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_javap"

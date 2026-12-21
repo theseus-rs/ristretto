@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "9A96E535-FA42-44F1-B950-9AA982898B99"
-path-guid = "A1275670-5587-49FA-BCDC-8D986082D982"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jnativescan"

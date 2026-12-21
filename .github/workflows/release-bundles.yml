@@ -1,0 +1,217 @@
+name: Release Bundles
+
+permissions:
+  attestations: write
+  contents: read
+  id-token: write
+
+on:
+  workflow_call:
+    inputs:
+      dry_run:
+        default: false
+        required: false
+        type: boolean
+      release_tag:
+        default: ""
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag or git ref to build unified ristretto bundles for (leave empty for current branch)
+        default: ""
+        required: false
+        type: string
+      dry_run:
+        description: Build with fast dry-run optimization and skip attestation/upload
+        default: true
+        required: false
+        type: boolean
+
+# Keep all nightly builds on the same toolchain and avoid channel updates during a run.
+env:
+  NIGHTLY_TOOLCHAIN: nightly-2026-12-03
+
+jobs:
+  build-bundles:
+    name: bundle (${{ matrix.platform }})
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native targets (full default features: audio, gui, tls-rustls-aws-lc-rs; WASM disables TLS/audio/gui).
+          - { platform: linux-arm, cross: false, audio: true, tls: aws-lc-rs, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { platform: linux-x64, cross: false, audio: true, tls: aws-lc-rs, os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { platform: macos-arm, cross: false, audio: true, tls: aws-lc-rs, os: macos-26, target: aarch64-apple-darwin }
+          - { platform: macos-x64, cross: false, audio: true, tls: aws-lc-rs, os: macos-26-intel, target: x86_64-apple-darwin }
+          - { platform: wasm32, cross: false, audio: false, tls: none, os: ubuntu-latest, target: wasm32-unknown-unknown }
+          - { platform: wasm32-wasip3, cross: false, audio: false, tls: none, os: ubuntu-latest, target: wasm32-wasip3 }
+          - { platform: wasm64, cross: false, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: wasm64-unknown-unknown, rustflags: '-Zcrate-attr=feature(simd_wasm64) -Zcrate-attr=allow(unused_features) --cfg getrandom_backend="unsupported"' }
+          - { platform: windows-arm, cross: false, audio: true, tls: aws-lc-rs, os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { platform: windows-x64, cross: false, audio: true, tls: aws-lc-rs, os: windows-latest, target: x86_64-pc-windows-msvc }
+
+          # Cross targets (use tls-rustls-ring where TLS is enabled to avoid cross-compiling aws-lc-sys/cmake).
+          - { platform: aarch64-android, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: aarch64-linux-android }
+          - { platform: aarch64-linux-musl, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: aarch64-unknown-linux-musl }
+          - { platform: aarch64be-linux-gnu, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: aarch64_be-unknown-linux-gnu, rustflags: "--cfg rustix_use_libc" }
+          - { platform: arm-android, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: arm-linux-androideabi }
+          - { platform: arm-linux-gnueabi, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: arm-unknown-linux-gnueabi }
+          - { platform: arm-linux-gnueabihf, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: arm-unknown-linux-gnueabihf }
+          - { platform: arm-linux-musleabi, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: arm-unknown-linux-musleabi }
+          - { platform: arm-linux-musleabihf, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: arm-unknown-linux-musleabihf }
+          - { platform: armv5te-linux-gnueabi, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: armv5te-unknown-linux-gnueabi }
+          - { platform: armv5te-linux-musleabi, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: armv5te-unknown-linux-musleabi }
+          - { platform: armv7-android, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: armv7-linux-androideabi }
+          - { platform: armv7-linux-gnueabi, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: armv7-unknown-linux-gnueabi }
+          - { platform: armv7-linux-gnueabihf, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: armv7-unknown-linux-gnueabihf }
+          - { platform: armv7-linux-musleabi, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: armv7-unknown-linux-musleabi }
+          - { platform: armv7-linux-musleabihf, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: armv7-unknown-linux-musleabihf }
+          - { platform: i586-linux-gnu, cross: true, audio: false, tls: none, os: ubuntu-latest, target: i586-unknown-linux-gnu }
+          - { platform: i586-linux-musl, cross: true, audio: false, tls: none, os: ubuntu-latest, target: i586-unknown-linux-musl }
+          - { platform: i686-android, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: i686-linux-android }
+          - { platform: i686-freebsd, cross: true, audio: false, tls: none, os: ubuntu-latest, target: i686-unknown-freebsd }
+          - { platform: i686-linux-gnu, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: i686-unknown-linux-gnu }
+          - { platform: i686-linux-musl, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: i686-unknown-linux-musl }
+          - { platform: i686-windows-gnu, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: i686-pc-windows-gnu }
+          - { platform: loongarch64-linux-gnu, cross: true, audio: false, tls: none, os: ubuntu-latest, target: loongarch64-unknown-linux-gnu }
+          - { platform: loongarch64-linux-musl, cross: true, audio: false, tls: none, os: ubuntu-latest, target: loongarch64-unknown-linux-musl }
+          - { platform: mips-linux-gnu, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mips-unknown-linux-gnu }
+          - { platform: mips-linux-musl, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mips-unknown-linux-musl }
+          - { platform: mips64-linux-gnuabi64, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mips64-unknown-linux-gnuabi64 }
+          - { platform: mips64-linux-muslabi64, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mips64-unknown-linux-muslabi64 }
+          - { platform: mips64el-linux-gnuabi64, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mips64el-unknown-linux-gnuabi64 }
+          - { platform: mips64el-linux-muslabi64, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mips64el-unknown-linux-muslabi64 }
+          - { platform: mipsel-linux-gnu, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mipsel-unknown-linux-gnu }
+          - { platform: mipsel-linux-musl, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: mipsel-unknown-linux-musl }
+          - { platform: powerpc-linux-gnu, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: powerpc-unknown-linux-gnu }
+          - { platform: powerpc64-linux-gnu, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: powerpc64-unknown-linux-gnu }
+          - { platform: powerpc64le-linux-gnu, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: powerpc64le-unknown-linux-gnu }
+          - { platform: linux-riscv64, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: riscv64gc-unknown-linux-gnu }
+          - { platform: riscv64-linux-musl, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: riscv64gc-unknown-linux-musl }
+          - { platform: linux-s390x, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: s390x-unknown-linux-gnu }
+          - { platform: sparc64-linux-gnu, cross: true, audio: false, tls: none, os: ubuntu-latest, target: sparc64-unknown-linux-gnu }
+          # The Solaris cross images use GNU ld, which needs --gc-sections to discard
+          # unused Solaris 11 libc references when dry-run builds disable LTO.
+          - { platform: sparcv9-solaris, cross: true, audio: false, tls: none, os: ubuntu-latest, target: sparcv9-sun-solaris, rustflags: "-C link-arg=/tmp/ristretto-solaris-compat.o -C link-arg=-Wl,--gc-sections" }
+          - { platform: thumbv7neon-android, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: thumbv7neon-linux-androideabi }
+          - { platform: thumbv7neon-linux-gnueabihf, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: thumbv7neon-unknown-linux-gnueabihf }
+          - { platform: x86_64-android, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: x86_64-linux-android }
+          - { platform: x86_64-dragonfly, cross: true, build_std: true, audio: false, tls: none, os: ubuntu-latest, target: x86_64-unknown-dragonfly }
+          - { platform: x86_64-freebsd, cross: true, audio: false, tls: none, os: ubuntu-latest, target: x86_64-unknown-freebsd }
+          - { platform: x86_64-illumos, cross: true, audio: false, tls: none, os: ubuntu-latest, target: x86_64-unknown-illumos }
+          - { platform: x86_64-linux-musl, cross: true, audio: false, tls: ring, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { platform: x86_64-netbsd, cross: true, audio: false, tls: none, os: ubuntu-latest, target: x86_64-unknown-netbsd }
+          - { platform: x86_64-solaris, cross: true, audio: false, tls: none, os: ubuntu-latest, target: x86_64-pc-solaris, rustflags: "-C link-arg=/tmp/ristretto-solaris-compat.o -C link-arg=-Wl,--gc-sections" }
+          - { platform: x86_64-windows-gnu, cross: true, audio: true, tls: ring, os: ubuntu-latest, target: x86_64-pc-windows-gnu }
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Enable Windows long paths
+        if: ${{ runner.os == 'Windows' }}
+        run: git config --global core.longpaths true
+
+      - name: Checkout source code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.release_tag }}
+          submodules: recursive
+
+      - name: Install Rust
+        if: ${{ !matrix.cross && !matrix.build_std }}
+        run: rustup toolchain install --target ${{ matrix.target }} --no-self-update
+
+      - name: Install Rust
+        if: ${{ matrix.cross && !matrix.build_std }}
+        run: rustup toolchain install --no-self-update
+
+      - name: Install nightly Rust
+        if: ${{ matrix.build_std }}
+        run: |
+          rustup toolchain install "$NIGHTLY_TOOLCHAIN" --profile minimal --component rust-src --no-self-update
+          rustup override set "$NIGHTLY_TOOLCHAIN"
+
+      - name: Install cross
+        if: ${{ matrix.cross }}
+        uses: taiki-e/install-action@main
+        with:
+          tool: cross
+
+      - name: Pull configured cross image
+        if: ${{ matrix.cross }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 .github/scripts/pull_cross_image.py "$TARGET"
+
+      - name: Install native Linux build dependencies
+        if: ${{ !matrix.cross && matrix.audio && contains(matrix.target, '-linux-') }}
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts
+        if: ${{ !matrix.cross && !matrix.build_std }}
+        uses: swatinem/rust-cache@v2
+        with:
+          key: bundle-${{ matrix.platform }}
+          shared-key: bundle-${{ matrix.platform }}
+
+      - name: Configure build-std
+        if: ${{ matrix.build_std }}
+        shell: bash
+        run: echo "CARGO_UNSTABLE_BUILD_STD=std,panic_abort" >> "$GITHUB_ENV"
+
+      # Cargo profile overrides also pass through cross to its containers.
+      # Published releases use the optimization settings from Cargo.toml.
+      - name: Configure dry-run optimization
+        if: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          echo "CARGO_PROFILE_RELEASE_LTO=off" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_RELEASE_OPT_LEVEL=2" >> "$GITHUB_ENV"
+
+      - name: Build and package unified Ristretto bundle
+        shell: bash
+        env:
+          BUILD_TOOL: ${{ matrix.cross && 'cross' || 'cargo' }}
+          ENABLE_AUDIO_GUI: ${{ matrix.audio }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          TARGET: ${{ matrix.target }}
+          TLS_BACKEND: ${{ matrix.tls }}
+        run: |
+          args=(
+            --target "$TARGET"
+            --build-tool "$BUILD_TOOL"
+            --tls "$TLS_BACKEND"
+            --verify-collector
+            --output-dir target/ristretto-bundles
+          )
+          if [[ "$ENABLE_AUDIO_GUI" == "true" ]]; then
+            args+=(--audio-gui)
+          fi
+          python3 .github/scripts/package_ristretto_bundle.py "${args[@]}"
+
+      - name: Smoke test native CLI bundle offline
+        if: ${{ !matrix.cross && !startsWith(matrix.target, 'wasm') }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 .github/scripts/smoke_test_bundle.py \
+            --bin-dir "target/${TARGET}/release" \
+            --target "$TARGET"
+
+      - name: Attest bundle archive
+        if: ${{ !inputs.dry_run }}
+        uses: actions/attest@v4
+        with:
+          subject-path: target/ristretto-bundles/ristretto-${{ matrix.target }}.*
+
+      - name: Upload bundle artifacts
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: artifacts-bundle-${{ matrix.platform }}
+          path: target/ristretto-bundles/*
+          if-no-files-found: error

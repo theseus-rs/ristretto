@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "6CB37F56-A788-4C2E-AE5A-5B4254307FF2"
-path-guid = "04A66C4B-6C25-4683-B4CB-89B1BBD0DCA6"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_javaws"
@@ -64,7 +61,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 tempfile = { workspace = true }
 
 [features]
-default = ["cli", "gui", "audio", "tls-rustls-ring"]
+default = ["cli", "gui", "audio", "tls-rustls-aws-lc-rs"]
 cli = ["dep:tracing-subscriber"]
 gui = ["ristretto_vm/gui", "ristretto_appletviewer/gui"]
 audio = ["ristretto_vm/audio", "ristretto_appletviewer/audio"]

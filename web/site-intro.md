@@ -44,8 +44,18 @@ comparing both interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
 
 ### Install the CLI
 
+Install the entire Ristretto JDK toolchain (all 20 CLI tools) at once:
+
+- **Homebrew (macOS / Linux):** `brew install ristretto` (or `brew install theseus-rs/tap/ristretto`)
+- **Linux / macOS shell installer:** `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto-installer.sh | sh`
+- **Windows PowerShell installer:** `irm https://github.com/theseus-rs/ristretto/releases/latest/download/ristretto-installer.ps1 | iex`
+
+Or browse individual CLI tools and Rust embedding libraries:
+
+- **Ristretto `appletviewer` tool:** See [ristretto_appletviewer](https://theseus-rs.github.io/ristretto/ristretto_appletviewer/)
+  for running AWT/Swing applets from the CLI or Rust.
 - **Ristretto `java` runtime:** See [ristretto_java](https://theseus-rs.github.io/ristretto/ristretto_java/)
-  for shell, PowerShell, Homebrew, MSI, and Cargo installers.
+  for standalone shell, PowerShell, MSI, and Cargo installers.
 - **Ristretto `javac` compiler:** See [ristretto_javac](https://theseus-rs.github.io/ristretto/ristretto_javac/)
   for CLI installation and Rust embedding instructions.
 - **Ristretto `jar` archive tool:** See [ristretto_jar](https://theseus-rs.github.io/ristretto/ristretto_jar/)
@@ -56,6 +66,8 @@ comparing both interpreter and JIT against OpenJDK 8, 11, 17, 21, and 25
   for HTML API documentation CLI and library usage.
 - **Ristretto `javap` disassembler:** See [ristretto_javap](https://theseus-rs.github.io/ristretto/ristretto_javap/)
   for class file disassembly CLI installation and Rust library usage.
+- **Ristretto `javaws` Web Start launcher:** See [ristretto_javaws](https://theseus-rs.github.io/ristretto/ristretto_javaws/)
+  for launching JNLP / Java Web Start applications from the CLI or Rust.
 - **Ristretto `jdb` debugger:** See [ristretto_jdb](https://theseus-rs.github.io/ristretto/ristretto_jdb/)
   for Java compliant JDWP debugging CLI installation and Rust library usage.
 - **Ristretto `jdeprscan` deprecation scanner:** See [ristretto_jdeprscan](https://theseus-rs.github.io/ristretto/ristretto_jdeprscan/)

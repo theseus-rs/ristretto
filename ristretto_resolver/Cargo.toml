@@ -40,7 +40,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
-default = ["tls-rustls-ring"]
+default = ["tls-rustls-aws-lc-rs"]
 tls-native-tls = [
     "reqwest/native-tls",
     "reqwest/native-tls-vendored",

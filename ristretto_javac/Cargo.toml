@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "517B15B0-9C4A-4B41-9289-1498ACC3B0DD"
-path-guid = "9638A1F3-3BA7-4599-B2B3-DAEECEC1E7AE"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_javac"
@@ -54,7 +51,7 @@ ristretto_classfile = { path = "../ristretto_classfile" }
 tempfile = { workspace = true }
 
 [features]
-default = ["mimalloc", "openjdk", "ristretto", "tls-rustls-ring"]
+default = ["mimalloc", "openjdk", "ristretto", "tls-rustls-aws-lc-rs"]
 mimalloc = ["dep:mimalloc"]
 openjdk = ["dep:ristretto_classfile", "dep:ristretto_vm"]
 ristretto = ["dep:ristretto_compiler"]

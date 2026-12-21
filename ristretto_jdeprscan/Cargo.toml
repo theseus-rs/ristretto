@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "F47C8604-6611-4F26-9152-5FC06E03EE71"
-path-guid = "A54ECF81-D666-409E-B38E-75D90ED1B88C"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jdeprscan"

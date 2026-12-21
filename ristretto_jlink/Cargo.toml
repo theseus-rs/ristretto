@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "0EA49083-8F67-4438-B4AE-3E216A6F22E3"
-path-guid = "E26CF0DC-E41E-40B3-93E1-A824C8699704"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jlink"

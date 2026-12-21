@@ -80,7 +80,7 @@ wasmtime-wasi = { workspace = true }
 wasmtime-wasi-http = { workspace = true }
 
 [features]
-default = ["audio", "gui", "tls-rustls-ring"]
+default = ["audio", "gui", "tls-rustls-aws-lc-rs"]
 audio = [
     "ristretto_intrinsics/audio",
 ]

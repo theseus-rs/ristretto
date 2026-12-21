@@ -83,8 +83,10 @@ jobs:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: [ checks ]
     permissions:
-      contents: write
-    uses: ./.github/workflows/release-post-announce.yml
+      attestations: write
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/release-bundles.yml
     with:
       dry_run: true
 
@@ -192,6 +194,23 @@ jobs:
         env:
           CARGO_TERM_COLOR: always
         run: cargo clippy --workspace --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build and smoke test unified CLI bundle (Homebrew offline check)
+        if: ${{ matrix.platform == 'linux-x64' || matrix.platform == 'macos-arm' }}
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: always
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 .github/scripts/package_ristretto_bundle.py \
+            --target "$TARGET" \
+            --profile dev \
+            --audio-gui \
+            --tls aws-lc-rs \
+            --skip-archive
+          python3 .github/scripts/smoke_test_bundle.py \
+            --bin-dir "target/${TARGET}/debug" \
+            --target "$TARGET"
 
       - name: Check and build wasm32-unknown-unknown
         if: ${{ matrix.platform == 'wasm32' }}

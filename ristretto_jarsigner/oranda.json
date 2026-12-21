@@ -6,6 +6,7 @@
     "artifacts": {
       "package_managers": {
         "preferred": {
+          "homebrew": "brew install ristretto",
           "cargo": "cargo install ristretto_jarsigner",
           "binstall": "cargo binstall ristretto_jarsigner"
         }

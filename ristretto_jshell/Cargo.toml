@@ -11,11 +11,8 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
-[package.metadata.wix]
-upgrade-guid = "78862B04-2E51-46D6-A897-669CAAF4E760"
-path-guid = "DE0424B4-098F-4FF3-BE8C-B615F96535A2"
-license = false
-eula = false
+[package.metadata.dist]
+dist = false
 
 [lib]
 name = "ristretto_jshell"
@@ -52,7 +49,7 @@ tempfile = { workspace = true }
 libc = { workspace = true }
 
 [features]
-default = ["cli", "tls-rustls-ring"]
+default = ["cli", "tls-rustls-aws-lc-rs"]
 cli = ["dep:tracing-subscriber"]
 tls-native-tls = ["ristretto_vm/tls-native-tls"]
 tls-rustls-aws-lc-rs = ["ristretto_vm/tls-rustls-aws-lc-rs"]
