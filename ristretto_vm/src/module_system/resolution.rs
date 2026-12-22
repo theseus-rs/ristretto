@@ -1,4 +1,4 @@
-use super::ModuleSystem;
+use super::{LazyResolvedConfig, LazyResolvedSource, ModuleSystem};
 use crate::{Configuration, Result};
 use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::JAVA_8;
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tracing::debug;
 
-type ResolvedConfigurationCell = tokio::sync::OnceCell<Arc<ResolvedConfiguration>>;
+type ResolvedConfigurationCell = OnceLock<Arc<ResolvedConfiguration>>;
 type ResolvedConfigurationCache = RwLock<HashMap<PathBuf, Arc<ResolvedConfigurationCell>>>;
 
 fn resolved_configuration_cache() -> &'static ResolvedConfigurationCache {
@@ -31,6 +31,101 @@ fn resolved_configuration_cell(jimage_path: &Path) -> Arc<ResolvedConfigurationC
             .entry(jimage_path.to_path_buf())
             .or_insert_with(|| Arc::new(ResolvedConfigurationCell::new())),
     )
+}
+
+/// Synchronously materializes a standard system-only classpath [`ResolvedConfiguration`] on first
+/// access, reusing the process-wide `jimage` cache when another VM already resolved it.
+pub(super) fn materialize_lazy_configuration(
+    source: &LazyResolvedSource,
+) -> Arc<ResolvedConfiguration> {
+    let jimage_path = match source {
+        LazyResolvedSource::Cds { jimage_path, .. }
+        | LazyResolvedSource::JImage { jimage_path, .. } => jimage_path.as_path(),
+    };
+    let cell = resolved_configuration_cell(jimage_path);
+    Arc::clone(cell.get_or_init(|| {
+        let include_instrument = match source {
+            LazyResolvedSource::Cds {
+                pending,
+                include_instrument,
+                ..
+            } => {
+                match pending.resolve() {
+                    Ok(resolved) => {
+                        ristretto_classloader::module::seed_shared_resolved_configuration(
+                            jimage_path,
+                            Arc::clone(&resolved),
+                        );
+                        return resolved;
+                    }
+                    Err(error) => {
+                        debug!(
+                            "Falling back to standard module resolution after lazy CDS decode error: {error}"
+                        );
+                        *include_instrument
+                    }
+                }
+            }
+            LazyResolvedSource::JImage {
+                include_instrument, ..
+            } => *include_instrument,
+        };
+        let resolved =
+            Arc::new(resolve_standard_system_sync(jimage_path, include_instrument));
+        ristretto_classloader::module::seed_shared_resolved_configuration(
+            jimage_path,
+            Arc::clone(&resolved),
+        );
+        resolved
+    }))
+}
+
+/// Synchronously resolves the default system module graph from `jimage_path`.
+fn resolve_standard_system_sync(
+    jimage_path: &Path,
+    include_instrument: bool,
+) -> ResolvedConfiguration {
+    let Ok(system_finder) = SystemModuleFinder::new_sync(jimage_path) else {
+        debug!(
+            "Failed to load system modules from {}",
+            jimage_path.display()
+        );
+        return ResolvedConfiguration::empty();
+    };
+    let mut finder_chain = ModuleFinderChain::new();
+    finder_chain.add(Box::new(system_finder));
+    if finder_chain.find("java.base").is_none() {
+        return ResolvedConfiguration::empty();
+    }
+    let mut root_modules = Vec::new();
+    root_modules.push("java.base".to_string());
+    if include_instrument && finder_chain.find("java.instrument").is_some() {
+        root_modules.push("java.instrument".to_string());
+    }
+    for reference in finder_chain.find_all() {
+        if matches!(
+            reference.source(),
+            ModuleSource::System | ModuleSource::Upgrade
+        ) && !reference.name().starts_with("jdk.incubator.")
+            && reference
+                .descriptor()
+                .exports
+                .iter()
+                .any(|e| e.targets.is_none())
+        {
+            let name = reference.name().to_string();
+            if !root_modules.contains(&name) {
+                root_modules.push(name);
+            }
+        }
+    }
+    match Resolver::new().resolve(&root_modules, &finder_chain) {
+        Ok(config) => config,
+        Err(error) => {
+            debug!("Lazy system module resolution failed: {error}");
+            ResolvedConfiguration::empty()
+        }
+    }
 }
 
 impl ModuleSystem {
@@ -62,7 +157,7 @@ impl ModuleSystem {
         configuration: &Configuration,
         java_home: &Path,
         java_major_version: u16,
-        cds_resolved: Option<Arc<ResolvedConfiguration>>,
+        cds_pending: Option<(crate::cds::PendingResolvedConfig, PathBuf)>,
     ) -> Result<Self> {
         let mut module_system = Self::empty();
 
@@ -72,31 +167,53 @@ impl ModuleSystem {
         // For Java 8 and earlier, there's no module system; use configuration with overrides only
         if java_major_version <= JAVA_8.java() {
             debug!("Java 8 or earlier; module system disabled");
-            module_system.resolved_configuration =
-                Arc::new(Self::create_fallback_configuration(configuration));
-            return Ok(module_system);
-        }
-
-        // A classpath VM has the same immutable boot module graph as every other classpath VM
-        // using this runtime image. Resolve it once per process (or load directly from a validated
-        // CDS archive), while preserving complete JPMS reads/exports/opens information.
-        if Self::is_cacheable_classpath_app(configuration) {
-            let jimage_path = java_home.join("lib").join("modules");
-            let cell = resolved_configuration_cell(&jimage_path);
-            module_system.resolved_configuration = Arc::clone(
-                cell.get_or_init(|| async {
-                    if let Some(pre_resolved) = cds_resolved {
-                        return pre_resolved;
-                    }
-                    Arc::new(Self::resolve_configuration(configuration, java_home, &resolver).await)
-                })
-                .await,
+            module_system.resolved_configuration = LazyResolvedConfig::eager(
+                Arc::new(Self::create_fallback_configuration(configuration)),
+                false,
             );
             return Ok(module_system);
         }
 
-        module_system.resolved_configuration =
-            Arc::new(Self::resolve_configuration(configuration, java_home, &resolver).await);
+        // A classpath VM has the same immutable boot module graph as every other classpath VM
+        // using this runtime image. Defer full module graph resolution / CDS Section-2 decoding
+        // until first JPMS query (or reuse the process-wide cache if already materialized).
+        if Self::is_cacheable_classpath_app(configuration) {
+            let jimage_path = java_home.join("lib").join("modules");
+            if jimage_path.exists() {
+                let cell = resolved_configuration_cell(&jimage_path);
+                if let Some(existing) = cell.get() {
+                    module_system.resolved_configuration =
+                        LazyResolvedConfig::eager(Arc::clone(existing), true);
+                    return Ok(module_system);
+                }
+                let include_instrument =
+                    !configuration.java_agents().is_empty() || configuration.jar().is_some();
+                let source = match cds_pending {
+                    Some((pending, cds_jimage_path)) => LazyResolvedSource::Cds {
+                        jimage_path: cds_jimage_path,
+                        pending,
+                        include_instrument,
+                    },
+                    None => LazyResolvedSource::JImage {
+                        jimage_path,
+                        include_instrument,
+                    },
+                };
+                module_system.resolved_configuration = LazyResolvedConfig::lazy(source);
+                return Ok(module_system);
+            }
+            let cell = resolved_configuration_cell(&jimage_path);
+            let fallback = Arc::clone(
+                cell.get_or_init(|| Arc::new(Self::create_fallback_configuration(configuration))),
+            );
+            module_system.resolved_configuration = LazyResolvedConfig::eager(fallback, false);
+            return Ok(module_system);
+        }
+
+        module_system.resolved_configuration = LazyResolvedConfig::eager(
+            Arc::new(Self::resolve_configuration(configuration, java_home, &resolver).await),
+            false,
+        );
 
         Ok(module_system)
     }
@@ -141,7 +258,7 @@ impl ModuleSystem {
     }
 
     /// Returns true when the boot module graph is determined entirely by the runtime image.
-    fn is_cacheable_classpath_app(configuration: &Configuration) -> bool {
+    pub(crate) fn is_cacheable_classpath_app(configuration: &Configuration) -> bool {
         configuration.module_path().is_empty()
             && configuration.main_module().is_none()
             && configuration.limit_modules().is_empty()

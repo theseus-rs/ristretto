@@ -1,22 +1,26 @@
 use crate::Error::{ClassNotFound, InternalError};
 use crate::module::{ModuleDescriptor, ModuleDescriptorCache, ResolvedConfiguration};
 use crate::{Class, ClassLoaderType, ClassPath, ClassPathEntry, GcObjectWeak, Result, Value};
-use ahash::AHashMap;
+use ahash::{AHashMap, RandomState};
+use dashmap::DashMap;
 use ristretto_classfile::{
     ClassAccessFlags, ClassFile, Constant, ConstantPool, JAVA_1_0_2, JavaStr, JavaString,
 };
 use ristretto_gc::ObjectHeader;
+use ristretto_gc::sync::RwLock;
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicPtr, AtomicU16, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
-use tokio::sync::RwLock;
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 /// Synchronous lock for module configuration to avoid async overhead on every class load.
-type ModuleConfigLock = ristretto_gc::sync::RwLock<Option<Arc<ResolvedConfiguration>>>;
+type ModuleConfigLock = RwLock<Option<Arc<ResolvedConfiguration>>>;
+
+/// CDS background-constructed `Class` cache attached only to the bootstrap loader.
+pub(crate) type CdsPrebuiltClasses = DashMap<Box<str>, Arc<Class>, RandomState>;
 
 // Recursive loading needs an erased future to bound Send checking on nightly.
 // WASM I/O futures do not require Send, matching the VM's async boundaries.
@@ -63,12 +67,12 @@ pub struct ClassLoader {
     loader_type: Option<ClassLoaderType>,
     class_path: ClassPath,
     /// Additional class path entries appended at runtime (e.g., via `Instrumentation.appendTo*ClassLoaderSearch`).
-    extra_class_path: Arc<ristretto_gc::sync::RwLock<Vec<ClassPathEntry>>>,
+    extra_class_path: Arc<RwLock<Vec<ClassPathEntry>>>,
     parent: Arc<RwLock<Option<Arc<Self>>>>,
     classes: Arc<RwLock<AHashMap<JavaString, Arc<Class>>>>,
     /// Weak cache for array classes whose base component is a weak hidden class, avoiding
     /// pinning the hidden class strongly from its defining loader.
-    weak_classes: Arc<ristretto_gc::sync::RwLock<AHashMap<JavaString, Weak<Class>>>>,
+    weak_classes: Arc<RwLock<AHashMap<JavaString, Weak<Class>>>>,
     /// Whether this loader represents a user-defined Java `ClassLoader` eligible for JLS §12.7
     /// class-loader unloading when unreachable.
     unloadable: bool,
@@ -76,7 +80,7 @@ pub struct ClassLoader {
     unloaded: Arc<std::sync::atomic::AtomicBool>,
     object: Arc<RwLock<Option<Value>>>,
     /// Weak reference to the Java `ClassLoader` object when `unloadable` is `true`.
-    weak_object: Arc<ristretto_gc::sync::RwLock<Option<GcObjectWeak>>>,
+    weak_object: Arc<RwLock<Option<GcObjectWeak>>>,
     /// Raw [`ObjectHeader`] pointer of the Java `ClassLoader` object for lock-free GC tracing.
     object_header: Arc<AtomicPtr<ObjectHeader>>,
     /// Module configuration for JPMS support.
@@ -88,6 +92,8 @@ pub struct ClassLoader {
     /// Target VM class file major version (e.g., `52` for Java 8, `69` for Java 25), used for
     /// JFR load-time event class preparation.
     java_class_file_major: AtomicU16,
+    /// Optional CDS background-constructed `Class` cache attached only to the bootstrap loader.
+    cds_prebuilt: OnceLock<Arc<CdsPrebuiltClasses>>,
 }
 
 impl ClassLoader {
@@ -119,19 +125,37 @@ impl ClassLoader {
             name: name.to_string(),
             loader_type,
             class_path,
-            extra_class_path: Arc::new(ristretto_gc::sync::RwLock::new(Vec::new())),
+            extra_class_path: Arc::new(RwLock::new(Vec::new())),
             parent: Arc::new(RwLock::new(None)),
             classes: Arc::new(RwLock::new(AHashMap::default())),
-            weak_classes: Arc::new(ristretto_gc::sync::RwLock::new(AHashMap::default())),
+            weak_classes: Arc::new(RwLock::new(AHashMap::default())),
             unloadable,
             unloaded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             object: Arc::new(RwLock::new(None)),
-            weak_object: Arc::new(ristretto_gc::sync::RwLock::new(None)),
+            weak_object: Arc::new(RwLock::new(None)),
             object_header: Arc::new(AtomicPtr::new(std::ptr::null_mut())),
             module_configuration: Arc::new(ModuleConfigLock::new(None)),
             module_descriptor_cache: Arc::new(ModuleDescriptorCache::default()),
             java_class_file_major: AtomicU16::new(0),
+            cds_prebuilt: OnceLock::new(),
         })
+    }
+
+    /// Attaches a CDS prebuild seed to this bootstrap class loader, pre-sizing its loaded-class
+    /// map and launching background workers that construct `Arc<Class>` metadata in parallel.
+    pub fn start_cds_prebuild(&self, seed: crate::CdsPrebuildSeed) {
+        let count = seed.ordered_names.len();
+        self.classes.write().reserve(count);
+        let prebuilt = Arc::new(DashMap::with_capacity_and_hasher_and_shard_amount(
+            count,
+            RandomState::new(),
+            16,
+        ));
+        if self.cds_prebuilt.set(Arc::clone(&prebuilt)).is_ok() {
+            seed.spawn_class_workers(&self.this, &prebuilt);
+        } else {
+            seed.spawn_classfile_workers();
+        }
     }
 
     /// Returns `true` if this class loader is a user-defined loader eligible for JLS §12.7
@@ -175,10 +199,10 @@ impl ClassLoader {
     /// this loader and any unlocked parent loaders (used during post-sweep class unloading).
     pub fn prune_weak_classes_chain(&self) {
         self.prune_weak_classes();
-        let mut parent = self.parent.try_read().ok().and_then(|g| g.clone());
+        let mut parent = self.parent.try_read().and_then(|g| g.clone());
         while let Some(loader) = parent {
             loader.prune_weak_classes();
-            parent = loader.parent.try_read().ok().and_then(|g| g.clone());
+            parent = loader.parent.try_read().and_then(|g| g.clone());
         }
     }
 
@@ -191,10 +215,10 @@ impl ClassLoader {
         *self.weak_object.write() = None;
         self.weak_classes.write().clear();
         self.bindings.prune_unloaded();
-        if let Ok(mut classes) = self.classes.try_write() {
+        if let Some(mut classes) = self.classes.try_write() {
             classes.clear();
         }
-        if let Ok(mut parent) = self.parent.try_write() {
+        if let Some(mut parent) = self.parent.try_write() {
             *parent = None;
         }
     }
@@ -292,18 +316,23 @@ impl ClassLoader {
     }
 
     /// Get the target VM class file major version, walking up to parent loaders if unset.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn java_class_file_major(&self) -> u16 {
         let local = self.java_class_file_major.load(Ordering::Acquire);
         if local != 0 {
             return local;
         }
-        let mut current = self.parent().await;
+        let mut current = self.parent_sync();
         while let Some(loader) = current {
             let major = loader.java_class_file_major.load(Ordering::Acquire);
             if major != 0 {
                 return major;
             }
-            current = loader.parent().await;
+            current = loader.parent_sync();
         }
         0
     }
@@ -317,6 +346,11 @@ impl ClassLoader {
         }
         if crate::jfr::is_definitely_not_jfr_event_superclass(super_name) {
             return false;
+        }
+        if let Ok(java_name) = JavaStr::try_from_str(super_name)
+            && let Some(loaded) = self.find_loaded_sync(java_name)
+        {
+            return loaded.is_jfr_event_hierarchy();
         }
 
         let mut current = super_name.to_string();
@@ -427,21 +461,31 @@ impl ClassLoader {
         }
         class.apply_jfr_preparation(&jfr_prep);
         self.set_class_module_name(&class, &class_name_str)?;
-        self.cache_class(class_name, class).await
+        self.cache_class(class_name, class)
+    }
+
+    #[inline]
+    fn parent_sync(&self) -> Option<Arc<Self>> {
+        self.parent.read().clone()
     }
 
     /// Get the parent class loader.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn parent(&self) -> Option<Arc<Self>> {
-        let parent_guard = self.parent.read().await;
-        if let Some(parent) = parent_guard.as_ref() {
-            return Some(parent.clone());
-        }
-        None
+        self.parent_sync()
     }
 
     /// Set the parent class loader.
+    #[expect(
+        clippy::unused_async,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn set_parent(&self, parent: Option<Arc<Self>>) {
-        let mut parent_guard = self.parent.write().await;
+        let mut parent_guard = self.parent.write();
         *parent_guard = parent;
     }
 
@@ -479,34 +523,25 @@ impl ClassLoader {
             };
 
         // Check if the class is already loaded in this class loader.
-        {
-            let classes = self.classes.read().await;
-            if let Some(class) = classes.get(&*class_name_internal) {
-                return Ok((Arc::clone(class), true));
-            }
-        }
-        let weak_cached = self
-            .weak_classes
-            .read()
-            .get(&*class_name_internal)
-            .and_then(Weak::upgrade);
-        if let Some(class) = weak_cached {
+        if let Some(class) = self.find_loaded_local_internal(&class_name_internal) {
             return Ok((class, true));
         }
 
-        // Ordinary classes delegate before entering the large I/O future. Do
-        // not cache parent definitions here: legacy anonymous-class registration
-        // can replace them, and an initiating alias would retain stale metadata.
-        if !class_name_internal.as_bytes().starts_with(b"[")
-            && let Some(parent) = self.parent().await
-        {
-            match parent.load_with_status_boxed(&class_name_internal).await {
-                Ok((class, loaded)) => {
-                    self.record_initiated(&class)?;
-                    return Ok((class, loaded));
+        // Fast synchronous check of parent-chain caches avoids `Box::pin` allocations
+        // and async state machines on the overwhelming cached-delegation hit path.
+        if !class_name_internal.as_bytes().starts_with(b"[") {
+            if let Some(result) = self.find_cached_delegated(&class_name_internal, 0) {
+                return Ok((result?, true));
+            }
+            if let Some(parent) = self.parent_sync() {
+                match parent.load_with_status_boxed(&class_name_internal).await {
+                    Ok((class, loaded)) => {
+                        self.record_initiated(&class)?;
+                        return Ok((class, loaded));
+                    }
+                    Err(error @ crate::Error::LoadingConstraint(_)) => return Err(error),
+                    Err(_) => {}
                 }
-                Err(error @ crate::Error::LoadingConstraint(_)) => return Err(error),
-                Err(_) => {}
             }
         }
         // An empty path cannot supply an ordinary definition. Avoid allocating
@@ -517,8 +552,102 @@ impl ClassLoader {
         {
             return Err(ClassNotFound(class_name_internal.to_rust_string()));
         }
+        // Fast synchronous hit on CDS background-constructed bootstrap classes, avoiding
+        // `Box::pin(load_uncached)`, JFR probes, and single-threaded `Class::from_shared`.
+        if !class_name_internal.as_bytes().starts_with(b"[")
+            && let Some(prebuilt) = self.cds_prebuilt.get()
+        {
+            let name_str = class_name_internal.to_str_lossy();
+            if let Some((_, class)) = prebuilt.remove(name_str.as_ref()) {
+                self.reconcile_prebuilt_module_name(&class, name_str.as_ref())?;
+                return self.cache_class(class_name_internal.into_owned(), class);
+            }
+        }
         // Keep the large I/O/synthesis future off the cached lookup path.
         self.load_uncached(&class_name_internal).await
+    }
+
+    /// Synchronously look up an already-loaded class in this loader or its parent chain,
+    /// recording this loader as an initiating loader when found via parent delegation.
+    ///
+    /// Returns `None` if the class has not yet been loaded (or if an array class is not cached
+    /// locally in this loader).
+    #[inline]
+    pub fn find_loaded_or_delegated_sync(
+        &self,
+        class_name: &JavaStr,
+    ) -> Option<Result<Arc<Class>>> {
+        let class_name_internal: Cow<'_, JavaStr> =
+            if memchr::memchr(b'.', class_name.as_bytes()).is_none() {
+                Cow::Borrowed(class_name)
+            } else {
+                let mut bytes = class_name.as_bytes().to_vec();
+                for b in &mut bytes {
+                    if *b == b'.' {
+                        *b = b'/';
+                    }
+                }
+                // SAFETY: `class_name` is valid MUTF-8 and replacing ASCII '.' with '/' preserves it.
+                #[expect(unsafe_code)]
+                Cow::Owned(unsafe { JavaString::from_mutf8_unchecked(bytes) })
+            };
+        if let Some(class) = self.find_loaded_local_internal(&class_name_internal) {
+            return Some(Ok(class));
+        }
+        if !class_name_internal.as_bytes().starts_with(b"[") {
+            return self.find_cached_delegated(&class_name_internal, 0);
+        }
+        None
+    }
+
+    /// Synchronously look up a class cached directly in this loader without consulting parents.
+    #[inline]
+    pub fn find_loaded_local_sync(&self, class_name_internal: &JavaStr) -> Option<Arc<Class>> {
+        self.find_loaded_local_internal(class_name_internal)
+    }
+
+    fn find_loaded_sync(&self, class_name_internal: &JavaStr) -> Option<Arc<Class>> {
+        if let Some(class) = self.find_loaded_local_internal(class_name_internal) {
+            return Some(class);
+        }
+        let mut parent = self.parent_sync();
+        while let Some(loader) = parent {
+            if let Some(class) = loader.find_loaded_local_internal(class_name_internal) {
+                return Some(class);
+            }
+            parent = loader.parent_sync();
+        }
+        None
+    }
+
+    #[inline]
+    fn find_loaded_local_internal(&self, class_name_internal: &JavaStr) -> Option<Arc<Class>> {
+        if let Some(class) = self.classes.read().get(class_name_internal) {
+            return Some(Arc::clone(class));
+        }
+        self.weak_classes
+            .read()
+            .get(class_name_internal)
+            .and_then(Weak::upgrade)
+    }
+
+    fn find_cached_delegated(
+        &self,
+        class_name_internal: &JavaStr,
+        depth: usize,
+    ) -> Option<Result<Arc<Class>>> {
+        if depth >= 64 {
+            return None;
+        }
+        let parent = self.parent_sync()?;
+        if let Some(class) = parent.find_loaded_local_internal(class_name_internal) {
+            return Some(self.record_initiated(&class).map(|()| class));
+        }
+        let result = parent.find_cached_delegated(class_name_internal, depth + 1)?;
+        Some(match result {
+            Ok(class) => self.record_initiated(&class).map(|()| class),
+            Err(error) => Err(error),
+        })
     }
 
     fn load_with_status_boxed<'a>(&'a self, class_name: &'a JavaStr) -> ClassLoadFuture<'a> {
@@ -532,7 +661,7 @@ impl ClassLoader {
                 return self.load_array_class(class_name, &class_name_str).await;
             }
 
-            let include_code_source = self.parent().await.is_some();
+            let include_code_source = self.parent_sync().is_some();
             if let Ok(mut class_file) = self
                 .class_path
                 .read_class_with_code_source(class_name_str.as_ref(), include_code_source)
@@ -542,7 +671,7 @@ impl ClassLoader {
                 let class = Class::from_shared(Some(self.this.clone()), class_file)?;
                 class.apply_jfr_preparation(&jfr_prep);
                 self.set_class_module_name(&class, &class_name_str)?;
-                return self.cache_class(class_name.to_owned(), class).await;
+                return self.cache_class(class_name.to_owned(), class);
             }
             let extra = self.extra_class_path.read().clone();
             for entry in &extra {
@@ -559,7 +688,7 @@ impl ClassLoader {
                     let class = Class::from_shared(Some(self.this.clone()), class_file)?;
                     class.apply_jfr_preparation(&jfr_prep);
                     self.set_class_module_name(&class, &class_name_str)?;
-                    return self.cache_class(class_name.to_owned(), class).await;
+                    return self.cache_class(class_name.to_owned(), class);
                 }
             }
             Err(ClassNotFound(class_name.to_rust_string()))
@@ -595,18 +724,55 @@ impl ClassLoader {
         None
     }
 
+    /// Reconciles the module name stamped on a CDS-prebuilt class against this loader's active
+    /// `module_configuration` (if installed) or JEP 261 default-root membership.
+    fn reconcile_prebuilt_module_name(&self, class: &Arc<Class>, class_name: &str) -> Result<()> {
+        let config_guard = self.module_configuration.read();
+        if let Some(config) = config_guard.as_ref() {
+            let package = Self::package_from_class_name(class_name);
+            let expected = config.find_module_for_package(package);
+            if class.module_name()?.as_deref() != expected {
+                class.set_module_name_str(expected)?;
+            }
+            return Ok(());
+        }
+        drop(config_guard);
+
+        if let Some(module_name) = class.module_name()?
+            && let Some(jimage_path) = self.class_path.first_image_path()
+            && !self
+                .module_descriptor_cache
+                .is_default_system_module(jimage_path, &module_name)
+        {
+            class.set_module_name_str(None)?;
+        }
+        Ok(())
+    }
+
     /// Determines and sets the module name for a class based on its package.
     ///
-    /// This uses the module configuration's package-to-module mapping to determine which module
-    /// (if any) the class belongs to. Uses a synchronous lock to avoid async overhead.
+    /// Uses the explicit module configuration when installed, or falls back directly to this
+    /// loader's runtime `jimage` entry for default system modules so classpath startups avoid
+    /// eager JPMS graph resolution.
     fn set_class_module_name(&self, class: &Arc<Class>, class_name: &str) -> Result<()> {
         let config_guard = self.module_configuration.read();
         if let Some(config) = config_guard.as_ref() {
             // Extract package from class name (e.g., "java/lang/String" -> "java/lang")
             let package = Self::package_from_class_name(class_name);
             if let Some(module_name) = config.find_module_for_package(package) {
-                class.set_module_name(Some(module_name.to_string()))?;
+                class.set_module_name_str(Some(module_name))?;
             }
+            return Ok(());
+        }
+        drop(config_guard);
+
+        if let Some((jimage_path, module_name)) =
+            self.class_path.image_module_info_for_class(class_name)
+            && self
+                .module_descriptor_cache
+                .is_default_system_module(jimage_path, &module_name)
+        {
+            class.set_module_name_str(Some(module_name.as_ref()))?;
         }
         Ok(())
     }
@@ -647,11 +813,7 @@ impl ClassLoader {
     }
 
     /// Cache a class in the class loader.
-    async fn cache_class(
-        &self,
-        class_name: JavaString,
-        class: Arc<Class>,
-    ) -> Result<(Arc<Class>, bool)> {
+    fn cache_class(&self, class_name: JavaString, class: Arc<Class>) -> Result<(Arc<Class>, bool)> {
         if class.is_weak_hidden() {
             let mut weak_classes = self.weak_classes.write();
             if let Some(existing) = weak_classes.get(&*class_name).and_then(Weak::upgrade) {
@@ -660,12 +822,16 @@ impl ClassLoader {
             weak_classes.insert(class_name, Arc::downgrade(&class));
             return Ok((class, false));
         }
-        let mut classes = self.classes.write().await;
+        let mut classes = self.classes.write();
         // Check if the class was loaded while waiting for the lock.
         if let Some(class) = classes.get(&*class_name) {
             return Ok((class.clone(), true));
         }
         self.record_initiated(&class)?;
+        let seq = u32::try_from(classes.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        class.set_load_sequence(seq);
         classes.insert(class_name, class.clone());
         Ok((class, false))
     }
@@ -707,17 +873,13 @@ impl ClassLoader {
             Some(base_name) => Some(self.load(&JavaStr::cow_from_str(base_name)).await?),
             None => None,
         };
-        let defining_loader = self
-            .array_defining_loader(array_base_class.as_ref())
-            .await?;
+        let defining_loader = self.array_defining_loader(array_base_class.as_ref())?;
         let defining_loader = defining_loader.as_deref().unwrap_or(self);
-        let (class, loaded) = defining_loader
-            .create_array_class(name, array_base_class)
-            .await?;
+        let (class, loaded) = defining_loader.create_array_class(name, array_base_class)?;
         if std::ptr::eq(self, defining_loader) {
             return Ok((class, loaded));
         }
-        let (class, raced) = self.cache_class(name.to_owned(), class).await?;
+        let (class, raced) = self.cache_class(name.to_owned(), class)?;
         Ok((class, loaded || raced))
     }
 
@@ -727,6 +889,11 @@ impl ClassLoader {
     ///
     /// # Errors
     /// Returns an error for void components, invalid dimensions, or invalid class metadata.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn array_class(
         &self,
         component: &Arc<Class>,
@@ -752,9 +919,9 @@ impl ClassLoader {
         } else {
             Some(component.clone())
         };
-        let defining_loader = self.array_defining_loader(base.as_ref()).await?;
+        let defining_loader = self.array_defining_loader(base.as_ref())?;
         let defining_loader = defining_loader.as_deref().unwrap_or(self);
-        let (class, _) = defining_loader.create_array_class(&name, base).await?;
+        let (class, _) = defining_loader.create_array_class(&name, base)?;
         Ok(class)
     }
 
@@ -779,13 +946,13 @@ impl ClassLoader {
         Ok(Some(loader.load(&JavaStr::cow_from_str(name)).await?))
     }
 
-    async fn array_defining_loader(&self, base: Option<&Arc<Class>>) -> Result<Option<Arc<Self>>> {
+    fn array_defining_loader(&self, base: Option<&Arc<Class>>) -> Result<Option<Arc<Self>>> {
         if let Some(component) = base {
             return component.class_loader();
         }
-        let mut bootstrap = self.parent().await;
+        let mut bootstrap = self.parent_sync();
         while let Some(loader) = &bootstrap {
-            let Some(parent) = loader.parent().await else {
+            let Some(parent) = loader.parent_sync() else {
                 break;
             };
             bootstrap = Some(parent);
@@ -793,17 +960,12 @@ impl ClassLoader {
         Ok(bootstrap)
     }
 
-    async fn create_array_class(
+    fn create_array_class(
         &self,
         name: &JavaStr,
         array_base_class: Option<Arc<Class>>,
     ) -> Result<(Arc<Class>, bool)> {
-        let cached = self.classes.read().await.get(name).cloned();
-        if let Some(class) = cached {
-            return Ok((class, true));
-        }
-        let weak_cached = self.weak_classes.read().get(name).and_then(Weak::upgrade);
-        if let Some(class) = weak_cached {
+        if let Some(class) = self.find_loaded_local_internal(name) {
             return Ok((class, true));
         }
         let mut class_file = ARRAY_CLASS_TEMPLATE
@@ -814,7 +976,7 @@ impl ClassLoader {
             .constant_pool
             .set(1, Constant::Utf8(Cow::Owned(name.to_owned())))?;
         let class = Class::from_array(Some(self.this.clone()), class_file, array_base_class)?;
-        self.cache_class(name.to_owned(), class).await
+        self.cache_class(name.to_owned(), class)
     }
 
     /// Register a class with the class loader.
@@ -822,8 +984,13 @@ impl ClassLoader {
     /// # Errors
     ///
     /// if the class cannot be registered.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn register(&self, class: Arc<Class>) -> Result<()> {
-        let mut classes = self.classes.write().await;
+        let mut classes = self.classes.write();
         let class_name = JavaString::from(class.java_name());
         self.record_initiated(&class)?;
         classes.insert(class_name, class);
@@ -835,11 +1002,16 @@ impl ClassLoader {
     /// # Errors
     ///
     /// if the class cannot be registered.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn register_all<I>(&self, class: I) -> Result<()>
     where
         I: IntoIterator<Item = Arc<Class>>,
     {
-        let mut classes = self.classes.write().await;
+        let mut classes = self.classes.write();
         for class in class {
             let class_name = JavaString::from(class.java_name());
             if let std::collections::hash_map::Entry::Vacant(entry) = classes.entry(class_name) {
@@ -851,6 +1023,11 @@ impl ClassLoader {
     }
 
     /// Get the object for the class loader.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn object(&self) -> Option<Value> {
         if self.unloadable {
             let weak = self.weak_object.read().clone();
@@ -858,7 +1035,7 @@ impl ClassLoader {
                 .and_then(|w| w.upgrade())
                 .map(|obj| Value::Object(Some(obj)));
         }
-        let object_guard = self.object.read().await;
+        let object_guard = self.object.read();
         object_guard.as_ref().cloned()
     }
 
@@ -883,12 +1060,16 @@ impl ClassLoader {
     }
 
     /// Set the object for the class loader.
+    #[expect(
+        clippy::unused_async,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn set_object(&self, object: Option<Value>) {
         if self.unloadable {
             self.set_object_unloadable(object.as_ref());
             return;
         }
-        let mut object_guard = self.object.write().await;
+        let mut object_guard = self.object.write();
         let new_header = match &object {
             Some(Value::Object(Some(obj))) => obj.header_ptr(),
             _ => std::ptr::null_mut(),
@@ -929,8 +1110,13 @@ impl ClassLoader {
     }
 
     /// Get all loaded classes.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn loaded_classes(&self) -> Vec<Arc<Class>> {
-        let classes = self.classes.read().await;
+        let classes = self.classes.read();
         classes.values().cloned().collect()
     }
 
@@ -940,19 +1126,44 @@ impl ClassLoader {
     /// Unlike [`load`](Self::load), this method never reads from disk or creates new classes.
     /// It only checks the in-memory caches.
     ///
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn find_loaded(&self, class_name: &JavaStr) -> Option<Arc<Class>> {
+        let class_name_internal: Cow<'_, JavaStr> =
+            if memchr::memchr(b'.', class_name.as_bytes()).is_none() {
+                Cow::Borrowed(class_name)
+            } else {
+                let mut bytes = class_name.as_bytes().to_vec();
+                for b in &mut bytes {
+                    if *b == b'.' {
+                        *b = b'/';
+                    }
+                }
+                #[expect(unsafe_code)]
+                // SAFETY: class_name is already valid MUTF-8 and replacing ASCII '.' with ASCII '/'
+                // preserves MUTF-8 validity.
+                Cow::Owned(unsafe { JavaString::from_mutf8_unchecked(bytes) })
+            };
         let mut current = self.this.upgrade()?;
         loop {
-            if let Some(class) = current.find_loaded_local(class_name).await {
+            if let Some(class) = current.find_loaded_local_internal(&class_name_internal) {
                 return Some(class);
             }
-            current = current.parent().await?;
+            current = current.parent_sync()?;
         }
     }
 
     /// Find a cached class in this loader only, without consulting native parents.
     /// Java loaders combine this with their initiating associations before applying
     /// their own delegation policy.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn find_loaded_local(&self, class_name: &JavaStr) -> Option<Arc<Class>> {
         let class_name_internal: Cow<'_, JavaStr> =
             if memchr::memchr(b'.', class_name.as_bytes()).is_none() {
@@ -970,19 +1181,7 @@ impl ClassLoader {
                 Cow::Owned(unsafe { JavaString::from_mutf8_unchecked(bytes) })
             };
 
-        let cached = self
-            .classes
-            .read()
-            .await
-            .get(&*class_name_internal)
-            .cloned();
-        if let Some(class) = cached {
-            return Some(class);
-        }
-        self.weak_classes
-            .read()
-            .get(&*class_name_internal)
-            .and_then(Weak::upgrade)
+        self.find_loaded_local_internal(&class_name_internal)
     }
 
     /// Traverse the classloader hierarchy to find the bootstrap (root) classloader.
@@ -990,12 +1189,17 @@ impl ClassLoader {
     /// # Errors
     ///
     /// Returns an error if the classloader has already been dropped.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "preserves async public ClassLoader API"
+    )]
     pub async fn bootstrap(&self) -> Result<Arc<Self>> {
         let mut current = self.this.upgrade().ok_or_else(|| {
             InternalError("classloader self reference has already been dropped".to_string())
         })?;
         loop {
-            match current.parent().await {
+            match current.parent_sync() {
                 Some(parent) => current = parent,
                 None => return Ok(current),
             }
@@ -1026,6 +1230,7 @@ impl Clone for ClassLoader {
             java_class_file_major: AtomicU16::new(
                 self.java_class_file_major.load(Ordering::Acquire),
             ),
+            cds_prebuilt: self.cds_prebuilt.clone(),
         }
     }
 }
@@ -1064,6 +1269,49 @@ mod tests {
         assert_eq!(None, class_loader.loader_type());
         assert_eq!(&ClassPath::from(&["."]), class_loader.class_path());
         assert!(class_loader.parent().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_is_default_system_module_matches_full_jpms_resolution() -> Result<()> {
+        let (java_home, _java_version, class_loader) =
+            crate::runtime::default_class_loader().await?;
+        let jimage_path = java_home.join("lib").join("modules");
+        if !jimage_path.is_file() {
+            return Ok(());
+        }
+        let finder = crate::module::SystemModuleFinder::new_sync(&jimage_path)
+            .map_err(|e| crate::Error::ArchiveError(e.to_string()))?;
+        let all_modules: Vec<String> = crate::module::ModuleFinder::find_all(&finder)
+            .into_iter()
+            .map(|r| r.name().to_owned())
+            .collect();
+        let mut root_modules = vec!["java.base".to_owned()];
+        for r in crate::module::ModuleFinder::find_all(&finder) {
+            if !r.name().starts_with("jdk.incubator.")
+                && r.descriptor().exports.iter().any(|e| e.targets.is_none())
+                && !root_modules.contains(&r.name().to_owned())
+            {
+                root_modules.push(r.name().to_owned());
+            }
+        }
+        let mut chain = crate::module::ModuleFinderChain::new();
+        chain.add(Box::new(finder));
+        let full = crate::module::Resolver::new()
+            .resolve(&root_modules, &chain)
+            .map_err(|e| crate::Error::ArchiveError(e.to_string()))?;
+
+        // Every module in `lib/modules` must match `full.get(name).is_some()` identically.
+        for name in &all_modules {
+            let expected = full.get(name).is_some();
+            let actual = class_loader
+                .module_descriptor_cache
+                .is_default_system_module(&jimage_path, name);
+            assert_eq!(
+                actual, expected,
+                "is_default_system_module mismatch for system module {name}"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1616,8 +1864,8 @@ mod tests {
         let clone_parent = clone.parent().await;
         assert_eq!(original_parent.is_some(), clone_parent.is_some());
         assert_eq!(
-            class_loader.classes.read().await.len(),
-            clone.classes.read().await.len()
+            class_loader.classes.read().len(),
+            clone.classes.read().len()
         );
         Ok(())
     }

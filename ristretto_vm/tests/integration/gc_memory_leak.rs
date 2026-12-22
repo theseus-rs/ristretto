@@ -260,6 +260,56 @@ async fn test_vm_sequential_create_drop() -> Result<()> {
     Ok(())
 }
 
+/// Verifies that dropping a JIT VM after executing bytecode with recursive calls and cached
+/// `ldc` / `invokedynamic` constants breaks `FastFunction -> FastIcTable::owners` cycles so
+/// both `VM` and its `GarbageCollector` (and 2 GiB Immix arena) are fully reclaimed.
+#[tokio::test]
+async fn test_jit_vm_drop_reclaims_collector() -> Result<()> {
+    let cargo_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let classes_jar_path = cargo_manifest
+        .join("..")
+        .join("classes")
+        .join("classes.jar");
+    let class_path = ClassPath::from(&[classes_jar_path]);
+    let stdout_buffer = Arc::new(Mutex::new(Cursor::new(Vec::<u8>::new())));
+
+    let configuration = ConfigurationBuilder::new()
+        .class_path(class_path)
+        .main_class("HelloWorld")
+        .java_version(DEFAULT_JAVA_VERSION)
+        .batch_compilation(false)
+        .stdout(stdout_buffer)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let weak_vm = Arc::downgrade(&vm);
+    let weak_gc = Arc::downgrade(vm.garbage_collector());
+
+    let parameters = vec!["world!"];
+    let result = vm.invoke_main(&parameters).await?;
+    assert!(result.is_none());
+    // Also exercise recursive JDK methods + `ldc` constants under eager JIT (`batch_compilation = false`).
+    let s = vm
+        .object("java.lang.StringBuilder", "Ljava/lang/String;", &["hello"])
+        .await?;
+    let _ = vm
+        .invoke(
+            "java.lang.StringBuilder",
+            "toString()Ljava/lang/String;",
+            &[s],
+        )
+        .await?;
+    let _ = vm.wait_for_non_daemon_threads().await;
+
+    drop(vm);
+    assert_eq!(weak_vm.strong_count(), 0, "VM leaked after drop");
+    assert_eq!(
+        weak_gc.strong_count(),
+        0,
+        "GarbageCollector leaked after JIT VM drop (possible FastIcTable::owners cycle)"
+    );
+    Ok(())
+}
+
 /// Returns the current process resident set size in bytes (macOS/Linux/Windows).
 fn get_rss_bytes() -> usize {
     #[cfg(target_os = "macos")]

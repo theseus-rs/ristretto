@@ -213,10 +213,13 @@ jobs:
             --jdk "${{ steps.jdk.outputs.path }}" \
             --java-version "${{ matrix.java }}" \
             --ristretto-java target/release/java \
+            --runtimes ristretto-jit openjdk-c2 \
             --workloads avrora fop luindex lusearch pmd sunflow zxing \
-            --size small --iterations 3 \
+            --size small --iterations 3 --repeats 1 \
             --out-json target/external/dacapo-java${{ matrix.java }}.json \
-            --out-bmf target/external/dacapo-java${{ matrix.java }}-bmf.json
+            --out-bmf target/external/dacapo-java${{ matrix.java }}-bmf.json \
+            --graphs-dir target/external/graphs \
+            --out-md target/external/dacapo-java${{ matrix.java }}.md
       - name: Run Renaissance Suite (MIT, Java ${{ matrix.java }})
         if: ${{ matrix.suite == 'renaissance' }}
         run: |
@@ -224,10 +227,13 @@ jobs:
             --jdk "${{ steps.jdk.outputs.path }}" \
             --java-version "${{ matrix.java }}" \
             --ristretto-java target/release/java \
+            --runtimes ristretto-jit openjdk-c2 \
             --workloads fj-kmeans future-genetic mnemonics par-mnemonics scrabble \
-            --repetitions 4 \
+            --repetitions 4 --repeats 1 \
             --out-json target/external/renaissance-java${{ matrix.java }}.json \
-            --out-bmf target/external/renaissance-java${{ matrix.java }}-bmf.json
+            --out-bmf target/external/renaissance-java${{ matrix.java }}-bmf.json \
+            --graphs-dir target/external/graphs \
+            --out-md target/external/renaissance-java${{ matrix.java }}.md
       - name: Run Extended GC Regimes (Java ${{ matrix.java }})
         if: ${{ matrix.suite == 'gc-extended' }}
         run: |
@@ -247,7 +253,9 @@ jobs:
             --ristretto-java target/release/java \
             --forks 1 --warmup 2 --measure 3 \
             --out-json target/external/jmh-java${{ matrix.java }}.json \
-            --out-bmf target/external/jmh-java${{ matrix.java }}-bmf.json
+            --out-bmf target/external/jmh-java${{ matrix.java }}-bmf.json \
+            --graphs-dir target/external/graphs \
+            --out-md target/external/jmh-java${{ matrix.java }}.md
       - if: always()
         uses: actions/upload-artifact@v4
         with:

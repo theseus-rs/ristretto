@@ -18,11 +18,12 @@ use crate::method_ref_cache::InvokeKind;
 use crate::thread::{ClassRefBundle, InstructionBudget, JavaStack};
 use crate::{Result, Thread, VM};
 use cold::{
-    exec_anewarray, exec_checkcast, exec_cold_op, exec_instanceof, exec_newarray,
-    execute_getfield_slow, execute_putfield_slow, execute_putstatic_slow, fault_binary_type,
-    fault_invalid_pc, fault_local_load, fault_npe, fault_pop_type, invalid_array_type_error,
-    invalid_branch_target, invalid_operand_error, is_int, is_object, resolve_slow_lookupswitch,
-    resolve_slow_tableswitch,
+    ColdResolveOutcome, exec_anewarray, exec_checkcast, exec_cold_op, exec_instanceof,
+    exec_newarray, execute_getfield_slow, execute_putfield_slow, execute_putstatic_slow,
+    fault_binary_type, fault_invalid_pc, fault_local_load, fault_npe, fault_pop_type,
+    invalid_array_type_error, invalid_branch_target, invalid_operand_error, is_int, is_object,
+    resolve_slow_lookupswitch, resolve_slow_tableswitch, try_resolve_cold_site_sync,
+    try_sync_ldc_cached,
 };
 use ristretto_classfile::attributes::Instruction;
 use ristretto_classloader::{
@@ -33,10 +34,18 @@ use std::sync::{Arc, OnceLock};
 
 /// Configuration flags invariant across an entire synchronous interpreter batch.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four independent synchronous dispatch mode flags"
+)]
 pub(crate) struct FastDispatchConfig {
     pub(crate) allow_inline_calls: bool,
     pub(crate) allow_inline_intrinsics: bool,
     pub(crate) finalization_enabled: bool,
+    /// When `true` (post-bootstrap native tiered JIT mode), execute cold JDK/loop-free frames in
+    /// `FastCode` without lowering to `RegProgram`, promoting hot loops (`>= 2048` ops/frame),
+    /// already-lowered/in-flight frames, and user/compiled calls to `reg_vm` / JIT dispatch.
+    pub(crate) jit_cold_gate: bool,
 }
 
 /// Control-flow exit returned from [`run_fast_sync_loop`] to `Thread::run_sync_interpreter`.
@@ -44,6 +53,8 @@ pub(crate) struct FastDispatchConfig {
 pub(crate) enum FastSyncLoopExit {
     /// Batch completed normally or stopped for a pending safepoint / thread-control event.
     Continue,
+    /// Top frame is hot, already lowered, or in-flight for Tier-1 JIT; hand off to `reg_vm`.
+    PromoteToRegVm,
     /// Root frame of `Thread::execute` completed synchronously.
     Completed(Option<Value>),
     /// Execute a synchronous intrinsic without leasing or pinning `ActiveFrame`.
@@ -70,6 +81,7 @@ pub(crate) enum InlineTargetKind {
 
 enum OpsExit {
     SliceDone,
+    PromoteToRegVm,
     ColdOp(FastOp),
     InlineCall {
         cp_idx: u16,
@@ -103,6 +115,7 @@ struct OpsOutcome {
 /// so hot loop registers (`ops`, `locals`, `stack`, `cursor`, `sp`, `steps`) stay in CPU registers.
 struct FastExecCtx<'a> {
     thread: &'a Thread,
+    thread_arc: Option<&'a Arc<Thread>>,
     vm: &'a VM,
     gc: &'a Arc<GarbageCollector>,
     frame: &'a Frame,
@@ -190,8 +203,27 @@ fn execute_fast_ops(
                 sp += 1;
                 cursor += 1;
             }
-            FastOpcode::LdcSlow
-            | FastOpcode::Ldc2Slow
+            FastOpcode::LdcSlow => {
+                if op.aux != 0
+                    && let Some(table) = ctx.refs.resolved_constants.get()
+                    && !table.is_invalidated()
+                    && let Some(entry) = table.get(op.u16_arg)
+                    && let Some(cached) = entry.get()
+                    && let Ok(ristretto_classloader::ClassHeapValue::Strong(Value::Object(Some(
+                        obj,
+                    )))) = cached.as_ref()
+                {
+                    let Some(slot) = stack_slots.get_mut(sp) else {
+                        break OpsExit::Fault(OperandStackOverflow);
+                    };
+                    *slot = FrameValue::Object(obj.heap_ref());
+                    sp += 1;
+                    cursor += 1;
+                } else {
+                    break OpsExit::ColdOp(op);
+                }
+            }
+            FastOpcode::Ldc2Slow
             | FastOpcode::DupX2
             | FastOpcode::Dup2
             | FastOpcode::Dup2X1
@@ -987,7 +1019,8 @@ fn execute_fast_ops(
                 break OpsExit::InlineReturn(None);
             }
             FastOpcode::Getstatic => {
-                if crate::jvmti::any_field_watches_active() {
+                if crate::jvmti::any_field_watches_active() || ctx.refs.field_refs.is_invalidated()
+                {
                     break OpsExit::Async(Instruction::Getstatic(op.u16_arg));
                 }
                 let Some(resolved) = ctx.refs.field_refs.get(op.u16_arg).and_then(OnceLock::get)
@@ -1013,7 +1046,8 @@ fn execute_fast_ops(
                 cursor += 1;
             }
             FastOpcode::Putstatic => {
-                if crate::jvmti::any_field_watches_active() {
+                if crate::jvmti::any_field_watches_active() || ctx.refs.field_refs.is_invalidated()
+                {
                     break OpsExit::Async(Instruction::Putstatic(op.u16_arg));
                 }
                 let Some(resolved) = ctx.refs.field_refs.get(op.u16_arg).and_then(OnceLock::get)
@@ -1048,7 +1082,8 @@ fn execute_fast_ops(
                 }
             }
             FastOpcode::Getfield => {
-                if crate::jvmti::any_field_watches_active() {
+                if crate::jvmti::any_field_watches_active() || ctx.refs.field_refs.is_invalidated()
+                {
                     break OpsExit::Async(Instruction::Getfield(op.u16_arg));
                 }
                 let Some(resolved) = ctx.refs.field_refs.get(op.u16_arg).and_then(OnceLock::get)
@@ -1090,7 +1125,8 @@ fn execute_fast_ops(
                 }
             }
             FastOpcode::Putfield => {
-                if crate::jvmti::any_field_watches_active() {
+                if crate::jvmti::any_field_watches_active() || ctx.refs.field_refs.is_invalidated()
+                {
                     break OpsExit::Async(Instruction::Putfield(op.u16_arg));
                 }
                 let Some(resolved) = ctx.refs.field_refs.get(op.u16_arg).and_then(OnceLock::get)
@@ -1131,17 +1167,22 @@ fn execute_fast_ops(
             | FastOpcode::Invokespecial
             | FastOpcode::Invokevirtual
             | FastOpcode::Invokeinterface
-            | FastOpcode::Invokedynamic => match ops::exec_invoke_op(op, stack_slots, sp, ctx) {
+            | FastOpcode::Invokedynamic => match ops::exec_invoke_op(op, stack_slots, &mut sp, ctx)
+            {
                 #[cfg(not(feature = "execution-profile"))]
                 ops::InvokeStep::ElidedObjectInit => {
                     sp -= 1;
                     cursor += 1;
                 }
+                ops::InvokeStep::FastIntrinsicOk => {
+                    cursor += 1;
+                }
                 ops::InvokeStep::Exit(exit) => break exit,
             },
             FastOpcode::New => {
-                if let Some(entry) = ctx.refs.alloc_refs.get(op.u16_arg)
-                    && let Some(&(type_id, size, extra_flags, _)) = entry.instance.get()
+                if !ctx.refs.alloc_refs.is_invalidated()
+                    && let Some(entry) = ctx.refs.alloc_refs.get(op.u16_arg)
+                    && let Some(&(type_id, size, extra_flags, _)) = entry.instance()
                     && extra_flags == 0
                     && let Some(href) = ctx.gc.try_alloc_flat_fast_unrooted(size, type_id, 0, 0)
                 {
@@ -1272,20 +1313,28 @@ fn execute_fast_ops(
 pub(crate) fn run_fast_sync_loop(
     thread: &Thread,
     vm: &VM,
-    gc: &Arc<GarbageCollector>,
     stack: &mut JavaStack,
     budget: &mut InstructionBudget<'_>,
     base_depth: usize,
     cfg: FastDispatchConfig,
+    batch_executed: &mut usize,
 ) -> Result<FastSyncLoopExit> {
-    // Sync per-thread ClassRefTable with VM redefinition epoch once per batch.
-    let vm_epoch =
-        vm.method_ref_cache().epoch() ^ vm.field_ref_cache().epoch() ^ vm.alloc_ref_cache().epoch();
+    let gc = vm.garbage_collector();
+    // Sync per-thread ClassRefTable with VM redefinition/unload epoch once per batch.
+    // Summing the four monotonic epochs with `wrapping_add` avoids XOR self-cancellation
+    // when an even number of caches advance in the same GC pass.
+    let vm_epoch = vm
+        .method_ref_cache()
+        .epoch()
+        .wrapping_add(vm.field_ref_cache().epoch())
+        .wrapping_add(vm.alloc_ref_cache().epoch())
+        .wrapping_add(vm.resolved_constants.epoch());
     stack.sync_class_refs_epoch(vm_epoch);
 
     let batch_limit = INSTRUCTION_BATCH_SIZE;
     let mut slice_steps = batch_limit.min(budget.remaining().saturating_sub(1));
     let mut steps = slice_steps;
+    let thread_arc = thread.weak_self().upgrade();
 
     loop {
         // Resolve the per-thread cached constant-pool reference bundle for the top frame.
@@ -1300,6 +1349,40 @@ pub(crate) fn run_fast_sync_loop(
         // Split-borrow top entry state and cached class references cleanly.
         let (top_entry, refs) = stack.top_entry_and_refs_mut(refs_slot)?;
         let frame = &top_entry.frame;
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        if cfg.jit_cold_gate {
+            let method = frame.method();
+            let flags = method.jit_gate_flags();
+            let promote = frame.class().is_vector_support()
+                || (flags != 0
+                    && (((flags & Method::JIT_GATE_REG_VM) != 0
+                        && vm.reg_vm_cache().contains_method(method))
+                        || ((flags
+                            & (Method::JIT_GATE_TIER1_IN_FLIGHT
+                                | Method::JIT_GATE_FAST_COMPILED))
+                            != 0
+                            && vm.compiler().is_some_and(|compiler| {
+                                compiler.is_tier1_in_flight(method)
+                                    || compiler.is_fast_compiled_entry(method)
+                            }))));
+            if promote {
+                let executed = slice_steps - steps;
+                if executed != 0 {
+                    budget.consume(executed);
+                }
+                return Ok(FastSyncLoopExit::PromoteToRegVm);
+            }
+        }
         let state = top_entry
             .state
             .as_mut()
@@ -1312,6 +1395,7 @@ pub(crate) fn run_fast_sync_loop(
 
         let ctx = FastExecCtx {
             thread,
+            thread_arc: thread_arc.as_ref(),
             vm,
             gc,
             frame,
@@ -1325,6 +1409,7 @@ pub(crate) fn run_fast_sync_loop(
                 locals,
                 stack: op_stack,
             } = state;
+            let before_steps = steps;
             let outcome = execute_fast_ops(
                 ops,
                 locals.raw_slots_mut(),
@@ -1337,10 +1422,16 @@ pub(crate) fn run_fast_sync_loop(
             cursor = outcome.cursor;
             sp = outcome.sp;
             steps = outcome.steps;
+            if cfg.jit_cold_gate {
+                *batch_executed = batch_executed.saturating_add(before_steps - steps);
+            }
             if matches!(outcome.exit, OpsExit::SliceDone) {
                 if slice_steps != 0 {
                     budget.consume(slice_steps);
                     slice_steps = 0;
+                }
+                if cfg.jit_cold_gate && *batch_executed >= 2048 {
+                    break OpsExit::PromoteToRegVm;
                 }
                 if budget.remaining() > 1 && !thread.has_pending_safepoint_or_control() {
                     slice_steps = batch_limit.min(budget.remaining().saturating_sub(1));
@@ -1356,23 +1447,44 @@ pub(crate) fn run_fast_sync_loop(
         frame.set_instruction_index(cursor);
 
         match ops_exit {
-            OpsExit::ColdOp(op) => match exec_cold_op(frame, state, cursor, op) {
-                Ok(None) => {}
-                Ok(Some(inst)) => {
-                    let executed = slice_steps - steps;
-                    if executed != 0 {
-                        budget.consume(executed);
+            OpsExit::ColdOp(op) => {
+                if op.op == FastOpcode::LdcSlow && op.aux != 0 {
+                    match try_sync_ldc_cached(vm, frame, refs, state, cursor, op.u16_arg) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            let executed = slice_steps - steps;
+                            if executed != 0 {
+                                budget.consume(executed);
+                            }
+                            return Ok(FastSyncLoopExit::Boundary(BatchExit::Fault(err)));
+                        }
                     }
-                    return Ok(FastSyncLoopExit::Boundary(BatchExit::Async(inst)));
                 }
-                Err(err) => {
-                    let executed = slice_steps - steps;
-                    if executed != 0 {
-                        budget.consume(executed);
+                match exec_cold_op(frame, state, cursor, op) {
+                    Ok(None) => {}
+                    Ok(Some(inst)) => {
+                        let executed = slice_steps - steps;
+                        if executed != 0 {
+                            budget.consume(executed);
+                        }
+                        return Ok(FastSyncLoopExit::Boundary(BatchExit::Async(inst)));
                     }
-                    return Ok(FastSyncLoopExit::Boundary(BatchExit::Fault(err)));
+                    Err(err) => {
+                        let executed = slice_steps - steps;
+                        if executed != 0 {
+                            budget.consume(executed);
+                        }
+                        return Ok(FastSyncLoopExit::Boundary(BatchExit::Fault(err)));
+                    }
                 }
-            },
+            }
+            OpsExit::PromoteToRegVm => {
+                if slice_steps != 0 {
+                    budget.consume(slice_steps - steps);
+                }
+                return Ok(FastSyncLoopExit::PromoteToRegVm);
+            }
             OpsExit::SliceDone => {
                 if slice_steps != 0 {
                     budget.consume(slice_steps);
@@ -1396,25 +1508,36 @@ pub(crate) fn run_fast_sync_loop(
                 target,
                 arg_count,
                 has_return_type,
-            } => {
-                if let Err(err) = stack.push_inline_call(
-                    thread,
-                    vm,
-                    gc,
-                    refs_slot,
-                    cp_idx,
-                    invoke_kind,
-                    target,
-                    arg_count,
-                    has_return_type,
-                ) {
+            } => match stack.push_inline_call(
+                thread,
+                vm,
+                gc,
+                refs_slot,
+                cp_idx,
+                invoke_kind,
+                target,
+                arg_count,
+                has_return_type,
+                cfg.jit_cold_gate,
+            ) {
+                Ok(None) => {}
+                Ok(Some(call)) => {
+                    let executed = slice_steps - steps;
+                    if executed != 0 {
+                        budget.consume(executed);
+                    }
+                    return Ok(FastSyncLoopExit::Boundary(BatchExit::Complete(
+                        ExecutionResult::Call(call),
+                    )));
+                }
+                Err(err) => {
                     let executed = slice_steps - steps;
                     if executed != 0 {
                         budget.consume(executed);
                     }
                     return Ok(FastSyncLoopExit::Boundary(BatchExit::Fault(err)));
                 }
-            }
+            },
             OpsExit::InlineReturn(ret_val) => {
                 if top_entry.has_held_monitor() {
                     let executed = slice_steps - steps;
@@ -1451,10 +1574,8 @@ pub(crate) fn run_fast_sync_loop(
                 class,
                 method,
             } => {
-                let executed = slice_steps - steps;
-                if executed != 0 {
-                    budget.consume(executed);
-                }
+                let executed = (slice_steps - steps).max(1);
+                budget.consume(executed);
                 let params = if arg_count == 0 {
                     crate::Parameters::default()
                 } else {
@@ -1483,6 +1604,16 @@ pub(crate) fn run_fast_sync_loop(
                 )));
             }
             OpsExit::Async(inst) => {
+                match try_resolve_cold_site_sync(vm, gc, frame, refs, state, cursor, &inst) {
+                    ColdResolveOutcome::Retry => {
+                        steps += 1;
+                        continue;
+                    }
+                    ColdResolveOutcome::Completed => {
+                        continue;
+                    }
+                    ColdResolveOutcome::Fallback => {}
+                }
                 let executed = slice_steps - steps;
                 if executed != 0 {
                     budget.consume(executed);

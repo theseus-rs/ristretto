@@ -356,7 +356,7 @@ bitflags! {
         const BUTTON2 = 1 << 11;
         /// Right mouse button down (`InputEvent.BUTTON3_DOWN_MASK`).
         const BUTTON3 = 1 << 12;
-        /// AltGraph key down (`InputEvent.ALT_GRAPH_DOWN_MASK`).
+        /// `AltGraph` key down (`InputEvent.ALT_GRAPH_DOWN_MASK`).
         const ALT_GRAPH = 1 << 13;
         /// Caps Lock active.
         const CAPS_LOCK = 1 << 20;
@@ -781,6 +781,12 @@ pub const DEFAULT_SYSTEM_COLORS: [u32; 26] = [
 pub trait DisplayBackend: Send + Sync + Debug {
     /// Returns `true` when this backend can present headful GUI windows.
     fn is_headful(&self) -> bool;
+
+    /// Returns `true` when this backend has activated a native event loop or host windowing
+    /// resources that require graceful teardown before process exit.
+    fn needs_shutdown(&self) -> bool {
+        false
+    }
 
     /// Returns all available screens/monitors (at least one primary screen when headful).
     fn screens(&self) -> Vec<ScreenInfo>;

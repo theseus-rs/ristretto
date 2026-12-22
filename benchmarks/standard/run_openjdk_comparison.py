@@ -265,10 +265,9 @@ def execute_process(
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
-        stdout_chunks: list[str] = []
-        stderr_chunks: list[str] = []
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
         try:
             # Wait via wait4 on POSIX so we get exact child ru_maxrss.
             import selectors
@@ -284,7 +283,8 @@ def execute_process(
                     raise subprocess.TimeoutExpired(run_cmd, timeout)
                 events = sel.select(timeout=min(0.05, remaining))
                 for key, _ in events:
-                    data = key.fileobj.read(65536)  # type: ignore[union-attr]
+                    # Use raw `os.read` on the fd so partial output never blocks past `timeout`.
+                    data = os.read(key.fileobj.fileno(), 65536)  # type: ignore[union-attr]
                     if data:
                         key.data.append(data)
                     else:
@@ -308,8 +308,8 @@ def execute_process(
                 if rc is not None and not sel.get_map():
                     break
             sel.close()
-            stdout = "".join(stdout_chunks)
-            stderr = "".join(stderr_chunks)
+            stdout = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+            stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
         except subprocess.TimeoutExpired:
             proc.kill()
             try:
@@ -322,8 +322,8 @@ def execute_process(
                 "wall_s": round(time.monotonic() - started, 4),
                 "peak_rss_bytes": None,
                 "affinity_enforced": affinity_enforced,
-                "stdout": "".join(stdout_chunks),
-                "stderr": "".join(stderr_chunks),
+                "stdout": b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+                "stderr": b"".join(stderr_chunks).decode("utf-8", errors="replace"),
             }
 
     return {

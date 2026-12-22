@@ -651,15 +651,16 @@ impl FastIcTable {
     /// newly observed receiver subclasses (prevents cold misses from triggering recompiles).
     pub const GUARDED_MISS_REOPT_THRESHOLD: u32 = 65_536;
     /// Tier-1 runtime invocation threshold before promoting a loop-free method to Tier-2 on
-    /// single-threaded `wasm32` (promotes hot leaf and per-frame methods during warmup before
-    /// steady state while keeping 1-shot cold methods in compact Tier-1).
-    pub const T1_PROMOTE_THRESHOLD: u32 = 2_048;
-    /// Higher Tier-1 promotion threshold on `wasm32` for larger loop-free methods (`> 80`
-    /// instructions) so hot switch-heavy methods promote while cold factory/decoder methods stay
-    /// in compact Tier-1.
-    pub const T1_PROMOTE_LARGE_THRESHOLD: u32 = 8_192;
+    /// native hosts (promotes hot leaf and per-frame methods during warmup before steady state
+    /// while keeping 1-shot cold methods in compact Tier-1).
+    pub const T1_PROMOTE_THRESHOLD: u32 = 64;
+    /// Higher Tier-1 promotion threshold on native hosts for larger loop-free methods (`> 80`
+    /// instructions) so hot switch-heavy methods promote promptly without compiling cold factories.
+    pub const T1_PROMOTE_LARGE_THRESHOLD: u32 = 128;
     /// Tier-1 runtime invocation threshold before promoting a looping method to Tier-2 on native.
-    pub const T1_PROMOTE_LOOP_THRESHOLD: u32 = 128;
+    pub const T1_PROMOTE_LOOP_THRESHOLD: u32 = 4;
+    /// Native loop-backedge threshold before a looping Tier-1 method triggers background Tier-2.
+    pub const T1_PROMOTE_NATIVE_LOOP_BACKEDGE_THRESHOLD: u32 = 8_192;
     /// On `wasm32`, looping Tier-1 methods count both entries and loop backedges toward this
     /// combined threshold so genuinely hot loops promote within their first few calls while
     /// low-iteration UI layout loops and infrequent helper loops stay in Tier-1 without
@@ -1158,6 +1159,28 @@ impl FastIcTable {
         if guard.0.insert(new_addr) {
             guard.1.push(owner);
         }
+    }
+
+    /// Clears all strongly retained owner handles in this table and any bundled intra-module
+    /// sub-tables.
+    ///
+    /// Must only be called during VM teardown once no thread can execute compiled code referencing
+    /// this table, breaking `FastFunction -> FastIcTable -> owners -> FastFunction` cycles so
+    /// executable arenas and GC-managed constant owners drop cleanly.
+    pub fn clear_owners_recursive(&self) {
+        let drained = {
+            let mut guard = self
+                .owners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if let Some(bundled) = self.bundled_ic_tables.get() {
+            for sub in bundled {
+                sub.clear_owners_recursive();
+            }
+        }
+        drop(drained);
     }
 
     /// Returns the current call-site invalidation epoch for this IC table.
@@ -1997,5 +2020,31 @@ mod tests {
         assert!(table.lookup_mh_dispatch(foreign_ic).is_none());
         assert!(table.mh_dispatch_snapshot(foreign_ic).is_none());
         assert!(!table.upsert_mh_dispatch(epoch, foreign_ic, entry, Arc::new(2u8)));
+    }
+
+    #[test]
+    fn clear_owners_recursive_breaks_cycles_including_bundled_tables() {
+        let root = Arc::new(FastIcTable::new(0, 0, 0, 0, 1, 0, Vec::new()));
+        let sub = Arc::new(FastIcTable::new(0, 0, 0, 0, 1, 0, Vec::new()));
+        let sentinel = Arc::new(42u64);
+        let weak_root = Arc::downgrade(&root);
+        let weak_sub = Arc::downgrade(&sub);
+        let weak_sentinel = Arc::downgrade(&sentinel);
+
+        root.set_bundled_ic_tables(vec![Arc::clone(&sub)], vec![0x10], vec![0x20]);
+        // Create both a self-cycle on `root` and a cross-cycle from `sub` back to `root`.
+        root.retain_owner(root.clone());
+        sub.retain_owner(root.clone());
+        sub.retain_owner(sentinel.clone());
+        drop(sentinel);
+        drop(sub);
+
+        assert!(weak_sentinel.strong_count() > 0);
+        root.clear_owners_recursive();
+        drop(root);
+
+        assert_eq!(weak_root.strong_count(), 0);
+        assert_eq!(weak_sub.strong_count(), 0);
+        assert_eq!(weak_sentinel.strong_count(), 0);
     }
 }

@@ -36,8 +36,8 @@ pub(crate) async fn invokevirtual(
         intrinsic: crate::frame::IntrinsicBinding::Resolved(intrinsic),
         class: target.declaring_class,
         method: target.method,
-        parameters: match resolution.call_site_type_value() {
-            Some(method_type) => crate::frame::CallParameters::Polymorphic(parameters, method_type),
+        parameters: match resolution.call_site_info() {
+            Some(site) => crate::frame::CallParameters::Polymorphic(parameters, site),
             None => parameters.into(),
         },
         has_return_type: resolution.has_return_type,
@@ -71,7 +71,7 @@ pub(crate) async fn select_virtual_target_for_thread(
         }
     };
 
-    if resolution.call_site_type.is_some() {
+    if resolution.has_call_site_type() {
         return Ok((
             ResolvedMethod {
                 declaring_class: resolution.declaring_class.clone(),
@@ -121,7 +121,7 @@ pub(crate) async fn select_virtual_target_for_thread(
             }
         };
         let class_name = target.declaring_class.name();
-        let method_name = resolution.method_name.as_str();
+        let method_name = resolution.method.name();
         if target.method.is_static() {
             return Err(JavaError::IncompatibleClassChangeError(
                 ["Method ", class_name, ".", method_name, " is static"].concat(),
@@ -201,6 +201,42 @@ mod test {
             Err(MethodResolutionError::NoSuchMethod(message))
             if message == "Method foo()V not found in class java/util/TreeMap"
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_select_virtual_target_short_circuits_varhandle_signature() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        if vm.java_major_version() < 9 {
+            return Ok(());
+        }
+        let vh_class = thread.class("java/lang/invoke/VarHandle").await?;
+        let get_method =
+            vh_class.try_get_method("get", "([Ljava/lang/Object;)Ljava/lang/Object;")?;
+        let obj_class = thread.class("java/lang/Object").await?;
+        let int_class = thread.class("int").await?;
+        let mut resolution = ResolvedMethodRef::new(
+            vh_class.clone(),
+            vh_class.clone(),
+            get_method.clone(),
+            InvokeKind::Virtual,
+            "(Ljava/lang/Object;)I",
+            None,
+        );
+        resolution.call_site_signature = Some(Arc::new(ristretto_types::CallSiteSignature {
+            return_type: int_class,
+            parameter_types: Box::new([obj_class.clone()]),
+        }));
+        assert!(resolution.has_call_site_type());
+        // Pass an unrelated receiver (Object) to verify virtual selection is bypassed when
+        // `call_site_signature` is set (would fail with NoSuchMethodError if dispatched dynamically).
+        let receiver = Value::Object(Some(ristretto_classloader::GcObject::try_new_instance(
+            vm.garbage_collector(),
+            &obj_class,
+        )?));
+        let (target, _) = select_virtual_target_for_thread(&thread, &resolution, &receiver).await?;
+        assert!(Arc::ptr_eq(&target.declaring_class, &vh_class));
+        assert!(Arc::ptr_eq(&target.method, &get_method));
         Ok(())
     }
 }

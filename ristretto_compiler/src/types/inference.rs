@@ -882,12 +882,12 @@ mod tests {
                 _ => None,
             }
         }
-        fn interface_names(&self, _internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+        fn interface_names(&self, _internal_name: Symbol) -> SmallVec<Symbol, 4> {
             SmallVec::new()
         }
-        fn type_param_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+        fn type_param_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
             if internal_name.as_str() == "java/util/List" {
-                smallvec::smallvec![Symbol::intern("E")]
+                SmallVec::from([Symbol::intern("E")])
             } else {
                 SmallVec::new()
             }
@@ -1015,12 +1015,12 @@ mod tests {
                 _ => None,
             }
         }
-        fn interface_names(&self, _: Symbol) -> SmallVec<[Symbol; 4]> {
+        fn interface_names(&self, _: Symbol) -> SmallVec<Symbol, 4> {
             SmallVec::new()
         }
-        fn type_param_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+        fn type_param_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
             if internal_name.as_str() == "Outer" {
-                smallvec::smallvec![Symbol::intern("X")]
+                SmallVec::from([Symbol::intern("X")])
             } else {
                 SmallVec::new()
             }

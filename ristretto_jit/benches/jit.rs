@@ -37,6 +37,7 @@ fn bench_jit(criterion: &mut Criterion) {
         type_id_offset: 8,
         aux_offset: 12,
         block_mask: 0x7FFF,
+        mark_bitmap_offset: 0,
         obj_start_bitmap_offset: 0,
         inline_cards_offset: 0,
         max_immix_object_size: 8192,
@@ -136,20 +137,20 @@ fn bench_jit(criterion: &mut Criterion) {
             Instruction::Istore_1,      // 1
             Instruction::Iconst_0,      // 2
             Instruction::Istore_2,      // 3
-            Instruction::Iload_2,       // 4
-            Instruction::Aload_0,       // 5
-            Instruction::Arraylength,   // 6
-            Instruction::If_icmpge(16), // 7 -> 16
-            Instruction::Iload_1,       // 8
-            Instruction::Aload_0,       // 9
-            Instruction::Iload_2,       // 10
-            Instruction::Iaload,        // 11
-            Instruction::Iadd,          // 12
-            Instruction::Istore_1,      // 13
-            Instruction::Iinc(2, 1),    // 14
-            Instruction::Goto(4),       // 15
-            Instruction::Iload_1,       // 16
-            Instruction::Ireturn,       // 17
+            Instruction::Iload_2,       // bci 4
+            Instruction::Aload_0,       // bci 5
+            Instruction::Arraylength,   // bci 6
+            Instruction::If_icmpge(15), // bci 7 (+15 -> bci 22 Iload_1)
+            Instruction::Iload_1,       // bci 10
+            Instruction::Aload_0,       // bci 11
+            Instruction::Iload_2,       // bci 12
+            Instruction::Iaload,        // bci 13
+            Instruction::Iadd,          // bci 14
+            Instruction::Istore_1,      // bci 15
+            Instruction::Iinc(2, 1),    // bci 16
+            Instruction::Goto(-15),     // bci 19 (-15 -> bci 4 Iload_2)
+            Instruction::Iload_1,       // bci 22
+            Instruction::Ireturn,       // bci 23
         ],
     );
 
@@ -249,9 +250,34 @@ fn bench_jit(criterion: &mut Criterion) {
 
     let helper_slots: Vec<(&'static str, u32)> = vec![
         (symbols::SAFEPOINT_POLL, 1),
-        (symbols::THROW_NPE, 2),
-        (symbols::THROW_AIOOBE, 3),
-        (symbols::THROW_ARITH, 4),
+        (symbols::SATB_BARRIER, 2),
+        (symbols::CARD_MARK_SLOW, 3),
+        (symbols::ALLOC_OBJECT_SLOW, 4),
+        (symbols::NEWARRAY_SLOW, 5),
+        (symbols::ANEWARRAY_SLOW, 6),
+        (symbols::MULTIANEWARRAY_SLOW, 7),
+        (symbols::GETFIELD_SLOW, 8),
+        (symbols::PUTFIELD_SLOW, 9),
+        (symbols::GETSTATIC_SLOW, 10),
+        (symbols::PUTSTATIC_SLOW, 11),
+        (symbols::AASTORE_SLOW, 12),
+        (symbols::CHECKCAST_SLOW, 13),
+        (symbols::INSTANCEOF_SLOW, 14),
+        (symbols::LDC_SLOW, 15),
+        (symbols::INVOKE_SLOW, 16),
+        (symbols::INVOKEDYNAMIC_SLOW, 17),
+        (symbols::MONITORENTER, 18),
+        (symbols::MONITORENTER_STATIC, 19),
+        (symbols::MONITOREXIT, 20),
+        (symbols::THROW_NPE, 21),
+        (symbols::THROW_AIOOBE, 22),
+        (symbols::THROW_ARITH, 23),
+        (symbols::THROW_STACK_OVERFLOW, 24),
+        (symbols::ATHROW, 25),
+        (symbols::EXCEPTION_MATCHES, 26),
+        (symbols::TAKE_EXCEPTION, 27),
+        (symbols::CALL_SYNC_INTRINSIC, 28),
+        (symbols::DEOPT_TRAP, 29),
     ];
     let mut wasm_group = criterion.benchmark_group("ristretto_jit/wasm_emit");
     wasm_group.bench_function("tier1_counted_loop_wasm_bytes", |b| {

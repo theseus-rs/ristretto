@@ -96,10 +96,8 @@ pub fn move_to_trash<T: Thread + 'static>(
     crate::sandbox::check_file_delete(vm.as_ref(), path)?;
     let removed = if path.is_dir() {
         std::fs::remove_dir_all(path).is_ok()
-    } else if path.exists() {
-        std::fs::remove_file(path).is_ok()
     } else {
-        false
+        path.exists() && std::fs::remove_file(path).is_ok()
     };
     Ok(Some(Value::from(removed)))
 }

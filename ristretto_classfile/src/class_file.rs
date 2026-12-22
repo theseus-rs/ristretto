@@ -210,22 +210,35 @@ impl<'a> ClassFile<'a> {
         Ok(class_file)
     }
 
-    /// Parse from a `ByteReader` and return a `ClassFile<'static>` by converting all
-    /// borrowed strings to owned.
+    /// Parse from a `ByteReader` directly into an owned `ClassFile<'static>` in a single pass.
     fn parse_from_reader(reader: &mut ByteReader<'_>) -> Result<ClassFile<'static>> {
-        ClassFile::from_byte_reader(reader).map(ClassFile::into_owned)
+        let version = Self::read_header(reader)?;
+        let constant_pool = ConstantPool::from_bytes_owned(reader)?;
+        Self::parse_body(reader, version, constant_pool)
     }
 
-    /// Internal fast-path parser using `ByteReader` for zero-overhead reads.
+    /// Internal fast-path parser using `ByteReader` for zero-overhead borrowed reads.
     fn from_byte_reader(reader: &mut ByteReader<'a>) -> Result<Self> {
+        let version = Self::read_header(reader)?;
+        let constant_pool = ConstantPool::from_bytes(reader)?;
+        Self::parse_body(reader, version, constant_pool)
+    }
+
+    fn read_header(reader: &mut ByteReader<'_>) -> Result<Version> {
         let magic = reader.read_u32()?;
         if magic != MAGIC {
             return Err(InvalidMagicNumber(magic));
         }
-
         let version = Version::from_bytes(reader)?;
         reader.class_major_version = version.major();
-        let constant_pool = ConstantPool::from_bytes(reader)?;
+        Ok(version)
+    }
+
+    fn parse_body<'b>(
+        reader: &mut ByteReader<'_>,
+        version: Version,
+        constant_pool: ConstantPool<'b>,
+    ) -> Result<ClassFile<'b>> {
         let access_flags = ClassAccessFlags::from_bytes(reader)?;
         let this_class = reader.read_u16()?;
         let super_class = reader.read_u16()?;

@@ -13,9 +13,9 @@ and an unreviewed Rust upgrade fail the build instead of silently omitting notic
 ## Provenance and coverage
 
 - Rust's `COPYRIGHT`, `LICENSE-MIT`, and `LICENSE-APACHE` come from
-  [Rust 1.100.1, commit 20ddd017](https://github.com/rust-lang/rust/tree/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf).
+  [Rust 1.101.0, commit 4fe83d83](https://github.com/rust-lang/rust/tree/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25).
 - That release's
-  [WASI target build configuration](https://github.com/rust-lang/rust/blob/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/src/ci/docker/host-x86_64/dist-various-2/Dockerfile)
+  [WASI target build configuration](https://github.com/rust-lang/rust/blob/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/src/ci/docker/host-x86_64/dist-various-2/Dockerfile)
   selects wasi-sdk 34. The SDK's
   [wasi-libc submodule](https://github.com/WebAssembly/wasi-sdk/tree/wasi-sdk-34/src/wasi-libc)
   points to `2e6fb9d8ee0cdf9e431fbcabe8af3115de000a13`, and its

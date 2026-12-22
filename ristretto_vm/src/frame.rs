@@ -255,11 +255,20 @@ impl FrameState {
     }
 }
 
+/// Caller signature metadata attached to a signature-polymorphic invocation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PolymorphicSite {
+    /// Materialized `java.lang.invoke.MethodType` (used by `MethodHandle.invoke*`).
+    MethodType(Value),
+    /// Pre-resolved call-site classes (used by `VarHandle.*` to avoid loading `MethodType`).
+    Signature(Arc<ristretto_types::CallSiteSignature>),
+}
+
 /// Cached calls leave arguments on the caller's stack until the dispatch boundary.
 #[derive(Debug, PartialEq)]
 pub(crate) enum CallParameters {
     Owned(Vec<Value>),
-    Polymorphic(Vec<Value>, Value),
+    Polymorphic(Vec<Value>, PolymorphicSite),
     Stack(usize),
 }
 
@@ -291,9 +300,16 @@ impl CallParameters {
     ) -> Result<crate::Parameters> {
         match self {
             Self::Owned(values) => Ok(crate::Parameters::new(values)),
-            Self::Polymorphic(values, method_type) => {
+            Self::Polymorphic(values, site) => {
                 let mut parameters = crate::Parameters::new(values);
-                parameters.call_site_type = Some(method_type);
+                match site {
+                    PolymorphicSite::MethodType(method_type) => {
+                        parameters.set_call_site_type(method_type);
+                    }
+                    PolymorphicSite::Signature(signature) => {
+                        parameters.set_call_site_signature(signature);
+                    }
+                }
                 Ok(parameters)
             }
             Self::Stack(count) => {
@@ -451,6 +467,21 @@ impl Frame {
             .is_some_and(|refs| refs.is_invalidated())
         {
             self.method_refs.take();
+        }
+        if self
+            .field_refs
+            .get()
+            .is_some_and(|refs| refs.is_invalidated())
+        {
+            self.field_refs.take();
+        }
+        if self
+            .alloc_refs
+            .get()
+            .is_some_and(|refs| refs.is_invalidated())
+        {
+            self.alloc_refs.take();
+            self.allocation_class.take();
         }
         self.instruction_index.store(0, Ordering::Relaxed);
     }
@@ -1015,7 +1046,7 @@ impl Frame {
             Instruction::Invokeinterface(index, count) => {
                 invokeinterface(self, stack, *index, *count).await
             }
-            Instruction::Invokedynamic(index) => invokedynamic(self, stack, *index).await,
+            Instruction::Invokedynamic(index) => Box::pin(invokedynamic(self, stack, *index)).await,
             Instruction::Aastore => Box::pin(aastore(self, stack)).await,
             Instruction::New(index) => new(self, stack, *index).await,
             Instruction::Newarray(array_type) => {

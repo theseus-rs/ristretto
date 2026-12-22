@@ -642,11 +642,25 @@ async fn mutable_unlinked_receivers_are_rechecked() -> Result<()> {
     let object = GcObject::try_new_instance(vm.garbage_collector(), &receiver)?;
     assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(0));
     assert!(!resolved.receivers.contains(&receiver));
-    receiver.set_parent(None)?;
+    // Once a flat GC type_id is registered on `receiver`, changing its superclass is rejected so
+    // the registered flat TypeDescriptor cannot drift out of sync with live instances.
+    assert!(receiver.set_parent(None).is_err());
+
+    // An unlinked receiver whose superclass is detached before any GC type registration fails
+    // declaring-class validation and is not cached.
+    let detached = Class::from(
+        None,
+        definition("DetachedChild", &[], Some(caller.class()))?,
+    )?;
+    detached.set_parent(Some(caller.class().clone()))?;
+    detached.set_parent(None)?;
+    let detached_obj = GcObject::try_new_instance(vm.garbage_collector(), &detached)?;
     assert!(matches!(
-        resolved.get(&object.as_object_view()?),
+        resolved.get(&detached_obj.as_object_view()?),
         Err(JavaError(IncompatibleClassChangeError(_)))
     ));
+    assert!(!resolved.receivers.contains(&detached));
+
     receiver.set_parent(Some(caller.class().clone()))?;
     receiver.finalize_field_layout()?;
     assert_eq!(resolved.get(&object.as_object_view()?)?, Value::Int(0));

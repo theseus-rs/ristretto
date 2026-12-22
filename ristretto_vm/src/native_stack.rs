@@ -82,9 +82,17 @@ const EXCEPTION_RED_ZONE: usize = 2 * ENTRY_RED_ZONE;
 #[cfg(not(target_family = "wasm"))]
 const EXCEPTION_STACK_BYTES: usize = 1024 * 1024;
 #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
-const INTERPRETER_RED_ZONE: usize = 768 * 1024;
+const INTERPRETER_RED_ZONE: usize = if cfg!(debug_assertions) {
+    1536 * 1024
+} else {
+    768 * 1024
+};
 #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]
-const INTERPRETER_STACK_BYTES: usize = 2 * 1024 * 1024;
+const INTERPRETER_STACK_BYTES: usize = if cfg!(debug_assertions) {
+    4 * 1024 * 1024
+} else {
+    2 * 1024 * 1024
+};
 
 /// A boxed interpreter execution future that grows temporary native stack segments on demand when
 /// polled or dropped outside synchronous compiled code.
@@ -286,7 +294,7 @@ mod tests {
         assert_eq!(alive.load(Ordering::Relaxed), 0);
         with_compiled_stack(0, || {
             stacker::grow(64 * 1024, || {
-                let mut future = Box::pin(CallFuture::new(async { Ok(42) }));
+                let mut future = std::pin::pin!(CallFuture::new(async { Ok(42) }));
                 assert!(matches!(
                     future
                         .as_mut()

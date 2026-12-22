@@ -236,8 +236,10 @@ struct DirListing {
 struct DirectoryClassProvider {
     module_name: Option<String>,
     root: PathBuf,
+    is_default_cwd: bool,
     root_listing: parking_lot::RwLock<std::sync::OnceLock<Option<Arc<DirListing>>>>,
     nested_listings: DashMap<String, Option<Arc<DirListing>>>,
+    all_classes: parking_lot::RwLock<std::sync::OnceLock<Arc<[String]>>>,
 }
 
 impl DirectoryClassProvider {
@@ -245,9 +247,28 @@ impl DirectoryClassProvider {
         Self {
             module_name: None,
             root,
+            is_default_cwd: false,
             root_listing: parking_lot::RwLock::default(),
             nested_listings: DashMap::new(),
+            all_classes: parking_lot::RwLock::default(),
         }
+    }
+
+    fn new_default_cwd(root: PathBuf) -> Self {
+        Self {
+            is_default_cwd: true,
+            ..Self::new(root)
+        }
+    }
+
+    fn all_classes(&self) -> Arc<[String]> {
+        self.all_classes
+            .read()
+            .get_or_init(|| {
+                let max_dirs = if self.is_default_cwd { 1_024 } else { 8_192 };
+                Arc::from(collect_dir_classes(&self.root, max_dirs))
+            })
+            .clone()
     }
 
     fn scan_dir(path: &Path) -> Option<DirListing> {
@@ -1037,6 +1058,7 @@ impl ClassPathIndex {
             if let ClassPathSource::Directory(dir) = entry {
                 dir.root_listing.write().take();
                 dir.nested_listings.clear();
+                dir.all_classes.write().take();
                 changed = true;
             }
         }
@@ -2243,7 +2265,11 @@ impl ClassPathIndex {
                         }
                     }
                     ClassPathSource::Directory(dir) => {
-                        collect_dir_classes_matching(&dir.root, "", &matches_name, out);
+                        for internal in dir.all_classes().iter() {
+                            if matches_name(internal) {
+                                out.insert(internal.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -2356,38 +2382,75 @@ impl ClassPathIndex {
     }
 }
 
-fn collect_dir_classes_matching(
-    dir: &Path,
-    pkg_prefix: &str,
-    predicate: &impl Fn(&str) -> bool,
-    out: &mut BTreeSet<String>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+fn is_valid_java_package_segment(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
     };
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
+    (first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+}
+
+fn collect_dir_classes(root: &Path, max_dirs: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), String::new()));
+    let mut dirs_visited = 0usize;
+    while let Some((dir, pkg_prefix)) = queue.pop_front() {
+        if dirs_visited >= max_dirs {
+            break;
+        }
+        dirs_visited += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let path = entry.path();
-        if path.is_dir() {
-            let next_prefix = if pkg_prefix.is_empty() {
-                name
-            } else {
-                format!("{pkg_prefix}/{name}")
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
             };
-            collect_dir_classes_matching(&path, &next_prefix, predicate, out);
-        } else if let Some(stem) = name.strip_suffix(".class") {
-            let internal = if pkg_prefix.is_empty() {
-                stem.to_string()
-            } else {
-                format!("{pkg_prefix}/{stem}")
+            let Ok(ft) = entry.file_type() else {
+                continue;
             };
-            if predicate(&internal) {
-                out.insert(internal);
+            let is_dir = if ft.is_symlink() {
+                entry.path().is_dir()
+            } else {
+                ft.is_dir()
+            };
+            if is_dir {
+                if !is_valid_java_package_segment(&name) {
+                    continue;
+                }
+                let next_prefix = if pkg_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{pkg_prefix}/{name}")
+                };
+                queue.push_back((entry.path(), next_prefix));
+            } else if let Some(stem) = name.strip_suffix(".class") {
+                if stem.is_empty()
+                    || stem.contains('$')
+                    || stem == "package-info"
+                    || stem == "module-info"
+                {
+                    continue;
+                }
+                let is_readable_file = if ft.is_symlink() {
+                    entry.path().is_file()
+                } else {
+                    !ft.is_dir()
+                };
+                if is_readable_file {
+                    let internal = if pkg_prefix.is_empty() {
+                        stem.to_string()
+                    } else {
+                        format!("{pkg_prefix}/{stem}")
+                    };
+                    out.push(internal);
+                }
             }
         }
     }
+    out
 }
 
 struct UserClassPathEntries {
@@ -2451,7 +2514,7 @@ fn class_path_entries(
     let target = options.archive_target();
     if options.class_path.is_empty() && options.use_default_class_path {
         user_entries.push(ClassPathSource::Directory(Arc::new(
-            DirectoryClassProvider::new(PathBuf::from(".")),
+            DirectoryClassProvider::new_default_cwd(PathBuf::from(".")),
         )));
     } else {
         for p in &options.class_path {

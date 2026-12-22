@@ -1,5 +1,5 @@
 {
-  "wasi_category_geomean.svg": "086b72285f7251abee8aa493d4d83fb78be82cdca62dfcf8e6978dd0b2491d42",
-  "wasi_memory_peak_rss.svg": "4a9e69edca5fbd108c5d6689230d0413a9540a34f612be517423f700824473d6",
-  "wasi_normalized_vs_xint.svg": "d0768281412d8f2bcbab60a3dc977f03739bca183d34cefc9c1681340d36a931"
+  "wasi_category_geomean.svg": "60094e0677cd8a7fe55e03f1cde2cc3a9c24a8f06843074a8ffe763e44feee9b",
+  "wasi_memory_peak_rss.svg": "53e9bcca80f57e6a432e20669c19454d415161634a35017c9c728696444a84a5",
+  "wasi_normalized_vs_xint.svg": "f5ab7a5bab22f635c5aa347229379a0f03e0a02c02ed806d9f855fa6395f6799"
 }

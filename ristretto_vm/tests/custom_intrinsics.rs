@@ -751,8 +751,8 @@ async fn test_non_native_user_method_errors_with_linkage_error() -> Result<()> {
 #[tokio::test]
 async fn test_non_native_jdk_method_errors_during_bootstrap() -> Result<()> {
     let config = ConfigurationBuilder::new()
-        .add_sync_intrinsic("java/lang/String.length()I", |_thread, _params| {
-            Ok(Some(Value::Int(42)))
+        .add_sync_intrinsic("java/lang/System.initPhase1()V", |_thread, _params| {
+            Ok(None)
         })
         .build()?;
     let err = VM::new(config)
@@ -762,7 +762,7 @@ async fn test_non_native_jdk_method_errors_during_bootstrap() -> Result<()> {
         matches!(
             &err,
             JavaError(LinkageError(msg) | ExceptionInInitializerError(msg))
-                if msg.contains("java/lang/String.length()I")
+                if msg.contains("java/lang/System.initPhase1()V")
         ),
         "expected LinkageError (or ExceptionInInitializerError wrapping it), got {err:?}"
     );

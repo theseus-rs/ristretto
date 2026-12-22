@@ -32,8 +32,36 @@ use crate::operations::{VerifyReport, verify_entries};
 use crate::{Error, Resource, Result};
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use std::collections::BTreeSet;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
 use std::path::Path;
+
+/// Fast non-cryptographic hasher for integer string-table offsets during single-pass `JImage` scans.
+#[derive(Default)]
+struct OffsetHasher(u64);
+
+impl Hasher for OffsetHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(5) ^ u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type OffsetHashMap<V> = std::collections::HashMap<usize, V, BuildHasherDefault<OffsetHasher>>;
+type OffsetHashSet = std::collections::HashSet<usize, BuildHasherDefault<OffsetHasher>>;
 
 /// Result of scanning a `JImage` index for its package-to-module mapping:
 /// `(modules, packages)` where each `(package, module_index)` indexes into `modules`.
@@ -281,13 +309,26 @@ impl Image {
     ///
     /// Returns an error if the resource index cannot be read.
     pub fn package_modules(&self) -> Result<PackageModuleIndex> {
+        let (index, _) = self.package_and_root_modules()?;
+        Ok(index)
+    }
+
+    /// Scans the `JImage` index in a single pass and returns both the package-to-module index and the
+    /// sorted list of module names that have a root `/<module>/module-info.class` entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resource index cannot be read.
+    pub fn package_and_root_modules(&self) -> Result<(PackageModuleIndex, Vec<String>)> {
         match self.endian {
-            Endian::Little => self.package_modules_with_endian::<LittleEndian>(),
-            Endian::Big => self.package_modules_with_endian::<BigEndian>(),
+            Endian::Little => self.package_and_root_modules_with_endian::<LittleEndian>(),
+            Endian::Big => self.package_and_root_modules_with_endian::<BigEndian>(),
         }
     }
 
-    fn package_modules_with_endian<T: ByteOrder>(&self) -> Result<PackageModuleIndex> {
+    fn package_and_root_modules_with_endian<T: ByteOrder>(
+        &self,
+    ) -> Result<(PackageModuleIndex, Vec<String>)> {
         let attribute_offsets = self
             .byte_source
             .get_bytes(self.header.attribute_offsets()..self.header.attribute_data_offset())?;
@@ -299,12 +340,14 @@ impl Image {
             .get_bytes(self.header.strings_offset()..self.header.data_offset())?;
 
         let mut modules: Vec<String> = Vec::with_capacity(100);
-        let mut module_by_offset: std::collections::HashMap<usize, u16> =
-            std::collections::HashMap::with_capacity(100);
-        let mut seen_parents: std::collections::HashSet<usize> =
-            std::collections::HashSet::with_capacity(1_200);
+        let mut module_by_offset: OffsetHashMap<u16> =
+            OffsetHashMap::with_capacity_and_hasher(100, BuildHasherDefault::default());
+        let mut seen_parents: OffsetHashSet =
+            OffsetHashSet::with_capacity_and_hasher(1_200, BuildHasherDefault::default());
         let mut packages: Vec<(String, u16)> = Vec::with_capacity(1_200);
+        let mut root_modules: BTreeSet<String> = BTreeSet::new();
         let mut class_ext_offset: Option<usize> = None;
+        let mut module_info_base_offset: Option<usize> = None;
 
         for index in 0..self.header.table_length() {
             let offset_index = index
@@ -336,9 +379,11 @@ impl Image {
             }
 
             let parent_offset = attributes.parent_offset();
-            if seen_parents.contains(&parent_offset) {
+            let parent_bytes = if parent_offset != 0 && seen_parents.contains(&parent_offset) {
                 continue;
-            }
+            } else {
+                string_from_table(&strings, parent_offset)?
+            };
 
             let module_offset = attributes.module_offset();
             let module_bytes = string_from_table(&strings, module_offset)?;
@@ -347,11 +392,24 @@ impl Image {
                 continue;
             }
 
-            let parent_bytes = string_from_table(&strings, parent_offset)?;
-            if parent_bytes.is_empty()
-                && string_from_table(&strings, attributes.base_offset())? == b"module-info"
-            {
-                continue;
+            if parent_bytes.is_empty() {
+                let base_offset = attributes.base_offset();
+                let is_module_info = if let Some(known) = module_info_base_offset {
+                    base_offset == known
+                        || string_from_table(&strings, base_offset)? == b"module-info"
+                } else if string_from_table(&strings, base_offset)? == b"module-info" {
+                    module_info_base_offset = Some(base_offset);
+                    true
+                } else {
+                    false
+                };
+                if is_module_info {
+                    root_modules.insert(mutf8_decode(module_bytes).into_owned());
+                    continue;
+                }
+                if seen_parents.contains(&parent_offset) {
+                    continue;
+                }
             }
 
             let module_index = if let Some(&idx) = module_by_offset.get(&module_offset) {
@@ -375,7 +433,7 @@ impl Image {
             packages.push((pkg, module_index));
         }
 
-        Ok((modules, packages))
+        Ok(((modules, packages), root_modules.into_iter().collect()))
     }
 
     fn module_names_with_endian<T: ByteOrder>(&self) -> Result<BTreeSet<String>> {

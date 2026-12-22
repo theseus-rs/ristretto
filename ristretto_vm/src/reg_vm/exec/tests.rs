@@ -1177,7 +1177,7 @@ async fn reg_vm_executes_alu_branches_arrays_fields_calls_and_exceptions() -> Re
             8,
             4,
             vec![
-                // PutStatic / GetStatic across all 5 types + null (hits try_put_static_raw & try_get_static_raw).
+                // PutStatic / GetStatic across all 5 types + null (hits try_put_static_raw & try_get_static_frame).
                 Instruction::Ldc_w(int_const),
                 Instruction::Putstatic(s_int),
                 Instruction::Ldc2_w(lng_const),
@@ -2358,6 +2358,2063 @@ async fn reg_poly_mh_validates_poly_kind_and_enforces_special_dispatch() -> Resu
             ),
             Some(RegPolyMhAction::Immediate(_))
         ));
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end regression test builds custom-loader subclasses, unloads U1, verifies TypeTable type_id recycling, and dispatches virtual/interface calls through reg_vm"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reg_vm_unloads_classes_without_recycled_type_id_ic_confusion() -> Result<()> {
+    use crate::ConfigurationBuilder;
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+    };
+    use ristretto_classloader::{ClassLoader, Value};
+    use ristretto_types::ClassRegistry;
+    use std::sync::OnceLock;
+
+    let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+    assert!(
+        vm.is_jit_enabled(),
+        "default multi-thread VM runs Tier-0 reg_vm with CallSiteProfile tracking enabled"
+    );
+    let thread = vm.primordial_thread().await?;
+    let gc = vm.garbage_collector();
+    let object_class = thread.class("java/lang/Object").await?;
+
+    // Permanent interface `RegUnloadIface` with abstract method `ifaceVal()I`.
+    let iface = {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("RegUnloadIface")?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let m_name = cp.add_utf8("ifaceVal")?;
+        let m_desc = cp.add_utf8("()I")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC
+                    | ClassAccessFlags::INTERFACE
+                    | ClassAccessFlags::ABSTRACT,
+                constant_pool: cp,
+                this_class,
+                super_class,
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+                    name_index: m_name,
+                    descriptor_index: m_desc,
+                    attributes: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(object_class.clone()))?;
+        cls.finalize_field_layout()?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+
+    // Permanent base class `RegUnloadBase` implementing `RegUnloadIface`.
+    let base = {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("RegUnloadBase")?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let iface_cp = cp.add_class("RegUnloadIface")?;
+        let code_name = cp.add_utf8("Code")?;
+        let val_name = cp.add_utf8("val")?;
+        let iface_name = cp.add_utf8("ifaceVal")?;
+        let desc = cp.add_utf8("()I")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: cp,
+                this_class,
+                super_class,
+                interfaces: vec![iface_cp],
+                methods: vec![
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: val_name,
+                        descriptor_index: desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 1,
+                            max_locals: 1,
+                            code: vec![Instruction::Iconst_0, Instruction::Ireturn],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: iface_name,
+                        descriptor_index: desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 1,
+                            max_locals: 1,
+                            code: vec![Instruction::Iconst_0, Instruction::Ireturn],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    },
+                ],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(object_class.clone()))?;
+        cls.set_interfaces(vec![iface.clone()])?;
+        cls.finalize_field_layout()?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+
+    // Permanent caller `RegUnloadCaller` executing virtual and interface calls through `reg_vm`.
+    let caller = {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("RegUnloadCaller")?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let base_cp = cp.add_class("RegUnloadBase")?;
+        let iface_cp = cp.add_class("RegUnloadIface")?;
+        let val_ref = cp.add_method_ref(base_cp, "val", "()I")?;
+        let iface_ref = cp.add_interface_method_ref(iface_cp, "ifaceVal", "()I")?;
+        let code_name = cp.add_utf8("Code")?;
+        let virt_name = cp.add_utf8("callVirtual")?;
+        let virt_desc = cp.add_utf8("(LRegUnloadBase;)I")?;
+        let iface_call_name = cp.add_utf8("callInterface")?;
+        let iface_call_desc = cp.add_utf8("(LRegUnloadIface;)I")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: cp,
+                this_class,
+                super_class,
+                methods: vec![
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                        name_index: virt_name,
+                        descriptor_index: virt_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 2,
+                            max_locals: 1,
+                            code: vec![
+                                Instruction::Aload_0,
+                                Instruction::Invokevirtual(val_ref),
+                                Instruction::Ireturn,
+                            ],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                        name_index: iface_call_name,
+                        descriptor_index: iface_call_desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 2,
+                            max_locals: 1,
+                            code: vec![
+                                Instruction::Aload_0,
+                                Instruction::Invokeinterface(iface_ref, 1),
+                                Instruction::Ireturn,
+                            ],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    },
+                ],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(object_class.clone()))?;
+        cls.finalize_field_layout()?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+    assert!(!caller.is_unloadable());
+    let call_virtual = caller.try_get_method("callVirtual", "(LRegUnloadBase;)I")?;
+    let call_interface = caller.try_get_method("callInterface", "(LRegUnloadIface;)I")?;
+
+    let cl_class = thread.class("java/lang/ClassLoader").await?;
+
+    // Helper to define an unloadable subclass of `RegUnloadBase` in a fresh custom `ClassLoader`.
+    let define_unloadable = |loader: &Arc<ClassLoader>,
+                             name: &str,
+                             with_extra_fields: bool,
+                             virt_ret: i32,
+                             iface_ret: i32|
+     -> Result<Arc<Class>> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(name)?;
+        let super_class = cp.add_class("RegUnloadBase")?;
+        let code_name = cp.add_utf8("Code")?;
+        let val_name = cp.add_utf8("val")?;
+        let iface_name = cp.add_utf8("ifaceVal")?;
+        let desc = cp.add_utf8("()I")?;
+        let mut fields = Vec::new();
+        let val_code = if with_extra_fields {
+            let pad_name = cp.add_utf8("pad")?;
+            let pad_desc = cp.add_utf8("J")?;
+            let tag_name = cp.add_utf8("tag")?;
+            let tag_desc = cp.add_utf8("I")?;
+            let tag_ref = cp.add_field_ref(this_class, "tag", "I")?;
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: pad_name,
+                descriptor_index: pad_desc,
+                field_type: FieldType::Base(BaseType::Long),
+                attributes: Vec::new(),
+            });
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC,
+                name_index: tag_name,
+                descriptor_index: tag_desc,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: Vec::new(),
+            });
+            vec![
+                Instruction::Aload_0,
+                Instruction::Getfield(tag_ref),
+                Instruction::Sipush(i16::try_from(virt_ret).expect("fits i16")),
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ]
+        } else {
+            vec![
+                Instruction::Sipush(i16::try_from(virt_ret).expect("fits i16")),
+                Instruction::Ireturn,
+            ]
+        };
+        let cls = Class::from(
+            Some(Arc::downgrade(loader)),
+            ClassFile {
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: cp,
+                this_class,
+                super_class,
+                fields,
+                methods: vec![
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: val_name,
+                        descriptor_index: desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 2,
+                            max_locals: 1,
+                            code: val_code,
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    },
+                    ristretto_classfile::Method {
+                        access_flags: MethodAccessFlags::PUBLIC,
+                        name_index: iface_name,
+                        descriptor_index: desc,
+                        attributes: vec![Attribute::Code {
+                            name_index: code_name,
+                            max_stack: 1,
+                            max_locals: 1,
+                            code: vec![
+                                Instruction::Sipush(i16::try_from(iface_ret).expect("fits i16")),
+                                Instruction::Ireturn,
+                            ],
+                            exception_table: Vec::new(),
+                            attributes: Vec::new(),
+                        }],
+                    },
+                ],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(base.clone()))?;
+        cls.finalize_field_layout()?;
+        Ok(cls)
+    };
+
+    // 1-3. Load U1 (with extra flat-heap fields) in custom loader L1, dispatch through `reg_vm`,
+    //      unload L1/U1 via Full GC, and immediately bind U2 (0 extra fields — smaller flat-heap
+    //      layout) to U1's recycled `TypeTable` slot. Pre-creating L2/U2 before Full GC removes
+    //      `.await` yields between `unregister_type` and `u2.gc_type_id`, and retrying once if a
+    //      JDK daemon thread (e.g. ReferenceHandler/Finalizer) lazily registers a class right after
+    //      startup ensures deterministic `type_id` reuse under loaded CI runners.
+    let mut reused = None;
+    for attempt in 0..8usize {
+        let u1_name = format!("RegUnloadSub1_{attempt}");
+        let u2_name = format!("RegUnloadSub2_{attempt}");
+        let (u1_tid, l1_ref) = {
+            let java_l1 = GcObject::try_new_instance(gc, &cl_class)?;
+            let java_l1_val = Value::Object(Some(java_l1.clone()));
+            let l1 = ClassRegistry::loader(&*thread, &java_l1_val).await?;
+            assert!(l1.is_unloadable());
+            let u1 = define_unloadable(&l1, &u1_name, true, 100, 102)?;
+            assert!(u1.is_unloadable());
+            l1.register(u1.clone()).await?;
+            ClassRegistry::for_vm(&*vm)?.register_unloadable_class(u1.clone());
+            let u1_val_m = u1.try_get_method("val", "()I")?;
+
+            let u1_obj = GcObject::try_new_instance(gc, &u1)?;
+            let u1_val = Value::Object(Some(u1_obj));
+            u1_val.as_object_mut()?.set_value("tag", Value::Int(11))?;
+            let u1_tid = u1.gc_type_id(gc)?;
+
+            // Pre-lower `call_virtual` and `call_interface` so `fast_dispatch` promotes both
+            // straight into `reg_vm::execute_reg_batch` (bypassing the cold stack-dispatch gate).
+            let _ = vm
+                .reg_vm_cache()
+                .get_or_lower(&vm, &caller, &call_virtual)
+                .expect("callVirtual lowered");
+            let _ = vm
+                .reg_vm_cache()
+                .get_or_lower(&vm, &caller, &call_interface)
+                .expect("callInterface lowered");
+
+            // Call twice (first call resolves method ref; second executes inside `reg_vm` IC path).
+            for _ in 0..2 {
+                assert_eq!(
+                    thread
+                        .execute(&caller, &call_virtual, std::slice::from_ref(&u1_val))
+                        .await?,
+                    Some(Value::Int(111))
+                );
+                assert_eq!(
+                    thread
+                        .execute(&caller, &call_interface, std::slice::from_ref(&u1_val))
+                        .await?,
+                    Some(Value::Int(102))
+                );
+            }
+
+            // Permanent caller's `call_ics` must NOT pin unloadable receiver U1.
+            let cached_virt = vm
+                .reg_vm_cache()
+                .get_or_lower(&vm, &caller, &call_virtual)
+                .expect("callVirtual lowered");
+            assert!(
+                cached_virt.call_ics.iter().all(|c| c.get().is_none()),
+                "permanent caller must not cache unloadable receiver in call_ics"
+            );
+            let cached_iface = vm
+                .reg_vm_cache()
+                .get_or_lower(&vm, &caller, &call_interface)
+                .expect("callInterface lowered");
+            assert!(
+                cached_iface.call_ics.iter().all(|c| c.get().is_none()),
+                "permanent caller must not cache unloadable interface receiver in call_ics"
+            );
+            // Ensure U1's own method was lowered into `RegVmCache` and will be evicted on unload.
+            let _ = vm.reg_vm_cache().get_or_lower(&vm, &u1, &u1_val_m);
+            assert!(vm.reg_vm_cache().contains_method(&u1_val_m));
+            assert!(
+                vm.reg_vm_cache()
+                    .observed_call_receivers(&call_virtual, 1)
+                    .contains(&u1_tid),
+                "CallSiteProfile should have recorded U1 type_id before unloading"
+            );
+
+            drop(u1_val);
+            drop(java_l1);
+            drop(java_l1_val);
+            (u1_tid, l1)
+        };
+
+        // Prepare L2/U2 before Full GC (without allocating a U2 instance or registering U2's
+        // `TypeTable` ID yet) so `u2.gc_type_id(gc)` runs synchronously right after GC completes.
+        let java_l2 = GcObject::try_new_instance(gc, &cl_class)?;
+        let java_l2_val = Value::Object(Some(java_l2.clone()));
+        let l2 = ClassRegistry::loader(&*thread, &java_l2_val).await?;
+        let u2 = define_unloadable(&l2, &u2_name, false, 201, 202)?;
+        l2.register(u2.clone()).await?;
+        ClassRegistry::for_vm(&*vm)?.register_unloadable_class(u2.clone());
+
+        // Full GC unloads L1/U1, prunes `RegVmCache`, and returns `u1_tid` to `TypeTable` free-list.
+        gc.collect_full_async().await?;
+        let u2_tid = u2.gc_type_id(gc)?;
+        assert!(
+            l1_ref.is_unloaded(),
+            "custom ClassLoader L1 must be unloaded after Full GC"
+        );
+        assert!(
+            !vm.reg_vm_cache()
+                .observed_call_receivers(&call_virtual, 1)
+                .contains(&u1_tid),
+            "RegVmCache::on_classes_unloaded must evict CallSiteProfile entries referencing U1's type_id"
+        );
+
+        if u2_tid == u1_tid {
+            let u2_obj = GcObject::try_new_instance(gc, &u2)?;
+            let u2_val = Value::Object(Some(u2_obj));
+            reused = Some((java_l2, java_l2_val, l2, u2_val, u2_tid));
+            break;
+        }
+    }
+    let (_java_l2, _java_l2_val, _l2, u2_val, u2_tid) =
+        reused.expect("TypeTable must recycle U1's type_id for U2 to exercise type-id reuse");
+
+    // 4. Re-lower into `reg_vm` and dispatch U2 through the permanent caller; must invoke U2's
+    //    methods, never stale U1, even though U2 reused U1's `type_id`.
+    let _ = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &caller, &call_virtual)
+        .expect("callVirtual re-lowered");
+    let _ = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &caller, &call_interface)
+        .expect("callInterface re-lowered");
+    for _ in 0..2 {
+        assert_eq!(
+            thread
+                .execute(&caller, &call_virtual, std::slice::from_ref(&u2_val))
+                .await?,
+            Some(Value::Int(201))
+        );
+        assert_eq!(
+            thread
+                .execute(&caller, &call_interface, std::slice::from_ref(&u2_val))
+                .await?,
+            Some(Value::Int(202))
+        );
+    }
+
+    // 5. Verify direct `call_ics` slot with a synthetic `OnceLock` check remains clean for unloadable U2.
+    let cached_virt_after = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &caller, &call_virtual)
+        .expect("callVirtual re-lowered");
+    assert!(
+        cached_virt_after
+            .call_ics
+            .iter()
+            .filter_map(OnceLock::get)
+            .all(|ic| ic.receiver_type_id != u2_tid)
+    );
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds synthetic classes with and without final instance fields to verify freeze_final_fields"
+)]
+async fn test_reg_vm_cached_method_sets_freeze_final_fields() -> Result<()> {
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{
+        CONSTRUCTOR_NAME, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags,
+    };
+
+    let (vm, thread) = crate::test::thread().await?;
+    let object_class = thread.class("java/lang/Object").await?;
+
+    // Class with a final instance field.
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("RegFinalFieldsClass")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let obj_init = cp.add_method_ref(super_class, CONSTRUCTOR_NAME, "()V")?;
+    let f_name = cp.add_utf8("x")?;
+    let f_desc = cp.add_utf8("I")?;
+    let f_ref = cp.add_field_ref(this_class, "x", "I")?;
+    let init_name = cp.add_utf8(CONSTRUCTOR_NAME)?;
+    let init_desc = cp.add_utf8("(I)V")?;
+    let noop_name = cp.add_utf8("noop")?;
+    let void_desc = cp.add_utf8("()V")?;
+    let code_name = cp.add_utf8("Code")?;
+    let with_final = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::FINAL,
+                name_index: f_name,
+                descriptor_index: f_desc,
+                field_type: ristretto_classfile::FieldType::Base(BaseType::Int),
+                attributes: Vec::new(),
+            }],
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: init_name,
+                    descriptor_index: init_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 2,
+                        max_locals: 2,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Invokespecial(obj_init),
+                            Instruction::Aload_0,
+                            Instruction::Iload_1,
+                            Instruction::Putfield(f_ref),
+                            Instruction::Return,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC,
+                    name_index: noop_name,
+                    descriptor_index: void_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 0,
+                        max_locals: 1,
+                        code: vec![Instruction::Return],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        },
+    )?;
+    with_final.set_parent(Some(object_class.clone()))?;
+    with_final.finalize_field_layout()?;
+    thread.register_class(with_final.clone()).await?;
+
+    let init_m = with_final.try_get_method(CONSTRUCTOR_NAME, "(I)V")?;
+    let noop_m = with_final.try_get_method("noop", "()V")?;
+    let cached_init = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &with_final, &init_m)
+        .expect("lowered <init>");
+    let cached_noop = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &with_final, &noop_m)
+        .expect("lowered noop");
+    assert!(
+        cached_init.freeze_final_fields,
+        "<init> on class with final instance fields must enable JLS §17.5 Release fence"
+    );
+    assert!(
+        !cached_noop.freeze_final_fields,
+        "non-<init> method must not enable freeze_final_fields"
+    );
+
+    // Class without final instance fields.
+    let mut cp2 = ConstantPool::default();
+    let this2 = cp2.add_class("RegNonFinalFieldsClass")?;
+    let super2 = cp2.add_class("java/lang/Object")?;
+    let obj_init2 = cp2.add_method_ref(super2, CONSTRUCTOR_NAME, "()V")?;
+    let init_name2 = cp2.add_utf8(CONSTRUCTOR_NAME)?;
+    let void_desc2 = cp2.add_utf8("()V")?;
+    let code_name2 = cp2.add_utf8("Code")?;
+    let without_final = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp2,
+            this_class: this2,
+            super_class: super2,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: init_name2,
+                descriptor_index: void_desc2,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name2,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(obj_init2),
+                        Instruction::Return,
+                    ],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    without_final.set_parent(Some(object_class))?;
+    without_final.finalize_field_layout()?;
+    thread.register_class(without_final.clone()).await?;
+    let init_m2 = without_final.try_get_method(CONSTRUCTOR_NAME, "()V")?;
+    let cached_init2 = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &without_final, &init_m2)
+        .expect("lowered non-final <init>");
+    assert!(!cached_init2.freeze_final_fields);
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds synthetic class exercising getfield/putfield/putstatic field-kind mismatch errors"
+)]
+async fn test_reg_vm_field_kind_mismatch_throws_icce_before_write_and_null_checks() -> Result<()> {
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags};
+    use ristretto_classloader::Value;
+
+    let configuration = crate::ConfigurationBuilder::new()
+        .interpreted(true)
+        .verify_mode(crate::VerifyMode::None)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let thread = Thread::new(&Arc::downgrade(&vm), 1);
+    let object_class = thread.class("java/lang/Object").await?;
+
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("RegFieldKindMismatchTest")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let sf_name = cp.add_utf8("SF")?;
+    let if_name = cp.add_utf8("IF")?;
+    let i_desc = cp.add_utf8("I")?;
+    let sf_ref = cp.add_field_ref(this_class, "SF", "I")?;
+    let if_ref = cp.add_field_ref(this_class, "IF", "I")?;
+    let code_name = cp.add_utf8("Code")?;
+
+    let warm_static_name = cp.add_utf8("warmStatic")?;
+    let warm_inst_name = cp.add_utf8("warmInst")?;
+    let bad_getfield_name = cp.add_utf8("badGetField")?;
+    let bad_putfield_name = cp.add_utf8("badPutField")?;
+    let bad_putstatic_name = cp.add_utf8("badPutStatic")?;
+    let i_ret = cp.add_utf8("()I")?;
+    let obj_to_i = cp.add_utf8("(Ljava/lang/Object;)I")?;
+    let obj_i_to_v = cp.add_utf8("(Ljava/lang/Object;I)V")?;
+    let i_to_v = cp.add_utf8("(I)V")?;
+
+    let cls = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            fields: vec![
+                Field {
+                    access_flags: FieldAccessFlags::PUBLIC
+                        | FieldAccessFlags::STATIC
+                        | FieldAccessFlags::FINAL,
+                    name_index: sf_name,
+                    descriptor_index: i_desc,
+                    field_type: ristretto_classfile::FieldType::Base(BaseType::Int),
+                    attributes: Vec::new(),
+                },
+                Field {
+                    access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::FINAL,
+                    name_index: if_name,
+                    descriptor_index: i_desc,
+                    field_type: ristretto_classfile::FieldType::Base(BaseType::Int),
+                    attributes: Vec::new(),
+                },
+            ],
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: warm_static_name,
+                    descriptor_index: i_ret,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 0,
+                        code: vec![Instruction::Getstatic(sf_ref), Instruction::Ireturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: warm_inst_name,
+                    descriptor_index: obj_to_i,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Getfield(if_ref),
+                            Instruction::Ireturn,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: bad_getfield_name,
+                    descriptor_index: obj_to_i,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Getfield(sf_ref),
+                            Instruction::Ireturn,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: bad_putfield_name,
+                    descriptor_index: obj_i_to_v,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 2,
+                        max_locals: 2,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Iload_1,
+                            Instruction::Putfield(sf_ref),
+                            Instruction::Return,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: bad_putstatic_name,
+                    descriptor_index: i_to_v,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Iload_0,
+                            Instruction::Putstatic(if_ref),
+                            Instruction::Return,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        },
+    )?;
+    cls.set_parent(Some(object_class))?;
+    cls.finalize_field_layout()?;
+    thread.register_class(cls.clone()).await?;
+    thread.initialize_class(&cls).await?;
+
+    // Warm field_refs cache entries for SF and IF so reg_vm hits the cached fast paths.
+    let warm_static = cls.try_get_method("warmStatic", "()I")?;
+    let warm_inst = cls.try_get_method("warmInst", "(Ljava/lang/Object;)I")?;
+    assert_eq!(
+        thread.execute(&cls, &warm_static, &[] as &[Value]).await?,
+        Some(Value::Int(0))
+    );
+    let inst = Value::Object(Some(GcObject::try_new_instance(
+        vm.garbage_collector(),
+        &cls,
+    )?));
+    assert_eq!(
+        thread.execute(&cls, &warm_inst, &[inst]).await?,
+        Some(Value::Int(0))
+    );
+
+    let is_icce = |err: &crate::Error| {
+        matches!(
+            err,
+            crate::Error::JavaError(crate::JavaError::IncompatibleClassChangeError(_))
+        ) || matches!(
+            err,
+            crate::Error::Throwable(t)
+                if t.as_object_ref()
+                    .is_ok_and(|o| o.class().name() == "java/lang/IncompatibleClassChangeError")
+        )
+    };
+
+    // 1. getfield on static field with NULL receiver -> IncompatibleClassChangeError (NOT NPE).
+    let getfield_method = cls.try_get_method("badGetField", "(Ljava/lang/Object;)I")?;
+    let err = thread
+        .execute(&cls, &getfield_method, &[Value::Object(None)])
+        .await
+        .expect_err("getfield on static field must fail");
+    assert!(
+        is_icce(&err),
+        "expected IncompatibleClassChangeError, got {err:?}"
+    );
+
+    // 2. putfield on static final field with NULL receiver -> IncompatibleClassChangeError (NOT IllegalAccessError/NPE).
+    let putfield_method = cls.try_get_method("badPutField", "(Ljava/lang/Object;I)V")?;
+    let err = thread
+        .execute(
+            &cls,
+            &putfield_method,
+            &[Value::Object(None), Value::Int(1)],
+        )
+        .await
+        .expect_err("putfield on static final field must fail");
+    assert!(
+        is_icce(&err),
+        "expected IncompatibleClassChangeError, got {err:?}"
+    );
+
+    // 3. putstatic on instance final field -> IncompatibleClassChangeError (NOT IllegalAccessError).
+    let putstatic_method = cls.try_get_method("badPutStatic", "(I)V")?;
+    let err = thread
+        .execute(&cls, &putstatic_method, &[Value::Int(1)])
+        .await
+        .expect_err("putstatic on instance final field must fail");
+    assert!(
+        is_icce(&err),
+        "expected IncompatibleClassChangeError, got {err:?}"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds synthetic class warming field, alloc, method, and ldc caches before invalidating them"
+)]
+async fn test_reg_vm_invalidated_caches_bail_out_to_async_fallback() -> Result<()> {
+    use super::super::ir::InvokeOpKind;
+    use super::support::{
+        RegInvokeMiss, can_inline_call_in_reg_vm, resolve_invoke_ic_miss, try_resolve_field_sync,
+        try_resolve_ldc_sync, try_resolve_new_sync,
+    };
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags};
+    use ristretto_classloader::Value;
+
+    let configuration = crate::ConfigurationBuilder::new()
+        .interpreted(true)
+        .verify_mode(crate::VerifyMode::None)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    let thread = Thread::new(&Arc::downgrade(&vm), 1);
+    let object_class = thread.class("java/lang/Object").await?;
+
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("RegInvalidationTest")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let sf_name = cp.add_utf8("S")?;
+    let i_desc = cp.add_utf8("I")?;
+    let sf_ref = cp.add_field_ref(this_class, "S", "I")?;
+    let helper_ref = cp.add_method_ref(this_class, "helper", "()I")?;
+    let str_idx = cp.add_string("cached-str")?;
+    let code_name = cp.add_utf8("Code")?;
+    let read_field_name = cp.add_utf8("readField")?;
+    let alloc_obj_name = cp.add_utf8("allocObj")?;
+    let call_helper_name = cp.add_utf8("callHelper")?;
+    let helper_name = cp.add_utf8("helper")?;
+    let load_str_name = cp.add_utf8("loadStr")?;
+    let i_ret = cp.add_utf8("()I")?;
+    let obj_ret = cp.add_utf8("()Ljava/lang/Object;")?;
+
+    let cls = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                name_index: sf_name,
+                descriptor_index: i_desc,
+                field_type: ristretto_classfile::FieldType::Base(BaseType::Int),
+                attributes: Vec::new(),
+            }],
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: read_field_name,
+                    descriptor_index: i_ret,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 0,
+                        code: vec![Instruction::Getstatic(sf_ref), Instruction::Ireturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: alloc_obj_name,
+                    descriptor_index: obj_ret,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 0,
+                        code: vec![Instruction::New(this_class), Instruction::Areturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: call_helper_name,
+                    descriptor_index: i_ret,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 0,
+                        code: vec![Instruction::Invokestatic(helper_ref), Instruction::Ireturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: helper_name,
+                    descriptor_index: i_ret,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 0,
+                        code: vec![Instruction::Bipush(42), Instruction::Ireturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: load_str_name,
+                    descriptor_index: obj_ret,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 1,
+                        max_locals: 0,
+                        code: vec![
+                            Instruction::Ldc(u8::try_from(str_idx).expect("fits u8")),
+                            Instruction::Areturn,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        },
+    )?;
+    cls.set_parent(Some(object_class))?;
+    cls.finalize_field_layout()?;
+    thread.register_class(cls.clone()).await?;
+    thread.initialize_class(&cls).await?;
+
+    let read_m = cls.try_get_method("readField", "()I")?;
+    let alloc_m = cls.try_get_method("allocObj", "()Ljava/lang/Object;")?;
+    let call_m = cls.try_get_method("callHelper", "()I")?;
+    let ldc_m = cls.try_get_method("loadStr", "()Ljava/lang/Object;")?;
+
+    // Warm all four methods in reg_vm so their tables/ICs are populated.
+    let no_args: &[Value] = &[];
+    assert_eq!(
+        thread.execute(&cls, &read_m, no_args).await?,
+        Some(Value::Int(0))
+    );
+    assert!(thread.execute(&cls, &alloc_m, no_args).await?.is_some());
+    assert_eq!(
+        thread.execute(&cls, &call_m, no_args).await?,
+        Some(Value::Int(42))
+    );
+    assert!(thread.execute(&cls, &ldc_m, no_args).await?.is_some());
+
+    let cached_read = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &cls, &read_m)
+        .expect("read");
+    let cached_alloc = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &cls, &alloc_m)
+        .expect("alloc");
+    let cached_call = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &cls, &call_m)
+        .expect("call");
+    let cached_ldc = vm
+        .reg_vm_cache()
+        .get_or_lower(&vm, &cls, &ldc_m)
+        .expect("ldc");
+    // Ensure `cached_ldc.resolved_constants` is populated before invalidation.
+    assert!(try_resolve_ldc_sync(&vm, &cls, &ldc_m, &cached_ldc, str_idx).is_some());
+    assert!(cached_ldc.resolved_constants.get().is_some());
+
+    // Invalidate reference tables first (while `cached.invalidated` is still false) and verify
+    // `try_resolve_ldc_sync` rejects the invalidated `resolved_constants` table on its own.
+    vm.field_ref_cache().clear();
+    vm.alloc_ref_cache().clear();
+    vm.resolved_constants.clear();
+    assert!(
+        cached_ldc
+            .resolved_constants
+            .get()
+            .expect("resolved_constants")
+            .is_invalidated()
+    );
+    assert!(!cached_ldc.invalidated.load(Ordering::Acquire));
+    assert!(try_resolve_ldc_sync(&vm, &cls, &ldc_m, &cached_ldc, str_idx).is_none());
+
+    // Now invalidate method caches and reg_vm cache (simulating redefinition / class unloading).
+    vm.invalidate_method_caches();
+
+    assert!(cached_read.field_refs.is_invalidated());
+    assert!(cached_alloc.alloc_refs.is_invalidated());
+    assert!(cached_call.method_refs.is_invalidated());
+    assert!(cached_call.invalidated.load(Ordering::Acquire));
+
+    // All sync helpers on stale CachedRegMethod entries must reject invalidated caches.
+    assert!(
+        try_resolve_field_sync(&vm, &cls, &read_m, &cached_read.field_refs, sf_ref, true).is_none()
+    );
+    assert!(
+        try_resolve_new_sync(
+            &vm,
+            vm.garbage_collector(),
+            &cls,
+            &alloc_m,
+            &cached_alloc.alloc_refs,
+            this_class
+        )
+        .is_none()
+    );
+    assert!(try_resolve_ldc_sync(&vm, &cls, &ldc_m, &cached_ldc, str_idx).is_none());
+    assert!(!can_inline_call_in_reg_vm(&vm, &cached_call, false, false));
+    assert!(matches!(
+        resolve_invoke_ic_miss(
+            &vm,
+            vm.garbage_collector(),
+            &cached_call,
+            InvokeOpKind::Static,
+            helper_ref,
+            0,
+            0,
+            0,
+            None,
+        ),
+        RegInvokeMiss::ExitAsync
+    ));
+
+    // Re-executing through the VM refreshes tables cleanly and produces the right results.
+    assert_eq!(
+        thread.execute(&cls, &read_m, no_args).await?,
+        Some(Value::Int(0))
+    );
+    assert_eq!(
+        thread.execute(&cls, &call_m, no_args).await?,
+        Some(Value::Int(42))
+    );
+    assert!(thread.execute(&cls, &ldc_m, no_args).await?.is_some());
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies nested operand mismatch, invalid athrow, and error-path slot/root cleanup"
+)]
+async fn test_reg_vm_nested_operand_mismatch_and_invalid_athrow_materialize_and_cleanup()
+-> Result<()> {
+    use super::{
+        BatchExit, RegBatchOutcome, RegFrameEntry, cleanup_reg_window_on_error, execute_reg_batch,
+        materialize_to_java_stack,
+    };
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool};
+    use ristretto_classloader::Value;
+
+    let configuration = crate::ConfigurationBuilder::new()
+        .batch_compilation(false)
+        .verify_mode(crate::VerifyMode::None)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+    assert!(
+        vm.is_jit_enabled(),
+        "multi-thread VM must execute through reg_vm"
+    );
+    let thread = vm.primordial_thread().await?;
+    let object_class = thread.class("java/lang/Object").await?;
+
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("RegVmNestedFaultTest")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let code_name = cp.add_utf8("Code")?;
+    let outer_op_name = cp.add_utf8("outerBadOp")?;
+    let inner_op_name = cp.add_utf8("innerBadOp")?;
+    let outer_athrow_name = cp.add_utf8("outerBadAthrow")?;
+    let inner_athrow_name = cp.add_utf8("innerBadAthrow")?;
+    let obj_to_int = cp.add_utf8("(Ljava/lang/Object;)I")?;
+    let obj_to_void = cp.add_utf8("(Ljava/lang/Object;)V")?;
+    let inner_op_ref = cp.add_method_ref(this_class, "innerBadOp", "(Ljava/lang/Object;)I")?;
+    let inner_athrow_ref =
+        cp.add_method_ref(this_class, "innerBadAthrow", "(Ljava/lang/Object;)V")?;
+
+    let cls = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: outer_op_name,
+                    descriptor_index: obj_to_int,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 2,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Invokestatic(inner_op_ref),
+                            Instruction::Ireturn,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: inner_op_name,
+                    descriptor_index: obj_to_int,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 2,
+                        max_locals: 1,
+                        // Operand type mismatch: iadd on an Object reference in local 0.
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Iconst_1,
+                            Instruction::Iadd,
+                            Instruction::Ireturn,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: outer_athrow_name,
+                    descriptor_index: obj_to_void,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 2,
+                        max_locals: 1,
+                        code: vec![
+                            Instruction::Aload_0,
+                            Instruction::Invokestatic(inner_athrow_ref),
+                            Instruction::Return,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: inner_athrow_name,
+                    descriptor_index: obj_to_void,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_name,
+                        max_stack: 2,
+                        max_locals: 1,
+                        // Invalid athrow: throws an int constant instead of an object reference.
+                        code: vec![Instruction::Iconst_1, Instruction::Athrow],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        },
+    )?;
+    cls.set_parent(Some(Arc::clone(&object_class)))?;
+    cls.finalize_field_layout()?;
+    thread.register_class(cls.clone()).await?;
+    thread.initialize_class(&cls).await?;
+
+    let outer_op_m = cls.try_get_method("outerBadOp", "(Ljava/lang/Object;)I")?;
+    let inner_op_m = cls.try_get_method("innerBadOp", "(Ljava/lang/Object;)I")?;
+    let outer_athrow_m = cls.try_get_method("outerBadAthrow", "(Ljava/lang/Object;)V")?;
+    let inner_athrow_m = cls.try_get_method("innerBadAthrow", "(Ljava/lang/Object;)V")?;
+
+    let obj = Value::Object(Some(GcObject::try_new_instance(
+        vm.garbage_collector(),
+        &object_class,
+    )?));
+
+    let assert_nested_internal_error = |err: crate::Error, expected_substr: &str| -> Result<()> {
+        let crate::Error::Throwable(throwable) = err else {
+            panic!("expected Java InternalError throwable, got {err:?}");
+        };
+        let obj = throwable.as_object_ref()?;
+        assert_eq!(obj.class().name(), "java/lang/InternalError");
+        let msg = obj.value("detailMessage")?.as_string()?;
+        assert!(
+            msg.contains(expected_substr),
+            "expected detailMessage containing {expected_substr:?}, got {msg:?}"
+        );
+        // Both outer and nested inner reg_vm frames must have been materialized into the
+        // stack trace (`depth == 2`).
+        assert_eq!(obj.value("depth")?.as_i32()?, 2);
+        Ok(())
+    };
+
+    // 1. End-to-end execution under VerifyMode::None: repeated nested faults must materialize
+    //    nested frames into stack traces and never leak `reg_window` roots or `used_slots`.
+    for _ in 0..8 {
+        let err = thread
+            .execute(&cls, &outer_op_m, std::slice::from_ref(&obj))
+            .await
+            .expect_err("iadd on object reference must fail");
+        assert_nested_internal_error(err, "expected int, found reference")?;
+        {
+            let stack = thread.stack_for_test().read();
+            assert!(stack.entries.is_empty());
+            assert!(stack.reg_window.frames.is_empty());
+            assert!(stack.reg_window.regs.is_empty());
+            assert_eq!(stack.used_slots, 0);
+        }
+
+        let err = thread
+            .execute(&cls, &outer_athrow_m, std::slice::from_ref(&obj))
+            .await
+            .expect_err("athrow on int must fail");
+        assert_nested_internal_error(err, "expected reference, found int")?;
+        {
+            let stack = thread.stack_for_test().read();
+            assert!(stack.entries.is_empty());
+            assert!(stack.reg_window.frames.is_empty());
+            assert!(stack.reg_window.regs.is_empty());
+            assert_eq!(stack.used_slots, 0);
+        }
+    }
+
+    // 2. White-box verification of `execute_reg_batch`: both nested faults must materialize the
+    //    nested callee frame onto `stack.entries`, return `BatchExit::Fault`, and leave
+    //    `reg_window` empty with exact `used_slots`.
+    let gc = vm.garbage_collector();
+    for (outer_m, expected_inner_name, has_return) in [
+        (&outer_op_m, "innerBadOp", true),
+        (&outer_athrow_m, "innerBadAthrow", false),
+    ] {
+        let outer_slots = crate::Frame::stack_slots_for(outer_m)?;
+        let inner_slots = crate::Frame::stack_slots_for(if expected_inner_name == "innerBadOp" {
+            &inner_op_m
+        } else {
+            &inner_athrow_m
+        })?;
+        let mut stack = thread.stack_for_test().write();
+        let mut state = stack.take_state();
+        if thread.gc_context().is_some() {
+            let _ = state.unpin_for_sync(gc);
+        }
+        state.stack.reset(outer_m.max_stack());
+        state
+            .locals
+            .overwrite_from_frame_slice(&[FrameValue::from_value(&obj)]);
+        let frame = stack.take_frame(thread.weak_self(), &cls, outer_m);
+        stack.used_slots = outer_slots;
+        stack.push_materialized_reg_frame(frame, state, outer_slots, has_return);
+
+        let mut budget = thread.instruction_budget();
+        let outcome = execute_reg_batch::<false>(&thread, &vm, &mut stack, &mut budget, false)?;
+        assert!(
+            matches!(
+                outcome,
+                RegBatchOutcome::Exit(BatchExit::Fault(crate::Error::InvalidOperand { .. }))
+            ),
+            "expected BatchExit::Fault(InvalidOperand) for {expected_inner_name}"
+        );
+        assert_eq!(
+            stack.entries.len(),
+            2,
+            "nested callee frame must be materialized for {expected_inner_name}"
+        );
+        assert_eq!(
+            stack
+                .entries
+                .get(1)
+                .expect("nested frame materialized")
+                .frame
+                .method()
+                .name(),
+            expected_inner_name,
+            "top materialized frame must be the faulting nested callee"
+        );
+        assert!(stack.reg_window.frames.is_empty());
+        assert!(stack.reg_window.regs.is_empty());
+        assert_eq!(stack.used_slots, outer_slots + inner_slots);
+
+        stack.entries.clear();
+        stack.used_slots = 0;
+    }
+
+    // 3. Verify escaping error recovery when `materialize_to_java_stack` fails: nested slots
+    //    must be refunded from `used_slots` and `reg_window` GC roots must be cleared.
+    {
+        let cached_outer = vm
+            .reg_vm_cache()
+            .get_or_lower(&vm, &cls, &outer_op_m)
+            .expect("outer lowers");
+        let cached_inner = vm
+            .reg_vm_cache()
+            .get_or_lower(&vm, &cls, &inner_op_m)
+            .expect("inner lowers");
+        let mut stack = thread.stack_for_test().write();
+        let base_slots = 5usize;
+        let nested_slots = 17usize;
+        let frame = stack.take_frame(thread.weak_self(), &cls, &outer_op_m);
+        let state = stack.take_state();
+        stack.used_slots = base_slots + nested_slots;
+        stack.push_materialized_reg_frame(frame, state, base_slots, true);
+        // Simulate missing root frame state so `materialize_to_java_stack` returns `Err`.
+        stack.entries.first_mut().expect("root entry").state = None;
+        stack.reg_window.regs.push(FrameValue::from_value(&obj));
+        stack.reg_window.frames.push(RegFrameEntry {
+            cached: cached_outer,
+            reg_base: 0,
+            pc: 0,
+            pending_call_args: 0,
+            caller_ret_dst: None,
+            has_return_type: false,
+            slots: 0,
+        });
+        stack.reg_window.frames.push(RegFrameEntry {
+            cached: cached_inner,
+            reg_base: 0,
+            pc: 0,
+            pending_call_args: 0,
+            caller_ret_dst: None,
+            has_return_type: true,
+            slots: nested_slots,
+        });
+        assert!(materialize_to_java_stack(&thread, &vm, &mut stack, 0, 0).is_err());
+        cleanup_reg_window_on_error(&mut stack);
+        assert!(stack.reg_window.frames.is_empty());
+        assert!(stack.reg_window.regs.is_empty());
+        assert_eq!(stack.used_slots, base_slots);
+
+        stack.entries.clear();
+        stack.used_slots = 0;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn build_volatile_static_test_class(class_name: &str) -> Result<(Arc<Class>, u16)> {
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+    };
+
+    let mut cp = ConstantPool::default();
+    let this_cls = cp.add_class(class_name)?;
+    let super_cls = cp.add_class("java/lang/Object")?;
+    let code_idx = cp.add_utf8("Code")?;
+
+    let int_field_name = cp.add_utf8("vInt")?;
+    let int_field_desc = cp.add_utf8("I")?;
+    let int_field_ref = cp.add_field_ref(this_cls, "vInt", "I")?;
+
+    let long_field_name = cp.add_utf8("vLong")?;
+    let long_field_desc = cp.add_utf8("J")?;
+    let long_field_ref = cp.add_field_ref(this_cls, "vLong", "J")?;
+
+    let ref_field_name = cp.add_utf8("vRef")?;
+    let ref_field_desc = cp.add_utf8("Ljava/lang/String;")?;
+    let ref_field_ref = cp.add_field_ref(this_cls, "vRef", "Ljava/lang/String;")?;
+
+    let read_prim_name = cp.add_utf8("readVolatilePrim")?;
+    let read_prim_desc = cp.add_utf8("()J")?;
+    let read_ref_name = cp.add_utf8("readVolatileRef")?;
+    let read_ref_desc = cp.add_utf8("()Ljava/lang/String;")?;
+
+    let volatile_static =
+        FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC | FieldAccessFlags::VOLATILE;
+    let cls = Class::from(
+        None,
+        ClassFile {
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class: this_cls,
+            super_class: super_cls,
+            fields: vec![
+                Field {
+                    access_flags: volatile_static,
+                    name_index: int_field_name,
+                    descriptor_index: int_field_desc,
+                    field_type: FieldType::parse("I")?,
+                    attributes: Vec::new(),
+                },
+                Field {
+                    access_flags: volatile_static,
+                    name_index: long_field_name,
+                    descriptor_index: long_field_desc,
+                    field_type: FieldType::parse("J")?,
+                    attributes: Vec::new(),
+                },
+                Field {
+                    access_flags: volatile_static,
+                    name_index: ref_field_name,
+                    descriptor_index: ref_field_desc,
+                    field_type: FieldType::parse("Ljava/lang/String;")?,
+                    attributes: Vec::new(),
+                },
+            ],
+            methods: vec![
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: read_prim_name,
+                    descriptor_index: read_prim_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_idx,
+                        max_stack: 4,
+                        max_locals: 0,
+                        code: vec![
+                            Instruction::Getstatic(int_field_ref),
+                            Instruction::I2l,
+                            Instruction::Getstatic(long_field_ref),
+                            Instruction::Ladd,
+                            Instruction::Lreturn,
+                        ],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+                ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: read_ref_name,
+                    descriptor_index: read_ref_desc,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_idx,
+                        max_stack: 1,
+                        max_locals: 0,
+                        code: vec![Instruction::Getstatic(ref_field_ref), Instruction::Areturn],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                },
+            ],
+            ..Default::default()
+        },
+    )?;
+    Ok((cls, int_field_ref))
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn reg_vm_get_static_volatile_and_uninitialized_paths() -> Result<()> {
+    use super::{BatchExit, RegBatchOutcome, execute_reg_batch};
+    use ristretto_classloader::Value;
+
+    let (vm, thread) = crate::test::thread().await?;
+    let object_cls = thread.class("java/lang/Object").await?;
+    let (cls, int_field_ref) = build_volatile_static_test_class("RegVmVolatileStaticTest")?;
+    cls.set_parent(Some(object_cls))?;
+    thread.register_class(cls.clone()).await?;
+
+    let read_prim_m = cls.try_get_method("readVolatilePrim", "()J")?;
+    let read_ref_m = cls.try_get_method("readVolatileRef", "()Ljava/lang/String;")?;
+    let gc = vm.garbage_collector();
+
+    let run_method = |method: &Arc<Method>, slots: usize| -> Result<RegBatchOutcome> {
+        let mut stack = thread.stack_for_test().write();
+        let frame = stack.take_frame(thread.weak_self(), &cls, method);
+        let mut state = stack.take_state();
+        let _ = state.unpin_for_sync(gc);
+        state.stack.reset(method.max_stack());
+        stack.push_materialized_reg_frame(frame, state, slots, true);
+        let mut budget = thread.instruction_budget();
+        let outcome = execute_reg_batch::<false>(&thread, &vm, &mut stack, &mut budget, false)?;
+        stack.entries.clear();
+        stack.used_slots = 0;
+        Ok(outcome)
+    };
+
+    // Before class initialization, RegOp::GetStatic must bail out to the async path so `<clinit>` runs.
+    let outcome = run_method(&read_prim_m, 4)?;
+    assert!(
+        matches!(
+            outcome,
+            RegBatchOutcome::Exit(BatchExit::Async(Instruction::Getstatic(idx)))
+                if idx == int_field_ref
+        ),
+        "uninitialized static class must exit async from RegOp::GetStatic"
+    );
+
+    // Initialize the class and populate volatile primitive + reference static fields.
+    thread.initialize_class(&cls).await?;
+    cls.set_static_value("vInt", Value::Int(19))?;
+    cls.set_static_value("vLong", Value::Long(23))?;
+    let greeting = crate::JavaObject::to_object(&"volatile-ok", &thread).await?;
+    cls.set_static_value("vRef", greeting)?;
+
+    // Volatile primitive read through `RegOp::GetStatic` -> `try_get_static_frame(true)`.
+    let outcome = run_method(&read_prim_m, 4)?;
+    assert!(
+        matches!(
+            outcome,
+            RegBatchOutcome::RootReturn(Some(FrameValue::Long(42)))
+        ),
+        "expected volatile primitive static sum 42"
+    );
+
+    // Volatile reference read through `RegOp::GetStatic` -> `try_get_static_frame(true)`.
+    let outcome = run_method(&read_ref_m, 1)?;
+    let RegBatchOutcome::RootReturn(Some(FrameValue::Object(href))) = outcome else {
+        panic!("expected synchronous return of volatile reference static");
+    };
+    let obj = GcObject::from_heap_ref_rooted(gc, href)
+        .ok_or_else(|| crate::Error::InternalError("missing volatile string ref".to_owned()))?;
+    assert_eq!(Value::Object(Some(obj)).as_string()?, "volatile-ok");
+    Ok(())
+}
+
+#[test]
+fn lower_method_rejects_unsorted_lookupswitch_keys() -> Result<()> {
+    use indexmap::IndexMap;
+    use ristretto_classfile::attributes::{Attribute, Instruction, LookupSwitch};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, JAVA_21, MethodAccessFlags,
+    };
+    use ristretto_classloader::Class;
+
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("UnsortedLookupSwitch")?;
+    let super_class = pool.add_class("java/lang/Object")?;
+    let code_name = pool.add_utf8("Code")?;
+    let method_name = pool.add_utf8("unsorted")?;
+    let method_desc = pool.add_utf8("(I)I")?;
+    let mut pairs = IndexMap::new();
+    pairs.insert(20, 1);
+    pairs.insert(10, 1);
+    let lookup = LookupSwitch { default: 1, pairs };
+    let cf = ClassFile {
+        version: JAVA_21,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        constant_pool: pool,
+        this_class,
+        super_class,
+        methods: vec![ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: method_name,
+            descriptor_index: method_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Iload_0,
+                    Instruction::Lookupswitch(Box::new(lookup)),
+                    Instruction::Iconst_0,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        }],
+        ..Default::default()
+    };
+    let cls = Class::from(None, cf)?;
+    let method = cls.try_get_method("unsorted", "(I)I")?;
+    assert!(
+        crate::reg_vm::lower::lower_method(cls.class_file(), &method).is_none(),
+        "unsorted lookupswitch keys must decline reg_vm lowering"
+    );
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn reg_vm_fused_iinc_icmp_fault_does_not_mutate_counter() -> Result<()> {
+    use super::{BatchExit, RegBatchOutcome, execute_reg_batch};
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, JAVA_21, MethodAccessFlags,
+    };
+
+    let (vm, thread) = crate::test::thread().await?;
+    let object_cls = thread.class("java/lang/Object").await?;
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("FusedIincFaultTest")?;
+    let super_class = pool.add_class("java/lang/Object")?;
+    let code_name = pool.add_utf8("Code")?;
+    let m_name = pool.add_utf8("loopFault")?;
+    let m_desc = pool.add_utf8("(ILjava/lang/Object;)I")?;
+    let cf = ClassFile {
+        version: JAVA_21,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        constant_pool: pool,
+        this_class,
+        super_class,
+        methods: vec![ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: m_name,
+            descriptor_index: m_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 2,
+                code: vec![
+                    Instruction::Iinc(0, 1),
+                    Instruction::Iload_0,
+                    Instruction::Iload_1,
+                    Instruction::If_icmplt(-5),
+                    Instruction::Iload_0,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        }],
+        ..Default::default()
+    };
+    let cls = Class::from(None, cf)?;
+    cls.set_parent(Some(object_cls))?;
+    thread.register_class(cls.clone()).await?;
+    let method = cls.try_get_method("loopFault", "(ILjava/lang/Object;)I")?;
+
+    let gc = vm.garbage_collector();
+    let mut stack = thread.stack_for_test().write();
+    let frame = stack.take_frame(thread.weak_self(), &cls, &method);
+    let mut state = stack.take_state();
+    state.locals.reset(
+        [
+            ristretto_classloader::Value::Int(7),
+            ristretto_classloader::Value::Object(None),
+        ],
+        method.max_locals(),
+    );
+    let _ = state.unpin_for_sync(gc);
+    state.stack.reset(method.max_stack());
+    stack.push_materialized_reg_frame(frame, state, 2, true);
+    let mut budget = thread.instruction_budget();
+    let outcome = execute_reg_batch::<false>(&thread, &vm, &mut stack, &mut budget, false)?;
+    assert!(matches!(
+        outcome,
+        RegBatchOutcome::Exit(BatchExit::Fault(_))
+    ));
+    let local0 = stack
+        .entries
+        .last()
+        .and_then(|e| e.state.as_ref())
+        .map(|s| s.locals.get_int(0))
+        .transpose()?;
+    assert_eq!(
+        local0,
+        Some(7),
+        "faulting on non-int rhs must not leave reg mutated"
+    );
+    stack.entries.clear();
+    stack.used_slots = 0;
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds synthetic classes and tests both IndyConstFast and IndyConstructFast bci/jvm_idx collision"
+)]
+#[tokio::test]
+async fn reg_vm_indy_fast_paths_key_call_site_cache_by_bci_not_jvm_idx() -> Result<()> {
+    use super::{BatchExit, RegBatchOutcome, execute_reg_batch};
+    use crate::call_site_cache::{
+        CallSiteKey, DirectConstructorPlan, ResolvedCallSite, TrivialCtorFieldStore,
+    };
+    use ristretto_classfile::attributes::Attribute;
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType, JAVA_21,
+    };
+    use ristretto_classloader::{FlatFieldKind, Value};
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let object_cls = thread.class("java/lang/Object").await?;
+
+    // Helper: create a simple Object subclass with one `int x` field and `<init>(I)V`.
+    let make_box_class = |name: &str| -> Result<Arc<Class>> {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class(name)?;
+        let super_cls = pool.add_class("java/lang/Object")?;
+        let obj_init = pool.add_method_ref(super_cls, "<init>", "()V")?;
+        let field_ref = pool.add_field_ref(this_cls, "x", "I")?;
+        let f_name = pool.add_utf8("x")?;
+        let f_desc = pool.add_utf8("I")?;
+        let m_name = pool.add_utf8("<init>")?;
+        let m_desc = pool.add_utf8("(I)V")?;
+        let code_name = pool.add_utf8("Code")?;
+        let cf = ClassFile {
+            version: JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: pool,
+            this_class: this_cls,
+            super_class: super_cls,
+            fields: vec![Field {
+                access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::FINAL,
+                name_index: f_name,
+                descriptor_index: f_desc,
+                field_type: FieldType::Base(BaseType::Int),
+                attributes: vec![],
+            }],
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 2,
+                    max_locals: 2,
+                    code: vec![
+                        Instruction::Aload_0,
+                        Instruction::Invokespecial(obj_init),
+                        Instruction::Aload_0,
+                        Instruction::Iload_1,
+                        Instruction::Putfield(field_ref),
+                        Instruction::Return,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            }],
+            ..Default::default()
+        };
+        let cls = Class::from(None, cf)?;
+        cls.set_parent(Some(Arc::clone(&object_cls)))?;
+        Ok(cls)
+    };
+
+    let box_a = make_box_class("IndyBciCollisionBoxA")?;
+    let box_b = make_box_class("IndyBciCollisionBoxB")?;
+    thread.register_class(Arc::clone(&box_a)).await?;
+    thread.register_class(Arc::clone(&box_b)).await?;
+    thread.initialize_class(&box_a).await?;
+    thread.initialize_class(&box_b).await?;
+
+    // Host class with two methods engineered so `bci(site0) == jvm_idx(site1)`:
+    // 1) `consts()I`:
+    //    idx 0 (bci 0): sipush 1     (3 bytes)
+    //    idx 1 (bci 3): pop          (1 byte)
+    //    idx 2 (bci 4): indy #c0     (5 bytes) -> bci = 4, jvm_idx = 2
+    //    idx 3 (bci 9): istore_0     (1 byte)
+    //    idx 4 (bci 10): indy #c1    (5 bytes) -> bci = 10, jvm_idx = 4 == bci(site0)
+    //    idx 5 (bci 15): iload_0     (1 byte)
+    //    idx 6 (bci 16): iadd        (1 byte)
+    //    idx 7 (bci 17): ireturn     (1 byte)
+    // 2) `ctors(I)Ljava/lang/Object;`:
+    //    idx 0 (bci 0): sipush 1     (3 bytes)
+    //    idx 1 (bci 3): pop          (1 byte)
+    //    idx 2 (bci 4): iload_0      (1 byte)
+    //    idx 3 (bci 5): indy #k0     (5 bytes) -> bci = 5, jvm_idx = 3
+    //    idx 4 (bci 10): iload_0     (1 byte)
+    //    idx 5 (bci 11): indy #k1    (5 bytes) -> bci = 11, jvm_idx = 5 == bci(site0)
+    //    idx 6 (bci 16): areturn     (1 byte)
+    let mut pool = ConstantPool::default();
+    let this_cls = pool.add_class("IndyBciCollisionHost")?;
+    let super_cls = pool.add_class("java/lang/Object")?;
+    let code_name = pool.add_utf8("Code")?;
+    let const_first_indy = pool.add_invoke_dynamic(0, "c0", "()I")?;
+    let const_second_indy = pool.add_invoke_dynamic(0, "c1", "()I")?;
+    let ctor_first_indy = pool.add_invoke_dynamic(0, "k0", "(I)Ljava/lang/Object;")?;
+    let ctor_second_indy = pool.add_invoke_dynamic(0, "k1", "(I)Ljava/lang/Object;")?;
+    let consts_name = pool.add_utf8("consts")?;
+    let consts_desc = pool.add_utf8("()I")?;
+    let ctors_name = pool.add_utf8("ctors")?;
+    let ctors_desc = pool.add_utf8("(I)Ljava/lang/Object;")?;
+    let cf = ClassFile {
+        version: JAVA_21,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        constant_pool: pool,
+        this_class: this_cls,
+        super_class: super_cls,
+        methods: vec![
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: consts_name,
+                descriptor_index: consts_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 3,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Sipush(1),
+                        Instruction::Pop,
+                        Instruction::Invokedynamic(const_first_indy),
+                        Instruction::Istore_0,
+                        Instruction::Invokedynamic(const_second_indy),
+                        Instruction::Iload_0,
+                        Instruction::Iadd,
+                        Instruction::Ireturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+            ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: ctors_name,
+                descriptor_index: ctors_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 3,
+                    max_locals: 1,
+                    code: vec![
+                        Instruction::Sipush(1),
+                        Instruction::Pop,
+                        Instruction::Iload_0,
+                        Instruction::Invokedynamic(ctor_first_indy),
+                        Instruction::Iload_0,
+                        Instruction::Invokedynamic(ctor_second_indy),
+                        Instruction::Areturn,
+                    ],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            },
+        ],
+        ..Default::default()
+    };
+    let host = Class::from(None, cf)?;
+    host.set_parent(Some(Arc::clone(&object_cls)))?;
+    thread.register_class(Arc::clone(&host)).await?;
+
+    // --- 1. Verify IndyConstFast keys by bci (4 vs 10), not jvm_idx (2 vs 4) ---
+    let consts_method = host.try_get_method("consts", "()I")?;
+    assert_eq!(consts_method.instruction_offset(2), Some(4));
+    assert_eq!(consts_method.instruction_offset(4), Some(10));
+    let _ = vm
+        .call_site_cache()
+        .resolve_site_with_cache(
+            &thread,
+            CallSiteKey::new(Arc::clone(&host), Arc::clone(&consts_method), 4),
+            || async {
+                Ok(ResolvedCallSite::ConstantValue {
+                    call_site: Value::Object(None),
+                    value: Value::Int(111),
+                })
+            },
+        )
+        .await?;
+
+    // With only bci=4 linked, site0 (jvm_idx=2, bci=4) hits 111, while site1 (jvm_idx=4, bci=10)
+    // must NOT collide with key 4 and must exit Async at bci=10.
+    {
+        let mut stack = thread.stack_for_test().write();
+        let frame = stack.take_frame(thread.weak_self(), &host, &consts_method);
+        let mut state = stack.take_state();
+        state.locals.reset([], consts_method.max_locals());
+        let _ = state.unpin_for_sync(gc);
+        state.stack.reset(consts_method.max_stack());
+        stack.push_materialized_reg_frame(frame, state, 0, true);
+        let mut budget = thread.instruction_budget();
+        let outcome = execute_reg_batch::<false>(&thread, &vm, &mut stack, &mut budget, false)?;
+        assert!(
+            matches!(outcome, RegBatchOutcome::Exit(BatchExit::Async(_))),
+            "unlinked site1 at jvm_idx=4/bci=10 must miss cache instead of colliding with bci=4"
+        );
+        let top_pc = stack.entries.last().map(|e| e.frame.program_counter());
+        assert_eq!(top_pc, Some(10));
+        stack.entries.clear();
+        stack.used_slots = 0;
+    }
+
+    // Now link bci=10 with 222; executing must return 111 + 222 = 333 (not 111 + 111).
+    let _ = vm
+        .call_site_cache()
+        .resolve_site_with_cache(
+            &thread,
+            CallSiteKey::new(Arc::clone(&host), Arc::clone(&consts_method), 10),
+            || async {
+                Ok(ResolvedCallSite::ConstantValue {
+                    call_site: Value::Object(None),
+                    value: Value::Int(222),
+                })
+            },
+        )
+        .await?;
+    {
+        let mut stack = thread.stack_for_test().write();
+        let frame = stack.take_frame(thread.weak_self(), &host, &consts_method);
+        let mut state = stack.take_state();
+        state.locals.reset([], consts_method.max_locals());
+        let _ = state.unpin_for_sync(gc);
+        state.stack.reset(consts_method.max_stack());
+        stack.push_materialized_reg_frame(frame, state, 0, true);
+        let mut budget = thread.instruction_budget();
+        let outcome = execute_reg_batch::<false>(&thread, &vm, &mut stack, &mut budget, false)?;
+        assert!(
+            matches!(
+                outcome,
+                RegBatchOutcome::RootReturn(Some(FrameValue::Int(333)))
+            ),
+            "expected RootReturn(Some(Int(333)))"
+        );
+        stack.entries.clear();
+        stack.used_slots = 0;
+    }
+
+    // --- 2. Verify IndyConstructFast keys by bci (5 vs 11), not jvm_idx (3 vs 5) ---
+    let ctors_method = host.try_get_method("ctors", "(I)Ljava/lang/Object;")?;
+    assert_eq!(ctors_method.instruction_offset(3), Some(5));
+    assert_eq!(ctors_method.instruction_offset(5), Some(11));
+    let lowered_ctors = crate::reg_vm::lower::lower_method(host.class_file(), &ctors_method)
+        .expect("ctors must lower to reg_vm");
+    let [site0, site1] = lowered_ctors.indy_sites.as_ref() else {
+        panic!("expected exactly 2 lowered indy constructor sites");
+    };
+    assert_eq!(site0.jvm_idx, 3);
+    assert_eq!(site0.bci, 5);
+    assert_eq!(site1.jvm_idx, 5);
+    assert_eq!(site1.bci, 11);
+
+    let make_plan = |cls: &Arc<Class>| -> Result<Arc<DirectConstructorPlan>> {
+        let ctor = cls.try_get_method("<init>", "(I)V")?;
+        let layout = cls.instance_layout()?;
+        let field = cls.declared_field("x")?;
+        let f_slot = cls.field_storage_slot(&field)?;
+        let (field_off, _) = cls.field_byte_offset(f_slot)?;
+        let type_id = cls.gc_type_id(gc)?;
+        Ok(Arc::new(DirectConstructorPlan {
+            target_class: Arc::clone(cls),
+            ctor_method: ctor,
+            type_id,
+            alloc_size: layout.instance_size,
+            param_count: 1,
+            freeze_final_fields: true,
+            trivial_stores: Some(Arc::from([TrivialCtorFieldStore {
+                param_index: 0,
+                byte_offset: field_off,
+                kind: FlatFieldKind::Int,
+                is_volatile: false,
+            }])),
+        }))
+    };
+
+    let plan_a = make_plan(&box_a)?;
+    let plan_b = make_plan(&box_b)?;
+    let _ = vm
+        .call_site_cache()
+        .resolve_site_with_cache(
+            &thread,
+            CallSiteKey::new(Arc::clone(&host), Arc::clone(&ctors_method), 5),
+            || async {
+                Ok(ResolvedCallSite::DirectConstructor {
+                    call_site: Value::Object(None),
+                    plan: Arc::clone(&plan_a),
+                })
+            },
+        )
+        .await?;
+
+    // Verify the call-site cache lookup uses `bci` (5 vs 11), never `jvm_idx` (3 vs 5).
+    assert_eq!(
+        vm.call_site_cache()
+            .get_direct_constructor_sync(&host, &ctors_method, site0.bci as usize)
+            .map(|p| p.target_class.name().to_owned()),
+        Some("IndyBciCollisionBoxA".to_owned())
+    );
+    assert!(
+        vm.call_site_cache()
+            .get_direct_constructor_sync(&host, &ctors_method, site1.bci as usize)
+            .is_none()
+    );
+
+    // Prime the thread's TLAB inside its GC context so `try_alloc_flat_fast_unrooted` hits.
+    let with_gc_ctx = |f: &mut dyn FnMut() -> Result<RegBatchOutcome>| -> Result<RegBatchOutcome> {
+        if let Some(ctx) = thread.gc_context() {
+            ctx.with(f)
+        } else {
+            f()
+        }
+    };
+    if let Some(ctx) = thread.gc_context() {
+        ctx.with(|| GcObject::try_new_instance(gc, &box_a))?;
+    }
+
+    // With only bci=5 linked:
+    // - without `execution-profile`, site0 (jvm_idx=3, bci=5) constructs BoxA and site1
+    //   (jvm_idx=5, bci=11) must NOT collide with key 5 and must exit Async at bci=11;
+    // - with `execution-profile`, `try_exec_indy_construct_fast` intentionally falls back to
+    //   async constructor execution so profiling records the constructor, exiting at bci=5.
+    {
+        let mut stack = thread.stack_for_test().write();
+        let frame = stack.take_frame(thread.weak_self(), &host, &ctors_method);
+        let mut state = stack.take_state();
+        state
+            .locals
+            .reset([Value::Int(42)], ctors_method.max_locals());
+        let _ = state.unpin_for_sync(gc);
+        state.stack.reset(ctors_method.max_stack());
+        stack.push_materialized_reg_frame(frame, state, 0, true);
+        let mut budget = thread.instruction_budget();
+        let outcome = with_gc_ctx(&mut || {
+            execute_reg_batch::<false>(&thread, &vm, &mut stack, &mut budget, false)
+        })?;
+        assert!(
+            matches!(outcome, RegBatchOutcome::Exit(BatchExit::Async(_))),
+            "unlinked ctor site1 at jvm_idx=5/bci=11 must miss cache instead of colliding with bci=5"
+        );
+        let top_pc = stack.entries.last().map(|e| e.frame.program_counter());
+        let expected_pc = if cfg!(feature = "execution-profile") {
+            Some(5)
+        } else {
+            Some(11)
+        };
+        assert_eq!(top_pc, expected_pc);
+        stack.entries.clear();
+        stack.used_slots = 0;
+    }
+
+    // Now link bci=11 with BoxB; executing must return an instance of BoxB with x == 42
+    // (or fall back at bci=5 when `execution-profile` disables trivial constructor elision).
+    let _ = vm
+        .call_site_cache()
+        .resolve_site_with_cache(
+            &thread,
+            CallSiteKey::new(Arc::clone(&host), Arc::clone(&ctors_method), 11),
+            || async {
+                Ok(ResolvedCallSite::DirectConstructor {
+                    call_site: Value::Object(None),
+                    plan: Arc::clone(&plan_b),
+                })
+            },
+        )
+        .await?;
+    assert_eq!(
+        vm.call_site_cache()
+            .get_direct_constructor_sync(&host, &ctors_method, site1.bci as usize)
+            .map(|p| p.target_class.name().to_owned()),
+        Some("IndyBciCollisionBoxB".to_owned())
+    );
+    #[cfg(not(feature = "execution-profile"))]
+    {
+        let mut stack = thread.stack_for_test().write();
+        let frame = stack.take_frame(thread.weak_self(), &host, &ctors_method);
+        let mut state = stack.take_state();
+        state
+            .locals
+            .reset([Value::Int(42)], ctors_method.max_locals());
+        let _ = state.unpin_for_sync(gc);
+        state.stack.reset(ctors_method.max_stack());
+        stack.push_materialized_reg_frame(frame, state, 0, true);
+        let mut budget = thread.instruction_budget();
+        let outcome = with_gc_ctx(&mut || {
+            execute_reg_batch::<false>(&thread, &vm, &mut stack, &mut budget, false)
+        })?;
+        let RegBatchOutcome::RootReturn(Some(FrameValue::Object(href))) = outcome else {
+            panic!("expected BoxB object return from reg_vm IndyConstructFast");
+        };
+        let val = FrameValue::Object(href).into_value(Some(gc), None);
+        let obj = val.as_object_ref()?;
+        assert_eq!(obj.class().name(), "IndyBciCollisionBoxB");
+        assert_eq!(obj.value("x")?.as_i32()?, 42);
+        stack.entries.clear();
+        stack.used_slots = 0;
     }
 
     Ok(())

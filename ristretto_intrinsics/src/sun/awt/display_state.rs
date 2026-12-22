@@ -288,7 +288,7 @@ impl AwtDisplayState {
         {
             return false;
         }
-        vm.display_backend().is_some_and(|b| b.is_headful())
+        vm.has_headful_display()
     }
 
     /// Returns the attached [`DisplayBackend`], if headful.

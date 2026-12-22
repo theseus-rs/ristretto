@@ -266,7 +266,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             declaring_class.clone(),
                             method.clone(),
                             invoke_kind,
-                            method.descriptor().to_owned(),
+                            method.descriptor(),
                             intrinsic,
                         ))
                     } else {
@@ -282,7 +282,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     let (parameters, ret_tag, recv_tid) = if let Some(pre) = pre_rooted {
                         pre
                     } else {
-                        let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
+                        let desc = JavaStr::cow_from_str(resolved.method_descriptor());
                         if let Some(parsed) = decode_raw_args_and_ret_tag(
                             &gc,
                             desc.as_bytes(),
@@ -552,7 +552,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         && !thread.has_mounted_continuation()
                         && intrinsic.is_none()
                         && !resolved.is_polymorphic
-                        && resolved.call_site_type.is_none()
+                        && !resolved.has_call_site_type()
                         && !target_method.is_native();
 
                     // Reuse an already-compiled fast callee immediately without re-entering the
@@ -587,6 +587,11 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         && target_class.name() == "java/lang/invoke/MethodHandle";
                     let is_poly_varhandle = resolved.is_polymorphic
                         && target_class.name() == "java/lang/invoke/VarHandle";
+                    let call_site = resolved.call_site_info();
+                    let call_site_mt = match &call_site {
+                        Some(crate::frame::PolymorphicSite::MethodType(v)) => Some(v),
+                        _ => None,
+                    };
                     if (is_poly_mh || is_poly_varhandle)
                         && let Some(mh_dispatch_tbl) = mh_dispatch_snapshot
                         && !vm.is_debug_active()
@@ -601,8 +606,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 compiler,
                                 &caller_class,
                                 target_method.name(),
-                                &resolved.method_descriptor,
-                                resolved.call_site_type_value().as_ref(),
+                                resolved.method_descriptor(),
+                                call_site_mt,
                                 &parameters,
                                 &mh_dispatch_tbl,
                             )
@@ -614,8 +619,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 compiler,
                                 &caller_class,
                                 target_method.name(),
-                                &resolved.method_descriptor,
-                                resolved.call_site_type_value().as_ref(),
+                                resolved.method_descriptor(),
+                                call_site.as_ref(),
                                 &parameters,
                                 &mh_dispatch_tbl,
                             )
@@ -629,7 +634,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 target_class,
                                 target_method,
                                 parameters,
-                                call_site_type: resolved.call_site_type_value(),
+                                call_site,
                             });
                         }
                     }
@@ -666,14 +671,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             devirtualizable,
                         });
                     }
-                    let call_site_type = resolved.call_site_type_value();
                     let result = thread
-                        .execute_from_fast_jit(
-                            &target_class,
-                            &target_method,
-                            parameters,
-                            call_site_type.as_ref(),
-                        )
+                        .execute_from_fast_jit(&target_class, &target_method, parameters, call_site)
                         .await?;
                     if target_class.name().starts_with("jdk/incubator/vector/")
                         || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
@@ -726,7 +725,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             target_class,
                             target_method,
                             parameters,
-                            call_site_type,
+                            call_site,
                             ..
                         } => {
                             thread_fin
@@ -734,7 +733,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                     &target_class,
                                     &target_method,
                                     parameters,
-                                    call_site_type.as_ref(),
+                                    call_site,
                                 )
                                 .await
                         }
@@ -1058,7 +1057,7 @@ enum InvokeSlowOutcome {
         target_class: Arc<Class>,
         target_method: Arc<Method>,
         parameters: Vec<Value>,
-        call_site_type: Option<Value>,
+        call_site: Option<crate::frame::PolymorphicSite>,
     },
     Executed {
         result: Option<Value>,
@@ -1251,7 +1250,7 @@ async fn try_resolve_poly_varhandle_fast(
     caller_class: &Arc<Class>,
     method_name: &str,
     call_site_desc: &str,
-    call_site_type: Option<&Value>,
+    call_site: Option<&crate::frame::PolymorphicSite>,
     parameters: &[Value],
     mh_dispatch_tbl: &MhDispatchTable,
 ) -> crate::Result<Option<ResolvedPolyMhFast>> {
@@ -1351,115 +1350,72 @@ async fn try_resolve_poly_varhandle_fast(
         return Ok(None);
     }
 
-    // Verify call-site compatibility: exact interned `MethodType` pointer match, or safe
-    // non-exact widening-upcast / void-discard match needing zero runtime casts or boxing.
-    if let Some(cs_mt_val) = call_site_type {
-        let (Value::Object(Some(cs_mt_gc)), Value::Object(Some(target_mt_gc))) =
-            (cs_mt_val, &target_mt)
+    // Verify call-site compatibility against `CallSiteSignature`: exact type match, or safe
+    // non-exact widening-upcast / void-discard match needing zero runtime casts or boxing. Fail
+    // closed if call-site metadata is absent so incompatible invocations fall back cleanly.
+    let Some(crate::frame::PolymorphicSite::Signature(sig)) = call_site else {
+        return Ok(None);
+    };
+    let (tgt_ptypes, tgt_rtype) = {
+        let Ok(obj) = target_mt.as_object_ref() else {
+            return Ok(None);
+        };
+        let Ok(pt) = obj.value("ptypes") else {
+            return Ok(None);
+        };
+        let Ok(rt) = obj.value("rtype") else {
+            return Ok(None);
+        };
+        let Ok(arr) = pt.as_reference() else {
+            return Ok(None);
+        };
+        let Ok((_, vec)) = arr.as_class_vec_ref() else {
+            return Ok(None);
+        };
+        (vec, rt)
+    };
+    if sig.parameter_types.len() != tgt_ptypes.len() {
+        return Ok(None);
+    }
+    for (src_cls, dst_m) in sig.parameter_types.iter().zip(tgt_ptypes.iter()) {
+        let Ok(dst_cls) =
+            ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, dst_m).await
         else {
             return Ok(None);
         };
-        if cs_mt_gc.header_ptr() != target_mt_gc.header_ptr() {
-            if exact_behavior {
-                return Ok(None);
-            }
-            let (cs_ptypes, cs_rtype) = {
-                let Ok(obj) = cs_mt_val.as_object_ref() else {
-                    return Ok(None);
-                };
-                let Ok(pt) = obj.value("ptypes") else {
-                    return Ok(None);
-                };
-                let Ok(rt) = obj.value("rtype") else {
-                    return Ok(None);
-                };
-                let Ok(arr) = pt.as_reference() else {
-                    return Ok(None);
-                };
-                let Ok((_, vec)) = arr.as_class_vec_ref() else {
-                    return Ok(None);
-                };
-                (vec, rt)
-            };
-            let (tgt_ptypes, tgt_rtype) = {
-                let Ok(obj) = target_mt.as_object_ref() else {
-                    return Ok(None);
-                };
-                let Ok(pt) = obj.value("ptypes") else {
-                    return Ok(None);
-                };
-                let Ok(rt) = obj.value("rtype") else {
-                    return Ok(None);
-                };
-                let Ok(arr) = pt.as_reference() else {
-                    return Ok(None);
-                };
-                let Ok((_, vec)) = arr.as_class_vec_ref() else {
-                    return Ok(None);
-                };
-                (vec, rt)
-            };
-            if cs_ptypes.len() != tgt_ptypes.len() {
-                return Ok(None);
-            }
-            for (src_m, dst_m) in cs_ptypes.iter().zip(tgt_ptypes.iter()) {
-                let (Value::Object(Some(s)), Value::Object(Some(d))) = (src_m, dst_m) else {
-                    return Ok(None);
-                };
-                if s.header_ptr() == d.header_ptr() {
-                    continue;
-                }
-                let Ok(src_cls) =
-                    ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, src_m)
-                        .await
-                else {
-                    return Ok(None);
-                };
-                let Ok(dst_cls) =
-                    ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, dst_m)
-                        .await
-                else {
-                    return Ok(None);
-                };
-                if src_cls.is_primitive()
-                    || dst_cls.is_primitive()
-                    || !dst_cls.is_assignable_from(&**thread, &src_cls).await?
-                {
-                    return Ok(None);
-                }
-            }
-            let (Value::Object(Some(cs_r)), Value::Object(Some(tgt_r))) = (&cs_rtype, &tgt_rtype)
-            else {
-                return Ok(None);
-            };
-            if cs_r.header_ptr() != tgt_r.header_ptr() {
-                let Ok(cs_ret_cls) = ristretto_intrinsics::java::lang::class::get_class_no_init(
-                    &**thread, &cs_rtype,
-                )
-                .await
-                else {
-                    return Ok(None);
-                };
-                if cs_ret_cls.name() != "void" {
-                    let Ok(tgt_ret_cls) =
-                        ristretto_intrinsics::java::lang::class::get_class_no_init(
-                            &**thread, &tgt_rtype,
-                        )
-                        .await
-                    else {
-                        return Ok(None);
-                    };
-                    if cs_ret_cls.is_primitive()
-                        || tgt_ret_cls.is_primitive()
-                        || !cs_ret_cls
-                            .is_assignable_from(&**thread, &tgt_ret_cls)
-                            .await?
-                    {
-                        return Ok(None);
-                    }
-                }
-            }
+        let same_param = Arc::ptr_eq(src_cls, &dst_cls)
+            || (src_cls.is_primitive()
+                && dst_cls.is_primitive()
+                && src_cls.name() == dst_cls.name());
+        if !same_param
+            && (exact_behavior
+                || src_cls.is_primitive()
+                || dst_cls.is_primitive()
+                || !dst_cls.is_assignable_from(&**thread, src_cls).await?)
+        {
+            return Ok(None);
         }
+    }
+    let Ok(tgt_ret_cls) =
+        ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, &tgt_rtype).await
+    else {
+        return Ok(None);
+    };
+    let same_ret = Arc::ptr_eq(&sig.return_type, &tgt_ret_cls)
+        || (sig.return_type.is_primitive()
+            && tgt_ret_cls.is_primitive()
+            && sig.return_type.name() == tgt_ret_cls.name());
+    if !same_ret
+        && (exact_behavior
+            || (sig.return_type.name() != "void"
+                && (sig.return_type.is_primitive()
+                    || tgt_ret_cls.is_primitive()
+                    || !sig
+                        .return_type
+                        .is_assignable_from(&**thread, &tgt_ret_cls)
+                        .await?)))
+    {
+        return Ok(None);
     }
 
     // Resolve the static JDK accessor method from `VarForm.memberName_table[mode_ordinal]`.

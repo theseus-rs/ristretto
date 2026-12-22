@@ -19,8 +19,6 @@ use crate::keycodes;
 use crate::virtual_backend::{VirtualDisplayBackend, monotonic_millis};
 use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex, RwLock};
-#[cfg(target_os = "macos")]
-use ristretto_types::Error;
 use ristretto_types::{
     AudioBridge, ClipboardData, CursorKind, DesktopAction, DisplayBackend, DisplayEvent,
     FileDialogMode, FileDialogRequest, JsBridge, Modifiers, MouseButton, Rect, Result, ScreenInfo,
@@ -168,7 +166,7 @@ impl CommandHub {
         }
     }
 
-    fn send(&self, cmd: NativeCommand) {
+    fn send(self: &Arc<Self>, cmd: NativeCommand) {
         if matches!(cmd, NativeCommand::Flush { .. }) {
             // Coalesce burst flush notifications into a single in-flight redraw request so
             // hundreds of primitive draw calls never flood the winit event loop.
@@ -289,7 +287,7 @@ impl NativeDisplayBackend {
     pub fn new_background() -> Result<Arc<Self>> {
         #[cfg(target_os = "macos")]
         {
-            Err(Error::InternalError(
+            Err(ristretto_types::Error::InternalError(
                 "macOS requires running the GUI event loop on the main thread via run_with_native_gui"
                     .to_string(),
             ))
@@ -424,6 +422,10 @@ where
 impl DisplayBackend for NativeDisplayBackend {
     fn is_headful(&self) -> bool {
         self.headful
+    }
+
+    fn needs_shutdown(&self) -> bool {
+        self.hub.gui_requested.load(Ordering::Acquire)
     }
 
     fn screens(&self) -> Vec<ScreenInfo> {
@@ -1770,5 +1772,35 @@ fn map_cursor(cursor: CursorKind) -> CursorIcon {
         CursorKind::EResize => CursorIcon::EResize,
         CursorKind::Hand => CursorIcon::Pointer,
         CursorKind::Move => CursorIcon::Move,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_native_display_backend_needs_shutdown_tracks_gui_activation() {
+        let (backend, _handle) = NativeDisplayBackend::new();
+        assert!(!backend.needs_shutdown());
+
+        // Creating an invisible window does not activate the native event loop.
+        backend.hub.send(NativeCommand::CreateWindow {
+            id: WindowId(1),
+            config: WindowConfig {
+                visible: false,
+                ..WindowConfig::default()
+            },
+        });
+        assert!(!backend.needs_shutdown());
+
+        // Showing a window activates the native event loop and requires graceful shutdown.
+        backend.hub.send(NativeCommand::SetVisible {
+            id: WindowId(1),
+            visible: true,
+        });
+        assert!(backend.needs_shutdown());
+
+        backend.shutdown();
     }
 }

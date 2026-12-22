@@ -350,7 +350,7 @@ pub(super) fn can_inline_target_method(
     if method.is_native()
         || method.is_abstract()
         || declaring.is_jfr_event_hierarchy()
-        || (!declaring.is_verified()
+        || (!declaring.is_verified_ok()
             && Thread::should_verify_class_with_mode(ctx.verify_mode, declaring))
         || is_stack_sensitive_method(declaring, method)
         || is_daemon_blocking_method(declaring, method)
@@ -392,7 +392,7 @@ pub(super) fn can_inline_mh_thunk_target(
     if method.is_native()
         || method.is_abstract()
         || declaring.is_jfr_event_hierarchy()
-        || (!declaring.is_verified()
+        || (!declaring.is_verified_ok()
             && Thread::should_verify_class_with_mode(ctx.verify_mode, declaring))
         || is_stack_sensitive_method(declaring, method)
         || is_daemon_blocking_method(declaring, method)
@@ -1919,12 +1919,16 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
     root_compile_id: u64,
     mega_mode: MegaReoptMode,
 ) -> VmInlineProvider<'a> {
-    const PRELOAD_MAX_DEPTH: usize = 12;
     let is_tier2 = old_fn.is_some();
     let root_has_loop = root_method
         .code()
         .iter()
         .any(|ins| ins.branch_offsets().any(|off| off <= 0));
+    let preload_max_depth: usize = if is_tier2 || root_has_loop || cfg!(target_family = "wasm") {
+        12
+    } else {
+        8
+    };
     let preload_max_methods: usize = if root_has_loop {
         if cfg!(target_family = "wasm") {
             4096
@@ -1959,7 +1963,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
             methods_by_ptr
                 .entry(Arc::as_ptr(&cur_method) as usize)
                 .or_insert_with(|| cur_method.clone());
-            if depth > PRELOAD_MAX_DEPTH {
+            if depth > preload_max_depth {
                 continue;
             }
             let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
@@ -2071,7 +2075,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                             &cur_method,
                             bci,
                             depth,
-                            PRELOAD_MAX_DEPTH,
+                            preload_max_depth,
                             preload_max_methods,
                             &mut by_ptr,
                             &mut by_name,
@@ -2139,7 +2143,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                             mega_mode != MegaReoptMode::Reprofile,
                             root_has_loop,
                             depth,
-                            PRELOAD_MAX_DEPTH,
+                            preload_max_depth,
                             preload_max_methods,
                             bci,
                             invoke_cp,
@@ -2159,7 +2163,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                         );
                     }
                     if !is_interface
-                        && depth < PRELOAD_MAX_DEPTH
+                        && depth < preload_max_depth
                         && visited_methods.len() < preload_max_methods
                         && compatible_inline_loader(&cur_owner.class, &resolved.declaring_class)
                         && visited_methods.insert(cache_key(&resolved.method))
@@ -2267,7 +2271,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
         ctx,
         allow_inlining: !ctx.can_redefine_classes,
         is_tier2,
-        wide_inline_budget: !cfg!(target_family = "wasm") || is_tier2,
+        wide_inline_budget: is_tier2,
         is_mega_specialized: used_mega_profile,
         mega_profile_threshold,
         root_class: root_owner.class.clone(),

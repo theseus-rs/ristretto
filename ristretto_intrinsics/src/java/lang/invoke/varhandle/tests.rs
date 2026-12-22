@@ -671,7 +671,7 @@ async fn test_byte_array_view_exact_and_adapted_call_site() -> Result<()> {
 
     // Exact VarHandle rejects mismatched call-site type
     let mut exact_params = Parameters::new(vec![exact_vh, bytes.clone(), Value::Int(3)]);
-    exact_params.call_site_type = Some(adapted_site.clone());
+    exact_params.set_call_site_type(adapted_site.clone());
     let exact_err = get(thread.clone(), exact_params).await;
     assert!(matches!(
         exact_err,
@@ -682,7 +682,7 @@ async fn test_byte_array_view_exact_and_adapted_call_site() -> Result<()> {
 
     // Non-exact VarHandle adapts (Object, int)long to (byte[], int)long and reads via fast path
     let mut adapted_params = Parameters::new(vec![vh, bytes, Value::Int(3)]);
-    adapted_params.call_site_type = Some(adapted_site);
+    adapted_params.set_call_site_type(adapted_site);
     let adapted_value = get(thread, adapted_params).await?;
     assert_eq!(Some(Value::Long(sample)), adapted_value);
     Ok(())

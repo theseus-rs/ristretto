@@ -134,22 +134,88 @@ impl VM {
             .await
     }
 
+    /// Returns `true` when this VM's bootstrap classpath, module graph, and agent configuration
+    /// are standard and eligible for RCDS archive dumping.
+    #[must_use]
+    pub fn is_standard_cds_dumpable(&self) -> bool {
+        self.module_system.is_standard_system_only()
+            && self
+                .configuration
+                .bootstrap_class_path()
+                .iter()
+                .next()
+                .is_none()
+            && self.configuration.patch_modules().is_empty()
+            && self.configuration.java_agents().is_empty()
+            && self.configuration.native_agents().is_empty()
+            && self.configuration.jdwp().is_none()
+            && self.java_home.join("lib").join("modules").is_file()
+    }
+
+    /// Returns `true` if this VM booted using a validated RCDS archive.
+    #[must_use]
+    pub fn is_cds_archive_active(&self) -> bool {
+        ristretto_intrinsics::jdk::internal::misc::cds::CdsState::for_vm(self)
+            .is_ok_and(|state| state.is_using_archive())
+    }
+
+    /// Returns the default per-JDK RCDS cache file path for this VM's active JDK, if available on
+    /// this platform.
+    #[must_use]
+    pub fn default_class_data_archive_path(&self) -> Option<std::path::PathBuf> {
+        let jimage_path = self.java_home.join("lib").join("modules");
+        let fp = crate::cds::JdkFingerprint::for_jimage(&jimage_path, &self.java_version).ok()?;
+        crate::cds::default_archive_path(&self.java_home, &fp)
+    }
+
     /// Dumps a versioned, JDK-fingerprinted Class Data Sharing (CDS) archive to `archive_path`
     /// containing the pre-indexed `jimage` package-to-module table, pre-resolved boot JPMS module
-    /// graph, and raw classfile payloads for all loaded bootstrap classes.
+    /// graph, raw classfile payloads for all loaded bootstrap classes, and archived lambda proxy
+    /// classes recorded via `LambdaProxyClassArchive`.
     ///
     /// # Errors
     ///
     /// Returns an error if the active runtime has no modular `jimage` (`lib/modules`), if the
     /// archive cannot be encoded, or if writing to `archive_path` fails.
     pub async fn dump_class_data_archive(&self, archive_path: &Path) -> Result<CdsArchiveStats> {
+        self.dump_class_data_archive_with_scope(archive_path, false)
+            .await
+    }
+
+    /// Dumps a bootstrap-only RCDS archive to the default per-JDK cache path under
+    /// `~/.ristretto/cds/` (matching `HotSpot`'s default `classes.jsa`), returning `Ok(None)` when
+    /// no default cache directory is available on the target platform.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dumping or atomically installing the archive fails.
+    pub async fn dump_default_class_data_archive(&self) -> Result<Option<CdsArchiveStats>> {
+        let Some(path) = self.default_class_data_archive_path() else {
+            return Ok(None);
+        };
+        let stats = self.dump_class_data_archive_with_scope(&path, true).await?;
+        Ok(Some(stats))
+    }
+
+    async fn dump_class_data_archive_with_scope(
+        &self,
+        archive_path: &Path,
+        bootstrap_only_proxies: bool,
+    ) -> Result<CdsArchiveStats> {
+        if !self.is_standard_cds_dumpable() {
+            return Err(InternalError(
+                "CDS archive dumping requires unmodified standard bootstrap classpath and system modules".to_owned(),
+            ));
+        }
         let jimage_path = self.java_home.join("lib").join("modules");
         let fingerprint = crate::cds::JdkFingerprint::for_jimage(&jimage_path, &self.java_version)?;
         let (modules, packages) = ristretto_classloader::Image::export_cds_index(&jimage_path)?;
-        let bootstrap_loader = self.class_loader.read().await.bootstrap().await?;
+        let jimage = ristretto_classloader::Image::new(&jimage_path)?;
+        let bootstrap_loader = self.root_class_loader().bootstrap().await?;
         let loaded = bootstrap_loader.loaded_classes().await;
 
-        let mut archived_classes: Vec<(String, Vec<u8>)> = Vec::with_capacity(loaded.len());
+        let mut sequenced_classes: Vec<(u32, String, Vec<u8>, Vec<u16>)> =
+            Vec::with_capacity(loaded.len());
         for class in loaded {
             if class.is_primitive() || class.is_array() {
                 continue;
@@ -159,12 +225,30 @@ impl VM {
             if name.contains('+') || name.contains('.') {
                 continue;
             }
-            if let Ok((bytes, _)) = bootstrap_loader.read_class_bytes(name).await {
-                archived_classes.push((name.to_owned(), bytes));
+            // Always read authentic classfile bytes directly from `lib/modules` so runtime
+            // bootstrap classpath additions (`appendToBootstrapClassLoaderSearch`) can never
+            // contaminate a JDK-fingerprinted RCDS archive.
+            if let Ok(bytes) = jimage.read_jimage_class_bytes(name) {
+                let seq = class.load_sequence();
+                let seq_key = if seq == 0 { u32::MAX } else { seq };
+                let warm_methods = class.fast_code_method_indices();
+                sequenced_classes.push((seq_key, name.to_owned(), bytes, warm_methods));
             }
         }
-        archived_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        archived_classes.dedup_by(|a, b| a.0 == b.0);
+        // Order archived bootstrap classes by actual runtime load order so parallel CDS workers
+        // pre-build primordial and `initPhase1` dependencies ahead of the mutator thread.
+        sequenced_classes.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        sequenced_classes.dedup_by(|a, b| a.1 == b.1);
+        let archived_classes: Vec<(String, Vec<u8>, Vec<u16>)> = sequenced_classes
+            .into_iter()
+            .map(|(_, name, bytes, warm)| (name, bytes, warm))
+            .collect();
+
+        let lambda_proxies =
+            ristretto_intrinsics::java::lang::invoke::lambdaproxyclassarchive::LambdaProxyArchive::for_vm(
+                self,
+            )?
+            .snapshot_archived_proxies(bootstrap_only_proxies);
 
         let (encoded, stats) = crate::cds::encode_archive(
             &fingerprint,
@@ -172,6 +256,7 @@ impl VM {
             &packages,
             self.module_system.resolved_configuration(),
             &archived_classes,
+            &lambda_proxies,
         )?;
         crate::cds::write_archive_file(archive_path, &encoded)?;
         Ok(stats)
@@ -393,7 +478,7 @@ impl VM {
         // JVMS §5.7: On normal termination (last non-daemon thread exited without halt),
         // run registered shutdown hooks via java.lang.Shutdown.shutdown().
         if self.exit_code().is_none() {
-            let class_loader = self.class_loader.read().await.clone();
+            let class_loader = self.root_class_loader();
             if class_loader
                 .find_loaded(ristretto_classfile::JavaStr::try_from_str(
                     "java/lang/Shutdown",
@@ -461,7 +546,7 @@ impl VM {
             return Err(crate::Error::Exit(code));
         }
 
-        let class_loader = self.class_loader.read().await.clone();
+        let class_loader = self.root_class_loader();
         if class_loader
             .find_loaded(ristretto_classfile::JavaStr::try_from_str(
                 "java/lang/Shutdown",
@@ -517,8 +602,7 @@ impl VM {
         }
         if let Some(handles) = self.thread_handles.try_write_sync() {
             for handle in handles.values() {
-                handle.thread.interrupt();
-                handle.thread.unpark();
+                handle.thread.wake_for_shutdown();
                 handle.abort();
             }
         }

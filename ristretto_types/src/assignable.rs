@@ -229,4 +229,58 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_assignable_primitives() -> Result<()> {
+        let vm = test_utils::MockVm::new(JAVA_17);
+        let thread = test_utils::MockThread::new(vm);
+
+        let object = thread.class("java/lang/Object").await?;
+        let int_cls = test_utils::class("int", &[])?;
+        let other_int_cls = test_utils::class("int", &[])?;
+        let long_cls = test_utils::class("long", &[])?;
+        let boolean_cls = test_utils::class("boolean", &[])?;
+        let void_cls = test_utils::class("void", &[])?;
+        let int_array = test_utils::class("[I", &[])?;
+
+        // Primitive types have no supertype and are assignable only to themselves (JLS §5.1.2).
+        assert_eq!(is_assignable_from_sync(&object, &int_cls)?, Some(false));
+        assert!(!object.is_assignable_from(&*thread, &int_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&object, &void_cls)?, Some(false));
+        assert!(!object.is_assignable_from(&*thread, &void_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&object, &boolean_cls)?, Some(false));
+        assert!(!object.is_assignable_from(&*thread, &boolean_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &object)?, Some(false));
+        assert!(!int_cls.is_assignable_from(&*thread, &object).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &int_cls)?, Some(true));
+        assert!(int_cls.is_assignable_from(&*thread, &int_cls).await?);
+
+        assert_eq!(
+            is_assignable_from_sync(&int_cls, &other_int_cls)?,
+            Some(true)
+        );
+        assert!(int_cls.is_assignable_from(&*thread, &other_int_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&void_cls, &void_cls)?, Some(true));
+        assert!(void_cls.is_assignable_from(&*thread, &void_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &long_cls)?, Some(false));
+        assert!(!int_cls.is_assignable_from(&*thread, &long_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &int_array)?, Some(false));
+        assert!(!int_cls.is_assignable_from(&*thread, &int_array).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_array, &int_cls)?, Some(false));
+        assert!(!int_array.is_assignable_from(&*thread, &int_cls).await?);
+
+        // Primitive arrays are reference types and subtypes of java/lang/Object.
+        assert_eq!(is_assignable_from_sync(&object, &int_array)?, Some(true));
+        assert!(object.is_assignable_from(&*thread, &int_array).await?);
+
+        Ok(())
+    }
 }

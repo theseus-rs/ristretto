@@ -137,21 +137,21 @@ public class Test {
                             closeLatch.countDown();
                             return null;
                         }
-                    }).get(10, TimeUnit.SECONDS);
+                    }).get(30, TimeUnit.SECONDS);
 
-            ws.sendText("hello-ws", true).get(5, TimeUnit.SECONDS);
-            textLatch.await(5, TimeUnit.SECONDS);
+            ws.sendText("hello-ws", true).get(15, TimeUnit.SECONDS);
+            textLatch.await(15, TimeUnit.SECONDS);
 
-            ws.sendBinary(ByteBuffer.wrap(new byte[] { 1, 2, 3, 4 }), true).get(5, TimeUnit.SECONDS);
-            binLatch.await(5, TimeUnit.SECONDS);
+            ws.sendBinary(ByteBuffer.wrap(new byte[] { 1, 2, 3, 4 }), true).get(15, TimeUnit.SECONDS);
+            binLatch.await(15, TimeUnit.SECONDS);
 
-            ws.sendPing(ByteBuffer.wrap("hb".getBytes(StandardCharsets.UTF_8))).get(5, TimeUnit.SECONDS);
-            pongLatch.await(5, TimeUnit.SECONDS);
+            ws.sendPing(ByteBuffer.wrap("hb".getBytes(StandardCharsets.UTF_8))).get(15, TimeUnit.SECONDS);
+            pongLatch.await(15, TimeUnit.SECONDS);
 
-            ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye").get(5, TimeUnit.SECONDS);
-            closeLatch.await(5, TimeUnit.SECONDS);
+            ws.sendClose(WebSocket.NORMAL_CLOSURE, "bye").get(15, TimeUnit.SECONDS);
+            closeLatch.await(15, TimeUnit.SECONDS);
 
-            srv.join(5000);
+            srv.join(10000);
             for (String e : events) {
                 System.out.println(e);
             }

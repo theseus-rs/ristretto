@@ -410,6 +410,34 @@ async fn test_reused_metadata_resets_pc_and_class_references() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_reset_same_method_clears_invalidated_field_and_alloc_refs() -> Result<()> {
+    let (vm, thread, mut frame) = crate::test::frame().await?;
+    let mut def = frame.class().class_file().clone();
+    let obj_idx = def.constant_pool.add_class("java/lang/Object")?;
+    let original_class = Class::from(None, def)?;
+    let original_method = original_class.try_get_method("test", "()V")?;
+    frame.reset(&original_class, &original_method);
+    let fields = vm.field_ref_cache().for_class(&original_class);
+    let allocs = vm.alloc_ref_cache().for_class(&original_class);
+    assert!(std::ptr::eq(frame.field_refs()?, fields.as_ref()));
+    assert!(std::ptr::eq(frame.alloc_refs()?, allocs.as_ref()));
+    let _ = frame.allocation_class(&thread, obj_idx).await?;
+    assert!(frame.allocation_class.get().is_some());
+
+    // Invalidate field_refs and alloc_refs while keeping method_refs valid.
+    vm.field_ref_cache().clear();
+    vm.alloc_ref_cache().clear();
+    frame.instruction_index.store(9, Ordering::Relaxed);
+    frame.reset_same_method();
+
+    assert_eq!(0, frame.program_counter());
+    assert!(frame.allocation_class.get().is_none());
+    assert!(!std::ptr::eq(frame.field_refs()?, fields.as_ref()));
+    assert!(!std::ptr::eq(frame.alloc_refs()?, allocs.as_ref()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_method_call_equality() -> Result<()> {
     let (_vm, _thread, frame) = crate::test::frame().await?;
     let call = MethodCall {

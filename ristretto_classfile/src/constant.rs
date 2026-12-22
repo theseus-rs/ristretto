@@ -383,6 +383,64 @@ impl Constant<'_> {
         };
         Ok(constant)
     }
+
+    /// Deserializes a `Constant<'static>` directly from bytes in a single pass,
+    /// avoiding a subsequent `into_owned()` allocation and copy pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tag is invalid or the bytes are malformed.
+    #[inline]
+    pub(crate) fn from_bytes_owned(bytes: &mut ByteReader<'_>) -> Result<Constant<'static>> {
+        let tag = bytes.read_u8()?;
+        let constant = match tag {
+            1 => {
+                let length = bytes.read_u16()? as usize;
+                let utf8_slice = bytes.read_bytes(length)?;
+                let java_str = JavaStr::from_mutf8(utf8_slice)?;
+                Constant::Utf8(Cow::Owned(java_str.to_java_string()))
+            }
+            3 => Constant::Integer(bytes.read_i32()?),
+            4 => Constant::Float(bytes.read_f32()?),
+            5 => Constant::Long(bytes.read_i64()?),
+            6 => Constant::Double(bytes.read_f64()?),
+            7 => Constant::Class(bytes.read_u16()?),
+            8 => Constant::String(bytes.read_u16()?),
+            9 => Constant::FieldRef {
+                class_index: bytes.read_u16()?,
+                name_and_type_index: bytes.read_u16()?,
+            },
+            10 => Constant::MethodRef {
+                class_index: bytes.read_u16()?,
+                name_and_type_index: bytes.read_u16()?,
+            },
+            11 => Constant::InterfaceMethodRef {
+                class_index: bytes.read_u16()?,
+                name_and_type_index: bytes.read_u16()?,
+            },
+            12 => Constant::NameAndType {
+                name_index: bytes.read_u16()?,
+                descriptor_index: bytes.read_u16()?,
+            },
+            15 => Constant::MethodHandle {
+                reference_kind: ReferenceKind::try_from(bytes.read_u8()?)?,
+                reference_index: bytes.read_u16()?,
+            },
+            16 => Constant::MethodType(bytes.read_u16()?),
+            17 => Constant::Dynamic {
+                bootstrap_method_attr_index: bytes.read_u16()?,
+                name_and_type_index: bytes.read_u16()?,
+            },
+            18 => Constant::InvokeDynamic {
+                bootstrap_method_attr_index: bytes.read_u16()?,
+                name_and_type_index: bytes.read_u16()?,
+            },
+            19 => Constant::Module(bytes.read_u16()?),
+            20 => Constant::Package(bytes.read_u16()?),
+            _ => return Err(InvalidConstantTag(tag)),
+        };
+        Ok(constant)
+    }
 }
 
 impl Constant<'_> {

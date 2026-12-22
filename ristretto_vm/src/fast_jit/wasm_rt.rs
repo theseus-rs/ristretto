@@ -77,10 +77,45 @@ static GC_COOP_TICK: WasmGlobal<Cell<u32>> = WasmGlobal::new(Cell::new(0));
 static DEFERRED_REOPT_POLLS: WasmGlobal<Cell<u32>> = WasmGlobal::new(Cell::new(0));
 static COMPILE_COOLDOWN_UNTIL: WasmGlobal<Cell<Option<Instant>>> = WasmGlobal::new(Cell::new(None));
 static SUPPRESS_COOP_YIELD: WasmGlobal<Cell<u32>> = WasmGlobal::new(Cell::new(0));
+static LIVE_VMS: WasmGlobal<Cell<usize>> = WasmGlobal::new(Cell::new(0));
 static STACK_POOL: WasmGlobal<RefCell<Vec<Vec<u128>>>> = WasmGlobal::new(RefCell::new(Vec::new()));
 type RewakeEntry = (Arc<RewakeFlag>, Waker);
 static REWAKE_POOL: WasmGlobal<RefCell<Vec<RewakeEntry>>> =
     WasmGlobal::new(RefCell::new(Vec::new()));
+
+/// Tracks live [`crate::VM`] instances on single-threaded `wasm32` so transient cooperative
+/// scheduler state (peer-active grace windows, unpark flags, active slice deadlines, and compile
+/// cooldowns) is cleared once the last VM drops and cannot leak into a subsequent VM or standalone
+/// interpreter execution.
+#[derive(Debug)]
+pub(crate) struct VmLifetimeGuard;
+
+impl VmLifetimeGuard {
+    pub(crate) fn enter() -> Self {
+        LIVE_VMS.with(|c| c.set(c.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for VmLifetimeGuard {
+    fn drop(&mut self) {
+        let remaining = LIVE_VMS.with(|c| {
+            let next = c.get().saturating_sub(1);
+            c.set(next);
+            next
+        });
+        if remaining == 0 {
+            SLICE_STATE.with(|c| c.set(None));
+            PEER_ACTIVE_UNTIL.with(|c| c.set(None));
+            PEER_UNPARKED.with(|c| c.set(false));
+            LAST_ACTIVE_THREAD_ID.with(|c| c.set(0));
+            RETURN_TICKS.with(|c| c.set(0));
+            NO_DEADLINE_POLLS.with(|c| c.set(0));
+            DEFERRED_REOPT_POLLS.with(|c| c.set(0));
+            COMPILE_COOLDOWN_UNTIL.with(|c| c.set(None));
+        }
+    }
+}
 
 /// RAII guard registering a sleeping/parked Java thread's timer deadline and notifier so
 /// CPU-bound JIT loops on single-threaded `wasm32` yield promptly and directly wake expired
@@ -673,5 +708,28 @@ impl Wake for RewakeFlag {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.woken.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_lifetime_guard_resets_transient_coop_state_when_last_vm_drops() {
+        let outer = VmLifetimeGuard::enter();
+        let inner = VmLifetimeGuard::enter();
+        note_peer_unparked(42);
+        assert!(has_active_peer_threads());
+        assert!(!should_yield_on_interpreter_batch());
+
+        // Dropping one VM while another remains alive preserves cooperative peer state.
+        drop(inner);
+        assert!(has_active_peer_threads());
+
+        // Dropping the last live VM clears transient peer/slice state cleanly.
+        drop(outer);
+        assert!(!has_active_peer_threads());
+        assert!(should_yield_on_interpreter_batch());
     }
 }

@@ -24,6 +24,8 @@ fn compile_fast_jit_fixture() -> Result<PathBuf> {
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source = root.join("tests/fixtures/fast_jit");
+    // Isolate per process so concurrent nextest test processes do not overwrite `.class` files
+    // in the same directory while another process is loading them.
     let output = root.join(format!(
         "../target/fast-jit-fixtures-{}",
         std::process::id()

@@ -71,6 +71,9 @@ mod test {
             attributes: vec![],
         });
         let class = ristretto_classloader::Class::from(None, definition)?;
+        let object_class = thread.class("java/lang/Object").await?;
+        class.set_parent(Some(object_class))?;
+        class.finalize_field_layout()?;
         let method = class.try_get_method("test", "()V")?;
         let frame = Frame::new(&Arc::downgrade(&thread), &class, &method);
         let stack = &mut OperandStack::with_max_size(4);

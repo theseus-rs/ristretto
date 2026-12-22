@@ -1052,11 +1052,11 @@ fn resolve_hierarchy_headers_fixed_point<U: std::borrow::Borrow<CompilationUnit>
         .map(|u| resolve_unit_hierarchy_headers(u.borrow(), files, table))
         .collect();
 
-    let mut pass0_meta: Vec<(bool, smallvec::SmallVec<[Symbol; 4]>)> =
+    let mut pass0_meta: Vec<(bool, smallvec::SmallVec<Symbol, 4>)> =
         Vec::with_capacity(pass0.len());
     for (updates, bag) in pass0 {
         let had_diags = !bag.items().is_empty();
-        let mut syms: smallvec::SmallVec<[Symbol; 4]> = smallvec::SmallVec::new();
+        let mut syms: smallvec::SmallVec<Symbol, 4> = smallvec::SmallVec::new();
         for upd in updates {
             syms.push(upd.internal_name);
             let _ = apply_header_update(table, upd);
@@ -1069,7 +1069,7 @@ fn resolve_hierarchy_headers_fixed_point<U: std::borrow::Borrow<CompilationUnit>
 
     // Identify the exact sound subset of units whose resolved headers or diagnostics could change
     // now that all classes' type parameters and supertypes are populated in `table`.
-    let mut active_units: Vec<(&CompilationUnit, smallvec::SmallVec<[Symbol; 4]>)> = units
+    let mut active_units: Vec<(&CompilationUnit, smallvec::SmallVec<Symbol, 4>)> = units
         .iter()
         .zip(pass0_meta)
         .filter_map(|(unit_ref, (had_diags, syms))| {
@@ -1227,8 +1227,8 @@ fn sym_reaches_changed(table: &SymbolTable, start: Symbol, changed: &AHashSet<Sy
     if changed.contains(&start) {
         return true;
     }
-    let mut visited: smallvec::SmallVec<[Symbol; 8]> = smallvec::SmallVec::new();
-    let mut stack: smallvec::SmallVec<[Symbol; 8]> = smallvec::SmallVec::new();
+    let mut visited: smallvec::SmallVec<Symbol, 8> = smallvec::SmallVec::new();
+    let mut stack: smallvec::SmallVec<Symbol, 8> = smallvec::SmallVec::new();
     stack.push(start);
     let mut steps = 0usize;
     while let Some(cur) = stack.pop() {
@@ -1347,7 +1347,7 @@ fn apply_header_update(table: &mut SymbolTable, upd: HeaderUpdate) -> bool {
         return false;
     };
     let cls = Arc::make_mut(arc);
-    let mut visited = smallvec::SmallVec::<[(Symbol, Symbol); 8]>::new();
+    let mut visited = smallvec::SmallVec::<(Symbol, Symbol), 8>::new();
     let changed = !type_params_exact_eq(&cls.type_params, &upd.type_params, &mut visited)
         || !opt_type_exact_eq(
             cls.super_class.as_ref(),
@@ -1366,7 +1366,7 @@ fn apply_header_update(table: &mut SymbolTable, upd: HeaderUpdate) -> bool {
 fn opt_type_exact_eq(
     a: Option<&Type>,
     b: Option<&Type>,
-    visited: &mut smallvec::SmallVec<[(Symbol, Symbol); 8]>,
+    visited: &mut smallvec::SmallVec<(Symbol, Symbol), 8>,
 ) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1378,7 +1378,7 @@ fn opt_type_exact_eq(
 fn type_slice_exact_eq(
     a: &[Type],
     b: &[Type],
-    visited: &mut smallvec::SmallVec<[(Symbol, Symbol); 8]>,
+    visited: &mut smallvec::SmallVec<(Symbol, Symbol), 8>,
 ) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| types_exact_eq(x, y, visited))
 }
@@ -1386,7 +1386,7 @@ fn type_slice_exact_eq(
 fn type_params_exact_eq(
     a: &[TypeParamSymbol],
     b: &[TypeParamSymbol],
-    visited: &mut smallvec::SmallVec<[(Symbol, Symbol); 8]>,
+    visited: &mut smallvec::SmallVec<(Symbol, Symbol), 8>,
 ) -> bool {
     a.len() == b.len()
         && a.iter()
@@ -1397,7 +1397,7 @@ fn type_params_exact_eq(
 fn types_exact_eq(
     a: &Type,
     b: &Type,
-    visited: &mut smallvec::SmallVec<[(Symbol, Symbol); 8]>,
+    visited: &mut smallvec::SmallVec<(Symbol, Symbol), 8>,
 ) -> bool {
     match (a, b) {
         (Type::Class(ca), Type::Class(cb)) => class_type_exact_eq(ca, cb, visited),
@@ -1428,7 +1428,7 @@ fn types_exact_eq(
 fn class_type_exact_eq(
     a: &ClassType,
     b: &ClassType,
-    visited: &mut smallvec::SmallVec<[(Symbol, Symbol); 8]>,
+    visited: &mut smallvec::SmallVec<(Symbol, Symbol), 8>,
 ) -> bool {
     if a.internal_name != b.internal_name || a.is_raw != b.is_raw || a.args.len() != b.args.len() {
         return false;
@@ -1821,7 +1821,7 @@ fn resolve_type_members(
 
     if let Some(mods) = decl.modifiers() {
         for meta in &mods.annotations {
-            let parts: smallvec::SmallVec<[&str; 4]> =
+            let parts: smallvec::SmallVec<&str, 4> =
                 meta.name.parts.iter().map(|p| p.name.as_str()).collect();
             let ty = resolve_type_name(&parts, &internal_name, file_id, table);
             match ty.as_deref() {
@@ -2223,7 +2223,7 @@ struct UnregisteredSelf {
     internal_name: Symbol,
     enclosing_class: Option<Symbol>,
     simple_name: Symbol,
-    supers: smallvec::SmallVec<[Symbol; 4]>,
+    supers: smallvec::SmallVec<Symbol, 4>,
     nested_classes: AHashMap<Symbol, Symbol>,
 }
 
@@ -2504,7 +2504,7 @@ fn populate_members(
                         .iter()
                         .find(|a| {
                             a.name.parts.last().is_some_and(|id| id.name == "Override") && {
-                                let segments: smallvec::SmallVec<[&str; 4]> =
+                                let segments: smallvec::SmallVec<&str, 4> =
                                     a.name.parts.iter().map(|id| id.name.as_str()).collect();
                                 resolve_type_name(&segments, owner_str, file_id, table).as_deref()
                                     == Some("java/lang/Override")
@@ -3002,7 +3002,7 @@ fn resolve_direct_bounds(
 ) {
     let mut visited = AHashSet::new();
     for param in params {
-        let mut path = smallvec::SmallVec::<[(Symbol, Symbol); 4]>::new();
+        let mut path = smallvec::SmallVec::<(Symbol, Symbol), 4>::new();
         let mut name = param.name;
         while let Some(Type::TypeVar(tv)) = variables.get(&name)
             && let Type::TypeVar(parent) = tv.upper_bound.as_ref()
@@ -3067,7 +3067,7 @@ fn has_resolved_annotation(
 ) -> bool {
     annotations.iter().any(|a| {
         a.name.parts.last().is_some_and(|p| p.name == simple) && {
-            let segments: smallvec::SmallVec<[&str; 4]> =
+            let segments: smallvec::SmallVec<&str, 4> =
                 a.name.parts.iter().map(|id| id.name.as_str()).collect();
             resolve_type_name(&segments, owner_str, file_id, table).as_deref()
                 == Some(target_internal)
@@ -3337,7 +3337,7 @@ fn resolve_type_ref_full(
             if segments.is_empty() || segments.iter().any(|s| s.name.name == "<error>") {
                 return Type::Error;
             }
-            let names: smallvec::SmallVec<[&str; 4]> =
+            let names: smallvec::SmallVec<&str, 4> =
                 segments.iter().map(|s| s.name.name.as_str()).collect();
             let raw_access_from: &str = access_nest
                 .or_else(|| {
@@ -3701,7 +3701,7 @@ fn resolve_type_ref_full(
                         .rev()
                         .any(|cls| cls.internal_name == internal_sym && cls.is_inner_class()))
             {
-                let prefix_names: smallvec::SmallVec<[&str; 4]> =
+                let prefix_names: smallvec::SmallVec<&str, 4> =
                     prefix.iter().map(|s| s.name.name.as_str()).collect();
                 let prefix_sym = if prefix.len() == 1
                     && let Some(first) = prefix.first()
@@ -4407,7 +4407,7 @@ pub(crate) fn validate_class_type_args(
     let mut theta: AHashMap<Symbol, Type> = owner.map_or_else(AHashMap::new, |o| {
         crate::types::hierarchy::build_type_param_subst(table, o)
     });
-    let mut wildcard_params = smallvec::SmallVec::<[Symbol; 2]>::new();
+    let mut wildcard_params = smallvec::SmallVec::<Symbol, 2>::new();
     for (tp, arg) in cls.type_params.iter().zip(resolved_args.iter()) {
         if arg.contains_error() {
             return;
@@ -5205,7 +5205,7 @@ fn resolve_nested_type(table: &SymbolTable, owner: &str, simple_name: &str) -> T
         return TypeNameResolution::NotFound;
     }
 
-    let mut queue: smallvec::SmallVec<[Symbol; 8]> = smallvec::SmallVec::new();
+    let mut queue: smallvec::SmallVec<Symbol, 8> = smallvec::SmallVec::new();
     let owner_sym = if let Some(cls) = owner_cls {
         if !cls.is_source && cls.nested_classes.is_empty() {
             let direct = format!("{owner}${simple_name}");
@@ -5232,7 +5232,7 @@ fn resolve_nested_type(table: &SymbolTable, owner: &str, simple_name: &str) -> T
     }
 
     let mut found = None;
-    let mut visited_inline: smallvec::SmallVec<[Symbol; 8]> = smallvec::SmallVec::new();
+    let mut visited_inline: smallvec::SmallVec<Symbol, 8> = smallvec::SmallVec::new();
     let mut visited_overflow: Option<AHashSet<Symbol>> = None;
     if let Some(osym) = owner_sym {
         visited_inline.push(osym);
@@ -5453,7 +5453,7 @@ impl ConstantScopes {
     // constant variables, even when the matched value happens to be constant.
     fn shadow_condition(&mut self, arena: &AstArena, expr: ExprId, matched: bool) {
         use crate::ast::{BinaryOp, InstanceOfCheck, UnaryOp};
-        let mut work: smallvec::SmallVec<[_; 4]> = smallvec::smallvec![(expr, matched)];
+        let mut work: smallvec::SmallVec<_, 4> = smallvec::SmallVec::from([(expr, matched)]);
         while let Some((id, positive)) = work.pop() {
             match &arena.expr(id).kind {
                 ExprKind::Paren(inner) => work.push((*inner, positive)),
@@ -8022,7 +8022,7 @@ fn scan_expr_for_local_anons_inner(
         {
             // Extend the scope one operand at a time. Rescanning the entire
             // left prefix for each right operand would cost quadratic work.
-            let mut terms = smallvec::SmallVec::<[ExprId; 4]>::new();
+            let mut terms = smallvec::SmallVec::<ExprId, 4>::new();
             let mut current = expr_id;
             while let ExprKind::Binary {
                 op: next,
@@ -8692,7 +8692,7 @@ struct ConstantLookup<'a> {
     table: &'a SymbolTable,
     scopes: &'a ConstantScopes,
     local_values: &'a std::cell::RefCell<AHashMap<(crate::FileId, usize), ConstValue>>,
-    dependencies: &'a std::cell::RefCell<smallvec::SmallVec<[(Symbol, Symbol); 2]>>,
+    dependencies: &'a std::cell::RefCell<smallvec::SmallVec<(Symbol, Symbol), 2>>,
     visited_locals: std::cell::RefCell<AHashSet<usize>>,
 }
 
@@ -8896,7 +8896,7 @@ fn extract_name_segments(arena: &AstArena, expr_id: ExprId) -> Option<Vec<&str>>
 fn detect_inheritance_cycles(table: &SymbolTable, diagnostics: &mut DiagnosticBag) {
     let check_one = |cls: &Arc<ClassSymbol>| -> Option<Diagnostic> {
         let name = cls.internal_name;
-        let mut stack: smallvec::SmallVec<[(Symbol, Vec<Symbol>); 8]> = smallvec::SmallVec::new();
+        let mut stack: smallvec::SmallVec<(Symbol, Vec<Symbol>), 8> = smallvec::SmallVec::new();
         if let Some(sc) = cls.super_class.as_ref() {
             let sc_sym = sc.internal_symbol();
             if sc_sym != Symbol::OBJECT {

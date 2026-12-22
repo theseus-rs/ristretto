@@ -6,6 +6,7 @@ use super::cold::{
     fault_aioob, fault_array_load_byte, fault_array_load_prim, fault_array_load_ref,
     fault_array_store_byte, fault_array_store_prim, fault_binary_type, fault_div_by_zero,
     fault_long_shift_type, fault_npe, fault_pop_type, is_double, is_float, is_int, is_long,
+    try_exec_inline_fast_intrinsic,
 };
 use super::{FastExecCtx, InlineTargetKind, OpsExit};
 use crate::Error::{InternalError, OperandStackUnderflow};
@@ -23,6 +24,7 @@ use std::cmp::Ordering as CmpOrdering;
 pub(super) enum InvokeStep {
     #[cfg(not(feature = "execution-profile"))]
     ElidedObjectInit,
+    FastIntrinsicOk,
     Exit(OpsExit),
 }
 
@@ -1354,8 +1356,8 @@ pub(super) fn exec_conv_cmp_op(
 #[inline(always)]
 pub(super) fn exec_invoke_op(
     op: FastOp,
-    stack_slots: &[FrameValue],
-    sp: usize,
+    stack_slots: &mut [FrameValue],
+    sp: &mut usize,
     ctx: &FastExecCtx<'_>,
 ) -> InvokeStep {
     match op.op {
@@ -1390,6 +1392,21 @@ pub(super) fn exec_invoke_op(
                     arg_count,
                     has_return_type: resolution.has_return_type,
                 });
+            }
+            if let Some(outcome) = try_exec_inline_fast_intrinsic(
+                ctx,
+                resolution.intrinsic,
+                &resolution.declaring_class,
+                &resolution.method,
+                stack_slots,
+                sp,
+                arg_count,
+                resolution.has_return_type,
+            ) {
+                return match outcome {
+                    Ok(()) => InvokeStep::FastIntrinsicOk,
+                    Err(err) => InvokeStep::Exit(OpsExit::Fault(err)),
+                };
             }
             InvokeStep::Exit(build_non_inline_resolved_call(
                 resolution,
@@ -1459,6 +1476,21 @@ pub(super) fn exec_invoke_op(
                     has_return_type: resolution.has_return_type,
                 });
             }
+            if let Some(outcome) = try_exec_inline_fast_intrinsic(
+                ctx,
+                target.intrinsic,
+                &target.class,
+                &target.method,
+                stack_slots,
+                sp,
+                arg_count,
+                resolution.has_return_type,
+            ) {
+                return match outcome {
+                    Ok(()) => InvokeStep::FastIntrinsicOk,
+                    Err(err) => InvokeStep::Exit(OpsExit::Fault(err)),
+                };
+            }
             InvokeStep::Exit(build_non_inline_special_call(
                 target,
                 arg_count,
@@ -1507,6 +1539,21 @@ pub(super) fn exec_invoke_op(
                         has_return_type: resolution.has_return_type,
                     });
                 }
+                if let Some(outcome) = try_exec_inline_fast_intrinsic(
+                    ctx,
+                    resolution.intrinsic,
+                    &resolution.declaring_class,
+                    &resolution.method,
+                    stack_slots,
+                    sp,
+                    arg_count,
+                    resolution.has_return_type,
+                ) {
+                    return match outcome {
+                        Ok(()) => InvokeStep::FastIntrinsicOk,
+                        Err(err) => InvokeStep::Exit(OpsExit::Fault(err)),
+                    };
+                }
                 return InvokeStep::Exit(build_non_inline_resolved_call(
                     resolution,
                     arg_count,
@@ -1529,6 +1576,21 @@ pub(super) fn exec_invoke_op(
                     arg_count,
                     has_return_type: resolution.has_return_type,
                 });
+            }
+            if let Some(outcome) = try_exec_inline_fast_intrinsic(
+                ctx,
+                target.intrinsic,
+                &target.class,
+                &target.method,
+                stack_slots,
+                sp,
+                arg_count,
+                resolution.has_return_type,
+            ) {
+                return match outcome {
+                    Ok(()) => InvokeStep::FastIntrinsicOk,
+                    Err(err) => InvokeStep::Exit(OpsExit::Fault(err)),
+                };
             }
             InvokeStep::Exit(build_non_inline_receiver_call(
                 target,
@@ -1592,6 +1654,21 @@ pub(super) fn exec_invoke_op(
                     arg_count,
                     has_return_type: resolution.has_return_type,
                 });
+            }
+            if let Some(outcome) = try_exec_inline_fast_intrinsic(
+                ctx,
+                target.intrinsic,
+                &target.class,
+                &target.method,
+                stack_slots,
+                sp,
+                arg_count,
+                resolution.has_return_type,
+            ) {
+                return match outcome {
+                    Ok(()) => InvokeStep::FastIntrinsicOk,
+                    Err(err) => InvokeStep::Exit(OpsExit::Fault(err)),
+                };
             }
             InvokeStep::Exit(build_non_inline_receiver_call(
                 target,

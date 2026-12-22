@@ -91,10 +91,24 @@ runs passed, `0` failures).
 
 See [benchmarks/standard/PERFORMANCE.md](benchmarks/standard/PERFORMANCE.md) for the complete data
 tables across all 19 benchmarks, warmup curves, peak RSS, JIT execution telemetry, and WASI
-comparisons, and
-[benchmarks/standard/OPTIMIZATION_ROADMAP.md](benchmarks/standard/OPTIMIZATION_ROADMAP.md) for the
-pure-Rust Cranelift roadmap and multi-stage measured results toward **≥ 50% geomean of OpenJDK 25
-C2** (`≥ 35%` floor).
+comparisons.
+
+### Cold Startup & First-Iteration Latency
+
+Measured across cold JVM launches comparing Ristretto (JIT, JIT + CDS, Interp + CDS, WASI, and WASI
+AOT + CDS) against OpenJDK 25 (`C2`, `C1`, and `-Xint`) — kept separate from the steady-state
+compute geometric mean above.
+
+<p align="center">
+  <img src="benchmarks/standard/results/graphs/startup_comparison.svg" alt="Ristretto vs OpenJDK 25 cold JVM startup and first-iteration latency">
+</p>
+
+*Additional application and subsystem suites — [DaCapo 23.11 Chopin](benchmarks/dacapo/README.md),
+[Renaissance 0.16](benchmarks/renaissance/README.md), and the
+[JMH subsystem suite](benchmarks/jmh/README.md) — are measured and graphed with separate per-suite
+and per-category geometric means via
+[`benchmarks/plot_app_suites.py`](benchmarks/plot_app_suites.py) rather than pooled into the
+AWFY + SciMark 2.0 compute geomean.*
 
 ## Getting Started
 

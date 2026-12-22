@@ -197,25 +197,31 @@ pub async fn resolve_method_ref_for_class_file(
         resolved_class,
         method,
         invoke_kind,
-        method_descriptor.to_string(),
+        &method_descriptor,
         intrinsic,
     );
-    if invoke_kind == InvokeKind::Virtual
-        && resolved_ref.is_polymorphic
-        && matches!(
-            (
-                resolved_ref.declaring_class.name(),
-                resolved_ref.method.name()
-            ),
-            ("java/lang/invoke/VarHandle", _)
-                | ("java/lang/invoke/MethodHandle", "invoke" | "invokeExact")
-        )
-    {
-        let site_type = super::get_method_type(thread, caller_class, &method_descriptor).await?;
-        resolved_ref.call_site_type = Some(ristretto_classloader::ClassHeapValue::from_value(
-            caller_class.is_unloadable(),
-            site_type,
-        ));
+    if invoke_kind == InvokeKind::Virtual && resolved_ref.is_polymorphic {
+        match (
+            resolved_ref.declaring_class.name(),
+            resolved_ref.method.name(),
+        ) {
+            ("java/lang/invoke/VarHandle", _) => {
+                resolved_ref.call_site_signature = Some(
+                    super::resolve_call_site_signature(thread, caller_class, &method_descriptor)
+                        .await?,
+                );
+            }
+            ("java/lang/invoke/MethodHandle", "invoke" | "invokeExact") => {
+                let site_type =
+                    super::get_method_type(thread, caller_class, &method_descriptor).await?;
+                resolved_ref.call_site_type =
+                    Some(ristretto_classloader::ClassHeapValue::from_value(
+                        caller_class.is_unloadable(),
+                        site_type,
+                    ));
+            }
+            _ => {}
+        }
     }
     Ok(entry.store(Arc::new(resolved_ref)))
 }
@@ -409,18 +415,9 @@ fn is_class_not_found_exception(class: &Arc<Class>) -> Result<bool> {
     Ok(false)
 }
 
+#[inline]
 pub(super) fn is_magic_accessor(class: &Arc<Class>) -> bool {
-    let mut current = class.parent().ok().flatten();
-    while let Some(parent) = current {
-        if matches!(
-            parent.name(),
-            "sun/reflect/MagicAccessorImpl" | "jdk/internal/reflect/MagicAccessorImpl"
-        ) {
-            return true;
-        }
-        current = parent.parent().ok().flatten();
-    }
-    false
+    class.is_magic_accessor()
 }
 
 /// Checks class and JPMS accessibility from `caller` to `target_class` per JVMS §5.4.4.
@@ -539,6 +536,16 @@ pub(crate) fn check_jpms_access_for_class(
     caller_class: &Arc<Class>,
     target_class: &Arc<Class>,
 ) -> Result<()> {
+    let vm = thread.vm()?;
+    check_jpms_access_for_class_vm(&vm, caller_class, target_class)
+}
+
+/// Checks JPMS access from `caller_class` to `target_class` using an already-borrowed [`crate::VM`].
+pub(crate) fn check_jpms_access_for_class_vm(
+    vm: &crate::VM,
+    caller_class: &Arc<Class>,
+    target_class: &Arc<Class>,
+) -> Result<()> {
     // Generated reflective accessors bypass normal access checks
     if is_magic_accessor(caller_class) {
         return Ok(());
@@ -554,22 +561,18 @@ pub(crate) fn check_jpms_access_for_class(
         target_class
     };
 
-    // Primitive types and same class always have access
-    if target_class.is_primitive() || Arc::ptr_eq(caller_class, target_class) {
+    // Primitive types, same class, or same module (lock-free fast path for java.base) always have access.
+    if target_class.is_primitive()
+        || Arc::ptr_eq(caller_class, target_class)
+        || caller_class.same_module(target_class)
+    {
         return Ok(());
     }
 
-    // Get module names
-    let caller_module = caller_class.module_name().ok().flatten();
-    let target_module = target_class.module_name().ok().flatten();
+    // Get module names without allocating Strings.
+    let caller_module = caller_class.module_name_arc().ok().flatten();
+    let target_module = target_class.module_name_arc().ok().flatten();
 
-    // Same module always has access
-    if caller_module == target_module {
-        return Ok(());
-    }
-
-    // Get VM for version and access checking
-    let vm = thread.vm()?;
     if !should_enforce_jpms_access(vm.java_major_version()) {
         return Ok(());
     }
@@ -591,6 +594,190 @@ pub(crate) fn check_jpms_access_for_class(
     let error_msg = ModuleSystem::illegal_access_error(from, to, target_class.name(), result);
 
     Err(crate::JavaError::IllegalAccessError(error_msg).into())
+}
+
+/// Synchronously resolves an already-loaded, already-linked symbolic class reference when class
+/// and JPMS access checks succeed without needing class loading, custom Java loaders,
+/// `SecurityManager` callbacks, or error construction.
+///
+/// Returns `None` on any miss or failure so the caller falls back cleanly to async
+/// [`resolve_symbolic_class`].
+pub(crate) fn try_resolve_symbolic_class_sync(
+    vm: &crate::VM,
+    caller: &Arc<Class>,
+    name: &JavaStr,
+) -> Option<Arc<Class>> {
+    if caller.java_name() == name && caller.is_linked() {
+        return Some(caller.clone());
+    }
+    if matches!(
+        name.as_bytes(),
+        b"boolean"
+            | b"byte"
+            | b"char"
+            | b"double"
+            | b"float"
+            | b"int"
+            | b"long"
+            | b"short"
+            | b"void"
+    ) {
+        return None;
+    }
+
+    let target = match caller.class_loader().ok()? {
+        Some(loader) => match loader.loader_type() {
+            Some(
+                ristretto_classloader::ClassLoaderType::Bootstrap
+                | ristretto_classloader::ClassLoaderType::Platform,
+            ) => loader.find_loaded_or_delegated_sync(name)?.ok()?,
+            Some(ristretto_classloader::ClassLoaderType::System) => {
+                if vm.has_active_security_manager_sync() {
+                    return None;
+                }
+                loader.find_loaded_or_delegated_sync(name)?.ok()?
+            }
+            None => return None,
+        },
+        None => vm
+            .try_read_class_loader()?
+            .find_loaded_or_delegated_sync(name)?
+            .ok()?,
+    };
+
+    if !target.is_linked() {
+        return None;
+    }
+
+    // Synchronous class and JPMS access check matching `check_class_access`.
+    if !is_magic_accessor(caller) {
+        let element = if target.is_array() {
+            let Some(base) = target.array_base_class() else {
+                // Primitive array element is always accessible.
+                return Some(target);
+            };
+            if !base.is_linked() {
+                return None;
+            }
+            base
+        } else {
+            &target
+        };
+        if !element.is_primitive() && !Arc::ptr_eq(caller, element) {
+            check_jpms_access_for_class_vm(vm, caller, element).ok()?;
+            if !element
+                .class_file()
+                .access_flags
+                .contains(ClassAccessFlags::PUBLIC)
+                && !caller.same_runtime_package(element).ok()?
+            {
+                return None;
+            }
+        }
+    }
+
+    Some(target)
+}
+
+/// Synchronously resolves a constant-pool method reference when the referenced class is already
+/// loaded/linked and access checks succeed without async nestmate or `MethodType` resolution.
+///
+/// Returns `None` on any miss or failure so the caller falls back cleanly to async
+/// [`resolve_method_ref`].
+pub(crate) fn try_resolve_method_ref_sync(
+    vm: &crate::VM,
+    caller: &Arc<Class>,
+    class_file: &ristretto_classfile::ClassFile<'static>,
+    entry: &crate::method_ref_cache::MethodRefEntry,
+    method_index: u16,
+    invoke_kind: InvokeKind,
+) -> Option<Arc<ResolvedMethodRef>> {
+    if let Some(resolved) = entry.get(invoke_kind) {
+        return Some(resolved.clone());
+    }
+    let constant_pool = &class_file.constant_pool;
+    let constant = constant_pool.get(method_index)?;
+    let (class_index, name_and_type_index, is_interface_method) = match constant {
+        Constant::MethodRef {
+            class_index,
+            name_and_type_index,
+        } => (*class_index, *name_and_type_index, false),
+        Constant::InterfaceMethodRef {
+            class_index,
+            name_and_type_index,
+        } => (*class_index, *name_and_type_index, true),
+        _ => return None,
+    };
+
+    let class_name_java = constant_pool.try_get_class(class_index).ok()?;
+    let target_class = try_resolve_symbolic_class_sync(vm, caller, class_name_java)?;
+    let class_name = class_name_java.to_str_lossy();
+    validate_class_kind(&target_class, invoke_kind, is_interface_method, &class_name).ok()?;
+
+    let (name_index, descriptor_index) = constant_pool
+        .try_get_name_and_type(name_and_type_index)
+        .ok()?;
+    let method_name = constant_pool.try_get_utf8(*name_index).ok()?.to_str_lossy();
+    let method_descriptor = constant_pool
+        .try_get_utf8(*descriptor_index)
+        .ok()?
+        .to_str_lossy();
+
+    let registry = vm.method_registry();
+    let ResolvedMethod {
+        declaring_class: resolved_class,
+        method,
+    } = resolve_symbolic_method(&target_class, &method_name, &method_descriptor, registry).ok()?;
+
+    // Synchronous member access check matching `check_method_access` (private cross-class
+    // nestmates and errors fall back to async).
+    if !is_magic_accessor(caller) {
+        let flags = method.access_flags();
+        let allowed = Arc::ptr_eq(caller, &resolved_class)
+            || flags.contains(MethodAccessFlags::PUBLIC)
+            || (target_class.is_array()
+                && resolved_class.name() == "java/lang/Object"
+                && method.name() == "clone"
+                && method.descriptor() == "()Ljava/lang/Object;")
+            || (!flags.contains(MethodAccessFlags::PRIVATE)
+                && (caller.same_runtime_package(&resolved_class).ok()?
+                    || (flags.contains(MethodAccessFlags::PROTECTED)
+                        && is_subclass_or_same(caller, &resolved_class).ok()?
+                        && (method.is_static()
+                            || is_subclass_or_same(&target_class, caller).ok()?
+                            || is_subclass_or_same(caller, &target_class).ok()?))));
+        if !allowed {
+            return None;
+        }
+    }
+
+    validate_method_for_invoke(&method, &method_name, &method_descriptor, invoke_kind).ok()?;
+    enforce_method_loading_constraints(caller, &resolved_class, &method).ok()?;
+
+    let intrinsic = registry.bind(resolved_class.name(), &method).ok()?;
+    let resolved_ref = ResolvedMethodRef::new(
+        target_class,
+        resolved_class,
+        method,
+        invoke_kind,
+        &method_descriptor,
+        intrinsic,
+    );
+    if invoke_kind == InvokeKind::Virtual
+        && resolved_ref.is_polymorphic
+        && matches!(
+            (
+                resolved_ref.declaring_class.name(),
+                resolved_ref.method.name()
+            ),
+            ("java/lang/invoke/VarHandle", _)
+                | ("java/lang/invoke/MethodHandle", "invoke" | "invokeExact")
+        )
+    {
+        return None;
+    }
+
+    Some(entry.store(Arc::new(resolved_ref)))
 }
 
 /// Determines whether JPMS access enforcement applies for the given Java major version.
@@ -700,7 +887,7 @@ mod tests {
         let string = constants.add_class("java/lang/String")?;
         let list = constants.add_class("java/util/ArrayList")?;
         let sync = constants.add_method_ref(float, "floatToRawIntBits", "(F)I")?;
-        let missing = constants.add_method_ref(string, "length", "()I")?;
+        let missing = constants.add_method_ref(string, "trim", "()Ljava/lang/String;")?;
         let inherited = constants.add_method_ref(list, "getClass", "()Ljava/lang/Class;")?;
         let caller = Class::from(
             None,

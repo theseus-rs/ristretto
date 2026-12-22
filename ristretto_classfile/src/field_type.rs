@@ -348,6 +348,33 @@ impl FieldType {
         Self::parse_bytes(descriptor.as_bytes(), descriptor)
     }
 
+    /// Validates a field descriptor in MUTF-8 bytes without allocating a [`FieldType`].
+    ///
+    /// # Errors
+    /// Returns an error if the descriptor is invalid.
+    pub fn validate_descriptor(descriptor: &JavaStr) -> Result<()> {
+        let _ = Self::parse_field_descriptor_borrowed(descriptor)?;
+        Ok(())
+    }
+
+    /// Returns `true` if `self` matches the raw JVM field descriptor bytes (e.g. `b"I"`,
+    /// `b"Ljava/lang/String;"`, `b"[B"`) without allocating.
+    #[inline]
+    #[must_use]
+    pub fn matches_descriptor(&self, descriptor: &[u8]) -> bool {
+        match self {
+            Self::Base(base) => {
+                matches!(descriptor, [code] if u32::from(*code) == u32::from(base.code()))
+            }
+            Self::Object(name) => {
+                matches!(descriptor, [b'L', inner @ .., b';'] if inner == name.as_bytes())
+            }
+            Self::Array(component) => {
+                matches!(descriptor, [b'[', rest @ ..] if component.matches_descriptor(rest))
+            }
+        }
+    }
+
     /// Internal byte-level field type parser shared by `parse` and `parse_java_str`.
     fn parse_bytes(bytes: &[u8], display_desc: impl fmt::Display) -> Result<Self> {
         // Primitive fields need neither the array/object parser nor a trailing-byte check.

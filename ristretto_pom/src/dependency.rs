@@ -356,8 +356,8 @@ impl Serialize for Dependency {
             system_path: self.system_path.as_deref(),
             exclusions: self.exclusions.as_ref(),
             optional: self.optional_explicit.then(|| {
-                self.optional_expression.as_deref().map_or_else(
-                    || Cow::Borrowed(if self.optional { "true" } else { "false" }),
+                self.optional_expression.as_deref().map_or(
+                    Cow::Borrowed(if self.optional { "true" } else { "false" }),
                     Cow::Borrowed,
                 )
             }),

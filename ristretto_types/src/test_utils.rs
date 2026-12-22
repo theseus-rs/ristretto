@@ -278,6 +278,9 @@ pub(crate) struct MockVm {
     stderr: Arc<sync::Mutex<dyn Write + Send + Sync>>,
     native_memory: NativeMemory,
     resource_manager: ResourceManager,
+    display_backend_calls: AtomicUsize,
+    has_display_backend: AtomicBool,
+    has_headful_display: AtomicBool,
     metrics: crate::VmMetrics,
     file_handles: FileHandleManager,
     #[cfg(not(target_family = "wasm"))]
@@ -320,6 +323,9 @@ impl MockVm {
             stderr: Arc::new(sync::Mutex::new(Cursor::new(Vec::new()))),
             native_memory: NativeMemory::new(),
             resource_manager: ResourceManager::new(),
+            display_backend_calls: AtomicUsize::new(0),
+            has_display_backend: AtomicBool::new(false),
+            has_headful_display: AtomicBool::new(false),
             metrics: crate::VmMetrics::new(),
             file_handles: FileHandleManager::default(),
             #[cfg(not(target_family = "wasm"))]
@@ -344,6 +350,17 @@ impl MockVm {
 
     pub(crate) fn java_class_file_version_reads(&self) -> usize {
         self.java_class_file_version_reads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_display_flags(&self, has_display: bool, has_headful: bool) {
+        self.has_display_backend
+            .store(has_display, Ordering::Relaxed);
+        self.has_headful_display
+            .store(has_headful, Ordering::Relaxed);
+    }
+
+    pub(crate) fn display_backend_calls(&self) -> usize {
+        self.display_backend_calls.load(Ordering::Relaxed)
     }
 
     fn normalized_class_name(name: &str) -> String {
@@ -511,6 +528,19 @@ impl VM for MockVm {
         &self.resource_manager
     }
 
+    fn display_backend(&self) -> Option<Arc<dyn crate::DisplayBackend>> {
+        self.display_backend_calls.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn has_display_backend(&self) -> bool {
+        self.has_display_backend.load(Ordering::Relaxed)
+    }
+
+    fn has_headful_display(&self) -> bool {
+        self.has_headful_display.load(Ordering::Relaxed)
+    }
+
     fn metrics(&self) -> &crate::VmMetrics {
         &self.metrics
     }
@@ -586,6 +616,9 @@ impl MockVm {
             stderr: self.stderr.clone(),
             native_memory: NativeMemory::new(),
             resource_manager: ResourceManager::new(),
+            display_backend_calls: AtomicUsize::new(0),
+            has_display_backend: AtomicBool::new(false),
+            has_headful_display: AtomicBool::new(false),
             metrics: crate::VmMetrics::new(),
             file_handles: FileHandleManager::default(),
             #[cfg(not(target_family = "wasm"))]

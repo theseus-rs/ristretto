@@ -996,8 +996,9 @@ pub(super) fn emit_bytecode_loop(
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), next_inv, inv_ptr, 0);
-                let thresh =
-                    i64::from(crate::fast::abi::FastIcTable::T1_PROMOTE_LOOP_BACKEDGE_THRESHOLD);
+                let thresh = i64::from(
+                    crate::fast::abi::FastIcTable::T1_PROMOTE_NATIVE_LOOP_BACKEDGE_THRESHOLD,
+                );
                 let was_below = builder
                     .ins()
                     .icmp_imm_u(IntCC::UnsignedLessThan, prev_inv, thresh);

@@ -89,7 +89,7 @@ bitflags! {
         const CAN_GENERATE_RESOURCE_EXHAUSTION_HEAP_EVENTS = 1 << 39;
         /// Can generate thread exhaustion events (`can_generate_resource_exhaustion_threads_events`).
         const CAN_GENERATE_RESOURCE_EXHAUSTION_THREADS_EVENTS = 1 << 40;
-        /// Can generate early VMStart events (`can_generate_early_vmstart`).
+        /// Can generate early `VMStart` events (`can_generate_early_vmstart`).
         const CAN_GENERATE_EARLY_VMSTART = 1 << 41;
         /// Can generate early `ClassFileLoadHook` events (`can_generate_early_class_hook_events`).
         const CAN_GENERATE_EARLY_CLASS_HOOK_EVENTS = 1 << 42;

@@ -128,6 +128,35 @@ class HarnessTests(unittest.TestCase):
                 md = renderer.build_markdown(consolidated, consolidated if mode == "wasi" else None, None)
                 self.assertIn("Overall Geomean", md)
                 self.assertIn("SciMark_LU", md)
+                self.assertNotIn("## 4. Cold Startup & First-Iteration Latency", md)
+
+                startup_sample = {
+                    "os": "TestOS-arm64",
+                    "repeats": 5,
+                    "benchmarks": [
+                        {"name": "HelloWorld", "description": "Minimal cold boot"},
+                    ],
+                    "groups": {
+                        "HelloWorld": {
+                            "openjdk-c2": {"median_ms": 23.07},
+                            "ristretto-jit": {"median_ms": 29.97},
+                            "ristretto-jit-cds": {"median_ms": 21.38},
+                            "ristretto-wasi": {"median_ms": 208.17},
+                            "ristretto-wasi-aot": {"median_ms": 122.89},
+                        }
+                    },
+                }
+                md_with_startup = renderer.build_markdown(
+                    consolidated,
+                    consolidated if mode == "wasi" else None,
+                    None,
+                    startup=startup_sample,
+                )
+                self.assertIn("## 4. Cold Startup & First-Iteration Latency", md_with_startup)
+                self.assertIn("results/graphs/startup_comparison.svg", md_with_startup)
+                self.assertIn("**21.38**", md_with_startup)
+                self.assertIn("0.93×", md_with_startup)
+                self.assertIn("**excluded** from the 19-benchmark steady-state compute geometric mean", md_with_startup)
 
     def test_benchmark_catalog_complete(self) -> None:
         self.assertEqual(len(runner.BENCHMARKS), 19)

@@ -29,8 +29,6 @@ mod monitor;
 pub(crate) mod wasm_rt;
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use async_bridge::is_in_fast_jit;
-#[cfg(not(target_family = "wasm"))]
 pub(crate) use exceptions::expand_lazy_shadow_segment;
 pub(crate) use intrinsics::{SyncIntrinsicDesc, SyncTrampolineIntrinsic};
 #[cfg(target_family = "wasm")]
@@ -38,8 +36,6 @@ pub use wasm_rt::set_coop_turn_deadline;
 
 use crate::Error::InternalError;
 use crate::{Result, Thread, VM};
-#[cfg(not(target_family = "wasm"))]
-use async_bridge::NativeFastJitActiveGuard;
 #[cfg(target_family = "wasm")]
 use async_bridge::{
     PendingCoopFuture, WasmCoopResumePlan, prepare_wasm_coop_resume, resume_wasm_coop_yield,
@@ -378,7 +374,7 @@ async fn refresh_vector_type_ids(vm: &VM, gc: &GarbageCollector) {
     }
     let tids = vm.vector_type_ids();
     // Fast skip when `VectorSupport` has not been loaded yet (most non-vector programs).
-    let loader = vm.class_loader().read().await.clone();
+    let loader = vm.root_class_loader();
     let Some(vs_class) = loader
         .find_loaded(JavaStr::cow_from_str("jdk/internal/vm/vector/VectorSupport").as_ref())
         .await
@@ -777,8 +773,6 @@ pub(crate) async fn execute_fast(
                 ctx_ptr.cast(),
             )
         };
-        #[cfg(not(target_family = "wasm"))]
-        let _active_guard = NativeFastJitActiveGuard::enter();
         let is_leaf = function.ic_table().calls.is_empty() && function.ic_table().indys.is_empty();
         if is_leaf {
             with_fast_jit_leaf_stack(|| {
@@ -1061,8 +1055,6 @@ pub(crate) async fn execute_fast_osr_outcome(
             )
         };
         let locals_ptr = raw_locals.as_ptr();
-        #[cfg(not(target_family = "wasm"))]
-        let _active_guard = NativeFastJitActiveGuard::enter();
         with_fast_jit_stack(|| {
             // SAFETY: `ctx_ptr` is initialized, `rooted_refs` keep all live object locals rooted
             // across entry, and `_guard` flushes TLAB state back into `gc_ctx` on return.

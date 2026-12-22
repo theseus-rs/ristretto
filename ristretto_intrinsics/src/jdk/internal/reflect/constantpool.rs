@@ -619,6 +619,9 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let class = Class::from(None, class_file)?;
+        let object_class = thread.class("java/lang/Object").await?;
+        class.set_parent(Some(object_class))?;
+        class.finalize_field_layout()?;
         let class_loader_lock = vm.class_loader();
         let class_loader = class_loader_lock.write().await;
         class_loader.register(class.clone()).await?;

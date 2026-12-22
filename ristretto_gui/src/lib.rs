@@ -65,6 +65,28 @@ pub fn detect_headful_environment() -> bool {
     }
 }
 
+/// Returns `true` when [`default_display_backend`] can construct a headful native display backend
+/// for the current platform and environment without actually allocating it yet.
+#[must_use]
+pub fn has_default_headful_backend() -> bool {
+    #[cfg(all(
+        feature = "native",
+        not(target_family = "wasm"),
+        not(target_os = "macos")
+    ))]
+    {
+        detect_headful_environment()
+    }
+    #[cfg(not(all(
+        feature = "native",
+        not(target_family = "wasm"),
+        not(target_os = "macos")
+    )))]
+    {
+        false
+    }
+}
+
 /// Creates a default [`DisplayBackend`] suitable for the current platform and environment
 /// (returns [`HeadlessDisplayBackend`] when headless or when the `native` feature is disabled).
 #[must_use]

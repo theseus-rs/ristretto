@@ -323,6 +323,37 @@ impl<'a> ConstantPool<'a> {
         Ok(ConstantPool { constants })
     }
 
+    /// Deserialize an owned `ConstantPool<'static>` in a single pass, avoiding the second
+    /// vector allocation and entry copy of `ConstantPool::from_bytes(...).into_owned()`.
+    #[inline]
+    pub(crate) fn from_bytes_owned(bytes: &mut ByteReader<'_>) -> Result<ConstantPool<'static>> {
+        let raw_count = bytes.read_u16()?;
+        if raw_count == 0 {
+            return Err(crate::Error::IoError(
+                "Invalid constant pool count".to_string(),
+            ));
+        }
+        let target_len = raw_count as usize;
+        let mut constants = Vec::with_capacity(target_len.min(bytes.remaining() / 3 + 1));
+        constants.push(ConstantEntry::Placeholder);
+
+        while constants.len() < target_len {
+            let constant = Constant::from_bytes_owned(bytes)?;
+            let add_placeholder = matches!(constant, Constant::Long(_) | Constant::Double(_));
+            if add_placeholder && constants.len() + 1 >= target_len {
+                return Err(crate::Error::IoError(
+                    "Two-slot constant exceeds constant_pool_count".to_string(),
+                ));
+            }
+            constants.push(ConstantEntry::Constant(constant));
+            if add_placeholder {
+                constants.push(ConstantEntry::Placeholder);
+            }
+        }
+
+        Ok(ConstantPool { constants })
+    }
+
     /// Fast constant pool lookup using unchecked indexing.
     /// Only for internal use where index is known to be valid.
     #[inline]

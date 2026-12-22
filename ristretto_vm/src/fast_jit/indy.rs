@@ -10,10 +10,13 @@ use crate::JavaError::NullPointerException;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::Thread;
 use crate::VM;
+use crate::call_site_cache::ResolvedCallSite;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::instruction::check_new_target;
-use crate::instruction::{invoke_method_handle_for_indy, resolve_call_site_for_class_file};
-use ristretto_classfile::{BaseType, FieldType};
+use crate::instruction::{
+    invoke_method_handle_for_indy, resolve_call_site_for_class_file, try_extract_constant_value,
+};
+use ristretto_classfile::FieldType;
 #[cfg(all(test, not(target_family = "wasm")))]
 use ristretto_classfile::{ClassAccessFlags, JavaStr, MethodAccessFlags, ReferenceKind};
 use ristretto_classloader::{Class, GcObject, Method, Value};
@@ -159,7 +162,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     let indy_desc_str = desc.to_str_lossy().into_owned();
                     let (param_types, ret_type) = FieldType::parse_method_descriptor(desc)?;
 
-                    let call_site = resolve_call_site_for_class_file(
+                    let resolved_site = resolve_call_site_for_class_file(
                         &thread,
                         &caller_class,
                         &caller_method,
@@ -168,6 +171,70 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         cp_index,
                     )
                     .await?;
+
+                    let parameters = if let Some(pre) = pre_rooted_params {
+                        pre
+                    } else {
+                        let mut p = Vec::with_capacity(param_types.len());
+                        for (ft, raw) in param_types.iter().zip(raw_args_for_async.iter().copied())
+                        {
+                            p.push(decode_field_bits(&gc, ft, raw as i64));
+                        }
+                        p
+                    };
+
+                    let call_site = match resolved_site {
+                        ResolvedCallSite::ConstantValue { value, .. } => {
+                            return Ok::<_, crate::Error>(IndySlowOutcome::Constant {
+                                value,
+                                ret_type,
+                            });
+                        }
+                        ResolvedCallSite::DirectConstructor { call_site, plan } => {
+                            if ic_state == IndyIc::UNRESOLVED
+                                && let Some(compiler) = vm.compiler()
+                            {
+                                if !plan.target_class.is_initialized()? {
+                                    thread.initialize_class(&plan.target_class).await?;
+                                }
+                                if plan.target_class.is_initialized()? {
+                                    thread
+                                        .verify_class_if_needed(&vm, &plan.target_class)
+                                        .await?;
+                                    if let Some(ctor_fn) = compiler
+                                        .compile_fast_eager(
+                                            &vm,
+                                            &thread,
+                                            &plan.target_class,
+                                            &plan.ctor_method,
+                                        )
+                                        .await
+                                        && ctor_fn.return_kind() == FastValueKind::Void
+                                        && ctor_fn.arg_kinds().len() == param_types.len() + 1
+                                        && ctor_fn.arg_kinds().first()
+                                            == Some(&FastValueKind::Object)
+                                        && ctor_fn
+                                            .arg_kinds()
+                                            .iter()
+                                            .skip(1)
+                                            .zip(param_types.iter())
+                                            .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+                                    {
+                                        return Ok(IndySlowOutcome::ConstructFast {
+                                            target_class: Arc::clone(&plan.target_class),
+                                            ctor_method: Arc::clone(&plan.ctor_method),
+                                            type_id: plan.type_id,
+                                            alloc_size: plan.alloc_size,
+                                            ctor_fn,
+                                            parameters,
+                                        });
+                                    }
+                                }
+                            }
+                            call_site
+                        }
+                        ResolvedCallSite::JavaCallSite(call_site) => call_site,
+                    };
 
                     let is_frozen_constant_call_site = is_frozen_constant_call_site(&call_site);
 
@@ -183,17 +250,6 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                 )
                                 .await?
                         };
-
-                    let parameters = if let Some(pre) = pre_rooted_params {
-                        pre
-                    } else {
-                        let mut p = Vec::with_capacity(param_types.len());
-                        for (ft, raw) in param_types.iter().zip(raw_args_for_async.iter().copied())
-                        {
-                            p.push(decode_field_bits(&gc, ft, raw as i64));
-                        }
-                        p
-                    };
 
                     if ic_state == IndyIc::UNRESOLVED && is_frozen_constant_call_site {
                         if let Some(const_val) = try_extract_constant_value(
@@ -848,83 +904,6 @@ fn is_frozen_constant_call_site(call_site: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn try_extract_constant_value(
-    target_mh: &Value,
-    param_types: &[FieldType],
-    ret_type: Option<&FieldType>,
-) -> Option<Value> {
-    if !param_types.is_empty() {
-        return None;
-    }
-    let rt = ret_type?;
-    let mh_obj = target_mh.as_object_ref().ok()?;
-    let mh_class = mh_obj.class().name();
-    if !mh_class.starts_with("java/lang/invoke/BoundMethodHandle") {
-        return None;
-    }
-    let form = mh_obj.value("form").ok().filter(|v| !v.is_null())?;
-    let vmentry = form
-        .as_object_ref()
-        .ok()?
-        .value("vmentry")
-        .ok()
-        .filter(|v| !v.is_null())?;
-    let vmentry_name = vmentry
-        .as_object_ref()
-        .ok()?
-        .value("name")
-        .ok()?
-        .as_string()
-        .ok()?;
-
-    let (field_name, expected_kind) = match (vmentry_name.as_str(), rt) {
-        ("constant_L" | "identity_L", FieldType::Object(_) | FieldType::Array(_)) => {
-            ("argL0", FastValueKind::Object)
-        }
-        (
-            "constant_I" | "identity_I",
-            FieldType::Base(
-                BaseType::Boolean
-                | BaseType::Byte
-                | BaseType::Char
-                | BaseType::Short
-                | BaseType::Int,
-            ),
-        ) => ("argI0", FastValueKind::Int),
-        ("constant_J" | "identity_J", FieldType::Base(BaseType::Long)) => {
-            ("argJ0", FastValueKind::Long)
-        }
-        ("constant_F" | "identity_F", FieldType::Base(BaseType::Float)) => {
-            ("argF0", FastValueKind::Float)
-        }
-        ("constant_D" | "identity_D", FieldType::Base(BaseType::Double)) => {
-            ("argD0", FastValueKind::Double)
-        }
-        _ => return None,
-    };
-
-    // For `identity_*` bound carriers, confirm the species carries exactly one bound field and
-    // no extra adapters.
-    let val = mh_obj.value(field_name).ok()?;
-    match (expected_kind, &val) {
-        (FastValueKind::Int, Value::Int(v)) => {
-            let narrowed = match rt {
-                FieldType::Base(BaseType::Boolean) => v & 1,
-                FieldType::Base(BaseType::Byte) => i32::from(*v as i8),
-                FieldType::Base(BaseType::Char) => i32::from(*v as u16),
-                FieldType::Base(BaseType::Short) => i32::from(*v as i16),
-                _ => *v,
-            };
-            Some(Value::Int(narrowed))
-        }
-        (FastValueKind::Object, Value::Object(_))
-        | (FastValueKind::Long, Value::Long(_))
-        | (FastValueKind::Float, Value::Float(_))
-        | (FastValueKind::Double, Value::Double(_)) => Some(val),
-        _ => None,
-    }
-}
-
 #[cfg(all(test, not(target_family = "wasm")))]
 fn is_holder_class(class_name: &str) -> bool {
     let normalized = class_name.replace('.', "/");
@@ -1033,7 +1012,8 @@ async fn try_resolve_constructor_fast(
     else {
         return Ok(None);
     };
-    if is_holder_class(target_class.name()) || check_new_target(&target_class).is_err() {
+    if mh_compile::is_holder_class(target_class.name()) || check_new_target(&target_class).is_err()
+    {
         return Ok(None);
     }
     if !target_class.is_initialized()? {

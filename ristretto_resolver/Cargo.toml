@@ -18,7 +18,6 @@ bytes = { workspace = true }
 fancy-regex = { workspace = true }
 futures-util = { workspace = true }
 md-5 = { workspace = true }
-portable-atomic = { workspace = true }
 quick-xml = { workspace = true, features = ["serialize"] }
 ristretto_pom = { path = "../ristretto_pom", version = "0.37.0" }
 serde = { workspace = true, features = ["derive"] }
@@ -29,6 +28,7 @@ url = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 glob = { workspace = true }
+portable-atomic = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["http2", "stream"] }
 rustls = { workspace = true, features = ["ring"], optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "time"] }

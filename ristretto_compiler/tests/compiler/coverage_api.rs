@@ -22,7 +22,7 @@ use ristretto_compiler::{
     NativeFileSystem, OverlayFileSystem, ProcMode, SourceFile, SourceUnit, SourceVersion, Span,
     Symbol, TargetVersion, TextRange, VirtualFileSystem, Workspace,
 };
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -591,8 +591,8 @@ public class ConstFold {
 #[derive(Default)]
 struct MiniHierarchy {
     supers: AHashMap<Symbol, Symbol>,
-    ifaces: AHashMap<Symbol, SmallVec<[Symbol; 4]>>,
-    type_params: AHashMap<Symbol, SmallVec<[Symbol; 4]>>,
+    ifaces: AHashMap<Symbol, SmallVec<Symbol, 4>>,
+    type_params: AHashMap<Symbol, SmallVec<Symbol, 4>>,
     interfaces: ahash::AHashSet<Symbol>,
     finals: ahash::AHashSet<Symbol>,
 }
@@ -601,10 +601,10 @@ impl TypeHierarchy for MiniHierarchy {
     fn super_class_name(&self, internal_name: Symbol) -> Option<Symbol> {
         self.supers.get(&internal_name).copied()
     }
-    fn interface_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+    fn interface_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
         self.ifaces.get(&internal_name).cloned().unwrap_or_default()
     }
-    fn type_param_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+    fn type_param_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
         self.type_params
             .get(&internal_name)
             .cloned()
@@ -781,9 +781,11 @@ fn type_model_hierarchy_and_inference_coverage() {
     h.supers.insert(base, Symbol::OBJECT);
     h.supers.insert(sub, base);
     h.supers.insert(fin, Symbol::OBJECT);
-    h.ifaces.insert(base, smallvec![iface]);
-    h.type_params.insert(base, smallvec![Symbol::intern("T")]);
-    h.type_params.insert(sub, smallvec![Symbol::intern("T")]);
+    h.ifaces.insert(base, SmallVec::from([iface]));
+    h.type_params
+        .insert(base, SmallVec::from([Symbol::intern("T")]));
+    h.type_params
+        .insert(sub, SmallVec::from([Symbol::intern("T")]));
     h.interfaces.insert(iface);
     h.finals.insert(fin);
 

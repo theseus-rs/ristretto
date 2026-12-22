@@ -21,14 +21,27 @@ use ristretto_types::JavaError::{
 use ristretto_types::{Error, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 
+/// Per-VM cached immutable boxed `java/lang/Long(0)` reused for method `MemberName.vmindex`
+/// slots so `MethodHandleNatives.resolve` does not allocate a new `Long` object on every call.
+struct CachedZeroLong(Value);
+
 /// Allocates a boxed `java/lang/Long` directly in Rust without executing a Java `Long.<init>` frame.
 async fn box_long_fast<T: Thread + 'static>(thread: &T, value: i64) -> Result<Value> {
     let vm = thread.vm()?;
+    if value == 0
+        && let Some(cached) = vm.resource_manager().get::<CachedZeroLong>()
+    {
+        return Ok(cached.0.clone());
+    }
     let gc = vm.garbage_collector();
     let long_class = thread.class("java/lang/Long").await?;
     let mut obj = Object::new_in_async(gc, long_class).await?;
     obj.set_value("value", Value::Long(value))?;
-    Ok(Value::try_from_object_async(gc, obj).await?)
+    let boxed = Value::try_from_object_async(gc, obj).await?;
+    if value == 0 {
+        let _ = vm.resource_manager().insert(CachedZeroLong(boxed.clone()));
+    }
+    Ok(boxed)
 }
 
 /// Resolves synthetic methods for `...$Holder` classes.
