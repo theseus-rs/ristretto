@@ -2,7 +2,7 @@
 use crate::{Class, Error, Result};
 use ahash::AHashMap;
 use ristretto_classfile::{JavaStr, JavaString};
-use ristretto_gc::sync::Mutex;
+use ristretto_gc::sync::{Mutex, RwLock};
 use std::sync::{Arc, Weak};
 
 #[derive(Debug)]
@@ -12,12 +12,25 @@ enum Binding {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct LoaderBindings(Mutex<AHashMap<JavaString, Binding>>);
+pub(crate) struct LoaderBindings(RwLock<AHashMap<JavaString, Binding>>);
 
 impl LoaderBindings {
     pub(crate) fn record(&self, class: &Arc<Class>) -> Result<()> {
         let name = class.java_name();
-        let mut bindings = self.0.lock();
+        let constrained_group = {
+            let bindings = self.0.read();
+            match bindings.get(name) {
+                Some(Binding::Loaded(old)) if std::ptr::eq(old.as_ptr(), Arc::as_ptr(class)) => {
+                    return Ok(());
+                }
+                Some(Binding::Constrained(group)) => Some(group.clone()),
+                _ => None,
+            }
+        };
+        if let Some(group) = constrained_group {
+            return Group::bind(group, class);
+        }
+        let mut bindings = self.0.write();
         match bindings.get_mut(name) {
             Some(Binding::Constrained(group)) => Group::bind(group.clone(), class),
             Some(Binding::Loaded(old)) => {
@@ -32,7 +45,7 @@ impl LoaderBindings {
     }
 
     fn group(&self, name: &JavaStr) -> Arc<Group> {
-        let mut bindings = self.0.lock();
+        let mut bindings = self.0.write();
         let loaded = match bindings.get(name) {
             Some(Binding::Constrained(group)) => return group.clone(),
             Some(Binding::Loaded(class)) => class
@@ -48,12 +61,12 @@ impl LoaderBindings {
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.lock().is_empty()
+        self.0.read().is_empty()
     }
 
     /// Return all live resolved classes recorded as initiated by this loader.
     pub(crate) fn loaded_classes(&self) -> Vec<Arc<Class>> {
-        let bindings = self.0.lock();
+        let bindings = self.0.read();
         let mut classes = Vec::with_capacity(bindings.len());
         for binding in bindings.values() {
             match binding {
@@ -80,7 +93,7 @@ impl LoaderBindings {
 
     /// Remove dead weak bindings for unloaded classes.
     pub(crate) fn prune_unloaded(&self) {
-        let mut bindings = self.0.lock();
+        let mut bindings = self.0.write();
         bindings.retain(|_, binding| match binding {
             Binding::Loaded(weak) => weak.strong_count() > 0,
             Binding::Constrained(group) => {

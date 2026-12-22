@@ -349,6 +349,11 @@ impl Thread {
         self.instruction_yield_count.load(Ordering::Relaxed)
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn stack_for_test(&self) -> &parking_lot::RwLock<JavaStack> {
+        &self.stack
+    }
+
     pub(crate) fn instruction_budget(&self) -> InstructionBudget<'_> {
         let count = self.instruction_yield_count.load(Ordering::Relaxed);
         InstructionBudget {
@@ -1075,6 +1080,15 @@ impl Thread {
                 crate::fast_jit::wasm_rt::note_peer_unparked(self.id);
             }
         }
+    }
+
+    /// Interrupt and wake a thread during VM shutdown or task cancellation without signaling
+    /// the Wasm cooperative scheduler that a live peer thread was unparked.
+    pub(crate) fn wake_for_shutdown(&self) {
+        self.park_state.interrupted.store(true, Ordering::SeqCst);
+        self.park_state.permit.store(true, Ordering::SeqCst);
+        self.park_state.sleep_notify.notify_waiters();
+        self.park_state.notify.notify_waiters();
     }
 
     /// Print the stack trace. Used for debugging.

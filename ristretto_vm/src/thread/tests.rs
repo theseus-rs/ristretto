@@ -413,6 +413,52 @@ async fn test_interpreted_target_cache_preserves_intrinsics_and_synchronization(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_can_push_interpreted_rejects_unverified_classes() -> Result<()> {
+    for verify_mode in [VerifyMode::All, VerifyMode::Remote] {
+        let gc_configuration = ristretto_gc::ConfigurationBuilder::new().threads(1).build();
+        let garbage_collector = GarbageCollector::with_config(gc_configuration);
+        let configuration = ConfigurationBuilder::new()
+            .interpreted(true)
+            .verify_mode(verify_mode)
+            .garbage_collector(garbage_collector)
+            .build()?;
+        let vm = VM::new(configuration).await?;
+        let thread = Thread::new(&Arc::downgrade(&vm), 1);
+        let class = recursive_test_class(&thread).await?;
+        let method = class.try_get_method("recurse", "(I)I")?;
+        assert!(
+            !class.is_verified_ok(),
+            "fresh test class must start unverified"
+        );
+        assert!(Thread::should_verify_class(&vm, &class));
+
+        let call = MethodCall {
+            intrinsic: crate::frame::IntrinsicBinding::Resolved(None),
+            class: class.clone(),
+            method,
+            parameters: vec![Value::Int(0)].into(),
+            has_return_type: true,
+        };
+        let mut stack = JavaStack::new(64);
+        assert!(
+            !stack.can_push_interpreted(&vm, &call),
+            "unverified class must not bypass verification under {verify_mode:?}"
+        );
+        assert!(
+            !stack.can_push_interpreted_in(&vm, &call, true),
+            "unverified class must not bypass verification in continuations under {verify_mode:?}"
+        );
+
+        let _ = class.verify_cached_with(|| Ok(()));
+        assert!(
+            stack.can_push_interpreted(&vm, &call),
+            "verified class should be eligible for sync interpreted push under {verify_mode:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_deep_interpreted_recursion_uses_java_stack() -> Result<()> {
     let (_vm, thread) = interpreted_test_thread().await?;
@@ -1433,6 +1479,10 @@ async fn test_class_ref_table_and_frame_cache_paths() -> Result<()> {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises inline call fast paths and frame reuse end to end"
+)]
 async fn test_java_stack_inline_call_paths() -> Result<()> {
     let (vm, thread) = interpreted_test_thread().await?;
     let gc = vm.garbage_collector();
@@ -1475,12 +1525,14 @@ async fn test_java_stack_inline_call_paths() -> Result<()> {
     // Missing refs slot and unresolved inline target errors.
     assert!(
         stack
-            .push_inline_call(&thread, &vm, gc, 999, cp_idx, kind, target, 1, true)
+            .push_inline_call(&thread, &vm, gc, 999, cp_idx, kind, target, 1, true, false)
             .is_err()
     );
     assert!(
         stack
-            .push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true)
+            .push_inline_call(
+                &thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true, false
+            )
             .is_err()
     );
 
@@ -1489,7 +1541,9 @@ async fn test_java_stack_inline_call_paths() -> Result<()> {
 
     // OperandStackUnderflow when caller stack has 0 values but arg_count = 1.
     assert!(matches!(
-        stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true),
+        stack.push_inline_call(
+            &thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true, false
+        ),
         Err(crate::Error::OperandStackUnderflow)
     ));
 
@@ -1497,14 +1551,18 @@ async fn test_java_stack_inline_call_paths() -> Result<()> {
     let saved_max = stack.max_slots;
     stack.max_slots = stack.used_slots;
     assert!(matches!(
-        stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true),
+        stack.push_inline_call(
+            &thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true, false
+        ),
         Err(crate::Error::JavaError(StackOverflowError(_)))
     ));
     stack.overflow_reserve_depth = 1;
     stack.max_slots = 0;
     stack.used_slots = STACK_OVERFLOW_RESERVE_SLOTS + 1;
     assert!(matches!(
-        stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true),
+        stack.push_inline_call(
+            &thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true, false
+        ),
         Err(InternalError(_))
     ));
     stack.overflow_reserve_depth = 0;
@@ -1521,13 +1579,25 @@ async fn test_java_stack_inline_call_paths() -> Result<()> {
         .unwrap()
         .stack
         .push_frame_value(crate::local_variables::FrameValue::Int(42))?;
-    stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true)?;
+    assert!(
+        stack
+            .push_inline_call(
+                &thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, true, false
+            )?
+            .is_none()
+    );
     assert!(matches!(
         stack.complete_inline_return(gc, 0, Some(crate::local_variables::FrameValue::Int(42)))?,
         super::InlineReturnOutcome::ResumedCaller
     ));
 
-    stack.push_inline_call(&thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, false)?;
+    assert!(
+        stack
+            .push_inline_call(
+                &thread, &vm, gc, refs_slot, cp_idx, kind, target, 1, false, false
+            )?
+            .is_none()
+    );
     assert!(matches!(
         stack.complete_inline_return(gc, 0, None)?,
         super::InlineReturnOutcome::ResumedCaller

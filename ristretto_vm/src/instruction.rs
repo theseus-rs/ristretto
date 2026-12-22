@@ -55,6 +55,7 @@ mod invokeinterface;
 mod invokespecial;
 mod invokestatic;
 mod invokevirtual;
+mod lambda_fast;
 mod ldc;
 mod long;
 pub(crate) mod method_resolver;

@@ -1,30 +1,145 @@
 use crate::java::lang::class;
 use ristretto_classfile::VersionSpecification::Between;
-use ristretto_classfile::{JAVA_11, JAVA_21};
+use ristretto_classfile::{ClassAccessFlags, JAVA_11, JAVA_21};
 use ristretto_classloader::{Class, Object, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::{self, InternalError};
-use ristretto_types::Thread;
-use ristretto_types::VM;
-use ristretto_types::{Parameters, Result};
+use ristretto_types::{Assignable, JavaError, Parameters, Result, Thread, VM, method_resolution};
 use std::sync::Arc;
 
-/// Converts an object in a vector to a primitive value if it is a primitive object.
+/// Converts a boxed primitive argument in `values[index]` to `target_type` following JLS §5.1.2
+/// identity and widening primitive conversions for reflective invocation (`Method.invoke` /
+/// `Constructor.newInstance`).
 ///
 /// # Errors
 ///
-/// If the object is not a primitive or cannot be converted to a primitive.
-pub(crate) fn unbox_primitive(values: &mut [Value], index: usize) -> Result<()> {
+/// Returns `IllegalArgumentException("argument type mismatch")` if the argument is null, not a
+/// primitive wrapper, or cannot widen to `target_type`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "JLS §5.1.2 allows widening int/long to float/double with IEEE-754 rounding"
+)]
+pub(crate) fn unbox_and_widen_primitive(
+    values: &mut [Value],
+    index: usize,
+    target_type: &str,
+) -> Result<()> {
     let Some(value) = values.get_mut(index) else {
         return Err(InternalError(format!("index out of bounds: {index}")));
     };
-    let unboxed_value = {
-        let reference = value.as_reference()?;
-        let object = reference.as_object_ref()?;
-        object.value("value")?
+    if value.is_null() {
+        return Err(
+            JavaError::IllegalArgumentException("argument type mismatch".to_owned()).into(),
+        );
+    }
+    let (wrapper_name, raw_value) = {
+        let Ok(reference) = value.as_reference() else {
+            return Err(
+                JavaError::IllegalArgumentException("argument type mismatch".to_owned()).into(),
+            );
+        };
+        let Ok(object) = reference.as_object_ref() else {
+            return Err(
+                JavaError::IllegalArgumentException("argument type mismatch".to_owned()).into(),
+            );
+        };
+        let name = object.class().name().to_owned();
+        if !matches!(
+            name.as_str(),
+            "java/lang/Boolean"
+                | "java/lang/Byte"
+                | "java/lang/Character"
+                | "java/lang/Short"
+                | "java/lang/Integer"
+                | "java/lang/Long"
+                | "java/lang/Float"
+                | "java/lang/Double"
+        ) {
+            return Err(
+                JavaError::IllegalArgumentException("argument type mismatch".to_owned()).into(),
+            );
+        }
+        let val = object.value("value")?;
+        (name, val)
     };
-    *value = unboxed_value;
+
+    let converted = match (wrapper_name.as_str(), raw_value, target_type) {
+        ("java/lang/Boolean", Value::Int(v), "boolean")
+        | ("java/lang/Byte", Value::Int(v), "byte" | "short" | "int")
+        | ("java/lang/Character", Value::Int(v), "char" | "int")
+        | ("java/lang/Short", Value::Int(v), "short" | "int")
+        | ("java/lang/Integer", Value::Int(v), "int") => Value::Int(v),
+        (
+            "java/lang/Byte" | "java/lang/Character" | "java/lang/Short" | "java/lang/Integer",
+            Value::Int(v),
+            "long",
+        ) => Value::Long(i64::from(v)),
+        (
+            "java/lang/Byte" | "java/lang/Character" | "java/lang/Short" | "java/lang/Integer",
+            Value::Int(v),
+            "float",
+        ) => Value::Float(v as f32),
+        (
+            "java/lang/Byte" | "java/lang/Character" | "java/lang/Short" | "java/lang/Integer",
+            Value::Int(v),
+            "double",
+        ) => Value::Double(f64::from(v)),
+        ("java/lang/Long", Value::Long(v), "long") => Value::Long(v),
+        ("java/lang/Long", Value::Long(v), "float") => Value::Float(v as f32),
+        ("java/lang/Long", Value::Long(v), "double") => Value::Double(v as f64),
+        ("java/lang/Float", Value::Float(v), "float") => Value::Float(v),
+        ("java/lang/Float", Value::Float(v), "double") => Value::Double(f64::from(v)),
+        ("java/lang/Double", Value::Double(v), "double") => Value::Double(v),
+        _ => {
+            return Err(
+                JavaError::IllegalArgumentException("argument type mismatch".to_owned()).into(),
+            );
+        }
+    };
+    *value = converted;
     Ok(())
+}
+
+/// Validates reflective argument count and types against `parameter_types`, unboxing/widening
+/// primitives in place and returning the concatenated JVM parameter descriptor string.
+///
+/// # Errors
+/// Returns `IllegalArgumentException` on wrong argument count or incompatible argument types.
+pub(crate) async fn validate_and_encode_arguments<T: Thread + 'static>(
+    thread: &Arc<T>,
+    parameter_types: &[Value],
+    arguments: &mut [Value],
+) -> Result<String> {
+    if arguments.len() != parameter_types.len() {
+        return Err(
+            JavaError::IllegalArgumentException("wrong number of arguments".to_owned()).into(),
+        );
+    }
+    let mut descriptor = String::new();
+    for (index, parameter_type) in parameter_types.iter().enumerate() {
+        let parameter_type_class =
+            class::get_class_no_init(thread.as_ref(), parameter_type).await?;
+        let param_name = parameter_type_class.name();
+        descriptor.push_str(Class::convert_to_descriptor(param_name).as_str());
+        if parameter_type_class.is_primitive() {
+            unbox_and_widen_primitive(arguments, index, param_name)?;
+        } else if let Some(arg) = arguments.get(index)
+            && !arg.is_null()
+            && param_name != "java/lang/Object"
+        {
+            let arg_class = method_resolution::receiver_class(thread.as_ref(), arg).await?;
+            if !parameter_type_class
+                .is_assignable_from(thread.as_ref(), &arg_class)
+                .await?
+            {
+                return Err(JavaError::IllegalArgumentException(
+                    "argument type mismatch".to_owned(),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(descriptor)
 }
 
 /// Creates a new instance via reflection.
@@ -54,18 +169,27 @@ pub async fn new_instance_0<T: Thread + 'static>(
         (class_object, parameter_types)
     };
     let class = class::get_class(&thread, &class_object).await?;
-
-    let mut descriptor = String::from("(");
-    for (index, parameter_type) in parameter_types.iter().enumerate() {
-        let parameter_type_class = class::get_class(&thread, parameter_type).await?;
-        let class_name = parameter_type_class.name();
-        let class_descriptor = Class::convert_to_descriptor(class_name);
-        descriptor.push_str(class_descriptor.as_str());
-        if parameter_type_class.is_primitive() {
-            unbox_primitive(&mut arguments, index)?;
-        }
+    if class
+        .class_file()
+        .access_flags
+        .intersects(ClassAccessFlags::ABSTRACT | ClassAccessFlags::INTERFACE)
+    {
+        let message = thread
+            .intern_string(&class.name().replace('/', "."))
+            .await?;
+        let exception = thread
+            .object(
+                "java/lang/InstantiationException",
+                "Ljava/lang/String;",
+                &[message],
+            )
+            .await?;
+        return Err(Error::Throwable(exception));
     }
-    descriptor.push_str(")V");
+
+    let params_desc =
+        validate_and_encode_arguments(&thread, &parameter_types, &mut arguments).await?;
+    let descriptor = ["(", &params_desc, ")V"].concat();
 
     let result = Value::try_from_object_async(
         thread.vm()?.garbage_collector(),
@@ -162,5 +286,142 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_new_instance_0() -> Result<()> {
         new_instance_test(new_instance_0).await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises primitive widening, argument validation, InstantiationException, and InvocationTargetException"
+    )]
+    #[tokio::test]
+    async fn test_unbox_and_widen_and_error_paths() -> Result<()> {
+        let (vm, thread) = crate::test::java21_thread().await?;
+        let gc = vm.garbage_collector();
+
+        // OOB index, null, non-reference primitive, array, and non-wrapper object errors.
+        let mut vals = vec![Value::Object(None), Value::Int(1)];
+        assert!(unbox_and_widen_primitive(&mut vals, 5, "int").is_err());
+        assert!(unbox_and_widen_primitive(&mut vals, 0, "int").is_err());
+        assert!(unbox_and_widen_primitive(&mut vals, 1, "int").is_err());
+        let byte_arr = Value::new_object(gc, Reference::ByteArray(vec![1i8]));
+        let str_obj = "not_a_wrapper".to_object(&thread).await?;
+        let mut bad = vec![byte_arr, str_obj];
+        assert!(unbox_and_widen_primitive(&mut bad, 0, "int").is_err());
+        assert!(unbox_and_widen_primitive(&mut bad, 1, "int").is_err());
+
+        // Valid widenings + incompatible narrowing.
+        let boxed_byte = thread
+            .try_invoke(
+                "java.lang.Byte",
+                "valueOf(B)Ljava/lang/Byte;",
+                &[Value::Int(7)],
+            )
+            .await?;
+        let boxed_long = thread
+            .try_invoke(
+                "java.lang.Long",
+                "valueOf(J)Ljava/lang/Long;",
+                &[Value::Long(9)],
+            )
+            .await?;
+        let boxed_float = thread
+            .try_invoke(
+                "java.lang.Float",
+                "valueOf(F)Ljava/lang/Float;",
+                &[Value::Float(1.5)],
+            )
+            .await?;
+        let mut wide = vec![
+            boxed_byte.clone(),
+            boxed_byte.clone(),
+            boxed_byte.clone(),
+            boxed_long.clone(),
+            boxed_long.clone(),
+            boxed_float,
+            boxed_long,
+        ];
+        unbox_and_widen_primitive(&mut wide, 0, "long")?;
+        unbox_and_widen_primitive(&mut wide, 1, "float")?;
+        unbox_and_widen_primitive(&mut wide, 2, "double")?;
+        unbox_and_widen_primitive(&mut wide, 3, "float")?;
+        unbox_and_widen_primitive(&mut wide, 4, "double")?;
+        unbox_and_widen_primitive(&mut wide, 5, "double")?;
+        assert!(unbox_and_widen_primitive(&mut wide, 6, "int").is_err());
+
+        // validate_and_encode_arguments wrong arg count & non-assignable reference.
+        let str_cls_obj = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        assert!(
+            validate_and_encode_arguments(&thread, std::slice::from_ref(&str_cls_obj), &mut [])
+                .await
+                .is_err()
+        );
+        let mut wrong_ref = vec![boxed_byte];
+        assert!(
+            validate_and_encode_arguments(&thread, &[str_cls_obj], &mut wrong_ref)
+                .await
+                .is_err()
+        );
+
+        // InstantiationException on abstract class (java.lang.Number).
+        let class_arr_cls = thread.class("[Ljava/lang/Class;").await?;
+        let empty_params = Value::new_object(
+            gc,
+            Reference::try_from((Arc::clone(&class_arr_cls), vec![]))?,
+        );
+        let num_cls_obj = thread
+            .class("java/lang/Number")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let num_ctor = thread
+            .try_invoke(
+                "java.lang.Class",
+                "getDeclaredConstructor([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+                &[num_cls_obj, empty_params],
+            )
+            .await?;
+        assert!(
+            new_instance_0(
+                Arc::clone(&thread),
+                Parameters::new(vec![num_ctor, Value::Object(None)])
+            )
+            .await
+            .is_err()
+        );
+
+        // Constructor throwing exception is wrapped in InvocationTargetException.
+        let int_cls_obj = thread
+            .class("java/lang/Integer")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let str_cls_obj2 = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let one_str_param = Value::new_object(
+            gc,
+            Reference::try_from((class_arr_cls, vec![str_cls_obj2]))?,
+        );
+        let int_ctor = thread
+            .try_invoke(
+                "java.lang.Class",
+                "getDeclaredConstructor([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+                &[int_cls_obj, one_str_param],
+            )
+            .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let bad_num = "not_a_number".to_object(&thread).await?;
+        let args = Value::new_object(gc, Reference::try_from((obj_arr_cls, vec![bad_num]))?);
+        assert!(
+            new_instance_0(thread, Parameters::new(vec![int_ctor, args]))
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 }

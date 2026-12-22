@@ -112,6 +112,7 @@ pub(crate) async fn convert_error_to_throwable(thread: &Thread, error: Error) ->
     }
     // Keep the cold construction state off every interpreter/dispatch future's
     // inline storage. Existing throwables and emergency OOM avoid this allocation.
+    let _reserve = thread.stack_overflow_reserve();
     match crate::native_stack::with_exception_stack(Box::pin(convert_new_error_to_throwable(
         thread, error,
     )))

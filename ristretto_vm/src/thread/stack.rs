@@ -168,6 +168,21 @@ pub(crate) struct ClassRefBundle {
     pub(crate) method_refs: Arc<ClassReferences<MethodRefEntry>>,
     pub(crate) field_refs: Arc<ClassReferences<FieldRefEntry>>,
     pub(crate) alloc_refs: Arc<ClassReferences<AllocRefEntry>>,
+    pub(crate) resolved_constants:
+        std::sync::OnceLock<Arc<ClassReferences<crate::vm::ResolvedConstantEntry>>>,
+}
+
+impl ClassRefBundle {
+    #[inline]
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.method_refs.is_invalidated()
+            || self.field_refs.is_invalidated()
+            || self.alloc_refs.is_invalidated()
+            || self
+                .resolved_constants
+                .get()
+                .is_some_and(|t| t.is_invalidated())
+    }
 }
 
 #[derive(Debug)]
@@ -200,14 +215,14 @@ impl ClassRefTable {
         let base = ptr_set_base(cf_ptr);
         if let Some(Some(bundle)) = self.slots.get(base)
             && bundle.class_file_ptr == cf_ptr
-            && !bundle.method_refs.is_invalidated()
+            && !bundle.is_invalidated()
         {
             return base;
         }
         let way1 = base + 1;
         if let Some(Some(bundle)) = self.slots.get(way1)
             && bundle.class_file_ptr == cf_ptr
-            && !bundle.method_refs.is_invalidated()
+            && !bundle.is_invalidated()
         {
             return way1;
         }
@@ -230,13 +245,14 @@ impl ClassRefTable {
             method_refs: vm.method_ref_cache().for_class_file(class, method_cf),
             field_refs: vm.field_ref_cache().for_class_file(class, method_cf),
             alloc_refs: vm.alloc_ref_cache().for_class_file(class, method_cf),
+            resolved_constants: std::sync::OnceLock::new(),
         };
         let way1 = base + 1;
         // Prefer an empty or invalidated way; otherwise evict way1 and promote new entry into way0.
         if self
             .slots
             .get(base)
-            .is_some_and(|s| s.as_ref().is_none_or(|b| b.method_refs.is_invalidated()))
+            .is_some_and(|s| s.as_ref().is_none_or(ClassRefBundle::is_invalidated))
         {
             if let Some(slot) = self.slots.get_mut(base) {
                 *slot = Some(bundle);
@@ -246,7 +262,7 @@ impl ClassRefTable {
         if self
             .slots
             .get(way1)
-            .is_some_and(|s| s.as_ref().is_none_or(|b| b.method_refs.is_invalidated()))
+            .is_some_and(|s| s.as_ref().is_none_or(ClassRefBundle::is_invalidated))
         {
             if let Some(slot) = self.slots.get_mut(way1) {
                 *slot = Some(bundle);
@@ -375,7 +391,7 @@ impl JavaStack {
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
-        reason = "Disjoint-field borrowing on JavaStack performs zero-refcount inline call push"
+        reason = "Disjoint-field borrowing on JavaStack performs zero-refcount inline call push and single-pass JIT cold gating"
     )]
     #[inline]
     pub(crate) fn push_inline_call(
@@ -389,7 +405,8 @@ impl JavaStack {
         target: InlineTargetKind,
         arg_count: usize,
         has_return_type: bool,
-    ) -> Result<()> {
+        jit_cold_gate: bool,
+    ) -> Result<Option<MethodCall>> {
         let Some(bundle) = self
             .class_refs
             .slots
@@ -404,6 +421,20 @@ impl JavaStack {
                 "Missing cached inline call target".to_owned(),
             ));
         };
+        let blocks_inline = (!class.is_verified_ok() && Thread::should_verify_class(vm, class))
+            || (jit_cold_gate
+                && vm
+                    .compiler()
+                    .is_some_and(|compiler| compiler.blocks_sync_stack_push(class, method)));
+        if blocks_inline {
+            return Ok(Some(MethodCall {
+                class: Arc::clone(class),
+                method: Arc::clone(method),
+                intrinsic: crate::frame::IntrinsicBinding::Resolved(None),
+                parameters: crate::frame::CallParameters::Stack(arg_count),
+                has_return_type,
+            }));
+        }
         let slots = Frame::stack_slots_for(method)?;
         let max_locals = method.max_locals();
         let max_stack = method.max_stack();
@@ -503,7 +534,7 @@ impl JavaStack {
             _scoped_access: None,
             pop_frame_args: None,
         });
-        Ok(())
+        Ok(None)
     }
 
     #[inline]
@@ -554,10 +585,11 @@ impl JavaStack {
         in_continuation: bool,
     ) -> bool {
         if vm.is_debug_active()
+            || (!call.class.is_verified_ok() && Thread::should_verify_class(vm, &call.class))
             || (!in_continuation
-                && vm
-                    .compiler()
-                    .is_some_and(|compiler| !compiler.is_interpreted()))
+                && vm.compiler().is_some_and(|compiler| {
+                    compiler.blocks_sync_stack_push(&call.class, &call.method)
+                }))
             || call.method.is_native()
             || call.method.is_scoped_memory_access()
             || call

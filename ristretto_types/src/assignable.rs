@@ -17,17 +17,113 @@ pub trait Assignable<T: Thread> {
     ) -> crate::BoxFuture<'a, Result<bool>>;
 }
 
+/// Synchronous assignability fast path that handles all linked class, interface, and
+/// base-resolved array checks without allocating `BoxFuture`s or cloning `Arc<Class>` per level.
+///
+/// Returns `None` only when a multi-rank reference array lacks a linked `array_base_class()`
+/// (requiring async class resolution via [`Assignable::is_assignable_from`]) or a lock error occurs.
+#[must_use]
+pub fn is_assignable_from_sync(target: &Arc<Class>, other: &Arc<Class>) -> Option<bool> {
+    if Arc::ptr_eq(target, other) {
+        return Some(true);
+    }
+
+    if target.is_primitive() || other.is_primitive() {
+        return Some(
+            target.is_primitive() && other.is_primitive() && target.name() == other.name(),
+        );
+    }
+
+    let target_name = target.name();
+    if target_name == "java/lang/Object" {
+        return Some(true);
+    }
+
+    if target.is_array() {
+        if !other.is_array() {
+            return Some(false);
+        }
+        let target_dims = target.array_dimensions();
+        let other_dims = other.array_dimensions();
+        if target_dims == other_dims {
+            let other_name = other.name();
+            let target_is_primitive = !target_name.ends_with(';');
+            let other_is_primitive = !other_name.ends_with(';');
+            if target_is_primitive && other_is_primitive {
+                return Some(target_name == other_name);
+            }
+            if target_is_primitive != other_is_primitive {
+                return Some(false);
+            }
+            if let (Some(t_base), Some(o_base)) =
+                (target.array_base_class(), other.array_base_class())
+                && t_base.is_linked()
+                && o_base.is_linked()
+            {
+                return is_assignable_from_sync(t_base, o_base);
+            }
+            return None;
+        }
+        if target_dims < other_dims {
+            return Some(matches!(
+                target.array_base_element_type(),
+                "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+            ));
+        }
+        return Some(false);
+    }
+
+    if !target.is_interface() && target.is_linked() {
+        let mut current = other.parent().ok()?;
+        while let Some(cls) = current {
+            if Arc::ptr_eq(target, &cls) {
+                return Some(true);
+            }
+            current = cls.parent().ok()?;
+        }
+        return Some(false);
+    }
+
+    implements_interface_sync(target, other)
+}
+
+fn implements_interface_sync(target: &Arc<Class>, other: &Arc<Class>) -> Option<bool> {
+    if Arc::ptr_eq(target, other) {
+        return Some(true);
+    }
+    if let Some(parent) = other.parent().ok()?
+        && implements_interface_sync(target, &parent)?
+    {
+        return Some(true);
+    }
+    for interface in other.interfaces().ok()? {
+        if implements_interface_sync(target, &interface)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 impl<T: Thread + 'static> Assignable<T> for Arc<Class> {
     fn is_assignable_from<'a>(
         &'a self,
         thread: &'a T,
         other: &'a Arc<Class>,
     ) -> crate::BoxFuture<'a, Result<bool>> {
+        if let Some(result) = is_assignable_from_sync(self, other) {
+            return Box::pin(std::future::ready(Ok(result)));
+        }
         let this = self.clone();
         let other = other.clone();
         Box::pin(async move {
             if Self::ptr_eq(&this, &other) {
                 return Ok(true);
+            }
+
+            if this.is_primitive() || other.is_primitive() {
+                return Ok(this.is_primitive()
+                    && other.is_primitive()
+                    && this.name() == other.name());
             }
 
             let self_name = this.name();
@@ -177,6 +273,60 @@ mod tests {
                 .is_assignable_from(&*thread, &interface)
                 .await?
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_assignable_primitives() -> Result<()> {
+        let vm = test_utils::MockVm::new(JAVA_17);
+        let thread = test_utils::MockThread::new(vm);
+
+        let object = thread.class("java/lang/Object").await?;
+        let int_cls = test_utils::class("int", &[])?;
+        let other_int_cls = test_utils::class("int", &[])?;
+        let long_cls = test_utils::class("long", &[])?;
+        let boolean_cls = test_utils::class("boolean", &[])?;
+        let void_cls = test_utils::class("void", &[])?;
+        let int_array = test_utils::class("[I", &[])?;
+
+        // Primitive types have no supertype and are assignable only to themselves (JLS §5.1.2).
+        assert_eq!(is_assignable_from_sync(&object, &int_cls), Some(false));
+        assert!(!object.is_assignable_from(&*thread, &int_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&object, &void_cls), Some(false));
+        assert!(!object.is_assignable_from(&*thread, &void_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&object, &boolean_cls), Some(false));
+        assert!(!object.is_assignable_from(&*thread, &boolean_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &object), Some(false));
+        assert!(!int_cls.is_assignable_from(&*thread, &object).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &int_cls), Some(true));
+        assert!(int_cls.is_assignable_from(&*thread, &int_cls).await?);
+
+        assert_eq!(
+            is_assignable_from_sync(&int_cls, &other_int_cls),
+            Some(true)
+        );
+        assert!(int_cls.is_assignable_from(&*thread, &other_int_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&void_cls, &void_cls), Some(true));
+        assert!(void_cls.is_assignable_from(&*thread, &void_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &long_cls), Some(false));
+        assert!(!int_cls.is_assignable_from(&*thread, &long_cls).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_cls, &int_array), Some(false));
+        assert!(!int_cls.is_assignable_from(&*thread, &int_array).await?);
+
+        assert_eq!(is_assignable_from_sync(&int_array, &int_cls), Some(false));
+        assert!(!int_array.is_assignable_from(&*thread, &int_cls).await?);
+
+        // Primitive arrays are reference types and subtypes of java/lang/Object.
+        assert_eq!(is_assignable_from_sync(&object, &int_array), Some(true));
+        assert!(object.is_assignable_from(&*thread, &int_array).await?);
+
         Ok(())
     }
 }

@@ -1096,7 +1096,7 @@ impl BodyChecker<'_> {
     fn has_safe_varargs_annotation(&self, anns: &[crate::ast::Annotation]) -> bool {
         anns.iter().any(|a| {
             a.name.parts.last().is_some_and(|p| p.name == "SafeVarargs") && {
-                let parts: smallvec::SmallVec<[&str; 4]> =
+                let parts: smallvec::SmallVec<&str, 4> =
                     a.name.parts.iter().map(|p| p.name.as_str()).collect();
                 crate::sema::enter::resolve_type_name(
                     &parts,
@@ -8694,9 +8694,9 @@ impl BodyChecker<'_> {
         // First type-check non-poly arguments once; poly arguments (lambdas/method refs/diamond)
         // AND generic method calls with unconstrained inference vars or poly args are checked
         // with the winning candidate's formal parameter types!
-        let mut initial_arg_types: smallvec::SmallVec<[Option<Type>; 4]> =
+        let mut initial_arg_types: smallvec::SmallVec<Option<Type>, 4> =
             smallvec::SmallVec::with_capacity(args.len());
-        let mut speculative_poly_types: Option<smallvec::SmallVec<[Option<Type>; 4]>> = None;
+        let mut speculative_poly_types: Option<smallvec::SmallVec<Option<Type>, 4>> = None;
         let mut incompatible_switch = false;
         for (i, &a) in args.iter().enumerate() {
             if is_poly_expr(self.arena, a) {
@@ -8781,7 +8781,7 @@ impl BodyChecker<'_> {
                         self.diagnostics.truncate(diag_before);
                     }
                     let spec = speculative_poly_types
-                        .get_or_insert_with(|| smallvec::smallvec![None; args.len()]);
+                        .get_or_insert_with(|| std::iter::repeat_n(None, args.len()).collect());
                     if let Some(slot) = spec.get_mut(i) {
                         *slot = Some(ty);
                     }
@@ -8792,7 +8792,7 @@ impl BodyChecker<'_> {
             }
         }
 
-        let mut rechecked_calls = smallvec::SmallVec::<[usize; 2]>::new();
+        let mut rechecked_calls = smallvec::SmallVec::<usize, 2>::new();
         // Run JLS §15.12 3 phases: 0 = strict (no boxing, no varargs), 1 = loose (boxing, no varargs), 2 = varargs.
         let last_phase = if self.version.supports_generics() {
             2u8
@@ -8803,7 +8803,7 @@ impl BodyChecker<'_> {
             if incompatible_switch {
                 break;
             }
-            let mut matches: smallvec::SmallVec<[MatchedCandidate<'_>; 2]> =
+            let mut matches: smallvec::SmallVec<MatchedCandidate<'_>, 2> =
                 smallvec::SmallVec::new();
             for cand in candidates {
                 let is_varargs = cand.symbol.is_varargs();
@@ -8824,7 +8824,7 @@ impl BodyChecker<'_> {
                 }
                 // JLS §5.1.10 / §15.12.2: capture-convert top-level wildcard arguments at positions
                 // where the candidate's formal parameter expects an `Exact` inference variable.
-                let captured_args: Option<smallvec::SmallVec<[Option<Type>; 4]>> = (has_method_tps
+                let captured_args: Option<smallvec::SmallVec<Option<Type>, 4>> = (has_method_tps
                     && explicit_targs.is_empty()
                     && initial_arg_types.iter().any(|opt| {
                         matches!(
@@ -8873,7 +8873,7 @@ impl BodyChecker<'_> {
                 // Validate argument constraints in every invocation phase, including
                 // calls with a single candidate (JLS 18.5.1).
                 if has_method_tps {
-                    let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                    let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                         cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                     let mut bounds_ok = true;
                     for tp in &cand.symbol.type_params {
@@ -9236,7 +9236,7 @@ impl BodyChecker<'_> {
                 // captured types through `refined_arg_types`, `cur_subst`, and post-poly re-inference
                 // so poly arguments cannot widen away capture variables (JLS §5.1.10 / §18.5.2).
                 let mut active_varargs_elem = varargs_elem;
-                let winner_args: smallvec::SmallVec<[Option<Type>; 4]> = if !cand
+                let winner_args: smallvec::SmallVec<Option<Type>, 4> = if !cand
                     .symbol
                     .type_params
                     .is_empty()
@@ -9274,7 +9274,7 @@ impl BodyChecker<'_> {
                 } else {
                     initial_arg_types.clone()
                 };
-                let mut refined_arg_types: smallvec::SmallVec<[Option<Type>; 4]> =
+                let mut refined_arg_types: smallvec::SmallVec<Option<Type>, 4> =
                     winner_args.clone();
                 let mut poly_constrained = false;
                 let mut poly_return_constraints: Vec<(Type, Type)> = Vec::new();
@@ -9369,7 +9369,7 @@ impl BodyChecker<'_> {
                             && let Some(MethodRefSignature { param_pairs, .. }) =
                                 self.exact_method_ref_signature(stripped, &orig_ft.sam_param_types)
                         {
-                            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                             let mut ctx =
                                 InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
@@ -9647,7 +9647,7 @@ impl BodyChecker<'_> {
                         // JLS §18.5.2 sequential poly-arg inference: immediately propagate newly inferred
                         // type variables (e.g. `() -> new int[1]` -> `A = int[]`, `thenCompose` -> `U = Void`)!
                         if step_constrained && (i + 1 < args.len() || is_generic_lambda_arg) {
-                            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                             let mut ctx =
                                 InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
@@ -9788,7 +9788,7 @@ impl BodyChecker<'_> {
                 }
 
                 if poly_constrained {
-                    let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                    let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                         cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                     let mut ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
                         (
@@ -10148,7 +10148,7 @@ impl BodyChecker<'_> {
             orig_fp.clone()
         } else {
             let exp = expected?;
-            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
             let mut tmp_ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
                 (
@@ -10163,7 +10163,7 @@ impl BodyChecker<'_> {
             .with_owner_filter(METHOD_TYPE_VAR_TAG);
             tmp_ctx.constrain_return(self.table, &cand.subst_return, exp);
             tmp_ctx.incorporate_bounds(self.table);
-            let mentioned_tps: smallvec::SmallVec<[Symbol; 4]> = cand
+            let mentioned_tps: smallvec::SmallVec<Symbol, 4> = cand
                 .symbol
                 .type_params
                 .iter()
@@ -10220,7 +10220,7 @@ impl BodyChecker<'_> {
             }
             return (map, AHashSet::new());
         }
-        let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+        let m_tp_names: smallvec::SmallVec<Symbol, 4> =
             cand.symbol.type_params.iter().map(|tp| tp.name).collect();
         let mut ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
             (
@@ -10268,7 +10268,7 @@ impl BodyChecker<'_> {
     /// strictly void-compatible (`() -> voidCall()`) or strictly value-compatible (JLS §15.12.2.1 / §15.27.2).
     fn filter_matches_by_lambda_return_kind(
         &mut self,
-        matches: &mut smallvec::SmallVec<[MatchedCandidate<'_>; 2]>,
+        matches: &mut smallvec::SmallVec<MatchedCandidate<'_>, 2>,
         args: &[ExprId],
     ) {
         for (i, &arg) in args.iter().enumerate() {
@@ -10343,7 +10343,7 @@ impl BodyChecker<'_> {
             };
             if void_ok != value_ok || prefer_non_void {
                 let want_void = void_ok && !value_ok;
-                let filtered: smallvec::SmallVec<[_; 2]> = matches
+                let filtered: smallvec::SmallVec<_, 2> = matches
                     .iter()
                     .filter(|(_, ps, _, _)| {
                         ps.get(i)
@@ -11309,7 +11309,7 @@ impl BodyChecker<'_> {
             }
             let mut diamond_cands: Vec<CandidateMethod> = Vec::new();
             if cls.is_interface() {
-                let tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                let tp_names: smallvec::SmallVec<Symbol, 4> =
                     cls.type_params.iter().map(|tp| tp.name).collect();
                 // Anonymous interface diamond uses a synthetic constructor.
                 // Its bounds must refer to the same inference variables as its return type.
@@ -13933,7 +13933,7 @@ impl BodyChecker<'_> {
         let n_params = cand.subst_params.len();
         let mut inferred_subst: AHashMap<Symbol, Type> = AHashMap::new();
         if !cand.symbol.type_params.is_empty() {
-            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
             let mut ictx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
                 (
@@ -14582,7 +14582,7 @@ fn match_method_ref_candidate(
                 .collect(),
         )
     } else {
-        let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+        let m_tp_names: smallvec::SmallVec<Symbol, 4> =
             cand.symbol.type_params.iter().map(|tp| tp.name).collect();
         let mut ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
             (
@@ -14687,7 +14687,7 @@ fn method_ref_bounds_satisfied(
     cand: &CandidateMethod,
     solved: &AHashMap<Symbol, Type>,
 ) -> bool {
-    let names: smallvec::SmallVec<[Symbol; 4]> =
+    let names: smallvec::SmallVec<Symbol, 4> =
         cand.symbol.type_params.iter().map(|tp| tp.name).collect();
     cand.symbol.type_params.iter().all(|tp| {
         let Some(actual) = solved.get(&tp.name) else {
@@ -15645,7 +15645,7 @@ fn diamond_constructor(
         }
     }
     params.extend(ctor.type_params.iter().cloned());
-    let names: smallvec::SmallVec<[Symbol; 4]> = params.iter().map(|tp| tp.name).collect();
+    let names: smallvec::SmallVec<Symbol, 4> = params.iter().map(|tp| tp.name).collect();
     let tag = |ty: &Type| {
         adapt(ty).tag_type_vars_scoped(&names, Some(cls.internal_name), METHOD_TYPE_VAR_TAG)
     };

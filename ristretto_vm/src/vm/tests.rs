@@ -654,3 +654,516 @@ async fn test_custom_classloader_unloads_when_unreachable_and_retains_while_inst
     assert!(custom_loader.is_unloaded());
     Ok(())
 }
+
+#[test]
+fn test_display_backend_predicates_respect_cached_none_and_lazy_probe() {
+    use ristretto_types::{DisplayBackend, HeadlessDisplayBackend};
+    use std::sync::OnceLock;
+
+    // Before lazy initialization, predicates reflect `auto_headful_display` without initializing.
+    let uninit: OnceLock<Option<Arc<dyn DisplayBackend>>> = OnceLock::new();
+    assert!(VM::has_display_backend_state(&uninit, true));
+    assert!(VM::has_headful_display_state(&uninit, true));
+    assert!(uninit.get().is_none());
+    assert!(!VM::has_display_backend_state(&uninit, false));
+    assert!(!VM::has_headful_display_state(&uninit, false));
+    assert!(uninit.get().is_none());
+
+    // Once lazy initialization fails and caches `None`, both predicates MUST return `false` even
+    // when `auto_headful_display` was `true`.
+    let failed: OnceLock<Option<Arc<dyn DisplayBackend>>> = OnceLock::new();
+    assert!(failed.set(None).is_ok());
+    assert!(!VM::has_display_backend_state(&failed, true));
+    assert!(!VM::has_headful_display_state(&failed, true));
+
+    // A cached headless backend reports `has_display_backend() == true` and
+    // `has_headful_display() == false`, regardless of `auto_headful_display`.
+    let headless: OnceLock<Option<Arc<dyn DisplayBackend>>> = OnceLock::new();
+    let backend: Arc<dyn DisplayBackend> = Arc::new(HeadlessDisplayBackend);
+    assert!(headless.set(Some(backend)).is_ok());
+    assert!(VM::has_display_backend_state(&headless, true));
+    assert!(!VM::has_headful_display_state(&headless, true));
+    assert!(VM::has_display_backend_state(&headless, false));
+    assert!(!VM::has_headful_display_state(&headless, false));
+
+    #[cfg(feature = "gui")]
+    {
+        let headful: OnceLock<Option<Arc<dyn DisplayBackend>>> = OnceLock::new();
+        let backend: Arc<dyn DisplayBackend> =
+            Arc::new(crate::VirtualDisplayBackend::new(800, 600));
+        assert!(headful.set(Some(backend)).is_ok());
+        assert!(VM::has_display_backend_state(&headful, false));
+        assert!(VM::has_headful_display_state(&headful, false));
+    }
+}
+
+#[tokio::test]
+async fn test_arc_vm_display_predicates_are_lazy_and_respect_cached_none() -> Result<()> {
+    let vm = test_vm().await?;
+    assert!(
+        vm.display_backend.get().is_none(),
+        "VM startup must not eagerly initialize display_backend"
+    );
+
+    // Calling trait predicates via `&Arc<VM>` must NOT initialize `display_backend`.
+    let _ = ristretto_types::VM::has_display_backend(&vm);
+    let _ = ristretto_types::VM::has_headful_display(&vm);
+    assert!(
+        vm.display_backend.get().is_none(),
+        "Arc<VM> display predicates must not eagerly initialize display_backend"
+    );
+
+    // Probing system properties must NOT eagerly initialize `display_backend`.
+    let thread = vm.primordial_thread().await?;
+    let _ = ristretto_intrinsics::properties::system(&thread).await?;
+    assert!(
+        vm.display_backend.get().is_none(),
+        "properties::system must not eagerly initialize display_backend"
+    );
+
+    // Caching `None` in the `OnceLock` makes both predicates return `false`.
+    assert!(vm.display_backend.set(None).is_ok());
+    assert!(!vm.has_display_backend());
+    assert!(!vm.has_headful_display());
+    assert!(!ristretto_types::VM::has_display_backend(&vm));
+    assert!(!ristretto_types::VM::has_headful_display(&vm));
+    assert!(vm.display_backend().is_none());
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ToggleShutdownBackend {
+    active: std::sync::atomic::AtomicBool,
+    inner: ristretto_types::HeadlessDisplayBackend,
+}
+
+impl ristretto_types::DisplayBackend for ToggleShutdownBackend {
+    fn is_headful(&self) -> bool {
+        true
+    }
+
+    fn needs_shutdown(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn screens(&self) -> Vec<ristretto_types::ScreenInfo> {
+        self.inner.screens()
+    }
+
+    fn create_window(
+        &self,
+        config: ristretto_types::WindowConfig,
+    ) -> Result<ristretto_types::WindowId> {
+        self.inner.create_window(config)
+    }
+
+    fn destroy_window(&self, window: ristretto_types::WindowId) -> Result<()> {
+        self.inner.destroy_window(window)
+    }
+
+    fn set_visible(&self, window: ristretto_types::WindowId, visible: bool) -> Result<()> {
+        self.inner.set_visible(window, visible)
+    }
+
+    fn set_bounds(
+        &self,
+        window: ristretto_types::WindowId,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        self.inner.set_bounds(window, x, y, width, height)
+    }
+
+    fn geometry(
+        &self,
+        window: ristretto_types::WindowId,
+    ) -> Option<ristretto_types::WindowGeometry> {
+        self.inner.geometry(window)
+    }
+
+    fn set_title(&self, window: ristretto_types::WindowId, title: &str) -> Result<()> {
+        self.inner.set_title(window, title)
+    }
+
+    fn set_resizable(&self, window: ristretto_types::WindowId, resizable: bool) -> Result<()> {
+        self.inner.set_resizable(window, resizable)
+    }
+
+    fn set_decorated(&self, window: ristretto_types::WindowId, decorated: bool) -> Result<()> {
+        self.inner.set_decorated(window, decorated)
+    }
+
+    fn set_always_on_top(
+        &self,
+        window: ristretto_types::WindowId,
+        always_on_top: bool,
+    ) -> Result<()> {
+        self.inner.set_always_on_top(window, always_on_top)
+    }
+
+    fn set_state(
+        &self,
+        window: ristretto_types::WindowId,
+        state: ristretto_types::WindowState,
+    ) -> Result<()> {
+        self.inner.set_state(window, state)
+    }
+
+    fn state(&self, window: ristretto_types::WindowId) -> ristretto_types::WindowState {
+        self.inner.state(window)
+    }
+
+    fn set_min_max_size(
+        &self,
+        window: ristretto_types::WindowId,
+        min: Option<(u32, u32)>,
+        max: Option<(u32, u32)>,
+    ) -> Result<()> {
+        self.inner.set_min_max_size(window, min, max)
+    }
+
+    fn set_icon(
+        &self,
+        window: ristretto_types::WindowId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<()> {
+        self.inner.set_icon(window, width, height, rgba)
+    }
+
+    fn set_cursor(
+        &self,
+        window: ristretto_types::WindowId,
+        cursor: ristretto_types::CursorKind,
+    ) -> Result<()> {
+        self.inner.set_cursor(window, cursor)
+    }
+
+    fn set_opacity(&self, window: ristretto_types::WindowId, opacity: f32) -> Result<()> {
+        self.inner.set_opacity(window, opacity)
+    }
+
+    fn focus_window(&self, window: ristretto_types::WindowId) -> Result<()> {
+        self.inner.focus_window(window)
+    }
+
+    fn to_front(&self, window: ristretto_types::WindowId) -> Result<()> {
+        self.inner.to_front(window)
+    }
+
+    fn to_back(&self, window: ristretto_types::WindowId) -> Result<()> {
+        self.inner.to_back(window)
+    }
+
+    fn focused_window(&self) -> Option<ristretto_types::WindowId> {
+        self.inner.focused_window()
+    }
+
+    fn window_list(&self) -> Vec<ristretto_types::WindowId> {
+        self.inner.window_list()
+    }
+
+    fn with_surface_mut(
+        &self,
+        window: ristretto_types::WindowId,
+        f: &mut dyn FnMut(&mut [u32], u32, u32),
+    ) -> bool {
+        self.inner.with_surface_mut(window, f)
+    }
+
+    fn with_surface(
+        &self,
+        window: ristretto_types::WindowId,
+        f: &mut dyn FnMut(&[u32], u32, u32),
+    ) -> bool {
+        self.inner.with_surface(window, f)
+    }
+
+    fn mark_dirty(&self, window: ristretto_types::WindowId, rect: Option<ristretto_types::Rect>) {
+        self.inner.mark_dirty(window, rect);
+    }
+
+    fn flush(&self, window: Option<ristretto_types::WindowId>) {
+        self.inner.flush(window);
+    }
+
+    fn poll_event(&self) -> Option<ristretto_types::DisplayEvent> {
+        self.inner.poll_event()
+    }
+
+    fn wait_event(&self, timeout_ms: u64) -> Option<ristretto_types::DisplayEvent> {
+        self.inner.wait_event(timeout_ms)
+    }
+
+    fn push_event(&self, event: ristretto_types::DisplayEvent) {
+        self.inner.push_event(event);
+    }
+
+    fn wakeup(&self) {
+        self.inner.wakeup();
+    }
+
+    fn pointer_position(&self) -> (i32, i32) {
+        self.inner.pointer_position()
+    }
+
+    fn modifier_state(&self) -> ristretto_types::Modifiers {
+        self.inner.modifier_state()
+    }
+
+    fn set_pointer_position(&self, x: i32, y: i32) -> Result<()> {
+        self.inner.set_pointer_position(x, y)
+    }
+
+    fn capture_screen(&self, rect: ristretto_types::Rect) -> Result<Vec<u32>> {
+        self.inner.capture_screen(rect)
+    }
+
+    fn beep(&self) {
+        self.inner.beep();
+    }
+
+    fn clipboard_get(&self) -> Option<ristretto_types::ClipboardData> {
+        self.inner.clipboard_get()
+    }
+
+    fn clipboard_set(&self, data: ristretto_types::ClipboardData) -> Result<()> {
+        self.inner.clipboard_set(data)
+    }
+
+    fn show_file_dialog(
+        &self,
+        request: ristretto_types::FileDialogRequest,
+    ) -> Result<Option<Vec<ristretto_types::SelectedFile>>> {
+        self.inner.show_file_dialog(request)
+    }
+
+    fn desktop_action(&self, action: ristretto_types::DesktopAction) -> Result<bool> {
+        self.inner.desktop_action(action)
+    }
+
+    fn tray_add(&self, config: ristretto_types::TrayIconConfig) -> Result<u64> {
+        self.inner.tray_add(config)
+    }
+
+    fn tray_update(&self, config: ristretto_types::TrayIconConfig) -> Result<()> {
+        self.inner.tray_update(config)
+    }
+
+    fn tray_remove(&self, id: u64) -> Result<()> {
+        self.inner.tray_remove(id)
+    }
+
+    fn tray_notify(&self, id: u64, caption: &str, text: &str) -> Result<()> {
+        self.inner.tray_notify(id, caption, text)
+    }
+
+    fn taskbar_set_badge(&self, badge: Option<&str>) -> Result<()> {
+        self.inner.taskbar_set_badge(badge)
+    }
+
+    fn taskbar_set_progress(&self, value: Option<i32>) -> Result<()> {
+        self.inner.taskbar_set_progress(value)
+    }
+
+    fn system_colors(&self) -> [u32; 26] {
+        self.inner.system_colors()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[tokio::test]
+async fn test_needs_graceful_drop_tracks_active_gui_and_attach_listener() -> Result<()> {
+    use ristretto_types::{DisplayBackend, HeadlessDisplayBackend};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. Default CLI VM needs no graceful drop and does not eagerly initialize display_backend.
+    let cli_vm = test_vm().await?;
+    assert!(!cli_vm.needs_graceful_drop());
+    assert!(
+        cli_vm.display_backend.get().is_none(),
+        "needs_graceful_drop must not eagerly initialize display_backend"
+    );
+
+    // 2. An attached backend only requires graceful drop once its native loop is activated.
+    let backend = Arc::new(ToggleShutdownBackend {
+        active: AtomicBool::new(false),
+        inner: HeadlessDisplayBackend,
+    });
+    let gui_backend: Arc<dyn DisplayBackend> = backend.clone();
+    assert!(cli_vm.display_backend.set(Some(gui_backend)).is_ok());
+    assert!(!cli_vm.needs_graceful_drop());
+    backend.active.store(true, Ordering::Release);
+    assert!(cli_vm.needs_graceful_drop());
+
+    // 3. Starting an Attach API Unix listener requires graceful drop so its socket guard runs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let attach_vm = test_vm().await?;
+        assert!(!attach_vm.needs_graceful_drop());
+        let thread = attach_vm.primordial_thread().await?;
+        let pid = i32::try_from(std::process::id()).expect("pid fits i32");
+        let params = ristretto_types::Parameters::new(vec![Value::Int(pid)]);
+        #[cfg(target_os = "linux")]
+        ristretto_intrinsics::sun::tools::attach::virtualmachineimpl::send_quit_to(thread, params)
+            .await?;
+        #[cfg(target_os = "macos")]
+        ristretto_intrinsics::sun::tools::attach::virtualmachineimpl::send_quit_to_macos(
+            thread, params,
+        )
+        .await?;
+        assert!(attach_vm.needs_graceful_drop());
+    }
+
+    Ok(())
+}
+
+async fn build_metaspace_oom_probe_memory() -> Result<ristretto_classloader::Memory> {
+    use ristretto_classfile::attributes::ExceptionTableEntry;
+
+    let memory = ristretto_classloader::Memory::new("metaspace-oom-test");
+    let oversized_count = 8usize;
+    let pool_ints = 50_000i32;
+
+    let mut probe_pool = ConstantPool::new();
+    let probe_this = probe_pool.add_class("MetaspaceOomProbe")?;
+    let object_class = probe_pool.add_class("java/lang/Object")?;
+    let oom_class = probe_pool.add_class("java/lang/OutOfMemoryError")?;
+    let mut code = Vec::with_capacity(oversized_count * 2 + 3);
+    for index in 0..oversized_count {
+        let name = format!("OversizedMetaspaceClass{index}");
+        let mut big_pool = ConstantPool::new();
+        let big_this = big_pool.add_class(&name)?;
+        let big_super = big_pool.add_class("java/lang/Object")?;
+        for value in 0..pool_ints {
+            let _ = big_pool.add_integer(value)?;
+        }
+        let big_class = ClassFile {
+            version: ristretto_classfile::JAVA_5,
+            constant_pool: big_pool,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class: big_this,
+            super_class: big_super,
+            ..Default::default()
+        };
+        let mut big_bytes = Vec::new();
+        big_class.to_bytes(&mut big_bytes)?;
+        memory.add_class(&big_bytes).await?;
+
+        let class_ref = probe_pool.add_class(&name)?;
+        code.push(Instruction::New(class_ref));
+        code.push(Instruction::Pop);
+    }
+    code.push(Instruction::Aconst_null);
+    code.push(Instruction::Areturn);
+    let handler_pc = u16::try_from(oversized_count * 4 + 2)?;
+    code.push(Instruction::Areturn);
+
+    let code_name = probe_pool.add_utf8("Code")?;
+    let catch_oom = ristretto_classfile::Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: probe_pool.add_utf8("catchOom")?,
+        descriptor_index: probe_pool.add_utf8("()Ljava/lang/Throwable;")?,
+        attributes: vec![Attribute::Code {
+            name_index: code_name,
+            max_stack: 2,
+            max_locals: 0,
+            code,
+            exception_table: vec![ExceptionTableEntry {
+                range_pc: 0..handler_pc,
+                handler_pc,
+                catch_type: oom_class,
+            }],
+            attributes: Vec::new(),
+        }],
+    };
+    let probe_class = ClassFile {
+        version: ristretto_classfile::JAVA_5,
+        constant_pool: probe_pool,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        this_class: probe_this,
+        super_class: object_class,
+        methods: vec![catch_oom],
+        ..Default::default()
+    };
+    let mut probe_bytes = Vec::new();
+    probe_class.to_bytes(&mut probe_bytes)?;
+    memory.add_class(&probe_bytes).await?;
+    Ok(memory)
+}
+
+#[tokio::test]
+async fn test_max_metaspace_size_without_max_heap_initializes_emergency_oom() -> Result<()> {
+    let memory = build_metaspace_oom_probe_memory().await?;
+    let metaspace_limit = 8 * 1024 * 1024;
+    let configuration = ConfigurationBuilder::new()
+        .class_path(ClassPath::new(vec![ClassPathEntry::Memory(memory.clone())]))
+        .max_metaspace_size(metaspace_limit)
+        .interpreted(true)
+        .build()?;
+    let vm = VM::new(configuration).await?;
+
+    assert_eq!(vm.configuration.max_heap_size(), usize::MAX);
+    assert_eq!(vm.garbage_collector.max_heap_bytes(), usize::MAX);
+    assert_eq!(vm.configuration.max_metaspace_size(), metaspace_limit);
+    assert!(
+        vm.out_of_memory_error().is_some(),
+        "VM with finite -XX:MaxMetaspaceSize must pre-allocate emergency OutOfMemoryError even without -Xmx"
+    );
+
+    // 1. Exhaust metaspace via user class loading and verify Java bytecode catches OutOfMemoryError.
+    let caught = vm
+        .try_invoke(
+            "MetaspaceOomProbe",
+            "catchOom()Ljava/lang/Throwable;",
+            &[] as &[Value],
+        )
+        .await?;
+    let caught_obj = caught.as_object_ref()?;
+    assert_eq!(caught_obj.class().name(), "java/lang/OutOfMemoryError");
+    assert_eq!(caught_obj.value("detailMessage")?.as_string()?, "Metaspace");
+
+    // 2. On a fresh VM with finite -XX:MaxMetaspaceSize and no -Xmx, saturate metaspace to the
+    //    exact cap (leaving zero bootstrap reserve) before any exception is thrown, and verify
+    //    OutOfMemoryError is still catchable without failing recursively during class loading.
+    let zero_slack_config = ConfigurationBuilder::new()
+        .class_path(ClassPath::new(vec![ClassPathEntry::Memory(memory)]))
+        .max_metaspace_size(metaspace_limit)
+        .interpreted(true)
+        .build()?;
+    let zero_slack_vm = VM::new(zero_slack_config).await?;
+    let _ = zero_slack_vm.class("MetaspaceOomProbe").await?;
+    let active = zero_slack_vm
+        .metrics
+        .loaded_class_bytes
+        .load(std::sync::atomic::Ordering::Acquire)
+        .saturating_sub(
+            zero_slack_vm
+                .metrics
+                .unloaded_class_bytes
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+    let remaining = (metaspace_limit as u64).saturating_sub(active);
+    if remaining > 0 {
+        zero_slack_vm.metrics.record_class_loaded(remaining, 0, 0);
+    }
+    let caught_zero_slack = zero_slack_vm
+        .try_invoke(
+            "MetaspaceOomProbe",
+            "catchOom()Ljava/lang/Throwable;",
+            &[] as &[Value],
+        )
+        .await?;
+    assert_eq!(
+        caught_zero_slack.as_object_ref()?.class().name(),
+        "java/lang/OutOfMemoryError"
+    );
+
+    Ok(())
+}

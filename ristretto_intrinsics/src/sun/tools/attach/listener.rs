@@ -8,7 +8,7 @@
 use crate::management::dcmd;
 use crate::management::state::{ManagementState, VmFlagOrigin, VmFlagValue};
 #[cfg(target_family = "unix")]
-use portable_atomic::{AtomicI32, AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use ristretto_classloader::{Object, Value};
 use ristretto_gc::sync::RwLock;
 #[cfg(target_family = "unix")]
@@ -96,6 +96,8 @@ pub(crate) struct AttachState {
     pub(crate) sockets: RwLock<HashMap<i32, AttachSocket>>,
     #[cfg(target_family = "unix")]
     listener: tokio::sync::Mutex<Option<UnixListenerGuard>>,
+    #[cfg(target_family = "unix")]
+    listener_active: AtomicBool,
     #[cfg(target_os = "windows")]
     pub(crate) processes: RwLock<HashMap<i64, WindowsProcessEntry>>,
 }
@@ -109,6 +111,8 @@ impl Default for AttachState {
             sockets: RwLock::new(HashMap::new()),
             #[cfg(target_family = "unix")]
             listener: tokio::sync::Mutex::new(None),
+            #[cfg(target_family = "unix")]
+            listener_active: AtomicBool::new(false),
             #[cfg(target_os = "windows")]
             processes: RwLock::new(HashMap::new()),
         }
@@ -118,6 +122,11 @@ impl Default for AttachState {
 impl AttachState {
     pub(crate) fn for_vm<V: VM + ?Sized>(vm: &V) -> Result<Arc<Self>> {
         vm.resource_manager().get_or_init(Self::default)
+    }
+
+    #[cfg(target_family = "unix")]
+    pub(crate) fn has_active_listener(&self) -> bool {
+        self.listener_active.load(Ordering::Acquire)
     }
 
     #[cfg(target_family = "unix")]
@@ -281,6 +290,7 @@ pub(crate) async fn ensure_unix_listener<T: Thread + 'static>(
         socket_path,
         task,
     });
+    state.listener_active.store(true, Ordering::Release);
     Ok(())
 }
 

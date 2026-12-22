@@ -43,6 +43,10 @@ use tracing::warn;
 pub(crate) const CLASS_FILE_MAJOR_VERSION_OFFSET: u16 =
     ristretto_classfile::CLASS_FILE_MAJOR_VERSION_OFFSET;
 
+/// Cached resolved constant-pool entry (value or cached linkage error).
+pub(crate) type ResolvedConstantEntry =
+    OnceLock<Box<std::result::Result<ClassHeapValue, ClassHeapValue>>>;
+
 /// Java Virtual Machine
 #[derive(Debug)]
 pub struct VM {
@@ -53,6 +57,8 @@ pub struct VM {
     configuration: Configuration,
     /// Module system for runtime module state management.
     module_system: ModuleSystem,
+    /// Immutable root class loader handle for lock-free internal lookups.
+    root_class_loader: Arc<ClassLoader>,
     /// The root class loader
     class_loader: Arc<RwLock<Arc<ClassLoader>>>,
     /// The main class name
@@ -80,8 +86,11 @@ pub struct VM {
     native_memory: NativeMemory,
     /// Per-VM type-erased resource storage for intrinsic subsystems.
     resource_manager: ResourceManager,
-    /// Optional headful or virtual display backend for AWT/Swing.
-    display_backend: Option<Arc<dyn DisplayBackend>>,
+    /// Optional headful or virtual display backend for AWT/Swing (initialized lazily when
+    /// auto-detected so CLI workloads avoid allocating native GUI state during startup).
+    display_backend: OnceLock<Option<Arc<dyn DisplayBackend>>>,
+    /// True when the environment supports a lazy default headful display backend.
+    auto_headful_display: bool,
     /// VM-level sandbox policy for Applets and JNLP applications.
     sandbox_policy: Arc<SandboxPolicy>,
     /// Per-VM telemetry and management metrics.
@@ -103,7 +112,7 @@ pub struct VM {
     string_pool: Arc<StringPool>,
     /// Call site cache for caching resolved call sites.
     call_site_cache: CallSiteCache,
-    pub(crate) resolved_constants: ReferenceCache<OnceLock<Result<ClassHeapValue, ClassHeapValue>>>,
+    pub(crate) resolved_constants: ReferenceCache<ResolvedConstantEntry>,
     /// Method reference cache for caching resolved method references with access checks.
     method_ref_cache: MethodRefCache,
     /// Field reference cache for caching resolved field references.
@@ -143,6 +152,19 @@ pub struct VM {
     vector_type_ids_synced_gen: std::sync::atomic::AtomicU64,
     /// Cached `VmExitState` handle avoiding per-slow-path `ResourceManager` `RwLock` lookups.
     exit_state: OnceLock<Arc<ristretto_types::VmExitState>>,
+    /// Cached `ClassRegistry` handle avoiding per-class `ResourceManager` `RwLock` lookups in `link_class`.
+    class_registry: OnceLock<Arc<ristretto_types::ClassRegistry>>,
+    /// Cached `java/lang/System` class avoiding repeated loader lock + hash lookup in `active_security_manager`.
+    system_class: OnceLock<Arc<Class>>,
+    /// Cached initialized `java/lang/String` class avoiding repeated `thread.class("java.lang.String")`
+    /// lookups on every Rust-to-Java String conversion.
+    string_class: OnceLock<Arc<Class>>,
+    /// Cached instance field slot index of `java/lang/Class.module` for lock-free mirror validation.
+    class_module_slot: OnceLock<usize>,
+    /// Cached linked supertypes (`Object`, `[Cloneable, Serializable]`) shared by every array class.
+    array_supertypes: OnceLock<(Arc<Class>, Vec<Arc<Class>>)>,
+    /// True while `VM::initialize()` is running one-shot JDK bootstrap bytecode.
+    initializing: std::sync::atomic::AtomicBool,
     /// The monitor registry for object monitors.
     monitor_registry: Arc<MonitorRegistry>,
     /// Per-VM JVMTI / JDWP debugging manager (zero overhead when inactive).
@@ -155,6 +177,10 @@ pub struct VM {
     /// before any fields are dropped, making this ordering defense-in-depth rather than the
     /// sole correctness mechanism.
     garbage_collector: Arc<GarbageCollector>,
+    /// Tracks live VM instances on single-threaded `wasm32` so global cooperative scheduler state
+    /// resets after all VM resources drop.
+    #[cfg(target_family = "wasm")]
+    _wasm_rt_guard: crate::fast_jit::wasm_rt::VmLifetimeGuard,
 }
 
 impl Drop for VM {
@@ -186,8 +212,7 @@ impl Drop for VM {
         // freed memory (use after free).
         if let Some(handles) = self.thread_handles.try_write_sync() {
             for handle in handles.values() {
-                handle.thread.interrupt();
-                handle.thread.unpark();
+                handle.thread.wake_for_shutdown();
                 handle.abort();
             }
         }
@@ -209,8 +234,8 @@ impl Drop for VM {
         }
         self.garbage_collector.release_vm_roots();
         // Owning handles held by cancelled tasks keep their objects alive until cancellation completes.
-        if let Err(error) = self.garbage_collector.stop() {
-            warn!("Failed to stop garbage collector: {error}");
+        if let Err(error) = self.garbage_collector.stop_workers() {
+            warn!("Failed to stop garbage collector workers: {error}");
         }
     }
 }
@@ -243,6 +268,32 @@ impl VM {
     #[must_use]
     pub fn class_loader(&self) -> Arc<RwLock<Arc<ClassLoader>>> {
         self.class_loader.clone()
+    }
+
+    /// Returns the immutable root class loader directly without acquiring the async `RwLock`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn root_class_loader(&self) -> &Arc<ClassLoader> {
+        &self.root_class_loader
+    }
+
+    /// Acquires the current root class loader respecting any external `class_loader().write()`
+    /// lock, taking a lock-free `try_read()` fast path without cloning the outer `Arc<RwLock>`.
+    #[inline]
+    pub(crate) async fn read_class_loader(&self) -> Arc<ClassLoader> {
+        if let Ok(guard) = self.class_loader.try_read() {
+            return Arc::clone(&*guard);
+        }
+        Arc::clone(&*self.class_loader.read().await)
+    }
+
+    /// Non-blocking snapshot of the root class loader; returns `None` if write-locked.
+    #[inline]
+    pub(crate) fn try_read_class_loader(&self) -> Option<Arc<ClassLoader>> {
+        self.class_loader
+            .try_read()
+            .ok()
+            .map(|guard| Arc::clone(&*guard))
     }
 
     /// Get the main class
@@ -296,6 +347,50 @@ impl VM {
         self.garbage_collector.collect();
     }
 
+    /// Returns `true` if the VM has active agents, debuggers, dynamically loaded JNI libraries,
+    /// an activated native GUI event loop, or an active Attach API listener that require graceful
+    /// `VM::drop` teardown (`JNI_OnUnload` / agent detach / GUI shutdown / Attach socket unlink)
+    /// instead of a fast OS process exit after `wait_for_non_daemon_threads()`.
+    #[must_use]
+    pub fn needs_graceful_drop(&self) -> bool {
+        self.is_debug_active()
+            || !self.configuration.native_agents().is_empty()
+            || !self.configuration.java_agents().is_empty()
+            || self
+                .resource_manager
+                .get::<ristretto_intrinsics::native_library::NativeLibraries>()
+                .is_some_and(|libs| !libs.is_empty())
+            || self
+                .display_backend
+                .get()
+                .and_then(|backend| backend.as_ref())
+                .is_some_and(|backend| backend.needs_shutdown())
+            || ristretto_intrinsics::has_active_attach_listener(&self.resource_manager)
+    }
+
+    /// Fast synchronous metaspace accounting used by `link_class` when metaspace is unlimited or
+    /// the reservation succeeds without triggering a Full GC.
+    ///
+    /// Returns `Ok(true)` if handled synchronously, `Ok(false)` if a metaspace limit was hit and
+    /// async GC recovery in [`Self::charge_metaspace_for_class`] is required.
+    pub(crate) fn try_charge_metaspace_fast(&self, class: &Class, elapsed_ns: u64) -> bool {
+        if class.is_metaspace_charged() {
+            return true;
+        }
+        let max_metaspace = self.configuration.max_metaspace_size();
+        if max_metaspace != usize::MAX {
+            return false;
+        }
+        if !class.try_claim_metaspace_charge() {
+            return true;
+        }
+        let method_bytes = class.estimated_method_bytes();
+        let total_bytes = class.estimated_metaspace_bytes();
+        self.metrics
+            .record_class_loaded(total_bytes, method_bytes, elapsed_ns);
+        true
+    }
+
     /// Charges estimated class metadata and constant-pool bytes for `class` against the VM's
     /// metaspace budget (`-XX:MaxMetaspaceSize`), at most once per `Class` definition.
     ///
@@ -306,18 +401,11 @@ impl VM {
         class: &Class,
         elapsed_ns: u64,
     ) -> Result<()> {
-        if class.is_metaspace_charged() {
+        if self.try_charge_metaspace_fast(class, elapsed_ns) {
             return Ok(());
         }
-        let method_bytes: u64 = class
-            .methods()
-            .iter()
-            .map(|m| m.code().len() as u64 + 64)
-            .sum();
-        let total_bytes = 256u64
-            .saturating_add((class.class_file().constant_pool.len() as u64).saturating_mul(24))
-            .saturating_add((class.class_file().fields.len() as u64).saturating_mul(48))
-            .saturating_add(method_bytes);
+        let method_bytes = class.estimated_method_bytes();
+        let total_bytes = class.estimated_metaspace_bytes();
         if !class.try_claim_metaspace_charge() {
             return Ok(());
         }
@@ -360,10 +448,94 @@ impl VM {
         Ok(())
     }
 
+    /// Returns the cached [`ristretto_types::ClassRegistry`] for this VM.
+    pub(crate) fn class_registry(&self) -> Result<&Arc<ristretto_types::ClassRegistry>> {
+        if let Some(registry) = self.class_registry.get() {
+            return Ok(registry);
+        }
+        let registry = ristretto_types::ClassRegistry::for_vm(self)?;
+        Ok(self.class_registry.get_or_init(|| registry))
+    }
+
+    /// Returns the cached `java/lang/System` class once loaded.
+    #[inline]
+    pub(crate) fn cached_system_class(&self) -> Option<&Arc<Class>> {
+        self.system_class.get()
+    }
+
+    /// Publishes the loaded `java/lang/System` class for fast security-manager checks.
+    #[inline]
+    pub(crate) fn cache_system_class(&self, class: Arc<Class>) {
+        let _ = self.system_class.set(class);
+    }
+
+    /// Synchronous check for whether a `java.lang.SecurityManager` is currently installed.
+    #[inline]
+    pub(crate) fn has_active_security_manager_sync(&self) -> bool {
+        let system_class = if let Some(cached) = self.system_class.get() {
+            cached
+        } else if let Ok(name) = ristretto_classfile::JavaStr::try_from_str("java/lang/System")
+            && let Some(Ok(loaded)) = self.root_class_loader.find_loaded_or_delegated_sync(name)
+        {
+            self.cache_system_class(loaded);
+            let Some(cached) = self.system_class.get() else {
+                return false;
+            };
+            cached
+        } else {
+            return false;
+        };
+        system_class
+            .static_value("security")
+            .is_ok_and(|v| !v.is_null())
+    }
+
+    /// Returns the cached initialized `java/lang/String` class once loaded.
+    #[inline]
+    pub(crate) fn cached_string_class(&self) -> Option<&Arc<Class>> {
+        self.string_class.get()
+    }
+
+    /// Publishes the initialized `java/lang/String` class for fast `String` allocation.
+    #[inline]
+    pub(crate) fn cache_string_class(&self, class: Arc<Class>) {
+        let _ = self.string_class.set(class);
+    }
+
+    /// Returns the cached linked supertypes (`Object`, `[Cloneable, Serializable]`) for array classes.
+    #[inline]
+    pub(crate) fn cached_array_supertypes(&self) -> Option<&(Arc<Class>, Vec<Arc<Class>>)> {
+        self.array_supertypes.get()
+    }
+
+    /// Publishes the linked supertypes shared by all VM-synthesized array classes.
+    #[inline]
+    pub(crate) fn cache_array_supertypes(&self, parent: Arc<Class>, interfaces: Vec<Arc<Class>>) {
+        let _ = self.array_supertypes.set((parent, interfaces));
+    }
+
+    /// Returns the cached instance field slot index for `java/lang/Class.module`.
+    #[inline]
+    pub(crate) fn class_module_slot(&self, class_mirror_class: &Class) -> Option<usize> {
+        if let Some(&slot) = self.class_module_slot.get() {
+            return Some(slot);
+        }
+        let layout = class_mirror_class.instance_layout().ok()?;
+        let slot = layout
+            .fields
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, f)| f.name() == "module")
+            .map(|(idx, _)| idx)?;
+        let _ = self.class_module_slot.set(slot);
+        Some(slot)
+    }
+
     /// Registers the VM's [`ClassUnloadingHook`] with its garbage collector using a weak VM
     /// back-reference so the collector never keeps the VM alive past drop.
     pub(crate) fn register_class_unloading_hook(self: &Arc<Self>) {
-        let _ = ristretto_types::ClassRegistry::for_vm(&**self);
+        let _ = self.class_registry();
         self.garbage_collector
             .register_class_unloading_hook(Arc::new(VmClassUnloadingHook(Arc::downgrade(self))));
     }
@@ -373,7 +545,7 @@ impl VM {
             .for_each_unloadable_table(|_, table| {
                 for entry in table.entries() {
                     if let Some(outcome) = entry.get() {
-                        let hdr = match outcome {
+                        let hdr = match outcome.as_ref() {
                             Ok(val) | Err(val) => val.raw_header(),
                         };
                         if !hdr.is_null() {
@@ -397,7 +569,7 @@ impl VM {
             }
             for entry in table.entries() {
                 if let Some(outcome) = entry.get() {
-                    let hdr = match outcome {
+                    let hdr = match outcome.as_ref() {
                         Ok(val) | Err(val) => val.raw_header(),
                     };
                     if !hdr.is_null() {
@@ -468,14 +640,14 @@ impl VM {
                         entry.references_unloaded(&unloaded_class_ptrs, &unloaded_type_ids)
                     })
             });
+        self.reg_vm_cache
+            .on_classes_unloaded(&unloaded_class_ptrs, &unloaded_type_ids);
         if let Some(compiler) = &self.compiler {
             compiler.on_classes_unloaded(&unloaded_class_ptrs, &unloaded_type_ids);
         }
 
         // Prune weak-hidden array caches and loading constraints on built-in loaders.
-        if let Ok(root_loader) = self.class_loader.try_read() {
-            root_loader.prune_weak_classes_chain();
-        }
+        self.root_class_loader.prune_weak_classes_chain();
 
         // Release remaining roots, recycle `TypeTable` IDs, and credit metaspace metrics.
         for (_, class) in &pending.dead_classes {
@@ -503,10 +675,54 @@ impl VM {
         self.garbage_collector.statistics().unwrap_or_default()
     }
 
-    /// Returns the attached display backend, if configured.
+    /// Returns the attached display backend, initializing the default headful backend lazily when
+    /// applicable.
     #[must_use]
     pub fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
-        self.display_backend.clone()
+        self.display_backend
+            .get_or_init(|| {
+                #[cfg(feature = "gui")]
+                if self.auto_headful_display {
+                    let backend = ristretto_gui::default_display_backend();
+                    if backend.is_headful() {
+                        return Some(backend);
+                    }
+                }
+                None
+            })
+            .clone()
+    }
+
+    /// Returns `true` if a display backend is attached or can be lazily created on demand.
+    #[must_use]
+    pub fn has_display_backend(&self) -> bool {
+        Self::has_display_backend_state(&self.display_backend, self.auto_headful_display)
+    }
+
+    /// Returns `true` if a headful display backend is attached or can be lazily created on demand.
+    #[must_use]
+    pub fn has_headful_display(&self) -> bool {
+        Self::has_headful_display_state(&self.display_backend, self.auto_headful_display)
+    }
+
+    fn has_display_backend_state(
+        display_backend: &OnceLock<Option<Arc<dyn DisplayBackend>>>,
+        auto_headful_display: bool,
+    ) -> bool {
+        match display_backend.get() {
+            Some(backend) => backend.is_some(),
+            None => auto_headful_display,
+        }
+    }
+
+    fn has_headful_display_state(
+        display_backend: &OnceLock<Option<Arc<dyn DisplayBackend>>>,
+        auto_headful_display: bool,
+    ) -> bool {
+        match display_backend.get() {
+            Some(backend) => backend.as_ref().is_some_and(|b| b.is_headful()),
+            None => auto_headful_display,
+        }
     }
 
     /// Returns the VM-level sandbox policy.
@@ -579,6 +795,19 @@ impl VM {
         self.compiler
             .as_ref()
             .is_some_and(|compiler| !compiler.is_interpreted())
+    }
+
+    /// Returns `true` while `VM::initialize()` is executing one-shot JDK bootstrap bytecode.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_initializing(&self) -> bool {
+        self.initializing.load(Ordering::Acquire)
+    }
+
+    /// Sets whether `VM::initialize()` is actively running one-shot JDK bootstrap bytecode.
+    #[inline]
+    pub(crate) fn set_initializing(&self, active: bool) {
+        self.initializing.store(active, Ordering::Release);
     }
 
     /// Snapshots lifetime execution/compilation coverage in an instrumented build.
@@ -1375,7 +1604,15 @@ impl ristretto_types::VM for VM {
     }
 
     fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
-        self.display_backend.clone()
+        Self::display_backend(self)
+    }
+
+    fn has_display_backend(&self) -> bool {
+        Self::has_display_backend(self)
+    }
+
+    fn has_headful_display(&self) -> bool {
+        Self::has_headful_display(self)
     }
 
     fn sandbox_policy(&self) -> Option<&Arc<SandboxPolicy>> {

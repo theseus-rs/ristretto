@@ -7,14 +7,14 @@ use crate::flat_fast;
 use crate::frame::Frame;
 use crate::local_variables::FrameValue;
 use crate::reference_cache::ReferenceCache;
-use ahash::AHashSet;
-use dashmap::DashMap;
+use ahash::{AHashMap, AHashSet};
 use ristretto_classfile::{
     CLASS_INITIALIZER_NAME, CONSTRUCTOR_NAME, FieldAccessFlags, FieldType, JAVA_9,
 };
 use ristretto_classloader::{
     Class, Field, FlatFieldKind, FlatObjectView, FlatReferenceMut, StaticFieldStorage, Value,
 };
+use ristretto_gc::sync::RwLock;
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -39,7 +39,7 @@ enum FieldStorage {
 struct ReceiverChecks {
     first_type_id: AtomicU32,
     first: OnceLock<Arc<Class>>,
-    others: OnceLock<DashMap<usize, Arc<Class>>>,
+    others: OnceLock<RwLock<AHashMap<usize, Arc<Class>>>>,
 }
 
 impl ReceiverChecks {
@@ -61,7 +61,7 @@ impl ReceiverChecks {
             || self
                 .others
                 .get()
-                .is_some_and(|others| others.contains_key(&(ptr as usize)))
+                .is_some_and(|others| others.read().contains_key(&(ptr as usize)))
     }
 
     #[inline]
@@ -82,14 +82,15 @@ impl ReceiverChecks {
         }
         self.others
             .get()
-            .is_some_and(|others| others.contains_key(&(ptr as usize)))
+            .is_some_and(|others| others.read().contains_key(&(ptr as usize)))
     }
 
     fn insert(&self, class: &Arc<Class>) {
         let first = self.first.get_or_init(|| class.clone());
         if !Arc::ptr_eq(first, class) {
             self.others
-                .get_or_init(DashMap::new)
+                .get_or_init(|| RwLock::new(AHashMap::new()))
+                .write()
                 .entry(Arc::as_ptr(class) as usize)
                 .or_insert_with(|| class.clone());
         }
@@ -103,8 +104,9 @@ impl ReceiverChecks {
         }
         if let Some(others) = self.others.get()
             && others
-                .iter()
-                .any(|entry| unloaded_class_ptrs.contains(entry.key()))
+                .read()
+                .keys()
+                .any(|key| unloaded_class_ptrs.contains(key))
         {
             return true;
         }
@@ -545,19 +547,6 @@ impl ResolvedFieldRef {
             .map_err(|error| PoisonedLock(error.to_string()))
     }
 
-    /// Zero-refcount fast read of an already-initialized static field into a [`FrameValue`].
-    #[inline]
-    pub(crate) fn try_get_static_raw(&self) -> Option<FrameValue> {
-        let FieldStorage::Static(storage) = &self.storage else {
-            return None;
-        };
-        if !matches!(self.declaring_class.is_initialized(), Ok(true)) {
-            return None;
-        }
-        let guard = storage.read().ok()?;
-        Some(FrameValue::from_value(&guard))
-    }
-
     /// Fast write of an already-initialized primitive or null static field from a [`FrameValue`].
     /// Returns `Ok(false)` for non-null references or uninitialized classes so caller falls back.
     #[inline]
@@ -630,14 +619,36 @@ impl ResolvedFieldRef {
 }
 
 pub(crate) async fn resolve_field_ref(frame: &Frame, index: u16) -> Result<Arc<ResolvedFieldRef>> {
-    let Some(entry) = frame.field_refs()?.get(index) else {
+    let field_refs = frame.field_refs()?;
+    if !field_refs.is_invalidated() {
+        let Some(entry) = field_refs.get(index) else {
+            return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(index).into());
+        };
+        // Preserve the interpreter's cache-hit path without upgrading its weak thread.
+        if let Some(resolved) = entry.get() {
+            return Ok(resolved.clone());
+        }
+        let thread = frame.thread()?;
+        return resolve_field_reference_in_class_file(
+            &thread,
+            frame.class(),
+            frame.class_file(),
+            entry,
+            index,
+        )
+        .await;
+    }
+    let thread = frame.thread()?;
+    let fresh_refs = thread
+        .vm()?
+        .field_ref_cache()
+        .for_class_file(frame.class(), frame.method_class_file());
+    let Some(entry) = fresh_refs.get(index) else {
         return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(index).into());
     };
-    // Preserve the interpreter's cache-hit path without upgrading its weak thread.
     if let Some(resolved) = entry.get() {
         return Ok(resolved.clone());
     }
-    let thread = frame.thread()?;
     resolve_field_reference_in_class_file(&thread, frame.class(), frame.class_file(), entry, index)
         .await
 }
@@ -674,18 +685,22 @@ pub(crate) async fn resolve_field_reference_in_class_file(
     let pool = &class_file.constant_pool;
     let (class_index, name_and_type) = pool.try_get_field_ref(index)?;
     let (name_index, descriptor_index) = pool.try_get_name_and_type(*name_and_type)?;
-    let name = pool.try_get_utf8(*name_index)?.to_string();
-    let descriptor = pool.try_get_utf8(*descriptor_index)?.to_string();
-    let field_type = FieldType::parse(&descriptor)?;
+    let name_java = pool.try_get_utf8(*name_index)?;
+    let descriptor_java = pool.try_get_utf8(*descriptor_index)?;
+    FieldType::validate_descriptor(descriptor_java)?;
     let target = crate::instruction::resolve_symbolic_class(
         thread,
         caller,
         pool.try_get_class(*class_index)?,
     )
     .await?;
+    let name = name_java.to_str_lossy();
     let (declaring_class, field) = target
-        .resolve_field(&name, Some(&field_type))?
-        .ok_or_else(|| NoSuchFieldError([target.name(), ".", &name, ":", &descriptor].concat()))?;
+        .resolve_field_by_descriptor(name.as_ref(), descriptor_java.as_bytes())?
+        .ok_or_else(|| {
+            let descriptor = descriptor_java.to_str_lossy();
+            NoSuchFieldError([target.name(), ".", name.as_ref(), ":", descriptor.as_ref()].concat())
+        })?;
     let protected_receiver =
         check_access(thread, caller, &target, &declaring_class, &field).await?;
     enforce_field_loading_constraints(caller, &declaring_class, &field)?;
@@ -717,6 +732,84 @@ pub(crate) async fn resolve_field_reference_in_class_file(
         receivers: ReceiverChecks::default(),
     });
     Ok(entry.get_or_init(|| resolved).clone())
+}
+
+/// Synchronously resolves a constant-pool field reference when the target class is already
+/// loaded/linked and access checks succeed without async nestmate resolution.
+///
+/// Returns `None` on any miss or failure so the caller falls back cleanly to async
+/// [`resolve_field_reference_in_class_file`].
+pub(crate) fn try_resolve_field_ref_sync(
+    vm: &crate::VM,
+    caller: &Arc<Class>,
+    class_file: &ristretto_classfile::ClassFile<'static>,
+    entry: &FieldRefEntry,
+    index: u16,
+) -> Option<Arc<ResolvedFieldRef>> {
+    if let Some(resolved) = entry.get() {
+        return Some(resolved.clone());
+    }
+    let pool = &class_file.constant_pool;
+    let (class_index, name_and_type) = pool.try_get_field_ref(index).ok()?;
+    let (name_index, descriptor_index) = pool.try_get_name_and_type(*name_and_type).ok()?;
+    let name_java = pool.try_get_utf8(*name_index).ok()?;
+    let descriptor_java = pool.try_get_utf8(*descriptor_index).ok()?;
+    FieldType::validate_descriptor(descriptor_java).ok()?;
+    let target = crate::instruction::method_resolver::try_resolve_symbolic_class_sync(
+        vm,
+        caller,
+        pool.try_get_class(*class_index).ok()?,
+    )?;
+    let name = name_java.to_str_lossy();
+    let (declaring_class, field) = target
+        .resolve_field_by_descriptor(name.as_ref(), descriptor_java.as_bytes())
+        .ok()??;
+    let flags = field.access_flags();
+    let protected_receiver =
+        if Arc::ptr_eq(caller, &declaring_class) || flags.contains(FieldAccessFlags::PUBLIC) {
+            None
+        } else if flags.contains(FieldAccessFlags::PRIVATE) {
+            return None;
+        } else if same_runtime_package(caller, &declaring_class).ok()? {
+            None
+        } else if flags.contains(FieldAccessFlags::PROTECTED)
+            && is_subclass_or_same(caller, &declaring_class).ok()?
+            && (flags.contains(FieldAccessFlags::STATIC)
+                || is_subclass_or_same(&target, caller).ok()?
+                || is_subclass_or_same(caller, &target).ok()?)
+        {
+            (!flags.contains(FieldAccessFlags::STATIC)).then(|| caller.clone())
+        } else {
+            return None;
+        };
+    enforce_field_loading_constraints(caller, &declaring_class, &field).ok()?;
+    let slot = declaring_class.field_storage_slot(&field).ok()?;
+    let storage = if flags.contains(FieldAccessFlags::STATIC) {
+        FieldStorage::Static(declaring_class.static_storage(slot).ok()?)
+    } else {
+        let layout = declaring_class.instance_layout().ok()?;
+        let (byte_offset, kind) = declaring_class.field_byte_offset(slot).ok()?;
+        let is_volatile = flags.contains(FieldAccessFlags::VOLATILE);
+        let is_referent = layout.referent_byte_offset == Some(byte_offset);
+        FieldStorage::Instance {
+            byte_offset,
+            kind,
+            is_volatile,
+            is_referent,
+        }
+    };
+    let is_final = flags.contains(FieldAccessFlags::FINAL);
+    let is_volatile = flags.contains(FieldAccessFlags::VOLATILE);
+    let resolved = Arc::new(ResolvedFieldRef {
+        declaring_class,
+        field,
+        storage,
+        is_final,
+        is_volatile,
+        protected_receiver,
+        receivers: ReceiverChecks::default(),
+    });
+    Some(entry.get_or_init(|| resolved).clone())
 }
 
 fn same_runtime_package(first: &Arc<Class>, second: &Arc<Class>) -> Result<bool> {

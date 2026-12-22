@@ -168,7 +168,7 @@ pub(crate) fn is_stack_sensitive_method(class: &Class, method: &Method) -> bool 
     false
 }
 
-pub(super) fn can_redefine_classes(vm: &VM) -> bool {
+pub(crate) fn can_redefine_classes(vm: &VM) -> bool {
     vm.is_debug_active()
         || ristretto_types::InstrumentationManager::for_vm(vm).is_ok_and(|manager| {
             manager.agents().iter().any(|agent| {

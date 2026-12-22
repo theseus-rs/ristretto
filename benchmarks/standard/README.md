@@ -5,7 +5,7 @@ Cross-platform (Windows, Linux, macOS) benchmark harness comparing **Ristretto**
 - **Are We Fast Yet (AWFY, 14 benchmarks — MIT)**: `Bounce`, `List`, `Mandelbrot`, `NBody`, `Permute`, `Queens`, `Sieve`, `Storage`, `Towers` (micro) and `CD`, `DeltaBlue`, `Havlak`, `Json`, `Richards` (macro).
 - **NIST SciMark 2.0 (5 numeric kernels — Public Domain)**: `SciMark_FFT`, `SciMark_SOR`, `SciMark_MonteCarlo`, `SciMark_SparseMatMult`, `SciMark_LU`.
 
-See [PERFORMANCE.md](PERFORMANCE.md) for current recorded results, SVG charts, and JIT telemetry audit, and [OPTIMIZATION_ROADMAP.md](OPTIMIZATION_ROADMAP.md) for the prioritized pure-Rust Cranelift optimization roadmap to reach **≥ 50% geomean of OpenJDK 25 C2** (with **≥ 35% floor** on every benchmark).
+See [PERFORMANCE.md](PERFORMANCE.md) for current recorded results, SVG charts, and JIT telemetry audit.
 
 ## Zero-Vendor Upstream Sources
 

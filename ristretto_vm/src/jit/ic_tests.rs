@@ -49,12 +49,16 @@ async fn pic_states_and_invalidation_under_live_vm() -> crate::Result<()> {
         Ok(class)
     };
 
+    let object = thread.class("java/lang/Object").await?;
     let base = make_class("PicWhiteboxBase", "java/lang/Object", 0)?;
+    base.set_parent(Some(object))?;
+    base.finalize_field_layout()?;
     thread.register_class(base.clone()).await?;
     let mut subs = Vec::new();
     for i in 1..=5i8 {
         let sub = make_class(&format!("PicWhiteboxSub{i}"), "PicWhiteboxBase", i * 10)?;
         sub.set_parent(Some(base.clone()))?;
+        sub.finalize_field_layout()?;
         thread.register_class(sub.clone()).await?;
         subs.push(sub);
     }
@@ -729,13 +733,18 @@ async fn on_classes_unloaded_evicts_retires_and_resets_fast_jit_caches() -> crat
         )?)
     };
 
+    let object = thread.class("java/lang/Object").await?;
     let base = make_class("UnloadIcBase", "java/lang/Object", 0)?;
+    base.set_parent(Some(object))?;
+    base.finalize_field_layout()?;
     thread.register_class(base.clone()).await?;
     let sub1 = make_class("UnloadIcSub1", "UnloadIcBase", 11)?;
     sub1.set_parent(Some(base.clone()))?;
+    sub1.finalize_field_layout()?;
     thread.register_class(sub1.clone()).await?;
     let sub2 = make_class("UnloadIcSub2", "UnloadIcBase", 22)?;
     sub2.set_parent(Some(base.clone()))?;
+    sub2.finalize_field_layout()?;
     thread.register_class(sub2.clone()).await?;
 
     let mut cpool = ConstantPool::default();
@@ -782,7 +791,8 @@ async fn on_classes_unloaded_evicts_retires_and_resets_fast_jit_caches() -> crat
     let sub2_tid = sub2.gc_type_id(gc)?;
     let compiler = vm.compiler().expect("JIT compiler enabled");
 
-    // 1. Stack-sensitive method populates negative `FastCacheEntry { function: None }`.
+    // 1. Stack-sensitive method populates negative `FastCacheEntry { function: None }` and sets
+    //    `JIT_GATE_FAST_REJECTED` so future `compile_fast` calls short-circuit immediately.
     let class_cls = thread.class("java/lang/Class").await?;
     let for_name = class_cls.try_get_method("forName", "(Ljava/lang/String;)Ljava/lang/Class;")?;
     assert!(
@@ -790,6 +800,10 @@ async fn on_classes_unloaded_evicts_retires_and_resets_fast_jit_caches() -> crat
             .compile_fast(&vm, &thread, &class_cls, &for_name)
             .await
             .is_none()
+    );
+    assert_ne!(
+        for_name.jit_gate_flags() & Method::JIT_GATE_FAST_REJECTED,
+        0
     );
 
     // 2. Populate CallIc with `sub1` and `sub2`, then unload `sub1_tid` -> retires from fast_cache.
@@ -1499,5 +1513,312 @@ async fn deopt_frame_reconstruction_and_direct_osr_entry() -> crate::Result<()> 
     );
     assert!(!compiler.stabilized_mega_callees.contains(&inner_key));
 
+    Ok(())
+}
+
+#[test]
+fn fast_rejection_checks_generation_and_latch_is_monotonic() -> crate::Result<()> {
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+
+    let compiler = Compiler::new(false, false).expect("JIT compiler");
+
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("RejectionGenerationTest")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let code_utf8 = cp.add_utf8("Code")?;
+    let m_name = cp.add_utf8("noop")?;
+    let m_desc = cp.add_utf8("()V")?;
+    let class = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: cp,
+            this_class,
+            super_class,
+            methods: vec![ristretto_classfile::Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                name_index: m_name,
+                descriptor_index: m_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_utf8,
+                    max_stack: 1,
+                    max_locals: 0,
+                    code: vec![Instruction::Return],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            }],
+            ..Default::default()
+        },
+    )?;
+    let method = class.try_get_method("noop", "()V")?;
+    let key = cache_key(&method);
+    let declaring_class_ptr = Arc::as_ptr(&class) as usize;
+
+    assert!(!compiler.has_fast_cache_entries());
+    let gen0 = compiler
+        .generation
+        .load(std::sync::atomic::Ordering::Acquire);
+
+    // Simulate concurrent `invalidate_all()` advancing `generation` before a stale rejection lands.
+    compiler.invalidate_all();
+    compiler.publish_fast_rejection(key, declaring_class_ptr, &method, gen0, true);
+    assert!(
+        !compiler.fast_cache.contains_key(&key),
+        "stale pre-invalidation rejection must not be published into fast_cache"
+    );
+    assert_eq!(
+        method.jit_gate_flags() & Method::JIT_GATE_FAST_REJECTED,
+        0,
+        "stale pre-invalidation rejection must not set JIT_GATE_FAST_REJECTED"
+    );
+    assert!(!compiler.has_fast_cache_entries());
+
+    // A rejection matching the current generation publishes cleanly and latches `has_fast_cache_entries`.
+    let gen1 = compiler
+        .generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    compiler.publish_fast_rejection(key, declaring_class_ptr, &method, gen1, true);
+    assert!(compiler.has_fast_cache_entries());
+    assert!(compiler.is_fast_rejected(&class, &method));
+    assert_ne!(method.jit_gate_flags() & Method::JIT_GATE_FAST_REJECTED, 0);
+
+    // Subsequent `invalidate_all()` clears `fast_cache` without resetting the monotonic latch.
+    compiler.invalidate_all();
+    assert!(!compiler.fast_cache.contains_key(&key));
+    assert!(
+        compiler.has_fast_cache_entries(),
+        "fast_cache_has_entries must remain latched monotonically across invalidate_all()"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises OSR deopt eviction, blacklisting, gate flags, and unloadable-class tombstone cleanup"
+)]
+async fn on_deopt_evicts_osr_updates_gate_flags_and_cleans_unloaded_tombstones() -> crate::Result<()>
+{
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, MethodAccessFlags};
+    use ristretto_jit::fast::FastValueKind;
+
+    let configuration = crate::ConfigurationBuilder::new()
+        .batch_compilation(false)
+        .build()?;
+    let vm = crate::VM::new(configuration).await?;
+    let thread = vm.primordial_thread().await?;
+    let compiler = vm.compiler().expect("JIT compiler enabled");
+
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class("DeoptOsrCleanupTest")?;
+    let super_class = pool.add_class("java/lang/Object")?;
+    let code_name = pool.add_utf8("Code")?;
+    let make_loop_method = |pool: &mut ConstantPool<'_>, name: &str| -> crate::Result<_> {
+        Ok(ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8(name)?,
+            descriptor_index: pool.add_utf8("(I)I")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 3,
+                code: vec![
+                    Instruction::Iconst_0,
+                    Instruction::Istore_1,
+                    Instruction::Iconst_0,
+                    Instruction::Istore_2,
+                    Instruction::Iload_2,
+                    Instruction::Iload_0,
+                    Instruction::If_icmpge(13),
+                    Instruction::Iload_1,
+                    Instruction::Iload_2,
+                    Instruction::Iadd,
+                    Instruction::Istore_1,
+                    Instruction::Iinc(2, 1),
+                    Instruction::Goto(-12),
+                    Instruction::Iload_1,
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        })
+    };
+    let methods = vec![
+        make_loop_method(&mut pool, "osrOnlyLoop")?,
+        make_loop_method(&mut pool, "fastThenDeoptLoop")?,
+        make_loop_method(&mut pool, "subThresholdDeoptLoop")?,
+    ];
+    let class = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: pool,
+            this_class,
+            super_class,
+            methods,
+            ..Default::default()
+        },
+    )?;
+    thread.register_class(class.clone()).await?;
+    let class = thread
+        .load_referenced_class(&class, class.java_name())
+        .await?;
+    let class_ptr = Arc::as_ptr(&class) as usize;
+    let local_kinds = [FastValueKind::Int, FastValueKind::Int, FastValueKind::Int];
+
+    // 1. OSR-only method (never populated in `fast_cache`) hits 4 deopts:
+    //    - Deopts 1..3 evict `osr_cache` + `osr_bci_index` (status becomes `None`) and allow recompile.
+    //    - Deopt 4 blacklists both `fast_cache` and `osr_cache` with `declaring_class_ptr == class_ptr`
+    //      (never `0`), marks `osr_bci_status == Some(false)`, sets `JIT_GATE_FAST_REJECTED`, and
+    //      prevents subsequent `compile_osr` / `compile_fast` from re-entering compiled code.
+    let osr_only = class.try_get_method("osrOnlyLoop", "(I)I")?;
+    let osr_only_key = cache_key(&osr_only);
+    let osr_key = (osr_only_key, 4usize, local_kinds.to_vec());
+
+    for deopt_num in 1..4u32 {
+        let osr_fn = compiler
+            .compile_osr(&vm, &thread, &class, &osr_only, 4, &local_kinds)
+            .await;
+        assert!(
+            osr_fn.is_some(),
+            "OSR compile before deopt #{deopt_num} must succeed"
+        );
+        assert_eq!(compiler.osr_bci_status(&osr_only, 4), Some(true));
+        compiler.on_deopt(&class, &osr_only);
+        assert!(
+            !compiler.osr_cache.contains_key(&osr_key),
+            "deopt #{deopt_num} below threshold must evict osr_cache entry"
+        );
+        assert_eq!(
+            compiler.osr_bci_status(&osr_only, 4),
+            None,
+            "deopt #{deopt_num} below threshold must clear osr_bci_index"
+        );
+        assert_eq!(
+            osr_only.jit_gate_flags() & Method::JIT_GATE_FAST_REJECTED,
+            0,
+            "deopt #{deopt_num} below threshold must not set JIT_GATE_FAST_REJECTED"
+        );
+    }
+
+    // Recompile OSR once more and trigger deopt #4 (blacklist threshold) while `fast_cache` is empty.
+    assert!(!compiler.fast_cache.contains_key(&osr_only_key));
+    let osr_fn4 = compiler
+        .compile_osr(&vm, &thread, &class, &osr_only, 4, &local_kinds)
+        .await;
+    assert!(osr_fn4.is_some());
+    compiler.on_deopt(&class, &osr_only);
+
+    let fast_tombstone = compiler
+        .fast_cache
+        .get(&osr_only_key)
+        .expect("deopt #4 must install fast_cache tombstone");
+    assert!(fast_tombstone.function.is_none());
+    assert_eq!(
+        fast_tombstone.declaring_class_ptr, class_ptr,
+        "fast_cache tombstone must record real declaring_class_ptr, never 0"
+    );
+    drop(fast_tombstone);
+
+    let osr_tombstone = compiler
+        .osr_cache
+        .get(&osr_key)
+        .expect("deopt #4 must install osr_cache tombstone");
+    assert!(osr_tombstone.function.is_none());
+    assert_eq!(osr_tombstone.declaring_class_ptr, class_ptr);
+    drop(osr_tombstone);
+
+    assert_eq!(
+        compiler.osr_bci_status(&osr_only, 4),
+        Some(false),
+        "blacklisted OSR loop header must report Some(false) to stop OSR re-entry"
+    );
+    assert_eq!(
+        osr_only.jit_gate_flags() & Method::JIT_GATE_FAST_COMPILED,
+        0
+    );
+    assert_ne!(
+        osr_only.jit_gate_flags() & Method::JIT_GATE_FAST_REJECTED,
+        0
+    );
+
+    // Subsequent `compile_osr` (same or alternate local kinds) and `compile_fast` stay rejected.
+    assert!(
+        compiler
+            .compile_osr(&vm, &thread, &class, &osr_only, 4, &local_kinds)
+            .await
+            .is_none()
+    );
+    assert!(
+        compiler
+            .compile_osr(&vm, &thread, &class, &osr_only, 4, &[])
+            .await
+            .is_none()
+    );
+    assert_eq!(compiler.osr_bci_status(&osr_only, 4), Some(false));
+    assert!(
+        compiler
+            .compile_fast(&vm, &thread, &class, &osr_only)
+            .await
+            .is_none()
+    );
+
+    // 2. Compiled fast method hitting deopt #3 (evicting fast_cache and clearing FAST_COMPILED)
+    //    followed immediately by in-flight deopt #4 (without recompiling first) still records the
+    //    real `declaring_class_ptr` and synchronizes gate flags.
+    let fast_deopt = class.try_get_method("fastThenDeoptLoop", "(I)I")?;
+    let fast_deopt_key = cache_key(&fast_deopt);
+    assert!(
+        compiler
+            .compile_fast(&vm, &thread, &class, &fast_deopt)
+            .await
+            .is_some()
+    );
+    assert_ne!(
+        fast_deopt.jit_gate_flags() & Method::JIT_GATE_FAST_COMPILED,
+        0
+    );
+    compiler.on_deopt(&class, &fast_deopt);
+    assert_eq!(
+        fast_deopt.jit_gate_flags() & Method::JIT_GATE_FAST_COMPILED,
+        0,
+        "evicting compiled method on deopt must clear JIT_GATE_FAST_COMPILED"
+    );
+    assert!(!compiler.fast_cache.contains_key(&fast_deopt_key));
+    for _ in 0..3 {
+        compiler.on_deopt(&class, &fast_deopt);
+    }
+    let fast_tombstone2 = compiler
+        .fast_cache
+        .get(&fast_deopt_key)
+        .expect("4th deopt must install tombstone");
+    assert_eq!(fast_tombstone2.declaring_class_ptr, class_ptr);
+    drop(fast_tombstone2);
+    assert_ne!(
+        fast_deopt.jit_gate_flags() & Method::JIT_GATE_FAST_REJECTED,
+        0
+    );
+
+    // 3. Method that deopts once (below threshold) has its `deopt_counts` entry cleaned on unload.
+    let sub_deopt = class.try_get_method("subThresholdDeoptLoop", "(I)I")?;
+    let sub_deopt_key = cache_key(&sub_deopt);
+    compiler.on_deopt(&class, &sub_deopt);
+    assert!(compiler.deopt_counts.contains_key(&sub_deopt_key));
+
+    // 4. Unloading the declaring class must evict ALL tombstones, OSR entries, and deopt counts.
+    compiler.on_classes_unloaded(&ahash::AHashSet::from([class_ptr]), &ahash::AHashSet::new());
+    assert!(!compiler.fast_cache.contains_key(&osr_only_key));
+    assert!(!compiler.fast_cache.contains_key(&fast_deopt_key));
+    assert!(!compiler.osr_cache.contains_key(&osr_key));
+    assert_eq!(compiler.osr_bci_status(&osr_only, 4), None);
+    assert!(!compiler.deopt_counts.contains_key(&osr_only_key));
+    assert!(!compiler.deopt_counts.contains_key(&fast_deopt_key));
+    assert!(!compiler.deopt_counts.contains_key(&sub_deopt_key));
     Ok(())
 }

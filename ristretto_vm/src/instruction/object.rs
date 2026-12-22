@@ -309,8 +309,9 @@ pub(crate) async fn new(
     // subsequent `new` instructions allocate synchronously via TLAB bump pointer.
     if matches!(class.is_initialized(), Ok(true))
         && let Ok(entries) = frame.alloc_refs()
+        && !entries.is_invalidated()
         && let Some(entry) = entries.get(index)
-        && entry.instance.get().is_none()
+        && entry.instance().is_none()
         && let (Ok(type_id), Ok(layout)) = (class.gc_type_id(gc), class.instance_layout())
     {
         let size = layout.instance_size as usize;
@@ -319,9 +320,7 @@ pub(crate) async fn new(
         } else {
             0
         };
-        let _ = entry
-            .instance
-            .set((type_id, size, extra_flags, class.clone()));
+        entry.set_instance((type_id, size, extra_flags, class.clone()));
     }
     // Allocate object with all instance fields zeroed (does NOT call constructor)
     let object = GcObject::try_new_instance_async(gc, &class).await?;
@@ -341,19 +340,12 @@ pub(crate) fn check_new_target(class: &Class) -> Result<()> {
     Ok(())
 }
 
-fn cache_type_check(
-    frame: &Frame,
-    class_index: u16,
+pub(crate) fn cache_type_check_entry(
+    entry: &flat_fast::AllocRefEntry,
     target: &Arc<Class>,
     gc: &ristretto_gc::GarbageCollector,
 ) {
-    let Ok(entries) = frame.alloc_refs() else {
-        return;
-    };
-    let Some(entry) = entries.get(class_index) else {
-        return;
-    };
-    if entry.type_check.get().is_some() {
+    if entry.type_check().is_some() {
         return;
     }
     let cached = if target.name() == "java/lang/Object" {
@@ -392,8 +384,26 @@ fn cache_type_check(
         None
     };
     if let Some(cached) = cached {
-        let _ = entry.type_check.set(cached);
+        entry.set_type_check(cached);
     }
+}
+
+fn cache_type_check(
+    frame: &Frame,
+    class_index: u16,
+    target: &Arc<Class>,
+    gc: &ristretto_gc::GarbageCollector,
+) {
+    let Ok(entries) = frame.alloc_refs() else {
+        return;
+    };
+    if entries.is_invalidated() {
+        return;
+    }
+    let Some(entry) = entries.get(class_index) else {
+        return;
+    };
+    cache_type_check_entry(entry, target, gc);
 }
 
 /// # References
@@ -431,6 +441,57 @@ pub(crate) async fn checkcast(
     Ok(Continue)
 }
 
+/// Returns `true` when `instanceof <class_name>` can safely short-circuit to `false` without
+/// eagerly loading an unloaded same-package JDK bootstrap class (e.g. `java/lang/VirtualThread`
+/// or `java/util/HashMap$TreeNode`). Because every superclass and interface of a live class
+/// instance or linked reference array is already loaded, an unloaded class cannot be a supertype
+/// of `object` — except for primitive arrays, which are allocated directly with fixed GC type IDs
+/// without loading `[T`, `java/lang/Cloneable`, or `java/io/Serializable`.
+async fn can_short_circuit_unloaded_instanceof(
+    frame: &Frame,
+    thread: &Thread,
+    object: &GcObject,
+    class_name: &ristretto_classfile::JavaStr,
+) -> bool {
+    if object.is_primitive_array()
+        || class_name.as_bytes().starts_with(b"[")
+        || matches!(
+            class_name.as_bytes(),
+            b"java/lang/Cloneable" | b"java/io/Serializable"
+        )
+    {
+        return false;
+    }
+    let caller = frame.class();
+    let caller_name = caller.name();
+    if !(caller_name.starts_with("java/")
+        || caller_name.starts_with("jdk/")
+        || caller_name.starts_with("sun/"))
+    {
+        return false;
+    }
+    let Ok(Some(loader)) = caller.class_loader() else {
+        return false;
+    };
+    if loader.loader_type() != Some(ristretto_classloader::ClassLoaderType::Bootstrap) {
+        return false;
+    }
+    let Ok(vm) = thread.vm() else {
+        return false;
+    };
+    if vm.jvmti_manager().has_class_events()
+        || !vm.configuration().java_agents().is_empty()
+        || ristretto_types::InstrumentationManager::try_for_vm(&*vm)
+            .is_some_and(|mgr| mgr.has_active_transformers())
+    {
+        return false;
+    }
+    let caller_pkg = caller_name.rsplit_once('/').map_or("", |(p, _)| p);
+    let target_str = class_name.to_str_lossy();
+    let target_pkg = target_str.rsplit_once('/').map_or("", |(p, _)| p);
+    caller_pkg == target_pkg && loader.find_loaded_local(class_name).await.is_none()
+}
+
 /// # References
 ///
 /// - [JVMS §6.5.instanceof](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.instanceof)
@@ -449,6 +510,10 @@ pub(crate) async fn instanceof(
     let constant_pool = frame.constant_pool();
     let class_name = constant_pool.try_get_class(class_index)?;
     let thread = frame.thread()?;
+    if can_short_circuit_unloaded_instanceof(frame, &thread, &object, class_name).await {
+        stack.push_int(0)?;
+        return Ok(Continue);
+    }
     let class = super::resolve_symbolic_class(&thread, frame.class(), class_name).await?;
     if let Ok(vm) = thread.vm() {
         cache_type_check(frame, class_index, &class, vm.garbage_collector());
@@ -1060,6 +1125,190 @@ mod tests {
         let result = instanceof(&frame, stack, class_index).await?;
         assert_eq!(Continue, result);
         assert_eq!(0, stack.pop_int()?);
+        Ok(())
+    }
+
+    fn make_bootstrap_caller_frame(
+        thread: &Arc<Thread>,
+        loader: &Arc<ristretto_classloader::ClassLoader>,
+        caller_name: &str,
+        target_name: &str,
+    ) -> Result<(Frame, u16)> {
+        use ristretto_classfile::{ClassFile, ConstantPool, MethodAccessFlags};
+        let mut constant_pool = ConstantPool::default();
+        let this_class = constant_pool.add_class(caller_name)?;
+        let target_index = constant_pool.add_class(target_name)?;
+        let name_index = constant_pool.add_utf8("test")?;
+        let descriptor_index = constant_pool.add_utf8("()V")?;
+        let method_def = ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index,
+            descriptor_index,
+            ..Default::default()
+        };
+        let class_file = ClassFile {
+            constant_pool,
+            this_class,
+            methods: vec![method_def],
+            ..Default::default()
+        };
+        let class = Class::from(Some(Arc::downgrade(loader)), class_file)?;
+        let method = class.try_get_method("test", "()V")?;
+        let frame = Frame::new(&Arc::downgrade(thread), &class, &method);
+        Ok((frame, target_index))
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers primitive array Cloneable/Serializable instanceof and InstrumentationManager short-circuit guards"
+    )]
+    async fn test_instanceof_primitive_arrays_cloneable_serializable_and_transformers() -> Result<()>
+    {
+        use ristretto_classfile::JavaStr;
+        use ristretto_classloader::{ClassLoader, ClassLoaderType, ClassPath};
+        use ristretto_types::{AgentCapabilities, InstrumentationManager};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let vm_bootstrap = vm.root_class_loader().bootstrap().await?;
+
+        // Use a fresh empty bootstrap loader so neither `Cloneable`, `Serializable`, nor
+        // `UnloadedTestTarget` is loaded locally, directly exercising the short-circuit guard.
+        let empty_bootstrap =
+            ClassLoader::new_builtin(ClassLoaderType::Bootstrap, ClassPath::new(Vec::new()));
+        let cloneable_name = JavaStr::try_from_str("java/lang/Cloneable")?;
+        let serializable_name = JavaStr::try_from_str("java/io/Serializable")?;
+        let unloaded_lang_name = JavaStr::try_from_str("java/lang/UnloadedTestTarget")?;
+        assert!(
+            empty_bootstrap
+                .find_loaded_local(cloneable_name)
+                .await
+                .is_none()
+        );
+        assert!(
+            empty_bootstrap
+                .find_loaded_local(serializable_name)
+                .await
+                .is_none()
+        );
+        assert!(
+            empty_bootstrap
+                .find_loaded_local(unloaded_lang_name)
+                .await
+                .is_none()
+        );
+
+        let (lang_empty_frame, _) = make_bootstrap_caller_frame(
+            &thread,
+            &empty_bootstrap,
+            "java/lang/TestBootstrapCaller",
+            "java/lang/Cloneable",
+        )?;
+        let (io_empty_frame, _) = make_bootstrap_caller_frame(
+            &thread,
+            &empty_bootstrap,
+            "java/io/TestBootstrapCaller",
+            "java/io/Serializable",
+        )?;
+
+        let byte_array = Value::new_object(gc, Reference::from(vec![1i8, 2, 3]));
+        let Value::Object(Some(byte_arr_obj)) = &byte_array else {
+            panic!("expected byte[] object");
+        };
+        let int_array = Value::new_object(gc, Reference::from(vec![10i32, 20]));
+        let Value::Object(Some(int_arr_obj)) = &int_array else {
+            panic!("expected int[] object");
+        };
+        assert!(byte_arr_obj.is_primitive_array());
+        assert!(int_arr_obj.is_primitive_array());
+
+        let object_class = thread.class("java/lang/Object").await?;
+        let plain_object = Value::new_object(gc, Reference::Object(Object::new(object_class)?));
+        let Value::Object(Some(plain_obj)) = &plain_object else {
+            panic!("expected Object");
+        };
+        assert!(!plain_obj.is_primitive_array());
+
+        // Primitive arrays must never short-circuit to `false` (even for unloaded same-package
+        // `java/lang/Cloneable`, `java/io/Serializable`, or other unloaded classes).
+        for (frame, target) in [
+            (&lang_empty_frame, cloneable_name),
+            (&io_empty_frame, serializable_name),
+            (&lang_empty_frame, unloaded_lang_name),
+        ] {
+            for arr in [byte_arr_obj, int_arr_obj] {
+                assert!(!can_short_circuit_unloaded_instanceof(frame, &thread, arr, target).await);
+            }
+        }
+
+        // `Cloneable` / `Serializable` never short-circuit even for non-primitive-array objects.
+        for (frame, target) in [
+            (&lang_empty_frame, cloneable_name),
+            (&io_empty_frame, serializable_name),
+        ] {
+            assert!(
+                !can_short_circuit_unloaded_instanceof(frame, &thread, plain_obj, target).await
+            );
+        }
+
+        // End-to-end `instanceof` from real `java/lang/*` and `java/io/*` bootstrap callers:
+        // `byte[]` and `int[]` must both return `1` (`true`) for `Cloneable` and `Serializable`.
+        let (lang_frame, cloneable_idx) = make_bootstrap_caller_frame(
+            &thread,
+            &vm_bootstrap,
+            "java/lang/PrimArrayInstanceofCaller",
+            "java/lang/Cloneable",
+        )?;
+        let (io_frame, serializable_idx) = make_bootstrap_caller_frame(
+            &thread,
+            &vm_bootstrap,
+            "java/io/PrimArrayInstanceofCaller",
+            "java/io/Serializable",
+        )?;
+        for arr in [&byte_array, &int_array] {
+            let stack = &mut OperandStack::with_max_size(1);
+            stack.push(arr.clone())?;
+            assert_eq!(
+                Continue,
+                instanceof(&lang_frame, stack, cloneable_idx).await?
+            );
+            assert_eq!(1, stack.pop_int()?);
+
+            stack.push(arr.clone())?;
+            assert_eq!(
+                Continue,
+                instanceof(&io_frame, stack, serializable_idx).await?
+            );
+            assert_eq!(1, stack.pop_int()?);
+        }
+
+        // Plain object against an unloaded same-package bootstrap class short-circuits before any
+        // transformer is registered, and stops short-circuiting once an active transformer exists.
+        assert!(
+            can_short_circuit_unloaded_instanceof(
+                &lang_empty_frame,
+                &thread,
+                plain_obj,
+                unloaded_lang_name,
+            )
+            .await
+        );
+        let mgr = InstrumentationManager::for_vm(&*vm)?;
+        mgr.register_agent(
+            "test-agent.jar".to_owned(),
+            AgentCapabilities::default(),
+            true,
+        );
+        assert!(
+            !can_short_circuit_unloaded_instanceof(
+                &lang_empty_frame,
+                &thread,
+                plain_obj,
+                unloaded_lang_name,
+            )
+            .await
+        );
         Ok(())
     }
 }

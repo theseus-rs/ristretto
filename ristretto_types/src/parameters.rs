@@ -1,15 +1,46 @@
 use crate::Error::{InvalidOperand, ParametersUnderflow};
 use crate::Result;
-use ristretto_classloader::{GcObject, Value};
+use ristretto_classloader::{Class, GcObject, Value};
 use smallvec::SmallVec;
 use std::fmt::Display;
+use std::sync::Arc;
+
+/// Pre-resolved classes from a signature-polymorphic call-site descriptor (`VarHandle.*`),
+/// avoiding eager `java.lang.invoke.MethodType` class loading on exact-match invocations.
+#[derive(Clone, Debug)]
+pub struct CallSiteSignature {
+    /// Resolved return class (including primitive `void`).
+    pub return_type: Arc<Class>,
+    /// Resolved parameter classes in declaration order.
+    pub parameter_types: Box<[Arc<Class>]>,
+}
+
+impl PartialEq for CallSiteSignature {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.return_type, &other.return_type)
+            && self.parameter_types.len() == other.parameter_types.len()
+            && self
+                .parameter_types
+                .iter()
+                .zip(other.parameter_types.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+}
+
+impl Eq for CallSiteSignature {}
 
 /// Parameters for Ristretto VM methods
+#[expect(
+    clippy::struct_field_names,
+    reason = "preserves existing field name alongside polymorphic call-site metadata"
+)]
 #[derive(Clone, Debug, Default)]
 pub struct Parameters {
-    parameters: SmallVec<[Value; 6]>,
-    /// Resolved caller signature for a signature-polymorphic invocation.
+    parameters: SmallVec<Value, 6>,
+    /// Resolved caller `MethodType` for a signature-polymorphic invocation.
     pub call_site_type: Option<Value>,
+    /// Pre-resolved caller classes for a `VarHandle` signature-polymorphic invocation.
+    pub call_site_signature: Option<Arc<CallSiteSignature>>,
 }
 
 impl Parameters {
@@ -17,8 +48,9 @@ impl Parameters {
     #[must_use]
     pub fn new(parameters: Vec<Value>) -> Self {
         Self {
-            parameters: SmallVec::from_vec(parameters),
+            parameters: SmallVec::from(parameters),
             call_site_type: None,
+            call_site_signature: None,
         }
     }
 
@@ -203,6 +235,7 @@ impl FromIterator<Value> for Parameters {
         Self {
             parameters: iter.into_iter().collect(),
             call_site_type: None,
+            call_site_signature: None,
         }
     }
 }

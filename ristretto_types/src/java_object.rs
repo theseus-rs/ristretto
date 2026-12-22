@@ -483,6 +483,17 @@ fn update_cached_class_module<'a, T: Thread + 'static>(
             }
         } else {
             // For bootstrap classes, try named module first, then unnamed
+            if let Ok(Some(module_name)) = class.module_name()
+                && let Some(module) = vm
+                    .module_system()
+                    .get_module(&module_name)
+                    .and_then(|m| m.module_object)
+            {
+                let mut object_mut = object.as_object_mut()?;
+                object_mut.set_value_unchecked("module", module)?;
+                return Ok(());
+            }
+
             let package = ClassLoader::package_from_class_name(class.name());
 
             // First, try to get the module from the defined modules (from defineModule0)
@@ -550,16 +561,20 @@ fn create_named_boot_module<'a, T: Thread + 'static>(
         let module = Value::try_from_object_async(vm.garbage_collector(), module_object).await?;
 
         let mut defined_module = DefinedModule::new(module_name.to_string(), false);
-        let packages = vm
-            .module_system()
-            .resolved_configuration()
-            .packages_for_module(module_name);
-        if packages.is_empty() {
-            defined_module.packages.insert(package.replace('/', "."));
-        } else {
-            for package in packages {
+        if vm.module_system().is_resolved_configuration_materialized() {
+            let packages = vm
+                .module_system()
+                .resolved_configuration()
+                .packages_for_module(module_name);
+            if packages.is_empty() {
                 defined_module.packages.insert(package.replace('/', "."));
+            } else {
+                for package in packages {
+                    defined_module.packages.insert(package.replace('/', "."));
+                }
             }
+        } else if !package.is_empty() {
+            defined_module.packages.insert(package.replace('/', "."));
         }
         defined_module.module_object = Some(module.clone());
         vm.module_system().define_module(defined_module);
@@ -584,6 +599,30 @@ fn get_class_module<'a, T: Thread + 'static>(
 
         if class_loader_object.is_null() {
             let package = ClassLoader::package_from_class_name(class.name());
+
+            if let Ok(Some(module_name)) = class.module_name() {
+                if let Some(module) = vm
+                    .module_system()
+                    .get_module(&module_name)
+                    .and_then(|m| m.module_object)
+                {
+                    return Ok(module);
+                }
+                return create_named_boot_module(thread, &module_name, package).await;
+            }
+
+            if package.is_empty() && class.is_primitive() {
+                if let Some(module) = vm
+                    .module_system()
+                    .get_module("java.base")
+                    .and_then(|m| m.module_object)
+                {
+                    return Ok(module);
+                }
+                if let Some(module) = vm.module_system().get_module_for_package("java/lang") {
+                    return Ok(module);
+                }
+            }
 
             if let Some(module) = vm.module_system().get_module_for_package(package) {
                 return Ok(module);

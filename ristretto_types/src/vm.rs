@@ -147,6 +147,16 @@ pub trait VM: Send + Sync {
         None
     }
 
+    /// Returns `true` if a display backend is configured (or will be lazily initialized on demand).
+    fn has_display_backend(&self) -> bool {
+        self.display_backend().is_some()
+    }
+
+    /// Returns `true` if a headful display backend is configured (or will be lazily initialized).
+    fn has_headful_display(&self) -> bool {
+        self.display_backend().is_some_and(|b| b.is_headful())
+    }
+
     /// Returns the VM-level sandbox policy enforced for Applets and JNLP applications.
     fn sandbox_policy(&self) -> Option<&Arc<SandboxPolicy>> {
         None
@@ -345,6 +355,14 @@ impl<V: VM> VM for Arc<V> {
         (**self).display_backend()
     }
 
+    fn has_display_backend(&self) -> bool {
+        (**self).has_display_backend()
+    }
+
+    fn has_headful_display(&self) -> bool {
+        (**self).has_headful_display()
+    }
+
     fn sandbox_policy(&self) -> Option<&Arc<SandboxPolicy>> {
         (**self).sandbox_policy()
     }
@@ -476,5 +494,31 @@ mod tests {
         );
         assert_eq!(vm_ref.create_thread(42)?.id(), 42);
         Ok(())
+    }
+
+    #[test]
+    fn test_arc_vm_forwards_lazy_display_predicates_without_initializing_backend() {
+        let vm: Arc<test_utils::MockVm> = test_utils::MockVm::new(JAVA_17);
+        vm.set_display_flags(true, true);
+        let vm_ref: &dyn VM<ThreadType = test_utils::MockThread, ModuleSystem = test_utils::MockModuleSystem> =
+            &vm;
+
+        assert!(vm_ref.has_display_backend());
+        assert!(vm_ref.has_headful_display());
+        assert_eq!(
+            vm.display_backend_calls(),
+            0,
+            "Arc<V> must forward display predicates without eagerly calling display_backend()"
+        );
+
+        vm.set_display_flags(true, false);
+        assert!(vm_ref.has_display_backend());
+        assert!(!vm_ref.has_headful_display());
+        assert_eq!(vm.display_backend_calls(), 0);
+
+        vm.set_display_flags(false, false);
+        assert!(!vm_ref.has_display_backend());
+        assert!(!vm_ref.has_headful_display());
+        assert_eq!(vm.display_backend_calls(), 0);
     }
 }

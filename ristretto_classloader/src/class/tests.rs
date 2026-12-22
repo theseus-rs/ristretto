@@ -101,6 +101,41 @@ async fn test_new() -> Result<()> {
 }
 
 #[test]
+fn test_is_verified_ok_distinguishes_failure_from_success() -> Result<()> {
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("VerifyStateClass")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let cf = ClassFile {
+        version: ristretto_classfile::JAVA_21,
+        constant_pool: cp,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        this_class,
+        super_class,
+        ..Default::default()
+    };
+
+    let failed = Class::from(None, cf.clone())?;
+    assert!(!failed.is_verified());
+    assert!(!failed.is_verified_ok());
+    let _ = failed.verify_cached_with(|| {
+        Err(VerificationFailure::new(
+            ErrorClass::VerifyError,
+            "bad bytecode",
+        ))
+    });
+    assert!(failed.is_verified());
+    assert!(!failed.is_verified_ok());
+
+    let succeeded = Class::from(None, cf)?;
+    assert!(!succeeded.is_verified());
+    assert!(!succeeded.is_verified_ok());
+    let _ = succeeded.verify_cached_with(|| Ok(()));
+    assert!(succeeded.is_verified());
+    assert!(succeeded.is_verified_ok());
+    Ok(())
+}
+
+#[test]
 fn test_convert_to_descriptor() {
     assert_eq!("Z", Class::convert_to_descriptor("boolean"));
     assert_eq!("B", Class::convert_to_descriptor("byte"));

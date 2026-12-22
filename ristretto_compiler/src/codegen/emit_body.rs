@@ -1845,13 +1845,17 @@ impl<'a> BodyEmitter<'a> {
             self.try_emit_string_switch(sw, &sel_ty, yield_target.as_ref(), end_lbl)?
         } else if !has_patterns_or_guards && self.is_concrete_enum(&erased_sel) {
             self.try_emit_enum_switch(sw, &sel_ty, &erased_sel, yield_target.as_ref(), end_lbl)?
-        } else if has_patterns_or_null
-            && reference_dispatch
-            && self.target.supports_switch_bootstraps()
-        {
-            self.try_emit_type_switch(sw, &sel_ty, &erased_sel, yield_target.as_ref(), end_lbl)?
         } else {
-            false
+            has_patterns_or_null
+                && reference_dispatch
+                && self.target.supports_switch_bootstraps()
+                && self.try_emit_type_switch(
+                    sw,
+                    &sel_ty,
+                    &erased_sel,
+                    yield_target.as_ref(),
+                    end_lbl,
+                )?
         };
 
         if emitted_specialized {

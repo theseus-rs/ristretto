@@ -888,7 +888,8 @@ pub unsafe fn flat_read_ref_elem_checked(
 }
 
 /// Lock-free synchronous fast-path `aastore` when the store is trivially type-safe
-/// (`null`, `Object[]`, or exact 1D component class identity match).
+/// (`null`, `Object[]`, `Object[][]` with any non-primitive-1D array, or exact 1D/N-D component
+/// class identity match).
 ///
 /// # Safety
 /// `arr` must be non-null and live in `gc`; `val` must be null or live in `gc`.
@@ -922,18 +923,28 @@ pub unsafe fn flat_try_write_ref_elem_fast(
     if !val.is_null() {
         // SAFETY: `desc.klass_owner` keeps the array `Class` alive for `gc`.
         let arr_class = unsafe { &*(desc.klass_token as *const Class) };
-        if arr_class.name() != "[Ljava/lang/Object;" {
-            if arr_class.array_dimensions() != 1 {
-                return FastRefStore::SlowPath;
-            }
-            let Some(base_class) = arr_class.array_base_class() else {
-                return FastRefStore::SlowPath;
-            };
-            // SAFETY: caller guarantees `val` is live in `gc`.
-            let Some(val_class) = (unsafe { flat_header_class_ref(gc, val.0) }) else {
-                return FastRefStore::SlowPath;
-            };
-            if !std::ptr::eq(Arc::as_ptr(base_class), std::ptr::from_ref(val_class)) {
+        let arr_name = arr_class.name();
+        if arr_name != "[Ljava/lang/Object;" {
+            let arr_dims = arr_class.array_dimensions();
+            if arr_dims == 1 {
+                let Some(base_class) = arr_class.array_base_class() else {
+                    return FastRefStore::SlowPath;
+                };
+                // SAFETY: caller guarantees `val` is live in `gc`.
+                let Some(val_class) = (unsafe { flat_header_class_ref(gc, val.0) }) else {
+                    return FastRefStore::SlowPath;
+                };
+                if !std::ptr::eq(Arc::as_ptr(base_class), std::ptr::from_ref(val_class)) {
+                    return FastRefStore::SlowPath;
+                }
+            } else if arr_dims >= 2 {
+                // SAFETY: caller guarantees `val` is live in `gc`.
+                if !unsafe {
+                    fast_nd_array_store_compatible(gc, arr_class, arr_name, arr_dims, val)
+                } {
+                    return FastRefStore::SlowPath;
+                }
+            } else {
                 return FastRefStore::SlowPath;
             }
         }
@@ -943,6 +954,53 @@ pub unsafe fn flat_try_write_ref_elem_fast(
         flat_write_ref_elem(gc, arr.0, idx, val);
     }
     FastRefStore::Stored
+}
+
+/// Fast-path assignability check for storing non-null `val` into an `arr_dims`-dimensional
+/// (`arr_dims >= 2`) reference array `arr_class`.
+///
+/// # Safety
+/// `val` must be non-null and live in `gc`.
+#[inline]
+unsafe fn fast_nd_array_store_compatible(
+    gc: &GarbageCollector,
+    arr_class: &Class,
+    arr_name: &str,
+    arr_dims: usize,
+    val: HeapRef,
+) -> bool {
+    // SAFETY: caller guarantees `val` is non-null and live in `gc`.
+    let val_type_id = unsafe { (&*val.0).type_id };
+    if val_type_id <= TYPE_ID_DOUBLE_ARRAY {
+        // 1D primitive array (`[Z..[D`) is only assignable to its exact 2D primitive array (`[[Z..[[D`).
+        return arr_dims == 2
+            && primitive_array_class_name(val_type_id).is_some_and(|prim_name| {
+                arr_name.as_bytes().get(1..) == Some(prim_name.as_bytes())
+            });
+    }
+    // SAFETY: `val` is live in `gc` with `val_type_id > TYPE_ID_DOUBLE_ARRAY`.
+    let Some(val_class) = (unsafe { flat_header_class_ref(gc, val.0) }) else {
+        return false;
+    };
+    if arr_dims == 2 && arr_name == "[[Ljava/lang/Object;" {
+        // Every non-1D-primitive array (`[LFoo;`, `[[I`, `[[LFoo;`, ...) is assignable to `Object[]`.
+        return val_class.is_array();
+    }
+    if val_class.array_dimensions() != arr_dims - 1 {
+        return false;
+    }
+    let val_name = val_class.name();
+    let arr_is_ref = arr_name.ends_with(';');
+    let val_is_ref = val_name.ends_with(';');
+    if arr_is_ref && val_is_ref {
+        if let (Some(arr_base), Some(val_base)) =
+            (arr_class.array_base_class(), val_class.array_base_class())
+        {
+            return Arc::ptr_eq(arr_base, val_base);
+        }
+        return false;
+    }
+    !arr_is_ref && !val_is_ref && arr_name.as_bytes().get(1..) == Some(val_name.as_bytes())
 }
 
 /// Lightweight unrooted `Copy` value used for direct flat field reads/writes on raw `HeapRef`s.

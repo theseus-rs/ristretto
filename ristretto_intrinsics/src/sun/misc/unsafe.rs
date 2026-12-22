@@ -961,16 +961,14 @@ pub fn try_monitor_enter<T: Thread + 'static>(
     let vm = thread.vm()?;
     let monitor = vm.monitor_registry().monitor(id);
     let logical_id = thread.logical_thread_id();
-    let acquired = if reference.try_inflate_monitor_sync() && monitor.try_acquire(logical_id)? {
-        if reference.try_inflate_monitor_sync() {
+    let acquired = reference.try_inflate_monitor_sync()
+        && monitor.try_acquire(logical_id)?
+        && if reference.try_inflate_monitor_sync() {
             true
         } else {
             let _ = monitor.release(logical_id);
             false
-        }
-    } else {
-        false
-    };
+        };
     Ok(Some(Value::from(acquired)))
 }
 

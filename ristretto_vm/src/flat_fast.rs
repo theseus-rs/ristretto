@@ -16,7 +16,7 @@ use ristretto_classloader::gc_object::{
     flat_array_length_raw, flat_header_class, flat_header_class_ref, flat_read_byte_elem_raw,
     flat_read_field_raw, flat_read_prim_elem_raw, flat_read_ref_elem_checked,
     flat_try_write_ref_elem_fast, flat_write_byte_elem_raw, flat_write_field_raw,
-    flat_write_prim_elem_raw,
+    flat_write_prim_elem_raw, flat_write_ref_elem,
 };
 use ristretto_classloader::{
     AtomicPrimitiveElement, Class, FastArrayAccess, FastRefStore, FlatFieldKind, GcObject,
@@ -46,20 +46,67 @@ pub(crate) enum CachedTypeCheck {
     Hierarchy(Arc<Class>),
 }
 
+/// Lazily boxed payload for [`AllocRefEntry`] so non-class constant-pool slots occupy only
+/// a single pointer-sized `OnceLock` instead of three inline `OnceLock`s.
+#[derive(Debug, Default)]
+struct AllocRefData {
+    /// `(type_id, instance_size, extra_flags, class)` published only after class initialization.
+    instance: OnceLock<(u32, usize, u64, Arc<Class>)>,
+    /// `(array_type_id, array_class)` for 1D reference array allocation via `anewarray`.
+    ref_array: OnceLock<(u32, Arc<Class>)>,
+    /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
+    type_check: OnceLock<CachedTypeCheck>,
+    /// Weak reference to a resolved constant-pool `String` or `Class` object for synchronous `ldc`.
+    ldc_ref: OnceLock<GcObjectWeak>,
+}
+
 /// Cached allocation and type-check metadata for a class constant-pool entry.
 #[derive(Debug, Default)]
 pub(crate) struct AllocRefEntry {
-    /// `(type_id, instance_size, extra_flags, class)` published only after class initialization.
-    pub(crate) instance: OnceLock<(u32, usize, u64, Arc<Class>)>,
-    /// `(array_type_id, array_class)` for 1D reference array allocation via `anewarray`.
-    pub(crate) ref_array: OnceLock<(u32, Arc<Class>)>,
-    /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
-    pub(crate) type_check: OnceLock<CachedTypeCheck>,
-    /// Weak reference to a resolved constant-pool `String` or `Class` object for synchronous `ldc`.
-    pub(crate) ldc_ref: OnceLock<GcObjectWeak>,
+    inner: OnceLock<Box<AllocRefData>>,
 }
 
 impl AllocRefEntry {
+    #[inline]
+    pub(crate) fn instance(&self) -> Option<&(u32, usize, u64, Arc<Class>)> {
+        self.inner.get()?.instance.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_instance(&self, value: (u32, usize, u64, Arc<Class>)) {
+        let _ = self.inner.get_or_init(Box::default).instance.set(value);
+    }
+
+    #[inline]
+    pub(crate) fn ref_array(&self) -> Option<&(u32, Arc<Class>)> {
+        self.inner.get()?.ref_array.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_ref_array(&self, value: (u32, Arc<Class>)) {
+        let _ = self.inner.get_or_init(Box::default).ref_array.set(value);
+    }
+
+    #[inline]
+    pub(crate) fn type_check(&self) -> Option<&CachedTypeCheck> {
+        self.inner.get()?.type_check.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_type_check(&self, value: CachedTypeCheck) {
+        let _ = self.inner.get_or_init(Box::default).type_check.set(value);
+    }
+
+    #[inline]
+    pub(crate) fn ldc_ref(&self) -> Option<&GcObjectWeak> {
+        self.inner.get()?.ldc_ref.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_ldc_ref(&self, value: GcObjectWeak) {
+        let _ = self.inner.get_or_init(Box::default).ldc_ref.set(value);
+    }
+
     /// Returns `true` if any cached allocation or type-check target references an unloaded class
     /// or `TypeTable` ID.
     pub(crate) fn references_unloaded(
@@ -67,19 +114,22 @@ impl AllocRefEntry {
         unloaded_class_ptrs: &AHashSet<usize>,
         unloaded_type_ids: &AHashSet<u32>,
     ) -> bool {
-        if let Some((tid, _, _, class)) = self.instance.get()
+        let Some(data) = self.inner.get() else {
+            return false;
+        };
+        if let Some((tid, _, _, class)) = data.instance.get()
             && (unloaded_type_ids.contains(tid)
                 || unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize)))
         {
             return true;
         }
-        if let Some((tid, class)) = self.ref_array.get()
+        if let Some((tid, class)) = data.ref_array.get()
             && (unloaded_type_ids.contains(tid)
                 || unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize)))
         {
             return true;
         }
-        match self.type_check.get() {
+        match data.type_check.get() {
             Some(CachedTypeCheck::ExactClass {
                 type_id, target, ..
             }) if unloaded_type_ids.contains(type_id)
@@ -140,6 +190,14 @@ pub(crate) fn try_inflate_monitor_sync(href: HeapRef) -> bool {
 pub(crate) fn try_deflate_monitor_sync(href: HeapRef) {
     // SAFETY: `href` is a live non-null flat object whose heavy `Monitor` is currently held.
     unsafe { GcObject::try_deflate_header_sync(href.0) }
+}
+
+/// Looks up the pinned [`Arc<Class>`] for a live non-null flat [`HeapRef`].
+#[inline]
+#[must_use]
+pub(crate) fn header_class(gc: &GarbageCollector, href: HeapRef) -> Option<Arc<Class>> {
+    // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
+    unsafe { flat_header_class(gc, href.0) }
 }
 
 /// Borrows the pinned [`Class`] for a live non-null flat [`HeapRef`] with zero atomic ops.
@@ -477,6 +535,120 @@ pub(crate) fn try_write_ref_elem(
     unsafe { flat_try_write_ref_elem_fast(gc, arr, index, val) }
 }
 
+/// Synchronous subtype-checked `aastore` for 1D and multi-dimensional reference arrays when
+/// `try_write_ref_elem` falls off the exact-class fast path (e.g., storing a concrete subclass
+/// into an interface/superclass array, a primitive array into `Cloneable[]`/`Serializable[]`, or
+/// a covariant sub-array into a multi-dimensional array).
+#[must_use]
+pub(crate) fn try_write_ref_elem_subtype(
+    gc: &GarbageCollector,
+    arr: HeapRef,
+    index: i32,
+    val: HeapRef,
+) -> bool {
+    if arr.is_null() || val.is_null() {
+        return false;
+    }
+    // SAFETY: `arr` is non-null and live in `gc`.
+    let hdr = unsafe { &*arr.0 };
+    let arr_type_id = hdr.type_id;
+    if arr_type_id <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY {
+        return false;
+    }
+    let Some(desc) = gc.types().get(arr_type_id) else {
+        return false;
+    };
+    if !matches!(desc.kind, ristretto_gc::FlatObjectKind::ReferenceArray) || desc.klass_token == 0 {
+        return false;
+    }
+    let length = hdr.aux as usize;
+    let Ok(idx) = usize::try_from(index) else {
+        return false;
+    };
+    if idx >= length {
+        return false;
+    }
+    // SAFETY: `desc.klass_owner` keeps the array `Class` alive for `gc`.
+    let arr_class = unsafe { &*(desc.klass_token as *const Class) };
+    let arr_dims = arr_class.array_dimensions();
+    // SAFETY: `val` is non-null and live in `gc`.
+    let val_type_id = unsafe { (&*val.0).type_id };
+    let assignable = if arr_dims == 1 {
+        let Some(base_class) = arr_class.array_base_class() else {
+            return false;
+        };
+        if val_type_id <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY {
+            matches!(
+                base_class.name(),
+                "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+            )
+        } else {
+            if !base_class.is_linked() {
+                return false;
+            }
+            let Some(val_class) = header_class(gc, val) else {
+                return false;
+            };
+            ristretto_types::is_assignable_from_sync(base_class, &val_class) == Some(true)
+        }
+    } else if arr_dims >= 2 {
+        let arr_name = arr_class.name();
+        let arr_is_prim = !arr_name.ends_with(';');
+        let comp_dims = arr_dims - 1;
+        if val_type_id <= ristretto_gc::TYPE_ID_DOUBLE_ARRAY {
+            comp_dims == 1
+                && arr_is_prim
+                && ristretto_classloader::gc_object::primitive_array_class_name(val_type_id)
+                    .is_some_and(|p| arr_name.as_bytes().get(1..) == Some(p.as_bytes()))
+        } else {
+            let Some(val_class) = header_class(gc, val) else {
+                return false;
+            };
+            let val_dims = val_class.array_dimensions();
+            match val_dims.cmp(&comp_dims) {
+                std::cmp::Ordering::Equal => {
+                    let val_name = val_class.name();
+                    let val_is_prim = !val_name.ends_with(';');
+                    if arr_is_prim && val_is_prim {
+                        arr_name.as_bytes().get(1..) == Some(val_name.as_bytes())
+                    } else {
+                        !arr_is_prim
+                            && !val_is_prim
+                            && arr_class
+                                .array_base_class()
+                                .zip(val_class.array_base_class())
+                                .is_some_and(|(arr_base, val_base)| {
+                                    arr_base.is_linked()
+                                        && val_base.is_linked()
+                                        && ristretto_types::is_assignable_from_sync(
+                                            arr_base, val_base,
+                                        ) == Some(true)
+                                })
+                    }
+                }
+                std::cmp::Ordering::Greater => {
+                    !arr_is_prim
+                        && matches!(
+                            arr_class.array_base_element_type(),
+                            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+                        )
+                }
+                std::cmp::Ordering::Less => false,
+            }
+        }
+    } else {
+        false
+    };
+    if !assignable {
+        return false;
+    }
+    // SAFETY: `idx < length` and `val` is assignable to `arr_class`'s component type.
+    unsafe {
+        flat_write_ref_elem(gc, arr.0, idx, val);
+    }
+    true
+}
+
 /// Runs a zero-refcount borrowed-reference fast intrinsic directly from Register-VM [`FrameValue`]
 /// slots (which remain rooted for the lifetime of the thread's `JavaStack` borrow).
 #[inline]
@@ -549,7 +721,7 @@ mod tests {
 
         let entry_inst = AllocRefEntry::default();
         assert!(!entry_inst.references_unloaded(&empty_ptrs, &empty_tids));
-        let _ = entry_inst.instance.set((101, 24, 0, Arc::clone(&cls)));
+        entry_inst.set_instance((101, 24, 0, Arc::clone(&cls)));
         assert!(!entry_inst.references_unloaded(&empty_ptrs, &empty_tids));
         let mut tids = AHashSet::new();
         tids.insert(101);
@@ -559,7 +731,7 @@ mod tests {
         assert!(entry_inst.references_unloaded(&ptrs, &empty_tids));
 
         let entry_arr = AllocRefEntry::default();
-        let _ = entry_arr.ref_array.set((202, Arc::clone(&arr_cls)));
+        entry_arr.set_ref_array((202, Arc::clone(&arr_cls)));
         assert!(!entry_arr.references_unloaded(&empty_ptrs, &empty_tids));
         tids.insert(202);
         assert!(entry_arr.references_unloaded(&empty_ptrs, &tids));
@@ -567,7 +739,7 @@ mod tests {
         assert!(entry_arr.references_unloaded(&ptrs, &empty_tids));
 
         let entry_tc = AllocRefEntry::default();
-        let _ = entry_tc.type_check.set(CachedTypeCheck::ExactClass {
+        entry_tc.set_type_check(CachedTypeCheck::ExactClass {
             type_id: 303,
             is_final_non_array: true,
             target: None,
@@ -649,6 +821,146 @@ mod tests {
             panic!("expected UTF-16 String");
         };
         assert!(read_ascii_string_to_buf(gc, utf16_gc.heap_ref(), &mut buf).is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises multidimensional aastore fast and subtype check matrix"
+    )]
+    async fn multidimensional_aastore_fast_and_subtype_checks() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let obj_2d_cls = thread.class("[[Ljava/lang/Object;").await?;
+        let obj_1d_cls = thread.class("[Ljava/lang/Object;").await?;
+        let str_2d_cls = thread.class("[[Ljava/lang/String;").await?;
+        let str_1d_cls = thread.class("[Ljava/lang/String;").await?;
+        let cs_2d_cls = thread.class("[[Ljava/lang/CharSequence;").await?;
+        let clone_1d_cls = thread.class("[Ljava/lang/Cloneable;").await?;
+        let clone_2d_cls = thread.class("[[Ljava/lang/Cloneable;").await?;
+        let int_2d_cls = thread.class("[[I").await?;
+        let str_cls = thread.class("java/lang/String").await?;
+
+        let obj_2d = GcObject::try_new_reference_array(gc, &obj_2d_cls, 4)?;
+        let obj_1d = GcObject::try_new_reference_array(gc, &obj_1d_cls, 2)?;
+        let str_2d = GcObject::try_new_reference_array(gc, &str_2d_cls, 2)?;
+        let str_1d = GcObject::try_new_reference_array(gc, &str_1d_cls, 2)?;
+        let cs_2d = GcObject::try_new_reference_array(gc, &cs_2d_cls, 2)?;
+        let clone_1d = GcObject::try_new_reference_array(gc, &clone_1d_cls, 2)?;
+        let clone_2d = GcObject::try_new_reference_array(gc, &clone_2d_cls, 2)?;
+        let int_2d = GcObject::try_new_reference_array(gc, &int_2d_cls, 2)?;
+        let int_1d =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_INT_ARRAY, &[1i32])?;
+        let long_1d =
+            GcObject::try_from_primitive_slice(gc, ristretto_gc::TYPE_ID_LONG_ARRAY, &[1i64])?;
+        let str_inst = GcObject::try_new_instance(gc, &str_cls)?;
+
+        // Object[][] accepts Object[], String[], int[][] on fast path; rejects String and int[].
+        assert!(matches!(
+            try_write_ref_elem(gc, obj_2d.heap_ref(), 0, obj_1d.heap_ref()),
+            FastRefStore::Stored
+        ));
+        assert!(matches!(
+            try_write_ref_elem(gc, obj_2d.heap_ref(), 1, str_1d.heap_ref()),
+            FastRefStore::Stored
+        ));
+        assert!(matches!(
+            try_write_ref_elem(gc, obj_2d.heap_ref(), 2, int_2d.heap_ref()),
+            FastRefStore::Stored
+        ));
+        assert!(matches!(
+            try_write_ref_elem(gc, obj_2d.heap_ref(), 3, str_inst.heap_ref()),
+            FastRefStore::SlowPath
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            obj_2d.heap_ref(),
+            3,
+            str_inst.heap_ref()
+        ));
+        assert!(matches!(
+            try_write_ref_elem(gc, obj_2d.heap_ref(), 3, int_1d.heap_ref()),
+            FastRefStore::SlowPath
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            obj_2d.heap_ref(),
+            3,
+            int_1d.heap_ref()
+        ));
+
+        // String[][] accepts String[] on fast path; rejects Object[] on both paths.
+        assert!(matches!(
+            try_write_ref_elem(gc, str_2d.heap_ref(), 0, str_1d.heap_ref()),
+            FastRefStore::Stored
+        ));
+        assert!(matches!(
+            try_write_ref_elem(gc, str_2d.heap_ref(), 1, obj_1d.heap_ref()),
+            FastRefStore::SlowPath
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            str_2d.heap_ref(),
+            1,
+            obj_1d.heap_ref()
+        ));
+
+        // CharSequence[][] accepts String[] via subtype path; rejects Object[].
+        assert!(matches!(
+            try_write_ref_elem(gc, cs_2d.heap_ref(), 0, str_1d.heap_ref()),
+            FastRefStore::SlowPath
+        ));
+        assert!(try_write_ref_elem_subtype(
+            gc,
+            cs_2d.heap_ref(),
+            0,
+            str_1d.heap_ref()
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            cs_2d.heap_ref(),
+            1,
+            obj_1d.heap_ref()
+        ));
+
+        // int[][] accepts int[] on fast path; rejects long[].
+        assert!(matches!(
+            try_write_ref_elem(gc, int_2d.heap_ref(), 0, int_1d.heap_ref()),
+            FastRefStore::Stored
+        ));
+        assert!(matches!(
+            try_write_ref_elem(gc, int_2d.heap_ref(), 1, long_1d.heap_ref()),
+            FastRefStore::SlowPath
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            int_2d.heap_ref(),
+            1,
+            long_1d.heap_ref()
+        ));
+
+        // Cloneable[] accepts int[] via subtype; Cloneable[][] accepts int[][] but rejects int[].
+        assert!(try_write_ref_elem_subtype(
+            gc,
+            clone_1d.heap_ref(),
+            0,
+            int_1d.heap_ref()
+        ));
+        assert!(try_write_ref_elem_subtype(
+            gc,
+            clone_2d.heap_ref(),
+            0,
+            int_2d.heap_ref()
+        ));
+        assert!(!try_write_ref_elem_subtype(
+            gc,
+            clone_2d.heap_ref(),
+            1,
+            int_1d.heap_ref()
+        ));
 
         Ok(())
     }

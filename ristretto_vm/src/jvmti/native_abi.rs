@@ -254,11 +254,31 @@ fn build_jvmti_interface_table() -> JvmtiInterfaceTable {
 static JVMTI_INTERFACE_TABLE: std::sync::LazyLock<JvmtiInterfaceTable> =
     std::sync::LazyLock::new(build_jvmti_interface_table);
 
+/// Serializes `dlopen`/`dlclose` of native JVMTI agent libraries so OS virtual-address reuse
+/// across unloading one agent and loading another always establishes a happens-before edge for
+/// `ThreadSanitizer` on recycled `.bss`/`.data` pages.
+static NATIVE_AGENT_DL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn close_agent_library(library: Library) {
+    let _dl_guard = NATIVE_AGENT_DL_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(library);
+}
+
 /// Loaded native JVMTI agent library owned by [`JvmtiManager`].
 pub(crate) struct LoadedNativeAgent {
     path: PathBuf,
-    library: Library,
+    library: Option<Library>,
     java_vm_ptr: usize,
+}
+
+impl Drop for LoadedNativeAgent {
+    fn drop(&mut self) {
+        if let Some(library) = self.library.take() {
+            close_agent_library(library);
+        }
+    }
 }
 
 impl Debug for LoadedNativeAgent {
@@ -282,12 +302,20 @@ impl LoadedNativeAgent {
         spec: &JvmtiAgentSpec,
     ) -> Result<Self> {
         let path = resolve_agent_library_path(vm, spec);
-        #[expect(
-            unsafe_code,
-            reason = "loading user-configured native JVMTI agent shared library via libloading"
-        )]
-        // SAFETY: `Library::new` opens a platform dynamic library specified by `-agentpath`/`-agentlib`.
-        let library = unsafe { Library::new(&path) }.map_err(|error| {
+        let library = {
+            let _dl_guard = NATIVE_AGENT_DL_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[expect(
+                unsafe_code,
+                reason = "loading user-configured native JVMTI agent shared library via libloading"
+            )]
+            // SAFETY: `Library::new` opens a platform dynamic library specified by `-agentpath`/`-agentlib`.
+            unsafe {
+                Library::new(&path)
+            }
+        }
+        .map_err(|error| {
             ConfigurationError(format!(
                 "Failed to load native JVMTI agent '{}': {error}",
                 path.display()
@@ -295,6 +323,12 @@ impl LoadedNativeAgent {
         })?;
 
         let java_vm_ptr = vm.java_vm_ptr().cast::<c_void>();
+        let java_vm_addr = java_vm_ptr.expose_provenance();
+        let agent = Self {
+            path,
+            library: Some(library),
+            java_vm_ptr: java_vm_addr,
+        };
         let env_scope = vm.jni_runtime().begin_jvmti_agent_load_scope();
 
         let options_cstr = spec
@@ -314,11 +348,16 @@ impl LoadedNativeAgent {
         // `java_vm_ptr` is the VM's unified `JavaVM*` backed by `JniRuntime`, and `options_ptr`
         // is either NULL or a valid NUL-terminated C string alive for the call.
         let status = unsafe {
+            let Some(lib) = agent.library.as_ref() else {
+                return Err(ConfigurationError(
+                    "Native agent library missing".to_owned(),
+                ));
+            };
             let on_load: libloading::Symbol<'_, AgentOnLoadFn> =
-                library.get(b"Agent_OnLoad\0").map_err(|error| {
+                lib.get(b"Agent_OnLoad\0").map_err(|error| {
                     ConfigurationError(format!(
                         "Native agent '{}' missing Agent_OnLoad symbol: {error}",
-                        path.display()
+                        agent.path.display()
                     ))
                 })?;
             let options_ptr = options_cstr
@@ -327,42 +366,40 @@ impl LoadedNativeAgent {
             on_load(java_vm_ptr, options_ptr, null_mut())
         };
 
-        let java_vm_addr = java_vm_ptr.expose_provenance();
         if status != 0 {
             // Per JVMTI spec, `Agent_OnUnload` MUST NOT be invoked when `Agent_OnLoad` fails.
             // Dispose only the `jvmtiEnv`s allocated by this failed `Agent_OnLoad` BEFORE dropping
-            // `library` (`dlclose`), avoiding both UAF in `Agent_OnUnload` and dangling callbacks.
+            // `agent` (`dlclose`), avoiding both UAF in `Agent_OnUnload` and dangling callbacks.
             env_scope.rollback(vm.jni_runtime());
-            drop(library);
+            let err_path = agent.path.display().to_string();
+            drop(agent);
             return Err(ConfigurationError(format!(
-                "Native agent '{}' Agent_OnLoad failed with status {status}",
-                path.display()
+                "Native agent '{err_path}' Agent_OnLoad failed with status {status}"
             )));
         }
         env_scope.commit();
 
-        Ok(Self {
-            path,
-            library,
-            java_vm_ptr: java_vm_addr,
-        })
+        Ok(agent)
     }
 
     /// Invokes optional `Agent_OnUnload` and drops the agent dynamic library.
-    pub(crate) fn unload(self) {
+    pub(crate) fn unload(mut self) {
+        let Some(library) = self.library.take() else {
+            return;
+        };
         let java_vm_ptr = ptr::with_exposed_provenance_mut::<c_void>(self.java_vm_ptr);
         #[expect(
             unsafe_code,
             reason = "invoking optional JVMTI Agent_OnUnload entry point"
         )]
-        // SAFETY: `self.library` is alive and `java_vm_ptr` points to the VM's `JavaVmBox`,
+        // SAFETY: `library` is alive and `java_vm_ptr` points to the VM's `JavaVmBox`,
         // which outlives `JvmtiManager::shutdown()` in `VM::drop`.
         unsafe {
-            if let Ok(on_unload) = self.library.get::<AgentOnUnloadFn>(b"Agent_OnUnload\0") {
+            if let Ok(on_unload) = library.get::<AgentOnUnloadFn>(b"Agent_OnUnload\0") {
                 on_unload(java_vm_ptr);
             }
         }
-        drop(self.library);
+        close_agent_library(library);
     }
 }
 

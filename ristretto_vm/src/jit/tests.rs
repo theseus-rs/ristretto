@@ -707,3 +707,79 @@ async fn test_poll_wasm_reopt_entry_states() -> crate::Result<()> {
     assert!(stale_pic.contains(&key));
     Ok(())
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_record_jit_slow_call_populates_invocations_in_tiered_mode() -> crate::Result<()> {
+    let configuration = crate::ConfigurationBuilder::new()
+        .verify_mode(crate::VerifyMode::None)
+        .build()?;
+    let vm = crate::VM::new(configuration).await?;
+    let thread = crate::Thread::new(&Arc::downgrade(&vm), 1);
+    let compiler = vm.compiler().expect("tiered compiler");
+    assert!(
+        compiler.batch_compilation_enabled,
+        "default native VM must run in tiered batch mode"
+    );
+
+    // 1. Linked user class: `compile_fast` returns None in tiered mode without inserting into
+    //    `fast_invocations`, yet 16 slow FFI hits must still enqueue background Tier-1 compilation.
+    let linked_cls = build_gc_detach_compile_class()?;
+    let object_cls = thread.class("java/lang/Object").await?;
+    linked_cls.set_parent(Some(object_cls))?;
+    linked_cls.finalize_field_layout()?;
+    let _ = linked_cls.verify_cached_with(|| Ok(()));
+    thread.register_class(linked_cls.clone()).await?;
+    let linked_method = linked_cls.try_get_method("compute_0", "(I)I")?;
+    let linked_key = cache_key(&linked_method);
+    assert!(
+        compiler
+            .compile_fast(&vm, &thread, &linked_cls, &linked_method)
+            .await
+            .is_none()
+    );
+    assert!(
+        !compiler.fast_invocations.contains_key(&linked_key),
+        "tiered compile_fast fast path does not eagerly populate fast_invocations"
+    );
+    for _ in 0..16 {
+        assert!(!compiler.record_jit_slow_call_and_should_compile_eager(
+            &vm,
+            &linked_cls,
+            &linked_method
+        ));
+    }
+    assert!(
+        compiler.fast_invocations.contains_key(&linked_key),
+        "record_jit_slow_call_and_should_compile_eager must populate fast_invocations"
+    );
+    assert!(
+        (linked_method.jit_gate_flags() & Method::JIT_GATE_TIER1_IN_FLIGHT) != 0
+            || compiler.lookup_fast_compiled(&linked_method).is_some(),
+        "hit 16 must schedule high-priority Tier-1 background compilation"
+    );
+
+    // 2. Unlinked synthetic class (background enqueue skips unlinked classes): verify eager
+    //    promotion fires at hit 32 for non-JDK methods.
+    let unlinked_cls = build_gc_detach_compile_class()?;
+    let unlinked_method = unlinked_cls.try_get_method("compute_0", "(I)I")?;
+    for hit in 1..32 {
+        assert!(
+            !compiler.record_jit_slow_call_and_should_compile_eager(
+                &vm,
+                &unlinked_cls,
+                &unlinked_method
+            ),
+            "should not eagerly compile before hit 32 (hit={hit})"
+        );
+    }
+    assert!(
+        compiler.record_jit_slow_call_and_should_compile_eager(
+            &vm,
+            &unlinked_cls,
+            &unlinked_method
+        ),
+        "hit 32 must trigger eager compilation for non-JDK methods"
+    );
+    Ok(())
+}

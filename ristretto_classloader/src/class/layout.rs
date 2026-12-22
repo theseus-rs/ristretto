@@ -799,38 +799,77 @@ pub struct InstanceLayout {
     pub is_cloneable: bool,
 }
 
+/// Shared zero-field [`InstanceLayout`] reused by `java/lang/Object`, interfaces, and empty
+/// root classes without per-class slice allocations.
+static EMPTY_INSTANCE_LAYOUT: std::sync::LazyLock<Arc<InstanceLayout>> =
+    std::sync::LazyLock::new(|| {
+        Arc::new(InstanceLayout {
+            fields: Box::new([]),
+            slot_offsets: Box::new([]),
+            slot_kinds: Box::new([]),
+            ref_offsets: Box::new([]),
+            raw_instance_end: u32::try_from(HEADER_SIZE).unwrap_or(16),
+            instance_size: u32::try_from(align_granule(HEADER_SIZE)).unwrap_or(16),
+            reference_kind: None,
+            reference_fields: None,
+            referent_byte_offset: None,
+            has_finalizer: false,
+            is_cloneable: false,
+        })
+    });
+
 /// Pack a class's declared fields starting at `start_offset`, preserving inherited offsets verbatim.
 fn pack_class_fields(
     parent_layout: Option<&InstanceLayout>,
     declared_fields: &[Arc<Field>],
 ) -> (Vec<u32>, Vec<FlatFieldKind>, Vec<u32>, u32, u32) {
-    let mut slot_offsets = parent_layout.map_or_else(Vec::new, |l| l.slot_offsets.to_vec());
-    let mut slot_kinds = parent_layout.map_or_else(Vec::new, |l| l.slot_kinds.to_vec());
+    let inherited = parent_layout.map_or(0, |l| l.slot_offsets.len());
+    let total = inherited + declared_fields.len();
+    let mut slot_offsets = Vec::with_capacity(total);
+    let mut slot_kinds = Vec::with_capacity(total);
     let mut ref_offsets = parent_layout.map_or_else(Vec::new, |l| l.ref_offsets.to_vec());
+    if let Some(layout) = parent_layout {
+        slot_offsets.extend_from_slice(&layout.slot_offsets);
+        slot_kinds.extend_from_slice(&layout.slot_kinds);
+    }
     let mut cursor = parent_layout.map_or(HEADER_SIZE, |l| l.raw_instance_end as usize);
 
-    let inherited = slot_offsets.len();
-    slot_offsets.resize(inherited + declared_fields.len(), 0);
-    let mut order: Vec<(usize, FlatFieldKind)> = declared_fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (i, FlatFieldKind::from_field_type(f.field_type())))
-        .collect();
-    for &(_, kind) in &order {
-        slot_kinds.push(kind);
-    }
-    order.sort_by_key(|&(i, kind)| (kind.pack_order(), i));
-    for (local_idx, kind) in order {
-        let align = kind.byte_size();
-        let offset = (cursor + align - 1) & !(align - 1);
-        let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
-        if let Some(slot) = slot_offsets.get_mut(inherited + local_idx) {
-            *slot = offset_u32;
+    if declared_fields.len() == 1 {
+        if let Some(field) = declared_fields.first() {
+            let kind = FlatFieldKind::from_field_type(field.field_type());
+            let align = kind.byte_size();
+            let offset = (cursor + align - 1) & !(align - 1);
+            let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+            slot_offsets.push(offset_u32);
+            slot_kinds.push(kind);
+            if kind == FlatFieldKind::Reference {
+                ref_offsets.push(offset_u32);
+            }
+            cursor = offset + align;
         }
-        if kind == FlatFieldKind::Reference {
-            ref_offsets.push(offset_u32);
+    } else if !declared_fields.is_empty() {
+        slot_offsets.resize(total, 0);
+        let mut order: Vec<(usize, FlatFieldKind)> = declared_fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, FlatFieldKind::from_field_type(f.field_type())))
+            .collect();
+        for &(_, kind) in &order {
+            slot_kinds.push(kind);
         }
-        cursor = offset + align;
+        order.sort_by_key(|&(i, kind)| (kind.pack_order(), i));
+        for (local_idx, kind) in order {
+            let align = kind.byte_size();
+            let offset = (cursor + align - 1) & !(align - 1);
+            let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+            if let Some(slot) = slot_offsets.get_mut(inherited + local_idx) {
+                *slot = offset_u32;
+            }
+            if kind == FlatFieldKind::Reference {
+                ref_offsets.push(offset_u32);
+            }
+            cursor = offset + align;
+        }
     }
     let raw_end = u32::try_from(cursor).unwrap_or(u32::MAX);
     let instance_size = u32::try_from(align_granule(cursor.max(HEADER_SIZE))).unwrap_or(u32::MAX);
@@ -892,6 +931,10 @@ impl Class {
     ///
     /// # Errors
     /// Returns an error if dependencies are not linked or a hierarchy lock is poisoned.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "layout finalization computes packed field offsets, reference slots, and Bloom filters"
+    )]
     pub fn finalize_field_layout(&self) -> Result<()> {
         // Use the same locks as the setters, so publishing and hierarchy mutation cannot race.
         let parent = self
@@ -913,7 +956,7 @@ impl Class {
                 ["Incomplete links for ", self.name()].concat(),
             ));
         }
-        let parent_layout = parent
+        let parent_layout_arc = parent
             .as_ref()
             .map(|parent| {
                 parent
@@ -922,7 +965,69 @@ impl Class {
                     .ok_or_else(|| InternalError(["Unlinked parent of ", self.name()].concat()))
             })
             .transpose()?;
-        let mut fields = parent_layout.map_or_else(Vec::new, |layout| layout.fields.to_vec());
+        let parent_bloom = parent
+            .as_ref()
+            .map_or(0, |p| p.inherited_final_methods_bloom());
+        self.inherited_final_methods_bloom
+            .store(parent_bloom | self.final_methods_bloom, Ordering::Release);
+        let is_magic = parent.as_ref().is_some_and(|p| {
+            matches!(
+                p.name(),
+                "sun/reflect/MagicAccessorImpl" | "jdk/internal/reflect/MagicAccessorImpl"
+            ) || p.is_magic_accessor()
+        });
+        self.magic_accessor
+            .store(if is_magic { 2 } else { 1 }, Ordering::Release);
+
+        let parent_has_finalizer = parent_layout_arc.is_some_and(|layout| layout.has_finalizer);
+        let has_finalizer = if self.declares_finalizer {
+            true
+        } else if parent_has_finalizer && self.declares_empty_finalizer() {
+            // A subclass overriding a finalizable parent with an empty `finalize() {}`
+            // suppresses finalization for instances of this subclass.
+            false
+        } else {
+            parent_has_finalizer
+        };
+
+        let is_cloneable = self.name() == "java/lang/Cloneable"
+            || parent_layout_arc.is_some_and(|layout| layout.is_cloneable)
+            || interfaces.iter().any(|iface| {
+                iface
+                    .field_layout
+                    .get()
+                    .is_some_and(|layout| layout.is_cloneable)
+            });
+
+        // Zero-copy layout sharing for interfaces and field-less subclasses whose metadata matches
+        // their parent verbatim.
+        if self.object_fields.is_empty()
+            && self.declared_reference_kind().is_none()
+            && self.name() != "java/lang/ref/Reference"
+        {
+            match parent_layout_arc {
+                Some(parent_arc)
+                    if parent_arc.has_finalizer == has_finalizer
+                        && parent_arc.is_cloneable == is_cloneable =>
+                {
+                    let _ = self.field_layout.set(Arc::clone(parent_arc));
+                    return Ok(());
+                }
+                None if !has_finalizer && !is_cloneable => {
+                    let _ = self.field_layout.set(Arc::clone(&EMPTY_INSTANCE_LAYOUT));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        let parent_layout = parent_layout_arc.map(Arc::as_ref);
+        let mut fields = Vec::with_capacity(
+            parent_layout.map_or(0, |l| l.fields.len()) + self.object_fields.len(),
+        );
+        if let Some(layout) = parent_layout {
+            fields.extend(layout.fields.iter().cloned());
+        }
         fields.extend(self.object_fields.iter().cloned());
         let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
             pack_class_fields(parent_layout, &self.object_fields);
@@ -957,23 +1062,7 @@ impl Class {
             .as_deref()
             .and_then(|slots| slots.referent)
             .and_then(|slot| slot_offsets.get(slot).copied());
-        let has_finalizer = if let Some(m) = self
-            .method("finalize", "()V")
-            .filter(|m| !m.is_static() && !m.is_private())
-        {
-            self.name() != "java/lang/Object" && !Self::is_empty_finalize(&m)
-        } else {
-            parent_layout.is_some_and(|layout| layout.has_finalizer)
-        };
-        let is_cloneable = self.name() == "java/lang/Cloneable"
-            || parent_layout.is_some_and(|layout| layout.is_cloneable)
-            || interfaces.iter().any(|iface| {
-                iface
-                    .field_layout
-                    .get()
-                    .is_some_and(|layout| layout.is_cloneable)
-            });
-        let _ = self.field_layout.set(InstanceLayout {
+        let _ = self.field_layout.set(Arc::new(InstanceLayout {
             fields: fields.into_boxed_slice(),
             slot_offsets: slot_offsets.into_boxed_slice(),
             slot_kinds: slot_kinds.into_boxed_slice(),
@@ -985,7 +1074,7 @@ impl Class {
             referent_byte_offset,
             has_finalizer,
             is_cloneable,
-        });
+        }));
         Ok(())
     }
 
@@ -1030,7 +1119,7 @@ impl Class {
     /// Returns an error if a hierarchy lock is poisoned.
     pub fn instance_layout(&self) -> Result<Cow<'_, InstanceLayout>> {
         if let Some(layout) = self.field_layout.get() {
-            return Ok(Cow::Borrowed(layout));
+            return Ok(Cow::Borrowed(layout.as_ref()));
         }
         // Build unlinked hierarchy from root down so field offsets still preserve superclass prefix.
         let mut chain = Vec::new();
@@ -1054,12 +1143,8 @@ impl Class {
             if let Some(k) = ancestor.declared_reference_kind() {
                 ref_kind = Some(k);
             }
-            if let Some(m) = ancestor
-                .method("finalize", "()V")
-                .filter(|m| !m.is_static() && !m.is_private())
-            {
-                has_finalizer =
-                    ancestor.name() != "java/lang/Object" && !Self::is_empty_finalize(&m);
+            if let Some(overrides) = ancestor.finalizer_override() {
+                has_finalizer = overrides;
             }
             if !is_cloneable {
                 is_cloneable = ancestor.implements_cloneable_interface();
@@ -1088,11 +1173,8 @@ impl Class {
                 is_cloneable,
             });
         }
-        if let Some(m) = self
-            .method("finalize", "()V")
-            .filter(|m| !m.is_static() && !m.is_private())
-        {
-            has_finalizer = self.name() != "java/lang/Object" && !Self::is_empty_finalize(&m);
+        if let Some(overrides) = self.finalizer_override() {
+            has_finalizer = overrides;
         }
         if !is_cloneable {
             is_cloneable = self.implements_cloneable_interface();
@@ -1126,6 +1208,21 @@ impl Class {
             has_finalizer,
             is_cloneable,
         }))
+    }
+
+    /// Returns `Some(true)` if this class declares a non-empty instance `finalize()V`,
+    /// `Some(false)` if it declares an empty instance `finalize()V` (suppressing any inherited
+    /// finalizer), or `None` if it does not declare `finalize()V` (or is `java/lang/Object`).
+    fn finalizer_override(&self) -> Option<bool> {
+        if self.name() == "java/lang/Object" {
+            return None;
+        }
+        let method = self.method("finalize", "()V")?;
+        (!method.is_static() && !method.is_private()).then(|| !method.is_empty_void_return())
+    }
+
+    fn declares_empty_finalizer(&self) -> bool {
+        self.finalizer_override() == Some(false)
     }
 
     /// Returns whether this linked class or an ancestor overrides `java/lang/Object.finalize()V`
@@ -1227,6 +1324,19 @@ impl Class {
         self.register_gc_type_id_slow(collector, gc_addr)
     }
 
+    /// Freezes `self` and every currently attached ancestor superclass so subsequent `set_parent`
+    /// calls cannot alter inherited field offsets or reference maps behind an already-registered
+    /// GC `TypeDescriptor`.
+    fn freeze_hierarchy_for_gc_type(&self) -> Result<()> {
+        self.layout_frozen.store(true, Ordering::Release);
+        let mut cur = self.parent()?;
+        while let Some(ancestor) = cur {
+            ancestor.layout_frozen.store(true, Ordering::Release);
+            cur = ancestor.parent()?;
+        }
+        Ok(())
+    }
+
     #[cold]
     fn register_gc_type_id_slow(
         self: &Arc<Self>,
@@ -1255,6 +1365,9 @@ impl Class {
                 klass_owner: Some(klass_owner),
             }
         } else {
+            if !self.is_linked() {
+                self.freeze_hierarchy_for_gc_type()?;
+            }
             let layout = self.instance_layout()?;
             TypeDescriptor {
                 kind: FlatObjectKind::Instance,

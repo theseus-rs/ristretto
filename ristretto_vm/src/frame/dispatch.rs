@@ -1022,8 +1022,9 @@ impl Frame {
                     Instruction::New(index) => {
                         if let Some(gc) = stack.collector()
                             && let Ok(entries) = self.alloc_refs()
+                            && !entries.is_invalidated()
                             && let Some(entry) = entries.get(*index)
-                            && let Some(&(type_id, size, extra_flags, _)) = entry.instance.get()
+                            && let Some(&(type_id, size, extra_flags, _)) = entry.instance()
                             && extra_flags == 0
                             && let Some(href) = gc.try_alloc_flat_fast_unrooted(size, type_id, 0, 0)
                         {
@@ -1078,8 +1079,9 @@ impl Frame {
                     Instruction::Anewarray(index) => {
                         if let Some(gc) = stack.collector()
                             && let Ok(entries) = self.alloc_refs()
+                            && !entries.is_invalidated()
                             && let Some(entry) = entries.get(*index)
-                            && let Some(&(type_id, _)) = entry.ref_array.get()
+                            && let Some(&(type_id, _)) = entry.ref_array()
                             && let Ok(FrameValue::Int(count)) = stack.peek_frame_at(0)
                         {
                             if count < 0 {
@@ -1149,8 +1151,9 @@ impl Frame {
                                 cursor += 1;
                             } else if let Some(gc) = stack.collector()
                                 && let Ok(entries) = self.alloc_refs()
+                                && !entries.is_invalidated()
                                 && let Some(entry) = entries.get(*index)
-                                && let Some(check) = entry.type_check.get()
+                                && let Some(check) = entry.type_check()
                                 && flat_fast::matches_type_check_sync(gc, check, href) == Some(true)
                             {
                                 cursor += 1;
@@ -1171,8 +1174,9 @@ impl Frame {
                                 }
                             } else if let Some(gc) = stack.collector()
                                 && let Ok(entries) = self.alloc_refs()
+                                && !entries.is_invalidated()
                                 && let Some(entry) = entries.get(*index)
-                                && let Some(check) = entry.type_check.get()
+                                && let Some(check) = entry.type_check()
                                 && let Some(matched) =
                                     flat_fast::matches_type_check_sync(gc, check, href)
                             {

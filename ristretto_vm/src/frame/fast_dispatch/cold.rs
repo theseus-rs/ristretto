@@ -3,13 +3,12 @@
 use super::{FastExecCtx, OpsExit};
 use crate::Error::{
     InternalError, InvalidLocalVariable, InvalidLocalVariableIndex, InvalidOperand,
-    InvalidProgramCounter, InvalidStackValue, OperandStackUnderflow,
+    InvalidProgramCounter, InvalidStackValue, OperandStackOverflow, OperandStackUnderflow,
 };
 use crate::JavaError::{
     ArithmeticException, ArrayIndexOutOfBoundsException, NegativeArraySizeException,
     NullPointerException,
 };
-use crate::Result;
 use crate::field_ref_cache::ResolvedFieldRef;
 use crate::flat_fast;
 use crate::frame::{
@@ -19,15 +18,17 @@ use crate::frame::{
 use crate::instruction::{athrow, goto_w, jsr, jsr_w, ldc, ldc_w, ldc2_w, ret_w};
 use crate::intrinsic_methods::{BoundIntrinsic, IntrinsicMethod};
 use crate::local_variables::FrameValue;
-use crate::method_ref_cache::{ReceiverTarget, ResolvedMethodRef, SpecialTarget};
+use crate::method_ref_cache::{InvokeKind, ReceiverTarget, ResolvedMethodRef, SpecialTarget};
+use crate::thread::ClassRefBundle;
+use crate::{Result, VM};
 use ristretto_classfile::attributes::{ArrayType, Instruction};
 use ristretto_classfile::{BaseType, MethodAccessFlags};
 use ristretto_classloader::gc_object::{flat_array_alloc_size, primitive_array_type_info};
 use ristretto_classloader::{
-    AtomicPrimitiveElement, FastArrayAccess, FastOp, FastOpcode, GcObject, Value,
+    AtomicPrimitiveElement, Class, FastArrayAccess, FastOp, FastOpcode, GcObject, Method, Value,
 };
 use ristretto_gc::{GarbageCollector, HeapRef};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[inline]
 pub(super) const fn is_int(v: &FrameValue) -> bool {
@@ -456,6 +457,69 @@ pub(super) fn execute_putstatic_slow(
     resolved.put_static(rooted)
 }
 
+/// Executes a zero-refcount borrowed `SyncFast` / `AsyncFast` intrinsic directly inside
+/// `execute_fast_ops` without releasing `Thread.stack`, boxing futures, or rooting `Value`s.
+///
+/// Kept `#[inline(never)]` so the `[BorrowedValue; 8]` scratch buffer never enlarges
+/// `execute_fast_ops`'s hot register-resident stack frame.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inline fast intrinsic dispatch borrows stack slots and metadata directly"
+)]
+pub(super) fn try_exec_inline_fast_intrinsic(
+    ctx: &FastExecCtx<'_>,
+    intrinsic: Option<BoundIntrinsic>,
+    class: &Arc<Class>,
+    method: &Arc<Method>,
+    stack_slots: &mut [FrameValue],
+    sp: &mut usize,
+    arg_count: usize,
+    has_return_type: bool,
+) -> Option<std::result::Result<(), crate::Error>> {
+    if !ctx.cfg.allow_inline_intrinsics || arg_count > 8 {
+        return None;
+    }
+    let Some(BoundIntrinsic::Builtin(
+        IntrinsicMethod::SyncFast { try_fast, .. } | IntrinsicMethod::AsyncFast { try_fast, .. },
+    )) = intrinsic
+    else {
+        return None;
+    };
+    if method.is_scoped_memory_access()
+        || method
+            .access_flags()
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+    {
+        return None;
+    }
+    let thread_arc = ctx.thread_arc?;
+    let start = sp.checked_sub(arg_count)?;
+    let args = stack_slots.get(start..*sp)?;
+    match flat_fast::try_call_fast_intrinsic_raw(ctx.gc, thread_arc, try_fast, args) {
+        Ok(Some(ret_fv)) => {
+            #[cfg(feature = "execution-profile")]
+            ctx.vm.execution_recorder.intrinsic(class, method);
+            #[cfg(not(feature = "execution-profile"))]
+            let _ = (class, method);
+            *sp = start;
+            if has_return_type {
+                let Some(slot) = stack_slots.get_mut(*sp) else {
+                    return Some(Err(OperandStackOverflow));
+                };
+                *slot = ret_fv;
+                *sp += 1;
+            }
+            Some(Ok(()))
+        }
+        Ok(None) => None,
+        Err(err) => {
+            *sp = start;
+            Some(Err(err))
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 pub(super) fn build_non_inline_resolved_call(
@@ -464,7 +528,9 @@ pub(super) fn build_non_inline_resolved_call(
     allow_inline_intrinsics: bool,
 ) -> OpsExit {
     if allow_inline_intrinsics
-        && let Some(BoundIntrinsic::Builtin(IntrinsicMethod::Sync(func))) = resolution.intrinsic
+        && let Some(BoundIntrinsic::Builtin(
+            IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. },
+        )) = resolution.intrinsic
         && !resolution.method.is_scoped_memory_access()
         && !resolution
             .method
@@ -497,7 +563,9 @@ pub(super) fn build_non_inline_special_call(
     allow_inline_intrinsics: bool,
 ) -> OpsExit {
     if allow_inline_intrinsics
-        && let Some(BoundIntrinsic::Builtin(IntrinsicMethod::Sync(func))) = target.intrinsic
+        && let Some(BoundIntrinsic::Builtin(
+            IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. },
+        )) = target.intrinsic
         && !target.method.is_scoped_memory_access()
         && !target
             .method
@@ -530,7 +598,9 @@ pub(super) fn build_non_inline_receiver_call(
     allow_inline_intrinsics: bool,
 ) -> OpsExit {
     if allow_inline_intrinsics
-        && let Some(BoundIntrinsic::Builtin(IntrinsicMethod::Sync(func))) = target.intrinsic
+        && let Some(BoundIntrinsic::Builtin(
+            IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. },
+        )) = target.intrinsic
         && !target.method.is_scoped_memory_access()
         && !target
             .method
@@ -612,10 +682,13 @@ pub(super) fn exec_anewarray(
     sp: &mut usize,
     cp_idx: u16,
 ) -> Option<OpsExit> {
+    if ctx.refs.alloc_refs.is_invalidated() {
+        return Some(OpsExit::Async(Instruction::Anewarray(cp_idx)));
+    }
     let Some(entry) = ctx.refs.alloc_refs.get(cp_idx) else {
         return Some(OpsExit::Async(Instruction::Anewarray(cp_idx)));
     };
-    let Some(&(type_id, _)) = entry.ref_array.get() else {
+    let Some(&(type_id, _)) = entry.ref_array() else {
         return Some(OpsExit::Async(Instruction::Anewarray(cp_idx)));
     };
     let Some(top) = sp.checked_sub(1) else {
@@ -662,8 +735,9 @@ pub(super) fn exec_checkcast(
     if href.is_null() {
         return None;
     }
-    if let Some(entry) = ctx.refs.alloc_refs.get(cp_idx)
-        && let Some(check) = entry.type_check.get()
+    if !ctx.refs.alloc_refs.is_invalidated()
+        && let Some(entry) = ctx.refs.alloc_refs.get(cp_idx)
+        && let Some(check) = entry.type_check()
         && flat_fast::matches_type_check_sync(ctx.gc, check, href) == Some(true)
     {
         return None;
@@ -691,14 +765,630 @@ pub(super) fn exec_instanceof(
         *slot = FrameValue::Int(0);
         return None;
     }
-    if let Some(entry) = ctx.refs.alloc_refs.get(cp_idx)
-        && let Some(check) = entry.type_check.get()
+    if !ctx.refs.alloc_refs.is_invalidated()
+        && let Some(entry) = ctx.refs.alloc_refs.get(cp_idx)
+        && let Some(check) = entry.type_check()
         && let Some(matched) = flat_fast::matches_type_check_sync(ctx.gc, check, href)
     {
         *slot = FrameValue::Int(i32::from(matched));
         return None;
     }
     Some(OpsExit::Async(Instruction::Instanceof(cp_idx)))
+}
+
+pub(super) enum ColdResolveOutcome {
+    Fallback,
+    Retry,
+    Completed,
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles cached ldc hits plus synchronous cold String/Class mirror lookups"
+)]
+pub(super) fn try_sync_ldc_cached(
+    vm: &VM,
+    frame: &Frame,
+    refs: &ClassRefBundle,
+    state: &mut FrameState,
+    cursor: usize,
+    cp_idx: u16,
+) -> Result<bool> {
+    let table = if let Some(table) = refs.resolved_constants.get() {
+        if table.is_invalidated() {
+            return Ok(false);
+        }
+        Some(table)
+    } else if let Some(table) = vm
+        .resolved_constants
+        .try_for_class_file(frame.class(), frame.method().class_file())
+    {
+        if table.is_invalidated() {
+            return Ok(false);
+        }
+        let cached = refs.resolved_constants.get_or_init(|| table);
+        if cached.is_invalidated() {
+            return Ok(false);
+        }
+        Some(cached)
+    } else {
+        None
+    };
+    if let Some(table) = table
+        && let Some(entry) = table.get(cp_idx).and_then(OnceLock::get)
+        && let Ok(chv) = entry.as_ref()
+    {
+        if let ristretto_classloader::ClassHeapValue::Strong(Value::Object(Some(obj))) = chv {
+            let sp = state.stack.sp();
+            let Some(slot) = state.stack.raw_slots_mut().get_mut(sp) else {
+                return Err(OperandStackOverflow);
+            };
+            *slot = FrameValue::Object(obj.heap_ref());
+            state.stack.set_sp(sp + 1);
+            frame.set_instruction_index(cursor + 1);
+            return Ok(true);
+        }
+        if let Some(value) = chv.to_value() {
+            state.stack.push(value)?;
+            frame.set_instruction_index(cursor + 1);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    // Cold constant-pool miss: resolve already-interned `String` or already-canonical `Class`
+    // mirrors synchronously without leaving `run_fast_sync_loop` or pinning `ActiveFrame`.
+    let caller = frame.class();
+    if caller.has_constant_pool_patches() {
+        return Ok(false);
+    }
+    let cp = frame.constant_pool();
+    match cp.get(cp_idx) {
+        Some(ristretto_classfile::Constant::String(utf8_idx)) => {
+            let Ok(utf8) = cp.try_get_utf8(*utf8_idx) else {
+                return Ok(false);
+            };
+            let Some(value) = vm.string_pool().try_intern_java_str_sync(vm, utf8) else {
+                return Ok(false);
+            };
+            let Value::Object(Some(obj)) = &value else {
+                return Ok(false);
+            };
+            let table = refs.resolved_constants.get_or_init(|| {
+                vm.resolved_constants
+                    .for_class_file(caller, frame.method().class_file())
+            });
+            if table.is_invalidated() {
+                return Ok(false);
+            }
+            let href = obj.heap_ref();
+            let sp = state.stack.sp();
+            let Some(slot) = state.stack.raw_slots_mut().get_mut(sp) else {
+                return Err(OperandStackOverflow);
+            };
+            *slot = FrameValue::Object(href);
+            state.stack.set_sp(sp + 1);
+            if let Some(entry) = table.get(cp_idx) {
+                let _ = entry.get_or_init(|| {
+                    Box::new(Ok(ristretto_classloader::ClassHeapValue::from_value(
+                        caller.is_unloadable(),
+                        value,
+                    )))
+                });
+            }
+            frame.set_instruction_index(cursor + 1);
+            Ok(true)
+        }
+        Some(ristretto_classfile::Constant::Class(cls_idx)) => {
+            let Ok(class_name) = cp.try_get_utf8(*cls_idx) else {
+                return Ok(false);
+            };
+            let Some(target) = crate::instruction::method_resolver::try_resolve_symbolic_class_sync(
+                vm, caller, class_name,
+            ) else {
+                return Ok(false);
+            };
+            if !target.is_mirror_registered() {
+                return Ok(false);
+            }
+            let Ok(Some(value)) = target.object() else {
+                return Ok(false);
+            };
+            let Value::Object(Some(mirror)) = &value else {
+                return Ok(false);
+            };
+            if *vm.java_class_file_version() > ristretto_classfile::JAVA_8 {
+                let expected = target.canonical_module_header();
+                if expected.is_null() {
+                    return Ok(false);
+                }
+                let Ok(view) = value.as_object_ref() else {
+                    return Ok(false);
+                };
+                let Some(mod_slot) = vm.class_module_slot(view.class()) else {
+                    return Ok(false);
+                };
+                let Ok(Value::Object(Some(current_mod))) = view.value_at_slot(mod_slot) else {
+                    return Ok(false);
+                };
+                if current_mod.header_ptr() != expected {
+                    return Ok(false);
+                }
+            }
+            let table = if vm.is_initializing() {
+                None
+            } else {
+                let table = refs.resolved_constants.get_or_init(|| {
+                    vm.resolved_constants
+                        .for_class_file(caller, frame.method().class_file())
+                });
+                if table.is_invalidated() {
+                    return Ok(false);
+                }
+                Some(table)
+            };
+            let href = mirror.heap_ref();
+            let sp = state.stack.sp();
+            let Some(slot) = state.stack.raw_slots_mut().get_mut(sp) else {
+                return Err(OperandStackOverflow);
+            };
+            *slot = FrameValue::Object(href);
+            state.stack.set_sp(sp + 1);
+            if let Some(table) = table
+                && let Some(entry) = table.get(cp_idx)
+            {
+                let _ = entry.get_or_init(|| {
+                    Box::new(Ok(ristretto_classloader::ClassHeapValue::from_value(
+                        caller.is_unloadable(),
+                        value,
+                    )))
+                });
+            }
+            frame.set_instruction_index(cursor + 1);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "synchronously resolves cold invoke sites and populates receiver caches"
+)]
+fn try_resolve_cold_invoke_sync(
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    frame: &Frame,
+    refs: &ClassRefBundle,
+    state: &FrameState,
+    cp_idx: u16,
+    kind: InvokeKind,
+) -> ColdResolveOutcome {
+    if refs.method_refs.is_invalidated() {
+        return ColdResolveOutcome::Fallback;
+    }
+    let Some(entry) = refs.method_refs.get(cp_idx) else {
+        return ColdResolveOutcome::Fallback;
+    };
+    let was_resolved = entry.get(kind).is_some();
+    let resolution = if let Some(res) = entry.get(kind) {
+        res.clone()
+    } else if let Some(res) = crate::instruction::method_resolver::try_resolve_method_ref_sync(
+        vm,
+        frame.class(),
+        frame.class_file(),
+        entry,
+        cp_idx,
+        kind,
+    ) {
+        res
+    } else {
+        return ColdResolveOutcome::Fallback;
+    };
+    if resolution.has_call_site_type() {
+        return ColdResolveOutcome::Fallback;
+    }
+    match kind {
+        InvokeKind::Static => {
+            if !was_resolved && matches!(resolution.declaring_class.is_initialized(), Ok(true)) {
+                ColdResolveOutcome::Retry
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+        InvokeKind::Special => {
+            if was_resolved {
+                ColdResolveOutcome::Fallback
+            } else {
+                ColdResolveOutcome::Retry
+            }
+        }
+        InvokeKind::Virtual | InvokeKind::Interface => {
+            if kind == InvokeKind::Virtual && resolution.method.is_private() {
+                return if was_resolved {
+                    ColdResolveOutcome::Fallback
+                } else {
+                    ColdResolveOutcome::Retry
+                };
+            }
+            let arg_count = resolution.param_count + 1;
+            let sp = state.stack.sp();
+            let Some(recv_idx) = sp.checked_sub(arg_count) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(&FrameValue::Object(href)) = state.stack.raw_live_slice().get(recv_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if href.is_null() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let tid = flat_fast::header_type_id(href);
+            if resolution.dispatch.get_slot_by_type_id(tid).is_some() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Some(receiver_class) = flat_fast::header_class(gc, href) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if receiver_class.is_interface()
+                || resolution
+                    .dispatch
+                    .get_slot_by_ref(&receiver_class)
+                    .is_some()
+            {
+                return ColdResolveOutcome::Fallback;
+            }
+            if kind == InvokeKind::Interface
+                && ristretto_types::is_assignable_from_sync(
+                    &resolution.referenced_class,
+                    &receiver_class,
+                ) != Some(true)
+            {
+                return ColdResolveOutcome::Fallback;
+            }
+            let resolved = ristretto_classloader::ResolvedMethod {
+                declaring_class: resolution.declaring_class.clone(),
+                method: resolution.method.clone(),
+            };
+            let Ok(selected) = receiver_class.select_method(&resolved) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if selected.method.is_static() || selected.method.is_abstract() {
+                return ColdResolveOutcome::Fallback;
+            }
+            if kind == InvokeKind::Interface
+                && !selected.method.is_public()
+                && !selected.method.is_private()
+            {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Ok(intrinsic) = vm
+                .method_registry()
+                .bind(selected.declaring_class.name(), &selected.method)
+            else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let can_inline_interpret =
+                crate::method_ref_cache::method_can_inline_interpret(&selected.method, intrinsic);
+            resolution.dispatch.store(ReceiverTarget {
+                receiver_type_id: tid,
+                receiver_class: receiver_class.clone(),
+                class: selected.declaring_class,
+                method: selected.method,
+                intrinsic,
+                can_inline_interpret,
+            });
+            // Only retry when guaranteed to hit in the 4-slot receiver cache (never loop on
+            // megamorphic sites or unloadable receiver classes).
+            if resolution.dispatch.get_slot_by_type_id(tid).is_some()
+                || resolution
+                    .dispatch
+                    .get_slot_by_ref(&receiver_class)
+                    .is_some()
+            {
+                ColdResolveOutcome::Retry
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "synchronously resolves cold new/anewarray/checkcast/instanceof/aastore sites"
+)]
+fn try_resolve_cold_type_or_alloc_sync(
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    frame: &Frame,
+    refs: &ClassRefBundle,
+    state: &mut FrameState,
+    cursor: usize,
+    inst: &Instruction,
+) -> ColdResolveOutcome {
+    match *inst {
+        Instruction::New(cp_idx) => {
+            if refs.alloc_refs.is_invalidated() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Some(entry) = refs.alloc_refs.get(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            // Only resolve once (`None -> Some`); if already cached, exit was due to TLAB full
+            // or Reference subclass flags and must fall back to async allocation.
+            if entry.instance().is_some() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Ok(name) = frame.constant_pool().try_get_class(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(class) = crate::instruction::method_resolver::try_resolve_symbolic_class_sync(
+                vm,
+                frame.class(),
+                name,
+            ) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if crate::instruction::check_new_target(&class).is_err()
+                || !matches!(class.is_initialized(), Ok(true))
+            {
+                return ColdResolveOutcome::Fallback;
+            }
+            let (Ok(type_id), Ok(layout)) = (class.gc_type_id(gc), class.instance_layout()) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let size = layout.instance_size as usize;
+            let extra_flags = if layout.reference_kind.is_some() {
+                ristretto_gc::IS_REFERENCE_BIT
+            } else {
+                0
+            };
+            entry.set_instance((type_id, size, extra_flags, class));
+            if extra_flags == 0 && size <= ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE {
+                ColdResolveOutcome::Retry
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+        Instruction::Anewarray(cp_idx) => {
+            if refs.alloc_refs.is_invalidated() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Some(entry) = refs.alloc_refs.get(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if entry.ref_array().is_some() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Ok(name) = frame.constant_pool().try_get_class(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(component) =
+                crate::instruction::method_resolver::try_resolve_symbolic_class_sync(
+                    vm,
+                    frame.class(),
+                    name,
+                )
+            else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let array_name_str = if component.is_array() {
+                ["[", component.name()].concat()
+            } else {
+                ["[L", component.name(), ";"].concat()
+            };
+            let Ok(array_name) = ristretto_classfile::JavaStr::try_from_str(&array_name_str) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let array_class = match component.class_loader() {
+                Ok(Some(loader)) => loader.find_loaded_local_sync(array_name),
+                Ok(None) => vm.root_class_loader().find_loaded_local_sync(array_name),
+                Err(_) => return ColdResolveOutcome::Fallback,
+            };
+            let Some(array_class) = array_class else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if !array_class.is_linked() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Ok(type_id) = array_class.gc_type_id(gc) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            entry.set_ref_array((type_id, array_class));
+            ColdResolveOutcome::Retry
+        }
+        Instruction::Checkcast(cp_idx) => {
+            let Some(top) = state.stack.sp().checked_sub(1) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(&FrameValue::Object(href)) = state.stack.raw_live_slice().get(top) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if href.is_null() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Ok(name) = frame.constant_pool().try_get_class(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(target) = crate::instruction::method_resolver::try_resolve_symbolic_class_sync(
+                vm,
+                frame.class(),
+                name,
+            ) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if !refs.alloc_refs.is_invalidated()
+                && let Some(entry) = refs.alloc_refs.get(cp_idx)
+            {
+                crate::instruction::cache_type_check_entry(entry, &target, gc);
+            }
+            let Some(obj_class) = flat_fast::header_class(gc, href) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if ristretto_types::is_assignable_from_sync(&target, &obj_class) == Some(true) {
+                frame.set_instruction_index(cursor + 1);
+                ColdResolveOutcome::Completed
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+        Instruction::Instanceof(cp_idx) => {
+            let Some(top) = state.stack.sp().checked_sub(1) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(&FrameValue::Object(href)) = state.stack.raw_live_slice().get(top) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if href.is_null() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Ok(name) = frame.constant_pool().try_get_class(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(target) = crate::instruction::method_resolver::try_resolve_symbolic_class_sync(
+                vm,
+                frame.class(),
+                name,
+            ) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if !refs.alloc_refs.is_invalidated()
+                && let Some(entry) = refs.alloc_refs.get(cp_idx)
+            {
+                crate::instruction::cache_type_check_entry(entry, &target, gc);
+            }
+            let Some(obj_class) = flat_fast::header_class(gc, href) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(matched) = ristretto_types::is_assignable_from_sync(&target, &obj_class)
+            else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if let Some(slot) = state.stack.raw_slots_mut().get_mut(top) {
+                *slot = FrameValue::Int(i32::from(matched));
+                frame.set_instruction_index(cursor + 1);
+                ColdResolveOutcome::Completed
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+        Instruction::Aastore => {
+            let sp = state.stack.sp();
+            let Some(base) = sp.checked_sub(3) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            let Some(
+                [
+                    FrameValue::Object(arr_href),
+                    FrameValue::Int(index),
+                    FrameValue::Object(val_href),
+                ],
+            ) = state.stack.raw_live_slice().get(base..sp)
+            else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if flat_fast::try_write_ref_elem_subtype(gc, *arr_href, *index, *val_href) {
+                state.stack.set_sp(base);
+                frame.set_instruction_index(cursor + 1);
+                ColdResolveOutcome::Completed
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+        _ => ColdResolveOutcome::Fallback,
+    }
+}
+
+/// Resolves cold field, method, receiver-dispatch, allocation, type-check, and subtype `aastore`
+/// sites synchronously inside `run_fast_sync_loop` whenever all target classes are already loaded
+/// and linked, avoiding `ActiveFrame` pinning, stack unlock/relock, and async future boxing.
+#[cold]
+#[inline(never)]
+pub(super) fn try_resolve_cold_site_sync(
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    frame: &Frame,
+    refs: &ClassRefBundle,
+    state: &mut FrameState,
+    cursor: usize,
+    inst: &Instruction,
+) -> ColdResolveOutcome {
+    match *inst {
+        Instruction::Getfield(cp_idx) | Instruction::Putfield(cp_idx) => {
+            if crate::jvmti::any_field_watches_active() || refs.field_refs.is_invalidated() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Some(entry) = refs.field_refs.get(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if entry.get().is_some() {
+                return ColdResolveOutcome::Fallback;
+            }
+            if crate::field_ref_cache::try_resolve_field_ref_sync(
+                vm,
+                frame.class(),
+                frame.class_file(),
+                entry,
+                cp_idx,
+            )
+            .is_some()
+            {
+                ColdResolveOutcome::Retry
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+        Instruction::Getstatic(cp_idx) | Instruction::Putstatic(cp_idx) => {
+            if crate::jvmti::any_field_watches_active() || refs.field_refs.is_invalidated() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Some(entry) = refs.field_refs.get(cp_idx) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if entry.get().is_some() {
+                return ColdResolveOutcome::Fallback;
+            }
+            let Some(resolved) = crate::field_ref_cache::try_resolve_field_ref_sync(
+                vm,
+                frame.class(),
+                frame.class_file(),
+                entry,
+                cp_idx,
+            ) else {
+                return ColdResolveOutcome::Fallback;
+            };
+            if matches!(resolved.declaring_class.is_initialized(), Ok(true)) {
+                ColdResolveOutcome::Retry
+            } else {
+                ColdResolveOutcome::Fallback
+            }
+        }
+        Instruction::Invokestatic(cp_idx) => {
+            try_resolve_cold_invoke_sync(vm, gc, frame, refs, state, cp_idx, InvokeKind::Static)
+        }
+        Instruction::Invokespecial(cp_idx) => {
+            try_resolve_cold_invoke_sync(vm, gc, frame, refs, state, cp_idx, InvokeKind::Special)
+        }
+        Instruction::Invokevirtual(cp_idx) => {
+            try_resolve_cold_invoke_sync(vm, gc, frame, refs, state, cp_idx, InvokeKind::Virtual)
+        }
+        Instruction::Invokeinterface(cp_idx, _) => {
+            try_resolve_cold_invoke_sync(vm, gc, frame, refs, state, cp_idx, InvokeKind::Interface)
+        }
+        Instruction::New(_)
+        | Instruction::Anewarray(_)
+        | Instruction::Checkcast(_)
+        | Instruction::Instanceof(_)
+        | Instruction::Aastore => {
+            try_resolve_cold_type_or_alloc_sync(vm, gc, frame, refs, state, cursor, inst)
+        }
+        _ => ColdResolveOutcome::Fallback,
+    }
 }
 
 #[cold]

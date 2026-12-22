@@ -33,10 +33,10 @@ pub trait TypeHierarchy {
     fn super_class_name(&self, internal_name: Symbol) -> Option<Symbol>;
 
     /// Direct superinterface internal names.
-    fn interface_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]>;
+    fn interface_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4>;
 
     /// Declared type parameter names of `internal_name`.
-    fn type_param_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]>;
+    fn type_param_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4>;
 
     /// Return `true` if `internal_name` declares at least one type parameter.
     fn has_type_params(&self, internal_name: Symbol) -> bool {
@@ -44,7 +44,7 @@ pub trait TypeHierarchy {
     }
 
     /// Declared upper bounds of the type parameters of `internal_name` (in declaration order).
-    fn type_param_bounds(&self, internal_name: Symbol) -> SmallVec<[Type; 4]> {
+    fn type_param_bounds(&self, internal_name: Symbol) -> SmallVec<Type, 4> {
         self.type_param_names(internal_name)
             .into_iter()
             .map(|_| Type::object())
@@ -57,7 +57,7 @@ pub trait TypeHierarchy {
     }
 
     /// Direct superinterfaces as generic [`Type`]s (in terms of `internal_name`'s type parameters).
-    fn interface_types(&self, internal_name: Symbol) -> SmallVec<[Type; 4]> {
+    fn interface_types(&self, internal_name: Symbol) -> SmallVec<Type, 4> {
         self.interface_names(internal_name)
             .into_iter()
             .map(Type::class_sym)
@@ -71,7 +71,7 @@ pub trait TypeHierarchy {
     fn is_final(&self, internal_name: Symbol) -> bool;
 
     /// Direct permitted subclass/subinterface internal names for a `sealed` type (empty if not sealed).
-    fn permitted_subclasses(&self, _internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+    fn permitted_subclasses(&self, _internal_name: Symbol) -> SmallVec<Symbol, 4> {
         SmallVec::new()
     }
 
@@ -165,7 +165,7 @@ pub fn is_erased_subtype<H: TypeHierarchy + ?Sized>(h: &H, sub: Symbol, sup: Sym
         return cached;
     }
 
-    let mut stack: SmallVec<[Symbol; 16]> = SmallVec::new();
+    let mut stack: SmallVec<Symbol, 16> = SmallVec::new();
     stack.push(sub);
     let mut visited: AHashSet<Symbol> = AHashSet::new();
     while let Some(cur) = stack.pop() {
@@ -414,7 +414,7 @@ pub fn project_supertype<H: TypeHierarchy + ?Sized>(
     if !is_erased_subtype(h, sub.internal_name, target_internal_name) {
         return None;
     }
-    let mut queue: SmallVec<[ClassType; 8]> = SmallVec::new();
+    let mut queue: SmallVec<ClassType, 8> = SmallVec::new();
     queue.push(sub.clone());
     let mut visited: AHashSet<Symbol> = AHashSet::new();
 
@@ -443,7 +443,7 @@ pub fn project_supertype<H: TypeHierarchy + ?Sized>(
             None
         };
 
-        let mut parents: SmallVec<[Type; 6]> = SmallVec::new();
+        let mut parents: SmallVec<Type, 6> = SmallVec::new();
         if let Some(sc) = h.super_class_type(cur.internal_name) {
             parents.push(sc);
         }
@@ -501,7 +501,7 @@ pub fn build_type_param_subst<H: TypeHierarchy + ?Sized>(
         }
         return map;
     }
-    let mut lazy_bounds: Option<SmallVec<[Type; 4]>> = None;
+    let mut lazy_bounds: Option<SmallVec<Type, 4>> = None;
     for (idx, (p, arg)) in params.into_iter().zip(class_ty.args.iter()).enumerate() {
         let subst_ty = match arg {
             TypeArg::Exact(t) => t.clone(),
@@ -1363,7 +1363,7 @@ fn lub_with_depth<H: TypeHierarchy + ?Sized>(h: &H, a: &Type, b: &Type, depth: u
 }
 
 fn collect_erased_supertypes<H: TypeHierarchy + ?Sized>(h: &H, ty: &Type) -> AHashSet<Symbol> {
-    fn push_roots(ty: &Type, stack: &mut SmallVec<[Symbol; 16]>, visited: &mut AHashSet<Symbol>) {
+    fn push_roots(ty: &Type, stack: &mut SmallVec<Symbol, 16>, visited: &mut AHashSet<Symbol>) {
         match ty {
             Type::Intersection(parts) => {
                 for p in parts.iter() {
@@ -1383,7 +1383,7 @@ fn collect_erased_supertypes<H: TypeHierarchy + ?Sized>(h: &H, ty: &Type) -> AHa
     }
 
     let mut visited: AHashSet<Symbol> = AHashSet::new();
-    let mut stack: SmallVec<[Symbol; 16]> = SmallVec::new();
+    let mut stack: SmallVec<Symbol, 16> = SmallVec::new();
     push_roots(ty, &mut stack, &mut visited);
     while let Some(cur) = stack.pop() {
         if !visited.insert(cur) {
@@ -1547,12 +1547,12 @@ mod tests {
     struct MockHierarchy {
         supers: AHashMap<Symbol, Symbol>,
         super_types: AHashMap<Symbol, Type>,
-        ifaces: AHashMap<Symbol, SmallVec<[Symbol; 4]>>,
-        iface_types: AHashMap<Symbol, SmallVec<[Type; 4]>>,
-        tparams: AHashMap<Symbol, SmallVec<[Symbol; 4]>>,
+        ifaces: AHashMap<Symbol, SmallVec<Symbol, 4>>,
+        iface_types: AHashMap<Symbol, SmallVec<Type, 4>>,
+        tparams: AHashMap<Symbol, SmallVec<Symbol, 4>>,
         interfaces: AHashSet<Symbol>,
         finals: AHashSet<Symbol>,
-        permitted: AHashMap<Symbol, SmallVec<[Symbol; 4]>>,
+        permitted: AHashMap<Symbol, SmallVec<Symbol, 4>>,
     }
 
     impl MockHierarchy {
@@ -1608,20 +1608,20 @@ mod tests {
             h.supers.insert(perm_a, obj);
             h.supers.insert(other_c, obj);
 
-            h.ifaces.insert(num, smallvec::smallvec![ser]);
-            h.ifaces.insert(int_c, smallvec::smallvec![cmp]);
-            h.ifaces.insert(dbl_c, smallvec::smallvec![cmp]);
-            h.ifaces.insert(str_c, smallvec::smallvec![ser, cmp]);
-            h.ifaces.insert(col, smallvec::smallvec![iter]);
-            h.ifaces.insert(list, smallvec::smallvec![col]);
-            h.ifaces.insert(set, smallvec::smallvec![col]);
-            h.ifaces.insert(arr_list, smallvec::smallvec![list, ser]);
-            h.ifaces.insert(perm_a, smallvec::smallvec![sealed_i]);
+            h.ifaces.insert(num, SmallVec::from([ser]));
+            h.ifaces.insert(int_c, SmallVec::from([cmp]));
+            h.ifaces.insert(dbl_c, SmallVec::from([cmp]));
+            h.ifaces.insert(str_c, SmallVec::from([ser, cmp]));
+            h.ifaces.insert(col, SmallVec::from([iter]));
+            h.ifaces.insert(list, SmallVec::from([col]));
+            h.ifaces.insert(set, SmallVec::from([col]));
+            h.ifaces.insert(arr_list, SmallVec::from([list, ser]));
+            h.ifaces.insert(perm_a, SmallVec::from([sealed_i]));
 
-            h.permitted.insert(sealed_i, smallvec::smallvec![perm_a]);
+            h.permitted.insert(sealed_i, SmallVec::from([perm_a]));
 
             for c in [iter, col, list, set, arr_list, cmp] {
-                h.tparams.insert(c, smallvec::smallvec![t_sym]);
+                h.tparams.insert(c, SmallVec::from([t_sym]));
             }
             let tv_t = Type::TypeVar(TypeVar {
                 name: t_sym,
@@ -1632,31 +1632,31 @@ mod tests {
             });
             h.iface_types.insert(
                 col,
-                smallvec::smallvec![Type::Class(ClassType::parameterized(
+                SmallVec::from([Type::Class(ClassType::parameterized(
                     iter,
                     vec![TypeArg::Exact(tv_t.clone())],
-                ))],
+                ))]),
             );
             h.iface_types.insert(
                 list,
-                smallvec::smallvec![Type::Class(ClassType::parameterized(
+                SmallVec::from([Type::Class(ClassType::parameterized(
                     col,
                     vec![TypeArg::Exact(tv_t.clone())],
-                ))],
+                ))]),
             );
             h.iface_types.insert(
                 set,
-                smallvec::smallvec![Type::Class(ClassType::parameterized(
+                SmallVec::from([Type::Class(ClassType::parameterized(
                     col,
                     vec![TypeArg::Exact(tv_t.clone())],
-                ))],
+                ))]),
             );
             h.iface_types.insert(
                 arr_list,
-                smallvec::smallvec![
+                SmallVec::from([
                     Type::Class(ClassType::parameterized(list, vec![TypeArg::Exact(tv_t)])),
                     Type::class_sym(ser),
-                ],
+                ]),
             );
             h
         }
@@ -1666,10 +1666,10 @@ mod tests {
         fn super_class_name(&self, internal_name: Symbol) -> Option<Symbol> {
             self.supers.get(&internal_name).copied()
         }
-        fn interface_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+        fn interface_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
             self.ifaces.get(&internal_name).cloned().unwrap_or_default()
         }
-        fn type_param_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+        fn type_param_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
             self.tparams
                 .get(&internal_name)
                 .cloned()
@@ -1681,7 +1681,7 @@ mod tests {
                 .cloned()
                 .or_else(|| self.super_class_name(internal_name).map(Type::class_sym))
         }
-        fn interface_types(&self, internal_name: Symbol) -> SmallVec<[Type; 4]> {
+        fn interface_types(&self, internal_name: Symbol) -> SmallVec<Type, 4> {
             self.iface_types
                 .get(&internal_name)
                 .cloned()
@@ -1698,7 +1698,7 @@ mod tests {
         fn is_final(&self, internal_name: Symbol) -> bool {
             self.finals.contains(&internal_name)
         }
-        fn permitted_subclasses(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+        fn permitted_subclasses(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
             self.permitted
                 .get(&internal_name)
                 .cloned()
@@ -2020,10 +2020,10 @@ mod tests {
                     _ => None,
                 }
             }
-            fn interface_names(&self, _: Symbol) -> SmallVec<[Symbol; 4]> {
+            fn interface_names(&self, _: Symbol) -> SmallVec<Symbol, 4> {
                 SmallVec::new()
             }
-            fn type_param_names(&self, _: Symbol) -> SmallVec<[Symbol; 4]> {
+            fn type_param_names(&self, _: Symbol) -> SmallVec<Symbol, 4> {
                 SmallVec::new()
             }
             fn is_interface(&self, _: Symbol) -> bool {
@@ -2068,10 +2068,10 @@ mod tests {
         h.supers.insert(bibox, Symbol::OBJECT);
         h.tparams.insert(
             bibox,
-            smallvec::smallvec![Symbol::intern("A"), Symbol::intern("B")],
+            SmallVec::from([Symbol::intern("A"), Symbol::intern("B")]),
         );
         h.supers.insert(same, bibox);
-        h.tparams.insert(same, smallvec::smallvec![t_sym]);
+        h.tparams.insert(same, SmallVec::from([t_sym]));
         let tv_t = Type::TypeVar(TypeVar {
             name: t_sym,
             owner: same,
@@ -2176,17 +2176,17 @@ mod tests {
                     _ => None,
                 }
             }
-            fn interface_names(&self, _: Symbol) -> SmallVec<[Symbol; 4]> {
+            fn interface_names(&self, _: Symbol) -> SmallVec<Symbol, 4> {
                 SmallVec::new()
             }
-            fn type_param_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+            fn type_param_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
                 if internal_name.as_str() == "Pair" {
-                    smallvec::smallvec![Symbol::intern("X"), Symbol::intern("Y")]
+                    SmallVec::from([Symbol::intern("X"), Symbol::intern("Y")])
                 } else {
                     SmallVec::new()
                 }
             }
-            fn type_param_bounds(&self, internal_name: Symbol) -> SmallVec<[Type; 4]> {
+            fn type_param_bounds(&self, internal_name: Symbol) -> SmallVec<Type, 4> {
                 if internal_name.as_str() == "Pair" {
                     let x_tv = Type::TypeVar(TypeVar {
                         name: Symbol::intern("X"),
@@ -2195,7 +2195,7 @@ mod tests {
                         lower_bound: None,
                         capture_id: 0,
                     });
-                    smallvec::smallvec![Type::object(), x_tv]
+                    SmallVec::from([Type::object(), x_tv])
                 } else {
                     SmallVec::new()
                 }

@@ -2,7 +2,7 @@
 use super::FastInvocationEntry;
 use super::inliner::VmInlineProvider;
 use super::policy::is_jdk_class_name;
-use super::{Compiler, FastCacheEntry, RetiredFastEntry, cache_key};
+use super::{Compiler, FastCacheEntry, OsrCacheKey, RetiredFastEntry, cache_key};
 use crate::VM;
 use dashmap::DashMap;
 use ristretto_classloader::{Class, Method};
@@ -243,39 +243,91 @@ impl Compiler {
         entry.value().megamorphic
     }
 
-    /// Handles a Register-VM deoptimization trap for `method_ptr`, evicting the deoptimized
-    /// compiled function, redirecting caller `CallIc`s, and preventing infinite deopt loops.
-    pub(crate) fn on_deopt(&self, method_ptr: usize) {
-        const MAX_DEOPTS_BEFORE_INTERP: u32 = 4;
+    /// Maximum deoptimization traps before blacklisting a method back to the interpreter.
+    pub(super) const MAX_DEOPTS_BEFORE_INTERP: u32 = 4;
+
+    /// Returns `true` if `method_ptr` has reached the deoptimization blacklist threshold.
+    #[inline]
+    pub(super) fn is_deopt_blacklisted(&self, method_ptr: usize) -> bool {
+        self.deopt_counts
+            .get(&method_ptr)
+            .is_some_and(|entry| entry.value().1 >= Self::MAX_DEOPTS_BEFORE_INTERP)
+    }
+
+    /// Handles a Register-VM deoptimization trap for `(class, method)`, evicting/retiring the
+    /// deoptimized compiled entry and any OSR entries, redirecting caller `CallIc`s, keeping
+    /// `Method::jit_gate_flags()` synchronized, and preventing infinite deopt loops.
+    pub(crate) fn on_deopt(&self, class: &Arc<Class>, method: &Arc<Method>) {
+        let method_ptr = cache_key(method);
+        let declaring_class_ptr = Arc::as_ptr(class) as usize;
         let count = {
-            let mut c = self.deopt_counts.entry(method_ptr).or_insert(0);
-            *c = c.saturating_add(1);
-            *c
+            let mut c = self
+                .deopt_counts
+                .entry(method_ptr)
+                .or_insert((declaring_class_ptr, 0));
+            c.0 = declaring_class_ptr;
+            c.1 = c.1.saturating_add(1);
+            c.1
         };
+        let blacklisted = count >= Self::MAX_DEOPTS_BEFORE_INTERP;
         let mut retired = self
             .retired_fast_functions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let removed = if count >= MAX_DEOPTS_BEFORE_INTERP {
-            let declaring_class_ptr = self
-                .fast_cache
-                .get(&method_ptr)
-                .map_or(0, |e| e.declaring_class_ptr);
-            self.fast_cache.insert(
-                method_ptr,
-                FastCacheEntry {
-                    declaring_class_ptr,
-                    inlined_class_ptrs: Vec::new(),
-                    function: None,
-                    compiled_recv_gen: 0,
-                },
-            )
+        let removed = if blacklisted {
+            self.fast_cache_has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.reopt_candidate_methods.remove(&method_ptr);
+            self.fast_cache
+                .insert(method_ptr, FastCacheEntry::rejected(declaring_class_ptr))
         } else {
             self.fast_cache.remove(&method_ptr).map(|(_, v)| v)
         };
         if let Some(old_entry) = removed {
             self.retire_replaced_entry(&mut retired, method_ptr, old_entry, true, None);
         }
+
+        // Evict/retire all OSR entries for `method_ptr` and keep `osr_bci_index` synchronized so
+        // deoptimizing OSR loops either recompile (below threshold) or stay in the interpreter
+        // (once blacklisted) instead of trapping on every backedge indefinitely.
+        let osr_keys: Vec<OsrCacheKey> = self
+            .osr_cache
+            .iter()
+            .filter(|entry| entry.key().0 == method_ptr)
+            .map(|entry| entry.key().clone())
+            .collect();
+        for osr_key in osr_keys {
+            let old_osr = if blacklisted {
+                self.osr_bci_index.insert((osr_key.0, osr_key.1), false);
+                self.osr_cache
+                    .insert(osr_key, FastCacheEntry::rejected(declaring_class_ptr))
+            } else {
+                self.osr_bci_index.remove(&(osr_key.0, osr_key.1));
+                self.osr_cache.remove(&osr_key).map(|(_, v)| v)
+            };
+            if let Some(old_entry) = old_osr {
+                self.retire_replaced_entry(&mut retired, method_ptr, old_entry, true, None);
+            }
+        }
+        let osr_bci_keys: Vec<(usize, usize)> = self
+            .osr_bci_index
+            .iter()
+            .filter(|entry| entry.key().0 == method_ptr)
+            .map(|entry| *entry.key())
+            .collect();
+        for bci_key in osr_bci_keys {
+            if blacklisted {
+                self.osr_bci_index.insert(bci_key, false);
+            } else {
+                self.osr_bci_index.remove(&bci_key);
+            }
+        }
+
+        method.clear_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+        if blacklisted {
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+        }
+        self.bump_fast_cache_epoch();
         drop(retired);
     }
 

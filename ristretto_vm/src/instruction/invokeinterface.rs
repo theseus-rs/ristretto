@@ -106,7 +106,7 @@ pub(crate) async fn select_interface_target_for_thread(
     } = object_class.select_method(&resolved)?;
 
     let class_name = resolved_class.name();
-    let method_name = resolution.method_name.as_str();
+    let method_name = resolution.method.name();
     if resolved_method.is_static() {
         return Err(IncompatibleClassChangeError(
             ["Method ", class_name, ".", method_name, " is static"].concat(),

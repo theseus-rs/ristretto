@@ -7,10 +7,34 @@ use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
 #[cfg(not(target_family = "wasm"))]
 use std::cmp::min;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 #[cfg(not(target_family = "wasm"))]
 use sysinfo::{MemoryRefreshKind, System};
+
+static AVAILABLE_PROCESSORS: OnceLock<i32> = OnceLock::new();
+
+/// Returns the cached logical/physical processor count matching `Runtime.availableProcessors()`.
+#[cfg_attr(
+    target_family = "wasm",
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Host targets validate processor count conversion into i32"
+    )
+)]
+pub(crate) fn available_processors_count() -> Result<i32> {
+    if let Some(&cpus) = AVAILABLE_PROCESSORS.get() {
+        return Ok(cpus);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    let cpus = {
+        let count = System::physical_core_count().unwrap_or(1);
+        i32::try_from(count)?
+    };
+    #[cfg(target_family = "wasm")]
+    let cpus = 1;
+    Ok(*AVAILABLE_PROCESSORS.get_or_init(|| cpus))
+}
 
 #[derive(Default)]
 struct RuntimeTraceState {
@@ -29,16 +53,7 @@ pub fn available_processors<T: Thread + 'static>(
     _thread: Arc<T>,
     _parameters: Parameters,
 ) -> Result<Option<Value>> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let cpus = System::physical_core_count().unwrap_or(1);
-        let cpus = i32::try_from(cpus)?;
-        Ok(Some(Value::Int(cpus)))
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        Ok(Some(Value::Int(1)))
-    }
+    Ok(Some(Value::Int(available_processors_count()?)))
 }
 
 fn clamp_i64(bytes: usize) -> i64 {
