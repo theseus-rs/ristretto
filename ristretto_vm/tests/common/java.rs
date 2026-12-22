@@ -113,6 +113,97 @@ pub fn compile_sources(
     )
 }
 
+/// Returns `true` when `CONFORMANCE_COMPILER=ristretto` requests compiling Java fixtures with
+/// Ristretto's native `javac` binary (`--backend=ristretto`) instead of host `OpenJDK javac`.
+pub fn use_ristretto_compiler() -> bool {
+    std::env::var("CONFORMANCE_COMPILER")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("ristretto"))
+}
+
+fn resolve_ristretto_javac() -> Result<PathBuf> {
+    let bin_name = format!("javac{}", std::env::consts::EXE_SUFFIX);
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("CONFORMANCE_TOOLS_DIR") {
+        candidates.push(PathBuf::from(dir).join(&bin_name));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join(&bin_name));
+        if let Some(parent_dir) = exe_dir.parent() {
+            candidates.push(parent_dir.join(&bin_name));
+        }
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR")
+        && let Some(workspace_dir) = Path::new(manifest_dir).parent()
+    {
+        candidates.push(workspace_dir.join("target/release-tests").join(&bin_name));
+        candidates.push(workspace_dir.join("target/release").join(&bin_name));
+        candidates.push(workspace_dir.join("target/debug").join(&bin_name));
+    }
+    for path in &candidates {
+        if path.is_file() {
+            return Ok(path.clone());
+        }
+    }
+    Err(InternalError(format!(
+        "CONFORMANCE_COMPILER=ristretto requested, but Ristretto '{bin_name}' was not found \
+         (searched {candidates:?}); build it with `cargo build --profile release-tests -p ristretto_javac --bin javac`"
+    )))
+}
+
+fn detect_jdk_major(home: &Path) -> Option<String> {
+    if let Ok(release) = std::fs::read_to_string(home.join("release")) {
+        for line in release.lines() {
+            if let Some(raw) = line.strip_prefix("JAVA_VERSION=") {
+                let ver = raw.trim().trim_matches('"');
+                if let Some(rest) = ver.strip_prefix("1.") {
+                    if let Some(major) = rest.split(['.', '_', '+', '-']).next()
+                        && major.chars().all(|c| c.is_ascii_digit())
+                    {
+                        return Some(major.to_string());
+                    }
+                } else if let Some(major) = ver.split(['.', '_', '+', '-']).next()
+                    && !major.is_empty()
+                    && major.chars().all(|c| c.is_ascii_digit())
+                {
+                    return Some(major.to_string());
+                }
+            }
+        }
+    }
+    for comp in home.components().rev() {
+        if let Some(s) = comp.as_os_str().to_str()
+            && let Some(first) = s.split(['.', '_', '+', '-']).next()
+            && matches!(first, "8" | "11" | "17" | "21" | "25")
+        {
+            return Some(first.to_string());
+        }
+    }
+    None
+}
+
+fn javac_command(home: &Path) -> Result<Command> {
+    if use_ristretto_compiler() {
+        let bin = resolve_ristretto_javac()?;
+        let mut cmd = Command::new(bin);
+        for variable in [
+            "JAVA_TOOL_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "_JAVA_OPTIONS",
+            "CLASSPATH",
+        ] {
+            cmd.env_remove(variable);
+        }
+        cmd.env("JAVA_HOME", home).arg("--backend=ristretto");
+        if let Some(major) = detect_jdk_major(home) {
+            cmd.env("JAVA_VERSION", major);
+        }
+        return Ok(cmd);
+    }
+    Ok(command(home, "javac"))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit javac invocation parameters"
@@ -168,7 +259,7 @@ pub fn compile_sources_with_compiler(
             java_version,
             should_force_ristretto_backend(extra_javac_args),
         ),
-        None => command(home, "javac"),
+        None => javac_command(home)?,
     };
     javac.args(["-parameters", "-encoding", "UTF-8"]);
     if let Some(release) = java_release {
@@ -251,7 +342,7 @@ pub fn compile_modules_with_compiler(
             java_version,
             should_force_ristretto_backend(extra_javac_args),
         ),
-        None => command(home, "javac"),
+        None => javac_command(home)?,
     };
     javac.args(["-parameters", "-encoding", "UTF-8"]);
     if let Some(release) = java_release {

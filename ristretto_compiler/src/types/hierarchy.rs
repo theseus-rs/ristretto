@@ -554,7 +554,7 @@ fn is_subtype_impl<H: TypeHierarchy + ?Sized>(
     sup: &Type,
     allow_unchecked: bool,
 ) -> bool {
-    if sub == sup || sub.is_error() || sup.is_error() {
+    if sub == sup || sub.contains_error() || sup.contains_error() {
         return true;
     }
     match (sub, sup) {
@@ -577,7 +577,9 @@ fn is_subtype_impl<H: TypeHierarchy + ?Sized>(
         }
         (Type::TypeVar(tv), _) => is_subtype_impl(h, &tv.upper_bound, sup, allow_unchecked),
         (Type::Array(child_elem), Type::Array(parent_elem)) => {
-            if child_elem.is_primitive() || parent_elem.is_primitive() {
+            if child_elem.contains_error() || parent_elem.contains_error() {
+                true
+            } else if child_elem.is_primitive() || parent_elem.is_primitive() {
                 child_elem == parent_elem
             } else {
                 is_subtype_impl(h, child_elem, parent_elem, allow_unchecked)
@@ -679,7 +681,7 @@ fn type_arg_contained_by_with_bound<H: TypeHierarchy + ?Sized>(
     b: &TypeArg,
     declared_bound: Option<&Type>,
 ) -> bool {
-    if a == b {
+    if a == b || a.contains_error() || b.contains_error() {
         return true;
     }
     match (a, b) {
@@ -767,7 +769,7 @@ fn type_arg_contained_by_with_bound<H: TypeHierarchy + ?Sized>(
 /// JLS §5.2 assignment conversion (`target = source`), including unchecked conversion, boxing, and unboxing.
 #[must_use]
 pub fn is_assignable<H: TypeHierarchy + ?Sized>(h: &H, target: &Type, source: &Type) -> bool {
-    if target.is_error() || source.is_error() || target == source {
+    if target.contains_error() || source.contains_error() || target == source {
         return true;
     }
     if is_subtype_unchecked(h, source, target) {
@@ -807,7 +809,7 @@ pub const fn is_constant_narrowing_assignable(target: &Type, int_value: i32) -> 
 /// JLS §5.5 casting conversion (`(target) source`).
 #[must_use]
 pub fn is_castable<H: TypeHierarchy + ?Sized>(h: &H, target: &Type, source: &Type) -> bool {
-    if target.is_error() || source.is_error() || target == source {
+    if target.contains_error() || source.contains_error() || target == source {
         return true;
     }
     if is_assignable(h, target, source) || is_subtype(h, target, source) {

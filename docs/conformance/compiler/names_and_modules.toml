@@ -1,0 +1,40 @@
+# Clean-room Java SE 8-25 Compiler Conformance: Names, Accessibility & Modules (JLS §6 & §7).
+version = 2
+suite = "compiler/names_and_modules"
+id_prefix = "JLS.COMP.NAME."
+inventory = true
+
+[spec]
+jls6_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.4"
+jls6_6 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-6.html#jls-6.6"
+jls7_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.5"
+jls7_7 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.7"
+
+[[case]]
+id = "JLS.COMP.NAME.SHADOWING_OBSCURING_AND_HIDING"
+spec = ["jls6_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Shadowing of fields by locals/parameters, static field hiding, obscuring rules, and static import precedence follow JLS §6.4."
+
+[[case]]
+id = "JLS.COMP.NAME.PROTECTED_CROSS_PACKAGE_ACCESS"
+spec = ["jls6_6"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Cross-package protected members and constructors are accessible through subclass receivers and inner classes per JLS §6.6.2."
+
+[[case]]
+id = "JLS.COMP.NAME.JPMS_TRANSITIVE_AND_QUALIFIED_EXPORTS"
+spec = ["jls7_7"]
+java = "$jdk11_plus"
+main_module = "app/app.Test"
+evidence = ["modules/app/app/Test.java#main"]
+expect = "JPMS named modules enforce requires transitive, qualified exports ... to ..., and ServiceLoader provides/uses resolution."
+
+[[case]]
+id = "JLS.COMP.NAME.MODULE_IMPORTS_JEP511"
+spec = ["jls7_5"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "JEP 511 module import declarations (`import module java.base;`) import exported packages and allow single-type import disambiguation."

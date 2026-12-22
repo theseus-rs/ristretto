@@ -65,7 +65,7 @@ fn annotations(cases: &mut Corpus) {
             "@interface Tag { int value() default #; } @Tag class Probe {}",
             "2+2",
             r#""a""#,
-            "J0200 incompatible types: java.lang.String cannot be converted to int",
+            "J0210 incompatible types: required `int`, provided `java.lang.String`",
         ),
         (
             "duplicate",
@@ -86,7 +86,7 @@ fn annotations(cases: &mut Corpus) {
             "@interface Tag { long[] value(); } @Tag({#}) class Probe {}",
             "1,2,3",
             "1,false",
-            "J0200 incompatible types: boolean cannot be converted to long",
+            "J0210 incompatible types: required `long`, provided `boolean`",
         ),
         (
             "nested",

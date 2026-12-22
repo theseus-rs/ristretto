@@ -21,13 +21,15 @@ fn type_incompatible_assignment_and_field_init() {
             1 error
         "#},
         indoc! {r#"
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> Mismatch.java:2:13
               |
             2 |     int x = "nope";
               |             ^^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            2 |     int x = Integer.parseInt("nope");
+              |             +++++++++++++++++      +
 
             error: aborting due to 1 previous error
         "#},
@@ -304,7 +306,7 @@ fn type_synchronized_return_and_void_violations() {
               |
               = help: the assertion detail expression must produce a value
 
-            error[J0200]: incompatible types: void cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `void`
              --> BadStmts.java:7:13
               |
             7 |         x = v();
@@ -862,37 +864,45 @@ fn type_hex_octal_binary_overflow_and_narrowing_bounds() {
               |
               = help: `long` literals must be in the range `-9223372036854775808L`..`9223372036854775807L` (or use `BigInteger`)
 
-            error[J0200]: incompatible types: int cannot be converted to byte
+            error[J0210]: incompatible types: required `byte`, provided `int`
              --> RadixBounds.java:5:14
               |
             5 |     byte d = 128;
               |              ^^^
               |
               = help: converting `int` to `byte` may lose precision; cast explicitly if intended: `(byte) ...`
+            5 |     byte d = (byte) 128;
+              |              +++++++
 
-            error[J0200]: incompatible types: int cannot be converted to byte
+            error[J0210]: incompatible types: required `byte`, provided `int`
              --> RadixBounds.java:6:14
               |
             6 |     byte e = -129;
               |              ^^^^
               |
               = help: converting `int` to `byte` may lose precision; cast explicitly if intended: `(byte) ...`
+            6 |     byte e = (byte) -129;
+              |              +++++++
 
-            error[J0200]: incompatible types: int cannot be converted to short
+            error[J0210]: incompatible types: required `short`, provided `int`
              --> RadixBounds.java:7:15
               |
             7 |     short f = 32768;
               |               ^^^^^
               |
               = help: converting `int` to `short` may lose precision; cast explicitly if intended: `(short) ...`
+            7 |     short f = (short) 32768;
+              |               ++++++++
 
-            error[J0200]: incompatible types: int cannot be converted to char
+            error[J0210]: incompatible types: required `char`, provided `int`
              --> RadixBounds.java:8:14
               |
             8 |     char g = -1;
               |              ^^
               |
               = help: converting `int` to `char` may lose precision; cast explicitly if intended: `(char) ...`
+            8 |     char g = (char) -1;
+              |              +++++++
 
             error: aborting due to 7 previous errors
         "},
@@ -937,7 +947,7 @@ fn type_non_lvalue_and_non_boolean_conditions() {
               |
               = help: the left-hand side of an assignment must be a variable, field, or array element
 
-            error[J0200]: incompatible types: int cannot be converted to boolean
+            error[J0210]: incompatible types: required `boolean`, provided `int`
              --> BadCondLval.java:4:13
               |
             4 |         if (1) {}
@@ -945,7 +955,7 @@ fn type_non_lvalue_and_non_boolean_conditions() {
               |
               = help: conditions must evaluate to `boolean`; compare values explicitly (e.g., `x != 0` or `obj != null`)
 
-            error[J0200]: incompatible types: java.lang.String cannot be converted to boolean
+            error[J0210]: incompatible types: required `boolean`, provided `java.lang.String`
              --> BadCondLval.java:5:16
               |
             5 |         while ("no") {}
@@ -953,7 +963,7 @@ fn type_non_lvalue_and_non_boolean_conditions() {
               |
               = help: conditions must evaluate to `boolean`; compare values explicitly (e.g., `x != 0` or `obj != null`)
 
-            error[J0200]: incompatible types: int cannot be converted to boolean
+            error[J0210]: incompatible types: required `boolean`, provided `int`
              --> BadCondLval.java:6:17
               |
             6 |         int k = 42 ? 1 : 2;
@@ -1032,7 +1042,7 @@ fn type_assert_non_boolean_condition_and_void_detail_message() {
             2 errors
         "},
         indoc! {"
-            error[J0200]: incompatible types: int cannot be converted to boolean
+            error[J0210]: incompatible types: required `boolean`, provided `int`
              --> BadAssert.java:4:16
               |
             4 |         assert 42;
@@ -1178,29 +1188,35 @@ fn type_array_initializer_and_switch_expr_and_ternary_mismatches() {
             3 errors
         "#},
         indoc! {r#"
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> BadCompoundTypes.java:3:26
               |
             3 |         int[] arr = { 1, "bad" };
               |                          ^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            3 |         int[] arr = { 1, Integer.parseInt("bad") };
+              |                          +++++++++++++++++     +
 
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> BadCompoundTypes.java:4:17
               |
             4 |         int x = b ? "bad" : "worse";
               |                 ^^^^^^^^^^^^^^^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            4 |         int x = Integer.parseInt(b ? "bad" : "worse");
+              |                 +++++++++++++++++                   +
 
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> BadCompoundTypes.java:6:23
               |
             6 |             case 1 -> "bad";
               |                       ^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            6 |             case 1 -> Integer.parseInt("bad");
+              |                       +++++++++++++++++     +
 
             error: aborting due to 3 previous errors
         "#},
@@ -1253,13 +1269,15 @@ fn type_return_value_in_constructor_and_missing_value_in_methods() {
               |
               = help: return a value of type `java.lang.String`
 
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> BadRetMore.java:9:16
               |
             9 |         return "wrong";
               |                ^^^^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            9 |         return Integer.parseInt("wrong");
+              |                +++++++++++++++++       +
 
             error: aborting due to 3 previous errors
         "#},
@@ -1363,7 +1381,7 @@ fn guidance_tailored_type_conversion_and_generic_invariance_hints() {
             6 errors
         "#},
         indoc! {r#"
-            error[J0200]: unexpected type
+            error[J0212]: primitive type `int` cannot be used as a generic type argument
              --> TypeHints.java:3:10
               |
             3 |     List<int> badPrim;
@@ -1375,31 +1393,37 @@ fn guidance_tailored_type_conversion_and_generic_invariance_hints() {
             3 |     List<Integer> badPrim;
               |          ~~~~~~~
 
-            error[J0200]: incompatible types: java.lang.String cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `java.lang.String`
              --> TypeHints.java:5:17
               |
             5 |         int a = "42";
               |                 ^^^^
               |
               = help: parse the string with `Integer.parseInt(...)`
+            5 |         int a = Integer.parseInt("42");
+              |                 +++++++++++++++++    +
 
-            error[J0200]: incompatible types: int cannot be converted to java.lang.String
+            error[J0210]: incompatible types: required `java.lang.String`, provided `int`
              --> TypeHints.java:6:20
               |
             6 |         String b = 123;
               |                    ^^^
               |
               = help: convert the value to a `String` with `String.valueOf(...)` or `.toString()`
+            6 |         String b = String.valueOf(123);
+              |                    +++++++++++++++   +
 
-            error[J0200]: incompatible types: double cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `double`
              --> TypeHints.java:7:17
               |
             7 |         int c = 3.14;
               |                 ^^^^
               |
               = help: converting `double` to `int` may lose precision; cast explicitly if intended: `(int) ...`
+            7 |         int c = (int) 3.14;
+              |                 ++++++
 
-            error[J0200]: incompatible types: <null> cannot be converted to int
+            error[J0210]: incompatible types: required `int`, provided `<null>`
              --> TypeHints.java:8:17
               |
             8 |         int d = null;
@@ -1407,7 +1431,7 @@ fn guidance_tailored_type_conversion_and_generic_invariance_hints() {
               |
               = help: primitive type `int` cannot hold `null`; use boxed type `Integer` or a default value
 
-            error[J0200]: incompatible types: java.util.List<java.lang.String> cannot be converted to java.util.List<java.lang.Object>
+            error[J0210]: incompatible types: required `java.util.List<java.lang.Object>`, provided `java.util.List<java.lang.String>`
              --> TypeHints.java:9:29
               |
             9 |         List<Object> objs = strs;

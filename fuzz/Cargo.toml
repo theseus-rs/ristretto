@@ -8,10 +8,19 @@ version = "0.0.0"
 cargo-fuzz = true
 
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
+lsp-types = "0.97"
 
 [dependencies.ristretto_classfile]
 path = "../ristretto_classfile"
+
+[dependencies.ristretto_compiler]
+path = "../ristretto_compiler"
+
+[dependencies.ristretto_lsp]
+default-features = false
+path = "../ristretto_lsp"
 
 [dependencies.ristretto_intrinsics]
 default-features = false
@@ -299,3 +308,24 @@ path = "fuzz_targets/ffi/jni_reference_handles.rs"
 [[bin]]
 name = "jni_symbol_mangling"
 path = "fuzz_targets/ffi/jni_symbol_mangling.rs"
+
+# compiler & lsp fuzz targets
+[[bin]]
+name = "compiler_lexer_parser_from_bytes"
+path = "fuzz_targets/compiler/lexer_parser_from_bytes.rs"
+
+[[bin]]
+name = "compiler_compile_structured"
+path = "fuzz_targets/compiler/compile_structured.rs"
+
+[[bin]]
+name = "compiler_workspace_incremental_edits"
+path = "fuzz_targets/compiler/workspace_incremental_edits.rs"
+
+[[bin]]
+name = "compiler_options_argfile"
+path = "fuzz_targets/compiler/options_argfile.rs"
+
+[[bin]]
+name = "lsp_jsonrpc_and_formatter"
+path = "fuzz_targets/lsp/jsonrpc_and_formatter.rs"

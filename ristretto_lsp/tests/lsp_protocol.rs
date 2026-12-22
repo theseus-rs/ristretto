@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn make_server() -> Option<LspServer> {
-    let jdk_home = ristretto_test_util::jdk::find_openjdk_25_home(&["javac"], &["lib/modules"]);
+    let jdk_home = ristretto_test_util::jdk::require_openjdk_25_home(&["javac"], &["lib/modules"]);
     let opts = CompilerOptions {
         java_home: jdk_home,
         source_version: SourceVersion::Java25,
@@ -126,7 +126,8 @@ public class Main {
     let _ = open_doc(&mut server, impl_uri, impl_src);
     let notifs = open_doc(&mut server, main_uri, main_src);
 
-    // Diagnostics should be clean for all three valid files.
+    // Diagnostics should have zero errors for all three valid files, and Main.java reports the
+    // unused `java.util.List` import as an IDE warning tagged `UNNECESSARY` (1).
     for msg in &notifs {
         if let OutgoingMessage::Notification(n) = msg
             && n.method == "textDocument/publishDiagnostics"
@@ -136,7 +137,20 @@ public class Main {
                 .get("diagnostics")
                 .and_then(Value::as_array)
                 .expect("diagnostics array");
-            assert!(diags.is_empty(), "unexpected diagnostics: {n:?}");
+            assert!(
+                !diags
+                    .iter()
+                    .any(|d| d.get("severity").and_then(Value::as_u64) == Some(1)),
+                "unexpected error diagnostics: {n:?}"
+            );
+            if n.params.get("uri").and_then(Value::as_str) == Some(main_uri) {
+                assert_eq!(diags.len(), 1, "expected unused-import warning: {n:?}");
+                let first = diags.first().expect("unused-import diagnostic");
+                assert_eq!(first.get("code").and_then(Value::as_str), Some("J0410"));
+                assert_eq!(first.get("tags"), Some(&json!([1])));
+            } else {
+                assert!(diags.is_empty(), "unexpected diagnostics: {n:?}");
+            }
         }
     }
 

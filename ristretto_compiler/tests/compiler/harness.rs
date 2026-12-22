@@ -14,10 +14,11 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Locate `OpenJDK` 25 home once per test binary invocation.
+/// Panics under `CI=1` / `RISTRETTO_REQUIRE_JDK=1` if JDK 25 is missing so CI never silently skips.
 pub fn openjdk_25_home() -> Option<&'static PathBuf> {
     static JDK: OnceLock<Option<PathBuf>> = OnceLock::new();
     JDK.get_or_init(|| {
-        ristretto_test_util::jdk::find_openjdk_25_home(&["javac", "java"], &["lib/modules"])
+        ristretto_test_util::jdk::require_openjdk_25_home(&["javac", "java"], &["lib/modules"])
     })
     .as_ref()
 }
@@ -610,4 +611,154 @@ fn collect_class_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u
             out.insert(key, bytes);
         }
     }
+}
+
+/// Single test case submitted to [`run_javac_oracle_batch`] (executed in ONE `HotSpot` JVM).
+pub struct JavacOracleCase {
+    pub id: String,
+    pub flags: Vec<String>,
+    pub files: Vec<(String, String)>,
+    pub expect_accept: bool,
+}
+
+fn write_be_u32(stream: &mut impl std::io::Write, len: usize) {
+    stream
+        .write_all(&u32::try_from(len).expect("len fits u32").to_be_bytes())
+        .expect("write u32");
+}
+
+fn write_be_bytes(stream: &mut impl std::io::Write, bytes: &[u8]) {
+    write_be_u32(stream, bytes.len());
+    stream.write_all(bytes).expect("write bytes");
+}
+
+/// Verify many positive/negative compilation cases against host `OpenJDK` `javac` in ONE JVM
+/// process using `JavacOracle.java` (`javax.tools.ToolProvider.getSystemJavaCompiler()`).
+pub fn run_javac_oracle_batch(jdk_home: &Path, cases: &[JavacOracleCase]) {
+    use std::io::{BufWriter, Write};
+    let tmp = tempfile::tempdir().expect("tempdir oracle batch");
+    let batch = tmp.path().join("oracle.bin");
+    let mut stream = BufWriter::new(std::fs::File::create(&batch).expect("create oracle batch"));
+    write_be_u32(&mut stream, cases.len());
+    for case in cases {
+        write_be_bytes(&mut stream, case.id.as_bytes());
+        write_be_u32(&mut stream, case.flags.len());
+        for flag in &case.flags {
+            write_be_bytes(&mut stream, flag.as_bytes());
+        }
+        write_be_u32(&mut stream, case.files.len());
+        for (path, src) in &case.files {
+            write_be_bytes(&mut stream, path.as_bytes());
+            write_be_bytes(&mut stream, src.as_bytes());
+        }
+        stream
+            .write_all(&[u8::from(case.expect_accept)])
+            .expect("write expect_accept");
+    }
+    stream.flush().expect("flush oracle batch");
+    drop(stream);
+
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compiler/JavacOracle.java");
+    let out = Command::new(ristretto_test_util::jdk::tool_path(jdk_home, "java"))
+        .arg("-Xmx512m")
+        .arg(&helper)
+        .arg(&batch)
+        .output()
+        .expect("run JavacOracle.java");
+    assert!(
+        out.status.success(),
+        "JavacOracle.java failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Verify many independent compiled class sets in ONE `HotSpot` `java -Xverify:all` process using
+/// `Verify.java` (each case gets its own isolated defining `ClassLoader`).
+pub fn verify_classes_hotspot_batch(
+    jdk_home: &Path,
+    extra_cp: Option<&Path>,
+    cases: &[(&str, &BTreeMap<String, Vec<u8>>)],
+) {
+    use std::io::{BufWriter, Write};
+    let tmp = tempfile::tempdir().expect("tempdir verify batch");
+    let batch = tmp.path().join("verify.bin");
+    let mut stream = BufWriter::new(std::fs::File::create(&batch).expect("create verify batch"));
+    write_be_u32(&mut stream, cases.len());
+    for (id, classes) in cases {
+        write_be_bytes(&mut stream, id.as_bytes());
+        write_be_bytes(&mut stream, b"");
+        write_be_bytes(&mut stream, b"");
+        write_be_u32(&mut stream, classes.len());
+        for (name, bytes) in *classes {
+            write_be_bytes(&mut stream, name.as_bytes());
+            write_be_bytes(&mut stream, bytes);
+        }
+    }
+    stream.flush().expect("flush verify batch");
+    drop(stream);
+
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compiler/Verify.java");
+    let mut cmd = Command::new(ristretto_test_util::jdk::tool_path(jdk_home, "java"));
+    cmd.args(["-Xverify:all", "-Xmx512m"]);
+    if let Some(cp) = extra_cp {
+        cmd.arg("-cp").arg(cp);
+    }
+    let out = cmd
+        .arg(&helper)
+        .arg(&batch)
+        .output()
+        .expect("run Verify.java");
+    assert!(
+        out.status.success(),
+        "HotSpot Verify.java failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Verify all emitted `.class` files of a JDK module (e.g., `java.xml`) in ONE `HotSpot` JVM using
+/// `--patch-module <module_name>=<dir> -Xverify:all` and `VerifyModule.java`.
+pub fn verify_module_classes_hotspot(
+    jdk_home: &Path,
+    module_name: &str,
+    classes: &BTreeMap<String, Vec<u8>>,
+) -> String {
+    let tmp = tempfile::tempdir().expect("tempdir patch module");
+    let mod_dir = tmp.path().join("classes");
+    let mut names = String::new();
+    for (binary_name, bytes) in classes {
+        let rel = format!("{}.class", binary_name.replace('.', "/"));
+        let dst = mod_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).expect("mkdir");
+        }
+        std::fs::write(&dst, bytes).expect("write module class");
+        names.push_str(binary_name);
+        names.push('\n');
+    }
+    let list_file = tmp.path().join("classes.txt");
+    std::fs::write(&list_file, &names).expect("write class list");
+
+    let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compiler/VerifyModule.java");
+    let out = Command::new(ristretto_test_util::jdk::tool_path(jdk_home, "java"))
+        .arg("-Xverify:all")
+        .arg("-Xmx512m")
+        .arg(format!(
+            "--patch-module={module_name}={}",
+            mod_dir.display()
+        ))
+        .arg(format!("--add-modules={module_name}"))
+        .arg(&helper)
+        .arg(module_name)
+        .arg(&list_file)
+        .output()
+        .expect("run VerifyModule.java");
+    assert!(
+        out.status.success(),
+        "HotSpot --patch-module {module_name} -Xverify:all failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }

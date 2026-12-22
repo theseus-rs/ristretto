@@ -43,10 +43,14 @@
     reason = "comprehensive compiler test suite asserts exact diagnostics and bytecode parity"
 )]
 
+#[path = "compiler/abi_parity.rs"]
+mod abi_parity;
 #[path = "compiler/accuracy_parity.rs"]
 mod accuracy_parity;
 #[path = "compiler/bytecode_shapes.rs"]
 mod bytecode_shapes;
+#[path = "compiler/cascade_budget.rs"]
+mod cascade_budget;
 #[path = "compiler/coverage_api.rs"]
 mod coverage_api;
 #[path = "compiler/coverage_sema_codegen.rs"]
@@ -83,6 +87,8 @@ mod errors_versions;
 mod flow_review;
 #[path = "compiler/harness.rs"]
 mod harness;
+#[path = "compiler/inspections_and_diagnostics.rs"]
+mod inspections_and_diagnostics;
 #[path = "compiler/matrix.rs"]
 mod matrix;
 #[path = "compiler/oracle_corpus.rs"]
@@ -91,6 +97,8 @@ mod oracle_corpus;
 mod oracle_negative;
 #[path = "compiler/oracle_positive.rs"]
 mod oracle_positive;
+#[path = "compiler/quickfix_roundtrip.rs"]
+mod quickfix_roundtrip;
 #[path = "compiler/regressions.rs"]
 mod regressions;
 #[path = "compiler/semantics_and_codegen.rs"]

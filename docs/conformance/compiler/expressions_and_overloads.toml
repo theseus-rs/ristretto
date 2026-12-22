@@ -1,0 +1,39 @@
+# Clean-room Java SE 8-25 Compiler Conformance: Expressions, Overloads & Patterns (JLS §14.30 & §15).
+version = 2
+suite = "compiler/expressions_and_overloads"
+id_prefix = "JLS.COMP.EXPR."
+inventory = true
+
+[spec]
+jls14_30 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-14.html#jls-14.30"
+jls15_12 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.12.2"
+jls15_13 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.13"
+jls15_28 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-15.html#jls-15.28"
+
+[[case]]
+id = "JLS.COMP.EXPR.THREE_PHASE_OVERLOAD_SPECIFICITY"
+spec = ["jls15_12"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Three-phase overload resolution (strict, loose boxing, variable-arity) and most-specific selection match JLS §15.12.2."
+
+[[case]]
+id = "JLS.COMP.EXPR.LAMBDAS_AND_METHOD_REFERENCES"
+spec = ["jls15_13"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "All five method reference kinds, intersection-cast serializable lambdas, and generic method references match JLS §15.13/§15.27."
+
+[[case]]
+id = "JLS.COMP.EXPR.SWITCH_EXPR_AND_EXHAUSTIVE_PATTERNS"
+spec = ["jls15_28"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Switch expressions with yield, sealed/enum exhaustiveness, guarded when patterns, case null, and nested generic record patterns match JLS §15.28."
+
+[[case]]
+id = "JLS.COMP.EXPR.UNNAMED_PATTERNS_AND_VARS_JEP456"
+spec = ["jls14_30"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "JEP 456 unnamed variables and patterns (_) work in locals, loops, catch, try-with-resources, lambdas, and nested record patterns."

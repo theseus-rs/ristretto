@@ -1,0 +1,51 @@
+# Clean-room Java SE 8-25 Compiler Conformance: Lexical Structure & Syntax (JLS §3 & §19).
+version = 2
+suite = "compiler/lexical_and_syntax"
+id_prefix = "JLS.COMP.LEX."
+inventory = true
+
+[spec]
+jls3_3 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.3"
+jls3_9 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.9"
+jls3_10 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-3.html#jls-3.10"
+jls7_3 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-7.html#jls-7.3"
+
+[[case]]
+id = "JLS.COMP.LEX.UNICODE_ESCAPES_AND_SURROGATES"
+spec = ["jls3_3"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Unicode escapes obey JLS §3.3 even/odd backslash counting, multi-u syntax, and UTF-16 surrogate pairs."
+
+[[case]]
+id = "JLS.COMP.LEX.NUMERIC_BOUNDS_AND_HEX_FLOATS"
+spec = ["jls3_10"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Integer/Long MIN_VALUE boundary literals, underscore separators, binary/octal/hex, and IEEE-754 hex floats evaluate identically."
+
+[[case]]
+id = "JLS.COMP.LEX.TEXT_BLOCKS_INCIDENTAL_INDENT"
+spec = ["jls3_10"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Text blocks strip incidental whitespace, normalize line endings, and handle \\s, line continuation, and embedded triple quotes."
+
+[[case]]
+id = "JLS.COMP.LEX.CONTEXTUAL_KEYWORDS_BOUNDARIES"
+spec = ["jls3_9"]
+java = "$jdk21_plus"
+evidence = ["Test.java#main"]
+expect = "Contextual keywords (var, yield, record, sealed, permits, when, module, exports, opens, provides, uses) remain valid identifiers outside their contextual positions."
+
+[[case]]
+id = "JLS.COMP.LEX.COMPACT_SOURCE_FILE_MAIN"
+spec = ["jls7_3"]
+java = "$jdk25"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/CompactMain.java"]
+expect_files = ["CompactMain.class"]
+expect = "JEP 512 compact source files compile with implicit java.base imports, instance main(), and IO.println, verifying and executing identically."

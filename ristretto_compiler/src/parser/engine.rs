@@ -365,22 +365,26 @@ impl<'a> Parser<'a> {
         if self.eat(kind) {
             true
         } else {
+            if self.at(TokenKind::Invalid) {
+                self.last_error_pos = self.pos;
+                return false;
+            }
             let msg = format!("{} expected", kind.description());
             let help = expected_token_help(kind);
             if kind == TokenKind::Semi && self.pos > 0 {
-                if self.last_error_pos != self.pos || self.at_eof() {
+                if self.last_error_pos != self.pos {
                     self.last_error_pos = self.pos;
                     let prev_end = self.prev_span().range.end;
                     let span = Span::new(self.file_id, TextRange::new(prev_end, prev_end));
                     self.diagnostics.push(
-                        Diagnostic::error(DiagnosticCode::SYNTAX, span, msg)
+                        Diagnostic::error(DiagnosticCode::MISSING_SEMICOLON, span, msg)
                             .with_help(help)
-                            .with_suggestion(Suggestion {
+                            .with_suggestion(Suggestion::new(
                                 span,
-                                replacement: ";".to_string(),
-                                message: "insert `;` here".to_string(),
-                                applicability: Applicability::MachineApplicable,
-                            }),
+                                ";",
+                                "insert `;` here",
+                                Applicability::MachineApplicable,
+                            )),
                     );
                 }
             } else {
@@ -398,7 +402,7 @@ impl<'a> Parser<'a> {
                 self.last_error_pos = self.pos;
                 return false;
             }
-            if self.last_error_pos != self.pos || self.at_eof() {
+            if self.last_error_pos != self.pos {
                 self.last_error_pos = self.pos;
                 let msg = format!("{} expected", kind.description());
                 let help = expected_token_help(kind);
@@ -409,8 +413,9 @@ impl<'a> Parser<'a> {
                     TokenKind::Gt => "'<'",
                     _ => "opening delimiter",
                 };
-                let mut diag = Diagnostic::error(DiagnosticCode::SYNTAX, self.current_span(), msg)
-                    .with_help(help);
+                let mut diag =
+                    Diagnostic::error(DiagnosticCode::UNCLOSED_DELIMITER, self.current_span(), msg)
+                        .with_help(help);
                 if !open_span.file.is_synthetic() && open_span != self.current_span() {
                     diag = diag.with_label(Label::secondary(
                         open_span,
@@ -433,13 +438,173 @@ impl<'a> Parser<'a> {
             self.last_error_pos = self.pos;
             return;
         }
-        if self.last_error_pos == self.pos && !self.at_eof() {
+        if self.last_error_pos == self.pos {
             return;
         }
         self.last_error_pos = self.pos;
         self.diagnostics.push(
             Diagnostic::error(DiagnosticCode::SYNTAX, self.current_span(), message).with_help(help),
         );
+    }
+
+    /// Synchronize past stray tokens inside a block until a statement boundary, closing brace, or
+    /// statement starter is reached (always advancing at least one token).
+    pub(crate) fn sync_to_next_stmt(&mut self) {
+        let _ = self.bump();
+        while !self.at_eof() {
+            match self.current() {
+                TokenKind::Semi => {
+                    let _ = self.bump();
+                    break;
+                }
+                TokenKind::RBrace
+                | TokenKind::LBrace
+                | TokenKind::KwIf
+                | TokenKind::KwFor
+                | TokenKind::KwWhile
+                | TokenKind::KwDo
+                | TokenKind::KwSwitch
+                | TokenKind::KwTry
+                | TokenKind::KwReturn
+                | TokenKind::KwThrow
+                | TokenKind::KwBreak
+                | TokenKind::KwContinue
+                | TokenKind::KwSynchronized
+                | TokenKind::KwAssert
+                | TokenKind::KwCase
+                | TokenKind::KwDefault => break,
+                _ => {
+                    let _ = self.bump();
+                }
+            }
+        }
+    }
+
+    /// Synchronize past stray tokens inside a class/enum/interface body until a member boundary or
+    /// closing brace is reached (always advancing at least one token).
+    pub(crate) fn sync_to_next_member(&mut self) {
+        let _ = self.bump();
+        while !self.at_eof() {
+            match self.current() {
+                TokenKind::Semi => {
+                    let _ = self.bump();
+                    break;
+                }
+                TokenKind::RBrace
+                | TokenKind::LBrace
+                | TokenKind::At
+                | TokenKind::KwPublic
+                | TokenKind::KwProtected
+                | TokenKind::KwPrivate
+                | TokenKind::KwStatic
+                | TokenKind::KwFinal
+                | TokenKind::KwAbstract
+                | TokenKind::KwSynchronized
+                | TokenKind::KwNative
+                | TokenKind::KwTransient
+                | TokenKind::KwVolatile
+                | TokenKind::KwDefault
+                | TokenKind::KwVoid
+                | TokenKind::KwClass
+                | TokenKind::KwInterface
+                | TokenKind::KwEnum => break,
+                _ if self.is_contextual("record")
+                    || self.is_contextual("sealed")
+                    || self.is_contextual("non-sealed") =>
+                {
+                    break;
+                }
+                _ => {
+                    let _ = self.bump();
+                }
+            }
+        }
+    }
+
+    /// Synchronize past stray tokens inside a `switch` block until `case`, `default`, or `}`.
+    pub(crate) fn sync_to_switch_label(&mut self) {
+        let _ = self.bump();
+        while !self.at_eof() {
+            if matches!(
+                self.current(),
+                TokenKind::KwCase | TokenKind::KwDefault | TokenKind::RBrace
+            ) {
+                break;
+            }
+            let _ = self.bump();
+        }
+    }
+
+    /// Synchronize past stray top-level tokens until the next type declaration starter or EOF.
+    pub(crate) fn sync_to_next_top_level(&mut self) {
+        let _ = self.bump();
+        while !self.at_eof() {
+            match self.current() {
+                TokenKind::Semi => {
+                    let _ = self.bump();
+                    break;
+                }
+                TokenKind::At
+                | TokenKind::KwImport
+                | TokenKind::KwPublic
+                | TokenKind::KwProtected
+                | TokenKind::KwPrivate
+                | TokenKind::KwAbstract
+                | TokenKind::KwFinal
+                | TokenKind::KwStrictfp
+                | TokenKind::KwClass
+                | TokenKind::KwInterface
+                | TokenKind::KwEnum => break,
+                _ if self.is_contextual("record")
+                    || self.is_contextual("sealed")
+                    || self.is_contextual("non-sealed") =>
+                {
+                    break;
+                }
+                _ => {
+                    let _ = self.bump();
+                }
+            }
+        }
+    }
+
+    /// Recover from malformed tokens in a class/interface/enum/record header (`extends`/`implements`/`permits`)
+    /// by scanning up to the body's opening `{` without skipping across a new top-level declaration or `}`.
+    pub(crate) fn recover_class_body_open(&mut self) {
+        const MAX_HEADER_SKIP: usize = 32;
+        if self.at(TokenKind::LBrace) || self.at_eof() {
+            return;
+        }
+        // Only scan forward when a syntax error was already reported in the header or when the
+        // unexpected token clearly belongs to a malformed header before `{`.
+        let mut look = 0usize;
+        let mut found_brace = false;
+        while look < MAX_HEADER_SKIP {
+            match self.peek_kind(look) {
+                TokenKind::LBrace => {
+                    found_brace = true;
+                    break;
+                }
+                TokenKind::Eof
+                | TokenKind::RBrace
+                | TokenKind::Semi
+                | TokenKind::KwClass
+                | TokenKind::KwInterface
+                | TokenKind::KwEnum => break,
+                _ => look += 1,
+            }
+        }
+        if found_brace && look > 0 {
+            if self.last_error_pos != self.pos {
+                self.error_here_with_help(
+                    "'{' expected",
+                    "check the type header before the opening `{`",
+                );
+            }
+            for _ in 0..look {
+                let _ = self.bump();
+            }
+        }
     }
 
     pub(crate) fn error_at_with_help(
@@ -715,10 +880,20 @@ impl<'a> Parser<'a> {
                         self.version_error(full, "sealed classes", "17");
                     }
                     if flags.insert(ModifierFlags::NON_SEALED) {
-                        self.error_at_with_help(
-                            full,
-                            "repeated modifier 'non-sealed'",
-                            "remove the duplicate `non-sealed` modifier",
+                        let remove_span = self.span_with_trailing_space(full);
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagnosticCode::SYNTAX,
+                                full,
+                                "repeated modifier 'non-sealed'",
+                            )
+                            .with_help("remove the duplicate `non-sealed` modifier")
+                            .with_suggestion(Suggestion::new(
+                                remove_span,
+                                "",
+                                "remove duplicate `non-sealed` modifier",
+                                Applicability::MachineApplicable,
+                            )),
                         );
                     }
                 }
@@ -749,12 +924,37 @@ impl<'a> Parser<'a> {
         let span = self.current_span();
         let _ = self.bump();
         if flags.insert(bit) {
-            self.error_at_with_help(
-                span,
-                format!("repeated modifier '{name}'"),
-                format!("remove the duplicate `{name}` modifier"),
+            let remove_span = self.span_with_trailing_space(span);
+            self.diagnostics.push(
+                Diagnostic::error(
+                    DiagnosticCode::SYNTAX,
+                    span,
+                    format!("repeated modifier '{name}'"),
+                )
+                .with_help(format!("remove the duplicate `{name}` modifier"))
+                .with_suggestion(Suggestion::new(
+                    remove_span,
+                    "",
+                    format!("remove duplicate `{name}` modifier"),
+                    Applicability::MachineApplicable,
+                )),
             );
         }
+    }
+
+    fn span_with_trailing_space(&self, span: Span) -> Span {
+        let bytes = self.source.as_bytes();
+        let mut end = span.range.end as usize;
+        if bytes.get(end) == Some(&b' ') {
+            end += 1;
+        }
+        Span::new(
+            span.file,
+            TextRange::new(
+                span.range.start,
+                u32::try_from(end).unwrap_or(span.range.end),
+            ),
+        )
     }
 
     /// Return `true` if `non-sealed` occurs at `offset` with no intervening whitespace or comments
@@ -929,7 +1129,9 @@ impl<'a> Parser<'a> {
 
             if let Some(members) = compact_members.as_mut() {
                 self.parse_compact_member(members);
-            } else if self.is_top_level_member_not_type() {
+            } else if !self.diagnostics.has_lex_or_syntax_errors()
+                && self.is_top_level_member_not_type()
+            {
                 // JEP 512 compact source file!
                 let member_span = self.current_span();
                 if package.is_some() {
@@ -962,7 +1164,7 @@ impl<'a> Parser<'a> {
                     "class, interface, enum, or record expected",
                     "declare a top-level `class`, `interface`, `enum`, or `record`",
                 );
-                let _ = self.bump();
+                self.sync_to_next_top_level();
                 if let Some(members) = compact_members.as_mut() {
                     members.push(MemberDecl::Error(err_span));
                 } else {

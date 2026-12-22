@@ -97,6 +97,31 @@ fn corpus() -> Vec<Case> {
     cases.0
 }
 
+pub(super) fn sample_negative_oracle_cases(
+    max_per_family: usize,
+) -> Vec<crate::harness::JavacOracleCase> {
+    let mut by_family: BTreeMap<String, usize> = BTreeMap::new();
+    let mut out = Vec::new();
+    for case in corpus() {
+        if case.error.is_none() {
+            continue;
+        }
+        let family = case.id.split_once('/').map_or(case.id.as_str(), |(f, _)| f);
+        let count = by_family.entry(family.to_string()).or_insert(0);
+        if *count >= max_per_family {
+            continue;
+        }
+        *count += 1;
+        out.push(crate::harness::JavacOracleCase {
+            id: case.id,
+            flags: Vec::new(),
+            files: vec![("Probe.java".to_string(), case.source)],
+            expect_accept: false,
+        });
+    }
+    out
+}
+
 #[test]
 fn inventory() {
     let cases = corpus();

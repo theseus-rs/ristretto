@@ -23,9 +23,9 @@ fn qualified(ty: &str) -> String {
 
 fn incompatible(from: &str, to: &str) -> String {
     format!(
-        "J0200 incompatible types: {} cannot be converted to {}",
-        qualified(from),
-        qualified(to)
+        "J0210 incompatible types: required `{}`, provided `{}`",
+        qualified(to),
+        qualified(from)
     )
 }
 
@@ -83,18 +83,24 @@ fn list(arg: &str) -> String {
 pub(super) fn expected(id: &str) -> String {
     let (family, detail) = id.split_once('/').expect("case family");
     match family {
-        "keywords"=>match detail {
+        "keywords" => match detail {
             "class" | "boolean" => "J0002 identifier expected || J0002 identifier expected",
-            "default" => "J0002 identifier expected || J0203 illegal combination of field modifiers || J0002 type expected",
-            _=>"J0002 identifier expected",
-        }.to_owned(),
+            "default" => "J0002 identifier expected || J0002 type expected",
+            _ => "J0002 identifier expected",
+        }
+        .to_owned(),
         "assignment" | "cast" | "return" | "arrays" | "invocation" | "boxing" | "array-super"
         | "constants" => {
             let (from, to) = detail.split_once('-').expect("source and target types");
             match family {
+                "cast" => format!(
+                    "J0200 incompatible types: {} cannot be converted to {}",
+                    qualified(from),
+                    qualified(to)
+                ),
                 "arrays" => incompatible(&format!("{from}[]"), &format!("{to}[]")),
                 "invocation" => format!(
-                    "J0201 no suitable method found for take({})",
+                    "J0220 cannot apply `take({})` to any overload",
                     qualified(from)
                 ),
                 "constants" => incompatible("int", from),
@@ -132,17 +138,23 @@ pub(super) fn expected(id: &str) -> String {
 fn context_message(family: &str, detail: &str) -> String {
     let parts: Vec<_> = detail.split('/').collect();
     match (family, parts.as_slice()) {
-        ("index", [_, ty]) => incompatible(ty, "int"),
+        ("index", [_, ty]) => format!(
+            "J0200 incompatible types: {} cannot be converted to int",
+            qualified(ty)
+        ),
         ("containment", [a, b]) => incompatible(&list(a), &list(b)),
         ("read", [a, b]) => incompatible(if a.starts_with('?') { "E" } else { a }, b),
         ("write", [_, arg]) => {
-            format!("J0201 no suitable method found for add({})", qualified(arg))
+            format!(
+                "J0220 cannot apply `add({})` to any overload",
+                qualified(arg)
+            )
         }
         ("bounds", [_, "method-reference", _]) => {
             "J0201 invalid method reference: cannot find matching method pick in Probe".to_owned()
         }
         ("bounds", [_, _, arg]) => format!(
-            "J0201 no suitable method found for pick({})",
+            "J0220 cannot apply `pick({})` to any overload",
             qualified(arg)
         ),
         ("sam", ["argument", _, _]) => {
@@ -159,12 +171,11 @@ fn context_message(family: &str, detail: &str) -> String {
             "J0202 work cannot override work in Port: overridden method does not throw {}",
             qualified(ty)
         ),
-        ("throws", [_, ty, _]) => format!(
-            "J0302 unreported exception {}; must be caught or declared to be thrown",
-            qualified(ty)
-        ),
+        ("throws", [_, ty, _]) => {
+            format!("J0330 unhandled checked exception `{}`", qualified(ty))
+        }
         ("join", [_, _, "return" | "throw", "return" | "throw"]) => {
-            "J0301 unreachable statement".to_owned()
+            "J0321 unreachable statement".to_owned()
         }
         ("join", [_, "read", _, _]) => {
             "J0300 variable n might not have been initialized".to_owned()

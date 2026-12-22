@@ -1,0 +1,50 @@
+# Clean-room Java SE 8-25 Compiler Conformance: Types, Conversions & Generics (JLS §4, §5, §18).
+version = 2
+suite = "compiler/types_and_generics"
+id_prefix = "JLS.COMP.TYPE."
+inventory = true
+
+[spec]
+jls4_5 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.5"
+jls4_9 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-4.html#jls-4.9"
+jls5_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-5.html#jls-5.1"
+jls18_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-18.html#jls-18.1"
+
+[[case]]
+id = "JLS.COMP.TYPE.WILDCARD_CAPTURE_AND_HELPER"
+spec = ["jls5_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Wildcard capture conversion binds fresh type variables for generic helper methods, upper/lower bounds, and nested wildcards."
+
+[[case]]
+id = "JLS.COMP.TYPE.INTERSECTION_LUB_AND_BOUNDS"
+spec = ["jls4_9"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Intersection bounds (Number & Comparable<T>), conditional LUB computation, and array LUB conform to JLS §4.9/§4.10.4."
+
+[[case]]
+id = "JLS.COMP.TYPE.POLY_INFERENCE_AND_DIAMOND"
+spec = ["jls18_1"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Poly expression type inference propagates target types through chained generic calls, ternaries, and anonymous diamond classes."
+
+[[case]]
+id = "JLS.COMP.TYPE.BOXING_WIDENING_AND_NARROWING"
+spec = ["jls5_1"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Compile-time narrowing constants, boxing/unboxing conversions, and compound-assignment implicit narrowing match JLS §5."
+
+[[case]]
+id = "JLS.COMP.TYPE.REJECT_GENERIC_INVARIANCE"
+spec = ["jls4_5"]
+java = "$all"
+tool = "javac"
+skip_compile = true
+oracle = "exit_code"
+timeout_secs = 240
+tool_args = ["-d", "{work_dir}", "{source_dir}/InvarianceError.java"]
+expect = "Parameterized types are invariant: assigning List<String> to List<Object> is rejected with non-zero exit code."

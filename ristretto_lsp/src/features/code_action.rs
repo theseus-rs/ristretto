@@ -1,19 +1,20 @@
-//! LSP `textDocument/codeAction`: compiler quick-fix suggestions, auto-import missing classes,
-//! and `source.organizeImports`.
+//! LSP `textDocument/codeAction`: unified compiler & generative quick-fix suggestions
+//! (single-file, multi-edit, and cross-file) and `source.organizeImports`.
 
 use crate::document::DocumentStore;
-use crate::features::completion::import_insertion_line;
-use crate::features::{format_internal_name, is_implicit_java_lang};
+use crate::features::diagnostics::convert_diagnostic;
+use crate::features::is_implicit_java_lang;
 use crate::position::{PositionEncoding, lsp_range_to_text, text_range_to_lsp};
 use ahash::AHashSet;
 use lsp_types::{
-    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionResponse, Position, Range, TextEdit,
-    Uri, WorkspaceEdit,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionResponse, Range, TextEdit, Uri,
+    WorkspaceEdit,
 };
 use ristretto_compiler::{Analysis, Applicability, FileId};
 use std::collections::{BTreeSet, HashMap};
 
-/// Compute code actions (quick fixes, auto-imports, and organize imports) overlapping `range`.
+/// Compute code actions (quick fixes, unified auto-imports, generative fixes, and organize imports)
+/// overlapping `range`.
 #[must_use]
 #[expect(
     clippy::mutable_key_type,
@@ -42,62 +43,51 @@ pub fn code_actions(
             .any(|k| k == kind || kind.as_str().starts_with(k.as_str()))
     };
 
-    // 1. Quick fixes from compiler diagnostic suggestions overlapping `range`.
+    // 1. Unified quick fixes from `Analysis::code_actions_in_range` (covers multi-edit compiler
+    //    suggestions, unified classpath/workspace auto-imports, JPMS cross-file fixes, and lazy
+    //    generative IDE fixes without duplicating auto-imports or scraping diagnostic messages).
     if wants_kind(&CodeActionKind::QUICKFIX) {
-        let mut seen_titles = AHashSet::new();
-        for diag in analysis.diagnostics(file) {
-            if !ranges_overlap(diag.span.range, text_range) {
-                continue;
-            }
-            for sugg in &diag.suggestions {
-                if sugg.span.file.is_synthetic() {
-                    continue;
-                }
-                let Some(edit_file) = analysis.file(sugg.span.file) else {
-                    continue;
+        let file_diags = analysis.diagnostics(file);
+        for action in analysis.code_actions_in_range(file, text_range) {
+            let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+            let mut all_resolved = true;
+            for edit in &action.edits {
+                let Some(edit_file) = analysis.file(edit.span.file) else {
+                    all_resolved = false;
+                    break;
                 };
                 let Some(edit_uri) = docs.uri_for_path(edit_file.path()) else {
-                    continue;
+                    all_resolved = false;
+                    break;
                 };
-                if !seen_titles.insert((sugg.message.clone(), sugg.replacement.clone())) {
-                    continue;
-                }
-                let mut changes = HashMap::new();
-                changes.insert(
-                    edit_uri,
-                    vec![TextEdit {
-                        range: text_range_to_lsp(edit_file, sugg.span.range, encoding),
-                        new_text: sugg.replacement.clone(),
-                    }],
-                );
-                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                    title: sugg.message.clone(),
-                    kind: Some(CodeActionKind::QUICKFIX),
-                    is_preferred: Some(sugg.applicability == Applicability::MachineApplicable),
-                    edit: Some(WorkspaceEdit {
-                        changes: Some(changes),
-                        ..WorkspaceEdit::default()
-                    }),
-                    ..CodeAction::default()
-                }));
+                changes.entry(edit_uri).or_default().push(TextEdit {
+                    range: text_range_to_lsp(edit_file, edit.span.range, encoding),
+                    new_text: edit.new_text.clone(),
+                });
             }
-
-            // 2. Auto-import quick fix for unresolved type names (`cannot find symbol` / unknown type).
-            if let Some(symbol_name) = extract_unresolved_type_name(sf.text.as_str(), diag) {
-                add_auto_import_actions(
-                    analysis,
-                    sf,
-                    file,
-                    uri,
-                    &symbol_name,
-                    &mut seen_titles,
-                    &mut actions,
-                );
+            if !all_resolved || changes.is_empty() {
+                continue;
             }
+            let linked_diags: Vec<lsp_types::Diagnostic> = file_diags
+                .iter()
+                .filter(|d| d.code == action.diagnostic_code && d.span == action.diagnostic_span)
+                .map(|d| convert_diagnostic(analysis, docs, sf, d, encoding))
+                .collect();
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: action.title,
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: (!linked_diags.is_empty()).then_some(linked_diags),
+                is_preferred: Some(action.applicability == Applicability::MachineApplicable),
+                edit: Some(WorkspaceEdit {
+                    changes: Some(changes),
+                    ..WorkspaceEdit::default()
+                }),
+                ..CodeAction::default()
+            }));
         }
     }
 
-    // 3. Source action: Organize Imports.
+    // 2. Source action: Organize Imports.
     if wants_kind(&CodeActionKind::SOURCE_ORGANIZE_IMPORTS)
         && let Some(action) = organize_imports_action(analysis, sf, file, uri, encoding)
     {
@@ -105,78 +95,6 @@ pub fn code_actions(
     }
 
     actions
-}
-
-#[expect(
-    clippy::mutable_key_type,
-    reason = "lsp_types::WorkspaceEdit::changes requires HashMap<Uri, Vec<TextEdit>>"
-)]
-fn add_auto_import_actions(
-    analysis: &Analysis,
-    sf: &ristretto_compiler::SourceFile,
-    file: FileId,
-    uri: &Uri,
-    symbol_name: &str,
-    seen: &mut AHashSet<(String, String)>,
-    actions: &mut CodeActionResponse,
-) {
-    let Some(unit) = analysis.unit(file) else {
-        return;
-    };
-    let insert_line = import_insertion_line(sf, unit);
-    let existing: AHashSet<String> = unit.imports.iter().map(|i| i.name.to_dotted()).collect();
-    let current_pkg = unit
-        .package
-        .as_ref()
-        .map_or_else(String::new, |p| p.name.to_dotted());
-
-    let mut candidates = BTreeSet::new();
-    let symbols = analysis.symbols().for_file(file);
-    for cls in symbols.source_classes_iter() {
-        if cls.simple_name.as_str() == symbol_name && !cls.package.is_empty() {
-            let fqn = format_internal_name(&cls.internal_name);
-            if cls.package.replace('/', ".") != current_pkg {
-                candidates.insert(fqn);
-            }
-        }
-    }
-    for internal in symbols
-        .classpath
-        .search_classes_by_simple_name(symbol_name, true, 8)
-    {
-        let fqn = format_internal_name(&internal);
-        if !is_implicit_java_lang(&fqn) && fqn.contains('.') {
-            candidates.insert(fqn);
-        }
-    }
-
-    for fqn in candidates {
-        if existing.contains(&fqn) {
-            continue;
-        }
-        let title = format!("Import '{fqn}'");
-        if !seen.insert((title.clone(), fqn.clone())) {
-            continue;
-        }
-        let mut changes = HashMap::new();
-        changes.insert(
-            uri.clone(),
-            vec![TextEdit {
-                range: Range::new(Position::new(insert_line, 0), Position::new(insert_line, 0)),
-                new_text: format!("import {fqn};\n"),
-            }],
-        );
-        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-            title,
-            kind: Some(CodeActionKind::QUICKFIX),
-            is_preferred: Some(fqn.starts_with("java.util.")),
-            edit: Some(WorkspaceEdit {
-                changes: Some(changes),
-                ..WorkspaceEdit::default()
-            }),
-            ..CodeAction::default()
-        }));
-    }
 }
 
 #[expect(
@@ -279,34 +197,4 @@ fn organize_imports_action(
         }),
         ..CodeAction::default()
     })
-}
-
-fn extract_unresolved_type_name(
-    text: &str,
-    diag: &ristretto_compiler::Diagnostic,
-) -> Option<String> {
-    let msg_lower = diag.message.to_ascii_lowercase();
-    if !(msg_lower.contains("cannot find symbol")
-        || msg_lower.contains("unknown type")
-        || msg_lower.contains("cannot resolve")
-        || msg_lower.contains("not found"))
-    {
-        return None;
-    }
-    let slice = diag.span.range.slice(text)?.trim();
-    let ident = slice.rsplit('.').next().unwrap_or(slice);
-    // Java class names start with an uppercase ASCII letter.
-    let first = ident.chars().next()?;
-    (first.is_ascii_uppercase()
-        && ident
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-    .then(|| ident.to_string())
-}
-
-const fn ranges_overlap(
-    a: ristretto_compiler::TextRange,
-    b: ristretto_compiler::TextRange,
-) -> bool {
-    a.start <= b.end && b.start <= a.end
 }

@@ -606,6 +606,12 @@ impl Compiler {
         paths: &[PathBuf],
         implicit_ids: &mut ahash::AHashSet<FileId>,
     ) -> Result<String> {
+        // Match javac batch mode: stop before semantic analysis when lexing or parsing failed,
+        // avoiding syntax-induced type/flow cascades. Interactive Workspace/LSP analysis invokes
+        // semantic passes directly with fine-grained AST/poison recovery.
+        if diagnostics.has_lex_or_syntax_errors() {
+            return self.finalize_diagnostics(files, diagnostics, None);
+        }
         let semantic =
             self.analyze_with_dependencies(files, parsed_units, diagnostics, implicit_ids)?;
         let rendered = self.finalize_diagnostics(files, diagnostics, Some(&semantic.symbols))?;
@@ -950,6 +956,20 @@ impl Compiler {
         implicit_ids: &mut ahash::AHashSet<FileId>,
         header_dir: Option<&Path>,
     ) -> Result<(CompileOutput, OutputOrigins)> {
+        // Match javac batch mode: stop before semantic analysis when lexing or parsing failed,
+        // avoiding syntax-induced type/flow cascades. Interactive Workspace/LSP analysis invokes
+        // semantic passes directly with fine-grained AST/poison recovery.
+        if diagnostics.has_lex_or_syntax_errors() {
+            let rendered = self.finalize_diagnostics(files, diagnostics, None)?;
+            return Ok((
+                CompileOutput {
+                    classes: BTreeMap::new(),
+                    diagnostics: diagnostics.items().to_vec(),
+                    rendered_diagnostics: rendered,
+                },
+                BTreeMap::new(),
+            ));
+        }
         let semantic =
             self.analyze_with_dependencies(files, parsed_units, diagnostics, implicit_ids)?;
         let rendered = self.finalize_diagnostics(files, diagnostics, Some(&semantic.symbols))?;

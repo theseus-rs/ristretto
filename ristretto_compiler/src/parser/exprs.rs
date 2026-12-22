@@ -36,7 +36,13 @@ impl Parser<'_> {
 
     fn parse_array_init_inner(&mut self) -> ArrayInit {
         let start = self.current_span();
-        let _ = self.expect(TokenKind::LBrace);
+        let open_span = self.current_span();
+        if !self.expect(TokenKind::LBrace) {
+            return ArrayInit {
+                elements: ExprList::EMPTY,
+                span: start,
+            };
+        }
         let mut elements: SmallVec<[ExprId; 8]> = SmallVec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             elements.push(self.parse_var_initializer());
@@ -44,7 +50,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        let _ = self.expect(TokenKind::RBrace);
+        let _ = self.expect_closing(TokenKind::RBrace, open_span);
         let elements = self.arena.alloc_expr_list(&elements);
         ArrayInit {
             elements,

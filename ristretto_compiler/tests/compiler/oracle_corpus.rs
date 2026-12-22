@@ -3,11 +3,14 @@
 //!    verifies 100% of emitted classfiles via `ClassFile::verify()`.
 //! 2. Compiles Ristretto's JLS conformance suite Java fixtures and verifies emitted classfiles.
 
-use crate::harness::{openjdk_25_home, shared_classpath};
+use crate::harness::{
+    openjdk_25_home, shared_classpath, verify_classes_hotspot_batch, verify_module_classes_hotspot,
+};
 use ristretto_classfile::ClassFile;
 use ristretto_compiler::{
     ColorMode, Compiler, CompilerOptions, ErrorFormat, SourceUnit, SourceVersion, TargetVersion,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +27,7 @@ fn corpus_compile_and_verify_jdk25_java_xml() {
 
 fn run_java_xml_corpus() {
     let Some(jdk_home) =
-        ristretto_test_util::jdk::find_openjdk_25_home(&["javac"], &["lib/src.zip"])
+        ristretto_test_util::jdk::require_openjdk_25_home(&["javac", "java"], &["lib/src.zip"])
     else {
         return;
     };
@@ -58,7 +61,7 @@ fn run_java_xml_corpus() {
     );
 
     let opts = CompilerOptions {
-        java_home: Some(jdk_home),
+        java_home: Some(jdk_home.clone()),
         source_version: SourceVersion::Java25,
         target_version: TargetVersion(SourceVersion::Java25),
         error_format: ErrorFormat::Classic,
@@ -97,6 +100,13 @@ fn run_java_xml_corpus() {
             .cloned()
             .collect::<Vec<_>>()
             .join("\n")
+    );
+
+    // Full bytecode dataflow verification via HotSpot `--patch-module java.xml=<dir> -Xverify:all`.
+    let verify_stdout = verify_module_classes_hotspot(&jdk_home, "java.xml", &output.classes);
+    assert!(
+        verify_stdout.contains("HotSpot verified"),
+        "unexpected VerifyModule output: {verify_stdout}"
     );
 }
 
@@ -137,7 +147,9 @@ fn corpus_compile_and_verify_ristretto_conformance_jls_fixtures() {
             }
         }
     }
-    if !support_units.is_empty() {
+    let support_classes: BTreeMap<String, Vec<u8>> = if support_units.is_empty() {
+        BTreeMap::new()
+    } else {
         let helper_opts = CompilerOptions {
             java_home: Some(jdk_home.clone()),
             source_version: SourceVersion::Java25,
@@ -158,7 +170,8 @@ fn corpus_compile_and_verify_ristretto_conformance_jls_fixtures() {
             }
             std::fs::write(&dst, bytes).expect("write support class");
         }
-    }
+        support_output.classes
+    };
 
     let mut opts = CompilerOptions {
         java_home: Some(jdk_home.clone()),
@@ -182,6 +195,7 @@ fn corpus_compile_and_verify_ristretto_conformance_jls_fixtures() {
 
     let mut compiled_count = 0usize;
     let mut failures = Vec::new();
+    let mut hotspot_batch: Vec<(String, BTreeMap<String, Vec<u8>>)> = Vec::new();
     for dir in &fixture_dirs {
         let mut units = Vec::new();
         if let Some(parent) = dir.parent() {
@@ -229,6 +243,11 @@ fn corpus_compile_and_verify_ristretto_conformance_jls_fixtures() {
                         failures.push(format!("{}/{name}: {e}", dir.display()));
                     }
                 }
+                if !out.classes.is_empty() {
+                    let mut combined = support_classes.clone();
+                    combined.extend(out.classes);
+                    hotspot_batch.push((dir.display().to_string(), combined));
+                }
             }
             Err(e) => {
                 failures.push(format!("{}: {e}", dir.display()));
@@ -248,6 +267,156 @@ fn corpus_compile_and_verify_ristretto_conformance_jls_fixtures() {
             .cloned()
             .collect::<Vec<_>>()
             .join("\n---\n")
+    );
+
+    // Verify all compiled JLS fixtures through HotSpot `java -Xverify:all` in ONE JVM process.
+    let batch_refs: Vec<(&str, &BTreeMap<String, Vec<u8>>)> = hotspot_batch
+        .iter()
+        .map(|(id, classes)| (id.as_str(), classes))
+        .collect();
+    verify_classes_hotspot_batch(jdk_home, Some(support_out.path()), &batch_refs);
+}
+
+/// Nightly full JDK 25 `lib/src.zip` multi-module corpus compilation + `HotSpot` `-Xverify:all`
+/// verification + `.jmod` public class-set ABI parity check.
+#[test]
+#[ignore = "heavy nightly corpus (~70 JDK modules); run via compiler-nightly CI or --ignored"]
+fn corpus_compile_and_verify_jdk25_all_modules() {
+    std::thread::Builder::new()
+        .name("jdk25-all-modules-corpus".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run_jdk25_all_modules_corpus)
+        .expect("spawn thread")
+        .join()
+        .expect("all-modules corpus thread panicked");
+}
+
+fn run_jdk25_all_modules_corpus() {
+    let Some(jdk_home) =
+        ristretto_test_util::jdk::require_openjdk_25_home(&["javac", "java"], &["lib/src.zip"])
+    else {
+        return;
+    };
+    let Some(cp) = shared_classpath() else {
+        return;
+    };
+    let src_zip = jdk_home.join("lib").join("src.zip");
+    let file = std::fs::File::open(&src_zip).expect("open lib/src.zip");
+    let mut archive = zip::ZipArchive::new(file).expect("open src.zip");
+    let mut by_module: BTreeMap<String, Vec<SourceUnit>> = BTreeMap::new();
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).expect("zip entry");
+        let name = entry.name().expect("zip entry name").into_owned();
+        if let Some((module, rel)) = name.split_once('/')
+            && Path::new(rel)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("java"))
+        {
+            let mut text = String::new();
+            entry.read_to_string(&mut text).expect("read java source");
+            by_module
+                .entry(module.to_string())
+                .or_default()
+                .push(SourceUnit::new(rel, text));
+        }
+    }
+    assert!(
+        by_module.len() >= 50,
+        "expected >= 50 JDK modules in src.zip, found {}",
+        by_module.len()
+    );
+
+    let mut verified_modules = 0usize;
+    let mut total_classes = 0usize;
+    let mut compile_failures = Vec::new();
+    let mut abi_mismatches = Vec::new();
+
+    for (module, sources) in &by_module {
+        let opts = CompilerOptions {
+            java_home: Some(jdk_home.clone()),
+            source_version: SourceVersion::Java25,
+            target_version: TargetVersion(SourceVersion::Java25),
+            error_format: ErrorFormat::Classic,
+            color_mode: ColorMode::Never,
+            ..CompilerOptions::default()
+        };
+        let compiler = Compiler::with_classpath(opts, cp.clone());
+        match compiler.compile_sources(sources) {
+            Ok(out) => {
+                for (name, bytes) in &out.classes {
+                    ClassFile::from_bytes(bytes.as_slice())
+                        .and_then(|cf| cf.verify())
+                        .unwrap_or_else(|e| {
+                            panic!("{module}/{name}: ClassFile::verify failed: {e}")
+                        });
+                }
+                // Verify via HotSpot --patch-module -Xverify:all for non-base modules (java.base
+                // cannot patch core bootstrap VM internals in-place without a full image).
+                if module != "java.base" && !out.classes.is_empty() {
+                    let _ = verify_module_classes_hotspot(&jdk_home, module, &out.classes);
+                }
+                // Compare emitted class set against JDK `jmods/<module>.jmod` when present.
+                let jmod_path = jdk_home.join("jmods").join(format!("{module}.jmod"));
+                if jmod_path.is_file()
+                    && let Ok(jmod_bytes) = std::fs::read(&jmod_path)
+                    && jmod_bytes.len() > 4
+                    && let Ok(mut jmod_zip) =
+                        zip::ZipArchive::new(std::io::Cursor::new(&jmod_bytes[4..]))
+                {
+                    let mut jmod_top_classes: BTreeSet<String> = BTreeSet::new();
+                    for idx in 0..jmod_zip.len() {
+                        if let Ok(ent) = jmod_zip.by_index(idx)
+                            && let Ok(ename) = ent.name()
+                            && let Some(stripped) = ename
+                                .strip_prefix("classes/")
+                                .and_then(|s| s.strip_suffix(".class"))
+                            && !stripped.contains('$')
+                            && stripped != "module-info"
+                        {
+                            jmod_top_classes.insert(stripped.replace('/', "."));
+                        }
+                    }
+                    for top in &jmod_top_classes {
+                        if !out.classes.contains_key(top) {
+                            // Only flag classes whose source exists in src.zip (some JDK classes are build-generated).
+                            let expected_src = format!("{}.java", top.replace('.', "/"));
+                            if sources.iter().any(|u| {
+                                u.path.to_string_lossy().replace('\\', "/") == expected_src
+                            }) {
+                                abi_mismatches
+                                    .push(format!("{module}: missing top-level class {top}"));
+                            }
+                        }
+                    }
+                }
+                verified_modules += 1;
+                total_classes += out.classes.len();
+            }
+            Err(err) => {
+                compile_failures.push(format!("{module} ({} files): {err}", sources.len()));
+            }
+        }
+    }
+
+    assert!(
+        compile_failures.is_empty() && abi_mismatches.is_empty(),
+        "JDK 25 all-modules corpus: verified {verified_modules}/{} modules ({total_classes} classes); \
+         {} compile failures, {} ABI mismatches:\n{}\n{}",
+        by_module.len(),
+        compile_failures.len(),
+        abi_mismatches.len(),
+        compile_failures
+            .iter()
+            .take(15)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n---\n"),
+        abi_mismatches
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
 

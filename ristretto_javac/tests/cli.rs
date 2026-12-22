@@ -539,7 +539,7 @@ fn diagnostic_format_names_and_precedence() {
     };
 
     let classic = "Failure.java:1: error: incompatible types: boolean cannot be converted to int";
-    let annotated = "error[J0200]: incompatible types: boolean cannot be converted to int";
+    let annotated = "error[J0210]: incompatible types: required `int`, provided `boolean`";
     for (args, env, expected) in [
         (&["Failure.java"][..], None, classic),
         (&["Failure.java"], Some("classic"), classic),

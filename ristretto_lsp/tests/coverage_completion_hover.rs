@@ -31,7 +31,7 @@ fn shared_classpath() -> Option<(CompilerOptions, Arc<ClassPathIndex>)> {
     CACHE
         .get_or_init(|| {
             let jdk_home =
-                ristretto_test_util::jdk::find_openjdk_25_home(&["javac"], &["lib/modules"]);
+                ristretto_test_util::jdk::require_openjdk_25_home(&["javac"], &["lib/modules"]);
             let opts = CompilerOptions {
                 java_home: jdk_home,
                 source_version: SourceVersion::Java25,

@@ -5,7 +5,7 @@
 //! auto-import edits), and version-appropriate Java keywords.
 
 use crate::features::{format_internal_name, is_implicit_java_lang};
-use crate::position::{PositionEncoding, position_to_offset};
+use crate::position::{PositionEncoding, position_to_offset, text_range_to_lsp};
 use ahash::AHashSet;
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionList, CompletionResponse, Documentation,
@@ -107,15 +107,23 @@ pub fn completions(
 
     let mut existing_imports = AHashSet::new();
     let mut current_pkg = String::new();
-    let import_insert_line = analysis.unit(file).map_or(0, |unit| {
+    if let Some(unit) = analysis.unit(file) {
         if let Some(pkg) = &unit.package {
             current_pkg = pkg.name.to_dotted();
         }
         for imp in &unit.imports {
             existing_imports.insert(imp.name.to_dotted());
         }
-        import_insertion_line(sf, unit)
-    });
+    }
+    let make_import_edit = |fqn: &str| -> TextEdit {
+        analysis.unit(file).map_or_else(
+            || TextEdit {
+                range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                new_text: format!("import {fqn};\n"),
+            },
+            |unit| import_insertion_edit(sf, unit, encoding, fqn),
+        )
+    };
 
     // Workspace source classes (with auto-import edits for classes in other packages).
     for cls in symbols.source_classes_iter() {
@@ -128,15 +136,7 @@ pub fn completions(
             let cls_pkg = cls.package.replace('/', ".");
             let needs_import =
                 !cls_pkg.is_empty() && cls_pkg != current_pkg && !existing_imports.contains(&fqn);
-            let additional_text_edits = needs_import.then(|| {
-                vec![TextEdit {
-                    range: Range::new(
-                        Position::new(import_insert_line, 0),
-                        Position::new(import_insert_line, 0),
-                    ),
-                    new_text: format!("import {fqn};\n"),
-                }]
-            });
+            let additional_text_edits = needs_import.then(|| vec![make_import_edit(&fqn)]);
             items.push(CompletionItem {
                 label: simple.to_string(),
                 kind: Some(class_kind_to_completion(cls.kind)),
@@ -231,13 +231,7 @@ pub fn completions(
             let additional_text_edits = if already_imported {
                 None
             } else {
-                Some(vec![TextEdit {
-                    range: Range::new(
-                        Position::new(import_insert_line, 0),
-                        Position::new(import_insert_line, 0),
-                    ),
-                    new_text: format!("import {fqn};\n"),
-                }])
+                Some(vec![make_import_edit(&fqn)])
             };
             items.push(CompletionItem {
                 label: simple.to_string(),
@@ -663,6 +657,45 @@ pub fn import_insertion_line(sf: &ristretto_compiler::SourceFile, unit: &Compila
         return sf.line_index().line_number(pkg.span.range.end);
     }
     0
+}
+
+fn import_insertion_edit(
+    sf: &ristretto_compiler::SourceFile,
+    unit: &CompilationUnit,
+    encoding: PositionEncoding,
+    fqn: &str,
+) -> TextEdit {
+    let anchor_end = unit
+        .imports
+        .last()
+        .map(|imp| imp.span.range.end)
+        .or_else(|| unit.package.as_ref().map(|pkg| pkg.span.range.end));
+    if let Some(end) = anchor_end {
+        let rest_of_line = sf
+            .text
+            .get(end as usize..)
+            .and_then(|s| s.split('\n').next())
+            .unwrap_or("");
+        if !rest_of_line.trim().is_empty() {
+            return TextEdit {
+                range: text_range_to_lsp(
+                    sf,
+                    ristretto_compiler::TextRange::new(end, end),
+                    encoding,
+                ),
+                new_text: format!("\nimport {fqn};"),
+            };
+        }
+        let line = sf.line_index().line_number(end);
+        return TextEdit {
+            range: Range::new(Position::new(line, 0), Position::new(line, 0)),
+            new_text: format!("import {fqn};\n"),
+        };
+    }
+    TextEdit {
+        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+        new_text: format!("import {fqn};\n"),
+    }
 }
 
 fn java_keywords(version: SourceVersion) -> Vec<&'static str> {

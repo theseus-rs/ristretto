@@ -90,59 +90,103 @@ fn recover_from_interrupted_edits_at_token_boundaries() {
     let mut ws = Workspace::with_classpath(CompilerOptions::default(), cp);
     let path = Path::new("Edit.java");
     // One primary diagnostic per interruption, in token order.
+    let expr_exp = "expression expected";
+    let ty_exp = "type expected";
     let semi = "';' expected";
     let open = "'(' expected";
     let close = "')' expected";
     let end = "'}' expected";
     let missing_cases = "the switch expression does not cover all possible input values";
+    let mut failures = Vec::new();
     for (expr, messages) in [
         (
             "new int [ 2 ] [ 5 ]",
-            &[semi, open, open, semi, semi, semi, semi, semi, end][..],
+            &[
+                expr_exp,
+                ty_exp,
+                open,
+                expr_exp,
+                "']' expected",
+                semi,
+                expr_exp,
+                "']' expected",
+                end,
+            ][..],
         ),
         (
             "new java.util.ArrayList < String > ( )",
-            &[semi, open, open, open, open, open, close, end],
+            &[
+                expr_exp,
+                ty_exp,
+                open,
+                "'>' expected",
+                "'>' expected",
+                open,
+                "argument expected",
+                end,
+            ],
         ),
         (
             "switch ( 3 ) { default -> 42 ; }",
             &[
-                semi,
+                expr_exp,
                 open,
-                close,
+                expr_exp,
                 missing_cases,
                 missing_cases,
                 missing_cases,
                 "switch expression completes without providing a value",
+                expr_exp,
                 semi,
-                semi,
-                semi,
+                end,
                 end,
             ],
         ),
         (
             "new Object ( ) { int field = 3 ; }",
             &[
-                semi, open, open, close, semi, semi, semi, semi, semi, semi, semi, end,
+                expr_exp,
+                ty_exp,
+                open,
+                "argument expected",
+                semi,
+                end,
+                "identifier expected",
+                semi,
+                expr_exp,
+                semi,
+                end,
+                end,
             ],
         ),
         (
             "String . valueOf ( 1 + 2 )",
             &[
-                semi,
+                expr_exp,
                 "type name cannot be used as a value",
-                semi,
+                "identifier expected",
                 "cannot find symbol",
                 "no suitable method found for valueOf()",
                 close,
-                close,
+                expr_exp,
                 close,
                 end,
             ],
         ),
         (
             r#"new String [ ] { "a" , "b" }"#,
-            &[semi, open, open, semi, semi, semi, semi, semi, semi, end],
+            &[
+                expr_exp,
+                ty_exp,
+                open,
+                expr_exp,
+                "array dimension missing",
+                end,
+                end,
+                end,
+                end,
+                end,
+            ],
         ),
     ] {
         let prefix = "class Edit { Object v =";
@@ -153,7 +197,8 @@ fn recover_from_interrupted_edits_at_token_boundaries() {
             .filter(|i| *i >= prefix.len())
             .collect();
         assert_eq!(offsets.len(), messages.len(), "{expr}");
-        for (offset, expected) in offsets.into_iter().zip(messages) {
+        let mut actual = Vec::with_capacity(offsets.len());
+        for offset in offsets {
             let partial = complete
                 .get(..offset)
                 .expect("space at a character boundary");
@@ -161,11 +206,7 @@ fn recover_from_interrupted_edits_at_token_boundaries() {
             let snap = ws.analysis();
             let file = snap.file_id(path).expect("partial file");
             let errors = snap.diagnostics(file);
-            assert_eq!(
-                errors.first().map(|d| d.message.as_str()),
-                Some(*expected),
-                "{partial}"
-            );
+            actual.push(errors.first().map(|d| d.message.clone()));
             let cursor = u32::try_from(offset).expect("length");
             assert!(
                 !snap.completions_at(file, cursor).is_empty(),
@@ -177,7 +218,15 @@ fn recover_from_interrupted_edits_at_token_boundaries() {
                     .all(|token| token.range.end <= cursor)
             );
         }
+        let expected_vec: Vec<Option<String>> =
+            messages.iter().map(|s| Some((*s).to_string())).collect();
+        if actual != expected_vec {
+            failures.push(format!(
+                "{expr}:\n  actual:   {actual:?}\n  expected: {expected_vec:?}"
+            ));
+        }
         ws.set_file(path, complete);
         assert!(ws.analysis().all_diagnostics().is_empty(), "{expr}");
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -1,0 +1,55 @@
+# Clean-room Java SE 8-25 Compiler Conformance: Classes, Interfaces & Hierarchies (JLS §8 & §9).
+version = 2
+suite = "compiler/classes_interfaces_hierarchy"
+id_prefix = "JLS.COMP.CLS."
+inventory = true
+
+[spec]
+jls8_1 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.1"
+jls8_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.4.8"
+jls8_8 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.8.7"
+jls8_9 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.9"
+jls8_10 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-8.html#jls-8.10"
+jls9_4 = "https://docs.oracle.com/javase/specs/jls/se25/html/jls-9.html#jls-9.4"
+
+[[case]]
+id = "JLS.COMP.CLS.COVARIANT_OVERRIDES_AND_BRIDGES"
+spec = ["jls8_4"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Covariant return overrides and generic specialization generate working bridge methods observable through erased calls and reflection."
+
+[[case]]
+id = "JLS.COMP.CLS.INTERFACE_DEFAULT_STATIC_PRIVATE_METHODS"
+spec = ["jls9_4"]
+java = "$jdk11_plus"
+evidence = ["Test.java#main"]
+expect = "Interface default diamond disambiguation (I.super.m()), static methods, and Java 9+ private helper methods dispatch per JLS §9.4."
+
+[[case]]
+id = "JLS.COMP.CLS.RECORDS_COMPACT_CTOR_AND_CANONICAL"
+spec = ["jls8_10"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Generic records, compact constructors, delegating constructors, local records, and Object methods conform to JLS §8.10."
+
+[[case]]
+id = "JLS.COMP.CLS.SEALED_HIERARCHY_AND_PERMITS"
+spec = ["jls8_1"]
+java = "$jdk17_plus"
+evidence = ["Test.java#main"]
+expect = "Sealed classes and interfaces with explicit and implicit same-unit permits expose matching reflection metadata and non-sealed extensions."
+
+[[case]]
+id = "JLS.COMP.CLS.FLEXIBLE_CONSTRUCTOR_BODIES_JEP513"
+spec = ["jls8_8"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "JEP 513 flexible constructor bodies support prologue validation, early final field initialization before super(...), and prologue lambdas."
+
+[[case]]
+id = "JLS.COMP.CLS.ENUM_CONSTANTS_AND_INNER_CAPTURE"
+spec = ["jls8_9"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "Enum constant-specific class bodies, qualified outer.new Inner(), Outer.this/Outer.super, and effectively-final captures work identically."

@@ -844,7 +844,7 @@ pub(super) fn check_sealed_rules(
 fn check_duplicate_methods(cls: &ClassSymbol, diagnostics: &mut DiagnosticBag) {
     let mut seen: AHashMap<(Symbol, Vec<String>), crate::span::Span> = AHashMap::new();
     for m in &cls.methods {
-        if m.is_bridge_or_synthetic() {
+        if m.is_bridge_or_synthetic() || m.params.iter().any(Type::contains_error) {
             continue;
         }
         let erased_params: Vec<String> =
@@ -1480,11 +1480,14 @@ pub(super) fn check_overrides_and_abstracts(
         })
     };
 
-    let has_error_supertype = cls.super_class.as_ref().is_some_and(Type::is_error)
-        || cls.interfaces.iter().any(Type::is_error);
+    let has_error_supertype = cls.super_class.as_ref().is_some_and(Type::contains_error)
+        || cls.interfaces.iter().any(Type::contains_error);
 
     // Check every declared method against inherited methods with same name & erased param count.
     for m in &cls.methods {
+        if m.params.iter().any(Type::contains_error) {
+            continue;
+        }
         // JLS 15.9.5: non-private methods in an anonymous diamond have an implicit @Override.
         let implicit_override = cls.is_diamond_anon
             && !m.is_private()
@@ -1516,16 +1519,25 @@ pub(super) fn check_overrides_and_abstracts(
                     })
                 });
             if !matches && !accessor {
-                diagnostics.push(
-                    Diagnostic::error(
-                        DiagnosticCode::OVERRIDE,
-                        span,
-                        "method does not override or implement a method from a supertype",
-                    )
-                    .with_help(
-                        "check the method name and parameter types against supertypes, or remove `@Override`",
-                    ),
+                let mut diag = Diagnostic::error(
+                    DiagnosticCode::INVALID_OVERRIDE,
+                    span,
+                    "method does not override or implement a method from a supertype",
+                )
+                .with_help(
+                    "check the method name and parameter types against supertypes, or remove `@Override`",
                 );
+                if let Some(ov_span) = m.override_span
+                    && !ov_span.file.is_synthetic()
+                {
+                    diag = diag.with_suggestion(Suggestion::new(
+                        ov_span,
+                        "",
+                        "remove `@Override`",
+                        Applicability::MachineApplicable,
+                    ));
+                }
+                diagnostics.push(diag);
             }
         }
         if m.is_constructor() || m.is_bridge_or_synthetic() {
@@ -2182,7 +2194,7 @@ pub(super) fn check_overrides_and_abstracts(
             }
         }
     }
-    if must_implement_abstract {
+    if must_implement_abstract && !has_error_supertype {
         // Build set of concrete signatures implemented in `cls` or any superclass/default interface method.
 
         for m in &cls.methods {
@@ -2309,7 +2321,7 @@ pub(super) fn check_overrides_and_abstracts(
                     )
                 };
                 let mut diag = Diagnostic::error(
-                    DiagnosticCode::OVERRIDE,
+                    DiagnosticCode::UNIMPLEMENTED_ABSTRACT,
                     cls.name_span,
                     format!(
                         "{class_display} is not abstract and does not override abstract method {}({param_types}) in {}",
@@ -2324,7 +2336,23 @@ pub(super) fn check_overrides_and_abstracts(
                         format!("abstract method `{}` declared here", im.name),
                     ));
                 }
-                if !cls.span.file.is_synthetic() && cls.span.range.end > cls.span.range.start {
+                let enum_needs_semi = cls.kind == ClassKind::Enum
+                    && !cls.enum_constants.is_empty()
+                    && cls.methods.iter().all(|m| {
+                        m.is_bridge_or_synthetic()
+                            || matches!(
+                                m.name.as_str(),
+                                "values" | "valueOf" | "<init>" | "<clinit>"
+                            )
+                    })
+                    && cls.fields.iter().all(|f| {
+                        f.span.file.is_synthetic()
+                            || cls.enum_constants.iter().any(|c| c == f.name.as_str())
+                    });
+                if !cls.span.file.is_synthetic()
+                    && cls.span.range.end > cls.span.range.start
+                    && !enum_needs_semi
+                {
                     let insert_off = cls.span.range.end.saturating_sub(1);
                     let stub_vis = if im.is_public() {
                         "public "
@@ -2332,6 +2360,34 @@ pub(super) fn check_overrides_and_abstracts(
                         "protected "
                     } else {
                         ""
+                    };
+                    let stub_generics = if im.type_params.is_empty() {
+                        String::new()
+                    } else {
+                        let tps: String = im
+                            .type_params
+                            .iter()
+                            .map(|tp| {
+                                let bounds: Vec<String> = tp
+                                    .bounds
+                                    .iter()
+                                    .filter(|b| {
+                                        !matches!(
+                                            b,
+                                            Type::Class(c) if c.internal_name == Symbol::OBJECT && c.args.is_empty()
+                                        )
+                                    })
+                                    .map(format_stub_type)
+                                    .collect();
+                                if bounds.is_empty() {
+                                    tp.name.to_string()
+                                } else {
+                                    format!("{} extends {}", tp.name, bounds.join(" & "))
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        format!("<{tps}> ")
                     };
                     let stub_params: String = iparams
                         .iter()
@@ -2341,18 +2397,18 @@ pub(super) fn check_overrides_and_abstracts(
                         .join(", ");
                     let stub_ret = format_stub_type(iret);
                     let stub = format!(
-                        "\n    @Override\n    {stub_vis}{stub_ret} {}({stub_params}) {{\n        throw new UnsupportedOperationException();\n    }}\n",
+                        "\n    @Override\n    {stub_vis}{stub_generics}{stub_ret} {}({stub_params}) {{\n        throw new UnsupportedOperationException();\n    }}\n",
                         im.name
                     );
-                    diag = diag.with_suggestion(Suggestion {
-                        span: crate::span::Span::new(
+                    diag = diag.with_suggestion(Suggestion::new(
+                        crate::span::Span::new(
                             cls.span.file,
                             TextRange::new(insert_off, insert_off),
                         ),
-                        replacement: stub,
-                        message: format!("implement abstract method `{}`", im.name),
-                        applicability: Applicability::HasPlaceholders,
-                    });
+                        stub,
+                        format!("implement abstract method `{}`", im.name),
+                        Applicability::HasPlaceholders,
+                    ));
                 }
                 missing_diags.push(diag);
             }
@@ -2497,7 +2553,10 @@ fn format_stub_type(ty: &Type) -> String {
         Type::TypeVar(tv) => tv.name.to_string(),
         Type::Class(c) => {
             let dot = c.internal_name.replace(['/', '$'], ".");
-            let short = dot.strip_prefix("java.lang.").unwrap_or(&dot);
+            let short = dot
+                .strip_prefix("java.lang.")
+                .filter(|rest| !rest.contains('.'))
+                .unwrap_or(&dot);
             if c.args.is_empty() {
                 short.to_string()
             } else {

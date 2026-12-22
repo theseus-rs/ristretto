@@ -7,6 +7,7 @@ pub mod enter;
 pub mod env;
 pub mod flow;
 pub mod hierarchy_check;
+pub mod inspections;
 mod pipeline;
 
 pub use env::{

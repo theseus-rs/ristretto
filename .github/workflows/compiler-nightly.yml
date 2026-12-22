@@ -1,0 +1,193 @@
+name: compiler-nightly
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    # Nightly deep compiler maturity & differential verification at 05:00 UTC.
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jdk25-all-modules-and-matrix-oracle:
+    name: JDK 25 all-modules corpus & full negative javac oracle
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Install JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '25'
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: compiler-nightly-corpus
+          shared-key: compiler-nightly-corpus
+
+      - name: Run full 5,400+ matrix negative javac oracle
+        env:
+          CARGO_TERM_COLOR: always
+          RISTRETTO_REQUIRE_JDK: "1"
+          RUST_BACKTRACE: 1
+        run: |
+          cargo test --profile release-tests -p ristretto_compiler --test compiler -- \
+            --ignored --exact abi_parity::batched_javac_oracle_verifies_all_matrix_negatives --nocapture
+
+      - name: Compile and verify all JDK 25 src.zip modules with HotSpot -Xverify:all and jmod ABI check
+        env:
+          CARGO_TERM_COLOR: always
+          RISTRETTO_REQUIRE_JDK: "1"
+          RUST_BACKTRACE: 1
+        run: |
+          cargo test --profile release-tests -p ristretto_compiler --test compiler -- \
+            --ignored --exact oracle_corpus::corpus_compile_and_verify_jdk25_all_modules --nocapture
+
+  multi-jdk-differential:
+    name: Multi-JDK (8, 11, 17, 21, 25) differential compilation & execution
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Install JDK 8
+        id: jdk8
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '8'
+
+      - name: Install JDK 11
+        id: jdk11
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '11'
+
+      - name: Install JDK 17
+        id: jdk17
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '17'
+
+      - name: Install JDK 21
+        id: jdk21
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '21'
+
+      - name: Install JDK 25
+        id: jdk25
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '25'
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: compiler-nightly-multijdk
+          shared-key: compiler-nightly-multijdk
+
+      - name: Run multi-JDK differential suite
+        env:
+          CARGO_TERM_COLOR: always
+          RISTRETTO_JDK_8_HOME: ${{ steps.jdk8.outputs.path }}
+          RISTRETTO_JDK_11_HOME: ${{ steps.jdk11.outputs.path }}
+          RISTRETTO_JDK_17_HOME: ${{ steps.jdk17.outputs.path }}
+          RISTRETTO_JDK_21_HOME: ${{ steps.jdk21.outputs.path }}
+          RISTRETTO_JDK_25_HOME: ${{ steps.jdk25.outputs.path }}
+          RISTRETTO_REQUIRE_JDK: "1"
+          RUST_BACKTRACE: 1
+        run: |
+          cargo test --profile release-tests -p ristretto_compiler --test compiler -- \
+            --exact abi_parity::multi_jdk_8_to_25_differential_compile_and_execute --nocapture
+
+  oss-maven-projects:
+    name: OSS Maven build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: slf4j-api
+            repo: https://github.com/qos-ch/slf4j.git
+            ref: v_2.0.17
+            module_args: "-pl slf4j-api"
+          - name: gson
+            repo: https://github.com/google/gson.git
+            ref: gson-parent-2.12.1
+            module_args: "-pl gson"
+          - name: commons-lang
+            repo: https://github.com/apache/commons-lang.git
+            ref: rel/commons-lang-3.17.0
+            module_args: ""
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Install JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '25'
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: compiler-nightly-oss
+          shared-key: compiler-nightly-oss
+
+      - name: Build standalone ristretto_javac binary
+        run: |
+          cargo build --profile release-tests -p ristretto_javac --no-default-features \
+            --features ristretto,tls-rustls-ring --bin javac
+
+      - name: Compile and test ${{ matrix.name }} with ristretto_javac
+        shell: bash
+        run: |
+          set -euo pipefail
+          JAVAC_BIN="$(pwd)/target/release-tests/javac"
+          chmod +x "$JAVAC_BIN"
+          WRAPPER="$(mktemp -d)/ristretto-javac"
+          cat > "$WRAPPER" <<EOF
+          #!/usr/bin/env bash
+          exec "$JAVAC_BIN" --backend=ristretto "\$@"
+          EOF
+          chmod +x "$WRAPPER"
+          WORK="$(mktemp -d)"
+          git clone --depth 1 --branch "${{ matrix.ref }}" "${{ matrix.repo }}" "$WORK/src"
+          cd "$WORK/src"
+          mvn -B test ${{ matrix.module_args }} \
+            -Dmaven.compiler.fork=true \
+            -Dmaven.compiler.executable="$WRAPPER" \
+            -Dmaven.javadoc.skip=true \
+            -Dcheckstyle.skip=true \
+            -Dspotbugs.skip=true \
+            -Drat.skip=true \
+            -Denforcer.skip=true

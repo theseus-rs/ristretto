@@ -21,7 +21,7 @@ fn syntax_missing_semicolon_on_field() {
             1 error
         "},
         indoc! {"
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> MissingSemi.java:2:15
               |
             2 |     int x = 42
@@ -51,7 +51,7 @@ fn syntax_missing_closing_brace() {
             1 error
         "},
         indoc! {"
-            error[J0002]: '}' expected
+            error[J0011]: '}' expected
              --> MissingBrace.java:3:1
               |
             3 | 
@@ -216,6 +216,8 @@ fn syntax_repeated_modifiers() {
               |        ^^^^^^
               |
               = help: remove the duplicate `public` modifier
+            1 | public class RepMod {
+              |        ~
 
             error[J0002]: repeated modifier 'static'
              --> RepMod.java:2:12
@@ -224,6 +226,8 @@ fn syntax_repeated_modifiers() {
               |            ^^^^^^
               |
               = help: remove the duplicate `static` modifier
+            2 |     static int x = 1;
+              |            ~
 
             error: aborting due to 2 previous errors
         "},
@@ -252,6 +256,8 @@ fn syntax_repeated_non_sealed_modifier() {
               |            ^^^^^^^^^^
               |
               = help: remove the duplicate `non-sealed` modifier
+            2 | non-sealed class Sub extends Base {}
+              |            ~
 
             error: aborting due to 1 previous error
         "},
@@ -336,10 +342,7 @@ fn syntax_switch_case_or_default_expected() {
             BadSwitch.java:4: error: 'case' or 'default' expected
                         1;
                         ^
-            BadSwitch.java:4: error: 'case' or 'default' expected
-                        1;
-                         ^
-            2 errors
+            1 error
         "},
         indoc! {"
             error[J0002]: 'case' or 'default' expected
@@ -350,15 +353,7 @@ fn syntax_switch_case_or_default_expected() {
               |
               = help: add a `case <value>:` / `case <value> ->` or `default` branch inside the `switch` body
 
-            error[J0002]: 'case' or 'default' expected
-             --> BadSwitch.java:4:14
-              |
-            4 |             1;
-              |              ^
-              |
-              = help: add a `case <value>:` / `case <value> ->` or `default` branch inside the `switch` body
-
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }
@@ -632,10 +627,7 @@ fn syntax_module_missing_body_brace() {
             module-info.java:2: error: '{' expected
 
             ^
-            module-info.java:2: error: '}' expected
-
-            ^
-            2 errors
+            1 error
         "},
         indoc! {"
             error[J0002]: '{' expected
@@ -646,15 +638,7 @@ fn syntax_module_missing_body_brace() {
               |
               = help: insert '{' here
 
-            error[J0002]: '}' expected
-             --> module-info.java:2:1
-              |
-            2 | 
-              | ^
-              |
-              = help: add the missing closing '}'
-
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }
@@ -911,6 +895,8 @@ fn syntax_repeated_member_modifiers_comprehensive() {
               |             ^^^^^^^
               |
               = help: remove the duplicate `private` modifier
+            2 |     private int a;
+              |             ~
 
             error[J0002]: repeated modifier 'final'
              --> RepAllMods.java:3:11
@@ -919,6 +905,8 @@ fn syntax_repeated_member_modifiers_comprehensive() {
               |           ^^^^^
               |
               = help: remove the duplicate `final` modifier
+            3 |     final int b = 1;
+              |           ~
 
             error[J0002]: repeated modifier 'volatile'
              --> RepAllMods.java:4:14
@@ -927,6 +915,8 @@ fn syntax_repeated_member_modifiers_comprehensive() {
               |              ^^^^^^^^
               |
               = help: remove the duplicate `volatile` modifier
+            4 |     volatile int c;
+              |              ~
 
             error[J0002]: repeated modifier 'transient'
              --> RepAllMods.java:5:15
@@ -935,6 +925,8 @@ fn syntax_repeated_member_modifiers_comprehensive() {
               |               ^^^^^^^^^
               |
               = help: remove the duplicate `transient` modifier
+            5 |     transient int d;
+              |               ~
 
             error[J0002]: repeated modifier 'synchronized'
              --> RepAllMods.java:6:18
@@ -943,6 +935,8 @@ fn syntax_repeated_member_modifiers_comprehensive() {
               |                  ^^^^^^^^^^^^
               |
               = help: remove the duplicate `synchronized` modifier
+            6 |     synchronized void m() {}
+              |                  ~
 
             error: aborting due to 5 previous errors
         "},

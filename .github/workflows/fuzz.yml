@@ -89,6 +89,12 @@ jobs:
           - jni_mutf8_utf16
           - jni_reference_handles
           - jni_symbol_mangling
+          # compiler & lsp fuzzing
+          - compiler_lexer_parser_from_bytes
+          - compiler_compile_structured
+          - compiler_workspace_incremental_edits
+          - compiler_options_argfile
+          - lsp_jsonrpc_and_formatter
         include:
           - target: base_type_parse
             option: -max_len=1

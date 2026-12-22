@@ -21,14 +21,7 @@ fn lex_illegal_unicode_escape_invalid_hex_digit() {
             BadUnicode.java:2: error: illegal unicode escape
                 int x = \u123g;
                         ^
-            BadUnicode.java:2: error: cannot find symbol
-                int x = \u123g;
-                         ^
-              symbol:   class u123g
-            BadUnicode.java:2: error: identifier expected
-                int x = \u123g;
-                              ^
-            4 errors
+            2 errors
         "},
         indoc! {r"
             error[J0001]: illegal character: '\'
@@ -47,24 +40,7 @@ fn lex_illegal_unicode_escape_invalid_hex_digit() {
               |
               = help: Unicode escapes must have exactly four hexadecimal digits: `\uXXXX`
 
-            error[J0100]: cannot find symbol
-             --> BadUnicode.java:2:14
-              |
-            2 |     int x = \u123g;
-              |              ^^^^^
-              |
-              = note: symbol:   class u123g
-              = help: check the type name spelling, add an `import`, or verify the dependency is on `--class-path`
-
-            error[J0002]: identifier expected
-             --> BadUnicode.java:2:19
-              |
-            2 |     int x = \u123g;
-              |                   ^
-              |
-              = help: provide a valid Java identifier
-
-            error: aborting due to 4 previous errors
+            error: aborting due to 2 previous errors
         "},
     );
 }
@@ -195,7 +171,7 @@ fn lex_unclosed_block_comment() {
               |
               = help: close the block comment with `*/`
 
-            error[J0002]: '}' expected
+            error[J0011]: '}' expected
              --> UnclosedComment.java:4:1
               |
             4 | 
@@ -250,10 +226,7 @@ fn lex_malformed_decimal_float_missing_exponent() {
             BadExp.java:2: error: malformed floating-point literal
                 double d = 1.5e+;
                            ^
-            BadExp.java:2: error: malformed floating-point literal: 1.5e+
-                double d = 1.5e+;
-                           ^
-            2 errors
+            1 error
         "},
         indoc! {"
             error[J0001]: malformed floating-point literal
@@ -264,15 +237,7 @@ fn lex_malformed_decimal_float_missing_exponent() {
               |
               = help: provide one or more exponent digits after `e`/`E`, e.g., `1e10`
 
-            error[J0200]: malformed floating-point literal: 1.5e+
-             --> BadExp.java:2:16
-              |
-            2 |     double d = 1.5e+;
-              |                ^^^^^
-              |
-              = help: check the magnitude of the floating-point literal (or use `BigDecimal`)
-
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }
@@ -290,10 +255,7 @@ fn lex_malformed_hex_float_missing_binary_exponent_digits() {
             BadHexExp.java:2: error: malformed floating-point literal
                 double d = 0x1.0p;
                            ^
-            BadHexExp.java:2: error: malformed floating-point literal: 0x1.0p
-                double d = 0x1.0p;
-                           ^
-            2 errors
+            1 error
         "},
         indoc! {"
             error[J0001]: malformed floating-point literal
@@ -304,15 +266,7 @@ fn lex_malformed_hex_float_missing_binary_exponent_digits() {
               |
               = help: provide one or more exponent digits after `p`/`P`, e.g., `0x1.0p2`
 
-            error[J0200]: malformed floating-point literal: 0x1.0p
-             --> BadHexExp.java:2:16
-              |
-            2 |     double d = 0x1.0p;
-              |                ^^^^^^
-              |
-              = help: check the magnitude of the floating-point literal (or use `BigDecimal`)
-
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }
@@ -327,23 +281,12 @@ fn lex_hex_float_missing_p_exponent() {
             }
         "},
         indoc! {"
-            HexNoP.java:2: error: malformed floating-point literal: 0x1.5
-                double d = 0x1.5;
-                           ^
             HexNoP.java:2: error: malformed floating-point literal: hex float requires binary exponent 'p'
                 double d = 0x1.5;
                            ^
-            2 errors
+            1 error
         "},
         indoc! {"
-            error[J0200]: malformed floating-point literal: 0x1.5
-             --> HexNoP.java:2:16
-              |
-            2 |     double d = 0x1.5;
-              |                ^^^^^
-              |
-              = help: check the magnitude of the floating-point literal (or use `BigDecimal`)
-
             error[J0001]: malformed floating-point literal: hex float requires binary exponent 'p'
              --> HexNoP.java:2:16
               |
@@ -352,7 +295,7 @@ fn lex_hex_float_missing_p_exponent() {
               |
               = help: add a binary exponent (`p`/`P`) to hexadecimal floating-point literals, e.g., `0x1.0p0`
 
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }
@@ -370,10 +313,7 @@ fn lex_hex_missing_digits() {
             EmptyHex.java:2: error: hexadecimal numbers must contain at least one hexadecimal digit
                 int x = 0x;
                         ^
-            EmptyHex.java:2: error: integer number too large: 0x
-                int x = 0x;
-                        ^
-            2 errors
+            1 error
         "},
         indoc! {"
             error[J0001]: hexadecimal numbers must contain at least one hexadecimal digit
@@ -384,15 +324,7 @@ fn lex_hex_missing_digits() {
               |
               = help: add one or more hexadecimal digits (`0-9`, `a-f`, `A-F`) after `0x`
 
-            error[J0200]: integer number too large: 0x
-             --> EmptyHex.java:2:13
-              |
-            2 |     int x = 0x;
-              |             ^^
-              |
-              = help: append `L` for a `long` literal (range of `int` is `-2147483648`..`2147483647`)
-
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }
@@ -410,10 +342,7 @@ fn lex_binary_missing_digits() {
             EmptyBin.java:2: error: binary numbers must contain at least one binary digit
                 int x = 0b;
                         ^
-            EmptyBin.java:2: error: integer number too large: 0b
-                int x = 0b;
-                        ^
-            2 errors
+            1 error
         "},
         indoc! {"
             error[J0001]: binary numbers must contain at least one binary digit
@@ -424,15 +353,7 @@ fn lex_binary_missing_digits() {
               |
               = help: add one or more binary digits (`0` or `1`) after `0b`
 
-            error[J0200]: integer number too large: 0b
-             --> EmptyBin.java:2:13
-              |
-            2 |     int x = 0b;
-              |             ^^
-              |
-              = help: append `L` for a `long` literal (range of `int` is `-2147483648`..`2147483647`)
-
-            error: aborting due to 2 previous errors
+            error: aborting due to 1 previous error
         "},
     );
 }
@@ -653,7 +574,7 @@ fn lex_unclosed_char_literal() {
               |
               = help: close the character literal with `'` on the same line
 
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> UnclosedChar.java:2:16
               |
             2 |     char c = 'a
@@ -695,7 +616,7 @@ fn lex_unclosed_string_literal() {
               |
               = help: close the string literal with `"` on the same line, or use a text block (`"""..."""`) for multi-line strings
 
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> UnclosedStr.java:2:30
               |
             2 |     String s = "unterminated;
@@ -865,10 +786,7 @@ fn lex_unclosed_text_block() {
             UnclosedTb.java:5: error: ';' expected
 
             ^
-            UnclosedTb.java:5: error: '}' expected
-
-            ^
-            3 errors
+            2 errors
         "#},
         indoc! {r#"
             error[J0001]: unclosed text block
@@ -881,7 +799,7 @@ fn lex_unclosed_text_block() {
               |
               = help: close the text block with `"""`
 
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> UnclosedTb.java:5:1
               |
             5 | 
@@ -891,19 +809,7 @@ fn lex_unclosed_text_block() {
             5 | ;
               | +
 
-            error[J0002]: '}' expected
-             --> UnclosedTb.java:5:1
-              |
-            5 | 
-              | ^
-             ::: UnclosedTb.java:1:25
-              |
-            1 | public class UnclosedTb {
-              |                         - unclosed '{' opened here
-              |
-              = help: add the missing closing '}'
-
-            error: aborting due to 3 previous errors
+            error: aborting due to 2 previous errors
         "#},
     );
 }
@@ -1028,7 +934,7 @@ fn lex_unclosed_string_with_escaped_quote_and_unclosed_char_escape() {
               |
               = help: close the string literal with `"` on the same line, or use a text block (`"""..."""`) for multi-line strings
 
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> UnclosedEsc.java:2:27
               |
             2 |     String s = "escaped\";
@@ -1046,7 +952,7 @@ fn lex_unclosed_string_with_escaped_quote_and_unclosed_char_escape() {
               |
               = help: close the character literal with `'` on the same line
 
-            error[J0002]: ';' expected
+            error[J0010]: ';' expected
              --> UnclosedEsc.java:3:18
               |
             3 |     char c = '\';
@@ -1078,34 +984,19 @@ fn lex_malformed_signed_exponents_and_hex_binary_edges() {
             BadNums.java:2: error: malformed floating-point literal
                 double a = 1.0e+;
                            ^
-            BadNums.java:2: error: malformed floating-point literal: 1.0e+
-                double a = 1.0e+;
-                           ^
             BadNums.java:3: error: malformed floating-point literal
-                double b = 1.0E-;
-                           ^
-            BadNums.java:3: error: malformed floating-point literal: 1.0E-
                 double b = 1.0E-;
                            ^
             BadNums.java:4: error: malformed floating-point literal
                 double c = 0x1.fp-;
                            ^
-            BadNums.java:4: error: malformed floating-point literal: 0x1.fp-
-                double c = 0x1.fp-;
-                           ^
             BadNums.java:5: error: hexadecimal numbers must contain at least one hexadecimal digit
-                int d = 0X;
-                        ^
-            BadNums.java:5: error: integer number too large: 0X
                 int d = 0X;
                         ^
             BadNums.java:6: error: binary numbers must contain at least one binary digit
                 int e = 0B;
                         ^
-            BadNums.java:6: error: integer number too large: 0B
-                int e = 0B;
-                        ^
-            10 errors
+            5 errors
         "},
         indoc! {"
             error[J0001]: malformed floating-point literal
@@ -1116,14 +1007,6 @@ fn lex_malformed_signed_exponents_and_hex_binary_edges() {
               |
               = help: provide one or more exponent digits after `e`/`E`, e.g., `1e10`
 
-            error[J0200]: malformed floating-point literal: 1.0e+
-             --> BadNums.java:2:16
-              |
-            2 |     double a = 1.0e+;
-              |                ^^^^^
-              |
-              = help: check the magnitude of the floating-point literal (or use `BigDecimal`)
-
             error[J0001]: malformed floating-point literal
              --> BadNums.java:3:16
               |
@@ -1131,14 +1014,6 @@ fn lex_malformed_signed_exponents_and_hex_binary_edges() {
               |                ^^^^^
               |
               = help: provide one or more exponent digits after `e`/`E`, e.g., `1e10`
-
-            error[J0200]: malformed floating-point literal: 1.0E-
-             --> BadNums.java:3:16
-              |
-            3 |     double b = 1.0E-;
-              |                ^^^^^
-              |
-              = help: check the magnitude of the floating-point literal (or use `BigDecimal`)
 
             error[J0001]: malformed floating-point literal
              --> BadNums.java:4:16
@@ -1148,14 +1023,6 @@ fn lex_malformed_signed_exponents_and_hex_binary_edges() {
               |
               = help: provide one or more exponent digits after `p`/`P`, e.g., `0x1.0p2`
 
-            error[J0200]: malformed floating-point literal: 0x1.fp-
-             --> BadNums.java:4:16
-              |
-            4 |     double c = 0x1.fp-;
-              |                ^^^^^^^
-              |
-              = help: check the magnitude of the floating-point literal (or use `BigDecimal`)
-
             error[J0001]: hexadecimal numbers must contain at least one hexadecimal digit
              --> BadNums.java:5:13
               |
@@ -1163,14 +1030,6 @@ fn lex_malformed_signed_exponents_and_hex_binary_edges() {
               |             ^^
               |
               = help: add one or more hexadecimal digits (`0-9`, `a-f`, `A-F`) after `0x`
-
-            error[J0200]: integer number too large: 0X
-             --> BadNums.java:5:13
-              |
-            5 |     int d = 0X;
-              |             ^^
-              |
-              = help: append `L` for a `long` literal (range of `int` is `-2147483648`..`2147483647`)
 
             error[J0001]: binary numbers must contain at least one binary digit
              --> BadNums.java:6:13
@@ -1180,15 +1039,7 @@ fn lex_malformed_signed_exponents_and_hex_binary_edges() {
               |
               = help: add one or more binary digits (`0` or `1`) after `0b`
 
-            error[J0200]: integer number too large: 0B
-             --> BadNums.java:6:13
-              |
-            6 |     int e = 0B;
-              |             ^^
-              |
-              = help: append `L` for a `long` literal (range of `int` is `-2147483648`..`2147483647`)
-
-            error: aborting due to 10 previous errors
+            error: aborting due to 5 previous errors
         "},
     );
 }
