@@ -50,10 +50,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  asan:
-    name: ASan (JNI & FFM)
+  asan-tests:
+    name: ASan (JNI & FFM unit + integration)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
@@ -71,17 +71,33 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          key: ffi-asan
+          key: ffi-asan-tests
           shared-key: ffi-asan
+
+      - name: Cache pinned JDK runtimes
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: ffi-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            ffi-jdks-linux-x64-
+
+      - name: Build ASan unit and integration test targets once
+        run: |
+          # Include both packages in one invocation so `ristretto_vm` unifies
+          # `ristretto_classloader/tls-rustls-ring` into `ristretto_intrinsics` for JDK downloads
+          # and compiles all unit + integration targets in a single build graph.
+          setarch x86_64 -R cargo +nightly test --no-run -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm -p ristretto_intrinsics \
+            --lib --test jni --test ffm_native_linker
 
       - name: Run ASan (with leak detection) on JNI and FFM unit tests
         env:
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Include both packages in one invocation so `ristretto_vm` unifies
-          # `ristretto_classloader/tls-rustls-ring` into `ristretto_intrinsics` for JDK downloads
-          # and avoids recompiling shared dependencies with mismatched features.
           setarch x86_64 -R cargo +nightly test -Z build-std \
             --target x86_64-unknown-linux-gnu \
             --profile release-tests \
@@ -97,7 +113,40 @@ jobs:
           setarch x86_64 -R cargo +nightly test -Z build-std \
             --target x86_64-unknown-linux-gnu \
             --profile release-tests \
-            -p ristretto_vm --test jni --test ffm_native_linker
+            -p ristretto_vm -p ristretto_intrinsics \
+            --test jni --test ffm_native_linker
+
+  asan-conformance:
+    name: ASan (JNI & FFM conformance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      RUSTFLAGS: "-Z sanitizer=address"
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ffi-asan-conformance
+          shared-key: ffi-asan
+
+      - name: Cache pinned JDK runtimes
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: ffi-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            ffi-jdks-linux-x64-
 
       - name: Run ASan on JNI and FFM conformance suites
         env:
@@ -117,10 +166,10 @@ jobs:
             --profile release-tests \
             -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture
 
-  tsan:
-    name: TSan (JNI & FFM)
+  tsan-tests:
+    name: TSan (JNI & FFM unit + integration)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: "1"
@@ -139,8 +188,16 @@ jobs:
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
         with:
-          key: ffi-tsan
+          key: ffi-tsan-tests
           shared-key: ffi-tsan
+
+      - name: Cache pinned JDK runtimes
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: ffi-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            ffi-jdks-linux-x64-
 
       - name: Configure ThreadSanitizer suppressions
         run: |
@@ -156,6 +213,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          setarch x86_64 -R cargo +nightly test --no-run -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm -p ristretto_intrinsics --lib --test jni
           setarch x86_64 -R cargo +nightly test -Z build-std \
             --target x86_64-unknown-linux-gnu \
             --profile release-tests \
@@ -163,7 +224,50 @@ jobs:
           setarch x86_64 -R cargo +nightly test -Z build-std \
             --target x86_64-unknown-linux-gnu \
             --profile release-tests \
-            -p ristretto_vm --test jni
+            -p ristretto_vm -p ristretto_intrinsics --test jni
+
+  tsan-conformance:
+    name: TSan (JNI & FFM conformance)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      RUSTFLAGS: "-Z sanitizer=thread"
+      TSAN_OPTIONS: "halt_on_error=1"
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ffi-tsan-conformance
+          shared-key: ffi-tsan
+
+      - name: Cache pinned JDK runtimes
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: ffi-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            ffi-jdks-linux-x64-
+
+      - name: Configure ThreadSanitizer suppressions
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/tsan.supp"
+          # Tokio's epoll reactor synchronizes ScheduledIo publication across threads via
+          # epoll_ctl -> epoll_wait, which ThreadSanitizer does not model as happens-before.
+          race:tokio::runtime::io::registration_set::RegistrationSet
+          race:tokio::runtime::io::scheduled_io::ScheduledIo
+          EOF
+          echo "TSAN_OPTIONS=halt_on_error=1:suppressions=$RUNNER_TEMP/tsan.supp" >> "$GITHUB_ENV"
 
       - name: Run TSan on JNI and FFM conformance suites
         env:

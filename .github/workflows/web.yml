@@ -35,10 +35,11 @@ concurrency:
   cancel-in-progress: ${{ inputs.release_tag == '' }}
 
 jobs:
-  web:
-    name: Build site and docs
+  scope:
+    name: Determine web test scope
     runs-on: ubuntu-latest
     outputs:
+      run_web: ${{ steps.scope.outputs.run_web }}
       browser_matrix: ${{ steps.scope.outputs.browser_matrix }}
       languages: ${{ steps.scope.outputs.languages }}
     steps:
@@ -57,28 +58,60 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
+          # Skip heavy Web/Wasm/Playwright builds on PRs that do not touch web or runtime crates.
+          run_web="true"
+          if [[ -z "$RELEASE_TAG" && "$EVENT_NAME" == "pull_request" ]]; then
+            if ! git diff --name-only "origin/${BASE_REF}...HEAD" -- \
+              web/ \
+              ristretto_vm/ \
+              ristretto_compiler/ \
+              ristretto_jshell/ \
+              ristretto_lsp/ \
+              ristretto_jit/ \
+              ristretto_intrinsics/ \
+              Cargo.toml \
+              Cargo.lock \
+              .github/workflows/web.yml \
+              | grep -q .; then
+              run_web="false"
+            fi
+          fi
+          echo "run_web=${run_web}" >> "$GITHUB_OUTPUT"
           echo "languages=$(jq -c 'keys' web/languages.json)" >> "$GITHUB_OUTPUT"
+
           core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/lsp.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
-          kgc_args="tests/browser/languages.spec.ts --grep 'language controls|Kotlin|Groovy|Clojure'"
+          kotlin_args="tests/browser/languages.spec.ts --grep 'language controls|Kotlin'"
+          groovy_args="tests/browser/languages.spec.ts --grep 'Groovy'"
+          clojure_args="tests/browser/languages.spec.ts --grep 'Clojure'"
           scala_args="tests/browser/languages.spec.ts --grep 'Scala'"
           chromium=$(jq -nc \
             --arg core "$core_specs" \
-            --arg kgc "$kgc_args" \
+            --arg kotlin "$kotlin_args" \
+            --arg groovy "$groovy_args" \
+            --arg clojure "$clojure_args" \
             --arg scala "$scala_args" '[
               {"browser":"chromium","bucket":"core","workers":"1","args":$core},
-              {"browser":"chromium","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
+              {"browser":"chromium","bucket":"kotlin","workers":"1","args":$kotlin},
+              {"browser":"chromium","bucket":"groovy","workers":"1","args":$groovy},
+              {"browser":"chromium","bucket":"clojure","workers":"1","args":$clojure},
               {"browser":"chromium","bucket":"scala","workers":"1","args":$scala}
             ]')
           all=$(jq -nc \
             --arg core "$core_specs" \
-            --arg kgc "$kgc_args" \
+            --arg kotlin "$kotlin_args" \
+            --arg groovy "$groovy_args" \
+            --arg clojure "$clojure_args" \
             --arg scala "$scala_args" '[
               {"browser":"chromium","bucket":"core","workers":"1","args":$core},
-              {"browser":"chromium","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
+              {"browser":"chromium","bucket":"kotlin","workers":"1","args":$kotlin},
+              {"browser":"chromium","bucket":"groovy","workers":"1","args":$groovy},
+              {"browser":"chromium","bucket":"clojure","workers":"1","args":$clojure},
               {"browser":"chromium","bucket":"scala","workers":"1","args":$scala},
               {"browser":"firefox","bucket":"all","workers":"2","args":""},
               {"browser":"webkit","bucket":"core","workers":"1","args":$core},
-              {"browser":"webkit","bucket":"kotlin-groovy-clojure","workers":"1","args":$kgc},
+              {"browser":"webkit","bucket":"kotlin","workers":"1","args":$kotlin},
+              {"browser":"webkit","bucket":"groovy","workers":"1","args":$groovy},
+              {"browser":"webkit","bucket":"clojure","workers":"1","args":$clojure},
               {"browser":"webkit","bucket":"scala","workers":"1","args":$scala}
             ]')
           if [[ -n "$RELEASE_TAG" || "$EVENT_NAME" != "pull_request" ]]; then
@@ -88,6 +121,18 @@ jobs:
           else
             echo "browser_matrix=${chromium}" >> "$GITHUB_OUTPUT"
           fi
+
+  web:
+    name: Build site and docs
+    needs: [scope]
+    if: ${{ needs.scope.outputs.run_web == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_sha || inputs.release_tag || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Verify release source
         if: ${{ inputs.release_tag != '' }}
@@ -175,13 +220,14 @@ jobs:
 
   smoke:
     name: Smoke runtimes (${{ matrix.suite }})
-    needs: web
+    needs: [scope, web]
+    if: ${{ needs.scope.outputs.run_web == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJson(needs.web.outputs.languages) }}
+        suite: ${{ fromJson(needs.scope.outputs.languages) }}
         include:
           - suite: JShell 11 and 17
             script: test:shell
@@ -222,13 +268,14 @@ jobs:
 
   browsers:
     name: Browser (${{ matrix.browser }} ${{ matrix.bucket }})
-    needs: web
+    needs: [scope, web]
+    if: ${{ needs.scope.outputs.run_web == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.web.outputs.browser_matrix) }}
+        include: ${{ fromJson(needs.scope.outputs.browser_matrix) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -270,17 +317,27 @@ jobs:
   web-gate:
     name: Web
     if: always()
-    needs: [web, smoke, browsers]
+    needs: [scope, web, smoke, browsers]
     runs-on: ubuntu-latest
     steps:
       - name: Verify web jobs succeeded
         shell: bash
         env:
+          RUN_WEB: ${{ needs.scope.outputs.run_web }}
+          RES_SCOPE: ${{ needs.scope.result }}
           RES_WEB: ${{ needs.web.result }}
           RES_SMOKE: ${{ needs.smoke.result }}
           RES_BROWSERS: ${{ needs.browsers.result }}
         run: |
           set -euo pipefail
+          if [[ "$RES_SCOPE" != "success" ]]; then
+            echo "Web scope job ended with status: $RES_SCOPE" >&2
+            exit 1
+          fi
+          if [[ "$RUN_WEB" != "true" ]]; then
+            echo "Skipping Web checks: no web-relevant paths changed."
+            exit 0
+          fi
           for pair in \
             "web=$RES_WEB" \
             "smoke=$RES_SMOKE" \

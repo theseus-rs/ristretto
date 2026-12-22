@@ -91,3 +91,131 @@ spec = ["net"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "DatagramSocket.setReceiveBufferSize and setSendBufferSize reject zero/negative sizes with IllegalArgumentException, accept positive sizes, and throw SocketException when closed."
+
+[[case]]
+id = "API.NET.INET_ADDRESS_CLASSIFICATION"
+spec = ["net"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "InetAddress.getByAddress, localhost resolution, and any-local/site-local/multicast/link-local predicates match reference."
+
+[[case]]
+id = "API.NET.INET_NETWORK_INTRINSICS"
+spec = ["net"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "NetworkInterface lookups, InterfaceAddress bindings, localhost resolution, reachability, and UnknownHostException match reference."
+
+[[case]]
+id = "API.NET.INET_PREFER_IPV4_STACK"
+spec = ["net"]
+java = "$all"
+system_properties = { "java.net.preferIPv4Stack" = "true", "jdk.net.usePlainDatagramSocketImpl" = "true" }
+evidence = ["Test.java#main"]
+expect = "java.net.preferIPv4Stack=true forces IPv4 resolution and Inet4Address socket binds."
+
+[[case]]
+id = "API.NET.LEGACY_PLAIN_TCP"
+spec = ["net"]
+java = ["8", "11", "17"]
+contended = true
+system_properties = { "jdk.net.usePlainSocketImpl" = "true" }
+evidence = ["Test.java#main"]
+expect = "Legacy PlainSocketImpl transfer, urgent data/OOBInline, timeouts, close unblocking read, and refused connects match reference."
+
+[[case]]
+id = "API.NET.LEGACY_PLAIN_UDP"
+spec = ["net"]
+java = ["8", "11", "17"]
+contended = true
+system_properties = { "jdk.net.usePlainDatagramSocketImpl" = "true" }
+evidence = ["Test.java#main"]
+expect = "Legacy PlainDatagramSocketImpl packet offsets, connect/disconnect, multicast options, timeouts, and close unblocking receive match reference."
+
+[[case]]
+id = "API.NET.NIO_DATAGRAM_SCATTER_GATHER"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "DatagramChannel direct buffers, zero-length datagrams, connected scatter/gather I/O, and close unblocking receive match reference."
+
+[[case]]
+id = "API.NET.SCTP_CHANNEL"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Linux SctpServerChannel and SctpChannel streams, primary addresses, flags, and direct/heap buffers match reference behavior."
+
+[[case]]
+id = "API.NET.SCTP_MULTI_CHANNEL"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Linux SctpMultiChannel one-to-many associations, branch peeloff, and shutdown match reference behavior."
+
+[[case]]
+id = "API.NET.SERVER_SOCKET_BINDING"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "ServerSocket ephemeral, backlog, loopback-address, and unbound-then-bind constructors behave identically to reference."
+
+[[case]]
+id = "API.NET.TCP_EXCEPTIONS"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Refused connections, duplicate binds, and reads on closed sockets throw ConnectException, BindException, and SocketException."
+
+[[case]]
+id = "API.NET.TCP_LARGE_TRANSFER"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "64 KB loopback TCP streaming preserves byte-for-byte payload integrity across client and server threads."
+
+[[case]]
+id = "API.NET.TCP_MULTI_CLIENT"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "ServerSocket.accept handles sequential multi-client loopback connections reliably."
+
+[[case]]
+id = "API.NET.TCP_SOCKET_OPTIONS"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "SO_LINGER, SO_RCVBUF, SO_SNDBUF, SO_TIMEOUT, and OOBInline options behave identically to reference."
+
+[[case]]
+id = "API.NET.TCP_TYPED_STREAMS"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Line-oriented BufferedReader/PrintWriter and DataInputStream/DataOutputStream I/O over TCP match reference output."
+
+[[case]]
+id = "API.NET.TCP_READ_TIMEOUT"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Socket.setSoTimeout throws SocketTimeoutException on idle reads within expected bounds."
+
+[[case]]
+id = "API.NET.UDP_CONNECTED_SOCKET"
+spec = ["net"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Connected DatagramSocket send/receive without per-packet address and disconnect match reference behavior."

@@ -261,3 +261,86 @@ oracle = "spec"
 stdin = "0123456789"
 evidence = ["Test.java#main"]
 expect = "Redirected non-seekable VM stdio streams handle sync(), force(), JDK 25+ FileInputStream.skip() via isRegularFile0, and report stream I/O errors rather than missing-descriptor errors on pread/pwrite/seek/truncate/lock and writes to stdin."
+
+[[case]]
+id = "API.IONIO.ASYNC_FILE_CHANNEL_LOCKS"
+spec = ["nio"]
+java = "$all"
+contended = true
+evidence = ["Test.java#main"]
+expect = "AsynchronousFileChannel CompletionHandler writes, exclusive and shared FileLocks, EOF reads, and channel.size match reference."
+
+[[case]]
+id = "API.IONIO.IO_NIO_CURSOR_INTEROP"
+spec = ["io", "nio"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Interleaved FileOutputStream, FileInputStream, and FileChannel positional/streaming I/O share file offsets consistently."
+
+[[case]]
+id = "API.IONIO.NIO_FS_DISPATCHER_INTRINSICS"
+spec = ["nio"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Native filesystem dispatcher covers Unicode paths, attribute views, FileStore, DirectoryStream, and WatchService."
+
+[[case]]
+id = "API.IONIO.MAPPED_BYTE_BUFFER_READONLY"
+spec = ["nio"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "READ_ONLY MappedByteBuffer reports isReadOnly() and throws ReadOnlyBufferException on writes."
+
+[[case]]
+id = "API.IONIO.FILE_CHANNEL_DISPATCHER"
+spec = ["nio"]
+java = "$all"
+evidence = ["Test.java#main"]
+expect = "FileChannel scatter/gather, disjoint locks, map position preservation, truncate, and READ_ONLY mapping after stream close match reference."
+
+[[case]]
+id = "API.IONIO.PACK200_NATIVE_UNPACK"
+spec = ["zip"]
+java = ["8", "11"]
+evidence = ["Test.java#main"]
+expect = "Pack200 NativeUnpack handles chunked input streams, stored/deflated entries, CRC32 verification, and stream closure."
+
+[[case]]
+id = "API.IONIO.WINDOWS_IOCP_SHUTDOWN"
+spec = ["nio"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Windows IOCP AsynchronousChannelGroup shutdown, awaitTermination, and idempotent double-shutdown complete without double-close errors."
+
+[[case]]
+id = "API.IONIO.ASYNC_SOCKET_CHANNELS"
+spec = ["nio"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "AsynchronousServerSocketChannel and AsynchronousSocketChannel IPv4/IPv6 scatter/gather I/O and peer EOF match reference."
+
+[[case]]
+id = "API.IONIO.NIO_SOCKET_CHANNEL_CLOSE"
+spec = ["nio"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Closed SocketChannel state, double-close idempotence, and ClosedChannelException on read match reference behavior."
+
+[[case]]
+id = "API.IONIO.NIO_SELECTOR_WAKEUP_AND_CLOSE"
+spec = ["nio"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Pipe and IPv4/IPv6 channel selection, Selector.wakeup latency, and close unblocking blocking reads/accepts match reference."
+
+[[case]]
+id = "API.IONIO.UNIX_DOMAIN_SELECTOR_AND_CLOSE"
+spec = ["nio"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Unix-domain ServerSocketChannel/SocketChannel selection and close unblocking blocking read/accept match reference."

@@ -181,3 +181,11 @@ isolated = true
 timeout_secs = 60
 evidence = ["Test.java#main"]
 expect = "Headful Swing initializes LookAndFeel, packs and paints JFrame/JButton/JTextField/JComboBox/JTable components, and disposes cleanly."
+
+[[case]]
+id = "API.MODULES.IMAGEIO_JPEG_NATIVE"
+spec = ["imageio"]
+java = "$all"
+system_properties = { "java.awt.headless" = "true", "sun.reflect.inflationThreshold" = "2147483647" }
+evidence = ["Test.java#main"]
+expect = "Native JPEG ImageIO encoding, decoding, progressive passes, regions, custom tables, aborts, and error paths match reference output."

@@ -1,4 +1,4 @@
-//! `OpenJDK` resource exhaustion is isolated from the in-process compatibility suite.
+//! `OpenJDK` resource exhaustion is isolated from the in-process conformance suite.
 //! Run explicitly with `cargo test -p ristretto_vm --test resource_errors
 //! resource_error_tests -- --ignored --nocapture`.
 #![cfg(not(target_family = "wasm"))]
@@ -203,7 +203,7 @@ impl Options {
     }
 
     fn fixtures(&self) -> PathBuf {
-        self.root.join("tests/exceptions")
+        self.root.join("tests/conformance/jvms/ch2_structure")
     }
 }
 
@@ -311,7 +311,7 @@ fn source_hashes(options: &Options) -> Result<BTreeMap<String, String>> {
         options.root.join("ristretto_vm/tests/common/mod.rs"),
         options.root.join("ristretto_vm/tests/common/java.rs"),
         options.root.join("ristretto_vm/tests/common/process.rs"),
-        options.fixtures().join("resource_errors/native.c"),
+        options.fixtures().join("_support/resource_errors_native.c"),
     ];
     for family in Family::ALL {
         for entry in fs::read_dir(options.fixtures().join(family.directory()))? {
@@ -435,7 +435,7 @@ fn compile_native(options: &Options, home: &Path, library: &Path) -> Result<()> 
         .arg(home.join("include"))
         .arg("-I")
         .arg(home.join("include/linux"))
-        .arg(options.fixtures().join("resource_errors/native.c"))
+        .arg(options.fixtures().join("_support/resource_errors_native.c"))
         .arg("-o")
         .arg(library)
         .current_dir(&options.output);
@@ -451,16 +451,6 @@ fn run_family(
     family: Family,
 ) -> Result<()> {
     let source = options.fixtures().join(family.directory());
-    let properties = java::runtime_properties(&source.join("runtime.properties"))?;
-    let versions = properties
-        .get("java.versions")
-        .ok_or_else(|| InternalError("missing java.versions".to_string()))?;
-    if !parse_versions(versions)?.contains(&version) {
-        return Err(InternalError(format!(
-            "{} does not declare Java {version}",
-            source.display()
-        )));
-    }
     let classes = options
         .output
         .join(version.to_string())

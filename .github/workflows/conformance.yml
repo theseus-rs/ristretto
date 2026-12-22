@@ -8,7 +8,7 @@ on:
     branches:
       - main
   schedule:
-    # Nightly full multi-OS conformance run at 06:00 UTC.
+    # Nightly full multi-OS conformance run and reference cache refresh at 06:00 UTC.
     - cron: '0 6 * * *'
   workflow_dispatch:
 
@@ -23,7 +23,7 @@ jobs:
   build:
     name: Validate catalogs and build conformance binary
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
@@ -58,6 +58,16 @@ jobs:
             . -> target
             . -> target/llvm-cov-target
 
+      # Pin a single timings snapshot in the build artifact so every shard partitions
+      # identically with zero risk of skew or skipped cases across concurrent runs.
+      - name: Restore historical timing weights for duration-balanced sharding
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance-bin/timings.json
+          key: conformance-timings-linux-${{ github.run_id }}
+          restore-keys: |
+            conformance-timings-linux-
+
       - name: Build instrumented conformance binary and CLI tools once
         shell: bash
         env:
@@ -78,6 +88,7 @@ jobs:
             cp "$TOOL_BIN" "target/conformance-bin/$tool"
             chmod +x "target/conformance-bin/$tool"
           done
+          export CARGO_TARGET_DIR="${{ github.workspace }}/target/llvm-cov-target"
           eval "$(cargo llvm-cov show-env --export-prefix)"
           cargo test --no-run --profile release-tests -p ristretto_vm --test conformance \
             --message-format=json > target/conformance-build.json
@@ -86,7 +97,7 @@ jobs:
           cp "$CONFORMANCE_BIN" target/conformance-bin/conformance
           chmod +x target/conformance-bin/conformance
 
-      - name: Upload conformance test binary and CLI tools
+      - name: Upload conformance test binary, CLI tools, and timings snapshot
         uses: actions/upload-artifact@v4
         with:
           name: conformance-bin
@@ -95,56 +106,14 @@ jobs:
           retention-days: 1
 
   conformance-pr:
-    name: Conformance Java ${{ matrix.java }} (shard ${{ matrix.shard }})
+    name: Conformance Linux (shard ${{ matrix.shard }})
     needs: [ build ]
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - java: '8'
-            shard: '1/4'
-          - java: '8'
-            shard: '2/4'
-          - java: '8'
-            shard: '3/4'
-          - java: '8'
-            shard: '4/4'
-          - java: '11'
-            shard: '1/5'
-          - java: '11'
-            shard: '2/5'
-          - java: '11'
-            shard: '3/5'
-          - java: '11'
-            shard: '4/5'
-          - java: '11'
-            shard: '5/5'
-          - java: '17'
-            shard: '1/4'
-          - java: '17'
-            shard: '2/4'
-          - java: '17'
-            shard: '3/4'
-          - java: '17'
-            shard: '4/4'
-          - java: '21'
-            shard: '1/4'
-          - java: '21'
-            shard: '2/4'
-          - java: '21'
-            shard: '3/4'
-          - java: '21'
-            shard: '4/4'
-          - java: '25'
-            shard: '1/4'
-          - java: '25'
-            shard: '2/4'
-          - java: '25'
-            shard: '3/4'
-          - java: '25'
-            shard: '4/4'
+        shard: [ '1/8', '2/8', '3/8', '4/8', '5/8', '6/8', '7/8', '8/8' ]
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
@@ -158,17 +127,45 @@ jobs:
           name: conformance-bin
           path: target/conformance-bin
 
-      - name: Run conformance shard
+      - name: Cache pinned JDK runtimes
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: conformance-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            conformance-jdks-linux-x64-
+
+      - name: Restore CDS archives
+        id: cds-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/cds
+          key: conformance-cds-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs', 'ristretto_vm/src/cds.rs') }}
+
+      - name: Restore deterministic OpenJDK reference cache
+        if: ${{ github.event_name != 'schedule' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/ref-cache
+          key: conformance-ref-cache-linux-x64-${{ github.run_id }}
+          restore-keys: |
+            conformance-ref-cache-linux-x64-
+
+      - name: Run duration-balanced conformance shard
         shell: bash
         env:
-          CONFORMANCE_JAVA: ${{ matrix.java }}
           CONFORMANCE_SHARD: ${{ matrix.shard }}
           CONFORMANCE_THREADS: "4"
           CONFORMANCE_TOOLS_DIR: target/conformance-bin
-          CONFORMANCE_REPORT: target/conformance/results-java${{ matrix.java }}-shard-${{ strategy.job-index }}.json
+          CONFORMANCE_WEIGHTS: target/conformance-bin/timings.json
+          CONFORMANCE_CDS_DIR: target/conformance/cds
+          CONFORMANCE_REF_CACHE_DIR: target/conformance/ref-cache
+          CONFORMANCE_REF_CACHE_UPDATES: target/conformance/ref-cache-updates-shard-${{ strategy.job-index }}.json
+          CONFORMANCE_REF_CACHE_REFRESH: ${{ github.event_name == 'schedule' && '1' || '0' }}
+          CONFORMANCE_REPORT: target/conformance/results-shard-${{ strategy.job-index }}.json
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Isolated VM workers start in the Java fixture directory.
-          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/conformance/profraw/java${{ matrix.java }}-shard-${{ strategy.job-index }}-%p-%m.profraw
+          LLVM_PROFILE_FILE: ${{ github.workspace }}/target/conformance/profraw/shard-${{ strategy.job-index }}-%p-%m.profraw
           RUST_BACKTRACE: 1
           RUST_LOG: info
         run: |
@@ -178,19 +175,29 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x1024x24" \
             ./target/conformance-bin/conformance --exact conformance_tests --nocapture
 
-      - name: Upload conformance shard results and coverage
+      - name: Save CDS archives
+        if: ${{ strategy.job-index == 0 && steps.cds-cache.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: actions/cache/save@v4
+        with:
+          path: target/conformance/cds
+          key: conformance-cds-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs', 'ristretto_vm/src/cds.rs') }}
+
+      - name: Upload conformance shard results, coverage, and reference updates
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: conformance-linux-java${{ matrix.java }}-shard-${{ strategy.job-index }}
-          path: target/conformance
+          name: conformance-linux-shard-${{ strategy.job-index }}
+          path: |
+            target/conformance/results-*.json
+            target/conformance/profraw/
+            target/conformance/ref-cache-updates-*.json
           retention-days: 1
 
   build-native:
     name: Build conformance binary on ${{ matrix.os }}
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -204,6 +211,14 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           shared-key: conformance-native-${{ matrix.os }}
+
+      - name: Restore historical timing weights
+        uses: actions/cache/restore@v4
+        with:
+          path: target/native-bin/timings.json
+          key: conformance-timings-linux-${{ github.run_id }}
+          restore-keys: |
+            conformance-timings-linux-
 
       - name: Build the native conformance test and CLI tools
         shell: bash
@@ -237,16 +252,15 @@ jobs:
           retention-days: 1
 
   conformance-multi-os:
-    name: Conformance ${{ matrix.platform }} Java ${{ matrix.java }} (shard ${{ matrix.shard }})
+    name: Conformance ${{ matrix.platform }} (shard ${{ matrix.shard }})
     needs: [ build, build-native ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.platform == 'windows-x64' && 120 || 60 }}
+    timeout-minutes: ${{ matrix.platform == 'windows-x64' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
         platform: [ 'macos-arm', 'windows-x64' ]
-        java: [ '8', '11', '17', '21', '25' ]
-        shard: [ '1/3', '2/3', '3/3' ]
+        shard: [ '1/5', '2/5', '3/5', '4/5', '5/5' ]
         include:
           - platform: macos-arm
             os: macos-26
@@ -260,14 +274,40 @@ jobs:
           name: native-bin-${{ matrix.os }}
           path: target/native-bin
 
+      - name: Cache pinned JDK runtimes
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto
+          key: conformance-jdks-${{ matrix.platform }}-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            conformance-jdks-${{ matrix.platform }}-
+
+      - name: Cache CDS archives
+        uses: actions/cache@v4
+        with:
+          path: target/conformance/cds
+          key: conformance-cds-${{ matrix.platform }}-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs', 'ristretto_vm/src/cds.rs') }}
+
+      - name: Restore deterministic OpenJDK reference cache
+        if: ${{ github.event_name != 'schedule' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/ref-cache
+          key: conformance-ref-cache-${{ matrix.platform }}-${{ github.run_id }}
+          restore-keys: |
+            conformance-ref-cache-${{ matrix.platform }}-
+
       - name: Run conformance suite
         shell: bash
         env:
-          CONFORMANCE_JAVA: ${{ matrix.java }}
           CONFORMANCE_SHARD: ${{ matrix.shard }}
-          CONFORMANCE_THREADS: ${{ matrix.platform == 'windows-x64' && '1' || '4' }}
+          CONFORMANCE_THREADS: ${{ matrix.platform == 'windows-x64' && '2' || '4' }}
           CONFORMANCE_TOOLS_DIR: target/native-bin
-          CONFORMANCE_REPORT: target/conformance/results-${{ matrix.platform }}-java${{ matrix.java }}-${{ strategy.job-index }}.json
+          CONFORMANCE_WEIGHTS: target/native-bin/timings.json
+          CONFORMANCE_CDS_DIR: target/conformance/cds
+          CONFORMANCE_REF_CACHE_DIR: target/conformance/ref-cache
+          CONFORMANCE_REF_CACHE_REFRESH: ${{ github.event_name == 'schedule' && '1' || '0' }}
+          CONFORMANCE_REPORT: target/conformance/results-${{ matrix.platform }}-shard-${{ strategy.job-index }}.json
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
           RUST_LOG: info
@@ -281,7 +321,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: conformance-${{ matrix.platform }}-java${{ matrix.java }}-shard-${{ strategy.job-index }}
+          name: conformance-${{ matrix.platform }}-shard-${{ strategy.job-index }}
           path: target/conformance/results-*.json
 
   conformance-self-hosting:
@@ -365,10 +405,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1
         run: |
-          cargo test --profile release-tests -p ristretto_vm --test wasm_jit \
-            wasmtime_conformance_jit_and_protected_suite -- --exact --nocapture
+          cargo test --profile release-tests -p ristretto_vm --test integration \
+            wasm_jit::wasmtime_conformance_jit_and_protected_suite -- --exact --nocapture
   scorecard:
-    name: Publish conformance scorecard and coverage
+    name: Publish conformance scorecard, caches, and coverage
     if: always()
     needs: [ build, conformance-pr ]
     runs-on: ubuntu-latest
@@ -394,7 +434,7 @@ jobs:
           set -euo pipefail
           mkdir -p target/conformance
           args=()
-          for f in target/conformance/shards/*.json; do
+          for f in target/conformance/shards/results-*.json; do
             [ -f "$f" ] && args+=(--results "$f")
           done
           python3 docs/conformance/matrix.py --scorecard "${args[@]}" | tee target/conformance/scorecard.md >> "$GITHUB_STEP_SUMMARY"
@@ -404,6 +444,85 @@ jobs:
         with:
           name: conformance-scorecard
           path: target/conformance/scorecard.md
+
+      - name: Restore previous timings snapshot
+        if: ${{ needs.conformance-pr.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/prev-timings.json
+          key: conformance-timings-linux-prev-${{ github.run_id }}
+          restore-keys: |
+            conformance-timings-linux-
+
+      - name: Export updated duration weights
+        id: export-timings
+        if: ${{ needs.conformance-pr.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          for f in target/conformance/shards/results-*.json; do
+            [ -f "$f" ] && args+=(--results "$f")
+          done
+          if [ "${#args[@]}" -gt 0 ]; then
+            python3 docs/conformance/matrix.py \
+              --export-timings target/conformance/timings.json \
+              --prev-timings target/conformance/prev-timings.json \
+              "${args[@]}"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save updated duration weights
+        if: ${{ steps.export-timings.outputs.ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: target/conformance/timings.json
+          key: conformance-timings-linux-${{ github.run_id }}
+
+      - name: Restore previous reference cache for merge
+        if: ${{ needs.conformance-pr.result == 'success' && github.event_name != 'schedule' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: actions/cache/restore@v4
+        with:
+          path: target/conformance/prev-ref-cache
+          key: conformance-ref-cache-linux-x64-prev-${{ github.run_id }}
+          restore-keys: |
+            conformance-ref-cache-linux-x64-
+
+      - name: Merge reference cache updates
+        id: merge-ref-cache
+        if: ${{ needs.conformance-pr.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          updates=(target/conformance/shards/ref-cache-updates-*.json)
+          if [ "${#updates[@]}" -eq 0 ]; then
+            echo "No new reference cache entries to save."
+            exit 0
+          fi
+          args=()
+          if [ -d target/conformance/prev-ref-cache ]; then
+            args+=(--ref-cache-input target/conformance/prev-ref-cache)
+          fi
+          for f in "${updates[@]}"; do
+            args+=(--ref-cache-input "$f")
+          done
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            args+=(--ref-cache-refresh)
+          fi
+          python3 docs/conformance/matrix.py \
+            --merge-ref-cache target/conformance/ref-cache/linux-x86_64.json \
+            "${args[@]}"
+          if [ -f target/conformance/ref-cache/linux-x86_64.json ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save merged deterministic OpenJDK reference cache
+        if: ${{ steps.merge-ref-cache.outputs.ready == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: target/conformance/ref-cache
+          key: conformance-ref-cache-linux-x64-${{ github.run_id }}
 
       - name: Download conformance test binary for coverage export
         if: ${{ needs.build.result == 'success' && needs.conformance-pr.result == 'success' }}
@@ -433,16 +552,15 @@ jobs:
           HOST=$(rustc -vV | awk '/host:/ { print $2 }')
           LLVM_BIN="$SYSROOT/lib/rustlib/$HOST/bin"
           "$LLVM_BIN/llvm-profdata" merge -sparse "${profraws[@]}" -o target/conformance/conformance.profdata
-          # Exclude tests/benches/examples (matching cargo-llvm-cov defaults) and Linux-only
-          # intrinsic files so Linux conformance merges cleanly onto macos-arm's coverage baseline.
+          # Exclude tests/benches/examples (matching cargo-llvm-cov defaults). Baseline workspace
+          # coverage now also runs on linux-x64, unifying line maps across Linux conformance.
           "$LLVM_BIN/llvm-cov" export \
             --format=lcov \
             --instr-profile=target/conformance/conformance.profdata \
-            --ignore-filename-regex='(/\.cargo/|/rustc/|/rustlib/|/tests/|/benches/|/examples/|/plaf/gtk/|/jna/linux|/platform/cgroupmetrics|linuxsocketoptions|/sun/awt/fcfontmanager|/sun/awt/screencast|/sun/awt/unixtoolkit|/sun/awt/x11|/sun/font/fontconfigmanager|/sun/font/nativefont|/sun/font/nativestrike|/sun/font/x11|/sun/java2d/opengl/glx|/sun/java2d/x11|/sun/java2d/xr/|/sun/nio/ch/epoll|/sun/nio/ch/eventfd|/sun/nio/ch/sctp|/sun/nio/fs/gnomefiletypedetector|/sun/nio/fs/linux|/sun/nio/fs/magicfiletypedetector)' \
+            --ignore-filename-regex='(/\.cargo/|/rustc/|/rustlib/|/tests/|/benches/|/examples/)' \
             target/conformance-bin/conformance > target/conformance/lcov-raw.info
-          # Keep only executed lines (DA:<line>,<hits> with hits > 0) so Linux-only #[cfg] blocks
-          # inside cross-platform files do not inject uncovered misses into macos-arm's baseline
-          # (ci-macos already supplies the complete workspace line map).
+          # Keep only executed lines (DA:<line>,<hits> with hits > 0) so conformance supplements
+          # ci-linux's complete workspace line map cleanly without inflating report size.
           python3 - <<'PY'
           with open("target/conformance/lcov-raw.info", encoding="utf-8") as src, \
                open("lcov-conformance.info", "w", encoding="utf-8") as dst:

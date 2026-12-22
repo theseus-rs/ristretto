@@ -44,3 +44,10 @@ spec = ["util"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "HashMap treeifies heavily colliding Comparable keys into red-black tree bins and untreeifies cleanly upon removals without losing entries."
+
+[[case]]
+id = "API.UTIL.MISC.PREFERENCES_USER_ROOT"
+spec = ["prefs"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "OS-backed Preferences.userRoot put, get, keys, remove, flush, and removeNode exercise native backing store locking cleanly."

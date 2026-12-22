@@ -64,3 +64,45 @@ spec = ["util"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Locale.Builder BCP 47 Unicode extensions, LanguageRange lookup/filter, and Currency ISO 4217 metadata match spec."
+
+[[case]]
+id = "API.TEXT.LOCALE_AVAILABLE"
+spec = ["util"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Locale.getAvailableLocales reports expected standard locales including en_US, de_DE, ja_JP, and zh_CN."
+
+[[case]]
+id = "API.TEXT.LOCALE_CONSTANTS"
+spec = ["util"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "All predefined java.util.Locale constants report identical language, country, and string representations."
+
+[[case]]
+id = "API.TEXT.LOCALE_CONSTRUCTION"
+spec = ["util"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Legacy Locale constructors, forLanguageTag, grandfathered tags, Unicode extensions, and Locale.Builder match reference output."
+
+[[case]]
+id = "API.TEXT.LOCALE_DEFAULT"
+spec = ["util"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Locale.getDefault and Locale.setDefault round-trip and restore the default locale identically to reference."
+
+[[case]]
+id = "API.TEXT.LOCALE_DISPLAY_NAME"
+spec = ["util"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Cross-locale getDisplayName, getDisplayLanguage, and getDisplayCountry formatting matches reference output."
+
+[[case]]
+id = "API.TEXT.LOCALE_HOST_PROVIDER"
+spec = ["util", "text"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Host locale provider fallback and CLDR date/calendar/display formatting match reference behavior per OS."

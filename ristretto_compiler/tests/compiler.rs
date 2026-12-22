@@ -109,3 +109,6 @@ mod semantics_review;
 mod syntax_review;
 #[path = "compiler/workspace_lsp.rs"]
 mod workspace_lsp;
+
+#[path = "compiler/lsp_classpath_coverage.rs"]
+mod lsp_classpath_coverage;

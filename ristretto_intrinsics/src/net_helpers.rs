@@ -376,9 +376,25 @@ pub(crate) async fn reverse_lookup(address: IpAddr) -> Result<String> {
     }
 }
 
+#[cfg(windows)]
+#[expect(unsafe_code)]
+fn ensure_winsock_initialized() {
+    static WINSOCK_INIT: std::sync::Once = std::sync::Once::new();
+    WINSOCK_INIT.call_once(|| {
+        // SAFETY: `WSAStartup` initializes Winsock 2.2 into a zero-initialized `WSADATA`.
+        unsafe {
+            use windows_sys::Win32::Networking::WinSock::{WSADATA, WSAStartup};
+            let mut wsa_data: WSADATA = std::mem::zeroed();
+            let _ = WSAStartup(0x0202, &raw mut wsa_data);
+        }
+    });
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[expect(unsafe_code)]
 fn reverse_lookup_blocking(address: IpAddr) -> Result<String> {
+    #[cfg(windows)]
+    ensure_winsock_initialized();
     let socket_address = SockAddr::from(SocketAddr::new(address, 0));
     let mut host = [0 as std::ffi::c_char; 1025];
     #[cfg(all(

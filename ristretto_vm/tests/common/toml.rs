@@ -664,6 +664,10 @@ fn insert_nested(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "TOML parser test uses assertions in Result-returning test"
+)]
 mod tests {
     use super::*;
 

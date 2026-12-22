@@ -392,7 +392,6 @@ spec = ["lang"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "Package.getPackages() and ClassLoader.getPackages() return arrays containing no null entries and include java.lang."
-
 [[case]]
 id = "API.LANG.VIRTUAL_THREAD_JEP491_UNPINNING"
 spec = ["lang"]
@@ -410,3 +409,115 @@ contended = true
 timeout_secs = 30
 evidence = ["Test.java#main"]
 expect = "ScopedValue handles unbound NoSuchElementException, null bindings vs orElse/orElseThrow, multi-key rebinding, restoration after checked/unchecked exceptions, and virtual-thread isolation."
+
+[[case]]
+id = "API.LANG.BUILTIN_CLASSLOADER_FALLBACK"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Class.forName preserves custom ClassNotFoundException subclasses and initialization semantics across failing loaders."
+
+[[case]]
+id = "API.LANG.CODE_SOURCE_LOCATION"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Classpath-loaded classes expose a non-null ProtectionDomain CodeSource with file protocol."
+
+[[case]]
+id = "API.LANG.FIND_LOADED_CLASS"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ClassLoader.findLoadedClass returns cached classes without triggering recursive loadClass calls."
+
+[[case]]
+id = "API.LANG.INHERITED_PRIVILEGED_ACTION"
+spec = ["lang"]
+java = ["11"]
+evidence = ["Test.java#main"]
+expect = "AccessController.doPrivileged invokes inherited and interface-default run() methods while skipping private/static shadows."
+
+[[case]]
+id = "API.LANG.COMPILER_CLASS"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Reflective lookup of java.lang.Compiler matches its removal in Java 25 and presence in earlier releases."
+
+[[case]]
+id = "API.LANG.PROCESS_HANDLE_LIFECYCLE"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ProcessHandle.current().parent() and Process.toHandle() lifecycle transitions match reference behavior."
+
+[[case]]
+id = "API.LANG.URL_CLASS_LOADER"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "URLClassLoader constructors, delegation, resource loading, getURLs, and close match reference semantics."
+
+[[case]]
+id = "API.LANG.UNSAFE_NATIVE_MEMORY"
+spec = ["lang"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Unsafe.allocateMemory maintains alignment across odd sizes, handles boundary reads/writes, throws OOM on huge sizes, and recovers cleanly."
+
+[[case]]
+id = "API.LANG.THREAD_INHERITED_RUN"
+spec = ["lang"]
+java = ["11", "25"]
+contended = true
+evidence = ["Test.java#main"]
+expect = "Thread.start() invokes the nearest inherited non-private run() method and skips bytecode-crafted private shadows."
+
+[[case]]
+id = "API.LANG.MAIN_THREAD_NAME"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "The primordial thread reports name 'main' across methods while child threads report their configured names."
+
+[[case]]
+id = "API.LANG.THREAD_MIXED_IO"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Monitor wait/notify coordination across a blocking file-I/O worker thread and a waiter thread completes deterministically."
+
+[[case]]
+id = "API.LANG.THREAD_SLEEP"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Thread.sleep millisecond, nanosecond, zero, negative-argument, and interruption semantics match reference behavior."
+
+[[case]]
+id = "API.LANG.THREAD_GROUP"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "ThreadGroup nesting, maxPriority, activeCount, enumerate, interrupt, daemon status, and destroy match reference behavior."
+
+[[case]]
+id = "API.LANG.THREAD_TIMING"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Multi-threaded timing and sleep bounds behave consistently under System.currentTimeMillis and System.nanoTime."
+
+[[case]]
+id = "API.LANG.THREAD_YIELD"
+spec = ["lang"]
+java = "$jdk25"
+contended = true
+evidence = ["Test.java#main"]
+expect = "Cooperative scheduling with Thread.yield across producer/consumer and priority threads completes cleanly."

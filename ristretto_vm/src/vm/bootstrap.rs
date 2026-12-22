@@ -320,6 +320,11 @@ impl VM {
                 Ok(None)
             };
         }
+        // In `Auto` mode, avoid re-reading and re-checksumming the CDS file from disk when this
+        // process has already seeded `IMAGE_CACHE` and the boot module graph from a CDS archive.
+        if mode == ShareMode::Auto && ristretto_classloader::Image::has_cds_loaded(&jimage_path) {
+            return Ok(None);
+        }
         match crate::cds::load_archive_file(archive_path, &jimage_path, java_version) {
             Ok(loaded) => {
                 let descriptors: Vec<_> = loaded

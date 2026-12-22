@@ -304,8 +304,38 @@ inherits = "release"
 codegen-units = 256
 debug-assertions = true
 lto = false
-opt-level = 2
+opt-level = 0
 panic = "unwind"
+
+[profile.release-tests.package."*"]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_classfile]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_classloader]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_compiler]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_gc]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_intrinsics]
+opt-level = 1
+
+[profile.release-tests.package.ristretto_jimage]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_jit]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_types]
+opt-level = 2
+
+[profile.release-tests.package.ristretto_vm]
+opt-level = 2
 
 [profile.dist]
 inherits = "release"

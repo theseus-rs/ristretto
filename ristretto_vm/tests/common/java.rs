@@ -1,10 +1,9 @@
-//! JDK resolution and fixture compilation shared with the compatibility harness.
+//! JDK resolution and fixture compilation shared by the conformance and resource-error harnesses.
 
 use super::process::{self, Output};
 use ristretto_classloader::runtime;
 use ristretto_vm::Error::InternalError;
 use ristretto_vm::Result;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -369,24 +368,4 @@ fn is_jdk8_home(home: &Path) -> bool {
                 .to_str()
                 .is_some_and(|s| s == "8" || s.starts_with("8."))
         })
-}
-
-pub fn runtime_properties(path: &Path) -> Result<HashMap<String, String>> {
-    let contents = std::fs::read_to_string(path)?;
-    let mut properties = HashMap::new();
-    for (line_number, line) in contents.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(InternalError(format!(
-                "invalid property at {}:{}",
-                path.display(),
-                line_number + 1
-            )));
-        };
-        properties.insert(key.trim().to_string(), value.trim().to_string());
-    }
-    Ok(properties)
 }

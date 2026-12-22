@@ -190,3 +190,109 @@ java = "$jdk11_plus"
 jvm_args = ["--add-opens=java.base/java.lang=ALL-UNNAMED"]
 evidence = ["Test.java#main"]
 expect = "Invoking Object.clone() on a java.lang.Class instance throws CloneNotSupportedException because Class does not implement Cloneable."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_ARRAYS"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Annotation array elements of primitive, String, Class, Enum, and nested annotation types return defensive copies and preserve equality."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_BASIC"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Annotations with default CLASS retention are not visible at runtime on classes, fields, or methods."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_COMPATIBILITY"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Parameter, constructor, generic, varargs, and inherited annotations match reference reflection API semantics."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_EDGE_CASES"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Unicode strings, extreme floating-point and integer values, deep nesting, and null-argument NPE checks behave identically to reference."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_EQUALITY"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Annotation proxy equals, hashCode, toString, annotationType, and Proxy inspection match JCK edge-case specifications."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_INHERITANCE"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "@Inherited annotations propagate across multi-level class hierarchies and do not propagate from interfaces or overridden methods."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_META"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Meta-annotations (@Documented, @Target, @Retention, @Inherited, and custom @Target(ANNOTATION_TYPE)) are reflected accurately."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_PARSING"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Bytecode annotation decoding preserves escaped strings, IEEE special doubles, primitive Class arrays, and Method.getDefaultValue."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_PROCESSING"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Reflective Method.invoke on annotation proxy elements across classes, fields, constructors, and methods matches reference output."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_REPEATABLE"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "@Repeatable annotations expose container vs single views consistently via getAnnotation and getAnnotationsByType."
+
+[[case]]
+id = "API.REFLECT.ANNOTATION_TARGET_TYPES"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "ElementType targets across type, field, method, parameter, constructor, and local variable declarations match runtime visibility rules."
+
+[[case]]
+id = "API.REFLECT.DISPATCH_SELECTION"
+spec = ["reflect"]
+java = ["11", "17", "25"]
+release = "8"
+evidence = ["Test.java#main"]
+expect = "Method.invoke and MethodHandle dispatch agree on private non-overrides, class-over-default precedence, and setAccessible(false)."
+
+[[case]]
+id = "API.REFLECT.ACCESS_CONTROL"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "getField vs getDeclaredField visibility, IllegalAccessException before setAccessible(true), and Modifier inspection match reference."
+
+[[case]]
+id = "API.REFLECT.SYNTHETIC_AND_BRIDGE"
+spec = ["reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Synthetic inner-class fields and generic bridge methods report accurate isSynthetic, isBridge, and generic return type metadata."
+
+[[case]]
+id = "API.REFLECT.TYPE_INITIALIZATION"
+spec = ["cls", "reflect"]
+java = "$jdk25"
+evidence = ["Test.java#main"]
+expect = "Reflective metadata queries (interfaces, field/method/ctor signatures, nest members, component type) do not trigger class initialization."

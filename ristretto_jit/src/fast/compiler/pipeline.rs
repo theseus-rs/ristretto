@@ -1516,14 +1516,21 @@ impl FastCompiler {
     /// Returns an error if the host ISA is unsupported or Cranelift flag setup fails.
     #[cfg(not(target_family = "wasm"))]
     pub fn new() -> Result<Self> {
-        let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
-        let flags = build_isa_flags(cfg!(target_arch = "x86_64"))?;
-        let target_isa = isa_builder.finish(flags)?;
-        if !matches!(target_isa.name(), "x64" | "aarch64" | "riscv64") {
-            return Err(UnsupportedTargetISA(
-                "fast JIT compilation is only supported on x64, aarch64, and riscv64",
-            ));
-        }
+        static HOST_TARGET_ISA: std::sync::OnceLock<Arc<dyn TargetIsa>> =
+            std::sync::OnceLock::new();
+        let target_isa = if let Some(isa) = HOST_TARGET_ISA.get() {
+            Arc::clone(isa)
+        } else {
+            let isa_builder = cranelift::native::builder().map_err(UnsupportedTargetISA)?;
+            let flags = build_isa_flags(cfg!(target_arch = "x86_64"))?;
+            let target_isa = isa_builder.finish(flags)?;
+            if !matches!(target_isa.name(), "x64" | "aarch64" | "riscv64") {
+                return Err(UnsupportedTargetISA(
+                    "fast JIT compilation is only supported on x64, aarch64, and riscv64",
+                ));
+            }
+            Arc::clone(HOST_TARGET_ISA.get_or_init(|| target_isa))
+        };
         Ok(Self {
             target_isa,
             arena_slot: Arc::new(Mutex::new(None)),
