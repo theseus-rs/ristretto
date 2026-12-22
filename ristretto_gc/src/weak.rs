@@ -269,6 +269,8 @@ impl FlatWeak {
 
     /// Returns true if this weak reference has been cleared, without resurrecting the referent
     /// during concurrent marking.
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC callbacks such as class-unloading hooks must read `target_header_raw()` instead;
     #[must_use]
     pub fn is_cleared(&self) -> bool {
         let gc = self.collector.upgrade();

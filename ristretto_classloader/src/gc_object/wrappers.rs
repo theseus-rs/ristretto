@@ -34,6 +34,8 @@ impl GcObjectWeak {
     }
 
     /// Returns true if this weak handle has been cleared (explicitly or by GC).
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC tracing hooks must read `target_header_raw()` instead;
     #[must_use]
     pub fn is_cleared(&self) -> bool {
         self.inner.is_cleared()
