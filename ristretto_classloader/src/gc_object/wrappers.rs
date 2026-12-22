@@ -149,6 +149,8 @@ impl ClassHeapValue {
     }
 
     /// Returns the raw [`ObjectHeader`] pointer if this entry holds a non-null, uncleared object.
+    ///
+    /// GC class-unloading hooks call this while the collector may already hold `reference_lock`, so the cleared check must stay lock-free;
     #[inline]
     #[must_use]
     pub fn raw_header(&self) -> *mut ObjectHeader {
@@ -156,7 +158,7 @@ impl ClassHeapValue {
             Self::Strong(Value::Object(Some(obj))) => obj.header_ptr(),
             Self::Strong(_) => std::ptr::null_mut(),
             Self::Unrooted { header, weak } => {
-                if weak.is_cleared() {
+                if weak.target_header_raw().is_null() {
                     std::ptr::null_mut()
                 } else {
                     header.0
@@ -167,13 +169,15 @@ impl ClassHeapValue {
 
     /// Returns the raw [`ObjectHeader`] pointer if this entry holds an unrooted, uncleared object,
     /// or null for strong/cleared entries.
+    ///
+    /// GC class-unloading hooks call this while the collector may already hold `reference_lock`, so the cleared check must stay lock-free;
     #[inline]
     #[must_use]
     pub fn unrooted_header_raw(&self) -> *mut ObjectHeader {
         match self {
             Self::Strong(_) => std::ptr::null_mut(),
             Self::Unrooted { header, weak } => {
-                if weak.is_cleared() {
+                if weak.target_header_raw().is_null() {
                     std::ptr::null_mut()
                 } else {
                     header.0
