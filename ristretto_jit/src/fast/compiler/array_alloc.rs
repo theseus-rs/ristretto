@@ -1,6 +1,6 @@
 //! Flat-heap array access and object/array allocation IR emitters.
 
-use super::dispatch::stack_live_refs;
+use super::dispatch::{const_i64_value, stack_live_refs};
 use super::{EmitCtx, i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64};
 use crate::Error::InternalError;
 use crate::Result;
@@ -46,7 +46,9 @@ pub(super) fn emit_arraylength(
     let refs = stack_live_refs(stack);
     emit.emit_null_check(builder, locals, &refs, arr, bci)?;
     emit.barrier_elision.record_non_null(arr);
-    let len = if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
+    let len = if let Some(clen) = emit.barrier_elision.known_const_array_length(arr) {
+        builder.ins().iconst(types::I32, i64::from(clen))
+    } else if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
         cached
     } else {
         let loaded = builder.ins().load(
@@ -73,13 +75,27 @@ pub(super) fn emit_array_load(
     let arr = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
     let rce_elided = emit.rce_elided_bcis.contains(&bci);
+    let idx_upper = const_i64_value(builder.func, index)
+        .and_then(|c| u32::try_from(c).ok())
+        .or_else(|| emit.barrier_elision.known_uint_upper_bound(index));
+    let bounds_proven = emit.barrier_elision.is_known_in_bounds(arr, index)
+        || emit
+            .barrier_elision
+            .known_const_array_length(arr)
+            .zip(idx_upper)
+            .is_some_and(|(len, max_idx)| max_idx < len);
     if rce_elided {
+        emit.barrier_elision.record_non_null(arr);
+    } else if bounds_proven {
+        emit.emit_null_check(builder, locals, &refs, arr, bci)?;
         emit.barrier_elision.record_non_null(arr);
     } else {
         emit.emit_null_check(builder, locals, &refs, arr, bci)?;
         emit.barrier_elision.record_non_null(arr);
 
-        let len = if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
+        let len = if let Some(clen) = emit.barrier_elision.known_const_array_length(arr) {
+            builder.ins().iconst(types::I32, i64::from(clen))
+        } else if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
             cached
         } else {
             let loaded = builder.ins().load(
@@ -106,6 +122,15 @@ pub(super) fn emit_array_load(
                 &[BlockArg::Value(null_exc)],
             );
             builder.seal_block(ok_block);
+        } else if let Some(shared) = emit.shared_aioobe_block(builder, bci) {
+            builder.ins().brif(
+                in_bounds,
+                ok_block,
+                &[],
+                shared,
+                &[BlockArg::Value(index), BlockArg::Value(len)],
+            );
+            builder.seal_block(ok_block);
         } else {
             let oob_block = builder.create_block();
             builder.set_cold_block(oob_block);
@@ -117,7 +142,9 @@ pub(super) fn emit_array_load(
             let leaf_prev = emit
                 .shadow
                 .spill_and_link(builder, locals, &refs, &[arr], bci)?;
-            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            let bci_v = builder
+                .ins()
+                .iconst(types::I32, if emit.abi.is_wasm32 { 0 } else { bci as i64 });
             builder.ins().call(
                 emit.helpers.throw_aioobe,
                 &[emit.ctx_ptr, bci_v, index, len],
@@ -127,6 +154,7 @@ pub(super) fn emit_array_load(
         }
         builder.switch_to_block(ok_block);
     }
+    emit.barrier_elision.record_in_bounds(arr, index);
     let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, index);
     let shift = kind.shift_for(emit.abi);
     let byte_off = if shift == 0 {
@@ -183,6 +211,14 @@ pub(super) fn emit_array_load(
             let v = builder
                 .ins()
                 .load(emit.ptr_type, MemFlagsData::trusted(), elem_addr, hdr_off);
+            if emit.barrier_elision.is_cha_epoch_verified() {
+                emit.barrier_elision.record_cha_verified(v);
+            }
+            if let Some(arr_tid) = emit.barrier_elision.known_type_id(arr)
+                && let Some(elem_tid) = emit.inliner.resolve_final_array_component_type_id(arr_tid)
+            {
+                emit.barrier_elision.record_type_id(v, elem_tid);
+            }
             stack.push_object(builder, v)
         }
     }
@@ -213,13 +249,27 @@ pub(super) fn emit_prim_array_store(
     let arr = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
     let rce_elided = emit.rce_elided_bcis.contains(&bci);
+    let idx_upper = const_i64_value(builder.func, index)
+        .and_then(|c| u32::try_from(c).ok())
+        .or_else(|| emit.barrier_elision.known_uint_upper_bound(index));
+    let bounds_proven = emit.barrier_elision.is_known_in_bounds(arr, index)
+        || emit
+            .barrier_elision
+            .known_const_array_length(arr)
+            .zip(idx_upper)
+            .is_some_and(|(len, max_idx)| max_idx < len);
     if rce_elided {
+        emit.barrier_elision.record_non_null(arr);
+    } else if bounds_proven {
+        emit.emit_null_check(builder, locals, &refs, arr, bci)?;
         emit.barrier_elision.record_non_null(arr);
     } else {
         emit.emit_null_check(builder, locals, &refs, arr, bci)?;
         emit.barrier_elision.record_non_null(arr);
 
-        let len = if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
+        let len = if let Some(clen) = emit.barrier_elision.known_const_array_length(arr) {
+            builder.ins().iconst(types::I32, i64::from(clen))
+        } else if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
             cached
         } else {
             let loaded = builder.ins().load(
@@ -246,6 +296,15 @@ pub(super) fn emit_prim_array_store(
                 &[BlockArg::Value(null_exc)],
             );
             builder.seal_block(ok_block);
+        } else if let Some(shared) = emit.shared_aioobe_block(builder, bci) {
+            builder.ins().brif(
+                in_bounds,
+                ok_block,
+                &[],
+                shared,
+                &[BlockArg::Value(index), BlockArg::Value(len)],
+            );
+            builder.seal_block(ok_block);
         } else {
             let oob_block = builder.create_block();
             builder.set_cold_block(oob_block);
@@ -257,7 +316,9 @@ pub(super) fn emit_prim_array_store(
             let leaf_prev = emit
                 .shadow
                 .spill_and_link(builder, locals, &refs, &[arr], bci)?;
-            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            let bci_v = builder
+                .ins()
+                .iconst(types::I32, if emit.abi.is_wasm32 { 0 } else { bci as i64 });
             builder.ins().call(
                 emit.helpers.throw_aioobe,
                 &[emit.ctx_ptr, bci_v, index, len],
@@ -267,6 +328,7 @@ pub(super) fn emit_prim_array_store(
         }
         builder.switch_to_block(ok_block);
     }
+    emit.barrier_elision.record_in_bounds(arr, index);
     let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, index);
     let shift = kind.shift_for(emit.abi);
     let byte_off = if shift == 0 {
@@ -334,58 +396,132 @@ pub(super) fn emit_aastore(
     let index = stack.pop_int(builder)?;
     let arr = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
-    emit.emit_null_check(builder, locals, &refs, arr, bci)?;
-    emit.barrier_elision.record_non_null(arr);
-
-    let len = if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
-        cached
+    let rce_elided = emit.rce_elided_bcis.contains(&bci);
+    let idx_upper = const_i64_value(builder.func, index)
+        .and_then(|c| u32::try_from(c).ok())
+        .or_else(|| emit.barrier_elision.known_uint_upper_bound(index));
+    let bounds_proven = emit.barrier_elision.is_known_in_bounds(arr, index)
+        || emit
+            .barrier_elision
+            .known_const_array_length(arr)
+            .zip(idx_upper)
+            .is_some_and(|(len, max_idx)| max_idx < len);
+    if rce_elided {
+        emit.barrier_elision.record_non_null(arr);
+    } else if bounds_proven {
+        emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+        emit.barrier_elision.record_non_null(arr);
     } else {
-        let loaded = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted().with_readonly(true),
+        emit.emit_null_check(builder, locals, &refs, arr, bci)?;
+        emit.barrier_elision.record_non_null(arr);
+
+        let len = if let Some(clen) = emit.barrier_elision.known_const_array_length(arr) {
+            builder.ins().iconst(types::I32, i64::from(clen))
+        } else if let Some(cached) = emit.barrier_elision.known_array_length(arr) {
+            cached
+        } else {
+            let loaded = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_readonly(true),
+                arr,
+                emit.heap.aux_offset as i32,
+            );
+            emit.barrier_elision.record_array_length(arr, loaded);
+            loaded
+        };
+        let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        let bounds_ok = builder.create_block();
+        if emit.in_cold_bytecode {
+            builder.set_cold_block(bounds_ok);
+        }
+        if let Some(handler_blk) = emit.direct_aioobe_handler(bci) {
+            let null_exc = builder.ins().iconst(emit.ptr_type, 0);
+            builder.ins().brif(
+                in_bounds,
+                bounds_ok,
+                &[],
+                handler_blk,
+                &[BlockArg::Value(null_exc)],
+            );
+            builder.seal_block(bounds_ok);
+        } else if let Some(shared) = emit.shared_aioobe_block(builder, bci) {
+            builder.ins().brif(
+                in_bounds,
+                bounds_ok,
+                &[],
+                shared,
+                &[BlockArg::Value(index), BlockArg::Value(len)],
+            );
+            builder.seal_block(bounds_ok);
+        } else {
+            let oob_block = builder.create_block();
+            builder.set_cold_block(oob_block);
+            builder
+                .ins()
+                .brif(in_bounds, bounds_ok, &[], oob_block, &[]);
+            builder.seal_block(bounds_ok);
+            builder.seal_block(oob_block);
+
+            builder.switch_to_block(oob_block);
+            let leaf_prev = emit
+                .shadow
+                .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
+            let bci_v = builder
+                .ins()
+                .iconst(types::I32, if emit.abi.is_wasm32 { 0 } else { bci as i64 });
+            builder.ins().call(
+                emit.helpers.throw_aioobe,
+                &[emit.ctx_ptr, bci_v, index, len],
+            );
+            emit.shadow.unlink_if_leaf(builder, leaf_prev);
+            emit.jump_to_throw(builder, bci);
+        }
+        builder.switch_to_block(bounds_ok);
+    }
+    emit.barrier_elision.record_in_bounds(arr, index);
+    let known_null_val = emit.barrier_elision.is_known_null(val);
+    let arr_known_tid = emit.barrier_elision.known_type_id(arr);
+    let val_known_tid = emit.barrier_elision.known_type_id(val);
+    let compile_time_safe = known_null_val
+        || arr_known_tid.is_some_and(|atid| {
+            emit.inliner.is_object_array_type_id(atid)
+                || val_known_tid
+                    .is_some_and(|vtid| emit.inliner.is_array_store_compatible(atid, vtid))
+        });
+    if compile_time_safe {
+        let const_slot_offset = const_i64_value(builder.func, index)
+            .and_then(|c| u32::try_from(c).ok())
+            .and_then(|idx| {
+                idx.checked_shl(emit.abi.ref_shift)?
+                    .checked_add(emit.heap.header_size)
+            });
+        let slot_addr = if let Some(off) = const_slot_offset {
+            builder.ins().iadd_imm_s(arr, i64::from(off))
+        } else {
+            let idx_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, index);
+            let byte_off = builder
+                .ins()
+                .ishl_imm_s(idx_ptr, i64::from(emit.abi.ref_shift));
+            let base = builder
+                .ins()
+                .iadd_imm_s(arr, i64::from(emit.heap.header_size));
+            builder.ins().iadd(base, byte_off)
+        };
+        emit.emit_ref_store_with_barrier(
+            builder,
+            locals,
+            &refs,
+            &[arr, val],
             arr,
-            emit.heap.aux_offset as i32,
+            slot_addr,
+            const_slot_offset,
+            val,
+            bci,
+            false,
+            false,
         );
-        emit.barrier_elision.record_array_length(arr, loaded);
-        loaded
-    };
-    let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, len);
-    let bounds_ok = builder.create_block();
-    if emit.in_cold_bytecode {
-        builder.set_cold_block(bounds_ok);
+        return Ok(());
     }
-    if let Some(handler_blk) = emit.direct_aioobe_handler(bci) {
-        let null_exc = builder.ins().iconst(emit.ptr_type, 0);
-        builder.ins().brif(
-            in_bounds,
-            bounds_ok,
-            &[],
-            handler_blk,
-            &[BlockArg::Value(null_exc)],
-        );
-        builder.seal_block(bounds_ok);
-    } else {
-        let oob_block = builder.create_block();
-        builder.set_cold_block(oob_block);
-        builder
-            .ins()
-            .brif(in_bounds, bounds_ok, &[], oob_block, &[]);
-        builder.seal_block(bounds_ok);
-        builder.seal_block(oob_block);
-
-        builder.switch_to_block(oob_block);
-        let leaf_prev = emit
-            .shadow
-            .spill_and_link(builder, locals, &refs, &[arr, val], bci)?;
-        let bci_v = builder.ins().iconst(types::I32, bci as i64);
-        builder.ins().call(
-            emit.helpers.throw_aioobe,
-            &[emit.ctx_ptr, bci_v, index, len],
-        );
-        emit.shadow.unlink_if_leaf(builder, leaf_prev);
-        emit.jump_to_throw(builder, bci);
-    }
-    builder.switch_to_block(bounds_ok);
     let ic_ptr = emit.next_aastore_ic(builder)?;
     if emit.in_throw_only_bytecode {
         let leaf_prev = emit
@@ -479,7 +615,7 @@ pub(super) fn emit_aastore(
         bci,
         false,
         false,
-    )?;
+    );
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
@@ -532,6 +668,8 @@ pub(super) fn emit_new(
         // on this allocation are intercepted via `ea_plan`, and its reference fields are rooted
         // directly in `ShadowState::virtual_ref_vars`).
         let dummy = builder.ins().iconst(emit.ptr_type, 0);
+        emit.barrier_elision
+            .clear_vobj_facts_for(emit.ea_plan.canonical_alloc((emit.scope_id, bci)));
         emit.barrier_elision.record_non_null(dummy);
         return stack.push_object(builder, dummy);
     }
@@ -718,6 +856,7 @@ pub(super) fn emit_newarray(
     atype: &ArrayType,
 ) -> Result<()> {
     let count = stack.pop_int(builder)?;
+    let const_len = const_i64_value(builder.func, count).and_then(|c| u32::try_from(c).ok());
     let refs = stack_live_refs(stack);
     let (type_id_const, shift) = match atype {
         ArrayType::Boolean => (emit.heap.type_id_boolean_array, 0i64),
@@ -746,6 +885,9 @@ pub(super) fn emit_newarray(
         emit.barrier_elision.on_safepoint_or_call();
         emit.barrier_elision.record_non_null(obj);
         emit.barrier_elision.record_array_length(obj, count);
+        if let Some(clen) = const_len {
+            emit.barrier_elision.record_const_array_length(obj, clen);
+        }
         emit.barrier_elision.record_type_id(obj, type_id_const);
         return stack.push_object(builder, obj);
     }
@@ -805,6 +947,9 @@ pub(super) fn emit_newarray(
     emit.barrier_elision.on_safepoint_or_call();
     emit.barrier_elision.record_non_null(result);
     emit.barrier_elision.record_array_length(result, count);
+    if let Some(clen) = const_len {
+        emit.barrier_elision.record_const_array_length(result, clen);
+    }
     emit.barrier_elision.record_type_id(result, type_id_const);
     stack.push_object(builder, result)
 }
@@ -818,7 +963,20 @@ pub(super) fn emit_anewarray(
     cp_idx: u16,
 ) -> Result<()> {
     let count = stack.pop_int(builder)?;
+    let const_len = const_i64_value(builder.func, count).and_then(|c| u32::try_from(c).ok());
     let refs = stack_live_refs(stack);
+    let resolved_arr = emit
+        .inliner
+        .resolve_anewarray_type_id(emit.declaring_class_ptr, cp_idx);
+    let resolved_tid = resolved_arr.as_ref().and_then(|(tid, owner)| {
+        if *tid == 0 {
+            return None;
+        }
+        if let Some(o) = owner {
+            emit.ic_table.retain_owner(std::sync::Arc::clone(o));
+        }
+        Some(*tid)
+    });
     let ic_ptr = emit.next_alloc_ic(builder)?;
     if emit.in_throw_only_bytecode {
         let leaf_prev = emit
@@ -845,50 +1003,120 @@ pub(super) fn emit_anewarray(
         emit.barrier_elision.on_safepoint_or_call();
         emit.barrier_elision.record_non_null(obj);
         emit.barrier_elision.record_array_length(obj, count);
+        if let Some(clen) = const_len {
+            emit.barrier_elision.record_const_array_length(obj, clen);
+        }
+        if let Some(tid) = resolved_tid {
+            emit.barrier_elision.record_type_id(obj, tid);
+        }
         return stack.push_object(builder, obj);
     }
     let max_inline_elems =
         (emit.heap.max_immix_object_size - emit.heap.header_size) >> emit.abi.ref_shift;
+    // Only specialize constant-size straight-line scalar zeroing for small arrays (`<= 64B`
+    // payload); larger constant-length arrays share the compact dynamic loop path.
+    let const_total_size = const_len.and_then(|clen| {
+        if clen > max_inline_elems {
+            return None;
+        }
+        let payload = (clen as usize) << emit.abi.ref_shift;
+        let sz = (payload + emit.heap.header_size as usize + 15) & !15;
+        (sz <= emit.heap.header_size as usize + 64).then_some(sz)
+    });
 
-    let state = builder
-        .ins()
-        .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
-    let ready = builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, state, i64::from(AllocIc::READY));
-    let size_ok = builder.ins().icmp_imm_s(
-        IntCC::UnsignedLessThanOrEqual,
-        count,
-        i64::from(max_inline_elems),
-    );
-    let fast_ok = builder.ins().band(ready, size_ok);
-    let fast_block = builder.create_block();
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
     builder.set_cold_block(slow_block);
     builder.append_block_param(done_block, emit.ptr_type);
-    builder
-        .ins()
-        .brif(fast_ok, fast_block, &[], slow_block, &[]);
+    if let Some(arr_tid) = resolved_tid {
+        if let Some(const_sz) = const_total_size {
+            let total_size = builder.ins().iconst(emit.ptr_type, const_sz as i64);
+            let tid = builder.ins().iconst(types::I32, i64::from(arr_tid));
+            emit.emit_inline_tlab_alloc(
+                builder,
+                total_size,
+                Some(const_sz),
+                tid,
+                count,
+                slow_block,
+                done_block,
+            );
+        } else {
+            let size_ok = builder.ins().icmp_imm_s(
+                IntCC::UnsignedLessThanOrEqual,
+                count,
+                i64::from(max_inline_elems),
+            );
+            let fast_block = builder.create_block();
+            builder
+                .ins()
+                .brif(size_ok, fast_block, &[], slow_block, &[]);
 
-    builder.switch_to_block(fast_block);
-    let cnt_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, count);
-    let payload_bytes = builder
-        .ins()
-        .ishl_imm_s(cnt_ptr, i64::from(emit.abi.ref_shift));
-    let unaligned = builder
-        .ins()
-        .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
-    let total_size = builder.ins().band_imm_s(unaligned, !15i64);
-    let tid = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        ic_ptr,
-        AllocIc::TYPE_ID_OFFSET,
-    );
-    emit.emit_inline_tlab_alloc(
-        builder, total_size, None, tid, count, slow_block, done_block,
-    );
+            builder.switch_to_block(fast_block);
+            let cnt_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, count);
+            let payload_bytes = builder
+                .ins()
+                .ishl_imm_s(cnt_ptr, i64::from(emit.abi.ref_shift));
+            let unaligned = builder
+                .ins()
+                .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
+            let total_size = builder.ins().band_imm_s(unaligned, !15i64);
+            let tid = builder.ins().iconst(types::I32, i64::from(arr_tid));
+            emit.emit_inline_tlab_alloc(
+                builder, total_size, None, tid, count, slow_block, done_block,
+            );
+        }
+    } else {
+        let state = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+        let ready = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, state, i64::from(AllocIc::READY));
+        let fast_ok = if const_total_size.is_some() {
+            ready
+        } else {
+            let size_ok = builder.ins().icmp_imm_s(
+                IntCC::UnsignedLessThanOrEqual,
+                count,
+                i64::from(max_inline_elems),
+            );
+            builder.ins().band(ready, size_ok)
+        };
+        let fast_block = builder.create_block();
+        builder
+            .ins()
+            .brif(fast_ok, fast_block, &[], slow_block, &[]);
+
+        builder.switch_to_block(fast_block);
+        let total_size = if let Some(const_sz) = const_total_size {
+            builder.ins().iconst(emit.ptr_type, const_sz as i64)
+        } else {
+            let cnt_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, count);
+            let payload_bytes = builder
+                .ins()
+                .ishl_imm_s(cnt_ptr, i64::from(emit.abi.ref_shift));
+            let unaligned = builder
+                .ins()
+                .iadd_imm_s(payload_bytes, i64::from(emit.heap.header_size) + 15);
+            builder.ins().band_imm_s(unaligned, !15i64)
+        };
+        let tid = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            ic_ptr,
+            AllocIc::TYPE_ID_OFFSET,
+        );
+        emit.emit_inline_tlab_alloc(
+            builder,
+            total_size,
+            const_total_size,
+            tid,
+            count,
+            slow_block,
+            done_block,
+        );
+    }
 
     builder.switch_to_block(slow_block);
     let leaf_prev = emit
@@ -918,8 +1146,17 @@ pub(super) fn emit_anewarray(
     builder.switch_to_block(done_block);
     let result = builder.block_params(done_block)[0];
     emit.barrier_elision.on_safepoint_or_call();
+    if const_total_size.is_some() {
+        emit.barrier_elision.record_fresh_young(result);
+    }
     emit.barrier_elision.record_non_null(result);
     emit.barrier_elision.record_array_length(result, count);
+    if let Some(clen) = const_len {
+        emit.barrier_elision.record_const_array_length(result, clen);
+    }
+    if let Some(tid) = resolved_tid {
+        emit.barrier_elision.record_type_id(result, tid);
+    }
     stack.push_object(builder, result)
 }
 

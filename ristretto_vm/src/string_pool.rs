@@ -32,9 +32,17 @@ impl StringPool {
     }
 
     /// Looks up a live interned string without holding `self.strings` across `GcObjectWeak::upgrade`.
-    fn lookup_live(&self, key: &JavaStr) -> Option<Value> {
+    pub(crate) fn lookup_live_object(
+        &self,
+        key: &JavaStr,
+    ) -> Option<ristretto_classloader::GcObject> {
         let weak = self.strings.read().get(key).cloned()?;
-        weak.upgrade().map(|obj| Value::Object(Some(obj)))
+        weak.upgrade()
+    }
+
+    fn lookup_live(&self, key: &JavaStr) -> Option<Value> {
+        self.lookup_live_object(key)
+            .map(|obj| Value::Object(Some(obj)))
     }
 
     /// Publishes a newly allocated string object into the pool, returning any concurrently

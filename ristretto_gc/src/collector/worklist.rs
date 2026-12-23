@@ -110,6 +110,8 @@ pub(crate) enum ChunkWork {
         block: *mut BlockHeader,
         word_idx: u8,
     },
+    /// One 512-slot [`GlobalRoots`](crate::handles::GlobalRoots) chunk scanned incrementally in Marking.
+    GlobalRootChunk { shard_idx: u8, chunk_idx: u16 },
 }
 
 // SAFETY: heap pointers live across the mark phase and are synchronized via atomic mark bitmaps.

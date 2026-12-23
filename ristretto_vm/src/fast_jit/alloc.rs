@@ -14,10 +14,60 @@ use ristretto_jit::fast::{AllocIc, FastIcTable, FastJitContext};
 use ristretto_types::array::validate_multianewarray_dimensions;
 use std::sync::atomic::Ordering;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "FFI slow path handles IC resolution, initialization, TLAB refill, and LOS allocation inline"
-)]
+/// Performs a synchronous TLAB refill or LOS allocation via raw `ctx` so no `&mut FastJitContext`
+/// or `&mut FastVmContext` is held across `jit_alloc_flat_slow` (which may invoke safepoint hooks).
+///
+/// # Safety
+/// `ctx` must point to the live `FastJitContext` pinned on `execute_fast`'s stack, with no active
+/// `&mut FastJitContext` or `&mut FastVmContext` references live in the caller.
+pub(super) unsafe fn alloc_flat_slow_raw(
+    ctx: *mut FastJitContext,
+    size: usize,
+    type_id: u32,
+    aux: u32,
+    extra: u64,
+) -> ristretto_gc::Result<HeapRef> {
+    let (gc_ctx, cursor, span_start, local_alloc_objects, shadow_frame_top, thin_lock_root) = {
+        // SAFETY: caller guarantees `ctx` is live and unaliased.
+        let jit_ctx = unsafe { &*ctx };
+        // SAFETY: `vm_ctx` outlives `jit_ctx`.
+        let vm_ctx = unsafe { &*jit_ctx.vm_ctx.cast::<super::FastVmContext<'_>>() };
+        let roots = root_thin_lock(jit_ctx, vm_ctx.gc);
+        (
+            vm_ctx.gc_ctx,
+            jit_ctx.tlab_cursor,
+            jit_ctx.tlab_span_start,
+            jit_ctx.local_alloc_objects,
+            jit_ctx.shadow_frame_top.cast(),
+            roots,
+        )
+    };
+    let res = gc_ctx.jit_alloc_flat_slow(
+        cursor,
+        span_start,
+        local_alloc_objects,
+        shadow_frame_top,
+        size,
+        type_id,
+        aux,
+        extra,
+    );
+    drop(thin_lock_root);
+    match res {
+        Ok((href, cur, lim, mw)) => {
+            // SAFETY: `jit_alloc_flat_slow` has returned; safe to write updated TLAB fields.
+            let jit_ctx = unsafe { &mut *ctx };
+            jit_ctx.tlab_cursor = cur;
+            jit_ctx.tlab_limit = lim;
+            jit_ctx.tlab_span_start = cur;
+            jit_ctx.alloc_mark_word = mw;
+            jit_ctx.local_alloc_objects = 0;
+            Ok(href)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) extern "C" fn jit_fast_alloc_object_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -30,42 +80,29 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
         ctx,
         "jit_fast_alloc_object_slow",
         std::panic::AssertUnwindSafe(|| {
-            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
-            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: `ic_ptr` points to a pinned `AllocIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             let state = ic.state.load(Ordering::Acquire);
 
             // Fast synchronous TLAB refill when IC is already resolved!
             if state == AllocIc::READY {
-                let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
                 let type_id = ic.type_id.load(Ordering::Relaxed);
                 let size = ic.alloc_size.load(Ordering::Relaxed) as usize;
                 let extra = u64::from(ic.extra_flags.load(Ordering::Relaxed));
-                match vm_ctx.gc_ctx.jit_alloc_flat_slow(
-                    jit_ctx.tlab_cursor,
-                    jit_ctx.tlab_span_start,
-                    jit_ctx.local_alloc_objects,
-                    jit_ctx.shadow_frame_top.cast(),
-                    size,
-                    type_id,
-                    0,
-                    extra,
-                ) {
-                    Ok((href, cur, lim, mw)) => {
-                        jit_ctx.tlab_cursor = cur;
-                        jit_ctx.tlab_limit = lim;
-                        jit_ctx.tlab_span_start = cur;
-                        jit_ctx.alloc_mark_word = mw;
-                        jit_ctx.local_alloc_objects = 0;
-                        return href.0 as usize as i64;
-                    }
+                // SAFETY: `ctx` is live and no `&mut FastJitContext`/`&mut FastVmContext` is active.
+                return match unsafe { alloc_flat_slow_raw(ctx, size, type_id, 0, extra) } {
+                    Ok(href) => href.0 as usize as i64,
                     Err(err) => {
+                        // SAFETY: `alloc_flat_slow_raw` has returned.
+                        let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
                         record_error(jit_ctx, vm_ctx, bci, err.into());
-                        return 0;
+                        0
                     }
-                }
+                };
             }
+
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
 
             // First-time resolution & initialization (or `Reference` subclass / large instance).
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
@@ -128,25 +165,14 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
                 ic.state.store(next_state, Ordering::Release);
             }
 
-            match vm_ctx.gc_ctx.jit_alloc_flat_slow(
-                jit_ctx.tlab_cursor,
-                jit_ctx.tlab_span_start,
-                jit_ctx.local_alloc_objects,
-                jit_ctx.shadow_frame_top.cast(),
-                size,
-                type_id,
-                0,
-                extra,
-            ) {
-                Ok((href, cur, lim, mw)) => {
-                    jit_ctx.tlab_cursor = cur;
-                    jit_ctx.tlab_limit = lim;
-                    jit_ctx.tlab_span_start = cur;
-                    jit_ctx.alloc_mark_word = mw;
-                    jit_ctx.local_alloc_objects = 0;
-                    href.0 as usize as i64
-                }
+            // Drop `&mut FastJitContext`/`&mut FastVmContext` before calling `alloc_flat_slow_raw`.
+            let _ = (jit_ctx, vm_ctx);
+            // SAFETY: `ctx` is live and no `&mut FastJitContext`/`&mut FastVmContext` is active.
+            match unsafe { alloc_flat_slow_raw(ctx, size, type_id, 0, extra) } {
+                Ok(href) => href.0 as usize as i64,
                 Err(err) => {
+                    // SAFETY: `alloc_flat_slow_raw` has returned.
+                    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
                     record_error(jit_ctx, vm_ctx, bci, err.into());
                     0
                 }
@@ -219,26 +245,14 @@ pub(super) extern "C" fn jit_fast_newarray_slow(
                     }
                 };
             }
-            let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
-            match vm_ctx.gc_ctx.jit_alloc_flat_slow(
-                jit_ctx.tlab_cursor,
-                jit_ctx.tlab_span_start,
-                jit_ctx.local_alloc_objects,
-                jit_ctx.shadow_frame_top.cast(),
-                total_size,
-                type_id,
-                aux,
-                0,
-            ) {
-                Ok((href, cur, lim, mw)) => {
-                    jit_ctx.tlab_cursor = cur;
-                    jit_ctx.tlab_limit = lim;
-                    jit_ctx.tlab_span_start = cur;
-                    jit_ctx.alloc_mark_word = mw;
-                    jit_ctx.local_alloc_objects = 0;
-                    href.0 as usize as i64
-                }
+            // Drop `&mut FastJitContext`/`&mut FastVmContext` before calling `alloc_flat_slow_raw`.
+            let _ = (jit_ctx, vm_ctx);
+            // SAFETY: `ctx` is live and no `&mut FastJitContext`/`&mut FastVmContext` is active.
+            match unsafe { alloc_flat_slow_raw(ctx, total_size, type_id, aux, 0) } {
+                Ok(href) => href.0 as usize as i64,
                 Err(err) => {
+                    // SAFETY: `alloc_flat_slow_raw` has returned.
+                    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
                     record_error(jit_ctx, vm_ctx, bci, err.into());
                     0
                 }
@@ -359,26 +373,14 @@ pub(super) extern "C" fn jit_fast_anewarray_slow(
                     }
                 };
             }
-            let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
-            match vm_ctx.gc_ctx.jit_alloc_flat_slow(
-                jit_ctx.tlab_cursor,
-                jit_ctx.tlab_span_start,
-                jit_ctx.local_alloc_objects,
-                jit_ctx.shadow_frame_top.cast(),
-                total_size,
-                type_id,
-                aux,
-                0,
-            ) {
-                Ok((href, cur, lim, mw)) => {
-                    jit_ctx.tlab_cursor = cur;
-                    jit_ctx.tlab_limit = lim;
-                    jit_ctx.tlab_span_start = cur;
-                    jit_ctx.alloc_mark_word = mw;
-                    jit_ctx.local_alloc_objects = 0;
-                    href.0 as usize as i64
-                }
+            // Drop `&mut FastJitContext`/`&mut FastVmContext` before calling `alloc_flat_slow_raw`.
+            let _ = (jit_ctx, vm_ctx);
+            // SAFETY: `ctx` is live and no `&mut FastJitContext`/`&mut FastVmContext` is active.
+            match unsafe { alloc_flat_slow_raw(ctx, total_size, type_id, aux, 0) } {
+                Ok(href) => href.0 as usize as i64,
                 Err(err) => {
+                    // SAFETY: `alloc_flat_slow_raw` has returned.
+                    let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
                     record_error(jit_ctx, vm_ctx, bci, err.into());
                     0
                 }

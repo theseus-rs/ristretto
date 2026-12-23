@@ -732,16 +732,21 @@ impl Frame {
             // Cooperative hosts drive queued collection work at the unlocked
             // instruction boundary before handing the task back to the executor.
             #[cfg(target_family = "wasm")]
-            if let Ok(vm) = self.thread()?.vm() {
-                vm.garbage_collector().step();
+            if let Ok(thread) = self.thread() {
+                crate::fast_jit::wasm_rt::note_thread_active(thread.id());
+                if let Ok(vm) = thread.vm() {
+                    crate::fast_jit::wasm_rt::step_gc_coop_slice(vm.garbage_collector());
+                }
             }
             #[cfg(target_family = "wasm")]
-            if !crate::fast_jit::wasm_rt::is_coop_yield_suppressed() {
+            if crate::fast_jit::wasm_rt::should_yield_on_interpreter_batch() {
                 tokio::task::yield_now().await;
             }
             #[cfg(not(target_family = "wasm"))]
             tokio::task::yield_now().await;
             let thread = self.thread()?;
+            #[cfg(target_family = "wasm")]
+            crate::fast_jit::wasm_rt::note_thread_active(thread.id());
             self.execute_sync_instructions::<false, false>(
                 &mut thread.instruction_budget(),
                 state,
@@ -1016,8 +1021,11 @@ impl Frame {
             Instruction::Newarray(array_type) => {
                 newarray(self, stack, array_type).await?;
                 #[cfg(target_family = "wasm")]
-                if !ristretto_gc::cell::has_guards() {
-                    self.thread()?.vm()?.garbage_collector().step();
+                if !ristretto_gc::cell::has_guards()
+                    && let Ok(thread) = self.thread()
+                    && let Ok(vm) = thread.vm()
+                {
+                    crate::fast_jit::wasm_rt::step_gc_coop_slice(vm.garbage_collector());
                 }
                 Ok(ExecutionResult::Continue)
             }

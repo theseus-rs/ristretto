@@ -61,6 +61,11 @@ pub const CARDS_PER_BLOCK: usize = BLOCK_SIZE / CARD_SIZE;
 pub const CARD_DIRTY: u8 = 0;
 /// Card table byte value for a clean card.
 pub const CARD_CLEAN: u8 = 1;
+/// Card already scanned during `Marking` that still references a young object.
+///
+/// Retained for the next Young GC's `RootScan` while skipped by the current cycle's `Remark`
+/// unless a mutator subsequently dirties it back to [`CARD_DIRTY`].
+pub const CARD_RETAINED: u8 = 2;
 
 /// Size of one Green Tea marking page (8 KiB, 8 pages per 64 KiB Immix block).
 ///
@@ -258,6 +263,9 @@ impl SlabState {
 
     fn reclaim_blocks(&mut self, freed: &[*mut BlockHeader], decommit_excess: bool) {
         const MAX_CACHED_FREE_SLABS: usize = 64;
+        // Wasm linear memory never shrinks back to the host OS, so deallocating idle slab blocks
+        // back to `dlmalloc` only forces redundant `alloc_zeroed(64 KiB)` page zeroing on reuse.
+        let should_decommit = decommit_excess && !cfg!(target_family = "wasm");
         let layout = Layout::from_size_align(BLOCK_SIZE, BLOCK_SIZE).ok();
         let mut to_dealloc = Vec::new();
         for &blk in freed {
@@ -267,7 +275,7 @@ impl SlabState {
             }
             if let Some(nn) = NonNull::new(blk) {
                 self.active_blocks.remove(&(blk as usize));
-                if decommit_excess && self.free_blocks.len() >= MAX_CACHED_FREE_SLABS {
+                if should_decommit && self.free_blocks.len() >= MAX_CACHED_FREE_SLABS {
                     to_dealloc.push(nn);
                 } else {
                     self.free_blocks.push(nn);
@@ -277,10 +285,11 @@ impl SlabState {
         if !to_dealloc.is_empty()
             && let Some(layout) = layout
         {
+            let remove_addrs: std::collections::HashSet<usize> =
+                to_dealloc.iter().map(|nn| nn.as_ptr() as usize).collect();
+            self.all_blocks
+                .retain(|b| !remove_addrs.contains(&(b.as_ptr() as usize)));
             for nn in to_dealloc {
-                if let Some(pos) = self.all_blocks.iter().position(|&b| b == nn) {
-                    self.all_blocks.swap_remove(pos);
-                }
                 // SAFETY: `nn` is empty, removed from `active_blocks` and `all_blocks`, and
                 // was allocated with `layout`.
                 unsafe {

@@ -1,4 +1,7 @@
-use super::{Arena, BLOCK_MASK, BlockHeader, CARD_CLEAN, CARD_DIRTY, CARD_SHIFT, CARDS_PER_BLOCK};
+use super::{
+    Arena, BLOCK_MASK, BlockHeader, CARD_CLEAN, CARD_DIRTY, CARD_RETAINED, CARD_SHIFT,
+    CARDS_PER_BLOCK,
+};
 use crate::header::ObjectHeader;
 use std::sync::atomic::Ordering;
 
@@ -182,7 +185,7 @@ impl Arena {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for entry in guard.iter() {
             if entry.header == header_ptr {
-                entry.dirty_card.store(true, Ordering::SeqCst);
+                entry.dirty_card.store(CARD_DIRTY, Ordering::SeqCst);
                 hdr.mark_word
                     .fetch_or(crate::header::EXTERNAL_LOS_DIRTY_BIT, Ordering::Release);
                 return;
@@ -190,8 +193,27 @@ impl Arena {
         }
     }
 
-    /// Marks a single card index (`0..CARDS_PER_BLOCK`) dirty inside `block`, or any card index
-    /// within a contiguous multi-block Arena LOS span starting at head block `block`.
+    pub(crate) fn mark_external_los_card_retained(&self, header_ptr: *mut ObjectHeader) {
+        let guard = self
+            .external_los
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.iter() {
+            if entry.header == header_ptr {
+                let _ = entry.dirty_card.compare_exchange(
+                    CARD_CLEAN,
+                    CARD_RETAINED,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+                return;
+            }
+        }
+    }
+
+    /// Retains a single scanned card index (`0..CARDS_PER_BLOCK`) inside `block` (or any card
+    /// index within a contiguous multi-block Arena LOS span) for the *next* Young GC's `RootScan`
+    /// without overwriting a concurrent mutator's fresh [`CARD_DIRTY`] mark needed by `Remark`.
     ///
     /// # Safety
     /// `block` must point to a valid live head [`BlockHeader`] belonging to this arena.
@@ -202,14 +224,19 @@ impl Arena {
             reason = "contiguous arenas use self.card_table_ptr while slabs use inline block cards"
         )
     )]
-    pub(crate) unsafe fn mark_card_index_dirty(&self, block: *mut BlockHeader, card_idx: usize) {
+    pub(crate) unsafe fn mark_card_index_retained(&self, block: *mut BlockHeader, card_idx: usize) {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
             // SAFETY: `block` is a valid head block belonging to this arena.
             let hdr = unsafe { &*block };
             if hdr.block_index == u32::MAX {
                 if let Some(slot) = hdr.cards.get(card_idx) {
-                    slot.store(CARD_DIRTY, Ordering::Release);
+                    let _ = slot.compare_exchange(
+                        CARD_CLEAN,
+                        CARD_RETAINED,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
                 }
                 return;
             }
@@ -222,7 +249,12 @@ impl Arena {
             if idx < self.card_table_len {
                 // SAFETY: `idx < self.card_table_len`.
                 let slot = unsafe { &*self.card_table_ptr.add(idx) };
-                slot.store(CARD_DIRTY, Ordering::Release);
+                let _ = slot.compare_exchange(
+                    CARD_CLEAN,
+                    CARD_RETAINED,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
             }
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
@@ -233,7 +265,12 @@ impl Arena {
             // SAFETY: `block` is a valid slab block.
             let hdr = unsafe { &*block };
             if let Some(slot) = hdr.cards.get(card_idx) {
-                slot.store(CARD_DIRTY, Ordering::Release);
+                let _ = slot.compare_exchange(
+                    CARD_CLEAN,
+                    CARD_RETAINED,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
             }
         }
     }
@@ -304,7 +341,7 @@ impl Arena {
                 if idx < self.card_table_len {
                     // SAFETY: `idx < self.card_table_len`.
                     return unsafe { (*self.card_table_ptr.add(idx)).load(Ordering::Acquire) }
-                        == CARD_DIRTY;
+                        != CARD_CLEAN;
                 }
             }
             if !header_ptr.is_null() {
@@ -316,7 +353,7 @@ impl Arena {
                     let card_idx = (addr & BLOCK_MASK) >> CARD_SHIFT;
                     // SAFETY: `block` is a valid aligned `BlockHeader`.
                     return unsafe { (&*block).cards.get(card_idx) }
-                        .is_some_and(|slot| slot.load(Ordering::Acquire) == CARD_DIRTY);
+                        .is_some_and(|slot| slot.load(Ordering::Acquire) != CARD_CLEAN);
                 }
             }
             let guard = self
@@ -326,7 +363,7 @@ impl Arena {
             guard
                 .iter()
                 .find(|entry| entry.header == header_ptr)
-                .is_some_and(|entry| entry.dirty_card.load(Ordering::Acquire))
+                .is_some_and(|entry| entry.dirty_card.load(Ordering::Acquire) != CARD_CLEAN)
         }
         #[cfg(not(all(unix, target_pointer_width = "64", not(miri))))]
         {
@@ -343,7 +380,7 @@ impl Arena {
                 return guard
                     .iter()
                     .find(|entry| entry.header == header_ptr)
-                    .is_some_and(|entry| entry.dirty_card.load(Ordering::Acquire));
+                    .is_some_and(|entry| entry.dirty_card.load(Ordering::Acquire) != CARD_CLEAN);
             }
             // SAFETY: non-external object lives inside a 64 KiB-aligned Immix block.
             let block = unsafe { BlockHeader::from_interior_ptr(header_ptr.cast::<u8>()) };
@@ -355,12 +392,13 @@ impl Arena {
             let card_idx = offset >> CARD_SHIFT;
             // SAFETY: `block` is a valid aligned `BlockHeader`.
             unsafe { (&*block).cards.get(card_idx) }
-                .is_some_and(|slot| slot.load(Ordering::Acquire) == CARD_DIRTY)
+                .is_some_and(|slot| slot.load(Ordering::Acquire) != CARD_CLEAN)
         }
     }
 
     /// Snapshots and clears every dirty card in `block` (`span_blocks` contiguous blocks),
-    /// invoking `sink(card_idx)` for each card that was observed `CARD_DIRTY`.
+    /// invoking `sink(card_idx)` for each card observed as [`CARD_DIRTY`] (and, when
+    /// `include_retained` is `true`, [`CARD_RETAINED`] cards carried over from the previous cycle).
     ///
     /// Designed for the asymmetric pre-handshake clear / post-handshake scan protocol:
     /// clearing cards before a mutator handshake guarantees that any concurrent mutator
@@ -373,6 +411,7 @@ impl Arena {
         &self,
         block: *mut BlockHeader,
         span_blocks: usize,
+        include_retained: bool,
         mut sink: impl FnMut(usize),
     ) {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
@@ -387,11 +426,14 @@ impl Arena {
                         hdr.cards.len(),
                         CARD_CLEAN,
                         |idx| {
-                            if let Some(slot) = hdr.cards.get(idx)
-                                && slot.load(Ordering::Relaxed) == CARD_DIRTY
-                            {
-                                slot.store(CARD_CLEAN, Ordering::Release);
-                                sink(idx);
+                            if let Some(slot) = hdr.cards.get(idx) {
+                                let state = slot.load(Ordering::Relaxed);
+                                if state == CARD_DIRTY
+                                    || (include_retained && state == CARD_RETAINED)
+                                {
+                                    slot.store(CARD_CLEAN, Ordering::Release);
+                                    sink(idx);
+                                }
                             }
                         },
                     );
@@ -410,7 +452,8 @@ impl Arena {
                 unsafe {
                     crate::simd::visit_dirty_cards(base, len, CARD_CLEAN, |rel| {
                         let slot = &*base.add(rel);
-                        if slot.load(Ordering::Relaxed) == CARD_DIRTY {
+                        let state = slot.load(Ordering::Relaxed);
+                        if state == CARD_DIRTY || (include_retained && state == CARD_RETAINED) {
                             slot.store(CARD_CLEAN, Ordering::Release);
                             sink(rel);
                         }
@@ -430,11 +473,12 @@ impl Arena {
                     hdr.cards.len(),
                     CARD_CLEAN,
                     |idx| {
-                        if let Some(slot) = hdr.cards.get(idx)
-                            && slot.load(Ordering::Relaxed) == CARD_DIRTY
-                        {
-                            slot.store(CARD_CLEAN, Ordering::Release);
-                            sink(idx);
+                        if let Some(slot) = hdr.cards.get(idx) {
+                            let state = slot.load(Ordering::Relaxed);
+                            if state == CARD_DIRTY || (include_retained && state == CARD_RETAINED) {
+                                slot.store(CARD_CLEAN, Ordering::Release);
+                                sink(idx);
+                            }
                         }
                     },
                 );
@@ -470,8 +514,8 @@ impl Arena {
                         CARD_CLEAN,
                         |idx| {
                             if let Some(slot) = hdr.cards.get(idx)
-                                && slot.load(Ordering::Relaxed) == CARD_DIRTY
-                                && slot.swap(CARD_CLEAN, Ordering::AcqRel) == CARD_DIRTY
+                                && slot.load(Ordering::Relaxed) != CARD_CLEAN
+                                && slot.swap(CARD_CLEAN, Ordering::AcqRel) != CARD_CLEAN
                             {
                                 std::sync::atomic::fence(Ordering::SeqCst);
                                 if visitor(idx) {
@@ -495,8 +539,8 @@ impl Arena {
                 unsafe {
                     crate::simd::visit_dirty_cards(base, len, CARD_CLEAN, |rel| {
                         let slot = &*base.add(rel);
-                        if slot.load(Ordering::Relaxed) == CARD_DIRTY
-                            && slot.swap(CARD_CLEAN, Ordering::AcqRel) == CARD_DIRTY
+                        if slot.load(Ordering::Relaxed) != CARD_CLEAN
+                            && slot.swap(CARD_CLEAN, Ordering::AcqRel) != CARD_CLEAN
                         {
                             // SeqCst fence pairs with mutator write barrier fence to prevent
                             // Store-Load reordering of `CARD_CLEAN` past field loads in `visitor`.
@@ -522,8 +566,8 @@ impl Arena {
                     CARD_CLEAN,
                     |idx| {
                         if let Some(slot) = hdr.cards.get(idx)
-                            && slot.load(Ordering::Relaxed) == CARD_DIRTY
-                            && slot.swap(CARD_CLEAN, Ordering::AcqRel) == CARD_DIRTY
+                            && slot.load(Ordering::Relaxed) != CARD_CLEAN
+                            && slot.swap(CARD_CLEAN, Ordering::AcqRel) != CARD_CLEAN
                         {
                             std::sync::atomic::fence(Ordering::SeqCst);
                             if visitor(idx) {

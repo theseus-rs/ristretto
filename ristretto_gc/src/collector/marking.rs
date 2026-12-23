@@ -21,7 +21,8 @@ use super::{
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 use crate::arena::BLOCK_HEADER_SIZE;
 use crate::arena::{
-    BLOCK_MASK, BlockHeader, CARD_SIZE, GEN_MIXED, GEN_OLD, MARK_PAGE_SHIFT, MARK_WORDS_PER_PAGE,
+    BLOCK_MASK, BlockHeader, CARD_CLEAN, CARD_DIRTY, CARD_RETAINED, CARD_SIZE, GEN_MIXED, GEN_OLD,
+    MARK_PAGE_SHIFT, MARK_WORDS_PER_PAGE,
 };
 use crate::header::{FlatObjectKind, HEADER_SIZE, HeapRef, ObjectHeader, rust_type_descriptor};
 use crate::tlab::current_thread_slot;
@@ -113,6 +114,10 @@ fn enqueue_dirty_card_snapshot(snapshot: DirtyCardSnapshot, chunks: &mut Vec<Chu
 }
 
 impl GarbageCollector {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "root scan coordinates card snapshots, handshake, and worklist seeding"
+    )]
     pub(super) fn execute_root_scan(&self, kind: CollectionKind, cycle_id: u64) {
         {
             let cycle = lock(&self.cycle);
@@ -122,11 +127,18 @@ impl GarbageCollector {
         }
         let phase_start = crate::diagnostics::now();
 
-        // For Young collections, snapshot and clear dirty OLD cards *before* the handshake so
-        // any concurrent mutator write racing the clear is guaranteed to be visible after the
-        // handshake synchronizes every mutator (zero StoreLoad fence required on write barriers).
+        // For Young collections, snapshot and clear dirty OLD cards (including `CARD_RETAINED`
+        // cards carried over from previous cycles) *before* the handshake so any concurrent
+        // mutator write racing the clear is guaranteed to be visible after the handshake
+        // synchronizes every mutator (zero StoreLoad fence required on write barriers).
         let dirty_cards =
-            (kind == CollectionKind::Young).then(|| self.snapshot_and_clear_old_dirty_cards());
+            (kind == CollectionKind::Young).then(|| self.snapshot_and_clear_old_dirty_cards(true));
+        // Snapshot GlobalRoots chunks (all chunks on Full GC, or dirty/young-bearing chunks on
+        // Young GC) and clear chunk `dirty` bits *before* the handshake so concurrent inserts
+        // either precede the handshake or re-dirty the chunk for `execute_remark`.
+        let global_root_chunks = self
+            .global_roots
+            .snapshot_chunks_for_root_scan(kind == CollectionKind::Full);
 
         // 1. Asynchronous thread-local handshake across all registered mutators (zero global STW!).
         let self_slot = crate::handshake::current_attached_slot()
@@ -160,11 +172,8 @@ impl GarbageCollector {
         // from this point onward are implicitly live (black) and skipped by marking & SATB!
         self.tams_cycle_id.store(cycle_id, Ordering::Release);
 
-        // 2. Scan all 16 sharded GlobalRoots (owning Gc<T>, Java statics, class mirrors, pending refs).
-        self.global_roots.visit_all(|hdr| {
-            discovered_roots.push(hdr);
-        });
-
+        // 2. Push snapshotted GlobalRoots chunks onto Lane 2 so all workers scan global roots
+        //    in parallel on native and cooperative Wasm `step()` bounds RootScan latency!
         // 2b. On Young collections, treat all off-heap references held by unloadable classes and
         //     custom class loaders as roots so minor GCs never reclaim young objects referenced
         //     from old unloadable metadata (class unloading runs strictly on Full collections).
@@ -172,9 +181,15 @@ impl GarbageCollector {
             self.visit_class_unloading_young_roots(&mut discovered_roots);
         }
 
-        // 3. Mark all discovered roots, coalescing Immix roots into 8 KiB Green Tea pages.
+        // 3. Mark stack/unloadable roots, coalescing Immix roots into 8 KiB Green Tea pages.
         let mut pages = Vec::with_capacity(64);
-        let mut chunks = Vec::new();
+        let mut chunks = Vec::with_capacity(global_root_chunks.len());
+        for (shard_idx, chunk_idx) in global_root_chunks {
+            chunks.push(ChunkWork::GlobalRootChunk {
+                shard_idx,
+                chunk_idx,
+            });
+        }
         let mut local_marked = 0usize;
         for hdr in discovered_roots {
             self.mark_header_collect(
@@ -239,7 +254,7 @@ impl GarbageCollector {
         }
     }
 
-    fn snapshot_and_clear_old_dirty_cards(&self) -> DirtyCardSnapshot {
+    fn snapshot_and_clear_old_dirty_cards(&self, include_retained: bool) -> DirtyCardSnapshot {
         let mut immix_cards = Vec::new();
         let blocks = self.arena.snapshot_active_blocks();
         for blk in blocks {
@@ -257,7 +272,7 @@ impl GarbageCollector {
             // SAFETY: `blk` is a live OLD/MIXED Immix block belonging to this arena.
             unsafe {
                 self.arena
-                    .snapshot_and_clear_dirty_cards(blk, 1, |card_idx| {
+                    .snapshot_and_clear_dirty_cards(blk, 1, include_retained, |card_idx| {
                         immix_cards.push((blk, card_idx));
                     });
             }
@@ -279,10 +294,14 @@ impl GarbageCollector {
                 }
                 // SAFETY: `blk` is the live head block of `span`.
                 unsafe {
-                    self.arena
-                        .snapshot_and_clear_dirty_cards(blk, span.span_blocks, |card_idx| {
+                    self.arena.snapshot_and_clear_dirty_cards(
+                        blk,
+                        span.span_blocks,
+                        include_retained,
+                        |card_idx| {
                             cards.push((obj_hdr, blk, card_idx));
-                        });
+                        },
+                    );
                 }
             }
             cards
@@ -295,7 +314,7 @@ impl GarbageCollector {
                     if entry.generation != GEN_OLD {
                         return None;
                     }
-                    // Clear the inline dirty bit before the SeqCst fence and `dirty_card` swap so
+                    // Clear the inline dirty bit before the SeqCst fence and `dirty_card` check so
                     // any concurrent mutator storing a young ref after this point re-enters
                     // `mark_external_los_card`.
                     // SAFETY: `entry.header` is live while `external_los` is held before Sweep.
@@ -305,10 +324,13 @@ impl GarbageCollector {
                             .fetch_and(!crate::header::EXTERNAL_LOS_DIRTY_BIT, Ordering::AcqRel);
                     }
                     std::sync::atomic::fence(Ordering::SeqCst);
-                    entry
-                        .dirty_card
-                        .swap(false, Ordering::AcqRel)
-                        .then_some(entry.header)
+                    let state = entry.dirty_card.load(Ordering::Acquire);
+                    let is_dirty =
+                        state == CARD_DIRTY || (include_retained && state == CARD_RETAINED);
+                    is_dirty.then(|| {
+                        entry.dirty_card.store(CARD_CLEAN, Ordering::Release);
+                        entry.header
+                    })
                 })
                 .collect()
         };
@@ -396,7 +418,7 @@ impl GarbageCollector {
         if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
             // SAFETY: `blk` is a live OLD/MIXED Immix block.
             unsafe {
-                self.arena.mark_card_index_dirty(blk, card_idx);
+                self.arena.mark_card_index_retained(blk, card_idx);
             }
         }
         scanned_objects
@@ -470,7 +492,7 @@ impl GarbageCollector {
         if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
             // SAFETY: `blk` is the live head block of an OLD Arena LOS span.
             unsafe {
-                self.arena.mark_card_index_dirty(blk, card_idx);
+                self.arena.mark_card_index_retained(blk, card_idx);
             }
         }
     }
@@ -506,7 +528,7 @@ impl GarbageCollector {
                 false,
             );
             if CARD_SCAN_SAW_YOUNG.try_with(Cell::get).unwrap_or(true) {
-                self.arena.mark_external_los_card(obj_hdr);
+                self.arena.mark_external_los_card_retained(obj_hdr);
             }
         }
     }
@@ -520,11 +542,11 @@ impl GarbageCollector {
             OldCardSource::ImmixCard { block, card_idx } => {
                 // SAFETY: `block` is a live OLD Immix block during a minor cycle.
                 unsafe {
-                    self.arena.mark_card_index_dirty(block, card_idx);
+                    self.arena.mark_card_index_retained(block, card_idx);
                 }
             }
             OldCardSource::ExternalLos(header) => {
-                self.arena.mark_external_los_card(header);
+                self.arena.mark_external_los_card_retained(header);
             }
         }
     }
@@ -873,6 +895,28 @@ impl GarbageCollector {
                 *remaining = remaining.saturating_sub(found.max(2));
                 true
             }
+            ChunkWork::GlobalRootChunk {
+                shard_idx,
+                chunk_idx,
+            } => {
+                let visited = self.global_roots.visit_chunk(
+                    usize::from(shard_idx),
+                    usize::from(chunk_idx),
+                    kind == CollectionKind::Young,
+                    |obj_hdr| {
+                        self.mark_header_for_worker(
+                            obj_hdr,
+                            kind,
+                            cycle_id,
+                            worker_slot,
+                            local_chunks,
+                            local_marked,
+                        );
+                    },
+                );
+                *remaining = remaining.saturating_sub(visited.max(32));
+                true
+            }
         }
     }
 
@@ -982,10 +1026,10 @@ impl GarbageCollector {
 
     pub(super) fn execute_remark(&self, kind: CollectionKind, cycle_id: u64) {
         let phase_start = crate::diagnostics::now();
-        // For Young collections, snapshot and clear newly dirtied OLD cards BEFORE Handshake #2
-        // so any concurrent old->young store racing the clear is visible after the handshake.
+        // For Young collections, snapshot and clear ONLY cards newly dirtied by mutators during
+        // `Marking` (`include_retained = false`), skipping `CARD_RETAINED` cards already scanned.
         let dirty_cards =
-            (kind == CollectionKind::Young).then(|| self.snapshot_and_clear_old_dirty_cards());
+            (kind == CollectionKind::Young).then(|| self.snapshot_and_clear_old_dirty_cards(false));
 
         // Second asynchronous handshake drains any remaining mutator SATB buffers and
         // updates any newly registered roots before closing marking!
@@ -1015,10 +1059,11 @@ impl GarbageCollector {
                 satb_roots.push(hdr);
             },
         );
-        // Also re-scan global roots created concurrently during marking.
-        self.global_roots.visit_all(|hdr| {
-            satb_roots.push(hdr);
-        });
+        // Re-scan only GlobalRoots chunks dirtied (or freshly allocated) since RootScan.
+        self.global_roots
+            .visit_dirty_chunks(kind == CollectionKind::Young, |hdr| {
+                satb_roots.push(hdr);
+            });
         if kind == CollectionKind::Young && self.has_class_unloading_hooks.load(Ordering::Acquire) {
             self.visit_class_unloading_young_roots(&mut satb_roots);
         }
@@ -1230,6 +1275,20 @@ impl GarbageCollector {
             return;
         }
         self.mark_header(header, kind, cycle_id);
+    }
+
+    /// Marks `header` from a mutator safepoint poll only while GC marking barriers are open
+    /// (`RootScan`, `Marking`, `Remark`), preventing fence handshakes or stale polls from
+    /// mutating bitmaps/worklists during `Idle`, `Preparing`, `RefProcess`, or `Sweeping`.
+    #[inline]
+    pub(crate) fn enqueue_mark_root_if_marking(&self, header: *mut ObjectHeader) {
+        if header.is_null() {
+            return;
+        }
+        let Some(_barrier) = self.begin_mark_barrier() else {
+            return;
+        };
+        self.enqueue_mark_root(header);
     }
 
     #[inline]

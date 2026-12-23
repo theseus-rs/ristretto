@@ -59,10 +59,10 @@ pub use handles::{
     GlobalRootSlot, HandleScope, HandleStorage, RootStatistics, ScopedHandle, ShadowFrame,
 };
 pub use header::{
-    FIRST_DYNAMIC_TYPE_ID, FlatObjectKind, HEADER_SIZE, HeapRef, IS_REFERENCE_BIT, ObjectHeader,
-    TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY,
-    TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
-    TypeDescriptor, TypeTable, align_granule,
+    FAST_CLASS_MIRROR_SLOTS, FIRST_DYNAMIC_TYPE_ID, FlatObjectKind, HEADER_SIZE, HeapRef,
+    IS_REFERENCE_BIT, ObjectHeader, TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY,
+    TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY,
+    TYPE_ID_SHORT_ARRAY, TypeDescriptor, TypeTable, align_granule,
 };
 pub use histogram::LatencyHistogramSnapshot;
 pub use identity::ObjectId;

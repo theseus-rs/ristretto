@@ -8,12 +8,12 @@ All charts below are deterministic vector SVGs generated directly from the recor
 
 | Criterion | Target | Ristretto Immix JIT (Current) | OpenJDK 25 C1 (Ref) | Status |
 |---|---:|---:|---:|---|
-| **Overall Geomean (19 benchmarks)** | **≥ 50.0%** | **32.4%** | 49.6% | GAP (<35%) |
-| **AWFY Micro Geomean (9)** | ≥ 50.0% | **39.9%** | 61.0% | FLOOR (35–50%) |
-| **AWFY Macro Geomean (5)** | ≥ 50.0% | **18.8%** | 43.5% | GAP (<35%) |
-| **SciMark 2.0 Geomean (5)** | ≥ 50.0% | **38.5%** | 39.0% | FLOOR (35–50%) |
-| **Lowest Single Benchmark (Floor)** | **≥ 35.0%** | **9.9%** (best: 72.4%) | 6.2% | GAP |
-| **Benchmarks ≥ 50% / ≥ 35%** | 19 / 19 | **7 / 19** (≥50%), **9 / 19** (≥35%) | 11 / 19 | — |
+| **Overall Geomean (19 benchmarks)** | **≥ 50.0%** | **64.9%** | 49.2% | PASS (≥50%) |
+| **AWFY Micro Geomean (9)** | ≥ 50.0% | **61.9%** | 62.4% | PASS (≥50%) |
+| **AWFY Macro Geomean (5)** | ≥ 50.0% | **64.4%** | 41.2% | PASS (≥50%) |
+| **SciMark 2.0 Geomean (5)** | ≥ 50.0% | **71.4%** | 38.2% | PASS (≥50%) |
+| **Lowest Single Benchmark (Floor)** | **≥ 35.0%** | **35.9%** (best: 114.7%) | 6.1% | PASS |
+| **Benchmarks ≥ 50% / ≥ 35%** | 19 / 19 | **15 / 19** (≥50%), **19 / 19** (≥35%) | 9 / 19 | — |
 
 ---
 
@@ -22,8 +22,8 @@ All charts below are deterministic vector SVGs generated directly from the recor
 | Parameter | Native JIT Comparison | WASM/WASI & Interpreter Comparison |
 |---|---|---|
 | **CPU** | Intel(R) Core(TM) i9-14900 (32 logical CPUs) | Intel(R) Core(TM) i9-14900 |
-| **Memory** | 63.7 GiB RAM | 63.7 GiB RAM |
-| **OS / Platform** | `Windows-11-10.0.26300-SP0` | `Windows-11-10.0.26300-SP0` |
+| **Memory** | 61.5 GiB RAM | 61.5 GiB RAM |
+| **OS / Platform** | `Linux-7.0.0-44-generic-x86_64-with-glibc2.43` | `Linux-7.0.0-44-generic-x86_64-with-glibc2.43` |
 | **Rust Toolchain** | `rustc 1.100.1 (20ddd0171 2026-11-25)` | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
 | **OpenJDK** | `openjdk version "25.0.5.1" 2026-11-17 LTS` (OpenJDK Runtime Environment Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS)) | `openjdk version "25.0.5.1" 2026-11-17 LTS` |
 | **Wasmtime** | — | `wasmtime 51.0.0 (32656dc48 2026-11-20)` (`wasm32-wasip3`) |
@@ -75,36 +75,36 @@ All charts below are deterministic vector SVGs generated directly from the recor
 
 | Benchmark | Category | Ristretto JIT (ms) | OpenJDK C2 (ms) | OpenJDK C1 (ms) | Ristretto vs C2 | Slowdown vs C2 | Ristretto vs C1 | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| `Bounce` | `awfy-micro` | **17.71** | 8.115 | 21.56 | **45.8%** | 2.18× | 121.7% | FLOOR (35–50%) |
-| `List` | `awfy-micro` | **31.14** | 11.91 | 16.00 | **38.2%** | 2.62× | 51.4% | FLOOR (35–50%) |
-| `Mandelbrot` | `awfy-micro` | **30.51** | 21.98 | 27.50 | **72.0%** | 1.39× | 90.1% | PASS (≥50%) |
-| `NBody` | `awfy-micro` | **22.68** | 7.900 | 7.697 | **34.8%** | 2.87× | 33.9% | GAP (<35%) |
-| `Permute` | `awfy-micro` | **23.30** | 16.88 | 15.53 | **72.4%** | 1.38× | 66.6% | PASS (≥50%) |
-| `Queens` | `awfy-micro` | **16.62** | 8.830 | 21.57 | **53.1%** | 1.88× | 129.8% | PASS (≥50%) |
-| `Sieve` | `awfy-micro` | **27.01** | 17.28 | 25.06 | **64.0%** | 1.56× | 92.8% | PASS (≥50%) |
-| `Storage` | `awfy-micro` | **27.58** | 6.594 | 17.12 | **23.9%** | 4.18× | 62.1% | GAP (<35%) |
-| `Towers` | `awfy-micro` | **18.55** | 1.834 | 4.235 | **9.9%** | 10.11× | 22.8% | GAP (<35%) |
-| `CD` | `awfy-macro` | **33.10** | 6.864 | 18.89 | **20.7%** | 4.82× | 57.1% | GAP (<35%) |
-| `DeltaBlue` | `awfy-macro` | **7.441** | 2.244 | 3.139 | **30.1%** | 3.32× | 42.2% | GAP (<35%) |
-| `Havlak` | `awfy-macro` | **209.42** | 21.67 | 92.24 | **10.3%** | 9.67× | 44.0% | GAP (<35%) |
-| `Json` | `awfy-macro` | **21.46** | 4.402 | 8.678 | **20.5%** | 4.88× | 40.4% | GAP (<35%) |
-| `Richards` | `awfy-macro` | **183.23** | 32.44 | 64.22 | **17.7%** | 5.65× | 35.0% | GAP (<35%) |
-| `SciMark_FFT` | `scimark2` | **14.96** | 8.701 | 10.51 | **58.1%** | 1.72× | 70.3% | PASS (≥50%) |
-| `SciMark_SOR` | `scimark2` | **11.89** | 8.133 | 12.36 | **68.4%** | 1.46× | 104.0% | PASS (≥50%) |
-| `SciMark_MonteCarlo` | `scimark2` | **10.47** | 1.468 | 23.50 | **14.0%** | 7.13× | 224.5% | GAP (<35%) |
-| `SciMark_SparseMatMult` | `scimark2` | **8.640** | 4.941 | 5.895 | **57.2%** | 1.75× | 68.2% | PASS (≥50%) |
-| `SciMark_LU` | `scimark2` | **10.74** | 2.844 | 8.999 | **26.5%** | 3.78× | 83.8% | GAP (<35%) |
-| **Overall Geomean** | **All 19** | — | — | — | **32.4%** | 3.08× | 65.3% | **GAP (<35%)** |
+| `Bounce` | `awfy-micro` | **13.37** | 7.198 | 23.12 | **53.8%** | 1.86× | 172.9% | PASS (≥50%) |
+| `List` | `awfy-micro` | **24.02** | 12.64 | 16.46 | **52.6%** | 1.90× | 68.5% | PASS (≥50%) |
+| `Mandelbrot` | `awfy-micro` | **33.94** | 22.78 | 27.50 | **67.1%** | 1.49× | 81.0% | PASS (≥50%) |
+| `NBody` | `awfy-micro` | **11.19** | 8.304 | 8.086 | **74.2%** | 1.35× | 72.2% | PASS (≥50%) |
+| `Permute` | `awfy-micro` | **19.21** | 16.40 | 14.15 | **85.3%** | 1.17× | 73.6% | PASS (≥50%) |
+| `Queens` | `awfy-micro` | **15.27** | 9.450 | 19.58 | **61.9%** | 1.62× | 128.2% | PASS (≥50%) |
+| `Sieve` | `awfy-micro` | **20.31** | 17.90 | 23.65 | **88.1%** | 1.14× | 116.4% | PASS (≥50%) |
+| `Storage` | `awfy-micro` | **12.24** | 6.084 | 16.32 | **49.7%** | 2.01× | 133.4% | FLOOR (35–50%) |
+| `Towers` | `awfy-micro` | **4.505** | 1.836 | 4.116 | **40.8%** | 2.45× | 91.4% | FLOOR (35–50%) |
+| `CD` | `awfy-macro` | **15.72** | 6.961 | 19.00 | **44.3%** | 2.26× | 120.8% | FLOOR (35–50%) |
+| `DeltaBlue` | `awfy-macro` | **1.680** | 1.927 | 3.157 | **114.7%** | 0.87× | 187.9% | PASS (≥50%) |
+| `Havlak` | `awfy-macro` | **53.50** | 19.18 | 83.57 | **35.9%** | 2.79× | 156.2% | FLOOR (35–50%) |
+| `Json` | `awfy-macro` | **3.949** | 4.288 | 8.748 | **108.6%** | 0.92× | 221.5% | PASS (≥50%) |
+| `Richards` | `awfy-macro` | **56.94** | 31.90 | 67.57 | **56.0%** | 1.78× | 118.7% | PASS (≥50%) |
+| `SciMark_FFT` | `scimark2` | **11.41** | 8.372 | 10.94 | **73.4%** | 1.36× | 95.9% | PASS (≥50%) |
+| `SciMark_SOR` | `scimark2` | **8.594** | 8.465 | 12.99 | **98.5%** | 1.01× | 151.1% | PASS (≥50%) |
+| `SciMark_MonteCarlo` | `scimark2` | **2.112** | 1.468 | 24.19 | **69.5%** | 1.44× | 1145.6% | PASS (≥50%) |
+| `SciMark_SparseMatMult` | `scimark2` | **8.505** | 4.864 | 6.339 | **57.2%** | 1.75× | 74.5% | PASS (≥50%) |
+| `SciMark_LU` | `scimark2` | **4.990** | 3.228 | 9.178 | **64.7%** | 1.55× | 183.9% | PASS (≥50%) |
+| **Overall Geomean** | **All 19** | — | — | — | **64.9%** | 1.54× | 132.1% | **PASS (≥50%)** |
 
 ### SciMark 2.0 Throughput (MFLOPS — higher is better)
 
 | Kernel | Ristretto JIT (MFLOPS) | OpenJDK C2 (MFLOPS) | OpenJDK C1 (MFLOPS) | Ristretto vs C2 |
 |---|---:|---:|---:|---:|
-| `SciMark_FFT` | **1,821.2** | 3,132.3 | 2,592.3 | **58.1%** |
-| `SciMark_SOR` | **2,473.6** | 3,615.3 | 2,379.3 | **68.4%** |
-| `SciMark_MonteCarlo` | **382.1** | 2,725.0 | 170.2 | **14.0%** |
-| `SciMark_SparseMatMult` | **2,314.9** | 4,049.2 | 3,392.9 | **57.2%** |
-| `SciMark_LU` | **3,102.2** | 11,719.8 | 3,704.1 | **26.5%** |
+| `SciMark_FFT` | **2,388.7** | 3,255.4 | 2,490.4 | **73.4%** |
+| `SciMark_SOR` | **3,421.3** | 3,473.6 | 2,263.8 | **98.5%** |
+| `SciMark_MonteCarlo` | **1,894.4** | 2,724.8 | 165.4 | **69.5%** |
+| `SciMark_SparseMatMult` | **2,351.5** | 4,111.4 | 3,154.9 | **57.2%** |
+| `SciMark_LU` | **6,680.0** | 10,326.5 | 3,632.0 | **64.7%** |
 
 ### Warmup Behavior & Time-to-Steady-State
 
@@ -112,25 +112,25 @@ All charts below are deterministic vector SVGs generated directly from the recor
 
 | Benchmark | Ristretto Iter-1 (ms) | OpenJDK C2 Iter-1 (ms) | Ristretto Steady Iter | OpenJDK C2 Steady Iter | Ristretto Steady CV | OpenJDK C2 Steady CV |
 |---|---:|---:|---:|---:|---:|---:|
-| `Bounce` | 589.25 | 17.70 | 6 | 2 | 4.0% | 4.8% |
-| `List` | 41.66 | 14.10 | 2 | 2 | 2.9% | 3.6% |
-| `Mandelbrot` | 31.75 | 30.62 | 1 | 3 | 1.4% | 0.7% |
-| `NBody` | 37.82 | 12.91 | 2 | 2 | 3.7% | 0.8% |
-| `Permute` | 29.34 | 23.26 | 2 | 2 | 0.9% | 1.0% |
-| `Queens` | 22.35 | 12.38 | 2 | 2 | 1.9% | 0.7% |
-| `Sieve` | 37.02 | 25.88 | 3 | 2 | 3.9% | 4.9% |
-| `Storage` | 596.13 | 16.78 | 2 | 5 | 35.9% | 5.6% |
-| `Towers` | 37.33 | 5.264 | 2 | 2 | 1.3% | 2.4% |
-| `CD` | 763.69 | 37.23 | 2 | 7 | 8.6% | 10.5% |
-| `DeltaBlue` | 1,180.4 | 29.36 | 8 | 8 | 71.6% | 11.5% |
-| `Havlak` | 1,209.5 | 82.97 | 2 | 4 | 3.6% | 2.9% |
-| `Json` | 196.56 | 14.51 | 3 | 5 | 5.8% | 12.3% |
-| `Richards` | 782.67 | 48.06 | 2 | 2 | 0.9% | 1.9% |
-| `SciMark_FFT` | 25.03 | 23.71 | 2 | 2 | 1.9% | 1.8% |
-| `SciMark_SOR` | 13.10 | 14.51 | 1 | 3 | 1.3% | 2.9% |
-| `SciMark_MonteCarlo` | 11.85 | 16.97 | 1 | 3 | 1.7% | 2.5% |
-| `SciMark_SparseMatMult` | 9.476 | 9.782 | 1 | 3 | 1.6% | 2.6% |
-| `SciMark_LU` | 13.76 | 16.04 | 2 | 4 | 2.6% | 5.2% |
+| `Bounce` | 183.38 | 18.35 | 2 | 2 | 2.6% | 7.1% |
+| `List` | 64.99 | 15.60 | 2 | 2 | 1.5% | 1.9% |
+| `Mandelbrot` | 35.52 | 34.77 | 1 | 3 | 2.2% | 2.1% |
+| `NBody` | 18.59 | 18.69 | 2 | 2 | 2.5% | 0.1% |
+| `Permute` | 22.61 | 23.25 | 2 | 2 | 7.0% | 2.0% |
+| `Queens` | 24.50 | 15.19 | 2 | 2 | 2.4% | 2.0% |
+| `Sieve` | 34.51 | 28.60 | 3 | 2 | 2.3% | 5.9% |
+| `Storage` | 189.12 | 23.90 | 2 | 6 | 17.2% | 9.8% |
+| `Towers` | 112.58 | 7.616 | 2 | 5 | 2.5% | 1.2% |
+| `CD` | 305.36 | 40.76 | 2 | 3 | 8.1% | 24.0% |
+| `DeltaBlue` | 536.70 | 20.58 | 12 | 9 | 12.4% | 6.4% |
+| `Havlak` | 497.79 | 81.08 | 3 | 4 | 8.3% | 3.9% |
+| `Json` | 71.63 | 16.60 | 3 | 5 | 23.8% | 24.7% |
+| `Richards` | 238.59 | 45.60 | 2 | 2 | 1.5% | 2.9% |
+| `SciMark_FFT` | 15.27 | 28.79 | 2 | 2 | 2.0% | 1.7% |
+| `SciMark_SOR` | 9.746 | 18.02 | 1 | 3 | 1.8% | 3.3% |
+| `SciMark_MonteCarlo` | 10.07 | 17.14 | 2 | 3 | 5.8% | 1.1% |
+| `SciMark_SparseMatMult` | 9.516 | 11.86 | 1 | 3 | 1.9% | 4.8% |
+| `SciMark_LU` | 8.544 | 19.03 | 2 | 3 | 0.9% | 1.1% |
 
 ### Whole-Process Peak RSS Memory (Native JIT)
 
@@ -138,26 +138,26 @@ All charts below are deterministic vector SVGs generated directly from the recor
 
 | Benchmark | Ristretto JIT RSS / GCs | OpenJDK C2 RSS | OpenJDK C1 RSS | Ristretto / C2 RSS |
 |---|---:|---:|---:|---:|
-| `Bounce` | **168.2 MiB** / 3 | 101.5 MiB | 97.9 MiB | 1.66× |
-| `List` | **136.9 MiB** / 0 | 62.6 MiB | 59.5 MiB | 2.19× |
-| `Mandelbrot` | **85.1 MiB** / 0 | 40.8 MiB | 38.1 MiB | 2.09× |
-| `NBody` | **84.5 MiB** / 0 | 42.2 MiB | 38.2 MiB | 2.00× |
-| `Permute` | **84.8 MiB** / 0 | 42.5 MiB | 39.0 MiB | 2.00× |
-| `Queens` | **135.1 MiB** / 0 | 68.0 MiB | 64.0 MiB | 1.99× |
-| `Sieve` | **149.4 MiB** / 9 | 168.7 MiB | 165.1 MiB | 0.89× |
-| `Storage` | **355.8 MiB** / 39 | 195.6 MiB | 191.9 MiB | 1.82× |
-| `Towers` | **84.9 MiB** / 0 | 42.2 MiB | 38.8 MiB | 2.01× |
-| `CD` | **174.4 MiB** / 26 | 202.4 MiB | 193.1 MiB | 0.86× |
-| `DeltaBlue` | **190.0 MiB** / 2 | 99.3 MiB | 92.9 MiB | 1.91× |
-| `Havlak` | **392.4 MiB** / 57 | 210.7 MiB | 202.2 MiB | 1.86× |
-| `Json` | **151.1 MiB** / 12 | 188.9 MiB | 166.9 MiB | 0.80× |
-| `Richards` | **124.1 MiB** / 0 | 46.7 MiB | 41.6 MiB | 2.66× |
-| `SciMark_FFT` | **88.0 MiB** / 0 | 42.1 MiB | 38.4 MiB | 2.09× |
-| `SciMark_SOR` | **87.6 MiB** / 0 | 41.7 MiB | 38.2 MiB | 2.10× |
-| `SciMark_MonteCarlo` | **87.4 MiB** / 0 | 41.8 MiB | 38.0 MiB | 2.09× |
-| `SciMark_SparseMatMult` | **87.6 MiB** / 0 | 41.7 MiB | 38.2 MiB | 2.10× |
-| `SciMark_LU` | **88.1 MiB** / 0 | 43.2 MiB | 38.5 MiB | 2.04× |
-| **Suite Median** | **124.1 MiB** | 46.7 MiB | 41.6 MiB | 2.66× |
+| `Bounce` | **145.7 MiB** / 3 | 100.5 MiB | 96.8 MiB | 1.45× |
+| `List` | **107.8 MiB** / 0 | 62.6 MiB | 59.3 MiB | 1.72× |
+| `Mandelbrot` | **78.0 MiB** / 0 | 40.7 MiB | 38.0 MiB | 1.92× |
+| `NBody` | **79.7 MiB** / 0 | 42.1 MiB | 38.1 MiB | 1.89× |
+| `Permute` | **79.6 MiB** / 0 | 42.2 MiB | 38.8 MiB | 1.88× |
+| `Queens` | **105.8 MiB** / 0 | 67.8 MiB | 63.9 MiB | 1.56× |
+| `Sieve` | **113.0 MiB** / 9 | 166.6 MiB | 162.6 MiB | 0.68× |
+| `Storage` | **211.4 MiB** / 33 | 194.7 MiB | 191.1 MiB | 1.09× |
+| `Towers` | **78.9 MiB** / 0 | 42.2 MiB | 39.0 MiB | 1.87× |
+| `CD` | **151.4 MiB** / 21 | 204.7 MiB | 192.5 MiB | 0.74× |
+| `DeltaBlue` | **158.8 MiB** / 1 | 104.0 MiB | 91.9 MiB | 1.53× |
+| `Havlak` | **303.9 MiB** / 40 | 216.9 MiB | 201.4 MiB | 1.40× |
+| `Json` | **130.2 MiB** / 10 | 197.5 MiB | 165.5 MiB | 0.66× |
+| `Richards` | **117.4 MiB** / 0 | 47.3 MiB | 41.2 MiB | 2.48× |
+| `SciMark_FFT` | **77.6 MiB** / 0 | 41.8 MiB | 38.0 MiB | 1.86× |
+| `SciMark_SOR` | **77.8 MiB** / 0 | 41.5 MiB | 37.8 MiB | 1.87× |
+| `SciMark_MonteCarlo` | **77.5 MiB** / 0 | 41.5 MiB | 37.9 MiB | 1.87× |
+| `SciMark_SparseMatMult` | **77.8 MiB** / 0 | 41.8 MiB | 37.8 MiB | 1.86× |
+| `SciMark_LU` | **77.7 MiB** / 0 | 43.9 MiB | 38.0 MiB | 1.77× |
+| **Suite Median** | **105.8 MiB** | 47.3 MiB | 41.2 MiB | 2.24× |
 
 ---
 
@@ -167,25 +167,25 @@ Diagnostic capture of method compilation coverage, JIT compile time, generated m
 
 | Benchmark | Compiled Methods | Compile Time (ms) | Code Size (KiB) | Compiled Entries | Intrinsic Entries | Interp Entries | Rejected w/ Interp Entries |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `Bounce` | 88 / 2528 | 472.7 | 2464.5 | 14,943 | 5,178 | 16,660 | 0 |
-| `List` | 17 / 1449 | 44.3 | 218.0 | 1,094 | 430 | 1,570 | 0 |
-| `Mandelbrot` | 10 / 1441 | 37.2 | 175.6 | 928 | 381 | 1,465 | 0 |
-| `NBody` | 18 / 1454 | 51.6 | 254.3 | 1,046 | 489 | 1,651 | 0 |
-| `Permute` | 12 / 1443 | 40.1 | 194.8 | 967 | 402 | 1,482 | 0 |
-| `Queens` | 12 / 1443 | 39.9 | 195.0 | 938 | 402 | 1,466 | 0 |
-| `Sieve` | 12 / 1448 | 36.2 | 179.3 | 967 | 406 | 1,487 | 0 |
-| `Storage` | 86 / 2531 | 459.4 | 2456.8 | 15,335 | 5,191 | 16,862 | 0 |
-| `Towers` | 16 / 1451 | 51.6 | 259.7 | 1,048 | 396 | 1,596 | 0 |
-| `CD` | 156 / 2604 | 594.9 | 3168.5 | 21,587 | 6,824 | 21,280 | 0 |
-| `DeltaBlue` | 223 / 2672 | 970.8 | 5092.2 | 28,972 | 8,125 | 26,478 | 0 |
-| `Havlak` | 204 / 2668 | 849.9 | 4528.1 | 28,428 | 8,367 | 26,642 | 0 |
-| `Json` | 46 / 1492 | 199.1 | 1018.7 | 1,906 | 486 | 2,303 | 0 |
-| `Richards` | 116 / 2588 | 495.2 | 2650.3 | 18,330 | 5,948 | 19,256 | 0 |
-| `SciMark_FFT` | 14 / 1463 | 54.9 | 258.0 | 677 | 388 | 1,753 | 1 |
-| `SciMark_SOR` | 11 / 1463 | 55.8 | 267.1 | 930 | 406 | 1,816 | 1 |
-| `SciMark_MonteCarlo` | 10 / 1459 | 54.0 | 261.9 | 1,017 | 486 | 1,839 | 1 |
-| `SciMark_SparseMatMult` | 11 / 1463 | 53.8 | 266.1 | 932 | 407 | 1,816 | 1 |
-| `SciMark_LU` | 15 / 1465 | 58.6 | 288.8 | 929 | 384 | 1,798 | 1 |
+| `Bounce` | 107 / 2440 | 137.3 | 369.7 | 1,827 | 811 | 84,284 | 0 |
+| `List` | 16 / 1006 | 17.5 | 41.7 | 44,986 | 37 | 4,330 | 0 |
+| `Mandelbrot` | 7 / 998 | 11.5 | 29.4 | 57 | 36 | 694 | 0 |
+| `NBody` | 11 / 1011 | 16.4 | 46.4 | 46 | 38 | 753 | 0 |
+| `Permute` | 10 / 1000 | 13.5 | 36.3 | 136 | 36 | 888 | 0 |
+| `Queens` | 11 / 1001 | 15.6 | 42.8 | 44 | 36 | 2,362 | 0 |
+| `Sieve` | 10 / 1001 | 13.9 | 34.3 | 95 | 36 | 803 | 0 |
+| `Storage` | 105 / 2441 | 131.2 | 382.8 | 2,294 | 818 | 118,549 | 0 |
+| `Towers` | 17 / 1008 | 21.9 | 51.7 | 312 | 37 | 10,656 | 0 |
+| `CD` | 204 / 2522 | 248.6 | 744.3 | 11,137 | 1,126 | 176,915 | 0 |
+| `DeltaBlue` | 243 / 2578 | 409.9 | 1304.6 | 36,838 | 1,432 | 261,361 | 0 |
+| `Havlak` | 272 / 2588 | 401.3 | 1213.0 | 32,164 | 1,537 | 222,182 | 0 |
+| `Json` | 62 / 1044 | 87.1 | 212.8 | 12,842 | 40 | 35,091 | 0 |
+| `Richards` | 176 / 2498 | 164.9 | 470.8 | 7,916 | 994 | 131,646 | 0 |
+| `SciMark_FFT` | 12 / 1024 | 32.2 | 74.4 | 192 | 37 | 1,436 | 1 |
+| `SciMark_SOR` | 12 / 1025 | 34.4 | 85.0 | 15 | 38 | 1,009 | 1 |
+| `SciMark_MonteCarlo` | 9 / 1022 | 25.3 | 63.1 | 3 | 37 | 1,058 | 1 |
+| `SciMark_SparseMatMult` | 12 / 1025 | 39.0 | 84.8 | 15 | 38 | 1,033 | 1 |
+| `SciMark_LU` | 17 / 1028 | 39.5 | 106.0 | 21 | 37 | 974 | 1 |
 
 ---
 
@@ -199,26 +199,26 @@ Comparing Ristretto compiled to `wasm32-wasip3` (single-threaded cooperative GC,
 
 | Benchmark | Category | Ristretto WASI (ms) | Ristretto Native Interp (ms) | OpenJDK `-Xint` (ms) | WASI vs Native Interp | Native Interp vs `-Xint` | WASI vs `-Xint` |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `Bounce` | `awfy-micro` | **7.494** | 6.289 | 0.905 | 83.9% | 14.4% | **12.1%** |
-| `List` | `awfy-micro` | **23.38** | 28.59 | 3.797 | 122.3% | 13.3% | **16.2%** |
-| `Mandelbrot` | `awfy-micro` | **6.134** | 4.435 | 1.798 | 72.3% | 40.5% | **29.3%** |
-| `NBody` | `awfy-micro` | **0.180** | 0.175 | 0.007 | 96.9% | 3.8% | **3.7%** |
-| `Permute` | `awfy-micro` | **9.444** | 9.635 | 1.419 | 102.0% | 14.7% | **15.0%** |
-| `Queens` | `awfy-micro` | **6.486** | 6.375 | 1.201 | 98.3% | 18.8% | **18.5%** |
-| `Sieve` | `awfy-micro` | **5.371** | 3.745 | 1.070 | 69.7% | 28.6% | **19.9%** |
-| `Storage` | `awfy-micro` | **166.15** | 91.96 | 3.209 | 55.3% | 3.5% | **1.9%** |
-| `Towers` | `awfy-micro` | **25.02** | 28.37 | 3.853 | 113.4% | 13.6% | **15.4%** |
-| `CD` | `awfy-macro` | **406.07** | 396.51 | 20.02 | 97.6% | 5.0% | **4.9%** |
-| `DeltaBlue` | `awfy-macro` | **99.18** | 68.90 | 2.051 | 69.5% | 3.0% | **2.1%** |
-| `Havlak` | `awfy-macro` | **67,058.8** | 29,567.1 | 865.04 | 44.1% | 2.9% | **1.3%** |
-| `Json` | `awfy-macro` | **177.24** | 171.24 | 12.65 | 96.6% | 7.4% | **7.1%** |
-| `Richards` | `awfy-macro` | **166.66** | 173.84 | 14.64 | 104.3% | 8.4% | **8.8%** |
-| `SciMark_FFT` | `scimark2` | **9.350** | 6.561 | 2.129 | 70.2% | 32.4% | **22.8%** |
-| `SciMark_SOR` | `scimark2` | **4.679** | 3.032 | 0.952 | 64.8% | 31.4% | **20.4%** |
-| `SciMark_MonteCarlo` | `scimark2` | **50.30** | 52.28 | 1.633 | 103.9% | 3.1% | **3.2%** |
-| `SciMark_SparseMatMult` | `scimark2` | **5.144** | 3.627 | 1.215 | 70.5% | 33.5% | **23.6%** |
-| `SciMark_LU` | `scimark2` | **15.03** | 10.60 | 3.312 | 70.5% | 31.2% | **22.0%** |
-| **Overall Geomean** | **All 19** | — | — | — | **81.8%** | **11.3%** | **9.2%** |
+| `Bounce` | `awfy-micro` | **10.87** | 5.638 | 0.903 | 51.9% | 16.0% | **8.3%** |
+| `List` | `awfy-micro` | **49.16** | 32.38 | 4.833 | 65.9% | 14.9% | **9.8%** |
+| `Mandelbrot` | `awfy-micro` | **14.10** | 5.410 | 2.008 | 38.4% | 37.1% | **14.2%** |
+| `NBody` | `awfy-micro` | **0.414** | 0.227 | 0.008 | 54.7% | 3.4% | **1.8%** |
+| `Permute` | `awfy-micro` | **18.69** | 10.24 | 1.409 | 54.8% | 13.8% | **7.5%** |
+| `Queens` | `awfy-micro` | **11.29** | 6.224 | 1.664 | 55.1% | 26.7% | **14.7%** |
+| `Sieve` | `awfy-micro` | **12.41** | 4.676 | 1.104 | 37.7% | 23.6% | **8.9%** |
+| `Storage` | `awfy-micro` | **67.37** | 50.04 | 3.446 | 74.3% | 6.9% | **5.1%** |
+| `Towers` | `awfy-micro` | **52.03** | 34.32 | 4.057 | 66.0% | 11.8% | **7.8%** |
+| `CD` | `awfy-macro` | **232.00** | 149.67 | 20.33 | 64.5% | 13.6% | **8.8%** |
+| `DeltaBlue` | `awfy-macro` | **39.13** | 29.93 | 2.076 | 76.5% | 6.9% | **5.3%** |
+| `Havlak` | `awfy-macro` | **23,148.6** | 17,645.2 | 878.39 | 76.2% | 5.0% | **3.8%** |
+| `Json` | `awfy-macro` | **190.06** | 138.07 | 12.89 | 72.6% | 9.3% | **6.8%** |
+| `Richards` | `awfy-macro` | **173.01** | 118.28 | 14.78 | 68.4% | 12.5% | **8.5%** |
+| `SciMark_FFT` | `scimark2` | **22.46** | 9.376 | 2.989 | 41.7% | 31.9% | **13.3%** |
+| `SciMark_SOR` | `scimark2` | **8.014** | 3.224 | 1.898 | 40.2% | 58.9% | **23.7%** |
+| `SciMark_MonteCarlo` | `scimark2` | **39.00** | 29.29 | 2.017 | 75.1% | 6.9% | **5.2%** |
+| `SciMark_SparseMatMult` | `scimark2` | **10.73** | 4.393 | 1.604 | 41.0% | 36.5% | **14.9%** |
+| `SciMark_LU` | `scimark2` | **37.22** | 16.40 | 3.274 | 44.1% | 20.0% | **8.8%** |
+| **Overall Geomean** | **All 19** | — | — | — | **56.1%** | **14.4%** | **8.1%** |
 
 ### Whole-Process Peak RSS Memory (WASI & Interpreter)
 
@@ -226,9 +226,9 @@ Comparing Ristretto compiled to `wasm32-wasip3` (single-threaded cooperative GC,
 
 | Runtime | Median Peak RSS (MiB) |
 |---|---:|
-| **Ristretto WASI (`wasm32-wasip3`)** | **104.9 MiB** |
-| **Ristretto Native (Interp)** | **68.2 MiB** |
-| **OpenJDK 25 (`-Xint`)** | 37.0 MiB |
+| **Ristretto WASI (`wasm32-wasip3`)** | **115.3 MiB** |
+| **Ristretto Native (Interp)** | **66.0 MiB** |
+| **OpenJDK 25 (`-Xint`)** | 36.8 MiB |
 
 ---
 

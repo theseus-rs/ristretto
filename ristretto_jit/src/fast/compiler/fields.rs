@@ -1,7 +1,7 @@
 //! Instance/static field access, type check (`checkcast`/`instanceof`), and `ldc` emitters.
 
 use super::dispatch::{pop_field_value, push_field_bits, stack_live_refs};
-use super::{EmitCtx, i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64};
+use super::{ConstAsciiString, EmitCtx, i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64};
 use crate::Result;
 use crate::fast::abi::{FastFieldKind, FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc};
 use crate::instruction::{FieldKind, resolve_field_descriptor};
@@ -136,6 +136,7 @@ fn emit_plain_field_store(
 
 fn emit_volatile_field_store(
     builder: &mut FunctionBuilder<'_>,
+    isa: crate::fast::wasm_backend::CompileTarget<'_>,
     addr: Value,
     val: Value,
     field_byte: u8,
@@ -144,38 +145,26 @@ fn emit_volatile_field_store(
         b'Z' => {
             let b = builder.ins().band_imm_s(val, 1);
             let b8 = builder.ins().ireduce(types::I8, b);
-            builder
-                .ins()
-                .atomic_store(MemFlagsData::trusted(), b8, addr);
+            super::emit_seqcst_store(builder, isa, b8, addr);
         }
         b'B' => {
             let b8 = builder.ins().ireduce(types::I8, val);
-            builder
-                .ins()
-                .atomic_store(MemFlagsData::trusted(), b8, addr);
+            super::emit_seqcst_store(builder, isa, b8, addr);
         }
         b'C' | b'S' => {
             let s16 = builder.ins().ireduce(types::I16, val);
-            builder
-                .ins()
-                .atomic_store(MemFlagsData::trusted(), s16, addr);
+            super::emit_seqcst_store(builder, isa, s16, addr);
         }
         b'F' => {
             let bits = builder.ins().bitcast(types::I32, MemFlagsData::new(), val);
-            builder
-                .ins()
-                .atomic_store(MemFlagsData::trusted(), bits, addr);
+            super::emit_seqcst_store(builder, isa, bits, addr);
         }
         b'D' => {
             let bits = builder.ins().bitcast(types::I64, MemFlagsData::new(), val);
-            builder
-                .ins()
-                .atomic_store(MemFlagsData::trusted(), bits, addr);
+            super::emit_seqcst_store(builder, isa, bits, addr);
         }
         _ => {
-            builder
-                .ins()
-                .atomic_store(MemFlagsData::trusted(), val, addr);
+            super::emit_seqcst_store(builder, isa, val, addr);
         }
     }
 }
@@ -227,6 +216,26 @@ pub(super) fn emit_getfield(
         && let Some(&(var, fkind)) = vobj.fields.get(&byte_offset)
     {
         let v = builder.use_var(var);
+        match fkind {
+            FastFieldKind::Reference => {
+                if let Some(fact) = emit
+                    .barrier_elision
+                    .known_vobj_ref_fact((alloc_key, byte_offset))
+                {
+                    emit.barrier_elision.apply_ref_fact(v, fact);
+                }
+            }
+            FastFieldKind::Boolean | FastFieldKind::Char | FastFieldKind::Int => {
+                if let Some(&ub) = emit
+                    .ea_plan
+                    .scalar_int_upper_bound
+                    .get(&(alloc_key, byte_offset))
+                {
+                    emit.barrier_elision.record_uint_upper_bound(v, ub);
+                }
+            }
+            _ => {}
+        }
         return match fkind {
             FastFieldKind::Boolean
             | FastFieldKind::Byte
@@ -262,6 +271,10 @@ pub(super) fn emit_getfield(
                 FieldKind::Object => emit.ptr_type,
             };
             if builder.func.dfg.value_type(cached) == expected_ty {
+                if matches!(kind, FieldKind::Object) && emit.barrier_elision.is_cha_epoch_verified()
+                {
+                    emit.barrier_elision.record_cha_verified(cached);
+                }
                 match kind {
                     FieldKind::Int => stack.push_int(builder, cached)?,
                     FieldKind::Long => stack.push_long(builder, cached)?,
@@ -272,8 +285,13 @@ pub(super) fn emit_getfield(
                 return Ok(());
             }
         }
-        let is_readonly =
-            resolved.is_final && !emit.has_calls && emit.method_kind_flags != (1 << 30);
+        let is_readonly = resolved.is_final
+            && !resolved.is_volatile
+            && !emit.in_cold_bytecode
+            && !emit.in_init_method
+            && (!emit.has_allocs || emit.barrier_elision.is_preexisting(obj))
+            && !emit.barrier_elision.is_fresh_young(obj)
+            && (resolved.trust_final || !emit.has_calls);
         let bits = if resolved.is_volatile {
             let addr = builder
                 .ins()
@@ -291,8 +309,30 @@ pub(super) fn emit_getfield(
         };
         let pushed = push_field_bits(builder, stack, kind, bits)?;
         if !resolved.is_volatile {
-            emit.barrier_elision
-                .record_field_load(obj, field_off, pushed);
+            emit.barrier_elision.record_field_load(
+                obj,
+                field_off,
+                pushed,
+                matches!(kind, FieldKind::Object),
+            );
+            if is_readonly {
+                emit.barrier_elision
+                    .record_immutable_field(obj, field_off, pushed);
+                if matches!(kind, FieldKind::Object) && emit.barrier_elision.is_preexisting(obj) {
+                    emit.barrier_elision.record_preexisting(pushed);
+                }
+            }
+        }
+        if matches!(kind, FieldKind::Object)
+            && (emit.barrier_elision.is_cha_epoch_verified()
+                || (resolved.is_final
+                    && !resolved.is_volatile
+                    && resolved.trust_final
+                    && !emit.in_init_method
+                    && emit.barrier_elision.is_cha_verified(obj)
+                    && !emit.barrier_elision.is_fresh_young(obj)))
+        {
+            emit.barrier_elision.record_cha_verified(pushed);
         }
         if descriptor.as_bytes() == b"[B" {
             emit.barrier_elision
@@ -300,6 +340,15 @@ pub(super) fn emit_getfield(
         } else if descriptor.as_bytes() == b"[Z" {
             emit.barrier_elision
                 .record_type_id(pushed, emit.heap.type_id_boolean_array);
+        } else if matches!(kind, FieldKind::Object)
+            && let Some((tid, owner)) = emit
+                .inliner
+                .resolve_exact_type_id(emit.declaring_class_ptr, descriptor.to_str_lossy().as_ref())
+        {
+            if let Some(o) = owner {
+                emit.ic_table.retain_owner(o);
+            }
+            emit.barrier_elision.record_type_id(pushed, tid);
         }
         return Ok(());
     }
@@ -457,6 +506,16 @@ pub(super) fn emit_putfield(
             _ => val,
         };
         builder.def_var(var, stored);
+        if fkind == FastFieldKind::Reference
+            && emit
+                .ea_plan
+                .scalar_field_single_write
+                .contains(&(alloc_key, byte_offset))
+        {
+            let fact = emit.barrier_elision.ref_fact_for_value(stored);
+            emit.barrier_elision
+                .record_vobj_ref_fact((alloc_key, byte_offset), fact);
+        }
         return Ok(());
     }
 
@@ -497,18 +556,23 @@ pub(super) fn emit_putfield(
                 bci,
                 resolved.is_volatile,
                 resolved.in_arena,
-            )?;
+            );
         } else if resolved.is_volatile {
             let addr = builder
                 .ins()
                 .iadd_imm_s(obj, i64::from(resolved.byte_offset));
-            emit_volatile_field_store(builder, addr, val, field_byte);
+            emit_volatile_field_store(builder, emit.isa, addr, val, field_byte);
         } else {
             emit_plain_field_store(builder, obj, field_off, val, field_byte);
         }
         emit.barrier_elision.invalidate_field_offset(field_off);
         if !resolved.is_volatile && matches!(field_byte, b'I' | b'J' | b'F' | b'D' | b'L' | b'[') {
-            emit.barrier_elision.record_field_load(obj, field_off, val);
+            emit.barrier_elision.record_field_load(
+                obj,
+                field_off,
+                val,
+                matches!(kind, FieldKind::Object),
+            );
         }
         return Ok(());
     }
@@ -569,7 +633,7 @@ pub(super) fn emit_putfield(
             bci,
             false,
             false,
-        )?;
+        );
         builder.ins().jump(done_block, &[]);
 
         builder.switch_to_block(vol_block);
@@ -585,7 +649,7 @@ pub(super) fn emit_putfield(
             bci,
             true,
             false,
-        )?;
+        );
     } else {
         let vol_store_block = builder.create_block();
         let plain_store_block = builder.create_block();
@@ -598,7 +662,7 @@ pub(super) fn emit_putfield(
         builder.ins().jump(done_block, &[]);
 
         builder.switch_to_block(vol_store_block);
-        emit_volatile_field_store(builder, addr, val, field_byte);
+        emit_volatile_field_store(builder, emit.isa, addr, val, field_byte);
     }
     builder.ins().jump(done_block, &[]);
 
@@ -676,20 +740,61 @@ pub(super) fn emit_getstatic(
             } else {
                 MemFlagsData::trusted()
             };
-        let bits = if resolved.is_volatile {
-            builder
+        let pushed = if resolved.is_volatile {
+            let bits = builder
                 .ins()
-                .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr)
+                .atomic_load(types::I64, MemFlagsData::trusted(), cell_ptr);
+            push_field_bits(builder, stack, kind, bits)?
+        } else if cfg!(target_endian = "little") {
+            match kind {
+                FieldKind::Int => {
+                    let v = builder.ins().load(types::I32, static_flags, cell_ptr, 0);
+                    stack.push_int(builder, v)?;
+                    v
+                }
+                FieldKind::Float => {
+                    let v = builder.ins().load(types::F32, static_flags, cell_ptr, 0);
+                    stack.push_float(builder, v)?;
+                    v
+                }
+                FieldKind::Double => {
+                    let v = builder.ins().load(types::F64, static_flags, cell_ptr, 0);
+                    stack.push_double(builder, v)?;
+                    v
+                }
+                FieldKind::Long => {
+                    let v = builder.ins().load(types::I64, static_flags, cell_ptr, 0);
+                    stack.push_long(builder, v)?;
+                    v
+                }
+                FieldKind::Object => {
+                    let v = builder.ins().load(emit.ptr_type, static_flags, cell_ptr, 0);
+                    stack.push_object(builder, v)?;
+                    v
+                }
+            }
         } else {
-            builder.ins().load(types::I64, static_flags, cell_ptr, 0)
+            let bits = builder.ins().load(types::I64, static_flags, cell_ptr, 0);
+            push_field_bits(builder, stack, kind, bits)?
         };
-        let pushed = push_field_bits(builder, stack, kind, bits)?;
+        if matches!(kind, FieldKind::Object) && emit.barrier_elision.is_cha_epoch_verified() {
+            emit.barrier_elision.record_cha_verified(pushed);
+        }
         if descriptor.as_bytes() == b"[B" {
             emit.barrier_elision
                 .record_type_id(pushed, emit.heap.type_id_byte_array);
         } else if descriptor.as_bytes() == b"[Z" {
             emit.barrier_elision
                 .record_type_id(pushed, emit.heap.type_id_boolean_array);
+        } else if matches!(kind, FieldKind::Object)
+            && let Some((tid, owner)) = emit
+                .inliner
+                .resolve_exact_type_id(emit.declaring_class_ptr, descriptor.to_str_lossy().as_ref())
+        {
+            if let Some(o) = owner {
+                emit.ic_table.retain_owner(o);
+            }
+            emit.barrier_elision.record_type_id(pushed, tid);
         }
         return Ok(());
     }
@@ -825,9 +930,7 @@ pub(super) fn emit_putstatic(
             .ins()
             .iconst(emit.ptr_type, resolved.cell_ptr as i64);
         if resolved.is_volatile {
-            builder
-                .ins()
-                .atomic_store(MemFlagsData::trusted(), normalized, cell_ptr);
+            super::emit_seqcst_store(builder, emit.isa, normalized, cell_ptr);
         } else {
             builder
                 .ins()
@@ -902,9 +1005,7 @@ pub(super) fn emit_putstatic(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(vol_store);
-    builder
-        .ins()
-        .atomic_store(MemFlagsData::trusted(), normalized, cell_ptr);
+    super::emit_seqcst_store(builder, emit.isa, normalized, cell_ptr);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
@@ -946,7 +1047,149 @@ pub(super) fn emit_checkcast(
     cp_idx: u16,
 ) -> Result<()> {
     let obj = stack.pop_object(builder)?;
+    if emit
+        .ea_plan
+        .scalar_elided_checkcasts
+        .contains(&(emit.scope_id, bci))
+    {
+        return stack.push_object(builder, obj);
+    }
     let refs = stack_live_refs(stack);
+    let known_non_null = emit.barrier_elision.is_known_non_null(obj);
+    let known_tid = emit.barrier_elision.known_type_id(obj);
+
+    // Compile-time concrete-class / `java/lang/Object` fast path (eliminates `TypeCheckIc` loads).
+    if let Some(resolved) = emit
+        .inliner
+        .resolve_type_check_target(emit.declaring_class_ptr, cp_idx)
+    {
+        if resolved.is_any_object || known_tid == Some(resolved.target_type_id) {
+            return stack.push_object(builder, obj);
+        }
+        if !emit.in_throw_only_bytecode {
+            if let Some(owner) = resolved.owner {
+                emit.ic_table.retain_owner(owner);
+            }
+            let ic_ptr = if resolved.is_exact_iff {
+                builder.ins().iconst(emit.ptr_type, 0)
+            } else {
+                emit.next_type_check_ic(builder)?
+            };
+            let slow_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder.set_cold_block(slow_block);
+            if !known_non_null {
+                let non_null = builder.create_block();
+                builder.ins().brif(obj, non_null, &[], done_block, &[]);
+                builder.seal_block(non_null);
+                builder.switch_to_block(non_null);
+            }
+            let actual_tid = if let Some(tid) = known_tid {
+                builder.ins().iconst(types::I32, i64::from(tid))
+            } else {
+                builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted().with_readonly(true),
+                    obj,
+                    emit.heap.type_id_offset as i32,
+                )
+            };
+            let eq = builder.ins().icmp_imm_s(
+                IntCC::Equal,
+                actual_tid,
+                i64::from(resolved.target_type_id),
+            );
+            if resolved.is_exact_iff {
+                builder.ins().brif(eq, done_block, &[], slow_block, &[]);
+            } else {
+                let cold_check = builder.create_block();
+                builder.set_cold_block(cold_check);
+                builder.ins().brif(eq, done_block, &[], cold_check, &[]);
+                builder.seal_block(cold_check);
+
+                builder.switch_to_block(cold_check);
+                let state = builder
+                    .ins()
+                    .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+                let ic_ready = builder.ins().icmp_imm_s(
+                    IntCC::NotEqual,
+                    state,
+                    i64::from(TypeCheckIc::UNRESOLVED),
+                );
+                let probe_entry = builder.create_block();
+                builder.set_cold_block(probe_entry);
+                builder
+                    .ins()
+                    .brif(ic_ready, probe_entry, &[], slow_block, &[]);
+                builder.seal_block(probe_entry);
+
+                let mut cur_probe = probe_entry;
+                for slot in 0..TYPE_CHECK_CACHE_LEN {
+                    builder.switch_to_block(cur_probe);
+                    let pos_addr = builder
+                        .ins()
+                        .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
+                    let cached_tid =
+                        builder
+                            .ins()
+                            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+                    let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+                    if slot + 1 < TYPE_CHECK_CACHE_LEN {
+                        let miss_block = builder.create_block();
+                        builder.set_cold_block(miss_block);
+                        builder.ins().brif(pos_eq, done_block, &[], miss_block, &[]);
+                        builder.seal_block(miss_block);
+                        builder.switch_to_block(miss_block);
+                        let next_probe = builder.create_block();
+                        builder.set_cold_block(next_probe);
+                        builder
+                            .ins()
+                            .brif(cached_tid, next_probe, &[], slow_block, &[]);
+                        builder.seal_block(next_probe);
+                        cur_probe = next_probe;
+                    } else {
+                        builder.ins().brif(pos_eq, done_block, &[], slow_block, &[]);
+                    }
+                }
+            }
+
+            builder.seal_block(slow_block);
+            builder.switch_to_block(slow_block);
+            let leaf_prev = emit
+                .shadow
+                .spill_and_link(builder, locals, &refs, &[obj], bci)?;
+            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+            let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
+            builder.ins().call(
+                emit.helpers.checkcast_slow,
+                &[
+                    emit.ctx_ptr,
+                    bci_v,
+                    emit.class_ptr,
+                    cp_v,
+                    obj64,
+                    ic_ptr,
+                    emit.ic_table_ptr,
+                ],
+            );
+            emit.shadow.unlink_if_leaf(builder, leaf_prev);
+            emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
+            builder.ins().jump(done_block, &[]);
+
+            builder.seal_block(done_block);
+            builder.switch_to_block(done_block);
+            if !resolved.is_exact_iff {
+                emit.barrier_elision.on_safepoint_or_call();
+            }
+            if resolved.is_exact_iff && known_non_null {
+                emit.barrier_elision
+                    .record_type_id(obj, resolved.target_type_id);
+            }
+            return stack.push_object(builder, obj);
+        }
+    }
+
     let ic_ptr = emit.next_type_check_ic(builder)?;
     if emit.in_throw_only_bytecode {
         let leaf_prev = emit
@@ -977,7 +1220,11 @@ pub(super) fn emit_checkcast(
     let slow_block = builder.create_block();
     let done_block = builder.create_block();
     builder.set_cold_block(slow_block);
-    builder.ins().brif(obj, non_null, &[], done_block, &[]);
+    if known_non_null {
+        builder.ins().jump(non_null, &[]);
+    } else {
+        builder.ins().brif(obj, non_null, &[], done_block, &[]);
+    }
     builder.seal_block(non_null);
 
     builder.switch_to_block(non_null);
@@ -1082,6 +1329,257 @@ pub(super) fn emit_instanceof(
 ) -> Result<()> {
     let obj = stack.pop_object(builder)?;
     let refs = stack_live_refs(stack);
+    let known_non_null = emit.barrier_elision.is_known_non_null(obj);
+    let known_tid = emit.barrier_elision.known_type_id(obj);
+
+    // Compile-time concrete-class / `java/lang/Object` fast path (eliminates `TypeCheckIc` loads).
+    if let Some(resolved) = emit
+        .inliner
+        .resolve_type_check_target(emit.declaring_class_ptr, cp_idx)
+    {
+        if resolved.is_any_object {
+            let matched = if known_non_null {
+                builder.ins().iconst(types::I32, 1)
+            } else {
+                let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, obj, 0);
+                builder.ins().uextend(types::I32, nz)
+            };
+            return stack.push_int(builder, matched);
+        }
+        if known_non_null && known_tid == Some(resolved.target_type_id) {
+            let one = builder.ins().iconst(types::I32, 1);
+            return stack.push_int(builder, one);
+        }
+        if resolved.is_exact_iff {
+            if let Some(owner) = resolved.owner {
+                emit.ic_table.retain_owner(owner);
+            }
+            if known_non_null {
+                let actual_tid = if let Some(tid) = known_tid {
+                    builder.ins().iconst(types::I32, i64::from(tid))
+                } else {
+                    builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted().with_readonly(true),
+                        obj,
+                        emit.heap.type_id_offset as i32,
+                    )
+                };
+                let eq = builder.ins().icmp_imm_s(
+                    IntCC::Equal,
+                    actual_tid,
+                    i64::from(resolved.target_type_id),
+                );
+                let matched = builder.ins().uextend(types::I32, eq);
+                return stack.push_int(builder, matched);
+            }
+            let non_null = builder.create_block();
+            let done_block = builder.create_block();
+            builder.append_block_param(done_block, types::I32);
+            let zero32 = builder.ins().iconst(types::I32, 0);
+            builder
+                .ins()
+                .brif(obj, non_null, &[], done_block, &[BlockArg::Value(zero32)]);
+            builder.seal_block(non_null);
+            builder.switch_to_block(non_null);
+            let actual_tid = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted().with_readonly(true),
+                obj,
+                emit.heap.type_id_offset as i32,
+            );
+            let eq = builder.ins().icmp_imm_s(
+                IntCC::Equal,
+                actual_tid,
+                i64::from(resolved.target_type_id),
+            );
+            let matched = builder.ins().uextend(types::I32, eq);
+            builder.ins().jump(done_block, &[BlockArg::Value(matched)]);
+            builder.seal_block(done_block);
+            builder.switch_to_block(done_block);
+            let result = builder.block_params(done_block)[0];
+            return stack.push_int(builder, result);
+        }
+        if !emit.in_throw_only_bytecode {
+            if let Some(owner) = resolved.owner {
+                emit.ic_table.retain_owner(owner);
+            }
+            let ic_ptr = if resolved.is_exact_iff {
+                builder.ins().iconst(emit.ptr_type, 0)
+            } else {
+                emit.next_type_check_ic(builder)?
+            };
+            let slow_block = builder.create_block();
+            let done_block = builder.create_block();
+            builder.set_cold_block(slow_block);
+            builder.append_block_param(done_block, types::I32);
+
+            let zero32 = builder.ins().iconst(types::I32, 0);
+            let one32 = builder.ins().iconst(types::I32, 1);
+            if !known_non_null {
+                let non_null = builder.create_block();
+                builder
+                    .ins()
+                    .brif(obj, non_null, &[], done_block, &[BlockArg::Value(zero32)]);
+                builder.seal_block(non_null);
+                builder.switch_to_block(non_null);
+            }
+            let actual_tid = if let Some(tid) = known_tid {
+                builder.ins().iconst(types::I32, i64::from(tid))
+            } else {
+                builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted().with_readonly(true),
+                    obj,
+                    emit.heap.type_id_offset as i32,
+                )
+            };
+            let eq = builder.ins().icmp_imm_s(
+                IntCC::Equal,
+                actual_tid,
+                i64::from(resolved.target_type_id),
+            );
+            let cold_check = builder.create_block();
+            builder.set_cold_block(cold_check);
+            builder
+                .ins()
+                .brif(eq, done_block, &[BlockArg::Value(one32)], cold_check, &[]);
+            builder.seal_block(cold_check);
+
+            builder.switch_to_block(cold_check);
+            let state = builder
+                .ins()
+                .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+            let ic_ready = builder.ins().icmp_imm_s(
+                IntCC::NotEqual,
+                state,
+                i64::from(TypeCheckIc::UNRESOLVED),
+            );
+            let probe_entry = builder.create_block();
+            builder.set_cold_block(probe_entry);
+            builder
+                .ins()
+                .brif(ic_ready, probe_entry, &[], slow_block, &[]);
+            builder.seal_block(probe_entry);
+
+            let neg_probe_entry = builder.create_block();
+            builder.set_cold_block(neg_probe_entry);
+            let mut cur_probe = probe_entry;
+            for slot in 0..TYPE_CHECK_CACHE_LEN {
+                builder.switch_to_block(cur_probe);
+                let pos_addr = builder
+                    .ins()
+                    .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
+                let cached_tid =
+                    builder
+                        .ins()
+                        .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+                let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+                if slot + 1 < TYPE_CHECK_CACHE_LEN {
+                    let miss_block = builder.create_block();
+                    builder.set_cold_block(miss_block);
+                    builder.ins().brif(
+                        pos_eq,
+                        done_block,
+                        &[BlockArg::Value(one32)],
+                        miss_block,
+                        &[],
+                    );
+                    builder.seal_block(miss_block);
+                    builder.switch_to_block(miss_block);
+                    let next_probe = builder.create_block();
+                    builder.set_cold_block(next_probe);
+                    builder
+                        .ins()
+                        .brif(cached_tid, next_probe, &[], neg_probe_entry, &[]);
+                    builder.seal_block(next_probe);
+                    cur_probe = next_probe;
+                } else {
+                    builder.ins().brif(
+                        pos_eq,
+                        done_block,
+                        &[BlockArg::Value(one32)],
+                        neg_probe_entry,
+                        &[],
+                    );
+                }
+            }
+            builder.seal_block(neg_probe_entry);
+
+            let mut cur_neg = neg_probe_entry;
+            for slot in 0..crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
+                builder.switch_to_block(cur_neg);
+                let neg_addr = builder
+                    .ins()
+                    .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::neg_tid_offset(slot)));
+                let cached_tid =
+                    builder
+                        .ins()
+                        .atomic_load(types::I32, MemFlagsData::trusted(), neg_addr);
+                let neg_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+                if slot + 1 < crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
+                    let miss_block = builder.create_block();
+                    builder.set_cold_block(miss_block);
+                    builder.ins().brif(
+                        neg_eq,
+                        done_block,
+                        &[BlockArg::Value(zero32)],
+                        miss_block,
+                        &[],
+                    );
+                    builder.seal_block(miss_block);
+                    builder.switch_to_block(miss_block);
+                    let next_neg = builder.create_block();
+                    builder.set_cold_block(next_neg);
+                    builder
+                        .ins()
+                        .brif(cached_tid, next_neg, &[], slow_block, &[]);
+                    builder.seal_block(next_neg);
+                    cur_neg = next_neg;
+                } else {
+                    builder.ins().brif(
+                        neg_eq,
+                        done_block,
+                        &[BlockArg::Value(zero32)],
+                        slow_block,
+                        &[],
+                    );
+                }
+            }
+
+            builder.seal_block(slow_block);
+            builder.switch_to_block(slow_block);
+            let leaf_prev = emit
+                .shadow
+                .spill_and_link(builder, locals, &refs, &[obj], bci)?;
+            let bci_v = builder.ins().iconst(types::I32, bci as i64);
+            let cp_v = builder.ins().iconst(types::I32, i64::from(cp_idx));
+            let obj64 = ptr_to_i64(builder, emit.ptr_type, obj);
+            let call = builder.ins().call(
+                emit.helpers.instanceof_slow,
+                &[
+                    emit.ctx_ptr,
+                    bci_v,
+                    emit.class_ptr,
+                    cp_v,
+                    obj64,
+                    ic_ptr,
+                    emit.ic_table_ptr,
+                ],
+            );
+            let slow_val = builder.inst_results(call)[0];
+            emit.shadow.unlink_if_leaf(builder, leaf_prev);
+            emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
+            builder.ins().jump(done_block, &[BlockArg::Value(slow_val)]);
+
+            builder.seal_block(done_block);
+            builder.switch_to_block(done_block);
+            emit.barrier_elision.on_safepoint_or_call();
+            let result = builder.block_params(done_block)[0];
+            return stack.push_int(builder, result);
+        }
+    }
+
     let ic_ptr = emit.next_type_check_ic(builder)?;
     if emit.in_throw_only_bytecode {
         let leaf_prev = emit
@@ -1116,9 +1614,14 @@ pub(super) fn emit_instanceof(
     builder.append_block_param(done_block, types::I32);
 
     let zero32 = builder.ins().iconst(types::I32, 0);
-    builder
-        .ins()
-        .brif(obj, non_null, &[], done_block, &[BlockArg::Value(zero32)]);
+    if known_non_null {
+        builder.ins().jump(non_null, &[]);
+    } else {
+        builder
+            .ins()
+            .brif(obj, non_null, &[], done_block, &[BlockArg::Value(zero32)]);
+    }
+    builder.seal_block(non_null);
 
     builder.switch_to_block(non_null);
     let state = builder
@@ -1183,6 +1686,7 @@ pub(super) fn emit_instanceof(
         &[],
     );
 
+    let neg_probe_entry = builder.create_block();
     let mut cur_probe = probe_entry;
     for slot in 0..TYPE_CHECK_CACHE_LEN {
         builder.switch_to_block(cur_probe);
@@ -1206,13 +1710,49 @@ pub(super) fn emit_instanceof(
             let next_probe = builder.create_block();
             builder
                 .ins()
-                .brif(cached_tid, next_probe, &[], slow_block, &[]);
+                .brif(cached_tid, next_probe, &[], neg_probe_entry, &[]);
             cur_probe = next_probe;
         } else {
             builder.ins().brif(
                 pos_eq,
                 done_block,
                 &[BlockArg::Value(one32)],
+                neg_probe_entry,
+                &[],
+            );
+        }
+    }
+
+    let mut cur_neg = neg_probe_entry;
+    for slot in 0..crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
+        builder.switch_to_block(cur_neg);
+        let neg_addr = builder
+            .ins()
+            .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::neg_tid_offset(slot)));
+        let cached_tid = builder
+            .ins()
+            .atomic_load(types::I32, MemFlagsData::trusted(), neg_addr);
+        let neg_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+        if slot + 1 < crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
+            let miss_block = builder.create_block();
+            builder.ins().brif(
+                neg_eq,
+                done_block,
+                &[BlockArg::Value(zero32)],
+                miss_block,
+                &[],
+            );
+            builder.switch_to_block(miss_block);
+            let next_neg = builder.create_block();
+            builder
+                .ins()
+                .brif(cached_tid, next_neg, &[], slow_block, &[]);
+            cur_neg = next_neg;
+        } else {
+            builder.ins().brif(
+                neg_eq,
+                done_block,
+                &[BlockArg::Value(zero32)],
                 slow_block,
                 &[],
             );
@@ -1275,7 +1815,36 @@ pub(super) fn emit_ldc(
             let c = builder.ins().f64const(*v);
             stack.push_double(builder, c)
         }
-        _ => {
+        other_const => {
+            let is_patched = emit
+                .inliner
+                .has_constant_pool_patch(emit.declaring_class_ptr, cp_idx);
+            let (string_ascii_text, string_ascii_const, is_const_string) =
+                if !is_patched && let Constant::String(utf8_idx) = other_const {
+                    let utf8 = emit.constant_pool.try_get_utf8(*utf8_idx).ok();
+                    let ascii_bytes = utf8
+                        .map(ristretto_classfile::JavaStr::as_bytes)
+                        .filter(|bytes| bytes.iter().all(|&b| b != 0 && b < 0x80));
+                    let ascii_str = ascii_bytes.and_then(|b| std::str::from_utf8(b).ok());
+                    let ascii_const = ascii_bytes.and_then(ConstAsciiString::from_ascii_bytes);
+                    (ascii_str, ascii_const, true)
+                } else {
+                    (None, None, false)
+                };
+            if let Some(text) = string_ascii_text
+                && let Some((raw_ptr, owner)) = emit.inliner.resolve_interned_string(text)
+            {
+                emit.ic_table.retain_owner(owner);
+                let obj = builder.ins().iconst(emit.ptr_type, raw_ptr as i64);
+                emit.barrier_elision.record_non_null(obj);
+                if let Some(sl) = emit.inliner.resolve_string_layout() {
+                    emit.barrier_elision.record_type_id(obj, sl.type_id);
+                }
+                if let Some(ac) = string_ascii_const {
+                    emit.barrier_elision.record_const_ascii_string(obj, ac);
+                }
+                return stack.push_object(builder, obj);
+            }
             let refs = stack_live_refs(stack);
             let ic_ptr = emit.next_ldc_ic(builder)?;
             if emit.in_throw_only_bytecode {
@@ -1299,6 +1868,15 @@ pub(super) fn emit_ldc(
                 emit.shadow.unlink_if_leaf(builder, leaf_prev);
                 emit.emit_pending_exception_check_coop(builder, locals, stack, bci);
                 emit.barrier_elision.on_safepoint_or_call();
+                if is_const_string {
+                    emit.barrier_elision.record_non_null(slow_obj);
+                    if let Some(sl) = emit.inliner.resolve_string_layout() {
+                        emit.barrier_elision.record_type_id(slow_obj, sl.type_id);
+                    }
+                    if let Some(ac) = string_ascii_const {
+                        emit.barrier_elision.record_const_ascii_string(slow_obj, ac);
+                    }
+                }
                 return stack.push_object(builder, slow_obj);
             }
             let cached = builder
@@ -1344,6 +1922,15 @@ pub(super) fn emit_ldc(
             emit.barrier_elision.on_safepoint_or_call();
             let raw_obj = builder.block_params(done_block)[0];
             let obj = i64_to_ptr(builder, emit.ptr_type, raw_obj);
+            if is_const_string {
+                emit.barrier_elision.record_non_null(obj);
+                if let Some(sl) = emit.inliner.resolve_string_layout() {
+                    emit.barrier_elision.record_type_id(obj, sl.type_id);
+                }
+                if let Some(ac) = string_ascii_const {
+                    emit.barrier_elision.record_const_ascii_string(obj, ac);
+                }
+            }
             stack.push_object(builder, obj)
         }
     }

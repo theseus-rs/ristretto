@@ -14,9 +14,11 @@
 //!   never lives across a `try`/`catch` scope, and never has two simultaneously live instances
 //!   has its heap allocation eliminated and its fields promoted directly to Cranelift SSA variables.
 
+mod invariants;
+
 use super::{
-    InlineCalleeKind, InlinePlanEntry, InlineProvider, ResolvedAllocInfo, call_target_info,
-    classify_intrinsic,
+    IndyPlanEntry, InlineCalleeKind, InlinePlanEntry, InlineProvider, ResolvedAllocInfo,
+    call_target_info, classify_intrinsic,
 };
 use crate::fast::abi::FastFieldKind;
 use crate::fast::wasm_backend::CompileTarget;
@@ -45,27 +47,6 @@ enum AbsVal {
     Escaped,
 }
 
-impl AbsVal {
-    fn join(self, other: Self, escaped: &mut AHashSet<AllocKey>) -> Self {
-        if self == other {
-            return self;
-        }
-        match (self, other) {
-            (Self::TopNonRef, x) | (x, Self::TopNonRef) => x,
-            (Self::Alloc(a), Self::Alloc(b)) => {
-                escaped.insert(a);
-                escaped.insert(b);
-                Self::Escaped
-            }
-            (Self::Alloc(a), Self::Escaped) | (Self::Escaped, Self::Alloc(a)) => {
-                escaped.insert(a);
-                Self::Escaped
-            }
-            (Self::Escaped, Self::Escaped) => Self::Escaped,
-        }
-    }
-}
-
 /// Abstract JVM frame state at a basic-block boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct FrameAbs {
@@ -73,49 +54,17 @@ struct FrameAbs {
     stack: Vec<AbsVal>,
 }
 
-impl FrameAbs {
-    fn merge_from(&mut self, other: &Self, escaped: &mut AHashSet<AllocKey>) -> bool {
-        let mut changed = false;
-        let n_loc = self.locals.len().min(other.locals.len());
-        for i in 0..n_loc {
-            let merged = self.locals[i].join(other.locals[i], escaped);
-            if merged != self.locals[i] {
-                self.locals[i] = merged;
-                changed = true;
-            }
-        }
-        if self.stack.len() == other.stack.len() {
-            for i in 0..self.stack.len() {
-                let merged = self.stack[i].join(other.stack[i], escaped);
-                if merged != self.stack[i] {
-                    self.stack[i] = merged;
-                    changed = true;
-                }
-            }
-        } else {
-            for &v in self.stack.iter().chain(other.stack.iter()) {
-                if let AbsVal::Alloc(k) = v {
-                    escaped.insert(k);
-                }
-            }
-            for s in &mut self.stack {
-                if *s != AbsVal::Escaped {
-                    *s = AbsVal::Escaped;
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-}
-
 /// Finalized escape-analysis plan consumed during Cranelift IR lowering.
 #[derive(Default)]
 pub(super) struct EaPlan {
     /// Allocations proven never to escape the compiled root method (eligible for lock elision).
     pub(super) no_escape_allocs: AHashSet<AllocKey>,
-    /// Allocations eligible for full scalar replacement into Cranelift SSA variables.
+    /// Allocations eligible for full scalar replacement into Cranelift SSA variables (keyed by
+    /// canonical representative `AllocKey` when disjoint same-class sites are merged).
     pub(super) scalar_allocs: AHashMap<AllocKey, ResolvedAllocInfo>,
+    /// Merged non-canonical scalar-replaced allocation sites mapped to their canonical
+    /// representative in [`Self::scalar_allocs`], sharing a single set of SSA field variables.
+    pub(super) scalar_alloc_aliases: AHashMap<AllocKey, AllocKey>,
     /// `(scope_id, bci)` of `Monitorenter`, `Monitorexit`, or inlined `synchronized` `Invoke*`
     /// sites whose monitor object is proven `NoEscape` (locks completely elided!).
     pub(super) no_escape_lock_sites: AHashSet<(usize, usize)>,
@@ -123,15 +72,28 @@ pub(super) struct EaPlan {
     pub(super) scalar_field_access: AHashMap<(usize, usize), (AllocKey, u32, FastFieldKind)>,
     /// `(scope_id, bci)` of `Ifnull` / `Ifnonnull` testing a scalar-replaced object (always non-null).
     pub(super) scalar_non_null_branches: AHashSet<(usize, usize)>,
+    /// `(scope_id, bci)` of `Checkcast` on a scalar-replaced object proven to match the target
+    /// class (or `java/lang/Object`), elided to a no-op during IR lowering.
+    pub(super) scalar_elided_checkcasts: AHashSet<(usize, usize)>,
     /// `(scope_id, bci)` of CHA-inlined `invokevirtual` sites whose receiver is a scalar-replaced
     /// exact allocation (so no `CallIc::INLINED` invalidated fallback is emitted for it).
     pub(super) scalar_exact_cha_sites: AHashSet<(usize, usize)>,
     /// `(scope_id, bci)` of `Invoke*` (or `Object.<init>`) sites whose receiver is a
     /// scalar-replaced allocation (guaranteed non-null even when reloaded via SSA local vars).
     pub(super) scalar_non_null_calls: AHashSet<(usize, usize)>,
+    /// `(scope_id, bci)` of `ChaSpeculative` `Unconditional` call sites whose non-receiver
+    /// argument(s) `(arg_index, alloc_key)` are scalar-replaced on the hot path and materialized
+    /// strictly on the cold `invalidated:` fallback block if CHA is ever invalidated.
+    pub(super) cha_materialize_args: AHashMap<(usize, usize), Vec<(usize, AllocKey)>>,
     /// Total number of `FastFieldKind::Reference` fields across all scalar-replaced allocations
     /// (reserved in `FastShadowFrame` root capacity so GC traces all virtual object ref fields).
     pub(super) extra_shadow_ref_roots: usize,
+    /// Scalar-replaced fields `(alloc_key, byte_offset)` with exactly one `Putfield` site across
+    /// the entire inline tree (enabling sound loop-invariant reference fact propagation).
+    pub(super) scalar_field_single_write: AHashSet<(AllocKey, u32)>,
+    /// Scalar-replaced integer/boolean/char fields `(alloc_key, byte_offset)` proven to satisfy
+    /// `0 <= value <= U` across every write in the entire inline tree.
+    pub(super) scalar_int_upper_bound: AHashMap<(AllocKey, u32), u32>,
 }
 
 impl EaPlan {
@@ -145,44 +107,197 @@ impl EaPlan {
     ) -> Option<(AllocKey, u32, FastFieldKind)> {
         self.scalar_field_access.get(&(scope_id, bci)).copied()
     }
+
+    /// Resolves any scalar-replaced allocation key to its canonical representative key.
+    #[inline]
+    pub(super) fn canonical_alloc(&self, key: AllocKey) -> AllocKey {
+        self.scalar_alloc_aliases.get(&key).copied().unwrap_or(key)
+    }
 }
 
 struct EaCollector<'a> {
     isa: CompileTarget<'a>,
     inliner: &'a dyn InlineProvider,
     inline_plan: &'a AHashMap<(usize, usize), InlinePlanEntry>,
+    indy_plan: &'a AHashMap<(usize, usize), IndyPlanEntry>,
     alloc_infos: AHashMap<AllocKey, Option<ResolvedAllocInfo>>,
+    alloc_parent: AHashMap<AllocKey, AllocKey>,
+    co_live_pairs: Vec<(AllocKey, AllocKey)>,
     escaped: AHashSet<AllocKey>,
     not_scalar: AHashSet<AllocKey>,
     lock_candidates: AHashMap<(usize, usize), AbsVal>,
     field_candidates: AHashMap<(usize, usize), (AbsVal, u32, FastFieldKind)>,
     null_branch_candidates: AHashMap<(usize, usize), AbsVal>,
+    checkcast_candidates: AHashMap<(usize, usize), (AbsVal, u32)>,
     cha_recv_candidates: AHashMap<(usize, usize), AbsVal>,
+    cha_materialize_candidates: AHashMap<(usize, usize), AHashMap<usize, AbsVal>>,
     call_recv_candidates: AHashMap<(usize, usize), AbsVal>,
+    outer_live_allocs: Vec<AllocKey>,
     aborted: bool,
 }
 
 impl EaCollector<'_> {
+    fn find_alloc_rep(&mut self, mut k: AllocKey) -> AllocKey {
+        while let Some(&p) = self.alloc_parent.get(&k) {
+            if p == k {
+                break;
+            }
+            if let Some(&gp) = self.alloc_parent.get(&p) {
+                self.alloc_parent.insert(k, gp);
+            }
+            k = p;
+        }
+        k
+    }
+
+    fn canonicalize_val(&mut self, v: AbsVal) -> AbsVal {
+        match v {
+            AbsVal::Alloc(k) => AbsVal::Alloc(self.find_alloc_rep(k)),
+            other => other,
+        }
+    }
+
+    fn can_merge_same_class(&self, ra: AllocKey, rb: AllocKey) -> bool {
+        if self.isa.name() == "wasm32"
+            || self.escaped.contains(&ra)
+            || self.escaped.contains(&rb)
+            || self.not_scalar.contains(&ra)
+            || self.not_scalar.contains(&rb)
+        {
+            return false;
+        }
+        let (Some(Some(ia)), Some(Some(ib))) =
+            (self.alloc_infos.get(&ra), self.alloc_infos.get(&rb))
+        else {
+            return false;
+        };
+        ia.type_id != 0
+            && ia.type_id == ib.type_id
+            && ia.alloc_size == ib.alloc_size
+            && ia.fields == ib.fields
+    }
+
+    fn join_vals(&mut self, a: AbsVal, b: AbsVal) -> AbsVal {
+        let ca = self.canonicalize_val(a);
+        let cb = self.canonicalize_val(b);
+        if ca == cb {
+            return ca;
+        }
+        match (ca, cb) {
+            (AbsVal::TopNonRef, x) | (x, AbsVal::TopNonRef) => x,
+            (AbsVal::Alloc(ra), AbsVal::Alloc(rb)) => {
+                if self.can_merge_same_class(ra, rb) {
+                    let (rep, other) = if ra < rb { (ra, rb) } else { (rb, ra) };
+                    self.alloc_parent.insert(other, rep);
+                    AbsVal::Alloc(rep)
+                } else {
+                    self.escaped.insert(ra);
+                    self.escaped.insert(rb);
+                    self.not_scalar.insert(ra);
+                    self.not_scalar.insert(rb);
+                    AbsVal::Escaped
+                }
+            }
+            (AbsVal::Alloc(r), AbsVal::Escaped) | (AbsVal::Escaped, AbsVal::Alloc(r)) => {
+                self.escaped.insert(r);
+                self.not_scalar.insert(r);
+                AbsVal::Escaped
+            }
+            (AbsVal::Escaped, AbsVal::Escaped) => AbsVal::Escaped,
+        }
+    }
+
+    fn merge_frame(&mut self, dst: &mut FrameAbs, src: &FrameAbs) -> bool {
+        let mut changed = false;
+        let n_loc = dst.locals.len().min(src.locals.len());
+        for i in 0..n_loc {
+            let merged = self.join_vals(dst.locals[i], src.locals[i]);
+            if merged != dst.locals[i] {
+                dst.locals[i] = merged;
+                changed = true;
+            }
+        }
+        if dst.stack.len() == src.stack.len() {
+            for i in 0..dst.stack.len() {
+                let merged = self.join_vals(dst.stack[i], src.stack[i]);
+                if merged != dst.stack[i] {
+                    dst.stack[i] = merged;
+                    changed = true;
+                }
+            }
+        } else {
+            for &v in dst.stack.iter().chain(src.stack.iter()) {
+                self.mark_escaped(v);
+            }
+            for s in &mut dst.stack {
+                if *s != AbsVal::Escaped {
+                    *s = AbsVal::Escaped;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn record_co_live(
+        &mut self,
+        state: &FrameAbs,
+        liveness: Option<&ReferenceLiveness>,
+        bci: usize,
+        key: AllocKey,
+    ) {
+        let mut live = Vec::new();
+        Self::collect_live_allocs(state, liveness, bci, &mut live);
+        for &k in live.iter().chain(self.outer_live_allocs.iter()) {
+            self.co_live_pairs.push((key, k));
+        }
+    }
+
+    fn record_co_live_call_arg(
+        &mut self,
+        state: &FrameAbs,
+        liveness: Option<&ReferenceLiveness>,
+        bci: usize,
+        call_args: &[AbsVal],
+        arg_i: usize,
+        key: AllocKey,
+    ) {
+        self.record_co_live(state, liveness, bci, key);
+        for (j, &other_a) in call_args.iter().enumerate() {
+            if j != arg_i
+                && let AbsVal::Alloc(ok) = other_a
+            {
+                self.co_live_pairs.push((key, ok));
+            }
+        }
+    }
+
     fn mark_escaped(&mut self, val: AbsVal) {
         if let AbsVal::Alloc(k) = val {
+            let rep = self.find_alloc_rep(k);
             self.escaped.insert(k);
+            self.escaped.insert(rep);
             self.not_scalar.insert(k);
+            self.not_scalar.insert(rep);
         }
     }
 
     fn mark_not_scalar(&mut self, val: AbsVal) {
         if let AbsVal::Alloc(k) = val {
+            let rep = self.find_alloc_rep(k);
             self.not_scalar.insert(k);
+            self.not_scalar.insert(rep);
         }
     }
 
     fn record_lock_candidate(&mut self, site: (usize, usize), val: AbsVal) {
         match self.lock_candidates.get(&site).copied() {
             None => {
-                self.lock_candidates.insert(site, val);
+                let cv = self.canonicalize_val(val);
+                self.lock_candidates.insert(site, cv);
             }
             Some(prev) => {
-                let merged = prev.join(val, &mut self.escaped);
+                let merged = self.join_vals(prev, val);
                 self.lock_candidates.insert(site, merged);
             }
         }
@@ -197,11 +312,11 @@ impl EaCollector<'_> {
     ) {
         match self.field_candidates.get(&site).copied() {
             None => {
-                self.field_candidates
-                    .insert(site, (recv, byte_offset, kind));
+                let cr = self.canonicalize_val(recv);
+                self.field_candidates.insert(site, (cr, byte_offset, kind));
             }
             Some((prev, off, k)) => {
-                let merged = prev.join(recv, &mut self.escaped);
+                let merged = self.join_vals(prev, recv);
                 if off != byte_offset || k != kind {
                     self.mark_not_scalar(prev);
                     self.mark_not_scalar(recv);
@@ -214,30 +329,127 @@ impl EaCollector<'_> {
     fn record_null_branch(&mut self, site: (usize, usize), val: AbsVal) {
         match self.null_branch_candidates.get(&site).copied() {
             None => {
-                self.null_branch_candidates.insert(site, val);
+                let cv = self.canonicalize_val(val);
+                self.null_branch_candidates.insert(site, cv);
             }
             Some(prev) => {
-                let merged = prev.join(val, &mut self.escaped);
+                let merged = self.join_vals(prev, val);
                 self.null_branch_candidates.insert(site, merged);
             }
         }
     }
 
+    fn record_checkcast_candidate(&mut self, site: (usize, usize), val: AbsVal, target_tid: u32) {
+        match self.checkcast_candidates.get(&site).copied() {
+            None => {
+                let cv = self.canonicalize_val(val);
+                self.checkcast_candidates.insert(site, (cv, target_tid));
+            }
+            Some((prev, prev_tid)) => {
+                let merged = self.join_vals(prev, val);
+                if prev_tid != target_tid {
+                    self.mark_not_scalar(prev);
+                    self.mark_not_scalar(val);
+                }
+                self.checkcast_candidates.insert(site, (merged, prev_tid));
+            }
+        }
+    }
+
     fn record_cha_recv(&mut self, site: (usize, usize), val: AbsVal) {
-        let merged = self
-            .cha_recv_candidates
-            .get(&site)
-            .copied()
-            .map_or(val, |p| p.join(val, &mut self.escaped));
+        let merged = match self.cha_recv_candidates.get(&site).copied() {
+            None => self.canonicalize_val(val),
+            Some(prev) => self.join_vals(prev, val),
+        };
         self.cha_recv_candidates.insert(site, merged);
     }
 
+    fn record_cha_materialize_arg(
+        &mut self,
+        site: (usize, usize),
+        arg_i: usize,
+        val: AbsVal,
+        can_materialize: bool,
+    ) {
+        if !can_materialize {
+            let prev = self
+                .cha_materialize_candidates
+                .entry(site)
+                .or_default()
+                .insert(arg_i, AbsVal::Escaped);
+            if let Some(p) = prev {
+                self.mark_not_scalar(p);
+            }
+            self.mark_not_scalar(val);
+            return;
+        }
+        let cv = self.canonicalize_val(val);
+        let existing = self
+            .cha_materialize_candidates
+            .entry(site)
+            .or_default()
+            .get(&arg_i)
+            .copied();
+        match existing {
+            None => {
+                self.cha_materialize_candidates
+                    .entry(site)
+                    .or_default()
+                    .insert(arg_i, cv);
+            }
+            Some(prev) => {
+                let merged = self.join_vals(prev, cv);
+                if matches!(merged, AbsVal::Escaped) {
+                    self.mark_not_scalar(prev);
+                    self.mark_not_scalar(cv);
+                }
+                self.cha_materialize_candidates
+                    .entry(site)
+                    .or_default()
+                    .insert(arg_i, merged);
+            }
+        }
+    }
+
+    fn collect_live_allocs(
+        state: &FrameAbs,
+        liveness: Option<&ReferenceLiveness>,
+        bci: usize,
+        out: &mut Vec<AllocKey>,
+    ) {
+        for &v in &state.stack {
+            if let AbsVal::Alloc(k) = v
+                && !out.contains(&k)
+            {
+                out.push(k);
+            }
+        }
+        if let Some(liv) = liveness {
+            if let Ok(locs) = liv.at(bci) {
+                for l in locs {
+                    if let Some(&AbsVal::Alloc(k)) = state.locals.get(l)
+                        && !out.contains(&k)
+                    {
+                        out.push(k);
+                    }
+                }
+            }
+        } else {
+            for &v in &state.locals {
+                if let AbsVal::Alloc(k) = v
+                    && !out.contains(&k)
+                {
+                    out.push(k);
+                }
+            }
+        }
+    }
+
     fn record_call_recv(&mut self, site: (usize, usize), val: AbsVal) {
-        let merged = self
-            .call_recv_candidates
-            .get(&site)
-            .copied()
-            .map_or(val, |p| p.join(val, &mut self.escaped));
+        let merged = match self.call_recv_candidates.get(&site).copied() {
+            None => self.canonicalize_val(val),
+            Some(prev) => self.join_vals(prev, val),
+        };
         self.call_recv_candidates.insert(site, merged);
     }
 
@@ -257,6 +469,57 @@ impl EaCollector<'_> {
         } else {
             state.locals.contains(&AbsVal::Alloc(key))
         }
+    }
+
+    fn analyze_guarded_arms(
+        &mut self,
+        declaring_class_ptr: usize,
+        kind_code: u32,
+        cp_idx: u16,
+        targets: &[super::GuardedTarget],
+        guarded_args: &[AbsVal],
+    ) -> bool {
+        let inliner = self.inliner;
+        for target_arm in targets {
+            let super::GuardedTargetBody::Inline { child_scope_id, .. } = target_arm.body else {
+                for &a in guarded_args {
+                    self.mark_escaped(a);
+                }
+                continue;
+            };
+            let Some(&rep_tid) = target_arm.expected_type_ids.first() else {
+                for &a in guarded_args {
+                    self.mark_escaped(a);
+                }
+                continue;
+            };
+            let mut called = false;
+            let _ = inliner.with_tids_callees(
+                declaring_class_ptr,
+                kind_code,
+                cp_idx,
+                &[rep_tid],
+                &mut |_, cf, m, cptr, _, _| {
+                    if !called {
+                        called = true;
+                        let ret =
+                            self.analyze_scope(child_scope_id, cf, m, cptr, guarded_args, false);
+                        if let Some(rv) = ret {
+                            self.mark_escaped(rv);
+                        }
+                    }
+                },
+            );
+            if !called {
+                for &a in guarded_args {
+                    self.mark_escaped(a);
+                }
+            }
+            if self.aborted {
+                return false;
+            }
+        }
+        true
     }
 
     fn handle_call(
@@ -284,6 +547,7 @@ impl EaCollector<'_> {
             target,
             self.inliner.is_object_init_noop(declaring_class_ptr),
             self.isa.has_native_fma(),
+            self.inliner.resolve_string_layout().is_some(),
         ) {
             if matches!(intr, super::KnownIntrinsic::ObjectInit) {
                 if let Some(&recv) = call_args.first() {
@@ -329,34 +593,57 @@ impl EaCollector<'_> {
             InlinePlanEntry::Unconditional {
                 child_scope_id,
                 kind,
+                exact_tid,
                 ..
             } => {
                 let mut child_ret: Option<AbsVal> = None;
                 let mut child_is_sync = false;
                 let is_cha = kind == InlineCalleeKind::ChaSpeculative;
+                let outer_saved = self.outer_live_allocs.len();
+                Self::collect_live_allocs(state, liveness, bci, &mut self.outer_live_allocs);
                 let inliner = self.inliner;
-                let mut run = |callee_cf: &ClassFile<'_>,
-                               callee_method: &Method,
-                               callee_class_ptr: usize,
-                               _callee_method_ptr: usize,
-                               _callee_kind: InlineCalleeKind,
-                               _owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>| {
-                    child_is_sync = callee_method
-                        .access_flags
-                        .contains(MethodAccessFlags::SYNCHRONIZED)
-                        && !callee_method
+                let mut run_body =
+                    |callee_cf: &ClassFile<'_>, callee_method: &Method, callee_class_ptr: usize| {
+                        child_is_sync = callee_method
                             .access_flags
-                            .contains(MethodAccessFlags::STATIC);
-                    child_ret = self.analyze_scope(
-                        child_scope_id,
-                        callee_cf,
-                        callee_method,
-                        callee_class_ptr,
-                        &call_args,
-                        false,
+                            .contains(MethodAccessFlags::SYNCHRONIZED)
+                            && !callee_method
+                                .access_flags
+                                .contains(MethodAccessFlags::STATIC);
+                        child_ret = self.analyze_scope(
+                            child_scope_id,
+                            callee_cf,
+                            callee_method,
+                            callee_class_ptr,
+                            &call_args,
+                            false,
+                        );
+                    };
+                let found = if let Some(tid) = exact_tid {
+                    let mut called = false;
+                    let _ = inliner.with_tids_callees(
+                        declaring_class_ptr,
+                        kind_code,
+                        cp_idx,
+                        &[tid],
+                        &mut |_, cf, m, cptr, _, _| {
+                            if !called {
+                                called = true;
+                                run_body(cf, m, cptr);
+                            }
+                        },
                     );
+                    called
+                } else {
+                    inliner.with_inline_callee(
+                        declaring_class_ptr,
+                        kind_code,
+                        cp_idx,
+                        &mut |cf, m, cptr, _, _, _| run_body(cf, m, cptr),
+                    )
                 };
-                if !inliner.with_inline_callee(declaring_class_ptr, kind_code, cp_idx, &mut run) {
+                self.outer_live_allocs.truncate(outer_saved);
+                if !found {
                     for &a in &call_args {
                         self.mark_escaped(a);
                     }
@@ -372,7 +659,17 @@ impl EaCollector<'_> {
                         if arg_i == 0 && has_recv {
                             self.record_cha_recv((scope_id, bci), a);
                         } else {
-                            self.mark_not_scalar(a);
+                            let can_mat = self.isa.name() != "wasm32"
+                                && matches!(a, AbsVal::Alloc(k)
+                                    if !Self::is_alloc_live_at(state, liveness, bci, k)
+                                        && !self.outer_live_allocs.contains(&k)
+                                        && call_args.iter().filter(|&&x| x == a).count() == 1);
+                            if can_mat && let AbsVal::Alloc(k) = a {
+                                self.record_co_live_call_arg(
+                                    state, liveness, bci, &call_args, arg_i, k,
+                                );
+                            }
+                            self.record_cha_materialize_arg((scope_id, bci), arg_i, a, can_mat);
                         }
                     }
                 }
@@ -380,9 +677,13 @@ impl EaCollector<'_> {
                     self.record_lock_candidate((scope_id, bci), recv);
                 }
                 if let Some(AbsVal::Alloc(ret_key)) = child_ret
-                    && Self::is_alloc_live_at(state, liveness, bci, ret_key)
+                    && !call_args.contains(&AbsVal::Alloc(ret_key))
                 {
-                    self.not_scalar.insert(ret_key);
+                    let ret_rep = self.find_alloc_rep(ret_key);
+                    self.record_co_live(state, liveness, bci, ret_rep);
+                    if Self::is_alloc_live_at(state, liveness, bci, ret_key) {
+                        self.not_scalar.insert(ret_rep);
+                    }
                 }
                 if rt.is_some() {
                     state.stack.push(if ret_is_ref {
@@ -392,9 +693,76 @@ impl EaCollector<'_> {
                     });
                 }
             }
-            InlinePlanEntry::Guarded { .. } => {
+            InlinePlanEntry::Guarded { targets, .. } => {
+                if self.isa.name() == "wasm32" {
+                    for &a in &call_args {
+                        self.mark_escaped(a);
+                    }
+                    for &v in state.locals.iter().chain(state.stack.iter()) {
+                        if let AbsVal::Alloc(k) = v {
+                            self.not_scalar.insert(k);
+                        }
+                    }
+                } else {
+                    // Analyze every guarded arm with non-receiver scalar-replaceable arguments
+                    // preserved (materializing strictly on the cold `miss_block` if an unseen
+                    // receiver class ever arrives, e.g. `RedBlackTree.forEach(new Entry<>(...))`).
+                    let mut guarded_args = Vec::with_capacity(call_args.len());
+                    for (arg_i, &a) in call_args.iter().enumerate() {
+                        if arg_i == 0 && has_recv {
+                            self.mark_escaped(a);
+                            guarded_args.push(AbsVal::Escaped);
+                            continue;
+                        }
+                        let ca = self.canonicalize_val(a);
+                        let can_mat = matches!(ca, AbsVal::Alloc(k)
+                            if !Self::is_alloc_live_at(state, liveness, bci, k)
+                                && !self.outer_live_allocs.contains(&k)
+                                && call_args.iter().filter(|&&x| x == a).count() == 1);
+                        if can_mat && let AbsVal::Alloc(k) = ca {
+                            self.record_co_live_call_arg(
+                                state, liveness, bci, &call_args, arg_i, k,
+                            );
+                            self.record_cha_materialize_arg((scope_id, bci), arg_i, ca, true);
+                            guarded_args.push(ca);
+                        } else {
+                            self.mark_escaped(ca);
+                            self.record_cha_materialize_arg((scope_id, bci), arg_i, ca, false);
+                            guarded_args.push(AbsVal::Escaped);
+                        }
+                    }
+                    let outer_saved = self.outer_live_allocs.len();
+                    Self::collect_live_allocs(state, liveness, bci, &mut self.outer_live_allocs);
+                    let ok = self.analyze_guarded_arms(
+                        declaring_class_ptr,
+                        kind_code,
+                        cp_idx,
+                        &targets,
+                        &guarded_args,
+                    );
+                    self.outer_live_allocs.truncate(outer_saved);
+                    if !ok {
+                        return None;
+                    }
+                }
+                if rt.is_some() {
+                    state.stack.push(if ret_is_ref {
+                        AbsVal::Escaped
+                    } else {
+                        AbsVal::TopNonRef
+                    });
+                }
+            }
+            InlinePlanEntry::PartialEarlyReturn { .. } | InlinePlanEntry::BundledCall { .. } => {
                 for &a in &call_args {
                     self.mark_escaped(a);
+                }
+                if self.isa.name() == "wasm32" {
+                    for &v in state.locals.iter().chain(state.stack.iter()) {
+                        if let AbsVal::Alloc(k) = v {
+                            self.not_scalar.insert(k);
+                        }
+                    }
                 }
                 if rt.is_some() {
                     state.stack.push(if ret_is_ref {
@@ -556,8 +924,10 @@ impl EaCollector<'_> {
                             locals: state.locals.clone(),
                             stack: vec![AbsVal::Escaped],
                         };
-                        let changed = if let Some(existing) = &mut in_states[h_idx] {
-                            existing.merge_from(&exc_state, &mut self.escaped)
+                        let changed = if let Some(mut existing) = in_states[h_idx].take() {
+                            let c = self.merge_frame(&mut existing, &exc_state);
+                            in_states[h_idx] = Some(existing);
+                            c
                         } else {
                             in_states[h_idx] = Some(exc_state);
                             true
@@ -822,7 +1192,9 @@ impl EaCollector<'_> {
                 }
                 Instruction::New(cp_idx) => {
                     let key: AllocKey = (scope_id, bci);
-                    // Check if an older instance of this exact allocation site is still live!
+                    // Record every simultaneously live allocation so merged same-class sites with
+                    // overlapping lifetimes are soundly disqualified at finalization.
+                    self.record_co_live(&state, liveness.as_ref(), bci, key);
                     if Self::is_alloc_live_at(&state, liveness.as_ref(), bci, key) {
                         // Two simultaneously live instances of `key` would alias SSA variables!
                         self.not_scalar.insert(key);
@@ -914,9 +1286,35 @@ impl EaCollector<'_> {
                         self.mark_not_scalar(recv);
                     }
                 }
-                Instruction::Checkcast(_) => {
+                Instruction::Checkcast(cp_idx) => {
                     let top = state.stack.last().copied().unwrap_or(AbsVal::Escaped);
-                    self.mark_not_scalar(top);
+                    if let AbsVal::Alloc(k) = top
+                        && let Some(resolved) = self
+                            .inliner
+                            .resolve_type_check_target(declaring_class_ptr, *cp_idx)
+                    {
+                        let rep = self.find_alloc_rep(k);
+                        let matches_exact = resolved.is_any_object
+                            || self
+                                .alloc_infos
+                                .get(&rep)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|ri| {
+                                    ri.type_id != 0 && ri.type_id == resolved.target_type_id
+                                });
+                        if matches_exact {
+                            let expected_tid = if resolved.is_any_object {
+                                0
+                            } else {
+                                resolved.target_type_id
+                            };
+                            self.record_checkcast_candidate((scope_id, bci), top, expected_tid);
+                        } else {
+                            self.mark_not_scalar(top);
+                        }
+                    } else {
+                        self.mark_not_scalar(top);
+                    }
                 }
                 Instruction::Monitorenter | Instruction::Monitorexit => {
                     let obj = pop(&mut state.stack);
@@ -1031,8 +1429,8 @@ impl EaCollector<'_> {
                         self.mark_escaped(ret);
                     } else {
                         merged_return = Some(match merged_return {
-                            None => ret,
-                            Some(prev) => prev.join(ret, &mut self.escaped),
+                            None => self.canonicalize_val(ret),
+                            Some(prev) => self.join_vals(prev, ret),
                         });
                     }
                     fallthrough = false;
@@ -1048,17 +1446,100 @@ impl EaCollector<'_> {
                         && let Ok(d) = cp.try_get_utf8(*desc_idx)
                         && let Ok((ps, rt)) = FieldType::parse_method_descriptor(d)
                     {
-                        for _ in 0..ps.len() {
-                            let a = pop(&mut state.stack);
-                            self.mark_escaped(a);
-                        }
-                        if let Some(r) = rt {
-                            let is_ref = matches!(r, FieldType::Object(_) | FieldType::Array(_));
-                            state.stack.push(if is_ref {
-                                AbsVal::Escaped
-                            } else {
-                                AbsVal::TopNonRef
-                            });
+                        match self.indy_plan.get(&(scope_id, bci)).cloned() {
+                            Some(IndyPlanEntry::ConstantObject { .. }) => {
+                                for _ in 0..ps.len() {
+                                    let a = pop(&mut state.stack);
+                                    self.mark_escaped(a);
+                                }
+                                if rt.is_some() {
+                                    state.stack.push(AbsVal::Escaped);
+                                }
+                            }
+                            Some(IndyPlanEntry::Construct {
+                                alloc_info,
+                                ctor_class_ptr,
+                                ctor_method_ptr,
+                                child_scope_id,
+                                ..
+                            }) => {
+                                let key: AllocKey = (scope_id, bci);
+                                let mut ctor_args = Vec::with_capacity(ps.len() + 1);
+                                for _ in 0..ps.len() {
+                                    ctor_args.push(pop(&mut state.stack));
+                                }
+                                ctor_args.reverse();
+                                self.record_co_live(&state, liveness.as_ref(), bci, key);
+                                if Self::is_alloc_live_at(&state, liveness.as_ref(), bci, key)
+                                    || self.outer_live_allocs.contains(&key)
+                                {
+                                    self.not_scalar.insert(key);
+                                }
+                                if has_handlers {
+                                    self.not_scalar.insert(key);
+                                }
+                                let scalar_ok = alloc_info.is_initialized
+                                    && !alloc_info.is_finalizable
+                                    && !alloc_info.is_reference_subclass
+                                    && alloc_info.fields.len() <= MAX_SCALAR_FIELDS
+                                    && alloc_info.fields.iter().all(|f| !f.is_volatile);
+                                if !scalar_ok {
+                                    self.not_scalar.insert(key);
+                                }
+                                self.alloc_infos.entry(key).or_insert(Some(alloc_info));
+                                ctor_args.insert(0, AbsVal::Alloc(key));
+                                let outer_saved = self.outer_live_allocs.len();
+                                Self::collect_live_allocs(
+                                    &state,
+                                    liveness.as_ref(),
+                                    bci,
+                                    &mut self.outer_live_allocs,
+                                );
+                                let inliner = self.inliner;
+                                let mut called = false;
+                                let _ = inliner.with_indy_ctor(
+                                    ctor_class_ptr,
+                                    ctor_method_ptr,
+                                    &mut |cf, m, cptr, _, _, _| {
+                                        called = true;
+                                        let _ = self.analyze_scope(
+                                            child_scope_id,
+                                            cf,
+                                            m,
+                                            cptr,
+                                            &ctor_args,
+                                            false,
+                                        );
+                                    },
+                                );
+                                self.outer_live_allocs.truncate(outer_saved);
+                                if !called {
+                                    for &a in &ctor_args {
+                                        self.mark_escaped(a);
+                                    }
+                                }
+                                if self.aborted {
+                                    return returns_ref.then_some(AbsVal::Escaped);
+                                }
+                                if rt.is_some() {
+                                    state.stack.push(AbsVal::Alloc(key));
+                                }
+                            }
+                            None => {
+                                for _ in 0..ps.len() {
+                                    let a = pop(&mut state.stack);
+                                    self.mark_escaped(a);
+                                }
+                                if let Some(r) = rt {
+                                    let is_ref =
+                                        matches!(r, FieldType::Object(_) | FieldType::Array(_));
+                                    state.stack.push(if is_ref {
+                                        AbsVal::Escaped
+                                    } else {
+                                        AbsVal::TopNonRef
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1097,8 +1578,10 @@ impl EaCollector<'_> {
                         }
                     }
                 }
-                let changed = if let Some(existing) = &mut in_states[target_idx] {
-                    existing.merge_from(&state, &mut self.escaped)
+                let changed = if let Some(mut existing) = in_states[target_idx].take() {
+                    let c = self.merge_frame(&mut existing, &state);
+                    in_states[target_idx] = Some(existing);
+                    c
                 } else {
                     in_states[target_idx] = Some(state.clone());
                     true
@@ -1168,6 +1651,7 @@ pub(super) fn analyze_escape(
     isa: CompileTarget<'_>,
     inliner: &dyn InlineProvider,
     inline_plan: &AHashMap<(usize, usize), InlinePlanEntry>,
+    indy_plan: &AHashMap<(usize, usize), IndyPlanEntry>,
     root_cf: &ClassFile<'_>,
     root_method: &Method,
     root_class_ptr: usize,
@@ -1176,14 +1660,20 @@ pub(super) fn analyze_escape(
         isa,
         inliner,
         inline_plan,
+        indy_plan,
         alloc_infos: AHashMap::default(),
+        alloc_parent: AHashMap::default(),
+        co_live_pairs: Vec::new(),
         escaped: AHashSet::default(),
         not_scalar: AHashSet::default(),
         lock_candidates: AHashMap::default(),
         field_candidates: AHashMap::default(),
         null_branch_candidates: AHashMap::default(),
+        checkcast_candidates: AHashMap::default(),
         cha_recv_candidates: AHashMap::default(),
+        cha_materialize_candidates: AHashMap::default(),
         call_recv_candidates: AHashMap::default(),
+        outer_live_allocs: Vec::new(),
         aborted: false,
     };
 
@@ -1201,265 +1691,162 @@ pub(super) fn analyze_escape(
         return EaPlan::default();
     }
 
+    // Propagate escape, non-scalar, and simultaneous-liveness disqualifications across merged
+    // same-class equivalence classes before emitting the finalized `EaPlan`.
+    let escaped_raw: Vec<AllocKey> = collector.escaped.iter().copied().collect();
+    let mut escaped_reps: AHashSet<AllocKey> = AHashSet::default();
+    for k in escaped_raw {
+        escaped_reps.insert(collector.find_alloc_rep(k));
+    }
+    let not_scalar_raw: Vec<AllocKey> = collector.not_scalar.iter().copied().collect();
+    let mut not_scalar_reps: AHashSet<AllocKey> = AHashSet::default();
+    for k in not_scalar_raw {
+        not_scalar_reps.insert(collector.find_alloc_rep(k));
+    }
+    let co_live_pairs = std::mem::take(&mut collector.co_live_pairs);
+    for (k1, k2) in co_live_pairs {
+        let r1 = collector.find_alloc_rep(k1);
+        let r2 = collector.find_alloc_rep(k2);
+        if r1 == r2 {
+            not_scalar_reps.insert(r1);
+        }
+    }
+    let cha_mat_raw = std::mem::take(&mut collector.cha_materialize_candidates);
+    let mut cha_mat_resolved = Vec::new();
+    for (site, arg_map) in cha_mat_raw {
+        let mut seen_reps: AHashSet<AllocKey> = AHashSet::default();
+        let mut mat_args: Vec<(usize, AllocKey)> = Vec::new();
+        for (arg_i, val) in arg_map {
+            if let AbsVal::Alloc(k) = val {
+                let rep = collector.find_alloc_rep(k);
+                if seen_reps.insert(rep) {
+                    mat_args.push((arg_i, rep));
+                } else {
+                    not_scalar_reps.insert(rep);
+                }
+            }
+        }
+        if !mat_args.is_empty() {
+            cha_mat_resolved.push((site, mat_args));
+        }
+    }
+
     let mut plan = EaPlan::default();
-    for (key, info_opt) in collector.alloc_infos {
-        if collector.escaped.contains(&key) {
+    let alloc_infos = std::mem::take(&mut collector.alloc_infos);
+    let mut alias_pairs: Vec<(AllocKey, AllocKey)> = Vec::new();
+    for (key, info_opt) in alloc_infos {
+        let rep = collector.find_alloc_rep(key);
+        if escaped_reps.contains(&rep) {
             continue;
         }
         plan.no_escape_allocs.insert(key);
-        if !collector.not_scalar.contains(&key)
+        if !not_scalar_reps.contains(&rep)
             && let Some(info) = info_opt
         {
-            let ref_fields = info
-                .fields
-                .iter()
-                .filter(|f| f.kind == FastFieldKind::Reference)
-                .count();
-            plan.extra_shadow_ref_roots += ref_fields;
-            plan.scalar_allocs.insert(key, info);
+            if key == rep {
+                let ref_fields = info
+                    .fields
+                    .iter()
+                    .filter(|f| f.kind == FastFieldKind::Reference)
+                    .count();
+                plan.extra_shadow_ref_roots += ref_fields;
+                plan.scalar_allocs.insert(rep, info);
+            } else {
+                alias_pairs.push((key, rep));
+            }
+        }
+    }
+    for (member, rep) in alias_pairs {
+        if plan.scalar_allocs.contains_key(&rep) {
+            plan.scalar_alloc_aliases.insert(member, rep);
         }
     }
 
-    for (site, val) in collector.lock_candidates {
-        if let AbsVal::Alloc(key) = val
-            && plan.no_escape_allocs.contains(&key)
-        {
-            plan.no_escape_lock_sites.insert(site);
+    let lock_candidates = std::mem::take(&mut collector.lock_candidates);
+    for (site, val) in lock_candidates {
+        if let AbsVal::Alloc(key) = val {
+            let rep = collector.find_alloc_rep(key);
+            if !escaped_reps.contains(&rep) {
+                plan.no_escape_lock_sites.insert(site);
+            }
         }
     }
 
-    for (site, (val, byte_offset, kind)) in collector.field_candidates {
-        if let AbsVal::Alloc(key) = val
-            && plan.scalar_allocs.contains_key(&key)
-        {
-            plan.scalar_field_access
-                .insert(site, (key, byte_offset, kind));
+    let field_candidates = std::mem::take(&mut collector.field_candidates);
+    for (site, (val, byte_offset, kind)) in field_candidates {
+        if let AbsVal::Alloc(key) = val {
+            let rep = collector.find_alloc_rep(key);
+            if plan.scalar_allocs.contains_key(&rep) {
+                plan.scalar_field_access
+                    .insert(site, (rep, byte_offset, kind));
+            }
         }
     }
 
-    for (site, val) in collector.null_branch_candidates {
-        if let AbsVal::Alloc(key) = val
-            && plan.scalar_allocs.contains_key(&key)
-        {
-            plan.scalar_non_null_branches.insert(site);
+    let null_branch_candidates = std::mem::take(&mut collector.null_branch_candidates);
+    for (site, val) in null_branch_candidates {
+        if let AbsVal::Alloc(key) = val {
+            let rep = collector.find_alloc_rep(key);
+            if plan.scalar_allocs.contains_key(&rep) {
+                plan.scalar_non_null_branches.insert(site);
+            }
         }
     }
 
-    for (site, val) in collector.cha_recv_candidates {
-        if let AbsVal::Alloc(key) = val
-            && plan.scalar_allocs.contains_key(&key)
-        {
-            plan.scalar_exact_cha_sites.insert(site);
+    let checkcast_candidates = std::mem::take(&mut collector.checkcast_candidates);
+    for (site, (val, _)) in checkcast_candidates {
+        if let AbsVal::Alloc(key) = val {
+            let rep = collector.find_alloc_rep(key);
+            if plan.scalar_allocs.contains_key(&rep) {
+                plan.scalar_elided_checkcasts.insert(site);
+            }
         }
     }
 
-    for (site, val) in collector.call_recv_candidates {
-        if let AbsVal::Alloc(key) = val
-            && plan.scalar_allocs.contains_key(&key)
-        {
-            plan.scalar_non_null_calls.insert(site);
+    let cha_recv_candidates = std::mem::take(&mut collector.cha_recv_candidates);
+    for (site, val) in cha_recv_candidates {
+        if let AbsVal::Alloc(key) = val {
+            let rep = collector.find_alloc_rep(key);
+            if plan.scalar_allocs.contains_key(&rep) {
+                plan.scalar_exact_cha_sites.insert(site);
+            }
         }
     }
+
+    for (site, mat_args) in cha_mat_resolved {
+        let mut filtered: Vec<(usize, AllocKey)> = mat_args
+            .into_iter()
+            .filter(|&(_, rep)| plan.scalar_allocs.contains_key(&rep))
+            .collect();
+        if !filtered.is_empty() {
+            filtered.sort_unstable_by_key(|&(arg_i, _)| arg_i);
+            plan.cha_materialize_args.insert(site, filtered);
+        }
+    }
+
+    let call_recv_candidates = std::mem::take(&mut collector.call_recv_candidates);
+    for (site, val) in call_recv_candidates {
+        if let AbsVal::Alloc(key) = val {
+            let rep = collector.find_alloc_rep(key);
+            if plan.scalar_allocs.contains_key(&rep) {
+                plan.scalar_non_null_calls.insert(site);
+            }
+        }
+    }
+
+    invariants::populate_scalar_field_invariants(
+        inliner,
+        inline_plan,
+        indy_plan,
+        root_cf,
+        root_method,
+        root_class_ptr,
+        &mut plan,
+    );
 
     plan
 }
 
 #[cfg(test)]
 #[cfg(not(target_family = "wasm"))]
-mod tests {
-    use super::*;
-    use cranelift::codegen::settings::{self, Configurable};
-    use ristretto_classfile::{ConstantPool, Version};
-
-    struct TestAllocProvider;
-
-    impl InlineProvider for TestAllocProvider {
-        fn with_inline_callee(
-            &self,
-            _caller_class_ptr: usize,
-            _invoke_kind: u32,
-            _cp_index: u16,
-            _f: &mut super::super::InlineCalleeCallback<'_>,
-        ) -> bool {
-            false
-        }
-
-        fn resolve_alloc_info(&self, _class_ptr: usize, _cp_idx: u16) -> Option<ResolvedAllocInfo> {
-            Some(ResolvedAllocInfo {
-                type_id: 42,
-                alloc_size: 24,
-                is_initialized: true,
-                is_finalizable: false,
-                is_reference_subclass: false,
-                fields: Vec::new(),
-                owner: None,
-            })
-        }
-    }
-
-    fn build_method_with_perm(perm: Instruction) -> ClassFile<'static> {
-        let mut cp = ConstantPool::new();
-        let this_class = cp.add_class("TestEa").expect("this");
-        let super_class = cp.add_class("java/lang/Object").expect("super");
-        let name_idx = cp.add_utf8("make").expect("name");
-        let desc_idx = cp.add_utf8("([I)Ljava/lang/Object;").expect("desc");
-        let code_name = cp.add_utf8("Code").expect("code");
-        let obj_init = cp
-            .add_method_ref(super_class, "<init>", "()V")
-            .expect("init");
-        let code = vec![
-            Instruction::New(super_class),
-            Instruction::Dup,
-            Instruction::Invokespecial(obj_init),
-            Instruction::Astore_1,
-            Instruction::Aload_0,
-            Instruction::Iconst_0,
-            perm,
-            Instruction::Iaload,
-            Instruction::Iconst_1,
-            Instruction::Iadd,
-            Instruction::Iastore,
-            Instruction::Aload_1,
-            Instruction::Areturn,
-        ];
-        let method = Method {
-            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
-            name_index: name_idx,
-            descriptor_index: desc_idx,
-            attributes: vec![Attribute::Code {
-                name_index: code_name,
-                max_stack: 4,
-                max_locals: 2,
-                code,
-                exception_table: Vec::new(),
-                attributes: Vec::new(),
-            }],
-        };
-        ClassFile {
-            version: Version::Java8 { minor: 0 },
-            constant_pool: cp,
-            this_class,
-            super_class,
-            methods: vec![method],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn dup2_and_pop2_abort_escape_analysis_for_local_allocations() {
-        let mut flag_builder = settings::builder();
-        flag_builder.set("opt_level", "speed").expect("opt");
-        let flags = settings::Flags::new(flag_builder);
-        let isa = cranelift::native::builder()
-            .expect("native isa")
-            .finish(flags)
-            .expect("finish isa");
-        let inline_plan = AHashMap::default();
-
-        for perm in [Instruction::Dup2, Instruction::Pop2] {
-            let cf = build_method_with_perm(perm);
-            let plan = analyze_escape(
-                CompileTarget::Native(isa.as_ref()),
-                &TestAllocProvider,
-                &inline_plan,
-                &cf,
-                &cf.methods[0],
-                0x1000,
-            );
-            assert!(plan.scalar_allocs.is_empty());
-            assert!(plan.no_escape_allocs.is_empty());
-        }
-    }
-
-    #[test]
-    fn exception_handler_propagates_live_alloc_for_escape_and_lock_elision() {
-        use ristretto_classfile::attributes::ExceptionTableEntry;
-
-        let mut flag_builder = settings::builder();
-        flag_builder.set("opt_level", "speed").expect("opt");
-        let flags = settings::Flags::new(flag_builder);
-        let isa = cranelift::native::builder()
-            .expect("native isa")
-            .finish(flags)
-            .expect("finish isa");
-        let inline_plan = AHashMap::default();
-
-        // Mirrors javac bytecode for:
-        //   Object lock = new Object();
-        //   try { synchronized (lock) { throw exc; } } catch (Throwable t) { escape(lock); }
-        let mut cp = ConstantPool::new();
-        let this_class = cp.add_class("TestSyncCatch").expect("this");
-        let obj_class = cp.add_class("java/lang/Object").expect("obj");
-        let name_idx = cp.add_utf8("run").expect("name");
-        let desc_idx = cp.add_utf8("(Ljava/lang/Throwable;)V").expect("desc");
-        let code_name = cp.add_utf8("Code").expect("code");
-        let escape_ref = cp
-            .add_method_ref(this_class, "escape", "(Ljava/lang/Object;)V")
-            .expect("escape");
-        let code = vec![
-            Instruction::New(obj_class),           // 0
-            Instruction::Astore_1,                 // 3: lock = new Object()
-            Instruction::Aload_1,                  // 4
-            Instruction::Dup,                      // 5
-            Instruction::Astore_2,                 // 6
-            Instruction::Monitorenter,             // 7
-            Instruction::Aload_0,                  // 8
-            Instruction::Athrow,                   // 9
-            Instruction::Astore_3,                 // 10 (sync catch-all handler)
-            Instruction::Aload_2,                  // 11
-            Instruction::Monitorexit,              // 12
-            Instruction::Aload_3,                  // 13
-            Instruction::Athrow,                   // 14
-            Instruction::Astore_2,                 // 15 (outer catch handler)
-            Instruction::Aload_1,                  // 16
-            Instruction::Invokestatic(escape_ref), // 17: lock escapes in catch handler!
-            Instruction::Return,                   // 20
-        ];
-        let exception_table = vec![
-            ExceptionTableEntry {
-                range_pc: 8..13,
-                handler_pc: 10,
-                catch_type: 0,
-            },
-            ExceptionTableEntry {
-                range_pc: 4..15,
-                handler_pc: 15,
-                catch_type: 0,
-            },
-        ];
-        let method = Method {
-            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
-            name_index: name_idx,
-            descriptor_index: desc_idx,
-            attributes: vec![Attribute::Code {
-                name_index: code_name,
-                max_stack: 2,
-                max_locals: 4,
-                code,
-                exception_table,
-                attributes: Vec::new(),
-            }],
-        };
-        let cf = ClassFile {
-            version: Version::Java8 { minor: 0 },
-            constant_pool: cp,
-            this_class,
-            super_class: obj_class,
-            methods: vec![method],
-            ..Default::default()
-        };
-
-        let plan = analyze_escape(
-            CompileTarget::Native(isa.as_ref()),
-            &TestAllocProvider,
-            &inline_plan,
-            &cf,
-            &cf.methods[0],
-            0x1000,
-        );
-        // Because `lock` escapes in the outer catch handler at BCI 17, neither the `monitorenter`
-        // at BCI 7 nor the `monitorexit` at BCI 12 may be elided.
-        assert!(plan.no_escape_allocs.is_empty());
-        assert!(plan.no_escape_lock_sites.is_empty());
-    }
-}
+mod tests;

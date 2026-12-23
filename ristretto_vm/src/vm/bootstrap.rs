@@ -199,7 +199,7 @@ impl VM {
                     #[cfg(not(target_family = "wasm"))]
                     socket_handles: HandleManager::new(),
                     member_handles: HandleManager::new(),
-                    string_pool: StringPool::new(),
+                    string_pool: Arc::new(StringPool::new()),
                     call_site_cache: CallSiteCache::new(),
                     resolved_constants: ReferenceCache::new(),
                     method_ref_cache: MethodRefCache::new(),

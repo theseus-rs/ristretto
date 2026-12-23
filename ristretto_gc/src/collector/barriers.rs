@@ -111,7 +111,84 @@ impl GarbageCollector {
         self.remove_global_root_with_satb(slot, header);
     }
 
-    /// Returns or lazily assigns the stable 48-bit [`ObjectId`] stored inside `header`'s mark word.
+    /// Synchronizes with all currently attached mutator threads via a thread-local memory fence
+    /// handshake (detaching the calling thread first if attached so concurrent callers never
+    /// deadlock). Used by CHA invalidation to establish a global happens-before boundary before
+    /// newly linked subclasses can be instantiated.
+    #[cold]
+    pub fn execute_fence_handshake(&self) {
+        self.handshake
+            .detach_current_mutator_while(|| self.handshake.execute_fence_handshake());
+    }
+
+    /// Revokes any biased-lock ownership stored in `header`'s mark word (`BIAS_OWNER_MASK != 0`),
+    /// transitioning an unheld biased header cleanly back to unbiased unlocked (`00`) after a
+    /// thread-local fence handshake guarantees the former owner has either exited or inflated
+    /// the monitor. Preserves `HASH_BIT` and `ID_HASH_MASK` untouched.
+    ///
+    /// # Safety
+    /// `header` must point to a valid live object allocated in this collector.
+    #[cold]
+    pub unsafe fn revoke_biased_lock(&self, header: *const ObjectHeader) {
+        use crate::header::{BIAS_OWNER_MASK, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT};
+
+        // SAFETY: caller guarantees `header` is live.
+        let mw = unsafe { &(*header).mark_word };
+        let initial = mw.load(Ordering::Acquire);
+        if (initial & BIAS_OWNER_MASK) == 0 {
+            return;
+        }
+        // Detach the calling thread's active MutatorSlot (if any) BEFORE acquiring
+        // `bias_revoke_lock` or running `execute_fence_handshake` so two concurrent revokers (or
+        // a revoker racing a GC handshake) can never AB-BA deadlock while attached.
+        self.handshake.detach_current_mutator_while(|| {
+            let _guard = self
+                .bias_revoke_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut word = mw.load(Ordering::Acquire);
+            let owner_bits = loop {
+                let cur_owner = word & BIAS_OWNER_MASK;
+                if cur_owner == 0 {
+                    return;
+                }
+                match word & LOCK_MASK {
+                    THIN_LOCK_BIT => {
+                        let next = (word & !LOCK_MASK) | THIN_CONTENDED_BITS;
+                        match mw.compare_exchange_weak(
+                            word,
+                            next,
+                            Ordering::SeqCst,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break cur_owner,
+                            Err(observed) => word = observed,
+                        }
+                    }
+                    THIN_CONTENDED_BITS => break cur_owner,
+                    _ => return,
+                }
+            };
+            self.handshake.execute_fence_handshake();
+            // Because `bias_revoke_lock` serializes all biased `01 -> 11` transitions (and
+            // `try_inflate_header_sync` never sets `11` on biased headers), observing the exact
+            // same `owner_bits` still in `THIN_CONTENDED_BITS` after `execute_fence_handshake`
+            // proves the owner was not holding this lock and no ABA re-bias occurred.
+            let mut after = mw.load(Ordering::Acquire);
+            while (after & BIAS_OWNER_MASK) == owner_bits
+                && (after & LOCK_MASK) == THIN_CONTENDED_BITS
+            {
+                let unbiased = after & !(LOCK_MASK | BIAS_OWNER_MASK);
+                match mw.compare_exchange_weak(after, unbiased, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => return,
+                    Err(observed) => after = observed,
+                }
+            }
+        });
+    }
+
+    /// Returns or lazily assigns the stable 36-bit [`ObjectId`] stored inside `header`'s mark word.
     ///
     /// # Safety
     /// `header` must point to a valid live object allocated in this collector.
@@ -553,7 +630,11 @@ impl GarbageCollector {
 
     /// Removes a manual global root previously registered via [`Self::add_root`].
     pub fn remove_root_by_id(&self, id: usize) {
-        if let Some(header) = self.global_roots.remove(GlobalRootSlot::from_usize(id)) {
+        let slot = GlobalRootSlot::from_usize(id);
+        if let Some(header) = self.global_roots.peek(slot) {
+            self.satb_record_if_active(header);
+        }
+        if let Some(header) = self.global_roots.remove(slot) {
             self.satb_record_if_active(header);
         }
     }

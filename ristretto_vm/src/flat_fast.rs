@@ -19,13 +19,13 @@ use ristretto_classloader::gc_object::{
 };
 use ristretto_classloader::{
     AtomicPrimitiveElement, Class, FastArrayAccess, FastRefStore, FlatFieldKind, GcObject,
-    RawFieldValue,
+    GcObjectWeak, RawFieldValue,
 };
 use ristretto_gc::{GarbageCollector, HeapRef};
 use std::sync::{Arc, OnceLock};
 
 /// Cached resolved target for fast synchronous `checkcast` and `instanceof` execution.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum CachedTypeCheck {
     /// Primitive array target (`[Z`, `[B`, `[C`, `[S`, `[I`, `[J`, `[F`, `[D`).
     /// Matches iff `header.type_id == target`.
@@ -33,11 +33,16 @@ pub(crate) enum CachedTypeCheck {
     /// `java/lang/Object`; matches every non-null object or array.
     AnyObject,
     /// Concrete non-interface class or reference array `type_id`.
-    /// Exact match guarantees `true`; mismatch guarantees `false` when `is_final_non_array` is set.
+    /// Exact match guarantees `true`; mismatch guarantees `false` when `is_final_non_array` is set,
+    /// or walks the superclass hierarchy synchronously when `target` is a non-array class.
     ExactClass {
         type_id: u32,
         is_final_non_array: bool,
+        target: Option<Arc<Class>>,
     },
+    /// Non-array interface or abstract class target checked synchronously via superclass /
+    /// interface hierarchy traversal.
+    Hierarchy(Arc<Class>),
 }
 
 /// Cached allocation and type-check metadata for a class constant-pool entry.
@@ -49,6 +54,8 @@ pub(crate) struct AllocRefEntry {
     pub(crate) ref_array: OnceLock<(u32, Arc<Class>)>,
     /// Resolved target metadata for synchronous `checkcast` and `instanceof` fast paths.
     pub(crate) type_check: OnceLock<CachedTypeCheck>,
+    /// Weak reference to a resolved constant-pool `String` or `Class` object for synchronous `ldc`.
+    pub(crate) ldc_ref: OnceLock<GcObjectWeak>,
 }
 
 impl AllocRefEntry {
@@ -71,10 +78,22 @@ impl AllocRefEntry {
         {
             return true;
         }
-        if let Some(CachedTypeCheck::ExactClass { type_id, .. }) = self.type_check.get()
-            && unloaded_type_ids.contains(type_id)
-        {
-            return true;
+        match self.type_check.get() {
+            Some(CachedTypeCheck::ExactClass {
+                type_id, target, ..
+            }) if unloaded_type_ids.contains(type_id)
+                || target
+                    .as_ref()
+                    .is_some_and(|c| unloaded_class_ptrs.contains(&(Arc::as_ptr(c) as usize))) =>
+            {
+                return true;
+            }
+            Some(CachedTypeCheck::Hierarchy(class))
+                if unloaded_class_ptrs.contains(&(Arc::as_ptr(class) as usize)) =>
+            {
+                return true;
+            }
+            _ => {}
         }
         false
     }
@@ -120,6 +139,83 @@ pub(crate) fn try_deflate_monitor_sync(href: HeapRef) {
 pub(crate) fn header_class_ref(gc: &GarbageCollector, href: HeapRef) -> Option<&Class> {
     // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
     unsafe { flat_header_class_ref(gc, href.0) }
+}
+
+/// Recursively checks whether `src` or any of its superinterfaces equals `target`.
+fn implements_interface_direct(target: &Class, src: &Class) -> bool {
+    let Ok(interfaces) = src.interfaces() else {
+        return false;
+    };
+    for iface in &interfaces {
+        if std::ptr::eq(target, iface.as_ref()) || implements_interface_direct(target, iface) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Synchronously checks whether a loaded class `src` is assignable to a non-array `target` class
+/// or interface (`!target.is_array()`).
+#[inline]
+#[must_use]
+pub(crate) fn is_non_array_assignable_sync(target: &Class, src: &Class) -> bool {
+    if std::ptr::eq(target, src) || target.name() == "java/lang/Object" {
+        return true;
+    }
+    if target.is_interface() {
+        if implements_interface_direct(target, src) {
+            return true;
+        }
+        let mut cur = src.parent().ok().flatten();
+        while let Some(parent) = cur {
+            if implements_interface_direct(target, &parent) {
+                return true;
+            }
+            cur = parent.parent().ok().flatten();
+        }
+        return false;
+    }
+    let mut cur = src.parent().ok().flatten();
+    while let Some(parent) = cur {
+        if std::ptr::eq(target, parent.as_ref()) {
+            return true;
+        }
+        cur = parent.parent().ok().flatten();
+    }
+    false
+}
+
+/// Evaluates a cached `checkcast`/`instanceof` check synchronously against a non-null `href`.
+/// Returns `None` when the check requires asynchronous reference-array element resolution.
+#[inline]
+#[must_use]
+pub(crate) fn matches_type_check_sync(
+    gc: &GarbageCollector,
+    check: &CachedTypeCheck,
+    href: HeapRef,
+) -> Option<bool> {
+    match check {
+        CachedTypeCheck::AnyObject => Some(true),
+        CachedTypeCheck::PrimitiveArray(tid) => Some(header_type_id(href) == *tid),
+        CachedTypeCheck::ExactClass {
+            type_id,
+            is_final_non_array,
+            target,
+        } => {
+            if header_type_id(href) == *type_id {
+                Some(true)
+            } else if *is_final_non_array {
+                Some(false)
+            } else if let Some(target_cls) = target {
+                header_class_ref(gc, href).map(|src| is_non_array_assignable_sync(target_cls, src))
+            } else {
+                None
+            }
+        }
+        CachedTypeCheck::Hierarchy(target_cls) => {
+            header_class_ref(gc, href).map(|src| is_non_array_assignable_sync(target_cls, src))
+        }
+    }
 }
 
 /// Reads an instance field directly at `byte_offset` into a `Copy` [`FrameValue`].
@@ -338,6 +434,7 @@ mod tests {
         let _ = entry_tc.type_check.set(CachedTypeCheck::ExactClass {
             type_id: 303,
             is_final_non_array: true,
+            target: None,
         });
         assert!(!entry_tc.references_unloaded(&empty_ptrs, &empty_tids));
         tids.insert(303);

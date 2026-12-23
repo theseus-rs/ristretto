@@ -57,6 +57,18 @@ impl LocalVariables {
         indices
     }
 
+    /// Returns `true` if `(index, kind)` is declared (either mutable or immutable).
+    #[inline]
+    pub(crate) fn has_slot(&self, index: usize, kind: StackType) -> bool {
+        self.immutable.contains_key(&(index, kind)) || self.variables.contains_key(&(index, kind))
+    }
+
+    /// Returns `true` if `(index, kind)` is declared as a mutable SSA variable.
+    #[inline]
+    pub(crate) fn has_mutable(&self, index: usize, kind: StackType) -> bool {
+        self.variables.contains_key(&(index, kind))
+    }
+
     /// Declares a read-only SSA value for `(index, kind)` that is never written after entry.
     pub(crate) fn declare_immutable(&mut self, index: usize, kind: StackType, value: Value) {
         self.immutable.insert((index, kind), value);

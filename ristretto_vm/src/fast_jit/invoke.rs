@@ -1,7 +1,7 @@
 use super::exceptions::record_error;
 use super::{
-    arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
-    guard_ffi, refresh_vector_type_ids, run_async_gc_safe_coop_then, with_fast_jit_stack,
+    arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, guard_ffi,
+    refresh_vector_type_ids, run_async_gc_safe_coop_then, with_fast_jit_stack,
 };
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
@@ -13,7 +13,7 @@ use ristretto_classloader::{Class, GcObject, Method, Value};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
-    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext,
+    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext, InvokeSlowSite,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -24,19 +24,22 @@ use std::sync::atomic::Ordering;
 )]
 pub(super) extern "C" fn jit_fast_invoke_slow(
     ctx: *mut FastJitContext,
-    bci: i32,
-    class_ptr: *const u8,
-    kind_code: i32,
-    cp_idx: i32,
-    ic_ptr: *const CallIc,
-    ic_table_ptr: *const FastIcTable,
+    site_ptr: *const InvokeSlowSite,
     args_ptr: *const u64,
-    nargs: i32,
 ) -> i64 {
     guard_ffi(
         ctx,
         "jit_fast_invoke_slow",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `site_ptr` points to an immutable `InvokeSlowSite` pinned in `ic_table`.
+            let site = unsafe { *site_ptr };
+            let bci = site.bci;
+            let class_ptr = site.class_ptr as *const u8;
+            let kind_code = site.kind_code;
+            let cp_idx = site.cp_idx;
+            let ic_ptr = site.ic_ptr as *const CallIc;
+            let ic_table_ptr = site.ic_table_ptr as *const FastIcTable;
+            let nargs = site.nargs;
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: when non-null, `ic_ptr` points to a pinned `CallIc` owned by `ic_table`
@@ -81,7 +84,6 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             // concurrent class redefinition (`FastIcTable::reset_calls`) prevents publishing a
             // stale pre-redefinition `fn_ptr` or `SLOW_ONLY` state afterwards.
             let call_epoch = ic_table.call_epoch();
-            let raw_args = raw_args_slice.to_vec();
             let invoke_kind = match kind_code as u32 {
                 FAST_INVOKE_STATIC => InvokeKind::Static,
                 FAST_INVOKE_SPECIAL => InvokeKind::Special,
@@ -129,10 +131,11 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let vm = vm_ctx.vm.clone();
             let gc = vm_ctx.gc.clone();
             let has_recv = invoke_kind != InvokeKind::Static;
-            // Synchronously parse the symbolic method descriptor and root every reference
-            // argument (including receiver) BEFORE entering the async future so cooperative
-            // `wasm32` suspension never leaves raw `ObjectHeader` pointers unrooted across `.await`.
-            let pre_rooted: Option<(Vec<Value>, Option<FieldType>, u32)> = u16::try_from(cp_idx)
+            // Synchronously parse the symbolic method descriptor directly from raw UTF-8 bytes
+            // (zero `FieldType` / `String` / `Vec` allocations) and root every reference argument
+            // (including receiver) BEFORE entering the async future so cooperative `wasm32`
+            // suspension never leaves raw `ObjectHeader` pointers unrooted across `.await`.
+            let pre_rooted: Option<(Vec<Value>, u8, u32)> = u16::try_from(cp_idx)
                 .ok()
                 .and_then(|cp_index| {
                     caller_cf
@@ -149,33 +152,14 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     caller_cf.constant_pool.try_get_name_and_type(*nat_idx).ok()
                 })
                 .and_then(|(_, desc_idx)| caller_cf.constant_pool.try_get_utf8(*desc_idx).ok())
-                .and_then(|desc| FieldType::parse_method_descriptor(desc).ok())
-                .map(|(param_types, ret_type)| {
-                    let mut parameters = Vec::with_capacity(raw_args.len());
-                    let mut arg_iter = raw_args.iter().copied();
-                    let recv_tid = if has_recv {
-                        let raw_recv = arg_iter.next().unwrap_or(0);
-                        let recv_ptr = raw_recv as usize as *mut ObjectHeader;
-                        let tid = if recv_ptr.is_null() {
-                            0
-                        } else {
-                            // SAFETY: receiver is live and rooted by caller's ShadowFrame.
-                            unsafe { (*recv_ptr).type_id }
-                        };
-                        parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
-                            &gc,
-                            HeapRef(recv_ptr),
-                        )));
-                        tid
-                    } else {
-                        0
-                    };
-                    for (ft, raw) in param_types.iter().zip(arg_iter) {
-                        parameters.push(decode_field_bits(&gc, ft, raw as i64));
-                    }
-                    (parameters, ret_type, recv_tid)
+                .and_then(|desc| {
+                    decode_raw_args_and_ret_tag(&gc, desc.as_bytes(), has_recv, raw_args_slice)
                 });
-            let raw_args_for_async = raw_args.clone();
+            let raw_args_for_async = if pre_rooted.is_some() {
+                Vec::new()
+            } else {
+                raw_args_slice.to_vec()
+            };
             let thread_fin = thread.clone();
 
             let caller_final_non_finalizable = vm
@@ -194,34 +178,54 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         invoke_kind,
                     )
                     .await?;
-                    let (parameters, ret_type, recv_tid) = if let Some(pre) = pre_rooted {
+                    let (parameters, ret_tag, recv_tid) = if let Some(pre) = pre_rooted {
                         pre
                     } else {
                         let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
-                        let (param_types, ret_type) = FieldType::parse_method_descriptor(&desc)?;
-                        let mut parameters = Vec::with_capacity(raw_args_for_async.len());
-                        let mut arg_iter = raw_args_for_async.iter().copied();
-                        let recv_tid = if has_recv {
-                            let raw_recv = arg_iter.next().unwrap_or(0);
-                            let recv_ptr = raw_recv as usize as *mut ObjectHeader;
-                            let tid = if recv_ptr.is_null() {
-                                0
-                            } else {
-                                // SAFETY: fallback only reached when CP lookup failed synchronously.
-                                unsafe { (*recv_ptr).type_id }
-                            };
-                            parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
-                                &gc,
-                                HeapRef(recv_ptr),
-                            )));
-                            tid
+                        if let Some(parsed) = decode_raw_args_and_ret_tag(
+                            &gc,
+                            desc.as_bytes(),
+                            has_recv,
+                            &raw_args_for_async,
+                        ) {
+                            parsed
                         } else {
-                            0
-                        };
-                        for (ft, raw) in param_types.iter().zip(arg_iter) {
-                            parameters.push(decode_field_bits(&gc, ft, raw as i64));
+                            let (param_types, ret_type) =
+                                FieldType::parse_method_descriptor(&desc)?;
+                            let mut parameters = Vec::with_capacity(raw_args_for_async.len());
+                            let mut arg_iter = raw_args_for_async.iter().copied();
+                            let recv_tid = if has_recv {
+                                let raw_recv = arg_iter.next().unwrap_or(0);
+                                let recv_ptr = raw_recv as usize as *mut ObjectHeader;
+                                let tid = if recv_ptr.is_null() {
+                                    0
+                                } else {
+                                    // SAFETY: fallback only reached when CP lookup failed synchronously.
+                                    unsafe { (*recv_ptr).type_id }
+                                };
+                                parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
+                                    &gc,
+                                    HeapRef(recv_ptr),
+                                )));
+                                tid
+                            } else {
+                                0
+                            };
+                            for (ft, raw) in param_types.iter().zip(arg_iter) {
+                                parameters.push(decode_field_bits(&gc, ft, raw as i64));
+                            }
+                            let ret_tag = match ret_type {
+                                None => b'V',
+                                Some(FieldType::Base(ristretto_classfile::BaseType::Long)) => b'J',
+                                Some(FieldType::Base(ristretto_classfile::BaseType::Double)) => {
+                                    b'D'
+                                }
+                                Some(FieldType::Base(ristretto_classfile::BaseType::Float)) => b'F',
+                                Some(FieldType::Base(_)) => b'I',
+                                Some(FieldType::Object(_) | FieldType::Array(_)) => b'L',
+                            };
+                            (parameters, ret_tag, recv_tid)
                         }
-                        (parameters, ret_type, recv_tid)
                     };
 
                     let (target_class, target_method, intrinsic) = match invoke_kind {
@@ -444,7 +448,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             .is_none_or(|c| c.is_fast_rejected(&target_class, &target_method));
                     Ok(InvokeSlowOutcome::Executed {
                         result,
-                        ret_type,
+                        ret_tag,
                         promoted_callee,
                         recv_tid,
                         devirtualizable,
@@ -558,13 +562,13 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     // Immediately invoke the compiled callee directly on this thread!
                     let ret = with_fast_jit_stack(|| {
                         // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
-                        unsafe { callee_fn.call_raw(jit_ctx, &raw_args) }
+                        unsafe { callee_fn.call_raw(jit_ctx, raw_args_slice) }
                     });
                     ret as i64
                 }
                 Ok(InvokeSlowOutcome::Executed {
                     result,
-                    ret_type,
+                    ret_tag,
                     promoted_callee,
                     recv_tid,
                     devirtualizable,
@@ -634,7 +638,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 ic_table.try_populate_call(ic, call_epoch, CallIcTarget::SlowOnly);
                         }
                     }
-                    encode_opt_value(result, ret_type.as_ref()) as i64
+                    encode_opt_value_tag(result, ret_tag) as i64
                 }
                 Err(err) => {
                     record_error(jit_ctx, vm_ctx, bci, err);
@@ -677,26 +681,30 @@ fn notify_call_ic_population(
         return;
     }
     if populated {
-        if compiler.compiled_tier(&root_method).is_some_and(|t| t >= 2) {
-            // Register this Tier-2 function on the reopt watchlist when a speculatively guarded
-            // inline misses; `pic_miss_reopt_ready` itself is only set by compiled `miss_block`
+        if ic.is_guarded_miss()
+            && (!cfg!(target_family = "wasm")
+                || !crate::jit::is_jdk_class_name(root_owner.class.name()))
+        {
+            // Register any Tier-1/Tier-2 function whose speculatively guarded inline misses on the
+            // reopt watchlist; `pic_miss_reopt_ready` itself is only set by compiled `miss_block`
             // code once runtime guard misses cross `GUARDED_MISS_REOPT_THRESHOLD`.
-            if ic.is_guarded_miss()
-                && (!cfg!(target_family = "wasm")
-                    || !crate::jit::is_jdk_class_name(root_owner.class.name()))
-            {
-                compiler.register_reopt_candidate(&root_owner.class, &root_method);
-            }
+            compiler.register_reopt_candidate(&root_owner.class, &root_method);
+        } else if compiler.compiled_tier(&root_method).is_some_and(|t| t >= 2) {
+            // Non-guarded-miss Tier-2+ call sites do not trigger PIC-heal recompilation.
         } else if !cfg!(target_family = "wasm")
             || (!crate::jit::is_jdk_class_name(root_owner.class.name())
                 && root_method.name() != "<init>"
                 && (root_method.code().len() <= 640
                     || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())))
         {
-            if cfg!(target_family = "wasm") && vm.configuration().batch_compilation() {
-                // On single-threaded `wasm32`, defer Tier-1 -> Tier-2 promotion until the function
-                // crosses `FastIcTable::T1_PROMOTE_THRESHOLD` invocations (or is sampled at a
-                // safepoint), preventing cold 1-shot methods from burning synchronous T2 compiles.
+            if (cfg!(target_family = "wasm") && vm.configuration().batch_compilation())
+                || (!cfg!(target_family = "wasm")
+                    && !ristretto_jit::fast::FastCompiler::has_loop(root_method.definition()))
+            {
+                // Defer loop-free Tier-1 -> Tier-2 promotion until the function crosses
+                // `FastIcTable::T1_PROMOTE_THRESHOLD` invocations (preventing cold 1-shot
+                // constructors/helpers from burning Tier-2 compile time while still promoting
+                // every hot Tier-1 method).
                 compiler.register_reopt_candidate(&root_owner.class, &root_method);
             } else {
                 compiler.maybe_enqueue_tier2_from_ic(vm, &root_owner.class, &root_method);
@@ -718,10 +726,119 @@ enum InvokeSlowOutcome {
     },
     Executed {
         result: Option<Value>,
-        ret_type: Option<FieldType>,
+        ret_tag: u8,
         promoted_callee: Option<Arc<FastFunction>>,
         recv_tid: u32,
         devirtualizable: bool,
         mark_slow_only: bool,
     },
+}
+
+/// Zero-allocation JVM method descriptor byte scanner that decodes `raw_args` into rooted
+/// `Value`s and returns the return-type descriptor tag byte (`b'V'`, `b'J'`, `b'D'`, `b'F'`,
+/// `b'I'`, `b'L'`, etc.) along with the receiver's `type_id` (or `0`).
+#[inline]
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn decode_raw_args_and_ret_tag(
+    gc: &Arc<ristretto_gc::GarbageCollector>,
+    desc: &[u8],
+    has_recv: bool,
+    raw_args: &[u64],
+) -> Option<(Vec<Value>, u8, u32)> {
+    if desc.first().copied() != Some(b'(') {
+        return None;
+    }
+    let mut parameters = Vec::with_capacity(raw_args.len());
+    let mut arg_idx = 0usize;
+    let recv_tid = if has_recv {
+        let raw_recv = *raw_args.get(arg_idx)?;
+        arg_idx += 1;
+        let recv_ptr = raw_recv as usize as *mut ObjectHeader;
+        let tid = if recv_ptr.is_null() {
+            0
+        } else {
+            // SAFETY: receiver is live and rooted by caller's ShadowFrame.
+            unsafe { (*recv_ptr).type_id }
+        };
+        parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
+            gc,
+            HeapRef(recv_ptr),
+        )));
+        tid
+    } else {
+        0
+    };
+    let mut i = 1usize;
+    while let Some(&b) = desc.get(i) {
+        if b == b')' {
+            let ret_tag = *desc.get(i + 1)?;
+            if arg_idx != raw_args.len() {
+                return None;
+            }
+            return Some((parameters, ret_tag, recv_tid));
+        }
+        let raw = *raw_args.get(arg_idx)?;
+        arg_idx += 1;
+        match b {
+            b'B' | b'C' | b'I' | b'S' | b'Z' => {
+                parameters.push(Value::Int(raw as i32));
+                i += 1;
+            }
+            b'J' => {
+                parameters.push(Value::Long(raw as i64));
+                i += 1;
+            }
+            b'F' => {
+                parameters.push(Value::Float(f32::from_bits(raw as u32)));
+                i += 1;
+            }
+            b'D' => {
+                parameters.push(Value::Double(f64::from_bits(raw)));
+                i += 1;
+            }
+            b'L' => {
+                let semi = desc.get(i + 1..)?.iter().position(|&c| c == b';')?;
+                i += semi + 2;
+                parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
+                    gc,
+                    HeapRef(raw as usize as *mut ObjectHeader),
+                )));
+            }
+            b'[' => {
+                i += 1;
+                while desc.get(i) == Some(&b'[') {
+                    i += 1;
+                }
+                match desc.get(i).copied()? {
+                    b'L' => {
+                        let semi = desc.get(i + 1..)?.iter().position(|&c| c == b';')?;
+                        i += semi + 2;
+                    }
+                    b'B' | b'C' | b'D' | b'F' | b'I' | b'J' | b'S' | b'Z' => {
+                        i += 1;
+                    }
+                    _ => return None,
+                }
+                parameters.push(Value::Object(GcObject::from_heap_ref_rooted(
+                    gc,
+                    HeapRef(raw as usize as *mut ObjectHeader),
+                )));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[inline]
+#[expect(clippy::cast_sign_loss)]
+fn encode_opt_value_tag(val: Option<Value>, ret_tag: u8) -> u64 {
+    match (ret_tag, val) {
+        (b'J', Some(Value::Long(v))) => v as u64,
+        (b'D', Some(Value::Double(v))) => v.to_bits(),
+        (b'F', Some(Value::Float(v))) => u64::from(v.to_bits()),
+        (b'B' | b'C' | b'I' | b'S' | b'Z', Some(Value::Int(v))) => i64::from(v) as u64,
+        (b'L' | b'[', Some(Value::Object(Some(obj)))) => obj.header_ptr() as usize as u64,
+        _ => 0,
+    }
 }

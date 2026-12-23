@@ -1,5 +1,6 @@
 use crate::foreign_memory;
 use crate::jdk;
+pub use crate::jdk::internal::misc::r#unsafe::unpark_fast;
 use ristretto_classfile::JAVA_8;
 use ristretto_classfile::VersionSpecification::LessThanOrEqual;
 use ristretto_classloader::Value;
@@ -973,7 +974,11 @@ pub fn try_monitor_enter<T: Thread + 'static>(
     Ok(Some(Value::from(acquired)))
 }
 
-#[intrinsic_method("sun/misc/Unsafe.unpark(Ljava/lang/Object;)V", LessThanOrEqual(JAVA_8))]
+#[intrinsic_method(
+    "sun/misc/Unsafe.unpark(Ljava/lang/Object;)V",
+    LessThanOrEqual(JAVA_8),
+    fast_sync = unpark_fast
+)]
 pub async fn unpark<T: Thread + 'static>(
     thread: Arc<T>,
     parameters: Parameters,

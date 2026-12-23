@@ -14,7 +14,7 @@ use crate::Error::InternalError;
 use crate::thread::DeoptFrameInput;
 use ristretto_classloader::{GcObject, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
-use ristretto_jit::fast::{DeoptReason, FastIcTable, FastJitContext, FastValueKind};
+use ristretto_jit::fast::{DeoptReason, DeoptTrapSite, FastIcTable, FastJitContext, FastValueKind};
 use std::sync::Arc;
 
 #[inline]
@@ -44,15 +44,18 @@ fn decode_deopt_value(gc: &Arc<GarbageCollector>, kind: FastValueKind, raw: u64)
 )]
 pub(super) extern "C" fn jit_fast_deopt_trap(
     ctx: *mut FastJitContext,
-    site_id: i32,
-    ic_table_ptr: *const FastIcTable,
+    desc_ptr: *const DeoptTrapSite,
     vals_ptr: *const u64,
-    nvals: i32,
 ) -> i64 {
     guard_ffi(
         ctx,
         "jit_fast_deopt_trap",
         std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `desc_ptr` points to an immutable `DeoptTrapSite` pinned in `ic_table`.
+            let desc = unsafe { *desc_ptr };
+            let site_id = desc.site_id;
+            let ic_table_ptr = desc.ic_table_ptr as *const FastIcTable;
+            let nvals = desc.nvals;
             // SAFETY: JIT passes the live pinned `FastJitContext` from `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: `ic_table_ptr` points to the active compiled function's pinned `FastIcTable`.

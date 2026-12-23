@@ -5,7 +5,12 @@ pub(crate) const DEFAULT_ALLOCATION_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const DEFAULT_TARGET_GC_CPU_PERCENT: u8 = 8;
 pub(crate) const DEFAULT_PROMOTION_AGE: usize = 2;
 pub(crate) const DEFAULT_FULL_COLLECTION_INTERVAL: usize = 16;
+#[cfg(not(target_family = "wasm"))]
 const DEFAULT_INCREMENTAL_STEP_SIZE: usize = 1_000;
+/// Smaller per-step mark work budget on single-threaded `wasm32` so individual cooperative GC
+/// slices stay well below 0.25 ms and do not introduce interactive frame/timer jitter.
+#[cfg(target_family = "wasm")]
+const DEFAULT_INCREMENTAL_STEP_SIZE: usize = 160;
 
 /// Configuration for the garbage collector.
 #[derive(Debug, Clone)]
@@ -383,7 +388,7 @@ mod tests {
         let config = Configuration::default();
         assert_eq!(config.threads, 0);
         assert_eq!(config.allocation_threshold, 8 * 1024 * 1024);
-        assert_eq!(config.incremental_step_size, 1000);
+        assert_eq!(config.incremental_step_size, DEFAULT_INCREMENTAL_STEP_SIZE);
         assert_eq!(config.max_heap_bytes, usize::MAX);
         assert_eq!(config.initial_heap_bytes, 0);
         assert_eq!(config.promotion_age, 2);
@@ -411,7 +416,7 @@ mod tests {
         let config = ConfigurationBuilder::new().build();
         assert_eq!(config.threads, 0);
         assert_eq!(config.allocation_threshold, 8 * 1024 * 1024);
-        assert_eq!(config.incremental_step_size, 1000);
+        assert_eq!(config.incremental_step_size, DEFAULT_INCREMENTAL_STEP_SIZE);
         assert_eq!(config.max_heap_bytes, usize::MAX);
     }
 

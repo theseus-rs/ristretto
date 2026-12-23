@@ -793,8 +793,10 @@ pub struct InstanceLayout {
     reference_fields: Option<Arc<ReferenceSlots>>,
     /// Byte offset of `java.lang.ref.Reference.referent` when `reference_kind.is_some()`.
     pub referent_byte_offset: Option<u32>,
-    /// Whether this class or any non-`java/lang/Object` ancestor declares `finalize()V`.
+    /// Whether this class or any non-`java/lang/Object` ancestor declares a non-empty `finalize()V`.
     pub has_finalizer: bool,
+    /// Whether this class (or an ancestor/superinterface) implements `java/lang/Cloneable`.
+    pub is_cloneable: bool,
 }
 
 /// Pack a class's declared fields starting at `start_offset`, preserving inherited offsets verbatim.
@@ -955,8 +957,22 @@ impl Class {
             .as_deref()
             .and_then(|slots| slots.referent)
             .and_then(|slot| slot_offsets.get(slot).copied());
-        let has_finalizer = parent_layout.is_some_and(|layout| layout.has_finalizer)
-            || (self.name() != "java/lang/Object" && self.method("finalize", "()V").is_some());
+        let has_finalizer = if let Some(m) = self
+            .method("finalize", "()V")
+            .filter(|m| !m.is_static() && !m.is_private())
+        {
+            self.name() != "java/lang/Object" && !Self::is_empty_finalize(&m)
+        } else {
+            parent_layout.is_some_and(|layout| layout.has_finalizer)
+        };
+        let is_cloneable = self.name() == "java/lang/Cloneable"
+            || parent_layout.is_some_and(|layout| layout.is_cloneable)
+            || interfaces.iter().any(|iface| {
+                iface
+                    .field_layout
+                    .get()
+                    .is_some_and(|layout| layout.is_cloneable)
+            });
         let _ = self.field_layout.set(InstanceLayout {
             fields: fields.into_boxed_slice(),
             slot_offsets: slot_offsets.into_boxed_slice(),
@@ -968,8 +984,44 @@ impl Class {
             reference_fields,
             referent_byte_offset,
             has_finalizer,
+            is_cloneable,
         });
         Ok(())
+    }
+
+    fn implements_cloneable_interface(&self) -> bool {
+        let mut stack = Vec::new();
+        if self.name() == "java/lang/Cloneable" {
+            return true;
+        }
+        if let Ok(ifaces) = self.interfaces() {
+            stack.extend(ifaces);
+        }
+        while let Some(iface) = stack.pop() {
+            if iface.name() == "java/lang/Cloneable"
+                || iface.field_layout.get().is_some_and(|l| l.is_cloneable)
+            {
+                return true;
+            }
+            if let Ok(parents) = iface.interfaces() {
+                stack.extend(parents);
+            }
+        }
+        false
+    }
+
+    fn reference_slots_for(object_fields: &[Arc<Field>], inherited: usize) -> Arc<ReferenceSlots> {
+        use JavaReferenceField::{Discovered, Queue, Referent};
+        let slot = |member: JavaReferenceField| {
+            member
+                .declared_index(object_fields)
+                .map(|index| inherited + index)
+        };
+        Arc::new(ReferenceSlots {
+            referent: slot(Referent),
+            discovered: slot(Discovered),
+            queue: slot(Queue),
+        })
     }
 
     /// Borrow the packed flat instance layout of a linked class, or compute it for unlinked classes.
@@ -993,6 +1045,7 @@ impl Class {
         let mut ref_kind = None;
         let mut ref_fields: Option<Arc<ReferenceSlots>> = None;
         let mut has_finalizer = false;
+        let mut is_cloneable = false;
         for ancestor in &chain {
             let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
                 pack_class_fields(layout.as_ref(), ancestor.object_fields());
@@ -1001,22 +1054,21 @@ impl Class {
             if let Some(k) = ancestor.declared_reference_kind() {
                 ref_kind = Some(k);
             }
-            if ancestor.name() != "java/lang/Object" && ancestor.method("finalize", "()V").is_some()
+            if let Some(m) = ancestor
+                .method("finalize", "()V")
+                .filter(|m| !m.is_static() && !m.is_private())
             {
-                has_finalizer = true;
+                has_finalizer =
+                    ancestor.name() != "java/lang/Object" && !Self::is_empty_finalize(&m);
+            }
+            if !is_cloneable {
+                is_cloneable = ancestor.implements_cloneable_interface();
             }
             if ancestor.name() == "java/lang/ref/Reference" {
-                use JavaReferenceField::{Discovered, Queue, Referent};
-                let slot = |member: JavaReferenceField| {
-                    member
-                        .declared_index(ancestor.object_fields())
-                        .map(|index| inherited + index)
-                };
-                ref_fields = Some(Arc::new(ReferenceSlots {
-                    referent: slot(Referent),
-                    discovered: slot(Discovered),
-                    queue: slot(Queue),
-                }));
+                ref_fields = Some(Self::reference_slots_for(
+                    ancestor.object_fields(),
+                    inherited,
+                ));
             }
             let referent_byte_offset = ref_fields
                 .as_deref()
@@ -1033,10 +1085,17 @@ impl Class {
                 reference_fields: ref_fields.clone(),
                 referent_byte_offset,
                 has_finalizer,
+                is_cloneable,
             });
         }
-        if self.name() != "java/lang/Object" && self.method("finalize", "()V").is_some() {
-            has_finalizer = true;
+        if let Some(m) = self
+            .method("finalize", "()V")
+            .filter(|m| !m.is_static() && !m.is_private())
+        {
+            has_finalizer = self.name() != "java/lang/Object" && !Self::is_empty_finalize(&m);
+        }
+        if !is_cloneable {
+            is_cloneable = self.implements_cloneable_interface();
         }
         let (slot_offsets, slot_kinds, ref_offsets, raw_instance_end, instance_size) =
             pack_class_fields(layout.as_ref(), &self.object_fields);
@@ -1048,17 +1107,7 @@ impl Class {
         if self.name() == "java/lang/ref/Reference"
             || (ref_fields.is_none() && self.declared_reference_kind().is_some())
         {
-            use JavaReferenceField::{Discovered, Queue, Referent};
-            let slot = |member: JavaReferenceField| {
-                member
-                    .declared_index(&self.object_fields)
-                    .map(|index| inherited + index)
-            };
-            ref_fields = Some(Arc::new(ReferenceSlots {
-                referent: slot(Referent),
-                discovered: slot(Discovered),
-                queue: slot(Queue),
-            }));
+            ref_fields = Some(Self::reference_slots_for(&self.object_fields, inherited));
         }
         let referent_byte_offset = ref_fields
             .as_deref()
@@ -1075,15 +1124,24 @@ impl Class {
             reference_fields: ref_fields,
             referent_byte_offset,
             has_finalizer,
+            is_cloneable,
         }))
     }
 
-    /// Returns whether this linked class or an ancestor overrides `java/lang/Object.finalize()V`,
-    /// or `None` if the class layout has not been linked yet.
+    /// Returns whether this linked class or an ancestor overrides `java/lang/Object.finalize()V`
+    /// with a non-empty body, or `None` if the class layout has not been linked yet.
     #[inline]
     #[must_use]
     pub fn has_finalizer_fast(&self) -> Option<bool> {
         self.field_layout.get().map(|layout| layout.has_finalizer)
+    }
+
+    /// Returns whether this linked class implements `java/lang/Cloneable`,
+    /// or `None` if the class layout has not been linked yet.
+    #[inline]
+    #[must_use]
+    pub fn is_cloneable_fast(&self) -> Option<bool> {
+        self.field_layout.get().map(|layout| layout.is_cloneable)
     }
 
     /// Returns the total 16-byte-aligned allocation size in bytes for an instance of this class.
@@ -1209,6 +1267,10 @@ impl Class {
             }
         };
         let id = collector.register_type(descriptor);
+        let cached_mirror = self.mirror_header.load(Ordering::Acquire);
+        if !cached_mirror.is_null() {
+            collector.types().set_fast_class_mirror(id, cached_mirror);
+        }
         if self.unloadable {
             let (mirror, base) = self.type_table_mirrors();
             collector.set_type_unloadable_mirrors(id, mirror, base);
@@ -1280,15 +1342,30 @@ impl Class {
         None
     }
 
-    /// Updates `collector`'s `TypeTable` mirror pointers for this unloadable class after its
-    /// `java.lang.Class` mirror or defining loader is attached.
+    /// Updates `collector`'s `TypeTable` mirror pointers (both the flat `Object.getClass()` fast
+    /// table and unloadable-class GC reachability entries) after this class's `java.lang.Class`
+    /// mirror or defining loader is attached.
     pub fn sync_type_table_mirrors(&self, collector: &GarbageCollector) {
-        if !self.unloadable {
-            return;
-        }
-        if let Some(id) = self.registered_type_id(collector) {
-            let (mirror, base) = self.type_table_mirrors();
-            collector.set_type_unloadable_mirrors(id, mirror, base);
+        let mirror = self.mirror_header.load(Ordering::Acquire);
+        let type_id = self
+            .registered_type_id(collector)
+            .or_else(|| match self.name() {
+                "[Z" => Some(TYPE_ID_BOOLEAN_ARRAY),
+                "[B" => Some(TYPE_ID_BYTE_ARRAY),
+                "[C" => Some(TYPE_ID_CHAR_ARRAY),
+                "[S" => Some(TYPE_ID_SHORT_ARRAY),
+                "[I" => Some(TYPE_ID_INT_ARRAY),
+                "[J" => Some(TYPE_ID_LONG_ARRAY),
+                "[F" => Some(TYPE_ID_FLOAT_ARRAY),
+                "[D" => Some(TYPE_ID_DOUBLE_ARRAY),
+                _ => None,
+            });
+        if let Some(id) = type_id {
+            collector.types().set_fast_class_mirror(id, mirror);
+            if self.unloadable {
+                let (_, base) = self.type_table_mirrors();
+                collector.set_type_unloadable_mirrors(id, mirror, base);
+            }
         }
     }
 
@@ -1852,6 +1929,43 @@ mod tests {
                 .compare_exchange_long(0, 1)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn private_finalize_does_not_mark_has_finalizer() -> Result<()> {
+        use ristretto_classfile::attributes::{Attribute, Instruction};
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Method as ClassFileMethod, MethodAccessFlags,
+        };
+
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class("PrivateFinalizeTest")?;
+        let fin_name = cp.add_utf8("finalize")?;
+        let fin_desc = cp.add_utf8("()V")?;
+        let code_name = cp.add_utf8("Code")?;
+        let cf = ClassFile {
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class,
+            methods: vec![ClassFileMethod {
+                access_flags: MethodAccessFlags::PRIVATE,
+                name_index: fin_name,
+                descriptor_index: fin_desc,
+                attributes: vec![Attribute::Code {
+                    name_index: code_name,
+                    max_stack: 1,
+                    max_locals: 1,
+                    code: vec![Instruction::Iconst_1, Instruction::Pop, Instruction::Return],
+                    exception_table: vec![],
+                    attributes: vec![],
+                }],
+            }],
+            ..Default::default()
+        };
+        let class = Class::from(None, cf)?;
+        assert!(!class.declares_finalizer());
+        assert!(!class.instance_layout()?.has_finalizer);
         Ok(())
     }
 }

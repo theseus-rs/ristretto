@@ -10,8 +10,14 @@
     reason = "low-level Wasm bytecode lowering manipulates dense indexed IR tables and exact bit widths"
 )]
 
+mod control_flow;
+mod ops;
+mod peephole;
+
 use super::cfg::{StructuredCfg, block_successors};
-use super::emit::{WasmTypeTable, clif_type_to_wasm, encode_single_function_module};
+use super::emit::{
+    LoweredWasmFunction, WasmTypeTable, clif_type_to_wasm, encode_multi_function_module,
+};
 use crate::Error::InternalError;
 use crate::Result;
 use crate::fast::abi::AbiLayout;
@@ -19,15 +25,17 @@ use crate::fast::arena::HelperDecls;
 use ahash::{AHashMap, AHashSet};
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::entity::EntityRef;
-use cranelift::codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift::codegen::ir::{
-    AtomicRmwOp, Block, BlockArg, BlockCall, ExternalName, Function, Inst, InstructionData, Opcode,
-    StackSlot, Type, Value, types,
+    Block, BlockArg, BlockCall, Function, Inst, InstructionData, Opcode, StackSlot, Type, Value,
+    types,
 };
+use peephole::peephole_optimize;
 use std::borrow::Cow;
-use wasm_encoder::{
-    BlockType, Catch, Ieee32, Ieee64, Instruction as WasmIns, MemArg, MemArgTarget, ValType,
-};
+use wasm_encoder::{BlockType, Catch, Instruction as WasmIns, MemArg, MemArgTarget, ValType};
+
+/// `UserExternalName::namespace` identifying intra-module bundled Wasm callees lowered to direct
+/// `WasmIns::Call(index)` / `WasmIns::ReturnCall(index)` instead of `call_indirect`.
+pub(crate) const BUNDLED_FUNC_NAMESPACE: u32 = 1;
 
 /// Builds a non-atomic linear-memory [`MemArg`] targeting memory `0`.
 #[inline]
@@ -47,6 +55,11 @@ pub(crate) struct WasmEmitOptions {
     /// stack-frame functions in a zero-cost `try_table` handler to restore `ctx.jit_stack_ptr`
     /// if a Wasm exception unwinds across this frame.
     pub(crate) enable_exc_tag: bool,
+    /// When `true`, allows tail-call peepholes to lower cross-instance `CallIndirect` into
+    /// `return_call_indirect`. Disabled for JVM modules because `WebKit`'s JSPI stack scanner
+    /// rejects the synthetic `RestoreFrameMode` frame created by cross-instance
+    /// `return_call_indirect`.
+    pub(crate) enable_indirect_tail_calls: bool,
 }
 
 /// Typed local pool reused within individual instruction lowerings, parallel copies, and linear-scan reuse.
@@ -348,6 +361,7 @@ fn analyze_and_allocate_locals(
     let mut val_def_block: Vec<Option<Block>> = vec![None; num_vals];
     let mut use_count: Vec<u32> = vec![0; num_vals];
     let mut single_use_block: Vec<Option<Block>> = vec![None; num_vals];
+    let mut single_use_inst: Vec<Option<Inst>> = vec![None; num_vals];
     // Bit 0: used in a `BlockCall`, Bit 1: used across multiple blocks.
     let mut use_flags: Vec<u8> = vec![0; num_vals];
 
@@ -380,6 +394,7 @@ fn analyze_and_allocate_locals(
             for &v in &ops_buf {
                 let vi = v.index();
                 use_count[vi] = use_count[vi].saturating_add(1);
+                single_use_inst[vi] = Some(inst);
                 match single_use_block[vi] {
                     None => single_use_block[vi] = Some(blk),
                     Some(prev) if prev != blk => use_flags[vi] |= 2,
@@ -399,6 +414,8 @@ fn analyze_and_allocate_locals(
     //    emitted inline at every use site (0 locals!).
     // 2. Single-use, same-block, pure non-trapping ops not passed as `BlockCall` args: emitted
     //    directly on the Wasm operand stack at their single use site (0 locals!).
+    // 3. Single-use, same-block non-atomic `Load`s with no intervening side-effecting store, call,
+    //    atomic, or trap between definition and ultimate materialized consumer (0 locals!).
     let mut inline_values: Vec<bool> = vec![false; num_vals];
     for vi in 0..num_vals {
         let Some(inst) = val_def_inst[vi] else {
@@ -416,6 +433,106 @@ fn analyze_and_allocate_locals(
             && val_def_block[vi] == single_use_block[vi]
         {
             inline_values[vi] = true;
+        }
+    }
+
+    let mut inst_mem_epoch: AHashMap<Inst, u32> = AHashMap::default();
+    for &blk in &cfg.rpo {
+        inst_mem_epoch.clear();
+        let mut mem_epoch: u32 = 0;
+        for inst in func.layout.block_insts(blk) {
+            inst_mem_epoch.insert(inst, mem_epoch);
+            let op = func.dfg.insts[inst].opcode();
+            if matches!(
+                op,
+                Opcode::Store
+                    | Opcode::Istore8
+                    | Opcode::Istore16
+                    | Opcode::Istore32
+                    | Opcode::AtomicStore
+                    | Opcode::AtomicLoad
+                    | Opcode::AtomicRmw
+                    | Opcode::AtomicCas
+                    | Opcode::Fence
+                    | Opcode::Call
+                    | Opcode::CallIndirect
+                    | Opcode::ReturnCall
+                    | Opcode::ReturnCallIndirect
+                    | Opcode::Trap
+                    | Opcode::Trapz
+                    | Opcode::Trapnz
+                    | Opcode::Sdiv
+                    | Opcode::Udiv
+                    | Opcode::Srem
+                    | Opcode::Urem
+            ) {
+                mem_epoch = mem_epoch.wrapping_add(1);
+            }
+        }
+        for inst in func.layout.block_insts(blk) {
+            let res_slice = func.dfg.inst_results(inst);
+            if res_slice.len() != 1 {
+                continue;
+            }
+            let vi = resolve_val(func, res_slice[0]).index();
+            if inline_values[vi]
+                || use_count[vi] != 1
+                || use_flags[vi] != 0
+                || val_def_block[vi] != Some(blk)
+                || single_use_block[vi] != Some(blk)
+            {
+                continue;
+            }
+            let is_inlineable_load = matches!(
+                func.dfg.insts[inst],
+                InstructionData::Load {
+                    opcode: Opcode::Load
+                        | Opcode::Uload8
+                        | Opcode::Sload8
+                        | Opcode::Uload16
+                        | Opcode::Sload16
+                        | Opcode::Uload32
+                        | Opcode::Sload32,
+                    ..
+                } | InstructionData::LoadNoOffset {
+                    opcode: Opcode::Load
+                        | Opcode::Uload8
+                        | Opcode::Sload8
+                        | Opcode::Uload16
+                        | Opcode::Sload16
+                        | Opcode::Uload32
+                        | Opcode::Sload32,
+                    ..
+                }
+            );
+            if !is_inlineable_load {
+                continue;
+            }
+            let Some(&def_epoch) = inst_mem_epoch.get(&inst) else {
+                continue;
+            };
+            let mut cur_use = single_use_inst[vi];
+            let mut hops = 0u32;
+            let mut safe = false;
+            while let Some(u_inst) = cur_use {
+                hops += 1;
+                if hops > 32 {
+                    break;
+                }
+                let u_res = func.dfg.inst_results(u_inst);
+                if u_res.len() == 1 && inline_values[resolve_val(func, u_res[0]).index()] {
+                    let u_vi = resolve_val(func, u_res[0]).index();
+                    cur_use = single_use_inst[u_vi];
+                    continue;
+                }
+                if inst_mem_epoch.get(&u_inst).copied() == Some(def_epoch) {
+                    safe = true;
+                }
+                break;
+            }
+            if safe {
+                inline_values[vi] = true;
+            }
         }
     }
 
@@ -656,7 +773,7 @@ struct LowerCtx<'a> {
     cfg: &'a StructuredCfg,
     helper_decls: &'a HelperDecls,
     helper_slots: &'a AHashMap<&'static str, u32>,
-    types: WasmTypeTable,
+    types: &'a mut WasmTypeTable,
     alloc: LocalAlloc,
     inline_values: Vec<bool>,
     val_def_inst: Vec<Option<Inst>>,
@@ -665,6 +782,7 @@ struct LowerCtx<'a> {
     cold_only_frame: bool,
     frame_may_be_allocated: AHashSet<Block>,
     frame_known_allocated_in_block: bool,
+    enable_indirect_tail_calls: bool,
     scopes: Vec<ScopeKind>,
     insns: Vec<WasmIns<'static>>,
 }
@@ -684,26 +802,6 @@ impl LowerCtx<'_> {
 
     fn wasm_type(&self, v: Value) -> ValType {
         clif_type_to_wasm(self.val_type(v))
-    }
-
-    /// Computes the relative Wasm branch depth for a forward or backward edge to `target`.
-    fn label_depth(&self, src: Block, target: Block) -> Result<u32> {
-        let src_pos = self.cfg.rpo_pos.get(&src).copied().unwrap_or(0);
-        let dst_pos = self.cfg.rpo_pos.get(&target).copied().unwrap_or(0);
-        let want_loop = dst_pos <= src_pos;
-        for (depth, scope) in self.scopes.iter().rev().enumerate() {
-            match *scope {
-                ScopeKind::LoopHeader(b) if want_loop && b == target => return Ok(depth as u32),
-                ScopeKind::ForwardBlock(b) if !want_loop && b == target => {
-                    return Ok(depth as u32);
-                }
-                _ => {}
-            }
-        }
-        Err(InternalError(format!(
-            "wasm backend: missing structured label for edge {src} -> {target} (want_loop={want_loop}, scopes={:?})",
-            self.scopes
-        )))
     }
 
     /// Emits `ctx->jit_stack_ptr` frame allocation prologue (only when `frame_size > 0` and at
@@ -927,6 +1025,23 @@ impl LowerCtx<'_> {
         }
     }
 
+    fn const_i64_val(&self, v: Value) -> Option<i64> {
+        let inst = self
+            .val_def_inst
+            .get(self.resolve(v).index())
+            .copied()
+            .flatten()?;
+        if let InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } = self.func.dfg.insts[inst]
+        {
+            Some(imm.bits())
+        } else {
+            None
+        }
+    }
+
     fn const_i32_val(&self, v: Value) -> Option<i32> {
         let inst = self
             .val_def_inst
@@ -943,2396 +1058,18 @@ impl LowerCtx<'_> {
             None
         }
     }
-
-    /// Emits parallel-copy edge moves for a branch `-> target(args)` into `target`'s param locals.
-    fn emit_edge_moves(&mut self, target: Block, args: &[Value]) -> Result<()> {
-        // Separate constant sources (never clobbered, emitted last) from local-to-local copies.
-        enum Src {
-            Local(u32),
-            Const(Value),
-        }
-
-        let params = self.func.dfg.block_params(target);
-        if args.is_empty() || params.is_empty() {
-            return Ok(());
-        }
-        debug_assert_eq!(args.len(), params.len());
-
-        let mut const_moves: Vec<(u32, Value)> = Vec::new();
-        let mut copies: Vec<(u32, u32, ValType)> = Vec::new();
-
-        for (&param, &arg) in params.iter().zip(args.iter()) {
-            let dst = self
-                .alloc
-                .get_local(self.resolve(param))
-                .ok_or_else(|| InternalError(format!("missing local for block param {param}")))?;
-            let arg = self.resolve(arg);
-            let src = if self
-                .inline_values
-                .get(arg.index())
-                .copied()
-                .unwrap_or(false)
-            {
-                Src::Const(arg)
-            } else {
-                let s = self
-                    .alloc
-                    .get_local(arg)
-                    .ok_or_else(|| InternalError(format!("missing local for edge arg {arg}")))?;
-                Src::Local(s)
-            };
-            match src {
-                Src::Local(s) if s == dst => {}
-                Src::Local(s) => copies.push((dst, s, self.wasm_type(param))),
-                Src::Const(c) => const_moves.push((dst, c)),
-            }
-        }
-
-        // Resolve arbitrary parallel-copy DAGs and permutation cycles using scratch locals.
-        while !copies.is_empty() {
-            let ready_idx = copies
-                .iter()
-                .position(|&(dst, _, _)| !copies.iter().any(|&(_, src, _)| src == dst));
-            if let Some(idx) = ready_idx {
-                let (dst, src, _) = copies.swap_remove(idx);
-                self.emit(WasmIns::LocalGet(src));
-                self.emit(WasmIns::LocalSet(dst));
-            } else {
-                // Break a cycle: save `copies[0].dst` into a typed scratch local and rewrite reads.
-                let (cycle_dst, _, ty) = copies[0];
-                let tmp = self.alloc.scratch(ty, 0);
-                self.emit(WasmIns::LocalGet(cycle_dst));
-                self.emit(WasmIns::LocalSet(tmp));
-                for &mut (_, ref mut src, _) in &mut copies {
-                    if *src == cycle_dst {
-                        *src = tmp;
-                    }
-                }
-            }
-        }
-
-        // Emit constant/inlined edge arguments after all local-to-local copies complete.
-        for (dst, c) in const_moves {
-            self.push_value(c)?;
-            self.emit(WasmIns::LocalSet(dst));
-        }
-        Ok(())
-    }
-
-    /// Emits a single non-terminator CLIF instruction leaving its result(s) on the Wasm stack.
-    fn emit_inst_value(&mut self, inst: Inst) -> Result<()> {
-        let data = self.func.dfg.insts[inst];
-        let res_ty = self
-            .func
-            .dfg
-            .inst_results(inst)
-            .first()
-            .map(|&v| self.func.dfg.value_type(v));
-
-        match data {
-            InstructionData::UnaryImm {
-                opcode: Opcode::Iconst,
-                imm,
-            } => {
-                let ty = res_ty.unwrap_or(types::I32);
-                let bits = imm.bits();
-                if ty == types::I64 {
-                    self.emit(WasmIns::I64Const(bits));
-                } else if ty == types::I8 {
-                    self.emit(WasmIns::I32Const(i32::from(bits as u8)));
-                } else if ty == types::I16 {
-                    self.emit(WasmIns::I32Const(i32::from(bits as u16)));
-                } else {
-                    self.emit(WasmIns::I32Const(bits as i32));
-                }
-            }
-            InstructionData::UnaryIeee32 {
-                opcode: Opcode::F32const,
-                imm,
-            } => {
-                self.emit(WasmIns::F32Const(Ieee32::new(imm.bits())));
-            }
-            InstructionData::UnaryIeee64 {
-                opcode: Opcode::F64const,
-                imm,
-            } => {
-                self.emit(WasmIns::F64Const(Ieee64::new(imm.bits())));
-            }
-            InstructionData::UnaryConst {
-                opcode: Opcode::Vconst,
-                constant_handle,
-            } => {
-                let bytes = self.func.dfg.constants.get(constant_handle).as_slice();
-                let mut arr = [0u8; 16];
-                let n = bytes.len().min(16);
-                arr[..n].copy_from_slice(&bytes[..n]);
-                self.emit(WasmIns::V128Const(i128::from_le_bytes(arr)));
-            }
-            InstructionData::NullAry {
-                opcode: Opcode::Fence | Opcode::Nop,
-            } => {}
-
-            InstructionData::StackAddr {
-                stack_slot, offset, ..
-            } => {
-                let fp = self.alloc.fp_local.ok_or_else(|| {
-                    InternalError("stack_addr without allocated fp_local".to_owned())
-                })?;
-                let slot_off = self
-                    .stack_offsets
-                    .get(&stack_slot)
-                    .copied()
-                    .ok_or_else(|| InternalError("missing stack slot offset".to_owned()))?;
-                let total = (slot_off as i32).wrapping_add(i32::from(offset));
-                self.ensure_frame_allocated();
-                self.emit(WasmIns::LocalGet(fp));
-                if total != 0 {
-                    self.emit(WasmIns::I32Const(total));
-                    self.emit(WasmIns::I32Add);
-                }
-            }
-
-            InstructionData::Unary { opcode, arg } => {
-                let ty = res_ty.unwrap_or_else(|| self.val_type(arg));
-                let src_ty = self.val_type(arg);
-                match opcode {
-                    Opcode::Ineg => {
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Const(0));
-                            self.push_value(arg)?;
-                            self.emit(WasmIns::I64Sub);
-                        } else if ty.is_vector() {
-                            self.push_value(arg)?;
-                            self.emit_vec_unary(opcode, ty)?;
-                        } else {
-                            self.emit(WasmIns::I32Const(0));
-                            self.push_value(arg)?;
-                            self.emit(WasmIns::I32Sub);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Bnot => {
-                        self.push_value(arg)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Const(-1));
-                            self.emit(WasmIns::I64Xor);
-                        } else if ty.is_vector() {
-                            self.emit(WasmIns::V128Not);
-                        } else {
-                            self.emit(WasmIns::I32Const(-1));
-                            self.emit(WasmIns::I32Xor);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Iabs => {
-                        if ty == types::I64 {
-                            let s0 = self.alloc.scratch(ValType::I64, 0);
-                            let s1 = self.alloc.scratch(ValType::I64, 1);
-                            self.push_value(arg)?;
-                            self.emit(WasmIns::LocalTee(s0));
-                            self.emit(WasmIns::I64Const(63));
-                            self.emit(WasmIns::I64ShrS);
-                            self.emit(WasmIns::LocalTee(s1));
-                            self.emit(WasmIns::LocalGet(s0));
-                            self.emit(WasmIns::I64Xor);
-                            self.emit(WasmIns::LocalGet(s1));
-                            self.emit(WasmIns::I64Sub);
-                        } else if ty.is_vector() {
-                            self.push_value(arg)?;
-                            self.emit_vec_unary(opcode, ty)?;
-                        } else {
-                            let s0 = self.alloc.scratch(ValType::I32, 0);
-                            let s1 = self.alloc.scratch(ValType::I32, 1);
-                            self.push_int_operand(arg, true)?;
-                            self.emit(WasmIns::LocalTee(s0));
-                            self.emit(WasmIns::I32Const(31));
-                            self.emit(WasmIns::I32ShrS);
-                            self.emit(WasmIns::LocalTee(s1));
-                            self.emit(WasmIns::LocalGet(s0));
-                            self.emit(WasmIns::I32Xor);
-                            self.emit(WasmIns::LocalGet(s1));
-                            self.emit(WasmIns::I32Sub);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Clz => {
-                        self.push_value(arg)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Clz);
-                        } else {
-                            self.emit(WasmIns::I32Clz);
-                            if ty == types::I8 {
-                                self.emit(WasmIns::I32Const(24));
-                                self.emit(WasmIns::I32Sub);
-                            } else if ty == types::I16 {
-                                self.emit(WasmIns::I32Const(16));
-                                self.emit(WasmIns::I32Sub);
-                            }
-                        }
-                    }
-                    Opcode::Ctz => {
-                        self.push_value(arg)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Ctz);
-                        } else if ty == types::I8 {
-                            self.emit(WasmIns::I32Const(0x100));
-                            self.emit(WasmIns::I32Or);
-                            self.emit(WasmIns::I32Ctz);
-                        } else if ty == types::I16 {
-                            self.emit(WasmIns::I32Const(0x1_0000));
-                            self.emit(WasmIns::I32Or);
-                            self.emit(WasmIns::I32Ctz);
-                        } else {
-                            self.emit(WasmIns::I32Ctz);
-                        }
-                    }
-                    Opcode::Popcnt => {
-                        self.push_value(arg)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Popcnt);
-                        } else if ty == types::I8X16 {
-                            self.emit(WasmIns::I8x16Popcnt);
-                        } else {
-                            self.emit(WasmIns::I32Popcnt);
-                        }
-                    }
-                    Opcode::Bswap => self.emit_bswap(arg, ty)?,
-                    Opcode::Bmask => {
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Const(-1));
-                            self.emit(WasmIns::I64Const(0));
-                        } else {
-                            let all_ones = if ty == types::I8 {
-                                0xFF
-                            } else if ty == types::I16 {
-                                0xFFFF
-                            } else {
-                                -1
-                            };
-                            self.emit(WasmIns::I32Const(all_ones));
-                            self.emit(WasmIns::I32Const(0));
-                        }
-                        self.push_cond_i32(arg)?;
-                        self.emit(WasmIns::Select);
-                    }
-                    Opcode::Sextend => {
-                        self.push_value(arg)?;
-                        match (src_ty, ty) {
-                            (types::I8, types::I16) => {
-                                self.emit(WasmIns::I32Extend8S);
-                                self.mask_subword_result(types::I16);
-                            }
-                            (types::I8, types::I32) => self.emit(WasmIns::I32Extend8S),
-                            (types::I16, types::I32) => self.emit(WasmIns::I32Extend16S),
-                            (types::I8, types::I64) => {
-                                self.emit(WasmIns::I32Extend8S);
-                                self.emit(WasmIns::I64ExtendI32S);
-                            }
-                            (types::I16, types::I64) => {
-                                self.emit(WasmIns::I32Extend16S);
-                                self.emit(WasmIns::I64ExtendI32S);
-                            }
-                            (types::I32, types::I64) => self.emit(WasmIns::I64ExtendI32S),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported sextend {src_ty} -> {ty}"
-                                )));
-                            }
-                        }
-                    }
-                    Opcode::Uextend => {
-                        self.push_value(arg)?;
-                        // Because I8/I16 values are already zero-extended in i32, I8/I16 -> I32 is a no-op!
-                        if ty == types::I64 && src_ty != types::I64 {
-                            self.emit(WasmIns::I64ExtendI32U);
-                        }
-                    }
-                    Opcode::Ireduce => {
-                        self.push_value(arg)?;
-                        if src_ty == types::I64 && ty != types::I64 {
-                            self.emit(WasmIns::I32WrapI64);
-                        }
-                        self.mask_subword_result(ty);
-                    }
-                    Opcode::Fneg => {
-                        self.push_value(arg)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Neg);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Neg);
-                        } else {
-                            self.emit_vec_unary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fabs => {
-                        self.push_value(arg)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Abs);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Abs);
-                        } else {
-                            self.emit_vec_unary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Sqrt => {
-                        self.push_value(arg)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Sqrt);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Sqrt);
-                        } else {
-                            self.emit_vec_unary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Ceil => {
-                        self.push_value(arg)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Ceil);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Ceil);
-                        } else {
-                            self.emit_vec_unary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Floor => {
-                        self.push_value(arg)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Floor);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Floor);
-                        } else {
-                            self.emit_vec_unary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Trunc => {
-                        self.push_value(arg)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Trunc);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Trunc);
-                        } else {
-                            self.emit_vec_unary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Nearest => {
-                        self.push_value(arg)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Nearest);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Nearest);
-                        } else {
-                            self.emit_vec_unary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fpromote => {
-                        self.push_value(arg)?;
-                        self.emit(WasmIns::F64PromoteF32);
-                    }
-                    Opcode::Fdemote => {
-                        self.push_value(arg)?;
-                        self.emit(WasmIns::F32DemoteF64);
-                    }
-                    Opcode::FcvtFromSint => {
-                        self.push_int_operand(arg, true)?;
-                        match (src_ty, ty) {
-                            (types::I64, types::F32) => self.emit(WasmIns::F32ConvertI64S),
-                            (types::I64, types::F64) => self.emit(WasmIns::F64ConvertI64S),
-                            (_, types::F32) => self.emit(WasmIns::F32ConvertI32S),
-                            (_, types::F64) => self.emit(WasmIns::F64ConvertI32S),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported fcvt_from_sint {src_ty} -> {ty}"
-                                )));
-                            }
-                        }
-                    }
-                    Opcode::FcvtFromUint => {
-                        self.push_value(arg)?;
-                        match (src_ty, ty) {
-                            (types::I64, types::F32) => self.emit(WasmIns::F32ConvertI64U),
-                            (types::I64, types::F64) => self.emit(WasmIns::F64ConvertI64U),
-                            (_, types::F32) => self.emit(WasmIns::F32ConvertI32U),
-                            (_, types::F64) => self.emit(WasmIns::F64ConvertI32U),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported fcvt_from_uint {src_ty} -> {ty}"
-                                )));
-                            }
-                        }
-                    }
-                    Opcode::FcvtToSintSat | Opcode::FcvtToSint => {
-                        self.push_value(arg)?;
-                        match (src_ty, ty) {
-                            (types::F32, types::I64) => self.emit(WasmIns::I64TruncSatF32S),
-                            (types::F64, types::I64) => self.emit(WasmIns::I64TruncSatF64S),
-                            (types::F32, _) => self.emit(WasmIns::I32TruncSatF32S),
-                            (types::F64, _) => self.emit(WasmIns::I32TruncSatF64S),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported fcvt_to_sint {src_ty} -> {ty}"
-                                )));
-                            }
-                        }
-                    }
-                    Opcode::FcvtToUintSat | Opcode::FcvtToUint => {
-                        self.push_value(arg)?;
-                        match (src_ty, ty) {
-                            (types::F32, types::I64) => self.emit(WasmIns::I64TruncSatF32U),
-                            (types::F64, types::I64) => self.emit(WasmIns::I64TruncSatF64U),
-                            (types::F32, _) => self.emit(WasmIns::I32TruncSatF32U),
-                            (types::F64, _) => self.emit(WasmIns::I32TruncSatF64U),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported fcvt_to_uint {src_ty} -> {ty}"
-                                )));
-                            }
-                        }
-                    }
-                    Opcode::Splat => {
-                        self.push_value(arg)?;
-                        match ty {
-                            types::I8X16 => self.emit(WasmIns::I8x16Splat),
-                            types::I16X8 => self.emit(WasmIns::I16x8Splat),
-                            types::I32X4 => self.emit(WasmIns::I32x4Splat),
-                            types::I64X2 => self.emit(WasmIns::I64x2Splat),
-                            types::F32X4 => self.emit(WasmIns::F32x4Splat),
-                            types::F64X2 => self.emit(WasmIns::F64x2Splat),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported splat {ty}"
-                                )));
-                            }
-                        }
-                    }
-                    Opcode::VanyTrue => {
-                        self.push_value(arg)?;
-                        self.emit(WasmIns::V128AnyTrue);
-                    }
-                    Opcode::VallTrue => {
-                        self.push_value(arg)?;
-                        match src_ty {
-                            types::I8X16 => self.emit(WasmIns::I8x16AllTrue),
-                            types::I16X8 => self.emit(WasmIns::I16x8AllTrue),
-                            types::I32X4 => self.emit(WasmIns::I32x4AllTrue),
-                            types::I64X2 => self.emit(WasmIns::I64x2AllTrue),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported vall_true {src_ty}"
-                                )));
-                            }
-                        }
-                    }
-                    Opcode::VhighBits => {
-                        self.push_value(arg)?;
-                        match src_ty {
-                            types::I8X16 => self.emit(WasmIns::I8x16Bitmask),
-                            types::I16X8 => self.emit(WasmIns::I16x8Bitmask),
-                            types::I32X4 => self.emit(WasmIns::I32x4Bitmask),
-                            types::I64X2 => self.emit(WasmIns::I64x2Bitmask),
-                            _ => {
-                                return Err(InternalError(format!(
-                                    "wasm backend: unsupported vhigh_bits {src_ty}"
-                                )));
-                            }
-                        }
-                    }
-                    other => {
-                        return Err(InternalError(format!(
-                            "wasm backend: unsupported unary opcode {other} ({src_ty} -> {ty})"
-                        )));
-                    }
-                }
-            }
-
-            InstructionData::Binary { opcode, args } => {
-                let ty = res_ty.unwrap_or_else(|| self.val_type(args[0]));
-                let a = args[0];
-                let b = args[1];
-                match opcode {
-                    Opcode::Iadd => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty.is_vector() {
-                            self.emit_vec_binary(opcode, ty)?;
-                        } else if ty == types::I64 {
-                            self.emit(WasmIns::I64Add);
-                        } else {
-                            self.emit(WasmIns::I32Add);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Isub => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty.is_vector() {
-                            self.emit_vec_binary(opcode, ty)?;
-                        } else if ty == types::I64 {
-                            self.emit(WasmIns::I64Sub);
-                        } else {
-                            self.emit(WasmIns::I32Sub);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Imul => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty.is_vector() {
-                            self.emit_vec_binary(opcode, ty)?;
-                        } else if ty == types::I64 {
-                            self.emit(WasmIns::I64Mul);
-                        } else {
-                            self.emit(WasmIns::I32Mul);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Smulhi => self.emit_mulhi(true, ty, a, b)?,
-                    Opcode::Umulhi => self.emit_mulhi(false, ty, a, b)?,
-                    Opcode::Sdiv => {
-                        self.push_int_operand(a, true)?;
-                        self.push_int_operand(b, true)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64DivS);
-                        } else {
-                            self.emit(WasmIns::I32DivS);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Udiv => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64DivU);
-                        } else {
-                            self.emit(WasmIns::I32DivU);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Srem => {
-                        self.push_int_operand(a, true)?;
-                        self.push_int_operand(b, true)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64RemS);
-                        } else {
-                            self.emit(WasmIns::I32RemS);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Urem => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64RemU);
-                        } else {
-                            self.emit(WasmIns::I32RemU);
-                            self.mask_subword_result(ty);
-                        }
-                    }
-                    Opcode::Band => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64And);
-                        } else if ty.is_vector() {
-                            self.emit(WasmIns::V128And);
-                        } else {
-                            self.emit(WasmIns::I32And);
-                        }
-                    }
-                    Opcode::Bor => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Or);
-                        } else if ty.is_vector() {
-                            self.emit(WasmIns::V128Or);
-                        } else {
-                            self.emit(WasmIns::I32Or);
-                        }
-                    }
-                    Opcode::Bxor => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::I64 {
-                            self.emit(WasmIns::I64Xor);
-                        } else if ty.is_vector() {
-                            self.emit(WasmIns::V128Xor);
-                        } else {
-                            self.emit(WasmIns::I32Xor);
-                        }
-                    }
-                    Opcode::Ishl | Opcode::Ushr | Opcode::Sshr | Opcode::Rotl | Opcode::Rotr => {
-                        self.emit_shift_or_rotate(opcode, ty, a, b)?;
-                    }
-                    Opcode::Smin | Opcode::Smax | Opcode::Umin | Opcode::Umax => {
-                        if ty.is_vector() {
-                            self.push_value(a)?;
-                            self.push_value(b)?;
-                            self.emit_vec_binary(opcode, ty)?;
-                        } else {
-                            self.emit_int_minmax(opcode, ty, a, b)?;
-                        }
-                    }
-                    Opcode::Fadd => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Add);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Add);
-                        } else {
-                            self.emit_vec_binary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fsub => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Sub);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Sub);
-                        } else {
-                            self.emit_vec_binary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fmul => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Mul);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Mul);
-                        } else {
-                            self.emit_vec_binary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fdiv => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Div);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Div);
-                        } else {
-                            self.emit_vec_binary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fmin => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Min);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Min);
-                        } else {
-                            self.emit_vec_binary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fmax => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Max);
-                        } else if ty == types::F64 {
-                            self.emit(WasmIns::F64Max);
-                        } else {
-                            self.emit_vec_binary(opcode, ty)?;
-                        }
-                    }
-                    Opcode::Fcopysign => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        if ty == types::F32 {
-                            self.emit(WasmIns::F32Copysign);
-                        } else {
-                            self.emit(WasmIns::F64Copysign);
-                        }
-                    }
-                    Opcode::SaddSat | Opcode::UaddSat | Opcode::SsubSat | Opcode::UsubSat => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        self.emit_vec_binary(opcode, ty)?;
-                    }
-                    Opcode::Swizzle => {
-                        self.push_value(a)?;
-                        self.push_value(b)?;
-                        self.emit(WasmIns::I8x16Swizzle);
-                    }
-                    other => {
-                        return Err(InternalError(format!(
-                            "wasm backend: unsupported binary opcode {other} ({ty})"
-                        )));
-                    }
-                }
-            }
-
-            InstructionData::IntCompare { cond, args, .. } => {
-                let op_ty = self.val_type(args[0]);
-                if op_ty.is_vector() {
-                    self.push_value(args[0])?;
-                    self.push_value(args[1])?;
-                    self.emit_vec_icmp(cond, op_ty)?;
-                } else {
-                    let is_signed = matches!(
-                        cond,
-                        IntCC::SignedLessThan
-                            | IntCC::SignedLessThanOrEqual
-                            | IntCC::SignedGreaterThan
-                            | IntCC::SignedGreaterThanOrEqual
-                    );
-                    self.push_int_operand(args[0], is_signed)?;
-                    self.push_int_operand(args[1], is_signed)?;
-                    if op_ty == types::I64 {
-                        self.emit(match cond {
-                            IntCC::Equal => WasmIns::I64Eq,
-                            IntCC::NotEqual => WasmIns::I64Ne,
-                            IntCC::SignedLessThan => WasmIns::I64LtS,
-                            IntCC::UnsignedLessThan => WasmIns::I64LtU,
-                            IntCC::SignedGreaterThan => WasmIns::I64GtS,
-                            IntCC::UnsignedGreaterThan => WasmIns::I64GtU,
-                            IntCC::SignedLessThanOrEqual => WasmIns::I64LeS,
-                            IntCC::UnsignedLessThanOrEqual => WasmIns::I64LeU,
-                            IntCC::SignedGreaterThanOrEqual => WasmIns::I64GeS,
-                            IntCC::UnsignedGreaterThanOrEqual => WasmIns::I64GeU,
-                        });
-                    } else {
-                        self.emit(match cond {
-                            IntCC::Equal => WasmIns::I32Eq,
-                            IntCC::NotEqual => WasmIns::I32Ne,
-                            IntCC::SignedLessThan => WasmIns::I32LtS,
-                            IntCC::UnsignedLessThan => WasmIns::I32LtU,
-                            IntCC::SignedGreaterThan => WasmIns::I32GtS,
-                            IntCC::UnsignedGreaterThan => WasmIns::I32GtU,
-                            IntCC::SignedLessThanOrEqual => WasmIns::I32LeS,
-                            IntCC::UnsignedLessThanOrEqual => WasmIns::I32LeU,
-                            IntCC::SignedGreaterThanOrEqual => WasmIns::I32GeS,
-                            IntCC::UnsignedGreaterThanOrEqual => WasmIns::I32GeU,
-                        });
-                    }
-                }
-            }
-
-            InstructionData::FloatCompare { cond, args, .. } => {
-                let op_ty = self.val_type(args[0]);
-                if op_ty.is_vector() {
-                    self.push_value(args[0])?;
-                    self.push_value(args[1])?;
-                    self.emit_vec_fcmp(cond, op_ty)?;
-                } else {
-                    self.emit_scalar_fcmp(cond, op_ty, args[0], args[1])?;
-                }
-            }
-
-            InstructionData::Ternary { opcode, args } => match opcode {
-                Opcode::Select | Opcode::SelectSpectreGuard => {
-                    self.push_value(args[1])?;
-                    self.push_value(args[2])?;
-                    self.push_cond_i32(args[0])?;
-                    self.emit(WasmIns::Select);
-                }
-                Opcode::Bitselect => {
-                    self.push_value(args[1])?;
-                    self.push_value(args[2])?;
-                    self.push_value(args[0])?;
-                    self.emit(WasmIns::V128Bitselect);
-                }
-                other => {
-                    return Err(InternalError(format!(
-                        "wasm backend: unsupported ternary opcode {other}"
-                    )));
-                }
-            },
-
-            InstructionData::BinaryImm8 {
-                opcode: Opcode::Extractlane,
-                arg,
-                imm,
-            } => {
-                let vec_ty = self.val_type(arg);
-                self.push_value(arg)?;
-                match vec_ty {
-                    types::I8X16 => self.emit(WasmIns::I8x16ExtractLaneU(imm)),
-                    types::I16X8 => self.emit(WasmIns::I16x8ExtractLaneU(imm)),
-                    types::I32X4 => self.emit(WasmIns::I32x4ExtractLane(imm)),
-                    types::I64X2 => self.emit(WasmIns::I64x2ExtractLane(imm)),
-                    types::F32X4 => self.emit(WasmIns::F32x4ExtractLane(imm)),
-                    types::F64X2 => self.emit(WasmIns::F64x2ExtractLane(imm)),
-                    _ => {
-                        return Err(InternalError(format!(
-                            "wasm backend: unsupported extractlane on {vec_ty}"
-                        )));
-                    }
-                }
-            }
-
-            InstructionData::TernaryImm8 {
-                opcode: Opcode::Insertlane,
-                args,
-                imm,
-            } => {
-                let vec_ty = self.val_type(args[0]);
-                self.push_value(args[0])?;
-                self.push_value(args[1])?;
-                match vec_ty {
-                    types::I8X16 => self.emit(WasmIns::I8x16ReplaceLane(imm)),
-                    types::I16X8 => self.emit(WasmIns::I16x8ReplaceLane(imm)),
-                    types::I32X4 => self.emit(WasmIns::I32x4ReplaceLane(imm)),
-                    types::I64X2 => self.emit(WasmIns::I64x2ReplaceLane(imm)),
-                    types::F32X4 => self.emit(WasmIns::F32x4ReplaceLane(imm)),
-                    types::F64X2 => self.emit(WasmIns::F64x2ReplaceLane(imm)),
-                    _ => {
-                        return Err(InternalError(format!(
-                            "wasm backend: unsupported insertlane on {vec_ty}"
-                        )));
-                    }
-                }
-            }
-
-            InstructionData::Shuffle { args, imm, .. } => {
-                let mask_bytes = self.func.dfg.immediates.get(imm).ok_or_else(|| {
-                    InternalError("wasm backend: missing shuffle immediate".to_owned())
-                })?;
-                let mut lanes = [0u8; 16];
-                let n = mask_bytes.as_slice().len().min(16);
-                lanes[..n].copy_from_slice(&mask_bytes.as_slice()[..n]);
-                self.push_value(args[0])?;
-                self.push_value(args[1])?;
-                self.emit(WasmIns::I8x16Shuffle(lanes));
-            }
-
-            InstructionData::Load {
-                opcode,
-                arg,
-                offset,
-                ..
-            } => {
-                let ty = res_ty.unwrap_or(types::I32);
-                let mem = self.resolve_addr_and_offset(arg, i32::from(offset))?;
-                self.emit_load(opcode, ty, mem)?;
-            }
-
-            InstructionData::LoadNoOffset { opcode, arg, .. } => {
-                let ty = res_ty.unwrap_or(types::I32);
-                if opcode == Opcode::Bitcast {
-                    let src_ty = self.val_type(arg);
-                    self.push_value(arg)?;
-                    match (src_ty, ty) {
-                        (types::I32, types::F32) => self.emit(WasmIns::F32ReinterpretI32),
-                        (types::F32, types::I32) => self.emit(WasmIns::I32ReinterpretF32),
-                        (types::I64, types::F64) => self.emit(WasmIns::F64ReinterpretI64),
-                        (types::F64, types::I64) => self.emit(WasmIns::I64ReinterpretF64),
-                        (a, b) if a == b || (a.is_vector() && b.is_vector()) => {}
-                        _ => {
-                            return Err(InternalError(format!(
-                                "wasm backend: unsupported bitcast {src_ty} -> {ty}"
-                            )));
-                        }
-                    }
-                } else {
-                    let mem = self.resolve_addr_and_offset(arg, 0)?;
-                    self.emit_load(opcode, ty, mem)?;
-                }
-            }
-
-            InstructionData::Store {
-                opcode,
-                args,
-                offset,
-                ..
-            } => {
-                let val_ty = self.val_type(args[0]);
-                let mem = self.resolve_addr_and_offset(args[1], i32::from(offset))?;
-                self.push_value(args[0])?;
-                self.emit_store(opcode, val_ty, mem)?;
-            }
-
-            InstructionData::StoreNoOffset { opcode, args, .. } => {
-                let val_ty = self.val_type(args[0]);
-                let mem = self.resolve_addr_and_offset(args[1], 0)?;
-                self.push_value(args[0])?;
-                self.emit_store(opcode, val_ty, mem)?;
-            }
-
-            InstructionData::AtomicRmw { op, args, .. } => {
-                let ty = res_ty.unwrap_or(types::I32);
-                self.emit_single_threaded_atomic_rmw(op, ty, args[0], args[1])?;
-            }
-
-            InstructionData::AtomicCas { args, .. } => {
-                let ty = res_ty.unwrap_or(types::I32);
-                self.emit_single_threaded_atomic_cas(ty, args[0], args[1], args[2])?;
-            }
-
-            InstructionData::Call { func_ref, args, .. } => {
-                let ext = &self.func.dfg.ext_funcs[func_ref];
-                let sig = &self.func.dfg.signatures[ext.signature];
-                let type_index = self.types.intern_clif(sig);
-                let slot = self.resolve_helper_slot(&ext.name)?;
-                let arg_vals: Vec<Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
-                for v in arg_vals {
-                    self.push_value(v)?;
-                }
-                self.emit(WasmIns::I32Const(slot as i32));
-                self.emit(WasmIns::CallIndirect {
-                    type_index,
-                    table_index: 0,
-                });
-            }
-
-            InstructionData::CallIndirect { sig_ref, args, .. } => {
-                let sig = &self.func.dfg.signatures[sig_ref];
-                let type_index = self.types.intern_clif(sig);
-                let arg_vals: Vec<Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
-                let callee = arg_vals[0];
-                for &v in &arg_vals[1..] {
-                    self.push_value(v)?;
-                }
-                self.push_value(callee)?;
-                self.emit(WasmIns::CallIndirect {
-                    type_index,
-                    table_index: 0,
-                });
-            }
-
-            InstructionData::Trap { .. } => {
-                self.emit(WasmIns::Unreachable);
-            }
-
-            InstructionData::CondTrap { opcode, arg, .. } => {
-                self.push_cond_i32(arg)?;
-                if opcode == Opcode::Trapz {
-                    self.emit(WasmIns::I32Eqz);
-                }
-                self.emit(WasmIns::If(BlockType::Empty));
-                self.emit(WasmIns::Unreachable);
-                self.emit(WasmIns::End);
-            }
-
-            other => {
-                return Err(InternalError(format!(
-                    "wasm backend: unsupported CLIF instruction {other:?}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn resolve_helper_slot(&self, name: &ExternalName) -> Result<u32> {
-        let ExternalName::User(user_ref) = name else {
-            return Err(InternalError(format!(
-                "wasm backend: unsupported non-user external call {name:?}"
-            )));
-        };
-        let user_name = &self.func.params.user_named_funcs()[*user_ref];
-        let sym_name = self
-            .helper_decls
-            .symbol_name(user_name.index)
-            .ok_or_else(|| {
-                InternalError(format!(
-                    "wasm backend: unknown helper index {}",
-                    user_name.index
-                ))
-            })?;
-        self.helper_slots.get(sym_name).copied().ok_or_else(|| {
-            InternalError(format!(
-                "wasm backend: missing table slot for helper symbol '{sym_name}'"
-            ))
-        })
-    }
-
-    /// Emits exact high-half multiplication (`smulhi` / `umulhi`) for `I8`, `I16`, `I32`, and `I64`
-    /// (generated by Cranelift's egraph strength reduction of constant integer division/remainder).
-    fn emit_mulhi(&mut self, signed: bool, ty: Type, a: Value, b: Value) -> Result<()> {
-        if ty == types::I8 {
-            self.push_int_operand(a, signed)?;
-            self.push_int_operand(b, signed)?;
-            self.emit(WasmIns::I32Mul);
-            self.emit(WasmIns::I32Const(8));
-            self.emit(WasmIns::I32ShrU);
-            if signed {
-                self.mask_subword_result(types::I8);
-            }
-            return Ok(());
-        }
-        if ty == types::I16 {
-            self.push_int_operand(a, signed)?;
-            self.push_int_operand(b, signed)?;
-            self.emit(WasmIns::I32Mul);
-            self.emit(WasmIns::I32Const(16));
-            self.emit(WasmIns::I32ShrU);
-            return Ok(());
-        }
-        if ty == types::I32 {
-            self.push_value(a)?;
-            self.emit(if signed {
-                WasmIns::I64ExtendI32S
-            } else {
-                WasmIns::I64ExtendI32U
-            });
-            self.push_value(b)?;
-            self.emit(if signed {
-                WasmIns::I64ExtendI32S
-            } else {
-                WasmIns::I64ExtendI32U
-            });
-            self.emit(WasmIns::I64Mul);
-            self.emit(WasmIns::I64Const(32));
-            self.emit(WasmIns::I64ShrU);
-            self.emit(WasmIns::I32WrapI64);
-            return Ok(());
-        }
-        if ty == types::I64 {
-            // Evaluate both operands before touching scratch locals to avoid aliasing with inlined
-            // sub-expressions.
-            self.push_value(a)?;
-            self.push_value(b)?;
-            let sa = self.alloc.scratch(ValType::I64, 0);
-            let sb = self.alloc.scratch(ValType::I64, 1);
-            let su0 = self.alloc.scratch(ValType::I64, 2);
-            let su1 = self.alloc.scratch(ValType::I64, 3);
-            let sv0 = self.alloc.scratch(ValType::I64, 4);
-            let sv1 = self.alloc.scratch(ValType::I64, 5);
-            let st = self.alloc.scratch(ValType::I64, 6);
-            self.emit(WasmIns::LocalSet(sb));
-            self.emit(WasmIns::LocalSet(sa));
-
-            // u0 = sa & 0xFFFF_FFFF; u1 = sa >>> 32
-            self.emit(WasmIns::LocalGet(sa));
-            self.emit(WasmIns::I64Const(0xFFFF_FFFF));
-            self.emit(WasmIns::I64And);
-            self.emit(WasmIns::LocalSet(su0));
-            self.emit(WasmIns::LocalGet(sa));
-            self.emit(WasmIns::I64Const(32));
-            self.emit(WasmIns::I64ShrU);
-            self.emit(WasmIns::LocalSet(su1));
-
-            // v0 = sb & 0xFFFF_FFFF; v1 = sb >>> 32
-            self.emit(WasmIns::LocalGet(sb));
-            self.emit(WasmIns::I64Const(0xFFFF_FFFF));
-            self.emit(WasmIns::I64And);
-            self.emit(WasmIns::LocalSet(sv0));
-            self.emit(WasmIns::LocalGet(sb));
-            self.emit(WasmIns::I64Const(32));
-            self.emit(WasmIns::I64ShrU);
-            self.emit(WasmIns::LocalSet(sv1));
-
-            // t = u1 * v0 + ((u0 * v0) >>> 32)
-            self.emit(WasmIns::LocalGet(su1));
-            self.emit(WasmIns::LocalGet(sv0));
-            self.emit(WasmIns::I64Mul);
-            self.emit(WasmIns::LocalGet(su0));
-            self.emit(WasmIns::LocalGet(sv0));
-            self.emit(WasmIns::I64Mul);
-            self.emit(WasmIns::I64Const(32));
-            self.emit(WasmIns::I64ShrU);
-            self.emit(WasmIns::I64Add);
-            self.emit(WasmIns::LocalSet(st));
-
-            // umulhi = (u1 * v1) + (t >>> 32) + ((u0 * v1 + (t & 0xFFFF_FFFF)) >>> 32)
-            self.emit(WasmIns::LocalGet(su1));
-            self.emit(WasmIns::LocalGet(sv1));
-            self.emit(WasmIns::I64Mul);
-            self.emit(WasmIns::LocalGet(st));
-            self.emit(WasmIns::I64Const(32));
-            self.emit(WasmIns::I64ShrU);
-            self.emit(WasmIns::I64Add);
-            self.emit(WasmIns::LocalGet(su0));
-            self.emit(WasmIns::LocalGet(sv1));
-            self.emit(WasmIns::I64Mul);
-            self.emit(WasmIns::LocalGet(st));
-            self.emit(WasmIns::I64Const(0xFFFF_FFFF));
-            self.emit(WasmIns::I64And);
-            self.emit(WasmIns::I64Add);
-            self.emit(WasmIns::I64Const(32));
-            self.emit(WasmIns::I64ShrU);
-            self.emit(WasmIns::I64Add);
-
-            if signed {
-                // smulhi(a, b) = umulhi(a, b) - ((a >>s 63) & b) - ((b >>s 63) & a)
-                self.emit(WasmIns::LocalGet(sa));
-                self.emit(WasmIns::I64Const(63));
-                self.emit(WasmIns::I64ShrS);
-                self.emit(WasmIns::LocalGet(sb));
-                self.emit(WasmIns::I64And);
-                self.emit(WasmIns::I64Sub);
-                self.emit(WasmIns::LocalGet(sb));
-                self.emit(WasmIns::I64Const(63));
-                self.emit(WasmIns::I64ShrS);
-                self.emit(WasmIns::LocalGet(sa));
-                self.emit(WasmIns::I64And);
-                self.emit(WasmIns::I64Sub);
-            }
-            return Ok(());
-        }
-        Err(InternalError(format!(
-            "wasm backend: unsupported mulhi type {ty}"
-        )))
-    }
-
-    fn emit_load(&mut self, opcode: Opcode, ty: Type, mut mem: MemArg) -> Result<()> {
-        let nat_align = |bytes: u64, log2_max: u32| -> u32 {
-            if mem.offset.is_multiple_of(bytes) {
-                log2_max
-            } else {
-                0
-            }
-        };
-        match opcode {
-            Opcode::Load | Opcode::AtomicLoad => {
-                if ty == types::I8 {
-                    self.emit(WasmIns::I32Load8U(mem));
-                } else if ty == types::I16 {
-                    mem.align = nat_align(2, 1);
-                    self.emit(WasmIns::I32Load16U(mem));
-                } else if ty == types::I32 {
-                    mem.align = nat_align(4, 2);
-                    self.emit(WasmIns::I32Load(mem));
-                } else if ty == types::I64 {
-                    mem.align = nat_align(8, 3);
-                    self.emit(WasmIns::I64Load(mem));
-                } else if ty == types::F32 {
-                    mem.align = nat_align(4, 2);
-                    self.emit(WasmIns::F32Load(mem));
-                } else if ty == types::F64 {
-                    mem.align = nat_align(8, 3);
-                    self.emit(WasmIns::F64Load(mem));
-                } else if ty.is_vector() && ty.bits() == 128 {
-                    mem.align = nat_align(16, 4);
-                    self.emit(WasmIns::V128Load(mem));
-                } else {
-                    return Err(InternalError(format!(
-                        "wasm backend: unsupported load type {ty}"
-                    )));
-                }
-            }
-            Opcode::Uload8 => {
-                if ty == types::I64 {
-                    self.emit(WasmIns::I64Load8U(mem));
-                } else {
-                    self.emit(WasmIns::I32Load8U(mem));
-                }
-            }
-            Opcode::Sload8 => {
-                if ty == types::I64 {
-                    self.emit(WasmIns::I64Load8S(mem));
-                } else {
-                    self.emit(WasmIns::I32Load8S(mem));
-                }
-            }
-            Opcode::Uload16 => {
-                mem.align = nat_align(2, 1);
-                if ty == types::I64 {
-                    self.emit(WasmIns::I64Load16U(mem));
-                } else {
-                    self.emit(WasmIns::I32Load16U(mem));
-                }
-            }
-            Opcode::Sload16 => {
-                mem.align = nat_align(2, 1);
-                if ty == types::I64 {
-                    self.emit(WasmIns::I64Load16S(mem));
-                } else {
-                    self.emit(WasmIns::I32Load16S(mem));
-                }
-            }
-            Opcode::Uload32 => {
-                mem.align = nat_align(4, 2);
-                self.emit(WasmIns::I64Load32U(mem));
-            }
-            Opcode::Sload32 => {
-                mem.align = nat_align(4, 2);
-                self.emit(WasmIns::I64Load32S(mem));
-            }
-            other => {
-                return Err(InternalError(format!(
-                    "wasm backend: unsupported load opcode {other}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_store(&mut self, opcode: Opcode, val_ty: Type, mut mem: MemArg) -> Result<()> {
-        let nat_align = |bytes: u64, log2_max: u32| -> u32 {
-            if mem.offset.is_multiple_of(bytes) {
-                log2_max
-            } else {
-                0
-            }
-        };
-        match opcode {
-            Opcode::Store | Opcode::AtomicStore => {
-                if val_ty == types::I8 {
-                    self.emit(WasmIns::I32Store8(mem));
-                } else if val_ty == types::I16 {
-                    mem.align = nat_align(2, 1);
-                    self.emit(WasmIns::I32Store16(mem));
-                } else if val_ty == types::I32 {
-                    mem.align = nat_align(4, 2);
-                    self.emit(WasmIns::I32Store(mem));
-                } else if val_ty == types::I64 {
-                    mem.align = nat_align(8, 3);
-                    self.emit(WasmIns::I64Store(mem));
-                } else if val_ty == types::F32 {
-                    mem.align = nat_align(4, 2);
-                    self.emit(WasmIns::F32Store(mem));
-                } else if val_ty == types::F64 {
-                    mem.align = nat_align(8, 3);
-                    self.emit(WasmIns::F64Store(mem));
-                } else if val_ty.is_vector() && val_ty.bits() == 128 {
-                    mem.align = nat_align(16, 4);
-                    self.emit(WasmIns::V128Store(mem));
-                } else {
-                    return Err(InternalError(format!(
-                        "wasm backend: unsupported store type {val_ty}"
-                    )));
-                }
-            }
-            Opcode::Istore8 => {
-                if val_ty == types::I64 {
-                    self.emit(WasmIns::I64Store8(mem));
-                } else {
-                    self.emit(WasmIns::I32Store8(mem));
-                }
-            }
-            Opcode::Istore16 => {
-                mem.align = nat_align(2, 1);
-                if val_ty == types::I64 {
-                    self.emit(WasmIns::I64Store16(mem));
-                } else {
-                    self.emit(WasmIns::I32Store16(mem));
-                }
-            }
-            Opcode::Istore32 => {
-                mem.align = nat_align(4, 2);
-                if val_ty == types::I64 {
-                    self.emit(WasmIns::I64Store32(mem));
-                } else {
-                    self.emit(WasmIns::I32Store(mem));
-                }
-            }
-            other => {
-                return Err(InternalError(format!(
-                    "wasm backend: unsupported store opcode {other}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_shift_or_rotate(
-        &mut self,
-        opcode: Opcode,
-        ty: Type,
-        val: Value,
-        amt: Value,
-    ) -> Result<()> {
-        if ty.is_vector() {
-            self.push_value(val)?;
-            self.push_value(amt)?;
-            if self.val_type(amt) == types::I64 {
-                self.emit(WasmIns::I32WrapI64);
-            }
-            return self.emit_vec_binary(opcode, ty);
-        }
-        let amt_ty = self.val_type(amt);
-        if ty == types::I64 {
-            self.push_value(val)?;
-            self.push_value(amt)?;
-            if amt_ty != types::I64 {
-                self.emit(WasmIns::I64ExtendI32U);
-            }
-            self.emit(match opcode {
-                Opcode::Ishl => WasmIns::I64Shl,
-                Opcode::Ushr => WasmIns::I64ShrU,
-                Opcode::Sshr => WasmIns::I64ShrS,
-                Opcode::Rotl => WasmIns::I64Rotl,
-                Opcode::Rotr => WasmIns::I64Rotr,
-                other => {
-                    return Err(InternalError(format!(
-                        "wasm backend: unsupported 64-bit shift/rotate opcode {other}"
-                    )));
-                }
-            });
-        } else {
-            let signed = opcode == Opcode::Sshr;
-            self.push_int_operand(val, signed)?;
-            self.push_value(amt)?;
-            if amt_ty == types::I64 {
-                self.emit(WasmIns::I32WrapI64);
-            }
-            self.emit(match opcode {
-                Opcode::Ishl => WasmIns::I32Shl,
-                Opcode::Ushr => WasmIns::I32ShrU,
-                Opcode::Sshr => WasmIns::I32ShrS,
-                Opcode::Rotl => WasmIns::I32Rotl,
-                Opcode::Rotr => WasmIns::I32Rotr,
-                other => {
-                    return Err(InternalError(format!(
-                        "wasm backend: unsupported 32-bit shift/rotate opcode {other}"
-                    )));
-                }
-            });
-            self.mask_subword_result(ty);
-        }
-        Ok(())
-    }
-
-    fn emit_int_minmax(&mut self, opcode: Opcode, ty: Type, a: Value, b: Value) -> Result<()> {
-        let is_signed = matches!(opcode, Opcode::Smin | Opcode::Smax);
-        let wasm_ty = clif_type_to_wasm(ty);
-        let sa = self.alloc.scratch(wasm_ty, 0);
-        let sb = self.alloc.scratch(wasm_ty, 1);
-        self.push_int_operand(a, is_signed)?;
-        self.emit(WasmIns::LocalTee(sa));
-        self.push_int_operand(b, is_signed)?;
-        self.emit(WasmIns::LocalTee(sb));
-        self.emit(WasmIns::LocalGet(sa));
-        self.emit(WasmIns::LocalGet(sb));
-        if ty == types::I64 {
-            self.emit(match opcode {
-                Opcode::Smin => WasmIns::I64LtS,
-                Opcode::Smax => WasmIns::I64GtS,
-                Opcode::Umin => WasmIns::I64LtU,
-                Opcode::Umax => WasmIns::I64GtU,
-                other => {
-                    return Err(InternalError(format!(
-                        "wasm backend: unsupported 64-bit minmax opcode {other}"
-                    )));
-                }
-            });
-        } else {
-            self.emit(match opcode {
-                Opcode::Smin => WasmIns::I32LtS,
-                Opcode::Smax => WasmIns::I32GtS,
-                Opcode::Umin => WasmIns::I32LtU,
-                Opcode::Umax => WasmIns::I32GtU,
-                other => {
-                    return Err(InternalError(format!(
-                        "wasm backend: unsupported 32-bit minmax opcode {other}"
-                    )));
-                }
-            });
-        }
-        self.emit(WasmIns::Select);
-        self.mask_subword_result(ty);
-        Ok(())
-    }
-
-    fn emit_bswap(&mut self, arg: Value, ty: Type) -> Result<()> {
-        if ty == types::I16 {
-            let s = self.alloc.scratch(ValType::I32, 0);
-            self.push_value(arg)?;
-            self.emit(WasmIns::LocalTee(s));
-            self.emit(WasmIns::I32Const(8));
-            self.emit(WasmIns::I32ShrU);
-            self.emit(WasmIns::LocalGet(s));
-            self.emit(WasmIns::I32Const(8));
-            self.emit(WasmIns::I32Shl);
-            self.emit(WasmIns::I32Or);
-            self.mask_subword_result(types::I16);
-        } else if ty == types::I32 {
-            let s = self.alloc.scratch(ValType::I32, 0);
-            self.push_value(arg)?;
-            self.emit(WasmIns::LocalTee(s));
-            self.emit(WasmIns::I32Const(24));
-            self.emit(WasmIns::I32ShrU);
-            self.emit(WasmIns::LocalGet(s));
-            self.emit(WasmIns::I32Const(8));
-            self.emit(WasmIns::I32ShrU);
-            self.emit(WasmIns::I32Const(0xFF00));
-            self.emit(WasmIns::I32And);
-            self.emit(WasmIns::I32Or);
-            self.emit(WasmIns::LocalGet(s));
-            self.emit(WasmIns::I32Const(8));
-            self.emit(WasmIns::I32Shl);
-            self.emit(WasmIns::I32Const(0x00FF_0000));
-            self.emit(WasmIns::I32And);
-            self.emit(WasmIns::I32Or);
-            self.emit(WasmIns::LocalGet(s));
-            self.emit(WasmIns::I32Const(24));
-            self.emit(WasmIns::I32Shl);
-            self.emit(WasmIns::I32Or);
-        } else if ty == types::I64 {
-            let s = self.alloc.scratch(ValType::I64, 0);
-            self.push_value(arg)?;
-            self.emit(WasmIns::LocalSet(s));
-            for i in 0..8i64 {
-                self.emit(WasmIns::LocalGet(s));
-                let shift = (7 - 2 * i) * 8;
-                if shift > 0 {
-                    self.emit(WasmIns::I64Const(shift));
-                    self.emit(WasmIns::I64Shl);
-                } else if shift < 0 {
-                    self.emit(WasmIns::I64Const(-shift));
-                    self.emit(WasmIns::I64ShrU);
-                }
-                let mask = 0xFFi64 << ((7 - i) * 8);
-                self.emit(WasmIns::I64Const(mask));
-                self.emit(WasmIns::I64And);
-                if i > 0 {
-                    self.emit(WasmIns::I64Or);
-                }
-            }
-        } else {
-            self.push_value(arg)?;
-        }
-        Ok(())
-    }
-
-    fn emit_scalar_fcmp(&mut self, cond: FloatCC, ty: Type, a: Value, b: Value) -> Result<()> {
-        let is_f64 = ty == types::F64;
-        let eq = if is_f64 {
-            WasmIns::F64Eq
-        } else {
-            WasmIns::F32Eq
-        };
-        let ne = if is_f64 {
-            WasmIns::F64Ne
-        } else {
-            WasmIns::F32Ne
-        };
-        let lt = if is_f64 {
-            WasmIns::F64Lt
-        } else {
-            WasmIns::F32Lt
-        };
-        let le = if is_f64 {
-            WasmIns::F64Le
-        } else {
-            WasmIns::F32Le
-        };
-        let gt = if is_f64 {
-            WasmIns::F64Gt
-        } else {
-            WasmIns::F32Gt
-        };
-        let ge = if is_f64 {
-            WasmIns::F64Ge
-        } else {
-            WasmIns::F32Ge
-        };
-
-        match cond {
-            FloatCC::Equal => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(eq);
-            }
-            FloatCC::NotEqual => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(ne);
-            }
-            FloatCC::LessThan => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(lt);
-            }
-            FloatCC::LessThanOrEqual => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(le);
-            }
-            FloatCC::GreaterThan => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(gt);
-            }
-            FloatCC::GreaterThanOrEqual => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(ge);
-            }
-            FloatCC::UnorderedOrLessThan => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(ge);
-                self.emit(WasmIns::I32Eqz);
-            }
-            FloatCC::UnorderedOrLessThanOrEqual => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(gt);
-                self.emit(WasmIns::I32Eqz);
-            }
-            FloatCC::UnorderedOrGreaterThan => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(le);
-                self.emit(WasmIns::I32Eqz);
-            }
-            FloatCC::UnorderedOrGreaterThanOrEqual => {
-                self.push_value(a)?;
-                self.push_value(b)?;
-                self.emit(lt);
-                self.emit(WasmIns::I32Eqz);
-            }
-            FloatCC::Ordered | FloatCC::Unordered => {
-                let wty = if is_f64 { ValType::F64 } else { ValType::F32 };
-                let sa = self.alloc.scratch(wty, 0);
-                let sb = self.alloc.scratch(wty, 1);
-                self.push_value(a)?;
-                self.emit(WasmIns::LocalTee(sa));
-                self.emit(WasmIns::LocalGet(sa));
-                self.emit(if cond == FloatCC::Ordered {
-                    eq.clone()
-                } else {
-                    ne.clone()
-                });
-                self.push_value(b)?;
-                self.emit(WasmIns::LocalTee(sb));
-                self.emit(WasmIns::LocalGet(sb));
-                self.emit(if cond == FloatCC::Ordered { eq } else { ne });
-                self.emit(if cond == FloatCC::Ordered {
-                    WasmIns::I32And
-                } else {
-                    WasmIns::I32Or
-                });
-            }
-            FloatCC::OrderedNotEqual | FloatCC::UnorderedOrEqual => {
-                let wty = if is_f64 { ValType::F64 } else { ValType::F32 };
-                let sa = self.alloc.scratch(wty, 0);
-                let sb = self.alloc.scratch(wty, 1);
-                self.push_value(a)?;
-                self.emit(WasmIns::LocalTee(sa));
-                self.push_value(b)?;
-                self.emit(WasmIns::LocalTee(sb));
-                self.emit(lt);
-                self.emit(WasmIns::LocalGet(sa));
-                self.emit(WasmIns::LocalGet(sb));
-                self.emit(gt);
-                self.emit(WasmIns::I32Or);
-                if cond == FloatCC::UnorderedOrEqual {
-                    self.emit(WasmIns::I32Eqz);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_single_threaded_atomic_rmw(
-        &mut self,
-        op: AtomicRmwOp,
-        ty: Type,
-        addr: Value,
-        operand: Value,
-    ) -> Result<()> {
-        let addr_local = self.alloc.scratch(ValType::I32, 0);
-        let val_wty = clif_type_to_wasm(ty);
-        let old_local = self.alloc.scratch(val_wty, 1);
-        let op_local = self.alloc.scratch(val_wty, 2);
-
-        self.push_value(addr)?;
-        self.emit(WasmIns::LocalSet(addr_local));
-        self.push_value(operand)?;
-        self.emit(WasmIns::LocalSet(op_local));
-
-        let mem = mem_arg(0, 0);
-        // old = load(addr)
-        self.emit(WasmIns::LocalGet(addr_local));
-        self.emit_load(Opcode::Load, ty, mem)?;
-        self.emit(WasmIns::LocalSet(old_local));
-
-        // store(addr, apply(op, old, operand))
-        self.emit(WasmIns::LocalGet(addr_local));
-        match op {
-            AtomicRmwOp::Xchg => self.emit(WasmIns::LocalGet(op_local)),
-            AtomicRmwOp::Add => {
-                self.emit(WasmIns::LocalGet(old_local));
-                self.emit(WasmIns::LocalGet(op_local));
-                self.emit(if ty == types::I64 {
-                    WasmIns::I64Add
-                } else {
-                    WasmIns::I32Add
-                });
-            }
-            AtomicRmwOp::Sub => {
-                self.emit(WasmIns::LocalGet(old_local));
-                self.emit(WasmIns::LocalGet(op_local));
-                self.emit(if ty == types::I64 {
-                    WasmIns::I64Sub
-                } else {
-                    WasmIns::I32Sub
-                });
-            }
-            AtomicRmwOp::And => {
-                self.emit(WasmIns::LocalGet(old_local));
-                self.emit(WasmIns::LocalGet(op_local));
-                self.emit(if ty == types::I64 {
-                    WasmIns::I64And
-                } else {
-                    WasmIns::I32And
-                });
-            }
-            AtomicRmwOp::Nand => {
-                self.emit(WasmIns::LocalGet(old_local));
-                self.emit(WasmIns::LocalGet(op_local));
-                if ty == types::I64 {
-                    self.emit(WasmIns::I64And);
-                    self.emit(WasmIns::I64Const(-1));
-                    self.emit(WasmIns::I64Xor);
-                } else {
-                    self.emit(WasmIns::I32And);
-                    self.emit(WasmIns::I32Const(-1));
-                    self.emit(WasmIns::I32Xor);
-                }
-            }
-            AtomicRmwOp::Or => {
-                self.emit(WasmIns::LocalGet(old_local));
-                self.emit(WasmIns::LocalGet(op_local));
-                self.emit(if ty == types::I64 {
-                    WasmIns::I64Or
-                } else {
-                    WasmIns::I32Or
-                });
-            }
-            AtomicRmwOp::Xor => {
-                self.emit(WasmIns::LocalGet(old_local));
-                self.emit(WasmIns::LocalGet(op_local));
-                self.emit(if ty == types::I64 {
-                    WasmIns::I64Xor
-                } else {
-                    WasmIns::I32Xor
-                });
-            }
-            AtomicRmwOp::Smin | AtomicRmwOp::Smax | AtomicRmwOp::Umin | AtomicRmwOp::Umax => {
-                self.emit(WasmIns::LocalGet(old_local));
-                self.emit(WasmIns::LocalGet(op_local));
-                self.emit(WasmIns::LocalGet(old_local));
-                if matches!(op, AtomicRmwOp::Smin | AtomicRmwOp::Smax) {
-                    if ty == types::I8 {
-                        self.emit(WasmIns::I32Extend8S);
-                    } else if ty == types::I16 {
-                        self.emit(WasmIns::I32Extend16S);
-                    }
-                }
-                self.emit(WasmIns::LocalGet(op_local));
-                if matches!(op, AtomicRmwOp::Smin | AtomicRmwOp::Smax) {
-                    if ty == types::I8 {
-                        self.emit(WasmIns::I32Extend8S);
-                    } else if ty == types::I16 {
-                        self.emit(WasmIns::I32Extend16S);
-                    }
-                }
-                self.emit(match (ty == types::I64, op) {
-                    (true, AtomicRmwOp::Smin) => WasmIns::I64LtS,
-                    (true, AtomicRmwOp::Smax) => WasmIns::I64GtS,
-                    (true, AtomicRmwOp::Umin) => WasmIns::I64LtU,
-                    (true, AtomicRmwOp::Umax) => WasmIns::I64GtU,
-                    (false, AtomicRmwOp::Smin) => WasmIns::I32LtS,
-                    (false, AtomicRmwOp::Smax) => WasmIns::I32GtS,
-                    (false, AtomicRmwOp::Umin) => WasmIns::I32LtU,
-                    (false, AtomicRmwOp::Umax) => WasmIns::I32GtU,
-                    (_, other) => {
-                        return Err(InternalError(format!(
-                            "wasm backend: unsupported atomic rmw minmax op {other:?}"
-                        )));
-                    }
-                });
-                self.emit(WasmIns::Select);
-            }
-        }
-        self.emit_store(Opcode::Store, ty, mem)?;
-
-        // Return `old` on stack.
-        self.emit(WasmIns::LocalGet(old_local));
-        Ok(())
-    }
-
-    fn emit_single_threaded_atomic_cas(
-        &mut self,
-        ty: Type,
-        addr: Value,
-        expected: Value,
-        replacement: Value,
-    ) -> Result<()> {
-        let addr_local = self.alloc.scratch(ValType::I32, 0);
-        let val_wty = clif_type_to_wasm(ty);
-        let actual_local = self.alloc.scratch(val_wty, 1);
-        let exp_local = self.alloc.scratch(val_wty, 2);
-        let rep_local = self.alloc.scratch(val_wty, 3);
-
-        self.push_value(addr)?;
-        self.emit(WasmIns::LocalSet(addr_local));
-        self.push_value(expected)?;
-        self.emit(WasmIns::LocalSet(exp_local));
-        self.push_value(replacement)?;
-        self.emit(WasmIns::LocalSet(rep_local));
-
-        let mem = mem_arg(0, 0);
-        self.emit(WasmIns::LocalGet(addr_local));
-        self.emit_load(Opcode::Load, ty, mem)?;
-        self.emit(WasmIns::LocalTee(actual_local));
-        self.emit(WasmIns::LocalGet(exp_local));
-        self.emit(if ty == types::I64 {
-            WasmIns::I64Eq
-        } else {
-            WasmIns::I32Eq
-        });
-        self.emit(WasmIns::If(BlockType::Empty));
-        self.emit(WasmIns::LocalGet(addr_local));
-        self.emit(WasmIns::LocalGet(rep_local));
-        self.emit_store(Opcode::Store, ty, mem)?;
-        self.emit(WasmIns::End);
-        self.emit(WasmIns::LocalGet(actual_local));
-        Ok(())
-    }
-
-    fn emit_vec_unary(&mut self, opcode: Opcode, ty: Type) -> Result<()> {
-        let ins = match (opcode, ty) {
-            (Opcode::Ineg, types::I8X16) => WasmIns::I8x16Neg,
-            (Opcode::Ineg, types::I16X8) => WasmIns::I16x8Neg,
-            (Opcode::Ineg, types::I32X4) => WasmIns::I32x4Neg,
-            (Opcode::Ineg, types::I64X2) => WasmIns::I64x2Neg,
-            (Opcode::Iabs, types::I8X16) => WasmIns::I8x16Abs,
-            (Opcode::Iabs, types::I16X8) => WasmIns::I16x8Abs,
-            (Opcode::Iabs, types::I32X4) => WasmIns::I32x4Abs,
-            (Opcode::Iabs, types::I64X2) => WasmIns::I64x2Abs,
-            (Opcode::Fneg, types::F32X4) => WasmIns::F32x4Neg,
-            (Opcode::Fneg, types::F64X2) => WasmIns::F64x2Neg,
-            (Opcode::Fabs, types::F32X4) => WasmIns::F32x4Abs,
-            (Opcode::Fabs, types::F64X2) => WasmIns::F64x2Abs,
-            (Opcode::Sqrt, types::F32X4) => WasmIns::F32x4Sqrt,
-            (Opcode::Sqrt, types::F64X2) => WasmIns::F64x2Sqrt,
-            (Opcode::Ceil, types::F32X4) => WasmIns::F32x4Ceil,
-            (Opcode::Ceil, types::F64X2) => WasmIns::F64x2Ceil,
-            (Opcode::Floor, types::F32X4) => WasmIns::F32x4Floor,
-            (Opcode::Floor, types::F64X2) => WasmIns::F64x2Floor,
-            (Opcode::Trunc, types::F32X4) => WasmIns::F32x4Trunc,
-            (Opcode::Trunc, types::F64X2) => WasmIns::F64x2Trunc,
-            (Opcode::Nearest, types::F32X4) => WasmIns::F32x4Nearest,
-            (Opcode::Nearest, types::F64X2) => WasmIns::F64x2Nearest,
-            _ => {
-                return Err(InternalError(format!(
-                    "wasm backend: unsupported SIMD unary {opcode} on {ty}"
-                )));
-            }
-        };
-        self.emit(ins);
-        Ok(())
-    }
-
-    fn emit_vec_binary(&mut self, opcode: Opcode, ty: Type) -> Result<()> {
-        let ins = match (opcode, ty) {
-            (Opcode::Iadd, types::I8X16) => WasmIns::I8x16Add,
-            (Opcode::Iadd, types::I16X8) => WasmIns::I16x8Add,
-            (Opcode::Iadd, types::I32X4) => WasmIns::I32x4Add,
-            (Opcode::Iadd, types::I64X2) => WasmIns::I64x2Add,
-            (Opcode::Isub, types::I8X16) => WasmIns::I8x16Sub,
-            (Opcode::Isub, types::I16X8) => WasmIns::I16x8Sub,
-            (Opcode::Isub, types::I32X4) => WasmIns::I32x4Sub,
-            (Opcode::Isub, types::I64X2) => WasmIns::I64x2Sub,
-            (Opcode::Imul, types::I16X8) => WasmIns::I16x8Mul,
-            (Opcode::Imul, types::I32X4) => WasmIns::I32x4Mul,
-            (Opcode::Imul, types::I64X2) => WasmIns::I64x2Mul,
-            (Opcode::Smin, types::I8X16) => WasmIns::I8x16MinS,
-            (Opcode::Smin, types::I16X8) => WasmIns::I16x8MinS,
-            (Opcode::Smin, types::I32X4) => WasmIns::I32x4MinS,
-            (Opcode::Smax, types::I8X16) => WasmIns::I8x16MaxS,
-            (Opcode::Smax, types::I16X8) => WasmIns::I16x8MaxS,
-            (Opcode::Smax, types::I32X4) => WasmIns::I32x4MaxS,
-            (Opcode::Umin, types::I8X16) => WasmIns::I8x16MinU,
-            (Opcode::Umin, types::I16X8) => WasmIns::I16x8MinU,
-            (Opcode::Umin, types::I32X4) => WasmIns::I32x4MinU,
-            (Opcode::Umax, types::I8X16) => WasmIns::I8x16MaxU,
-            (Opcode::Umax, types::I16X8) => WasmIns::I16x8MaxU,
-            (Opcode::Umax, types::I32X4) => WasmIns::I32x4MaxU,
-            (Opcode::SaddSat, types::I8X16) => WasmIns::I8x16AddSatS,
-            (Opcode::SaddSat, types::I16X8) => WasmIns::I16x8AddSatS,
-            (Opcode::UaddSat, types::I8X16) => WasmIns::I8x16AddSatU,
-            (Opcode::UaddSat, types::I16X8) => WasmIns::I16x8AddSatU,
-            (Opcode::SsubSat, types::I8X16) => WasmIns::I8x16SubSatS,
-            (Opcode::SsubSat, types::I16X8) => WasmIns::I16x8SubSatS,
-            (Opcode::UsubSat, types::I8X16) => WasmIns::I8x16SubSatU,
-            (Opcode::UsubSat, types::I16X8) => WasmIns::I16x8SubSatU,
-            (Opcode::Ishl, types::I8X16) => WasmIns::I8x16Shl,
-            (Opcode::Ishl, types::I16X8) => WasmIns::I16x8Shl,
-            (Opcode::Ishl, types::I32X4) => WasmIns::I32x4Shl,
-            (Opcode::Ishl, types::I64X2) => WasmIns::I64x2Shl,
-            (Opcode::Sshr, types::I8X16) => WasmIns::I8x16ShrS,
-            (Opcode::Sshr, types::I16X8) => WasmIns::I16x8ShrS,
-            (Opcode::Sshr, types::I32X4) => WasmIns::I32x4ShrS,
-            (Opcode::Sshr, types::I64X2) => WasmIns::I64x2ShrS,
-            (Opcode::Ushr, types::I8X16) => WasmIns::I8x16ShrU,
-            (Opcode::Ushr, types::I16X8) => WasmIns::I16x8ShrU,
-            (Opcode::Ushr, types::I32X4) => WasmIns::I32x4ShrU,
-            (Opcode::Ushr, types::I64X2) => WasmIns::I64x2ShrU,
-            (Opcode::Fadd, types::F32X4) => WasmIns::F32x4Add,
-            (Opcode::Fadd, types::F64X2) => WasmIns::F64x2Add,
-            (Opcode::Fsub, types::F32X4) => WasmIns::F32x4Sub,
-            (Opcode::Fsub, types::F64X2) => WasmIns::F64x2Sub,
-            (Opcode::Fmul, types::F32X4) => WasmIns::F32x4Mul,
-            (Opcode::Fmul, types::F64X2) => WasmIns::F64x2Mul,
-            (Opcode::Fdiv, types::F32X4) => WasmIns::F32x4Div,
-            (Opcode::Fdiv, types::F64X2) => WasmIns::F64x2Div,
-            (Opcode::Fmin, types::F32X4) => WasmIns::F32x4Min,
-            (Opcode::Fmin, types::F64X2) => WasmIns::F64x2Min,
-            (Opcode::Fmax, types::F32X4) => WasmIns::F32x4Max,
-            (Opcode::Fmax, types::F64X2) => WasmIns::F64x2Max,
-            _ => {
-                return Err(InternalError(format!(
-                    "wasm backend: unsupported SIMD binary {opcode} on {ty}"
-                )));
-            }
-        };
-        self.emit(ins);
-        Ok(())
-    }
-
-    fn emit_vec_icmp(&mut self, cond: IntCC, ty: Type) -> Result<()> {
-        let ins = match (ty, cond) {
-            (types::I8X16, IntCC::Equal) => WasmIns::I8x16Eq,
-            (types::I8X16, IntCC::NotEqual) => WasmIns::I8x16Ne,
-            (types::I8X16, IntCC::SignedLessThan) => WasmIns::I8x16LtS,
-            (types::I8X16, IntCC::UnsignedLessThan) => WasmIns::I8x16LtU,
-            (types::I8X16, IntCC::SignedGreaterThan) => WasmIns::I8x16GtS,
-            (types::I8X16, IntCC::UnsignedGreaterThan) => WasmIns::I8x16GtU,
-            (types::I8X16, IntCC::SignedLessThanOrEqual) => WasmIns::I8x16LeS,
-            (types::I8X16, IntCC::UnsignedLessThanOrEqual) => WasmIns::I8x16LeU,
-            (types::I8X16, IntCC::SignedGreaterThanOrEqual) => WasmIns::I8x16GeS,
-            (types::I8X16, IntCC::UnsignedGreaterThanOrEqual) => WasmIns::I8x16GeU,
-            (types::I16X8, IntCC::Equal) => WasmIns::I16x8Eq,
-            (types::I16X8, IntCC::NotEqual) => WasmIns::I16x8Ne,
-            (types::I16X8, IntCC::SignedLessThan) => WasmIns::I16x8LtS,
-            (types::I16X8, IntCC::UnsignedLessThan) => WasmIns::I16x8LtU,
-            (types::I16X8, IntCC::SignedGreaterThan) => WasmIns::I16x8GtS,
-            (types::I16X8, IntCC::UnsignedGreaterThan) => WasmIns::I16x8GtU,
-            (types::I16X8, IntCC::SignedLessThanOrEqual) => WasmIns::I16x8LeS,
-            (types::I16X8, IntCC::UnsignedLessThanOrEqual) => WasmIns::I16x8LeU,
-            (types::I16X8, IntCC::SignedGreaterThanOrEqual) => WasmIns::I16x8GeS,
-            (types::I16X8, IntCC::UnsignedGreaterThanOrEqual) => WasmIns::I16x8GeU,
-            (types::I32X4, IntCC::Equal) => WasmIns::I32x4Eq,
-            (types::I32X4, IntCC::NotEqual) => WasmIns::I32x4Ne,
-            (types::I32X4, IntCC::SignedLessThan) => WasmIns::I32x4LtS,
-            (types::I32X4, IntCC::UnsignedLessThan) => WasmIns::I32x4LtU,
-            (types::I32X4, IntCC::SignedGreaterThan) => WasmIns::I32x4GtS,
-            (types::I32X4, IntCC::UnsignedGreaterThan) => WasmIns::I32x4GtU,
-            (types::I32X4, IntCC::SignedLessThanOrEqual) => WasmIns::I32x4LeS,
-            (types::I32X4, IntCC::UnsignedLessThanOrEqual) => WasmIns::I32x4LeU,
-            (types::I32X4, IntCC::SignedGreaterThanOrEqual) => WasmIns::I32x4GeS,
-            (types::I32X4, IntCC::UnsignedGreaterThanOrEqual) => WasmIns::I32x4GeU,
-            (types::I64X2, IntCC::Equal) => WasmIns::I64x2Eq,
-            (types::I64X2, IntCC::NotEqual) => WasmIns::I64x2Ne,
-            (types::I64X2, IntCC::SignedLessThan) => WasmIns::I64x2LtS,
-            (types::I64X2, IntCC::SignedGreaterThan) => WasmIns::I64x2GtS,
-            (types::I64X2, IntCC::SignedLessThanOrEqual) => WasmIns::I64x2LeS,
-            (types::I64X2, IntCC::SignedGreaterThanOrEqual) => WasmIns::I64x2GeS,
-            _ => {
-                return Err(InternalError(format!(
-                    "wasm backend: unsupported SIMD icmp {cond:?} on {ty}"
-                )));
-            }
-        };
-        self.emit(ins);
-        Ok(())
-    }
-
-    fn emit_vec_fcmp(&mut self, cond: FloatCC, ty: Type) -> Result<()> {
-        let ins = match (ty, cond) {
-            (types::F32X4, FloatCC::Equal) => WasmIns::F32x4Eq,
-            (types::F32X4, FloatCC::NotEqual) => WasmIns::F32x4Ne,
-            (types::F32X4, FloatCC::LessThan) => WasmIns::F32x4Lt,
-            (types::F32X4, FloatCC::GreaterThan) => WasmIns::F32x4Gt,
-            (types::F32X4, FloatCC::LessThanOrEqual) => WasmIns::F32x4Le,
-            (types::F32X4, FloatCC::GreaterThanOrEqual) => WasmIns::F32x4Ge,
-            (types::F64X2, FloatCC::Equal) => WasmIns::F64x2Eq,
-            (types::F64X2, FloatCC::NotEqual) => WasmIns::F64x2Ne,
-            (types::F64X2, FloatCC::LessThan) => WasmIns::F64x2Lt,
-            (types::F64X2, FloatCC::GreaterThan) => WasmIns::F64x2Gt,
-            (types::F64X2, FloatCC::LessThanOrEqual) => WasmIns::F64x2Le,
-            (types::F64X2, FloatCC::GreaterThanOrEqual) => WasmIns::F64x2Ge,
-            _ => {
-                return Err(InternalError(format!(
-                    "wasm backend: unsupported SIMD fcmp {cond:?} on {ty}"
-                )));
-            }
-        };
-        self.emit(ins);
-        Ok(())
-    }
-
-    /// Emits all non-terminator instructions in `block`, then lowers `block`'s terminator.
-    ///
-    /// Supports tail-call peephole (`call` / `call_indirect` immediately followed by `return` of
-    /// its exact result when `frame_size == 0` -> `return_call_indirect`).
-    fn emit_block_body(&mut self, block: Block) -> Result<()> {
-        self.frame_known_allocated_in_block = false;
-        let insts: Vec<Inst> = self.func.layout.block_insts(block).collect();
-        if insts.is_empty() {
-            return Ok(());
-        }
-        let last_idx = insts.len() - 1;
-        let last_inst = insts[last_idx];
-
-        // Detect tail-call peephole: leaf function (`frame_size == 0`) or cold-only frame on a hot
-        // path where `$fp` is provably unallocated, where the penultimate instruction is `Call` or
-        // `CallIndirect` whose result(s) are directly returned by `Return`.
-        let tail_call_safe = self.frame_size == 0
-            || (self.cold_only_frame && !self.frame_may_be_allocated.contains(&block));
-        let tail_call_pair = if tail_call_safe
-            && insts.len() >= 2
-            && let InstructionData::MultiAry {
-                opcode: Opcode::Return,
-                args,
-            } = self.func.dfg.insts[last_inst]
-        {
-            let ret_vals: Vec<Value> = args
-                .as_slice(&self.func.dfg.value_lists)
-                .iter()
-                .map(|&v| self.resolve(v))
-                .collect();
-            let prev_inst = insts[last_idx - 1];
-            let prev_results: Vec<Value> = self
-                .func
-                .dfg
-                .inst_results(prev_inst)
-                .iter()
-                .map(|&v| self.resolve(v))
-                .collect();
-            let is_call = matches!(
-                self.func.dfg.insts[prev_inst],
-                InstructionData::Call { .. } | InstructionData::CallIndirect { .. }
-            );
-            is_call && ret_vals == prev_results
-        } else {
-            false
-        };
-
-        let body_end = if tail_call_pair {
-            last_idx - 1
-        } else {
-            last_idx
-        };
-
-        for &inst in &insts[..body_end] {
-            let results: Vec<Value> = self
-                .func
-                .dfg
-                .inst_results(inst)
-                .iter()
-                .map(|&v| self.resolve(v))
-                .collect();
-            // Skip instructions whose sole result is inlined at its use site.
-            if results.len() == 1 && self.inline_values[results[0].index()] {
-                continue;
-            }
-            // Skip pure dead instructions whose result is never used.
-            let opcode = self.func.dfg.insts[inst].opcode();
-            if results.len() == 1
-                && self.alloc.get_local(results[0]).is_none()
-                && is_pure_inlineable_opcode(opcode)
-            {
-                continue;
-            }
-            self.emit_inst_value(inst)?;
-            // Pop results into their assigned Wasm locals (reverse order for multi-result ops) or drop.
-            for &res in results.iter().rev() {
-                if let Some(local) = self.alloc.get_local(res) {
-                    self.emit(WasmIns::LocalSet(local));
-                } else {
-                    self.emit(WasmIns::Drop);
-                }
-            }
-        }
-
-        if tail_call_pair {
-            return self.emit_tail_call(insts[last_idx - 1]);
-        }
-
-        self.emit_terminator(block, last_inst)
-    }
-
-    fn emit_tail_call(&mut self, call_inst: Inst) -> Result<()> {
-        match self.func.dfg.insts[call_inst] {
-            InstructionData::Call { func_ref, args, .. } => {
-                let ext = &self.func.dfg.ext_funcs[func_ref];
-                let sig = &self.func.dfg.signatures[ext.signature];
-                let type_index = self.types.intern_clif(sig);
-                let slot = self.resolve_helper_slot(&ext.name)?;
-                let arg_vals: Vec<Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
-                for v in arg_vals {
-                    self.push_value(v)?;
-                }
-                self.emit(WasmIns::I32Const(slot as i32));
-                self.emit(WasmIns::ReturnCallIndirect {
-                    type_index,
-                    table_index: 0,
-                });
-            }
-            InstructionData::CallIndirect { sig_ref, args, .. } => {
-                let sig = &self.func.dfg.signatures[sig_ref];
-                let type_index = self.types.intern_clif(sig);
-                let arg_vals: Vec<Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
-                let callee = arg_vals[0];
-                for &v in &arg_vals[1..] {
-                    self.push_value(v)?;
-                }
-                self.push_value(callee)?;
-                self.emit(WasmIns::ReturnCallIndirect {
-                    type_index,
-                    table_index: 0,
-                });
-            }
-            other => {
-                return Err(InternalError(format!(
-                    "wasm backend: tail call target is not Call or CallIndirect: {other:?}"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Emits a structured branch or inline subtree for an unconditional edge `src -> target(args)`.
-    fn emit_branch_or_inline(&mut self, src: Block, target: Block, args: &[Value]) -> Result<()> {
-        self.emit_edge_moves(target, args)?;
-        if self.cfg.should_inline(src, target) {
-            self.emit_node(target)
-        } else if self.cfg.is_reducible {
-            let depth = self.label_depth(src, target)?;
-            self.emit(WasmIns::Br(depth));
-            Ok(())
-        } else {
-            let dst_idx = *self
-                .cfg
-                .rpo_pos
-                .get(&target)
-                .ok_or_else(|| InternalError(format!("missing RPO index for {target}")))?;
-            let pc_local = self
-                .alloc
-                .dispatch_local
-                .ok_or_else(|| InternalError("missing dispatch local".to_owned()))?;
-            self.emit(WasmIns::I32Const(dst_idx as i32));
-            self.emit(WasmIns::LocalSet(pc_local));
-            // In irreducible mode, `scopes[0]` is always the outer dispatch `loop`.
-            let loop_depth = (self.scopes.len() - 1) as u32;
-            self.emit(WasmIns::Br(loop_depth));
-            Ok(())
-        }
-    }
-
-    fn emit_terminator(&mut self, block: Block, term: Inst) -> Result<()> {
-        match self.func.dfg.insts[term] {
-            InstructionData::MultiAry {
-                opcode: Opcode::Return,
-                args,
-            } => {
-                let ret_vals: Vec<Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
-                self.emit_frame_epilogue(Some(block));
-                for v in ret_vals {
-                    self.push_value(v)?;
-                }
-                self.emit(WasmIns::Return);
-                Ok(())
-            }
-            InstructionData::CallIndirect {
-                opcode: Opcode::ReturnCallIndirect,
-                sig_ref,
-                args,
-            } => {
-                let sig = &self.func.dfg.signatures[sig_ref];
-                let type_index = self.types.intern_clif(sig);
-                let arg_vals: Vec<Value> = args.as_slice(&self.func.dfg.value_lists).to_vec();
-                let callee = arg_vals[0];
-                // Materialize callee/args before restoring jit_stack_ptr only if needed (safe since
-                // all call args are locals or pure expressions; stack_addr args wouldn't survive
-                // a tail call anyway).
-                self.emit_frame_epilogue(Some(block));
-                for &v in &arg_vals[1..] {
-                    self.push_value(v)?;
-                }
-                self.push_value(callee)?;
-                self.emit(WasmIns::ReturnCallIndirect {
-                    type_index,
-                    table_index: 0,
-                });
-                Ok(())
-            }
-            InstructionData::Trap { .. } => {
-                self.emit(WasmIns::Unreachable);
-                Ok(())
-            }
-            InstructionData::Jump { destination, .. } => {
-                let target = destination.block(&self.func.dfg.value_lists);
-                let args = block_call_values(self.func, destination);
-                self.emit_branch_or_inline(block, target, &args)
-            }
-            InstructionData::Brif { arg, blocks, .. } => {
-                let t_blk = blocks[0].block(&self.func.dfg.value_lists);
-                let e_blk = blocks[1].block(&self.func.dfg.value_lists);
-                let t_args = block_call_values(self.func, blocks[0]);
-                let e_args = block_call_values(self.func, blocks[1]);
-
-                if t_blk == e_blk {
-                    if t_args == e_args {
-                        return self.emit_branch_or_inline(block, t_blk, &t_args);
-                    }
-                    self.push_cond_i32(arg)?;
-                    self.emit(WasmIns::If(BlockType::Empty));
-                    self.scopes.push(ScopeKind::Anonymous);
-                    self.emit_edge_moves(t_blk, &t_args)?;
-                    self.emit(WasmIns::Else);
-                    self.emit_edge_moves(e_blk, &e_args)?;
-                    self.emit(WasmIns::End);
-                    self.scopes.pop();
-                    if self.cfg.should_inline(block, t_blk) {
-                        return self.emit_node(t_blk);
-                    }
-                    return self.emit_branch_or_inline(block, t_blk, &[]);
-                }
-
-                let t_inline = self.cfg.should_inline(block, t_blk);
-                let e_inline = self.cfg.should_inline(block, e_blk);
-
-                match (t_inline, e_inline) {
-                    (true, true) => {
-                        self.push_cond_i32(arg)?;
-                        self.emit(WasmIns::If(BlockType::Empty));
-                        self.scopes.push(ScopeKind::Anonymous);
-                        self.emit_edge_moves(t_blk, &t_args)?;
-                        self.emit_node(t_blk)?;
-                        self.emit(WasmIns::Else);
-                        self.emit_edge_moves(e_blk, &e_args)?;
-                        self.emit_node(e_blk)?;
-                        self.emit(WasmIns::End);
-                        self.scopes.pop();
-                        Ok(())
-                    }
-                    (true, false) => {
-                        if e_args.is_empty() && self.cfg.is_reducible {
-                            self.push_cond_i32(arg)?;
-                            self.emit(WasmIns::I32Eqz);
-                            let e_depth = self.label_depth(block, e_blk)?;
-                            self.emit(WasmIns::BrIf(e_depth));
-                        } else {
-                            self.push_cond_i32(arg)?;
-                            self.emit(WasmIns::I32Eqz);
-                            self.emit(WasmIns::If(BlockType::Empty));
-                            self.scopes.push(ScopeKind::Anonymous);
-                            self.emit_branch_or_inline(block, e_blk, &e_args)?;
-                            self.emit(WasmIns::End);
-                            self.scopes.pop();
-                        }
-                        self.emit_edge_moves(t_blk, &t_args)?;
-                        self.emit_node(t_blk)
-                    }
-                    (false, true) => {
-                        if t_args.is_empty() && self.cfg.is_reducible {
-                            self.push_cond_i32(arg)?;
-                            let t_depth = self.label_depth(block, t_blk)?;
-                            self.emit(WasmIns::BrIf(t_depth));
-                        } else {
-                            self.push_cond_i32(arg)?;
-                            self.emit(WasmIns::If(BlockType::Empty));
-                            self.scopes.push(ScopeKind::Anonymous);
-                            self.emit_branch_or_inline(block, t_blk, &t_args)?;
-                            self.emit(WasmIns::End);
-                            self.scopes.pop();
-                        }
-                        self.emit_edge_moves(e_blk, &e_args)?;
-                        self.emit_node(e_blk)
-                    }
-                    (false, false) => {
-                        if t_args.is_empty() && self.cfg.is_reducible {
-                            self.push_cond_i32(arg)?;
-                            let t_depth = self.label_depth(block, t_blk)?;
-                            self.emit(WasmIns::BrIf(t_depth));
-                            self.emit_branch_or_inline(block, e_blk, &e_args)
-                        } else if e_args.is_empty() && self.cfg.is_reducible {
-                            self.push_cond_i32(arg)?;
-                            self.emit(WasmIns::I32Eqz);
-                            let e_depth = self.label_depth(block, e_blk)?;
-                            self.emit(WasmIns::BrIf(e_depth));
-                            self.emit_branch_or_inline(block, t_blk, &t_args)
-                        } else {
-                            self.push_cond_i32(arg)?;
-                            self.emit(WasmIns::If(BlockType::Empty));
-                            self.scopes.push(ScopeKind::Anonymous);
-                            self.emit_branch_or_inline(block, t_blk, &t_args)?;
-                            self.emit(WasmIns::End);
-                            self.scopes.pop();
-                            self.emit_branch_or_inline(block, e_blk, &e_args)
-                        }
-                    }
-                }
-            }
-            InstructionData::BranchTable { arg, table, .. } => {
-                let jt = &self.func.stencil.dfg.jump_tables[table];
-                let default_bc = jt.default_block();
-                let entries: Vec<BlockCall> = jt.as_slice().to_vec();
-                let default_blk = default_bc.block(&self.func.dfg.value_lists);
-                let default_args = block_call_values(self.func, default_bc);
-                let entry_targets: Vec<(Block, Vec<Value>)> = entries
-                    .iter()
-                    .map(|&bc| {
-                        (
-                            bc.block(&self.func.dfg.value_lists),
-                            block_call_values(self.func, bc),
-                        )
-                    })
-                    .collect();
-
-                let any_args =
-                    !default_args.is_empty() || entry_targets.iter().any(|(_, a)| !a.is_empty());
-
-                if !any_args && self.cfg.is_reducible {
-                    let mut depths = Vec::with_capacity(entry_targets.len());
-                    for &(t, _) in &entry_targets {
-                        depths.push(self.label_depth(block, t)?);
-                    }
-                    let def_depth = self.label_depth(block, default_blk)?;
-                    self.push_value(arg)?;
-                    self.emit(WasmIns::BrTable(Cow::Owned(depths), def_depth));
-                    return Ok(());
-                }
-
-                // General case (edge arguments or irreducible dispatcher): wrap `br_table` in
-                // compact trampoline `block`s for each unique `(target, args)` destination.
-                let mut unique_dests: Vec<(Block, Vec<Value>)> = Vec::new();
-                let mut intern_dest = |dest: (Block, Vec<Value>)| -> u32 {
-                    if let Some(pos) = unique_dests.iter().position(|d| *d == dest) {
-                        pos as u32
-                    } else {
-                        let idx = unique_dests.len() as u32;
-                        unique_dests.push(dest);
-                        idx
-                    }
-                };
-                let mut table_depths = Vec::with_capacity(entry_targets.len());
-                for dest in entry_targets {
-                    table_depths.push(intern_dest(dest));
-                }
-                let def_depth = intern_dest((default_blk, default_args));
-
-                // Open `unique_dests.len()` nested anonymous blocks (index 0 = innermost).
-                for _ in 0..unique_dests.len() {
-                    self.emit(WasmIns::Block(BlockType::Empty));
-                    self.scopes.push(ScopeKind::Anonymous);
-                }
-                self.push_value(arg)?;
-                self.emit(WasmIns::BrTable(Cow::Owned(table_depths), def_depth));
-                for (target, args) in unique_dests {
-                    self.emit(WasmIns::End);
-                    self.scopes.pop();
-                    self.emit_branch_or_inline(block, target, &args)?;
-                }
-                Ok(())
-            }
-            _ => {
-                // Non-terminator as last instruction (only possible in malformed IR).
-                self.emit_inst_value(term)?;
-                self.emit(WasmIns::Unreachable);
-                Ok(())
-            }
-        }
-    }
-
-    /// Recursively emits `block` and its entire dominated subtree using Beyond Relooper.
-    fn emit_node(&mut self, block: Block) -> Result<()> {
-        let outer_merges: Vec<Block> = self
-            .cfg
-            .outer_merge_children
-            .get(&block)
-            .cloned()
-            .unwrap_or_default();
-        let inner_merges: Vec<Block> = self
-            .cfg
-            .inner_merge_children
-            .get(&block)
-            .cloned()
-            .unwrap_or_default();
-        let is_loop = self.cfg.is_loop_header.contains(&block);
-
-        // 1. Open outer merge blocks (`highest RPO` = outermost, `lowest RPO` = innermost).
-        for &m in outer_merges.iter().rev() {
-            self.emit(WasmIns::Block(BlockType::Empty));
-            self.scopes.push(ScopeKind::ForwardBlock(m));
-        }
-
-        // 2. If `block` is a loop header, open `loop $block` inside outer exits, enclosing inner merges.
-        if is_loop {
-            self.emit(WasmIns::Loop(BlockType::Empty));
-            self.scopes.push(ScopeKind::LoopHeader(block));
-        }
-
-        // 3. Open inner merge blocks (`highest RPO` = outermost, `lowest RPO` = innermost).
-        for &m in inner_merges.iter().rev() {
-            self.emit(WasmIns::Block(BlockType::Empty));
-            self.scopes.push(ScopeKind::ForwardBlock(m));
-        }
-
-        // 4. Emit `block`'s own instructions and terminator (inlining non-wrapped children).
-        self.emit_block_body(block)?;
-
-        // 5. Close inner merge blocks in ascending RPO order and emit each merge child's subtree.
-        for &m in &inner_merges {
-            self.emit(WasmIns::End);
-            self.scopes.pop();
-            self.emit_node(m)?;
-        }
-
-        // 6. Close `loop $block` if open.
-        if is_loop {
-            self.emit(WasmIns::End);
-            self.scopes.pop();
-        }
-
-        // 7. Close outer merge blocks in ascending RPO order and emit each exit child's subtree.
-        for &m in &outer_merges {
-            self.emit(WasmIns::End);
-            self.scopes.pop();
-            self.emit_node(m)?;
-        }
-
-        Ok(())
-    }
-
-    /// Sound fallback emitter for rare irreducible CFGs: single `loop { br_table $pc [0..N] }`.
-    fn emit_irreducible(&mut self) -> Result<()> {
-        let n = self.cfg.rpo.len();
-        if n == 0 {
-            self.emit(WasmIns::Unreachable);
-            return Ok(());
-        }
-        let pc_local = self
-            .alloc
-            .dispatch_local
-            .ok_or_else(|| InternalError("missing dispatch local".to_owned()))?;
-        self.emit(WasmIns::I32Const(0));
-        self.emit(WasmIns::LocalSet(pc_local));
-
-        self.emit(WasmIns::Loop(BlockType::Empty));
-        self.scopes.push(ScopeKind::Anonymous); // depth = scopes.len() - 1 from any inner point
-
-        for _ in 0..n {
-            self.emit(WasmIns::Block(BlockType::Empty));
-            self.scopes.push(ScopeKind::Anonymous);
-        }
-        let targets: Vec<u32> = (0..n as u32).collect();
-        self.emit(WasmIns::LocalGet(pc_local));
-        self.emit(WasmIns::BrTable(Cow::Owned(targets), 0));
-
-        for i in 0..n {
-            self.emit(WasmIns::End);
-            self.scopes.pop();
-            self.emit_block_body(self.cfg.rpo[i])?;
-        }
-
-        self.emit(WasmIns::End);
-        self.scopes.pop();
-        self.emit(WasmIns::Unreachable);
-        Ok(())
-    }
 }
 
-/// Lowers an optimized Cranelift [`Function`] + [`DominatorTree`] into a standalone WebAssembly
-/// binary module (`.wasm`).
-pub(crate) fn lower_function_to_wasm(
+/// Lowers a single optimized Cranelift [`Function`] + [`DominatorTree`] into a
+/// [`LoweredWasmFunction`] using the shared module [`WasmTypeTable`].
+pub(crate) fn lower_function_body(
     func: &Function,
     domtree: &DominatorTree,
     helper_decls: &HelperDecls,
     helper_slots: &AHashMap<&'static str, u32>,
+    types: &mut WasmTypeTable,
     options: WasmEmitOptions,
-) -> Result<Vec<u8>> {
+) -> Result<(LoweredWasmFunction, bool)> {
     let cfg = StructuredCfg::analyze(func, domtree);
     let (frame_size, stack_offsets) = layout_stack_slots(func);
     let import_exc_tag = options.enable_exc_tag && frame_size > 0;
@@ -3408,7 +1145,7 @@ pub(crate) fn lower_function_to_wasm(
                 if let Some(term) = func.layout.last_inst(b)
                     && matches!(
                         func.dfg.insts[term].opcode(),
-                        Opcode::Return | Opcode::ReturnCallIndirect
+                        Opcode::Return | Opcode::ReturnCall | Opcode::ReturnCallIndirect
                     )
                 {
                     found_ret = true;
@@ -3450,7 +1187,6 @@ pub(crate) fn lower_function_to_wasm(
         (false, AHashSet::default())
     };
 
-    let mut types = WasmTypeTable::default();
     let entry_type_idx = types.intern_clif(&func.signature);
 
     let mut ctx = LowerCtx {
@@ -3467,6 +1203,7 @@ pub(crate) fn lower_function_to_wasm(
         cold_only_frame,
         frame_may_be_allocated,
         frame_known_allocated_in_block: false,
+        enable_indirect_tail_calls: options.enable_indirect_tail_calls,
         scopes: Vec::new(),
         insns: Vec::with_capacity(func.dfg.num_insts() * 2 + 16),
     };
@@ -3512,114 +1249,33 @@ pub(crate) fn lower_function_to_wasm(
 
     peephole_optimize(&mut ctx.insns);
     let encoded_locals = ctx.alloc.encoded_locals();
-    Ok(encode_single_function_module(
-        ctx.types,
-        entry_type_idx,
-        &encoded_locals,
-        &ctx.insns,
+    Ok((
+        LoweredWasmFunction {
+            type_idx: entry_type_idx,
+            locals: encoded_locals,
+            instructions: ctx.insns,
+        },
         import_exc_tag,
     ))
 }
 
-/// Compact linear peephole pass over emitted WebAssembly instructions:
-/// - `local.set $x; local.get $x` -> `local.tee $x`
-/// - `i32.const 0; i32.eq` -> `i32.eqz` (and `i64` equivalent)
-/// - `i32.const 0; i32.add|sub` -> elided (and `i64` equivalent)
-/// - `i32.const 0; i32.ne; if|br_if` -> `if|br_if`
-/// - `i64.const 0; i64.ne; i32.eqz` -> `i64.eqz`
-/// - `<cmp>; i32.eqz` -> inverted `<cmp>` (all signed/unsigned `i32` and `i64` comparisons)
-/// - `i32.eqz; i32.eqz; if|br_if` -> `if|br_if`
-fn peephole_optimize(insns: &mut Vec<WasmIns<'static>>) {
-    for _pass in 0..2 {
-        let mut out = Vec::with_capacity(insns.len());
-        let n = insns.len();
-        let mut i = 0;
-        let mut changed = false;
-        while i < n {
-            if i + 2 < n {
-                match (&insns[i], &insns[i + 1], &insns[i + 2]) {
-                    (WasmIns::I32Const(0), WasmIns::I32Ne, WasmIns::If(_) | WasmIns::BrIf(_))
-                    | (WasmIns::I32Eqz, WasmIns::I32Eqz, WasmIns::If(_) | WasmIns::BrIf(_)) => {
-                        out.push(insns[i + 2].clone());
-                        i += 3;
-                        changed = true;
-                        continue;
-                    }
-                    (WasmIns::I64Const(0), WasmIns::I64Ne, WasmIns::I32Eqz) => {
-                        out.push(WasmIns::I64Eqz);
-                        i += 3;
-                        changed = true;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if i + 1 < n {
-                match (&insns[i], &insns[i + 1]) {
-                    (WasmIns::LocalSet(a), WasmIns::LocalGet(b)) if a == b => {
-                        out.push(WasmIns::LocalTee(*a));
-                        i += 2;
-                        changed = true;
-                        continue;
-                    }
-                    (WasmIns::I32Const(0), WasmIns::I32Eq) => {
-                        out.push(WasmIns::I32Eqz);
-                        i += 2;
-                        changed = true;
-                        continue;
-                    }
-                    (WasmIns::I64Const(0), WasmIns::I64Eq) => {
-                        out.push(WasmIns::I64Eqz);
-                        i += 2;
-                        changed = true;
-                        continue;
-                    }
-                    (WasmIns::I32Const(0), WasmIns::I32Add | WasmIns::I32Sub)
-                    | (WasmIns::I64Const(0), WasmIns::I64Add | WasmIns::I64Sub) => {
-                        i += 2;
-                        changed = true;
-                        continue;
-                    }
-                    (cmp, WasmIns::I32Eqz) => {
-                        let inverted = match cmp {
-                            WasmIns::I32Eq => Some(WasmIns::I32Ne),
-                            WasmIns::I32Ne => Some(WasmIns::I32Eq),
-                            WasmIns::I32LtS => Some(WasmIns::I32GeS),
-                            WasmIns::I32GeS => Some(WasmIns::I32LtS),
-                            WasmIns::I32GtS => Some(WasmIns::I32LeS),
-                            WasmIns::I32LeS => Some(WasmIns::I32GtS),
-                            WasmIns::I32LtU => Some(WasmIns::I32GeU),
-                            WasmIns::I32GeU => Some(WasmIns::I32LtU),
-                            WasmIns::I32GtU => Some(WasmIns::I32LeU),
-                            WasmIns::I32LeU => Some(WasmIns::I32GtU),
-                            WasmIns::I64Eq => Some(WasmIns::I64Ne),
-                            WasmIns::I64Ne => Some(WasmIns::I64Eq),
-                            WasmIns::I64LtS => Some(WasmIns::I64GeS),
-                            WasmIns::I64GeS => Some(WasmIns::I64LtS),
-                            WasmIns::I64GtS => Some(WasmIns::I64LeS),
-                            WasmIns::I64LeS => Some(WasmIns::I64GtS),
-                            WasmIns::I64LtU => Some(WasmIns::I64GeU),
-                            WasmIns::I64GeU => Some(WasmIns::I64LtU),
-                            WasmIns::I64GtU => Some(WasmIns::I64LeU),
-                            WasmIns::I64LeU => Some(WasmIns::I64GtU),
-                            _ => None,
-                        };
-                        if let Some(inv) = inverted {
-                            out.push(inv);
-                            i += 2;
-                            changed = true;
-                            continue;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            out.push(insns[i].clone());
-            i += 1;
-        }
-        *insns = out;
-        if !changed {
-            break;
-        }
-    }
+/// Lowers an optimized Cranelift [`Function`] + [`DominatorTree`] into a standalone WebAssembly
+/// binary module (`.wasm`).
+pub(crate) fn lower_function_to_wasm(
+    func: &Function,
+    domtree: &DominatorTree,
+    helper_decls: &HelperDecls,
+    helper_slots: &AHashMap<&'static str, u32>,
+    options: WasmEmitOptions,
+) -> Result<Vec<u8>> {
+    let mut types = WasmTypeTable::default();
+    let (body, import_exc_tag) = lower_function_body(
+        func,
+        domtree,
+        helper_decls,
+        helper_slots,
+        &mut types,
+        options,
+    )?;
+    Ok(encode_multi_function_module(types, &[body], import_exc_tag))
 }

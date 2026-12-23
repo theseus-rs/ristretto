@@ -1,0 +1,844 @@
+use super::inliner::{VmInlineProvider, preload_inline_provider};
+#[cfg(not(target_family = "wasm"))]
+use super::policy::can_redefine_classes;
+use super::policy::{
+    is_daemon_blocking_method, is_jdk_class_name, is_stack_sensitive_method, log_fast_jit_outcome,
+    log_fast_jit_symbol,
+};
+use super::profiling::{collect_inlined_class_ptrs, tier2_call_threshold};
+use super::{ChaCompileGuard, Compiler, FastCacheEntry, FastInvocationEntry, cache_key};
+use crate::{Thread, VM};
+use ristretto_classloader::{Class, Method};
+use std::sync::Arc;
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(super) fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(2 * 1024 * 1024, 4 * 1024 * 1024, f)
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+pub(super) fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, bool) {
+    let may_touch_monitors = (class_name == "java/lang/Object"
+        && matches!(method_name, "wait" | "notify" | "notifyAll"))
+        || (class_name == "java/lang/Thread" && method_name == "holdsLock")
+        || matches!(class_name, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
+        || class_name.starts_with("java/lang/management/")
+        || class_name.starts_with("sun/management/");
+    let is_identity_hash = (class_name == "java/lang/Object" && method_name == "hashCode")
+        || (class_name == "java/lang/System" && method_name == "identityHashCode");
+    let pure_no_gc = is_identity_hash
+        || (class_name == "java/lang/Object" && method_name == "getClass")
+        || (class_name == "java/lang/Thread"
+            && matches!(
+                method_name,
+                "currentThread" | "currentCarrierThread" | "scopedValueCache"
+            ))
+        || (class_name == "java/lang/Class"
+            && matches!(
+                method_name,
+                "isArray"
+                    | "isInterface"
+                    | "isPrimitive"
+                    | "isHidden"
+                    | "isInstance"
+                    | "isAssignableFrom"
+                    | "getSuperclass"
+                    | "getModifiers"
+            ))
+        || (matches!(class_name, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
+            && method_name == "unpark")
+        || (class_name == "java/lang/System"
+            && matches!(method_name, "currentTimeMillis" | "nanoTime"))
+        || matches!(
+            class_name,
+            "java/lang/Math" | "java/lang/StrictMath" | "java/lang/Float" | "java/lang/Double"
+        );
+    (may_touch_monitors, is_identity_hash, pure_no_gc)
+}
+
+impl Compiler {
+    /// Compiles and caches an On-Stack Replacement (OSR) loop-header entry point for `(method,
+    /// osr_bci, local_kinds)` so hot interpreted loops promote directly into native Cranelift code.
+    pub(crate) async fn compile_osr(
+        &self,
+        vm: &VM,
+        thread: &Thread,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        osr_bci: usize,
+        local_kinds: &[ristretto_jit::fast::FastValueKind],
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted
+            || self
+                .bootstrapping
+                .load(std::sync::atomic::Ordering::Acquire)
+            || method.is_native()
+            || method.is_abstract()
+            || method
+                .access_flags()
+                .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+            || is_daemon_blocking_method(class, method)
+            || is_stack_sensitive_method(class, method)
+        {
+            return None;
+        }
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let declaring_class_ptr = Arc::as_ptr(class) as usize;
+        let method_key = cache_key(method);
+        let osr_key = (method_key, osr_bci, local_kinds.to_vec());
+        if let Some(entry) = self.osr_cache.get(&osr_key) {
+            return entry.function.clone();
+        }
+        let class_file = method
+            .class_file()
+            .cloned()
+            .unwrap_or_else(|| class.current_class_file());
+        if !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition()) {
+            self.osr_bci_index.insert((method_key, osr_bci), false);
+            self.osr_cache
+                .insert(osr_key, FastCacheEntry::rejected(declaring_class_ptr));
+            return None;
+        }
+        let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+            class: class.clone(),
+            class_file: class_file.clone(),
+        });
+        let mut cha_guard = ChaCompileGuard::begin(&self.cha);
+        self.ensure_core_layouts(vm.garbage_collector());
+        let inliner =
+            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id()).await;
+        let class_ptr = Arc::as_ptr(&root_owner) as usize;
+        let method_ptr = Arc::as_ptr(method) as usize;
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let arena = vm.garbage_collector().arena();
+        let heap =
+            crate::fast_jit::flat_heap_abi(arena.is_always_contiguous(), arena.uses_inline_cards());
+        let compile = || {
+            with_compile_stack(|| {
+                self.fast_compiler.compile_osr(
+                    &class_file,
+                    method.definition(),
+                    class_ptr,
+                    method_ptr,
+                    osr_bci,
+                    local_kinds,
+                    heap,
+                    &symbols,
+                    &inliner,
+                )
+            })
+        };
+        let (compiled, inlined_class_ptrs) = match if let Some(gc_ctx) = thread.gc_context() {
+            gc_ctx.detach_while(compile)
+        } else {
+            compile()
+        } {
+            Ok(function) => {
+                let inlined_ptrs = collect_inlined_class_ptrs(&function, &inliner);
+                function
+                    .ic_table()
+                    .retain_owner(Arc::new((root_owner, method.clone())));
+                (Some(Arc::new(function)), inlined_ptrs)
+            }
+            Err(_) => (None, Vec::new()),
+        };
+        let _publication = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+            || cha_guard.finish_is_stale()
+        {
+            return None;
+        }
+        let ok = compiled.is_some();
+        self.osr_bci_index.insert((method_key, osr_bci), ok);
+        self.osr_cache
+            .entry(osr_key)
+            .or_insert(FastCacheEntry {
+                declaring_class_ptr,
+                inlined_class_ptrs,
+                function: compiled,
+                compiled_recv_gen: 0,
+            })
+            .function
+            .clone()
+    }
+
+    /// Returns cached OSR status for `(method, osr_bci)`:
+    /// - `Some(true)`: at least one compiled OSR entry exists for this loop header
+    /// - `Some(false)`: OSR compilation was attempted and failed/rejected
+    /// - `None`: OSR has not been attempted for this loop header yet
+    #[inline]
+    pub(crate) fn osr_bci_status(&self, method: &Arc<Method>, osr_bci: usize) -> Option<bool> {
+        self.osr_bci_index
+            .get(&(cache_key(method), osr_bci))
+            .map(|entry| *entry.value())
+    }
+
+    /// Tiered lookup / compilation for the production flat-heap fast JIT tier.
+    ///
+    /// When tiered batch compilation is enabled, compiles immediately for entry points
+    /// (`main`/`run`), application methods with loops, or once a method reaches the hot invocation
+    /// threshold (`16` calls), avoiding cold JDK bootstrap compilation overhead. When batch
+    /// compilation is disabled (`-Xbatch`), compiles eligible methods synchronously on first call.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fast-JIT cache lookup, tier promotion trigger, CHA registration, and synchronous compilation"
+    )]
+    pub(crate) async fn compile_fast(
+        &self,
+        vm: &VM,
+        thread: &Thread,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted
+            || self
+                .bootstrapping
+                .load(std::sync::atomic::Ordering::Acquire)
+            || method.is_native()
+            || method.is_abstract()
+            || is_daemon_blocking_method(class, method)
+        {
+            return None;
+        }
+        let key = cache_key(method);
+        let declaring_class_ptr = Arc::as_ptr(class) as usize;
+        if let Some(entry) = self.fast_cache.get(&key) {
+            let cached = entry.function.clone();
+            drop(entry);
+            if let Some(func) = &cached {
+                let tier = func.tier();
+                if tier <= 2 {
+                    let ic_tbl = func.ic_table();
+                    let has_hot_mega_for_promote = if cfg!(target_family = "wasm") {
+                        if ic_tbl.has_megamorphic_sites() {
+                            let has_loop =
+                                ristretto_jit::fast::FastCompiler::has_loop(method.definition());
+                            let (threshold, min_per_recv) = if has_loop {
+                                (
+                                    ristretto_jit::fast::CallIcMega::MEGA_PROFILE_PROMOTE_WASM_THRESHOLD,
+                                    12_000,
+                                )
+                            } else {
+                                (
+                                    ristretto_jit::fast::CallIcMega::MEGA_PROFILE_LOOPFREE_WASM_THRESHOLD,
+                                    32_000,
+                                )
+                            };
+                            ic_tbl.has_hot_megamorphic_profile_cost_scaled(threshold, min_per_recv)
+                        } else {
+                            false
+                        }
+                    } else {
+                        ic_tbl.has_megamorphic_sites() && ic_tbl.has_hot_megamorphic_profile()
+                    };
+                    let wants_promote = (tier == 1
+                        && if cfg!(target_family = "wasm") {
+                            has_hot_mega_for_promote
+                        } else {
+                            ic_tbl.has_populated_pic_sites() || has_hot_mega_for_promote
+                        })
+                        || (tier == 2 && has_hot_mega_for_promote);
+                    if wants_promote {
+                        let count = if let Some(inv_entry) = self.fast_invocations.get(&key) {
+                            inv_entry
+                                .count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        } else {
+                            self.fast_invocations
+                                .entry(key)
+                                .or_insert_with(|| FastInvocationEntry {
+                                    declaring_class_ptr,
+                                    count: std::sync::atomic::AtomicU32::new(0),
+                                    threshold: 0,
+                                    #[cfg(target_family = "wasm")]
+                                    start_ms: std::sync::atomic::AtomicU32::new(0),
+                                    #[cfg(target_family = "wasm")]
+                                    decay_window_ms: 0,
+                                    #[cfg(target_family = "wasm")]
+                                    is_jdk: false,
+                                    #[cfg(target_family = "wasm")]
+                                    has_loop: false,
+                                })
+                                .count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        };
+                        let threshold = tier2_call_threshold(
+                            class.name(),
+                            self.batch_compilation_enabled,
+                            tier,
+                        );
+                        if count + 1 >= threshold {
+                            self.maybe_enqueue_tier2(vm, class, method, func);
+                        }
+                    }
+                }
+            }
+            return cached;
+        }
+        // Fast path for warm interpreted methods that already passed `can_compile` on their first
+        // call: a read-locked counter increment avoids cloning `ClassFile`, re-parsing method
+        // descriptors, and scanning bytecode twice on every interpreted call.
+        if let Some(inv_entry) = self.fast_invocations.get(&key)
+            && inv_entry.threshold > 0
+        {
+            #[cfg(target_family = "wasm")]
+            let (threshold, decay_window_ms) = Self::effective_wasm_threshold_and_decay(&inv_entry);
+            #[cfg(not(target_family = "wasm"))]
+            let threshold = inv_entry.threshold;
+            let count = inv_entry
+                .count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if count + 1 < threshold {
+                #[cfg(target_family = "wasm")]
+                if (count & 3) == 3
+                    && (inv_entry.is_jdk || !inv_entry.has_loop)
+                    && self.batch_compilation_enabled
+                    && let Some(now_ns) = ristretto_gc::clock::monotonic_time_ns()
+                {
+                    let now_ms =
+                        u32::try_from((now_ns / 1_000_000) & u64::from(u32::MAX)).unwrap_or(0);
+                    let start_ms = inv_entry
+                        .start_ms
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if now_ms.wrapping_sub(start_ms) > decay_window_ms {
+                        inv_entry
+                            .count
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                        inv_entry
+                            .start_ms
+                            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                return None;
+            }
+            #[cfg(target_family = "wasm")]
+            let (is_jdk, has_loop) = (inv_entry.is_jdk, inv_entry.has_loop);
+            #[cfg(target_family = "wasm")]
+            if (is_jdk || !has_loop)
+                && self.batch_compilation_enabled
+                && let Some(now_ns) = ristretto_gc::clock::monotonic_time_ns()
+            {
+                let now_ms = u32::try_from((now_ns / 1_000_000) & u64::from(u32::MAX)).unwrap_or(0);
+                let start_ms = inv_entry
+                    .start_ms
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.wrapping_sub(start_ms) > decay_window_ms {
+                    inv_entry
+                        .count
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    inv_entry
+                        .start_ms
+                        .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+            }
+            drop(inv_entry);
+            #[cfg(not(target_family = "wasm"))]
+            if self.batch_compilation_enabled && !can_redefine_classes(vm) {
+                self.enqueue_tier1_background(vm, class, method);
+                return None;
+            }
+            return self.compile_fast_eager(vm, thread, class, method).await;
+        }
+        let class_file = method
+            .class_file()
+            .cloned()
+            .unwrap_or_else(|| class.current_class_file());
+        if is_stack_sensitive_method(class, method)
+            || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
+        {
+            #[cfg(feature = "execution-profile")]
+            self.execution_recorder.rejected(class, method);
+            self.fast_cache.insert(
+                key,
+                FastCacheEntry {
+                    declaring_class_ptr,
+                    inlined_class_ptrs: Vec::new(),
+                    function: None,
+                    compiled_recv_gen: 0,
+                },
+            );
+            return None;
+        }
+        let name = class.name();
+        let method_name = method.name();
+        let is_jdk = is_jdk_class_name(name);
+        // Never eagerly compile JDK bootstrap or daemon-thread methods on first call (even under
+        // `-Xbatch`), so cold bootstrap stays fast and Tokio shutdown/halt can cancel idle daemon
+        // tasks cleanly instead of trapping them inside `block_in_place`.
+        // Eagerly compile `VectorSupport` intrinsics so 128-bit Cranelift SIMD kicks in immediately.
+        let has_loop = ristretto_jit::fast::FastCompiler::has_loop(method.definition());
+        let eager = name == "jdk/internal/vm/vector/VectorSupport"
+            || (!is_jdk
+                && method_name != "<clinit>"
+                && (!self.batch_compilation_enabled
+                    || (has_loop && !cfg!(target_family = "wasm"))));
+        if !eager {
+            let code_len = method.code().len();
+            let threshold = if cfg!(target_family = "wasm") {
+                if is_jdk {
+                    96
+                } else if has_loop {
+                    4
+                } else if method_name == "<init>" || code_len > 256 {
+                    512
+                } else {
+                    64
+                }
+            } else if is_jdk {
+                if has_loop { 32 } else { 128 }
+            } else {
+                16
+            };
+            #[cfg(target_family = "wasm")]
+            let decay_window_ms: u32 = if is_jdk {
+                5_500
+            } else if method_name == "<init>" || code_len > 256 {
+                12_000
+            } else {
+                2_100
+            };
+            let mut inv_entry = self.fast_invocations.entry(key).or_insert_with(|| {
+                #[cfg(target_family = "wasm")]
+                let start_ms = ristretto_gc::clock::monotonic_time_ns().map_or(0, |ns| {
+                    u32::try_from((ns / 1_000_000) & u64::from(u32::MAX)).unwrap_or(0)
+                });
+                FastInvocationEntry {
+                    declaring_class_ptr,
+                    count: std::sync::atomic::AtomicU32::new(0),
+                    threshold,
+                    #[cfg(target_family = "wasm")]
+                    start_ms: std::sync::atomic::AtomicU32::new(start_ms),
+                    #[cfg(target_family = "wasm")]
+                    decay_window_ms,
+                    #[cfg(target_family = "wasm")]
+                    is_jdk,
+                    #[cfg(target_family = "wasm")]
+                    has_loop,
+                }
+            });
+            if inv_entry.threshold == 0 {
+                inv_entry.threshold = threshold;
+                #[cfg(target_family = "wasm")]
+                {
+                    inv_entry.decay_window_ms = decay_window_ms;
+                    inv_entry.is_jdk = is_jdk;
+                    inv_entry.has_loop = has_loop;
+                    let start_ms = ristretto_gc::clock::monotonic_time_ns().map_or(0, |ns| {
+                        u32::try_from((ns / 1_000_000) & u64::from(u32::MAX)).unwrap_or(0)
+                    });
+                    inv_entry
+                        .start_ms
+                        .store(start_ms, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            let (eff_threshold, eff_decay_window_ms) =
+                Self::effective_wasm_threshold_and_decay(&inv_entry);
+            #[cfg(not(target_family = "wasm"))]
+            let eff_threshold = inv_entry.threshold;
+            let count = inv_entry
+                .count
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if count + 1 < eff_threshold {
+                #[cfg(target_family = "wasm")]
+                if (count & 3) == 3
+                    && (inv_entry.is_jdk || !inv_entry.has_loop)
+                    && self.batch_compilation_enabled
+                    && let Some(now_ns) = ristretto_gc::clock::monotonic_time_ns()
+                {
+                    let now_ms =
+                        u32::try_from((now_ns / 1_000_000) & u64::from(u32::MAX)).unwrap_or(0);
+                    let start_ms = inv_entry
+                        .start_ms
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if now_ms.wrapping_sub(start_ms) > eff_decay_window_ms {
+                        inv_entry
+                            .count
+                            .store(0, std::sync::atomic::Ordering::Relaxed);
+                        inv_entry
+                            .start_ms
+                            .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                return None;
+            }
+            // HotSpot-style Tier-1 counter decay on single-threaded `wasm32`: methods that
+            // trickle past `threshold` slowly decay their counter instead of stalling
+            // steady-state interactive frames.
+            #[cfg(target_family = "wasm")]
+            if (is_jdk || !has_loop)
+                && self.batch_compilation_enabled
+                && let Some(now_ns) = ristretto_gc::clock::monotonic_time_ns()
+            {
+                let now_ms = u32::try_from((now_ns / 1_000_000) & u64::from(u32::MAX)).unwrap_or(0);
+                let start_ms = inv_entry
+                    .start_ms
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.wrapping_sub(start_ms) > eff_decay_window_ms {
+                    inv_entry
+                        .count
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    inv_entry
+                        .start_ms
+                        .store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+            }
+            drop(inv_entry);
+            #[cfg(not(target_family = "wasm"))]
+            if self.batch_compilation_enabled && !can_redefine_classes(vm) {
+                self.enqueue_tier1_background(vm, class, method);
+                return None;
+            }
+        }
+        self.compile_fast_eager(vm, thread, class, method).await
+    }
+
+    /// Synchronously compiles `method` via the flat-heap fast JIT compiler with bytecode inlining
+    /// of eligible hot callees (used by `CallIc`, `-Xbatch`, and hot/loop triggers).
+    fn compile_fast_detached(
+        &self,
+        thread: &Thread,
+        class_file: &ristretto_classfile::ClassFile<'_>,
+        method_def: &ristretto_classfile::Method,
+        class_ptr: usize,
+        method_ptr: usize,
+        inliner: &VmInlineProvider<'_>,
+    ) -> ristretto_jit::Result<ristretto_jit::fast::FastFunction> {
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let arena = inliner.ctx.gc.arena();
+        let heap =
+            crate::fast_jit::flat_heap_abi(arena.is_always_contiguous(), arena.uses_inline_cards());
+        // Detach this mutator thread's GC safepoint state while Cranelift compiles bytecode into
+        // native code so concurrent GC handshakes never spin-wait on JIT compilation. Compilation
+        // only reads immutable class/method metadata and never accesses GC heap objects.
+        let compile = || {
+            with_compile_stack(|| {
+                self.fast_compiler.compile_with_inliner(
+                    class_file, method_def, class_ptr, method_ptr, heap, &symbols, inliner,
+                )
+            })
+        };
+        if let Some(gc_ctx) = thread.gc_context() {
+            gc_ctx.detach_while(compile)
+        } else {
+            compile()
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "eager fast-JIT compilation with inline dependency tracking and synchronized publication"
+    )]
+    pub(crate) async fn compile_fast_eager(
+        &self,
+        vm: &VM,
+        thread: &Thread,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted || method.is_native() || method.is_abstract() {
+            return None;
+        }
+        if is_daemon_blocking_method(class, method) {
+            return None;
+        }
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let key = cache_key(method);
+        let declaring_class_ptr = Arc::as_ptr(class) as usize;
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.function.clone();
+        }
+        let class_file = method
+            .class_file()
+            .cloned()
+            .unwrap_or_else(|| class.current_class_file());
+        if is_stack_sensitive_method(class, method)
+            || !ristretto_jit::fast::FastCompiler::can_compile(&class_file, method.definition())
+        {
+            #[cfg(feature = "execution-profile")]
+            self.execution_recorder.rejected(class, method);
+            self.fast_cache.insert(
+                key,
+                FastCacheEntry {
+                    declaring_class_ptr,
+                    inlined_class_ptrs: Vec::new(),
+                    function: None,
+                    compiled_recv_gen: 0,
+                },
+            );
+            return None;
+        }
+        let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+            class: class.clone(),
+            class_file: class_file.clone(),
+        });
+        let mut cha_guard = ChaCompileGuard::begin(&self.cha);
+        self.ensure_core_layouts(vm.garbage_collector());
+        let inliner =
+            preload_inline_provider(vm, thread, &root_owner, method, cha_guard.id()).await;
+        let class_ptr = Arc::as_ptr(&root_owner) as usize;
+        let method_ptr = Arc::as_ptr(method) as usize;
+        let compile_started = ristretto_types::metrics::monotonic_now();
+        #[cfg(feature = "execution-profile")]
+        self.execution_recorder.starting(class, method);
+        #[cfg(feature = "execution-profile")]
+        let started = std::time::Instant::now();
+        let (compiled, inlined_class_ptrs) = match self.compile_fast_detached(
+            thread,
+            &class_file,
+            method.definition(),
+            class_ptr,
+            method_ptr,
+            &inliner,
+        ) {
+            Ok(function) => {
+                let elapsed_ns = compile_started.map_or(0, |s| {
+                    u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                });
+                #[cfg(target_family = "wasm")]
+                crate::fast_jit::wasm_rt::note_wasm_compile_elapsed(elapsed_ns);
+                self.metrics
+                    .record_compile(elapsed_ns, method.code().len() as u64, true);
+                let inlined_ptrs: Vec<usize> = function
+                    .ic_table()
+                    .inline_frames
+                    .iter()
+                    .filter_map(|frame| inliner.by_ptr.get(&frame.class_ptr))
+                    .map(|owner| Arc::as_ptr(&owner.class) as usize)
+                    .collect();
+                // Keep `CompiledClassOwner` (class + exact ClassFile) and `method` alive for as long
+                // as the compiled code exists so `FastShadowFrame` raw pointers remain valid.
+                function
+                    .ic_table()
+                    .retain_owner(Arc::new((root_owner, method.clone())));
+                #[cfg(feature = "execution-profile")]
+                self.execution_recorder.finished(
+                    class,
+                    method,
+                    Ok(function.code_bytes()),
+                    started.elapsed(),
+                );
+                log_fast_jit_symbol(
+                    "T1",
+                    class,
+                    method,
+                    function.entry_point_addr(),
+                    function.code_bytes(),
+                );
+                log_fast_jit_outcome(class, method, None);
+                (Some(Arc::new(function)), inlined_ptrs)
+            }
+            Err(error) => {
+                let elapsed_ns = compile_started.map_or(0, |s| {
+                    u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                });
+                self.metrics.record_compile(elapsed_ns, 0, false);
+                #[cfg(feature = "execution-profile")]
+                self.execution_recorder.finished(
+                    class,
+                    method,
+                    Err(error.to_string()),
+                    started.elapsed(),
+                );
+                log_fast_jit_outcome(class, method, Some(&error));
+                (None, Vec::new())
+            }
+        };
+        // Publish under the same lock as invalidation. Concurrent compilations of the
+        // same method must share one cached function so every active IC remains reachable.
+        let publication = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+            || cha_guard.finish_is_stale()
+        {
+            return None;
+        }
+        let published = self
+            .fast_cache
+            .entry(key)
+            .or_insert(FastCacheEntry {
+                declaring_class_ptr,
+                inlined_class_ptrs,
+                function: compiled,
+                compiled_recv_gen: 0,
+            })
+            .function
+            .clone();
+        if let Some(func) = &published
+            && func.tier() == 1
+            && func.ic_table().has_t1_promotion_sites()
+            && method.name() != "<init>"
+            && (!cfg!(target_family = "wasm")
+                || (!is_jdk_class_name(class.name())
+                    && (method.code().len() <= 640
+                        || ristretto_jit::fast::FastCompiler::has_loop(method.definition()))))
+        {
+            self.register_reopt_candidate(class, method);
+        }
+        drop(publication);
+        #[cfg(target_family = "wasm")]
+        if published.is_some()
+            && !crate::fast_jit::wasm_rt::is_coop_yield_suppressed()
+            && crate::fast_jit::wasm_rt::coop_turn_expired()
+        {
+            crate::fast_jit::wasm_rt::coop_yield_fair(thread.id()).await;
+        }
+        published
+    }
+
+    fn resolve_trampoline_intrinsic(
+        thread: &Thread,
+        intrinsic: crate::intrinsic_methods::BoundIntrinsic,
+    ) -> Option<crate::fast_jit::SyncTrampolineIntrinsic> {
+        match intrinsic {
+            crate::intrinsic_methods::BoundIntrinsic::Builtin(
+                crate::intrinsic_methods::IntrinsicMethod::Async(_),
+            )
+            | crate::intrinsic_methods::BoundIntrinsic::CustomAsync(_) => None,
+            crate::intrinsic_methods::BoundIntrinsic::Builtin(builtin) => {
+                Some(crate::fast_jit::SyncTrampolineIntrinsic::Builtin(builtin))
+            }
+            crate::intrinsic_methods::BoundIntrinsic::CustomSync(id) => {
+                let handler = thread
+                    .vm()
+                    .ok()?
+                    .method_registry()
+                    .resolve_custom_sync(id)
+                    .ok()?;
+                Some(crate::fast_jit::SyncTrampolineIntrinsic::CustomSync(
+                    handler,
+                ))
+            }
+        }
+    }
+
+    /// Compiles and caches a lightweight fast-JIT trampoline for any synchronous (`Sync`,
+    /// `SyncFast`, or `AsyncFast`) VM intrinsic method so JIT callers can dispatch directly
+    /// through `CallIc` / `IndyIc`. Custom callbacks still mirror Java frames for stack inspection.
+    ///
+    /// Returns `None` if interpreted mode is active, the intrinsic is purely async, the method is
+    /// `ACC_SYNCHRONIZED` (requires VM monitor acquisition), the method is stack-sensitive, or a
+    /// custom return value requires asynchronous reference type resolution.
+    pub(crate) fn compile_sync_intrinsic(
+        &self,
+        thread: &Thread,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        intrinsic: crate::intrinsic_methods::BoundIntrinsic,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted
+            || method
+                .access_flags()
+                .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+            || is_stack_sensitive_method(class, method)
+            || is_daemon_blocking_method(class, method)
+        {
+            return None;
+        }
+        let trampoline_intrinsic = Self::resolve_trampoline_intrinsic(thread, intrinsic)?;
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let key = cache_key(method);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.function.clone();
+        }
+        let method_descriptor = ristretto_classfile::JavaStr::cow_from_str(method.descriptor());
+        let (param_types, ret_type) =
+            ristretto_classfile::FieldType::parse_method_descriptor(&method_descriptor).ok()?;
+        let mut arg_kinds =
+            Vec::with_capacity(param_types.len() + usize::from(!method.is_static()));
+        if !method.is_static() {
+            arg_kinds.push(ristretto_jit::fast::FastValueKind::Object);
+        }
+        for ft in &param_types {
+            arg_kinds.push(crate::fast_jit::field_type_to_fast_kind(ft));
+        }
+        let return_kind = ret_type.as_ref().map_or(
+            ristretto_jit::fast::FastValueKind::Void,
+            crate::fast_jit::field_type_to_fast_kind,
+        );
+        let custom = matches!(
+            trampoline_intrinsic,
+            crate::fast_jit::SyncTrampolineIntrinsic::CustomSync(_)
+        );
+        // Reference assignability can require class loading, so use normal VM dispatch.
+        if custom && return_kind == ristretto_jit::fast::FastValueKind::Object {
+            return None;
+        }
+        let cname = class.name();
+        let mname = method.name();
+        let (builtin_may_touch_monitors, builtin_is_identity_hash, builtin_pure_no_gc) =
+            sync_intrinsic_flags(cname, mname);
+        let may_touch_monitors = custom || builtin_may_touch_monitors;
+        let is_identity_hash = !custom && builtin_is_identity_hash;
+        let pure_no_gc = !custom && builtin_pure_no_gc;
+        let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
+            intrinsic: trampoline_intrinsic,
+            arg_kinds: arg_kinds.clone().into_boxed_slice(),
+            ret_type,
+            may_touch_monitors,
+            pure_no_gc,
+            #[cfg(target_family = "wasm")]
+            debug_name: format!("{cname}.{mname}"),
+        });
+        let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let compile = || {
+            with_compile_stack(|| {
+                if is_identity_hash {
+                    self.fast_compiler.compile_identity_hash_trampoline(
+                        arg_kinds,
+                        return_kind,
+                        trampoline_ptr,
+                        trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                        &symbols,
+                    )
+                } else {
+                    self.fast_compiler.compile_sync_intrinsic_trampoline(
+                        arg_kinds,
+                        return_kind,
+                        trampoline_ptr,
+                        trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                        &symbols,
+                    )
+                }
+            })
+        };
+        let function = if let Some(gc_ctx) = thread.gc_context() {
+            gc_ctx.detach_while(compile)
+        } else {
+            compile()
+        }
+        .ok()?;
+        let compiled = Some(Arc::new(function));
+        let _publication = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return None;
+        }
+        self.fast_cache
+            .entry(key)
+            .or_insert_with(|| FastCacheEntry {
+                declaring_class_ptr: Arc::as_ptr(class) as usize,
+                inlined_class_ptrs: Vec::new(),
+                function: compiled,
+                compiled_recv_gen: 0,
+            })
+            .function
+            .clone()
+    }
+}

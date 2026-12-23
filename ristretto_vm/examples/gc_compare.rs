@@ -22,8 +22,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // The synchronous compiled ABI needs block_in_place for async helpers.
         // Keep executor concurrency explicit; all threads share the process quota.
+        // The `multi-thread` workload spawns 3 CPU-bound Java helper threads plus
+        // timed `Object.wait`, so give Tokio 4 workers to prevent timer starvation.
         let mut builder = tokio::runtime::Builder::new_multi_thread();
-        builder.worker_threads(1);
+        let worker_threads = if std::env::args()
+            .nth(6)
+            .is_some_and(|workload| workload == "multi-thread")
+        {
+            4
+        } else {
+            1
+        };
+        builder.worker_threads(worker_threads);
         builder
     } else {
         tokio::runtime::Builder::new_current_thread()

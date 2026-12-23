@@ -218,8 +218,14 @@ pub async fn wait_for_events<T: Thread + 'static>(
     // awtLock before waiting and re-acquire it afterwards so other AWT/Swing threads
     // never deadlock!
     let held = awt_unlock_for_wait(&thread).await;
+    let has_event_notify = AwtDisplayState::backend(vm.as_ref())
+        .and_then(|b| b.event_notify())
+        .is_some();
     let max_wait_ms = if next_task_time > 0 {
-        u64::try_from(next_task_time).unwrap_or(50).clamp(1, 50)
+        let cap = if has_event_notify { 5_000 } else { 50 };
+        u64::try_from(next_task_time).unwrap_or(cap).clamp(1, cap)
+    } else if has_event_notify {
+        5_000
     } else {
         50
     };

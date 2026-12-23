@@ -197,6 +197,7 @@ fn configuration(
     // The bundled class libraries use Linux's POSIX filesystem provider on WASI.
     #[cfg(target_family = "wasm")]
     let builder = builder
+        .max_heap_size(512 * 1024 * 1024)
         .add_system_property("os.name", "Linux")
         .wasm_jit_host(component::wasm_jit_host());
     builder

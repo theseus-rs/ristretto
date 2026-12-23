@@ -76,6 +76,69 @@ export function optimizeRunner(files) {
     'env stack-pointer imports',
   );
 
+  // Bypass jco's heavyweight AsyncTask/Subtask/Map machinery on pure synchronous WASI clock reads
+  // (`monotonic-clock#now` and `system-clock#now`), which are invoked tens of thousands of times
+  // per second by `Instant::now()`, `System.nanoTime()`, and `System.currentTimeMillis()`.
+  const monoMatch =
+    /_trampoline(\d+)\.fnName = "wasi:clocks\/monotonic-clock@0\.3\.\d+#(now(?:\$\d+)?)";/.exec(js);
+  if (monoMatch) {
+    const idx = monoMatch[1];
+    const monoFn = monoMatch[2];
+    const monoBindRe = new RegExp(
+      `let trampoline${idx} = _lowerImportBackwardsCompat\\.bind\\([\\s\\S]*?importFn: _trampoline${idx}\\n\\t\\t\\}\\);`,
+    );
+    const monoBind = monoBindRe.exec(js);
+    if (!monoBind) {
+      throw new Error('optimizeRunner: failed to locate monotonic-clock#now binding');
+    }
+    js = replaceOnce(
+      js,
+      monoBind[0],
+      `let trampoline${idx} = () => ${monoFn}();`,
+      'monotonic-clock#now binding',
+    );
+    js = replaceOnce(
+      js,
+      `_guardTrap(_jcoComponentRecordTrapContext, 0, trampoline${idx}, !1)`,
+      `trampoline${idx}`,
+      'monotonic-clock#now guard',
+    );
+  } else {
+    console.warn(
+      'optimizeRunner: monotonic-clock#now trampoline not found; skipping fast clock patch',
+    );
+  }
+
+  const sysMatch =
+    /_trampoline(\d+)\.fnName = "wasi:clocks\/system-clock@0\.3\.\d+#(now(?:\$\d+)?)";/.exec(js);
+  if (sysMatch) {
+    const idx = sysMatch[1];
+    const sysFn = sysMatch[2];
+    const sysBindRe = new RegExp(
+      `let trampoline${idx} = _lowerImportBackwardsCompat\\.bind\\([\\s\\S]*?importFn: _trampoline${idx}\\n\\t\\t\\}\\);`,
+    );
+    const sysBind = sysBindRe.exec(js);
+    if (!sysBind) {
+      throw new Error('optimizeRunner: failed to locate system-clock#now binding');
+    }
+    js = replaceOnce(
+      js,
+      sysBind[0],
+      `let trampoline${idx} = (arg0) => {\n\t\t\tconst { seconds, nanoseconds } = ${sysFn}();\n\t\t\tconst dv = dataView(_jcoDataViewCacheContext, memory0);\n\t\t\tconst p = arg0 >>> 0;\n\t\t\tdv.setBigInt64(p, seconds, !0);\n\t\t\tdv.setUint32(p + 8, nanoseconds >>> 0, !0);\n\t\t};`,
+      'system-clock#now binding',
+    );
+    js = replaceOnce(
+      js,
+      `_guardTrap(_jcoComponentRecordTrapContext, 0, trampoline${idx}, !1)`,
+      `trampoline${idx}`,
+      'system-clock#now guard',
+    );
+  } else {
+    console.warn(
+      'optimizeRunner: system-clock#now trampoline not found; skipping fast clock patch',
+    );
+  }
+
   files[runnerKey] = new TextEncoder().encode(js);
   files['runner.stack-pointer.wasm'] = STACK_POINTER_WASM;
 }

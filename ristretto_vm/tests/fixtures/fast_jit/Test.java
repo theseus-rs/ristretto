@@ -936,4 +936,121 @@ public final class Test {
         }
         return 1;
     }
+
+    // --- Soundness regression tests ---
+
+    static class TryCatchBox {
+        int value;
+        TryCatchBox(int value) {
+            this.value = value;
+        }
+    }
+
+    static int tryCatchMergeNullCheck(TryCatchBox box, boolean throwEarly) {
+        int acc = 0;
+        try {
+            if (throwEarly) {
+                throw new IllegalStateException("early");
+            }
+            // Proves `box != null` only on the non-throwing path inside `try`.
+            acc = box.value;
+        } catch (IllegalStateException ignored) {
+            acc = -1;
+        }
+        // Reachable from BOTH normal try-exit AND catch handler: must still null-check `box`!
+        return acc + box.value;
+    }
+
+    public static int runTryCatchMergeNullCheckRegression() {
+        int ok = tryCatchMergeNullCheck(new TryCatchBox(5), false);
+        if (ok != 10) {
+            throw new AssertionError("expected 10, got " + ok);
+        }
+        try {
+            tryCatchMergeNullCheck(null, true);
+            throw new AssertionError("expected NullPointerException after catch merge");
+        } catch (NullPointerException expected) {
+            return 1;
+        }
+    }
+
+    static class InitFinalPeek {
+        final int x;
+        final int sum;
+
+        int peek() {
+            return this.x;
+        }
+
+        InitFinalPeek() {
+            int before = peek();
+            this.x = 42;
+            int after = peek();
+            this.sum = before * 1000 + after;
+        }
+    }
+
+    public static int runInitInlinedGetterFinalFieldRegression() {
+        int total = 0;
+        for (int i = 0; i < 64; i++) {
+            InitFinalPeek p = new InitFinalPeek();
+            if (p.sum != 42) {
+                throw new AssertionError("expected 42, got " + p.sum);
+            }
+            total += p.sum;
+        }
+        return total;
+    }
+
+    static class SyncChaBase {
+        int val() {
+            return 1;
+        }
+    }
+
+    static class SyncChaSub extends SyncChaBase {
+        @Override
+        int val() {
+            return 100;
+        }
+    }
+
+    static synchronized int syncChaDoubleCall(SyncChaBase obj) {
+        // Synchronized caller forces `!used_cha_flag` (`CallIc::INLINED` fallback merges into
+        // `inline_done_block`); invalidating CHA must not elide the second call's CHA guard!
+        return obj.val() + obj.val();
+    }
+
+    public static int runSynchronizedChaFallbackRegression() {
+        SyncChaBase base = new SyncChaBase();
+        int before = 0;
+        for (int i = 0; i < 128; i++) {
+            before = syncChaDoubleCall(base);
+        }
+        if (before != 2) {
+            throw new AssertionError("expected 2 before Sub load, got " + before);
+        }
+        SyncChaBase sub = new SyncChaSub();
+        int after = syncChaDoubleCall(sub);
+        if (after != 200) {
+            throw new AssertionError("expected 200 after Sub load, got " + after);
+        }
+        return after;
+    }
+
+    static int recurseUnlimited(int n) {
+        return recurseUnlimited(n + 1) + 1;
+    }
+
+    static int leafCatchStackOverflow() {
+        try {
+            return recurseUnlimited(0);
+        } catch (StackOverflowError expected) {
+            return 77;
+        }
+    }
+
+    public static int runLeafCatchStackOverflowRegression() {
+        return leafCatchStackOverflow();
+    }
 }
