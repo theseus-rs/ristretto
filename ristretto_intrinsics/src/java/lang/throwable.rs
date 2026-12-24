@@ -233,9 +233,7 @@ pub async fn get_stack_trace_element<T: Thread + 'static>(
             });
         let stack_element_class = thread.class("java/lang/StackTraceElement").await?;
         let mut element = Object::new(stack_element_class)?;
-        let declaring_class = thread
-            .intern_string(&class.name().replace('/', "."))
-            .await?;
+        let declaring_class = thread.intern_string(&class.public_name()).await?;
         element.set_value("declaringClass", declaring_class)?;
         element.set_value("methodName", method_name_val)?;
         if let Some(source_file) = class.source_file() {

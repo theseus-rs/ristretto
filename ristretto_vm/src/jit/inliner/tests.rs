@@ -779,3 +779,130 @@ fn has_constant_pool_patch_reports_live_patches_and_fails_closed() -> crate::Res
     assert!(provider.has_constant_pool_patch(0xDEAD, 5));
     Ok(())
 }
+
+fn build_final_class_in_loader(
+    loader: Option<&Arc<ristretto_classloader::ClassLoader>>,
+    name: &str,
+) -> crate::Result<Arc<Class>> {
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class(name)?;
+    let cls = Class::from(
+        loader.map(Arc::downgrade),
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC
+                | ClassAccessFlags::FINAL
+                | ClassAccessFlags::SUPER,
+            constant_pool: pool,
+            this_class,
+            ..Default::default()
+        },
+    )?;
+    cls.finalize_field_layout()?;
+    Ok(cls)
+}
+
+#[test]
+fn resolve_exact_type_id_in_mh_thunk_rejects_non_bootstrap_and_cross_loader_classes()
+-> crate::Result<()> {
+    use ristretto_classloader::{ClassLoader, ClassPath};
+    use ristretto_jit::fast::InlineProvider;
+
+    let gc = GarbageCollector::new();
+    let method_registry = MethodRegistry::new(&ristretto_classfile::JAVA_21)?;
+    let reg_vm_cache = crate::reg_vm::RegVmCache::default();
+
+    let first_loader = ClassLoader::new_custom("mh_thunk_loader_1", ClassPath::new(Vec::new()));
+    let second_loader = ClassLoader::new_custom("mh_thunk_loader_2", ClassPath::new(Vec::new()));
+
+    let first_foo = build_final_class_in_loader(Some(&first_loader), "test/CrossLoaderFoo")?;
+    let second_foo = build_final_class_in_loader(Some(&second_loader), "test/CrossLoaderFoo")?;
+    let boot_final = build_final_class_in_loader(None, "java/lang/FakeBootFinal")?;
+    let user_java_final =
+        build_final_class_in_loader(Some(&first_loader), "java/lang/FakeUserFinal")?;
+
+    let first_tid = first_foo.gc_type_id(&gc)?;
+    let second_tid = second_foo.gc_type_id(&gc)?;
+    let boot_tid = boot_final.gc_type_id(&gc)?;
+    assert_ne!(first_tid, second_tid);
+    assert_ne!(boot_tid, 0);
+
+    let mut classes_by_cp = ahash::AHashMap::default();
+    classes_by_cp.insert(1u16, second_foo.clone());
+    let thunk_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+        class: first_foo.clone(),
+        class_file: first_foo.current_class_file(),
+        mh_thunk: Some(Arc::new(crate::fast_jit::mh_compile::MhThunkContext {
+            const_objects: ahash::AHashMap::default(),
+            classes_by_cp,
+            methods_by_cp: ahash::AHashMap::default(),
+            fields_by_cp: ahash::AHashMap::default(),
+            referenced_classes: vec![second_foo],
+            has_unloadable_refs: true,
+        })),
+    });
+    let thunk_ptr = Arc::as_ptr(&thunk_owner) as usize;
+
+    let mut by_ptr = ahash::AHashMap::default();
+    let mut by_name = ahash::AHashMap::default();
+    by_ptr.insert(thunk_ptr, thunk_owner);
+    register_inline_class(&first_foo, &mut by_ptr, &mut by_name);
+    register_inline_class(&boot_final, &mut by_ptr, &mut by_name);
+    register_inline_class(&user_java_final, &mut by_ptr, &mut by_name);
+
+    let provider = VmInlineProvider {
+        ctx: InlineContext {
+            compiler: None,
+            gc: &gc,
+            string_pool: None,
+            method_registry: &method_registry,
+            reg_vm_cache: &reg_vm_cache,
+            verify_mode: ristretto_classfile::VerifyMode::None,
+            finalization_enabled: false,
+            can_redefine_classes: false,
+        },
+        allow_inlining: false,
+        is_tier2: false,
+        wide_inline_budget: false,
+        is_mega_specialized: false,
+        mega_profile_threshold: None,
+        root_class: first_foo,
+        root_method_key: 1,
+        root_compile_id: 1,
+        root_is_clinit_ptr: None,
+        by_ptr,
+        by_name,
+        methods_by_ptr: ahash::AHashMap::default(),
+        indy_sites: ahash::AHashMap::default(),
+        speculative_by_site: ahash::AHashMap::default(),
+        megamorphic_sites: ahash::AHashSet::default(),
+        partial_megamorphic_sites: ahash::AHashSet::default(),
+        stabilized_loop_callees: ahash::AHashSet::default(),
+        has_bundled_mega_callee: false,
+        object_array_type_id: 0,
+    };
+
+    // Non-bootstrap descriptor inside an MH thunk must return None even when a same-named
+    // final class is present in `thunk.classes_by_cp` and/or `by_name`.
+    assert!(
+        provider
+            .resolve_exact_type_id(thunk_ptr, "Ltest/CrossLoaderFoo;")
+            .is_none()
+    );
+    // Verified bootstrap `java/*` final class is still eligible.
+    let resolved_boot = provider.resolve_exact_type_id(thunk_ptr, "Ljava/lang/FakeBootFinal;");
+    assert_eq!(resolved_boot.map(|(tid, _)| tid), Some(boot_tid));
+    // Non-bootstrap `java/*` class must be rejected.
+    assert!(
+        provider
+            .resolve_exact_type_id(thunk_ptr, "Ljava/lang/FakeUserFinal;")
+            .is_none()
+    );
+    // Array descriptors inside an MH thunk remain rejected.
+    assert!(
+        provider
+            .resolve_exact_type_id(thunk_ptr, "[Ljava/lang/FakeBootFinal;")
+            .is_none()
+    );
+    Ok(())
+}

@@ -32,9 +32,10 @@ use ristretto_gc::{
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use support::{
-    ResolvedRegInvoke, array_type_from_code, can_inline_call_in_reg_vm, dcmp, exec_fallback,
-    expect_double, expect_float, expect_int, expect_long, expect_obj, fcmp, init_reg_batch,
-    materialize_to_java_stack, narrow_int, resolve_invoke_ic_miss,
+    RegInvokeMiss, RegPolyMhAction, ResolvedRegInvoke, array_type_from_code,
+    can_inline_call_in_reg_vm, dcmp, exec_fallback, expect_double, expect_float, expect_int,
+    expect_long, expect_obj, fcmp, init_reg_batch, materialize_to_java_stack, narrow_int,
+    resolve_invoke_ic_miss, try_resolve_reg_poly_mh,
 };
 
 /// Maximum backward-branch / call ticks executed in one synchronous Register-VM batch before
@@ -56,6 +57,21 @@ pub(crate) const REG_VM_BATCH_TICKS: usize = 4096;
     )
 ))]
 const OSR_BACKEDGE_THRESHOLD: u32 = 4096;
+/// Higher synchronous OSR threshold for JDK helper methods on native tiered mode so short-lived
+/// bootstrap loops enqueue background Tier-1 at [`OSR_BACKEDGE_THRESHOLD`] without stalling the
+/// mutator thread on a multi-millisecond synchronous OSR compile.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+const OSR_JDK_BACKEDGE_THRESHOLD: u32 = 65_536;
 
 /// Outcome of a synchronous Register-VM batch executed inside `run_sync_interpreter`.
 pub(crate) enum RegBatchOutcome {
@@ -174,19 +190,41 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                     && let Some(osr_bci) = cur_frame!().method.instruction_offset(osr_jvm_idx)
                 {
                     let next_be = prev_be.wrapping_add(1);
-                    let trigger_osr = if next_be == OSR_BACKEDGE_THRESHOLD {
-                        true
-                    } else if cfg!(target_family = "wasm") {
-                        match compiler.osr_bci_status(&cur_frame!().method, osr_bci) {
-                            // Re-enter already-compiled OSR entry immediately after cooperative yield.
-                            Some(true) => true,
-                            // Never retry a permanently rejected OSR loop header.
-                            Some(false) => false,
-                            // Compile a second hot loop in the same method once it heats up.
-                            None => next_be.trailing_zeros() >= 10,
+                    let trigger_osr = if cfg!(target_family = "wasm") {
+                        if next_be == OSR_BACKEDGE_THRESHOLD {
+                            true
+                        } else {
+                            match compiler.osr_bci_status(&cur_frame!().method, osr_bci) {
+                                // Re-enter already-compiled OSR entry immediately after cooperative yield.
+                                Some(true) => true,
+                                // Never retry a permanently rejected OSR loop header.
+                                Some(false) => false,
+                                // Compile a second hot loop in the same method once it heats up.
+                                None => next_be.trailing_zeros() >= 10,
+                            }
                         }
                     } else {
-                        false
+                        #[cfg(not(target_family = "wasm"))]
+                        {
+                            if vm.configuration().batch_compilation()
+                                && crate::jit::is_jdk_class_name(cur_frame!().class.name())
+                            {
+                                if next_be == OSR_BACKEDGE_THRESHOLD {
+                                    compiler.enqueue_tier1_background(
+                                        vm,
+                                        &cur_frame!().class,
+                                        &cur_frame!().method,
+                                    );
+                                }
+                                next_be == OSR_JDK_BACKEDGE_THRESHOLD
+                            } else {
+                                next_be == OSR_BACKEDGE_THRESHOLD
+                            }
+                        }
+                        #[cfg(target_family = "wasm")]
+                        {
+                            next_be == OSR_BACKEDGE_THRESHOLD
+                        }
                     };
                     if trigger_osr {
                         support::materialize_to_java_stack_with_osr(
@@ -1446,17 +1484,129 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
                         ic.callee.clone(),
                     )
                 } else {
-                    let Some(ResolvedRegInvoke {
-                        class,
-                        method,
-                        intrinsic,
-                        callee,
-                    }) =
-                        resolve_invoke_ic_miss(vm, &cur_cached, kind, cp, site_usize, recv_cls_opt)
-                    else {
-                        exit_async_cur!();
-                    };
-                    (class, method, intrinsic, callee)
+                    match resolve_invoke_ic_miss(
+                        vm,
+                        &cur_cached,
+                        kind,
+                        cp,
+                        site_usize,
+                        recv_cls_opt,
+                    ) {
+                        RegInvokeMiss::Resolved(ResolvedRegInvoke {
+                            class,
+                            method,
+                            intrinsic,
+                            callee,
+                        }) => (class, method, intrinsic, callee),
+                        RegInvokeMiss::PolymorphicMh(poly_kind) => {
+                            if let Some(action) = try_resolve_reg_poly_mh(
+                                vm,
+                                gc,
+                                poly_kind,
+                                &stack.reg_window.regs,
+                                cur_base,
+                                arg_regs,
+                                site_info,
+                                in_continuation,
+                                is_interpreted,
+                            ) {
+                                match action {
+                                    RegPolyMhAction::NullPointer => {
+                                        exit_fault!(NullPointerException(None).into());
+                                    }
+                                    RegPolyMhAction::Immediate(ret_fv) => {
+                                        if let Some(dst) = site_info.dst
+                                            && let Some(slot) = stack
+                                                .reg_window
+                                                .regs
+                                                .get_mut(cur_base + usize::from(dst))
+                                        {
+                                            *slot = ret_fv;
+                                        }
+                                        pc += 1;
+                                        continue;
+                                    }
+                                    RegPolyMhAction::PushFrame {
+                                        class: target_class,
+                                        method: target_method,
+                                        callee: callee_cached,
+                                        arg_skip_first,
+                                        arg_drop_last,
+                                    } => {
+                                        ticks_remaining = ticks_remaining.saturating_sub(1);
+                                        if ticks_remaining == 0 {
+                                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                                            return Ok(RegBatchOutcome::Exit(BatchExit::Yield));
+                                        }
+                                        if thread.has_thread_control_event()
+                                            || thread.gc_context().is_some_and(
+                                                ristretto_gc::ExecutionContext::safepoint_requested,
+                                            )
+                                        {
+                                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                                            return Ok(RegBatchOutcome::Exit(BatchExit::Complete(
+                                                ExecutionResult::Continue,
+                                            )));
+                                        }
+                                        let callee_slots = Frame::stack_slots_for(&target_method)?;
+                                        let new_used = match stack.checked_used_slots(
+                                            callee_slots,
+                                            &target_class,
+                                            &target_method,
+                                        ) {
+                                            Ok(u) => u,
+                                            Err(err) => exit_fault!(err),
+                                        };
+                                        stack.used_slots = new_used;
+                                        if let Some(caller_entry) =
+                                            stack.reg_window.frames.last_mut()
+                                        {
+                                            caller_entry.pc = pc;
+                                            caller_entry.pending_call_args = site_info.arg_len;
+                                        }
+                                        let fwd_start = usize::from(arg_skip_first);
+                                        let fwd_end =
+                                            arg_len.saturating_sub(usize::from(arg_drop_last));
+                                        let fwd_regs =
+                                            arg_regs.get(fwd_start..fwd_end).unwrap_or(&[]);
+                                        let callee_base = stack.reg_window.regs.len();
+                                        let callee_num_regs =
+                                            usize::from(callee_cached.program.num_regs);
+                                        stack.reg_window.regs.resize(
+                                            callee_base + callee_num_regs,
+                                            FrameValue::Unused,
+                                        );
+                                        copy_reg_call_args(
+                                            &mut stack.reg_window.regs,
+                                            cur_base,
+                                            callee_base,
+                                            fwd_regs,
+                                            &callee_cached.program.param_local_slots,
+                                        );
+                                        stack.reg_window.frames.push(RegFrameEntry {
+                                            class: target_class,
+                                            method: target_method,
+                                            cached: Arc::clone(&callee_cached),
+                                            reg_base: callee_base,
+                                            pc: 0,
+                                            pending_call_args: 0,
+                                            caller_ret_dst: site_info.dst,
+                                            has_return_type: site_info.has_return,
+                                            slots: callee_slots,
+                                        });
+                                        cur_cached = callee_cached;
+                                        cur_base = callee_base;
+                                        pc = 0;
+                                        continue;
+                                    }
+                                }
+                            }
+                            exit_async_cur!();
+                        }
+                        RegInvokeMiss::ExitAsync => {
+                            exit_async_cur!();
+                        }
+                    }
                 };
 
                 // Fast Path 1: Zero-refcount borrowed `SyncFast` / `AsyncFast` intrinsic directly
@@ -1678,6 +1828,25 @@ pub(crate) fn execute_reg_batch<const ACCOUNT: bool>(
             RegOp::Fallback { jvm_idx } => {
                 return exec_fallback(thread, vm, stack, pc, cur_base, jvm_idx);
             }
+        }
+    }
+}
+
+#[inline]
+fn copy_reg_call_args(
+    regs: &mut [FrameValue],
+    cur_base: usize,
+    callee_base: usize,
+    fwd_regs: &[u8],
+    param_local_slots: &[u8],
+) {
+    for (&src_r, &dst_local) in fwd_regs.iter().zip(param_local_slots.iter()) {
+        let v = regs
+            .get(cur_base + usize::from(src_r))
+            .copied()
+            .unwrap_or(FrameValue::Unused);
+        if let Some(dst_slot) = regs.get_mut(callee_base + usize::from(dst_local)) {
+            *dst_slot = v;
         }
     }
 }

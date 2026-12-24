@@ -250,6 +250,75 @@ impl AastoreIc {
 /// Number of polymorphic `(receiver_type_id, fn_ptr)` slots stored inline in [`CallIcPic`].
 pub const PIC_ENTRIES: usize = 4;
 
+/// Number of cached dispatch entries per polymorphic `MethodHandle` call site in [`MhDispatchTable`].
+pub const MH_DISPATCH_ENTRIES: usize = 4;
+
+/// Single cached synchronous dispatch entry for a polymorphic `MethodHandle` call site
+/// (`invokeExact`, `invokeBasic`, `invoke`, or `linkTo*`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MhDispatchEntry {
+    /// Primary lookup key (`MethodHandle` raw header pointer for `invokeExact`/`invokeBasic`/
+    /// `invoke`, or `MemberName` raw header pointer for `linkTo*`). `0` = empty slot.
+    pub key_ptr: usize,
+    /// Compiled `FastFunction` entry point (`0` when [`Self::FLAG_IS_CONSTANT`] is set).
+    pub fn_ptr: usize,
+    /// Encoded constant return value when [`Self::FLAG_IS_CONSTANT`] is set.
+    pub constant_bits: u64,
+    /// Optional `CallSite` object header pointer for `MutableCallSite`/`VolatileCallSite`
+    /// `dynamicInvoker()` handles (`0` when unused).
+    pub call_site_ptr: usize,
+    /// Expected `CallSite.target` header pointer when `call_site_ptr != 0`.
+    pub expected_target_ptr: usize,
+    /// Flat byte offset of `CallSite.target` when `call_site_ptr != 0`.
+    pub target_field_offset: u32,
+    /// Expected receiver `type_id` for `linkToVirtual`/`linkToInterface` (`0` = unchecked).
+    pub expected_recv_tid: u32,
+    /// Dispatch flags (`FLAG_*`).
+    pub flags: u32,
+}
+
+impl MhDispatchEntry {
+    /// Lookup key is the trailing argument (`MemberName` for `linkTo*`); drop last arg on dispatch.
+    pub const FLAG_KEY_IS_LAST: u32 = 1 << 0;
+    /// Drop the leading receiver argument (`MethodHandle` for `invokeExact`/`invokeBasic`/`invoke`).
+    pub const FLAG_DROP_FIRST: u32 = 1 << 1;
+    /// Fall back to slow path if forwarded argument 0 is null (to throw `NullPointerException`).
+    pub const FLAG_NULL_CHECK_ARG0: u32 = 1 << 2;
+    /// Return `constant_bits` directly without invoking `fn_ptr`.
+    pub const FLAG_IS_CONSTANT: u32 = 1 << 3;
+}
+
+/// Immutable per-site polymorphic `MethodHandle` dispatch table published into
+/// `FastIcTable::mh_slots` and retained in `FastIcTable::owners`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MhDispatchTable {
+    pub len: usize,
+    pub updates: u32,
+    pub entries: [MhDispatchEntry; MH_DISPATCH_ENTRIES],
+}
+
+impl MhDispatchTable {
+    /// Maximum number of `upsert_mh_dispatch` updates allowed per polymorphic `MethodHandle`
+    /// call site so retained owners stay strictly bounded.
+    pub const MAX_UPDATES_PER_SITE: u32 = 32;
+
+    /// Returns `true` if inserting or replacing `(key_ptr, expected_recv_tid)` is permitted
+    /// without exceeding [`MH_DISPATCH_ENTRIES`] or [`Self::MAX_UPDATES_PER_SITE`].
+    #[inline]
+    #[must_use]
+    pub fn can_accept(&self, key_ptr: usize, expected_recv_tid: u32) -> bool {
+        if key_ptr == 0 || self.updates >= Self::MAX_UPDATES_PER_SITE {
+            return false;
+        }
+        self.len < MH_DISPATCH_ENTRIES
+            || self
+                .entries
+                .iter()
+                .take(self.len)
+                .any(|e| e.key_ptr == key_ptr && e.expected_recv_tid == expected_recv_tid)
+    }
+}
+
 /// Immutable published PIC table for [`CallIc::POLYMORPHIC_FAST`].
 ///
 /// Writers allocate a new `Arc<CallIcPic>`, retain it in `FastIcTable::owners` so in-flight
@@ -591,6 +660,9 @@ impl CallIc {
     pub const MEGAMORPHIC: u32 = 5;
     /// The compiled caller can enter the embedded bytecode until its call sites are invalidated.
     pub const INLINED: u32 = 6;
+    /// Polymorphic `MethodHandle` (`invokeExact`/`invokeBasic`/`invoke`/`linkTo*`) fast-dispatch
+    /// site backed by a lock-free [`MhDispatchTable`] stored in `FastIcTable::mh_slots`.
+    pub const MH_FAST: u32 = 7;
     /// Flag bit indicating this `CallIc` is the fallback miss site of a speculatively guarded
     /// virtual/interface inline (as opposed to an ordinary uninlined call site).
     pub const FLAG_GUARDED_MISS: u32 = 1 << 0;
@@ -759,7 +831,9 @@ pub struct IndyIc {
     pub state: AtomicU32,
     pub epoch: AtomicU32,
     pub lock: AtomicU32,
-    pub reserved: u32,
+    /// Cold slow-path hit counter used to defer compilation of one-shot synthetic MH thunks
+    /// without touching `payload` (which concurrently stores `CONSTANT_VALUE` / `CONSTRUCT_FAST`).
+    pub cold_hits: AtomicU32,
     pub fn_ptr: AtomicUsize,
     pub payload: AtomicU64,
 }
@@ -797,8 +871,48 @@ impl IndyIc {
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.state.store(Self::UNRESOLVED, Ordering::Release);
+        self.fn_ptr.store(0, Ordering::Release);
+        self.cold_hits.store(0, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.lock.store(0, Ordering::Release);
+    }
+
+    /// Patches or invalidates `fn_ptr` under the IC lock + seqlock epoch if this slot caches
+    /// `old_fn_ptr` in a direct/constructor fast state. Returns `true` if the slot matched.
+    pub fn update_or_reset_fn_ptr(&self, old_fn_ptr: usize, new_fn_ptr: Option<usize>) -> bool {
+        let pre_state = self.state.load(Ordering::Acquire);
+        if !matches!(
+            pre_state,
+            Self::DIRECT_STATIC_FAST | Self::DIRECT_RECEIVER_FAST | Self::CONSTRUCT_FAST
+        ) || self.fn_ptr.load(Ordering::Acquire) != old_fn_ptr
+        {
+            return false;
+        }
+        while self
+            .lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        let state = self.state.load(Ordering::Acquire);
+        let changed = matches!(
+            state,
+            Self::DIRECT_STATIC_FAST | Self::DIRECT_RECEIVER_FAST | Self::CONSTRUCT_FAST
+        ) && self.fn_ptr.load(Ordering::Acquire) == old_fn_ptr;
+        if changed {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+            if let Some(replacement) = new_fn_ptr {
+                self.fn_ptr.store(replacement, Ordering::Release);
+            } else {
+                self.state.store(Self::UNRESOLVED, Ordering::Release);
+                self.fn_ptr.store(0, Ordering::Release);
+                self.cold_hits.store(0, Ordering::Release);
+            }
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        self.lock.store(0, Ordering::Release);
+        changed
     }
 }
 

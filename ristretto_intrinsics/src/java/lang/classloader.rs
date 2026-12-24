@@ -396,24 +396,33 @@ async fn class_object_from_bytes_with_options<T: Thread + 'static>(
         ristretto_classloader::jfr::JfrPreparation::default()
     };
 
-    let class = if is_hidden {
-        let suffix = vm.next_hidden_class_suffix()?;
-        let class = Class::from_hidden_with_options(
-            defining_class_loader,
-            class_file,
-            suffix,
-            strong_loader_link,
-        )?;
-        class.apply_jfr_preparation(&jfr_prep);
-        class
+    let hidden_suffix = if is_hidden {
+        Some(vm.next_hidden_class_suffix()?)
     } else {
-        let class = Class::from(defining_class_loader, class_file)?;
-        if let Some(base) = retransform_base_bytes {
-            class.set_retransform_base_bytes(Some(Arc::from(base)));
-        }
-        class.apply_jfr_preparation(&jfr_prep);
-        class
+        None
     };
+    let build_class = |cf: ClassFile<'static>,
+                       prep: &ristretto_classloader::jfr::JfrPreparation,
+                       base_bytes: Option<&[u8]>|
+     -> Result<Arc<Class>> {
+        let class = if let Some(suffix) = hidden_suffix {
+            Class::from_hidden_with_options(
+                defining_class_loader.clone(),
+                cf,
+                suffix,
+                strong_loader_link,
+            )?
+        } else {
+            let class = Class::from(defining_class_loader.clone(), cf)?;
+            if let Some(base) = base_bytes {
+                class.set_retransform_base_bytes(Some(Arc::from(base)));
+            }
+            class
+        };
+        class.apply_jfr_preparation(prep);
+        Ok(class)
+    };
+    let mut class = build_class(class_file, &jfr_prep, retransform_base_bytes.as_deref())?;
 
     // JVMS §5.3.5 steps 3-4: derive direct superclass and superinterfaces while detecting
     // cycles and hierarchy/final-override violations before recording the definition.
@@ -428,6 +437,18 @@ async fn class_object_from_bytes_with_options<T: Thread + 'static>(
     if super_class_index != 0 {
         let super_class_name = class.constant_pool().try_get_class(super_class_index)?;
         let super_class = resolve_derivation_class(thread, &class, super_class_name).await?;
+        // Custom Java class loaders can load indirect `jdk.jfr.Event` superclasses only during
+        // derivation (when the Rust loader has no class path entries to peek beforehand). Run
+        // Stage 1 JFR preparation now before linking, registration, or mirror creation.
+        if super_class.is_jfr_event_hierarchy() && !class.is_jfr_event_hierarchy() {
+            let mut prepared_cf = class.class_file().clone();
+            let late_prep = ristretto_classloader::jfr::prepare_jfr_class_file(
+                &mut prepared_cf,
+                vm.java_class_file_version().major(),
+                true,
+            )?;
+            class = build_class(prepared_cf, &late_prep, retransform_base_bytes.as_deref())?;
+        }
         class.set_parent(Some(super_class))?;
     } else if class.name() != "java/lang/Object" {
         return Err(ClassFormatError(format!("Class {} has no superclass", class.name())).into());

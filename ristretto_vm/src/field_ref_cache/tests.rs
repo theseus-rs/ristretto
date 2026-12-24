@@ -755,3 +755,39 @@ async fn field_resolution_enforces_loading_constraints() -> Result<()> {
     enforce_field_loading_constraints(&caller_ok, &owner, &field)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn from_pre_resolved_instance_and_static_fields() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let cls = Class::from(
+        None,
+        definition(
+            "PreResolvedFields",
+            &[
+                ("instVal", "I", FieldAccessFlags::PUBLIC),
+                (
+                    "statVal",
+                    "I",
+                    FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                ),
+            ],
+            None,
+        )?,
+    )?;
+    cls.finalize_field_layout()?;
+    thread.register_class(cls.clone()).await?;
+
+    let inst_field = cls.declared_field("instVal").expect("instVal");
+    let resolved_inst = ResolvedFieldRef::from_pre_resolved(cls.clone(), inst_field)?;
+    assert!(!resolved_inst.is_static());
+    let obj = GcObject::try_new_instance(vm.garbage_collector(), &cls)?;
+    resolved_inst.put(&mut obj.as_reference_mut()?, Value::Int(55))?;
+    assert_eq!(resolved_inst.get(&obj.as_object_view()?)?, Value::Int(55));
+
+    let stat_field = cls.declared_field("statVal").expect("statVal");
+    let resolved_stat = ResolvedFieldRef::from_pre_resolved(cls, stat_field)?;
+    assert!(resolved_stat.is_static());
+    resolved_stat.put_static(Value::Int(88))?;
+    assert_eq!(resolved_stat.get_static()?, Value::Int(88));
+    Ok(())
+}

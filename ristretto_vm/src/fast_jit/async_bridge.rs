@@ -231,6 +231,10 @@ pub(super) fn tlab_sync_in(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<
 const FAST_JIT_RED_ZONE: usize = 3 * 1024 * 1024 + 512 * 1024;
 #[cfg(not(target_family = "wasm"))]
 const FAST_JIT_STACK_BYTES: usize = 6 * 1024 * 1024;
+#[cfg(not(target_family = "wasm"))]
+const FAST_JIT_LEAF_RED_ZONE: usize = 256 * 1024;
+#[cfg(not(target_family = "wasm"))]
+const FAST_JIT_LEAF_STACK_BYTES: usize = 1024 * 1024;
 
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
@@ -297,6 +301,20 @@ pub(super) fn with_fast_jit_stack<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(target_family = "wasm")]
 #[inline]
 pub(super) fn with_fast_jit_stack<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Lighter stack-growth guard for leaf compiled functions (zero outgoing call/indy sites) and
+/// async host slow-path re-entries that cannot recurse `MAX_FAST_CALL_DEPTH` native JIT frames.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(super) fn with_fast_jit_leaf_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(FAST_JIT_LEAF_RED_ZONE, FAST_JIT_LEAF_STACK_BYTES, f)
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+pub(super) fn with_fast_jit_leaf_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
@@ -654,7 +672,7 @@ where
     let gc_ctx = vm_ctx.gc_ctx;
     let out = gc_ctx.detach_while(|| {
         tokio::task::block_in_place(|| {
-            with_fast_jit_stack(|| {
+            with_fast_jit_leaf_stack(|| {
                 Handle::current().block_on(gc_ctx.scope(async move {
                     if let Some(state) = exit_state {
                         tokio::select! {

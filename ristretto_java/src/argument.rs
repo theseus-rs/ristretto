@@ -93,6 +93,13 @@ pub struct XOptions {
 
     #[arg(long = "Xshare", hide = true)]
     pub share: Option<String>,
+
+    #[arg(
+        long = "XstartOnFirstThread",
+        hide = true,
+        overrides_with = "start_on_first_thread"
+    )]
+    pub start_on_first_thread: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -657,6 +664,9 @@ impl Arguments {
             s if s == OsStr::new("-Xshare:auto") => *argument = OsString::from("--Xshare=auto"),
             s if s == OsStr::new("-Xshare:on") => *argument = OsString::from("--Xshare=on"),
             s if s == OsStr::new("-Xshare:dump") => *argument = OsString::from("--Xshare=dump"),
+            s if s == OsStr::new("-XstartOnFirstThread") => {
+                *argument = OsString::from("--XstartOnFirstThread");
+            }
             _ => {
                 // Rewrite single-dash `=` forms (`-jar=app.jar`, `-classpath=a:b`, etc.).
                 if let Some(text) = argument.to_str() {
@@ -737,6 +747,12 @@ pub fn print_x_help(mut output: impl Write + IsTerminal) -> io::Result<()> {
     writeln!(
         output,
         "    {}-Xss<size>{}        set Java thread stack size",
+        literal_style.render(),
+        literal_style.render_reset()
+    )?;
+    writeln!(
+        output,
+        "    {}-XstartOnFirstThread{} run the main() method on the first (AppKit) thread",
         literal_style.render(),
         literal_style.render_reset()
     )?;
@@ -1207,6 +1223,33 @@ mod tests {
         assert_eq!(default.share_mode(), None);
 
         assert!(Arguments::try_parse_args(["java", "-XX:SharedArchiveFile=", "Main"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_start_on_first_thread_flag() -> Result<(), clap::Error> {
+        let cli = Arguments::try_parse_args([
+            "java",
+            "-XstartOnFirstThread",
+            "-XstartOnFirstThread",
+            "Main",
+            "--demo",
+        ])?;
+        assert!(cli.x_options.start_on_first_thread);
+        assert_eq!(
+            cli.vm_args,
+            vec!["-XstartOnFirstThread", "-XstartOnFirstThread"]
+        );
+        assert_eq!(cli.mainclass.as_deref(), Some("Main"));
+        assert_eq!(cli.parameters, Some(vec!["--demo".to_owned()]));
+
+        // Flag after the main class belongs to the application, not the JVM.
+        let app_arg = Arguments::try_parse_args(["java", "Main", "-XstartOnFirstThread"])?;
+        assert!(!app_arg.x_options.start_on_first_thread);
+        assert_eq!(
+            app_arg.parameters,
+            Some(vec!["-XstartOnFirstThread".to_owned()])
+        );
         Ok(())
     }
 }

@@ -524,6 +524,12 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     let vm_name =
         format!("ristretto {vm_version} (Java {java_version}) {architecture_bits}-bit VM");
     properties.insert("java.vm.name", vm_name.into());
+    let vm_info = if vm.is_jit_enabled() {
+        "mixed mode"
+    } else {
+        "interpreted mode"
+    };
+    properties.insert("java.vm.info", Cow::Borrowed(vm_info));
     properties.insert(
         "java.vm.specification.name",
         "Java Virtual Machine Specification".into(),
@@ -827,6 +833,19 @@ mod tests {
         let mut props17 = AHashMap::new();
         apply_native_access_properties(vm17.as_ref(), &mut props17);
         assert!(!props17.contains_key("jdk.module.illegal.native.access"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_java_vm_info_property_matches_jit_mode() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let props = system_properties(vm.as_ref())?;
+        let expected = if vm.is_jit_enabled() {
+            "mixed mode"
+        } else {
+            "interpreted mode"
+        };
+        assert_eq!(props.get("java.vm.info").map(AsRef::as_ref), Some(expected));
         Ok(())
     }
 }

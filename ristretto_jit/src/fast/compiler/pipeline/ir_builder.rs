@@ -245,6 +245,7 @@ pub(crate) fn build_fast_ir(
         precount.inline_frames,
     ));
     ic_table.set_used_wide_budget(inliner.use_wide_inline_budget());
+    ic_table.set_has_loops(precount.has_loops);
     let needs_t1_promotion = !inliner.is_tier2()
         && if inliner.use_wide_inline_budget() {
             precount.has_speculatable_call_sites || precount.indy_count > 0
@@ -1327,6 +1328,7 @@ pub(crate) fn build_fast_ir(
             return_val_fact: None,
             in_cold_bytecode: false,
             in_throw_only_bytecode: false,
+            in_synthetic_thunk: inliner.is_synthetic_thunk(declaring_class_ptr),
         };
         emit_bytecode_loop(
             &mut emit,

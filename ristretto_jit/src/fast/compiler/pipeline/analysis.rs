@@ -550,11 +550,13 @@ fn astore_slot(ins: &Instruction) -> Option<usize> {
 /// concrete types (`new C`, frozen `ConstantCallSite` `invokedynamic`, and immutable incoming
 /// parameter types) to every call site in `instructions`.
 #[expect(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "single-pass JVM stack simulator over all standard bytecode stack effects"
 )]
 pub(super) fn analyze_call_arg_types(
     constant_pool: &ristretto_classfile::ConstantPool<'_>,
+    method: &Method,
     declaring_class_ptr: usize,
     declaring_method_ptr: usize,
     instructions: &[Instruction],
@@ -565,6 +567,27 @@ pub(super) fn analyze_call_arg_types(
     let mut out: AHashMap<usize, CallSiteArgTypes> = AHashMap::default();
     let written = written_local_slots(instructions);
     let mut immutable_params: AHashMap<usize, KnownParamType> = AHashMap::default();
+    // Seed immutable parameters whose declared Java type is a linked `final` concrete class
+    // (e.g. `String`, `Integer`, `record` types) with their exact runtime `type_id`.
+    if let Ok(desc) = constant_pool.try_get_utf8(method.descriptor_index)
+        && let Ok((ps, _)) = FieldType::parse_method_descriptor(desc)
+    {
+        let mut slot = usize::from(!method.access_flags.contains(MethodAccessFlags::STATIC));
+        for ft in &ps {
+            if !written.contains(&slot)
+                && matches!(ft, FieldType::Object(_) | FieldType::Array(_))
+                && let Some((tid, _)) =
+                    inliner.resolve_exact_type_id(declaring_class_ptr, &ft.descriptor())
+                && tid != 0
+            {
+                immutable_params.insert(slot, KnownParamType::Exact(tid));
+            }
+            slot += match ft {
+                FieldType::Base(BaseType::Long | BaseType::Double) => 2,
+                _ => 1,
+            };
+        }
+    }
     for (&slot, ty) in incoming_param_types {
         if !written.contains(&slot) {
             immutable_params.insert(slot, ty.clone());
@@ -630,8 +653,15 @@ pub(super) fn analyze_call_arg_types(
             if recv.is_some() || !child_params.is_empty() {
                 out.insert(bci, CallSiteArgTypes { recv, child_params });
             }
-            if ret.is_some() {
-                stack.push(None);
+            if let Some(ret_ft) = ret {
+                let exact = if matches!(ret_ft, FieldType::Object(_) | FieldType::Array(_)) {
+                    inliner
+                        .resolve_exact_type_id(declaring_class_ptr, &ret_ft.descriptor())
+                        .and_then(|(tid, _)| (tid != 0).then_some(KnownParamType::Exact(tid)))
+                } else {
+                    None
+                };
+                stack.push(exact);
             }
             continue;
         }
@@ -661,8 +691,32 @@ pub(super) fn analyze_call_arg_types(
                     && let Ok(desc) = constant_pool.try_get_utf8(*desc_idx)
                     && let Ok((ps, ret)) = FieldType::parse_method_descriptor(desc)
                 {
+                    let mut arg_types: Vec<Option<KnownParamType>> = Vec::with_capacity(ps.len());
                     for _ in 0..ps.len() {
-                        stack.pop();
+                        arg_types.push(stack.pop().flatten());
+                    }
+                    arg_types.reverse();
+                    let mut child_params: AHashMap<usize, KnownParamType> = AHashMap::default();
+                    let mut slot = 0usize;
+                    for (ft, ty_opt) in ps.iter().zip(arg_types) {
+                        if let Some(ty) = ty_opt
+                            && matches!(ft, FieldType::Object(_) | FieldType::Array(_))
+                        {
+                            child_params.insert(slot, ty);
+                        }
+                        slot += match ft {
+                            FieldType::Base(BaseType::Long | BaseType::Double) => 2,
+                            _ => 1,
+                        };
+                    }
+                    if !child_params.is_empty() {
+                        out.insert(
+                            bci,
+                            CallSiteArgTypes {
+                                recv: None,
+                                child_params,
+                            },
+                        );
                     }
                     if ret.is_some() {
                         let exact_tid = inliner
@@ -686,12 +740,19 @@ pub(super) fn analyze_call_arg_types(
                     stack.clear();
                 }
             }
-            Instruction::Checkcast(_)
-            | Instruction::Nop
-            | Instruction::Iinc(_, _)
-            | Instruction::Iinc_w(_, _) => {
-                // `checkcast` preserves the exact runtime reference identity if it does not throw.
+            Instruction::Checkcast(cp_idx) => {
+                // `checkcast` preserves an already-known exact runtime type, and refines an
+                // unknown reference to `Exact(tid)` when the target is a `final` concrete class.
+                if let Some(top @ None) = stack.last_mut()
+                    && let Some(tc) =
+                        inliner.resolve_type_check_target(declaring_class_ptr, *cp_idx)
+                    && tc.is_exact_iff
+                    && tc.target_type_id != 0
+                {
+                    *top = Some(KnownParamType::Exact(tc.target_type_id));
+                }
             }
+            Instruction::Nop | Instruction::Iinc(_, _) | Instruction::Iinc_w(_, _) => {}
             Instruction::Dup => {
                 let top = stack.last().cloned().flatten();
                 stack.push(top);
@@ -707,6 +768,11 @@ pub(super) fn analyze_call_arg_types(
                 let len = stack.len();
                 if len >= 2 {
                     stack.swap(len - 1, len - 2);
+                } else if len == 1 {
+                    // When the abstract stack was cleared at an earlier merge, swapping the single
+                    // known top element with an unknown value underneath moves the unknown value
+                    // onto the top of stack (`[known] -> [known, None]`).
+                    stack.push(None);
                 }
             }
             Instruction::Iload_0
@@ -750,12 +816,33 @@ pub(super) fn analyze_call_arg_types(
             | Instruction::Dconst_1
             | Instruction::Bipush(_)
             | Instruction::Sipush(_)
-            | Instruction::Ldc(_)
-            | Instruction::Ldc_w(_)
             | Instruction::Ldc2_w(_)
-            | Instruction::New(_)
-            | Instruction::Getstatic(_) => {
+            | Instruction::New(_) => {
                 stack.push(None);
+            }
+            Instruction::Ldc(cp_idx) => {
+                let exact = inliner
+                    .resolve_const_object(declaring_class_ptr, u16::from(*cp_idx))
+                    .and_then(|(_, tid, _)| (tid != 0).then_some(KnownParamType::Exact(tid)));
+                stack.push(exact);
+            }
+            Instruction::Ldc_w(cp_idx) => {
+                let exact = inliner
+                    .resolve_const_object(declaring_class_ptr, *cp_idx)
+                    .and_then(|(_, tid, _)| (tid != 0).then_some(KnownParamType::Exact(tid)));
+                stack.push(exact);
+            }
+            Instruction::Getstatic(cp_idx) => {
+                let exact = constant_pool
+                    .try_get_field_ref(*cp_idx)
+                    .ok()
+                    .and_then(|(_, nat_idx)| constant_pool.try_get_name_and_type(*nat_idx).ok())
+                    .and_then(|(_, desc_idx)| constant_pool.try_get_utf8(*desc_idx).ok())
+                    .and_then(|desc| {
+                        inliner.resolve_exact_type_id(declaring_class_ptr, &desc.to_str_lossy())
+                    })
+                    .map(|(tid, _)| KnownParamType::Exact(tid));
+                stack.push(exact);
             }
             Instruction::Pop
             | Instruction::Putstatic(_)
@@ -795,8 +882,20 @@ pub(super) fn analyze_call_arg_types(
             | Instruction::Monitorexit => {
                 stack.pop();
             }
-            Instruction::Getfield(_)
-            | Instruction::Arraylength
+            Instruction::Getfield(cp_idx) => {
+                stack.pop();
+                let exact = constant_pool
+                    .try_get_field_ref(*cp_idx)
+                    .ok()
+                    .and_then(|(_, nat_idx)| constant_pool.try_get_name_and_type(*nat_idx).ok())
+                    .and_then(|(_, desc_idx)| constant_pool.try_get_utf8(*desc_idx).ok())
+                    .and_then(|desc| {
+                        inliner.resolve_exact_type_id(declaring_class_ptr, &desc.to_str_lossy())
+                    })
+                    .map(|(tid, _)| KnownParamType::Exact(tid));
+                stack.push(exact);
+            }
+            Instruction::Arraylength
             | Instruction::I2l
             | Instruction::I2f
             | Instruction::I2d
@@ -1737,4 +1836,80 @@ pub(super) fn extract_partial_early_return_guards(
         &mut steps,
     )
     .then_some((guards, owners))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fast::compiler::InlineCalleeCallback;
+    use ristretto_classfile::ConstantPool;
+
+    struct NoopInliner;
+
+    impl InlineProvider for NoopInliner {
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            _cp_index: u16,
+            _f: &mut InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn swap_after_merge_with_single_known_stack_element_does_not_keep_known_type_on_top() {
+        let mut cp = ConstantPool::new();
+        let cls = cp.add_class("SwapMerge").expect("class");
+        let foo_ref = cp.add_method_ref(cls, "foo", "()V").expect("method ref");
+
+        // 0: iload_1 (1)
+        // 1: ifeq +5 -> 6 (3)    // target 6 clears abstract stack while an unknown ref is on stack
+        // 4: aload_2 (1)
+        // 5: pop (1)
+        // 6: aload_0 (1)         // stack becomes [Some(Exact(99))]
+        // 7: swap (1)            // swaps top with unknown element below -> top MUST be None!
+        // 8: invokevirtual foo()V (3)
+        // 11: pop (1)
+        // 12: return (1)
+        let instructions = vec![
+            Instruction::Iload_1,
+            Instruction::Ifeq(5),
+            Instruction::Aload_2,
+            Instruction::Pop,
+            Instruction::Aload_0,
+            Instruction::Swap,
+            Instruction::Invokevirtual(foo_ref),
+            Instruction::Pop,
+            Instruction::Return,
+        ];
+        let name_idx = cp.add_utf8("testSwap").expect("name");
+        let desc_idx = cp
+            .add_utf8("(LSwapMerge;ILjava/lang/Object;)V")
+            .expect("desc");
+        let method = Method {
+            access_flags: MethodAccessFlags::PUBLIC,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: Vec::new(),
+        };
+        let mut known_params = AHashMap::default();
+        known_params.insert(0usize, KnownParamType::Exact(99));
+
+        let site_types = analyze_call_arg_types(
+            &cp,
+            &method,
+            0x1000,
+            0x2000,
+            &instructions,
+            &[],
+            &NoopInliner,
+            &known_params,
+        );
+        assert!(
+            site_types.get(&8).and_then(|s| s.recv.as_ref()).is_none(),
+            "swap with single known element above cleared merge stack must not leave known type as receiver"
+        );
+    }
 }

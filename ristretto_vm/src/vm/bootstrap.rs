@@ -226,7 +226,8 @@ impl VM {
                         )
                     ))]
                     vector_type_ids: Box::default(),
-                    vector_support_loaded: std::sync::atomic::AtomicBool::new(false),
+                    vector_type_ids_gen: std::sync::atomic::AtomicU64::new(0),
+                    vector_type_ids_synced_gen: std::sync::atomic::AtomicU64::new(0),
                     exit_state: OnceLock::new(),
                     monitor_registry,
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),

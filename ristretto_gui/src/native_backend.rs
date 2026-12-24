@@ -403,6 +403,7 @@ where
     let (backend, handle) = NativeDisplayBackend::new();
     let worker = std::thread::Builder::new()
         .name("ristretto-main".to_string())
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let result = work(backend.clone());
             backend.shutdown();

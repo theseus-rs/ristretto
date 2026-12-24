@@ -1249,3 +1249,91 @@ fn test_set_static_value_narrows_subword_integers() -> Result<()> {
     assert_eq!(class.static_value("s")?, Value::Int(-32767));
     Ok(())
 }
+
+#[test]
+fn test_declared_static_value_does_not_inherit_from_parent() -> Result<()> {
+    let mut parent_pool = ConstantPool::new();
+    let parent_this = parent_pool.add_class("ParentEvent")?;
+    let field_name = parent_pool.add_utf8("eventConfiguration")?;
+    let field_desc = parent_pool.add_utf8("Ljava/lang/Object;")?;
+    let parent = Class::from(
+        None,
+        ClassFile {
+            constant_pool: parent_pool,
+            this_class: parent_this,
+            fields: vec![ristretto_classfile::Field {
+                access_flags: FieldAccessFlags::PRIVATE
+                    | FieldAccessFlags::STATIC
+                    | FieldAccessFlags::SYNTHETIC,
+                name_index: field_name,
+                descriptor_index: field_desc,
+                field_type: FieldType::parse("Ljava/lang/Object;")?,
+                attributes: Vec::new(),
+            }],
+            ..Default::default()
+        },
+    )?;
+
+    let mut child_pool = ConstantPool::new();
+    let child_this = child_pool.add_class("ChildWithoutConfig")?;
+    let child_super = child_pool.add_class("ParentEvent")?;
+    let child = Class::from(
+        None,
+        ClassFile {
+            constant_pool: child_pool,
+            this_class: child_this,
+            super_class: child_super,
+            ..Default::default()
+        },
+    )?;
+    child.set_parent(Some(parent.clone()))?;
+
+    assert_eq!(
+        parent.declared_static_value("eventConfiguration")?,
+        Value::Object(None)
+    );
+    parent.set_declared_static_value("eventConfiguration", Value::Object(None))?;
+    assert!(parent.declared_static_value("missingField").is_err());
+    assert!(
+        parent
+            .set_declared_static_value("missingField", Value::Object(None))
+            .is_err()
+    );
+    assert!(child.declared_static_value("eventConfiguration").is_err());
+    assert!(
+        child
+            .set_declared_static_value("eventConfiguration", Value::Object(None))
+            .is_err()
+    );
+    // Regular static_value still resolves inherited fields, while declared_static_value does not.
+    assert_eq!(
+        child.static_value("eventConfiguration")?,
+        Value::Object(None)
+    );
+
+    // Also cover volatile static field ordering in declared_static_value / set_declared_static_value.
+    let mut vol_pool = ConstantPool::new();
+    let vol_this = vol_pool.add_class("VolatileStaticHost")?;
+    let vol_name = vol_pool.add_utf8("flag")?;
+    let vol_desc = vol_pool.add_utf8("I")?;
+    let vol_cls = Class::from(
+        None,
+        ClassFile {
+            constant_pool: vol_pool,
+            this_class: vol_this,
+            fields: vec![ristretto_classfile::Field {
+                access_flags: FieldAccessFlags::PUBLIC
+                    | FieldAccessFlags::STATIC
+                    | FieldAccessFlags::VOLATILE,
+                name_index: vol_name,
+                descriptor_index: vol_desc,
+                field_type: FieldType::parse("I")?,
+                attributes: Vec::new(),
+            }],
+            ..Default::default()
+        },
+    )?;
+    vol_cls.set_declared_static_value("flag", Value::Int(7))?;
+    assert_eq!(vol_cls.declared_static_value("flag")?, Value::Int(7));
+    Ok(())
+}

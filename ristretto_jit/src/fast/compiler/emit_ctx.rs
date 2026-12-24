@@ -142,6 +142,9 @@ pub(super) struct EmitCtx<'a> {
     /// `true` while lowering an instruction inside an `athrow`-only error tail (`!reaches_return`)
     /// so calls/allocs/ICs emit compact slow-only paths without bloated inline caches.
     pub(super) in_throw_only_bytecode: bool,
+    /// Sticky flag: `true` if the current scope or any enclosing scope is an ephemeral synthetic
+    /// `MethodHandle`/`LambdaForm` thunk whose frames must never deoptimize into the interpreter.
+    pub(super) in_synthetic_thunk: bool,
 }
 
 impl EmitCtx<'_> {

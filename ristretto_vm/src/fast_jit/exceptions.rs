@@ -43,13 +43,15 @@ fn expand_inline_frames(sf: &FastShadowFrame) -> (usize, Vec<SyncedFastFrame>) {
         if entry.class_ptr == 0 || entry.method_ptr == 0 {
             continue;
         }
+        // SAFETY: `class_ptr` is retained in `ic_table.owners`.
+        let owner = unsafe { arc_owner_from_ptr(entry.class_ptr as *const u8) };
+        if owner.mh_thunk.is_some() {
+            continue;
+        }
         let next_bci = chain
             .get(i + 1)
             .map_or(cur_bci, |child| child.caller_bci as usize);
-        // SAFETY: `class_ptr` is retained in `ic_table.owners`.
-        let class = unsafe { arc_owner_from_ptr(entry.class_ptr as *const u8) }
-            .class
-            .clone();
+        let class = owner.class.clone();
         // SAFETY: `method_ptr` is retained in `ic_table.owners`.
         let method = unsafe { arc_method_from_ptr(entry.method_ptr) };
         frames.push((class, method, next_bci));
@@ -105,16 +107,17 @@ impl<'a> FastStackSyncGuard<'a> {
                 continue;
             }
             let (outer_bci, inlined) = expand_inline_frames(sf);
-            if idx == 0 {
-                entry_bci = Some(outer_bci);
-            } else {
-                // SAFETY: `class_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
-                let class = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) }
-                    .class
-                    .clone();
-                // SAFETY: `method_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
-                let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
-                extra_frames.push((class, method, outer_bci));
+            // SAFETY: `class_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
+            let owner = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) };
+            if owner.mh_thunk.is_none() {
+                if idx == 0 {
+                    entry_bci = Some(outer_bci);
+                } else {
+                    let class = owner.class.clone();
+                    // SAFETY: `method_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
+                    let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
+                    extra_frames.push((class, method, outer_bci));
+                }
             }
             extra_frames.extend(inlined);
         }

@@ -469,6 +469,12 @@ async fn build_perf_snapshot<T: Thread + 'static>(thread: &Arc<T>) -> Result<Val
         vm.java_version()
     );
     push_string(&mut entries, "java.property.java.vm.name", &vm_name);
+    let vm_info = if vm.is_jit_enabled() {
+        "mixed mode"
+    } else {
+        "interpreted mode"
+    };
+    push_string(&mut entries, "java.property.java.vm.info", vm_info);
     push_string(
         &mut entries,
         "java.property.java.vm.version",

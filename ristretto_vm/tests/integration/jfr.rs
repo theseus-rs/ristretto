@@ -139,3 +139,152 @@ fn jfr_chunk_readable_by_openjdk_jfr_tool_across_jdks() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "compiles and runs an end-to-end JFR auto-registration regression fixture under interpreter and JIT"
+)]
+fn jfr_auto_registration_jit_and_security_manager_propagation() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+
+    let temp_dir = tempfile::tempdir()?;
+    let source = temp_dir.path().join("JfrInitRegression.java");
+    std::fs::write(
+        &source,
+        r#"
+import java.lang.invoke.MethodHandles;
+import java.security.Permission;
+import java.util.List;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.EventType;
+import jdk.jfr.FlightRecorder;
+import jdk.jfr.FlightRecorderPermission;
+import jdk.jfr.Name;
+
+public class JfrInitRegression {
+    static class Dummy1 {}
+    static class Dummy2 {}
+
+    @Name("regression.WarmSelfInitEvent")
+    @Enabled(false)
+    public static class WarmSelfInitEvent extends Event {
+        public static final EventType TYPE = EventType.getEventType(WarmSelfInitEvent.class);
+        public final int x;
+        public WarmSelfInitEvent(int x) { this.x = x; }
+    }
+
+    public static abstract class AbstractWarmEvent extends Event {
+        public int base;
+    }
+
+    @Name("regression.DerivedWarmEvent")
+    @Enabled(false)
+    public static class DerivedWarmEvent extends AbstractWarmEvent {
+        public static final EventType TYPE = EventType.getEventType(DerivedWarmEvent.class);
+    }
+
+    @Name("regression.DeniedEvent")
+    public static class DeniedEvent extends Event {
+        public static volatile boolean ran = false;
+        static { ran = true; }
+    }
+
+    public static String runWarmJit() throws Exception {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        List<Class<?>> dummies = List.of(Dummy1.class, Dummy2.class, String.class, Integer.class);
+        for (int i = 0; i < 2000; i++) {
+            dummies.forEach(c -> {
+                try {
+                    lookup.ensureInitialized(c);
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+            });
+        }
+        List<Class<? extends Event>> events = List.of(WarmSelfInitEvent.class, DerivedWarmEvent.class);
+        events.forEach(FlightRecorder::register);
+        return WarmSelfInitEvent.TYPE.getName() + "," + DerivedWarmEvent.TYPE.getName();
+    }
+
+    @SuppressWarnings("removal")
+    public static String runSecurityManagerDenied() {
+        System.setSecurityManager(new SecurityManager() {
+            @Override
+            public void checkPermission(Permission perm) {
+                if (perm instanceof FlightRecorderPermission) {
+                    throw new SecurityException("denied:" + perm.getName());
+                }
+            }
+        });
+        try {
+            return "unexpected:" + DeniedEvent.ran;
+        } catch (ExceptionInInitializerError err) {
+            Throwable cause = err.getCause();
+            return cause != null ? cause.getClass().getSimpleName() + ":" + cause.getMessage() : "no-cause";
+        }
+    }
+}
+"#,
+    )?;
+
+    let jdk21_home = common::java::home(JAVA_21_VERSION)?;
+    let javac = jdk21_home
+        .join("bin")
+        .join(if cfg!(windows) { "javac.exe" } else { "javac" });
+    let status = Command::new(&javac)
+        .args(["-d"])
+        .arg(temp_dir.path())
+        .arg(&source)
+        .status()?;
+    assert!(status.success(), "javac failed for JfrInitRegression.java");
+
+    runtime.block_on(async {
+        let cp = ClassPath::from(&[temp_dir.path().to_path_buf()]);
+
+        // 1. JIT-enabled execution after warming Iterable.forEach + Lookup.ensureInitialized
+        //    (matches Minecraft's JfrProfiler static init path).
+        let jit_config = ConfigurationBuilder::new()
+            .java_version(JAVA_21_VERSION)
+            .class_path(cp.clone())
+            .interpreted(false)
+            .build()?;
+        let jit_vm = VM::new(jit_config).await?;
+        let jit_res = jit_vm
+            .try_invoke(
+                "JfrInitRegression",
+                "runWarmJit()Ljava/lang/String;",
+                &[] as &[Value],
+            )
+            .await?
+            .as_string()?;
+        assert_eq!(
+            jit_res,
+            "regression.WarmSelfInitEvent,regression.DerivedWarmEvent"
+        );
+
+        // 2. SecurityManager denying FlightRecorderPermission("registerEvent") must fail Event
+        //    class initialization with ExceptionInInitializerError(SecurityException) rather than
+        //    silently swallowing the registration error.
+        let sm_config = ConfigurationBuilder::new()
+            .java_version(JAVA_21_VERSION)
+            .add_system_property("java.security.manager", "allow")
+            .class_path(cp)
+            .interpreted(true)
+            .build()?;
+        let sm_vm = VM::new(sm_config).await?;
+        let sm_res = sm_vm
+            .try_invoke(
+                "JfrInitRegression",
+                "runSecurityManagerDenied()Ljava/lang/String;",
+                &[] as &[Value],
+            )
+            .await?
+            .as_string()?;
+        assert_eq!(sm_res, "SecurityException:denied:registerEvent");
+        Ok(())
+    })
+}

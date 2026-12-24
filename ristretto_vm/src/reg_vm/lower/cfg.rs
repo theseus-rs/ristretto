@@ -109,6 +109,43 @@ pub(super) fn lookup_method_sig(
     Some((params + usize::from(has_receiver), ret))
 }
 
+pub(super) fn lookup_method_return_kind(
+    class_file: &ClassFile<'_>,
+    cp_idx: u16,
+) -> Option<super::super::ir::RegReturnKind> {
+    let name_and_type_index = match class_file.constant_pool.get(cp_idx)? {
+        Constant::MethodRef {
+            name_and_type_index,
+            ..
+        }
+        | Constant::InterfaceMethodRef {
+            name_and_type_index,
+            ..
+        }
+        | Constant::InvokeDynamic {
+            name_and_type_index,
+            ..
+        } => *name_and_type_index,
+        _ => return None,
+    };
+    let (_, desc_idx) = class_file
+        .constant_pool
+        .try_get_name_and_type(name_and_type_index)
+        .ok()?;
+    let desc = class_file.constant_pool.try_get_utf8(*desc_idx).ok()?;
+    let desc_s = desc.to_str_lossy();
+    let (_, ret) = desc_s.rsplit_once(')')?;
+    match ret.as_bytes().first()? {
+        b'V' => Some(super::super::ir::RegReturnKind::Void),
+        b'Z' | b'B' | b'C' | b'S' | b'I' => Some(super::super::ir::RegReturnKind::Int),
+        b'J' => Some(super::super::ir::RegReturnKind::Long),
+        b'F' => Some(super::super::ir::RegReturnKind::Float),
+        b'D' => Some(super::super::ir::RegReturnKind::Double),
+        b'L' | b'[' => Some(super::super::ir::RegReturnKind::Object),
+        _ => None,
+    }
+}
+
 pub(super) fn array_type_code(array_type: &ArrayType) -> u8 {
     match array_type {
         ArrayType::Boolean => 4,

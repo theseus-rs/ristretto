@@ -206,22 +206,68 @@ impl Compiler {
 
     #[cfg(not(target_family = "wasm"))]
     fn enqueue_bg_compile_job(&self, job: Tier2Job, key: usize) {
-        let tx = {
+        let is_high_prio = job.old_fn.is_some() || !is_jdk_class_name(job.class.name());
+        self.enqueue_bg_compile_job_with_prio(job, key, is_high_prio);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn bg_worker_next_job(channel: &super::BgCompileChannel) -> Option<Tier2Job> {
+        let mut q = channel
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(job) = q.high.pop_front().or_else(|| q.low.pop_front()) {
+                return Some(job);
+            }
+            if q.closed {
+                return None;
+            }
+            q = channel
+                .cvar
+                .wait(q)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "manages lazy background JIT worker thread spawn and priority queue enqueue"
+    )]
+    fn enqueue_bg_compile_job_with_prio(&self, job: Tier2Job, key: usize, is_high_prio: bool) {
+        const MAX_HIGH_QUEUE: usize = 512;
+        const MAX_LOW_QUEUE: usize = 256;
+        let is_tier2 = job.old_fn.is_some();
+        let in_flight = if is_tier2 {
+            &self.tier2_in_flight
+        } else {
+            &self.tier1_in_flight
+        };
+        let channel = {
             let mut slot = self
                 .tier2_tx
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
-                self.tier2_in_flight.remove(&key);
+                in_flight.remove(&key);
                 return;
             }
             if slot.is_none() {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Tier2Job>(512);
+                let channel = Arc::new(super::BgCompileChannel {
+                    queue: std::sync::Mutex::new(super::BgCompileQueue {
+                        high: std::collections::VecDeque::with_capacity(64),
+                        low: std::collections::VecDeque::with_capacity(64),
+                        closed: false,
+                    }),
+                    cvar: std::sync::Condvar::new(),
+                });
+                let worker_channel = Arc::clone(&channel);
                 if let Ok(handle) = std::thread::Builder::new()
                     .name("ristretto-jit-t2".to_owned())
                     .stack_size(8 * 1024 * 1024)
                     .spawn(move || {
-                        while let Ok(job) = rx.recv() {
+                        while let Some(job) = Self::bg_worker_next_job(&worker_channel) {
                             let (Some(compiler), Some(gc), Some(jvmti)) = (
                                 job.compiler.upgrade(),
                                 job.gc.upgrade(),
@@ -246,7 +292,11 @@ impl Compiler {
                                 .load(std::sync::atomic::Ordering::Acquire)
                                 || can_redefine
                             {
-                                compiler.tier2_in_flight.remove(&cache_key(&job.method));
+                                if job.old_fn.is_some() {
+                                    compiler.tier2_in_flight.remove(&cache_key(&job.method));
+                                } else {
+                                    compiler.tier1_in_flight.remove(&cache_key(&job.method));
+                                }
                                 continue;
                             }
                             let string_pool = job.string_pool.upgrade();
@@ -280,13 +330,40 @@ impl Compiler {
                         }
                     })
                 {
-                    *slot = Some((tx, handle));
+                    *slot = Some((channel, handle));
                 }
             }
-            slot.as_ref().map(|(tx, _)| tx.clone())
+            slot.as_ref().map(|(ch, _)| Arc::clone(ch))
         };
-        if tx.is_none_or(|sender| sender.try_send(job).is_err()) {
-            self.tier2_in_flight.remove(&key);
+        let Some(channel) = channel else {
+            in_flight.remove(&key);
+            return;
+        };
+        let pushed = {
+            let mut q = channel
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.closed {
+                false
+            } else if is_high_prio {
+                if q.high.len() < MAX_HIGH_QUEUE {
+                    q.high.push_back(job);
+                    true
+                } else {
+                    false
+                }
+            } else if q.low.len() < MAX_LOW_QUEUE {
+                q.low.push_back(job);
+                true
+            } else {
+                false
+            }
+        };
+        if pushed {
+            channel.cvar.notify_one();
+        } else {
+            in_flight.remove(&key);
         }
     }
 
@@ -294,11 +371,22 @@ impl Compiler {
     /// interactive threads (such as UI event queues and timer threads) never stall on synchronous
     /// Cranelift compilation when a method crosses its tiered invocation threshold.
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn enqueue_tier1_background(
+    pub(crate) fn enqueue_tier1_background(
         &self,
         vm: &VM,
         class: &Arc<Class>,
         method: &Arc<Method>,
+    ) {
+        self.enqueue_tier1_background_prio(vm, class, method, !is_jdk_class_name(class.name()));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn enqueue_tier1_background_prio(
+        &self,
+        vm: &VM,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        high_prio: bool,
     ) {
         if self.interpreted
             || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
@@ -311,7 +399,7 @@ impl Compiler {
             return;
         };
         let key = cache_key(method);
-        if self.fast_cache.contains_key(&key) || !self.tier2_in_flight.insert(key) {
+        if self.fast_cache.contains_key(&key) || !self.tier1_in_flight.insert(key) {
             return;
         }
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
@@ -332,7 +420,7 @@ impl Compiler {
             old_fn: None,
             generation,
         };
-        self.enqueue_bg_compile_job(job, key);
+        self.enqueue_bg_compile_job_with_prio(job, key, high_prio);
     }
 
     /// Compiles a Tier-1 method on the native background compiler thread and publishes it into
@@ -356,7 +444,7 @@ impl Compiler {
             }
         }
         let key = cache_key(method);
-        let _guard = InFlightGuard(&self.tier2_in_flight, key);
+        let guard = InFlightGuard(&self.tier1_in_flight, key);
         if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
             || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
             || self.fast_cache.contains_key(&key)
@@ -387,6 +475,7 @@ impl Compiler {
         let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
             class: class.clone(),
             class_file: class_file.clone(),
+            mh_thunk: None,
         });
         let mut cha_guard = ChaCompileGuard::begin(&self.cha);
         self.ensure_core_layouts(ctx.gc);
@@ -484,6 +573,7 @@ impl Compiler {
             })
             .function
             .clone();
+        drop(guard);
         if let Some(func) = &published
             && func.tier() == 1
             && func.ic_table().has_t1_promotion_sites()
@@ -584,11 +674,19 @@ impl Compiler {
             }
         }
         let key = cache_key(method);
-        let _guard = InFlightGuard(&self.tier2_in_flight, key);
+        let guard = InFlightGuard(&self.tier2_in_flight, key);
 
         if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
             || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
         {
+            return;
+        }
+        let still_matches_old_initial = self
+            .fast_cache
+            .get(&key)
+            .and_then(|entry| entry.function.clone())
+            .is_some_and(|cur| Arc::ptr_eq(&cur, old_fn));
+        if !still_matches_old_initial {
             return;
         }
         let attempt_num = {
@@ -704,6 +802,7 @@ impl Compiler {
         let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
             class: class.clone(),
             class_file: class_file.clone(),
+            mh_thunk: None,
         });
         let pre_compile_recv_gen = self
             .observed_receivers_gen
@@ -832,6 +931,7 @@ impl Compiler {
                 compiled_recv_gen: pre_compile_recv_gen,
             },
         );
+        drop(guard);
         let patched_callers = if let Some(prev_entry) = prev {
             self.retire_replaced_entry(&mut retired, key, prev_entry, false, Some(&tier2_fn))
         } else {

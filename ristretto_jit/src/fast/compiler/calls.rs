@@ -943,6 +943,7 @@ pub(super) fn emit_invokedynamic(
                             emit.has_allocs,
                             emit.has_hot_allocs,
                             emit.in_init_method,
+                            emit.in_synthetic_thunk,
                             parent_has_monitors,
                             outer_direct_npe,
                             outer_direct_aioobe,
@@ -1044,6 +1045,294 @@ pub(super) fn emit_invokedynamic(
                 }
                 if ret_type.is_some() {
                     stack.push_object(builder, new_obj)?;
+                }
+                return Ok(());
+            }
+            IndyPlanEntry::DirectCall {
+                target_class_ptr,
+                target_method_ptr,
+                has_receiver_null_check,
+                child_scope_id,
+                child_inline_frame_id,
+            } => {
+                let mut typed_args: Vec<(StackType, Value)> = Vec::with_capacity(param_types.len());
+                for ft in param_types.iter().rev() {
+                    let vk = field_type_to_value_kind(ft);
+                    let st = field_type_to_stack_type(ft);
+                    let val = pop_value_by_kind(builder, stack, vk)?;
+                    typed_args.push((st, val));
+                }
+                typed_args.reverse();
+                let remaining_refs = stack_live_refs(stack);
+                if has_receiver_null_check
+                    && let Some(&(StackType::Reference, recv)) = typed_args.first()
+                {
+                    if !emit
+                        .ea_plan
+                        .scalar_non_null_calls
+                        .contains(&(emit.scope_id, bci))
+                    {
+                        let extra_refs: Vec<Value> = typed_args
+                            .iter()
+                            .skip(1)
+                            .filter_map(|&(st, v)| (st == StackType::Reference).then_some(v))
+                            .collect();
+                        let mut npe_refs = remaining_refs.clone();
+                        npe_refs.extend(extra_refs);
+                        emit.emit_null_check(builder, locals, &npe_refs, recv, bci)?;
+                    }
+                    emit.barrier_elision.record_non_null(recv);
+                }
+
+                let mut caller_live_roots = emit.shadow.inherited_roots.clone();
+                for local_idx in emit.shadow.liveness.at(bci)? {
+                    let v = locals.get_object(builder, local_idx)?;
+                    if !caller_live_roots.contains(&v) {
+                        caller_live_roots.push(v);
+                    }
+                }
+                for &v in &remaining_refs {
+                    if !caller_live_roots.contains(&v) {
+                        caller_live_roots.push(v);
+                    }
+                }
+
+                let ret_kind = ret_type
+                    .as_ref()
+                    .map_or(FastValueKind::Void, field_type_to_value_kind);
+                let inline_done_param_ty = native_return_param_type(ret_kind, emit.ptr_type);
+                let inline_done_block = builder.create_block();
+                if let Some(ty) = inline_done_param_ty {
+                    builder.append_block_param(inline_done_block, ty);
+                }
+
+                let caller_has_handler = matches!(emit.throw_policy, ThrowPolicy::Local { .. })
+                    && {
+                        let pc_u16 = u16::try_from(bci).unwrap_or(u16::MAX);
+                        emit.exception_table
+                            .iter()
+                            .any(|e| e.range_pc.contains(&pc_u16))
+                    };
+                let mut local_lazy_dispatch: Option<Block> = None;
+                let local_lazy_throws = SharedThrowBlocks::default();
+                let (child_lazy_throws, child_lazy_caught) = match &emit.throw_policy {
+                    ThrowPolicy::LazyDispatch(_) => {
+                        (emit.lazy_shared_throws, emit.lazy_caught_builtins)
+                    }
+                    ThrowPolicy::Local { .. } if caller_has_handler => {
+                        if emit.abi.is_wasm32 && !emit.has_monitors {
+                            (Some(&local_lazy_throws), 0u8)
+                        } else {
+                            (None, 0b111u8)
+                        }
+                    }
+                    ThrowPolicy::Local { fallback: Some(_) } => (
+                        emit.lazy_shared_throws,
+                        emit.lazy_caught_builtins | emit.local_caught_builtins_at(bci),
+                    ),
+                    ThrowPolicy::Local { fallback: None } | ThrowPolicy::DirectEpilogue => {
+                        (None, 0b111u8)
+                    }
+                };
+                let mut child_deopt_chain_vec: Vec<ActiveDeoptParent> = Vec::new();
+                let target_is_synthetic =
+                    emit.in_synthetic_thunk || emit.inliner.is_synthetic_thunk(target_class_ptr);
+                let track_deopt_chain = !target_is_synthetic
+                    && (emit.abi.is_wasm32
+                        || (!emit.has_monitors && emit.ea_plan.scalar_allocs.is_empty()));
+                if track_deopt_chain {
+                    child_deopt_chain_vec.extend_from_slice(emit.deopt_chain);
+                    let parent_locals = emit.snapshot_deopt_locals_raw(builder, locals, bci, bci);
+                    let parent_stack = stack.snapshot_typed(builder);
+                    child_deopt_chain_vec.push(ActiveDeoptParent {
+                        class_ptr: emit.declaring_class_ptr,
+                        method_ptr: emit.declaring_method_ptr,
+                        caller_bci: bci as u32,
+                        locals: parent_locals,
+                        stack: parent_stack,
+                        has_return_type: emit.has_return_type,
+                    });
+                }
+                let child_deopt_chain: &[ActiveDeoptParent] = if track_deopt_chain {
+                    &child_deopt_chain_vec
+                } else {
+                    emit.deopt_chain
+                };
+                let inliner = emit.inliner;
+                let inline_plan = emit.inline_plan;
+                let indy_plan = emit.indy_plan;
+                let scope_analyses = emit.scope_analyses;
+                let ea_plan = emit.ea_plan;
+                let virtual_objs = emit.virtual_objs;
+                let parent_has_monitors = emit.has_monitors;
+                let outer_direct_npe = emit.direct_npe_handler(bci);
+                let outer_direct_aioobe = emit.direct_aioobe_handler(bci);
+                let child_outer_caught_builtins =
+                    emit.outer_caught_builtins | emit.local_caught_builtins_at(bci);
+                let mut child_elision = Some(emit.barrier_elision.seed_for_inline(&typed_args));
+                let mut emitted_return = false;
+                let mut child_had_call = true;
+                let mut direct_exit_facts: Option<super::ImmutableFacts> = None;
+                let mut direct_ret_val_fact: Option<super::VobjRefFact> = None;
+                let mut inline_err: Option<crate::Error> = None;
+                let found = inliner.with_indy_direct(
+                    target_class_ptr,
+                    target_method_ptr,
+                    &mut |callee_cf, callee_method, callee_class_ptr, callee_method_ptr, _, _| {
+                        let child_policy = match &mut emit.throw_policy {
+                            ThrowPolicy::LazyDispatch(parent_slot) => {
+                                ThrowPolicy::LazyDispatch(parent_slot)
+                            }
+                            ThrowPolicy::Local { .. } if caller_has_handler => {
+                                ThrowPolicy::LazyDispatch(&mut local_lazy_dispatch)
+                            }
+                            ThrowPolicy::Local {
+                                fallback: Some(parent_fallback),
+                            } => ThrowPolicy::LazyDispatch(parent_fallback),
+                            ThrowPolicy::Local { fallback: None } | ThrowPolicy::DirectEpilogue => {
+                                ThrowPolicy::DirectEpilogue
+                            }
+                        };
+                        match inlining::emit_inlined_callee(
+                            emit.isa,
+                            emit.heap,
+                            emit.helpers,
+                            emit.shadow,
+                            emit.ctx_ptr,
+                            emit.ic_table_ptr,
+                            emit.safepoint_flag_ptr,
+                            emit.native_sp_countdown,
+                            emit.wasm_coop_chunk,
+                            emit.satb_active_ptr,
+                            emit.card_table_bias,
+                            emit.arena_base,
+                            emit.arena_len,
+                            emit.has_calls,
+                            emit.has_allocs,
+                            emit.has_hot_allocs,
+                            emit.in_init_method,
+                            emit.in_synthetic_thunk,
+                            parent_has_monitors,
+                            outer_direct_npe,
+                            outer_direct_aioobe,
+                            child_outer_caught_builtins,
+                            child_lazy_throws,
+                            child_lazy_caught,
+                            emit.epilogue_block,
+                            emit.epilogue_no_unlock_block,
+                            inline_done_block,
+                            emit.call_args_slot,
+                            emit.deopt_vals_slot,
+                            emit.direct_sigs,
+                            emit.self_call_ref,
+                            emit.bundled_func_refs,
+                            emit.fast_leaf_map,
+                            emit.bundled_call_sites,
+                            emit.pending_dispatches,
+                            child_policy,
+                            emit.ic_table,
+                            emit.cha_valid_ptr,
+                            child_scope_id,
+                            child_inline_frame_id,
+                            emit.cursors,
+                            emit.call_site_locations,
+                            emit.deopt_sites,
+                            child_deopt_chain,
+                            inliner,
+                            inline_plan,
+                            indy_plan,
+                            scope_analyses,
+                            ea_plan,
+                            virtual_objs,
+                            child_elision.take().unwrap_or_default(),
+                            false,
+                            builder,
+                            callee_cf,
+                            callee_method,
+                            callee_class_ptr,
+                            callee_method_ptr,
+                            &typed_args,
+                            std::mem::take(&mut caller_live_roots),
+                        ) {
+                            Ok(outcome) => {
+                                emitted_return = outcome.return_emitted;
+                                child_had_call = outcome.had_call;
+                                direct_exit_facts = outcome.exit_facts;
+                                direct_ret_val_fact = outcome.ret_val_fact;
+                            }
+                            Err(err) => inline_err = Some(err),
+                        }
+                    },
+                );
+                if let Some(err) = inline_err {
+                    return Err(err);
+                }
+                if !found {
+                    return Err(InternalError(
+                        "planned indy direct target unavailable during codegen".to_owned(),
+                    ));
+                }
+                let lazy_npe = local_lazy_throws.npe.get();
+                let lazy_aioobe = local_lazy_throws.aioobe.get();
+                let lazy_arith = local_lazy_throws.arith.get();
+                if lazy_npe.is_some() || lazy_aioobe.is_some() || lazy_arith.is_some() {
+                    let _ = local_lazy_dispatch.get_or_insert_with(|| builder.create_block());
+                }
+                if let Some(dispatch_block) = local_lazy_dispatch {
+                    emit.pending_dispatches.push(PendingExceptionDispatch {
+                        dispatch_block,
+                        bci,
+                        matching_entries: None,
+                        lazy_npe,
+                        lazy_aioobe,
+                        lazy_arith,
+                    });
+                }
+                if !emitted_return {
+                    return Err(UnsupportedMethod(
+                        "inlined indy direct target has no reachable return".to_owned(),
+                    ));
+                }
+                builder.seal_block(inline_done_block);
+                builder.switch_to_block(inline_done_block);
+                if child_had_call {
+                    emit.barrier_elision.on_safepoint_or_call();
+                } else {
+                    emit.barrier_elision.invalidate_all_fields();
+                }
+                let pushed_obj_ret = match ret_kind {
+                    FastValueKind::Void => None,
+                    FastValueKind::Int => {
+                        stack.push_int(builder, builder.block_params(inline_done_block)[0])?;
+                        None
+                    }
+                    FastValueKind::Long => {
+                        stack.push_long(builder, builder.block_params(inline_done_block)[0])?;
+                        None
+                    }
+                    FastValueKind::Float => {
+                        stack.push_float(builder, builder.block_params(inline_done_block)[0])?;
+                        None
+                    }
+                    FastValueKind::Double => {
+                        stack.push_double(builder, builder.block_params(inline_done_block)[0])?;
+                        None
+                    }
+                    FastValueKind::Object => {
+                        let rv = builder.block_params(inline_done_block)[0];
+                        stack.push_object(builder, rv)?;
+                        Some(rv)
+                    }
+                };
+                if let Some(exit_facts) = &direct_exit_facts {
+                    let ret_pair = pushed_obj_ret.zip(direct_ret_val_fact);
+                    emit.barrier_elision.merge_inlined_exit_facts(
+                        exit_facts,
+                        &typed_args,
+                        ret_pair,
+                    );
+                } else if let Some((rv, rf)) = pushed_obj_ret.zip(direct_ret_val_fact) {
+                    emit.barrier_elision.apply_ref_fact(rv, rf);
                 }
                 return Ok(());
             }

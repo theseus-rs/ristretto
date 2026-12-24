@@ -17,8 +17,8 @@ pub use inline_cache::{
     AastoreIc, AllocIc, CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, CallIcPopulateGuard,
     CallIcTarget, DeoptFrameDesc, DeoptReason, DeoptSite, DeoptTrapSite, FAST_INVOKE_INTERFACE,
     FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FieldIc, IndyIc,
-    InlineFrameEntry, InvokeSlowSite, LdcIc, PIC_ENTRIES, StaticIc, TYPE_CHECK_CACHE_LEN,
-    TYPE_CHECK_NEG_CACHE_LEN, TypeCheckIc,
+    InlineFrameEntry, InvokeSlowSite, LdcIc, MH_DISPATCH_ENTRIES, MhDispatchEntry, MhDispatchTable,
+    PIC_ENTRIES, StaticIc, TYPE_CHECK_CACHE_LEN, TYPE_CHECK_NEG_CACHE_LEN, TypeCheckIc,
 };
 
 #[cfg(not(target_family = "wasm"))]

@@ -4,12 +4,12 @@ use super::inline_cache::CallIcLockGuard;
 use super::{
     AastoreIc, AllocIc, CallIc, CallIcMega, CallIcPic, CallIcPopulateGuard, CallIcTarget,
     DeoptSite, DeoptTrapSite, FieldIc, IndyIc, InlineFrameEntry, InvokeSlowSite, LdcIc,
-    PIC_ENTRIES, StaticIc, TypeCheckIc,
+    MH_DISPATCH_ENTRIES, MhDispatchEntry, MhDispatchTable, PIC_ENTRIES, StaticIc, TypeCheckIc,
 };
 use ahash::AHashMap;
 use std::any::Any;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Pinned inline-cache storage owned by a single [`FastFunction`](super::FastFunction).
@@ -58,12 +58,19 @@ pub struct FastIcTable {
     /// inline budgets with calls/indys, or wide-budget Tier-1 with speculatable virtual/interface
     /// or `invokedynamic` sites).
     needs_t1_promotion: AtomicBool,
+    /// `true` when this compiled function contains any loop (either in the root method or in an
+    /// inlined callee), allowing immediate Tier-2 promotion when nested IC/IndyIc sites populate.
+    has_loops: AtomicBool,
     /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
     /// call resolutions from populating [`CallIc`] slots after class redefinition.
     pub(super) call_epoch: AtomicU64,
     /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping `(ic_addr, recv_tid) -> fn_ptr`.
     /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
     pub(super) megamorphic: RwLock<AHashMap<(usize, u32), usize>>,
+    /// Lazily allocated lock-free per-`CallIc` slots holding immutable `Arc<MhDispatchTable>`
+    /// pointers for polymorphic `MethodHandle` (`invokeExact`/`invokeBasic`/`invoke`/`linkTo*`)
+    /// call sites. Zero allocation for functions without polymorphic `MethodHandle` sites.
+    mh_slots: OnceLock<Box<[AtomicUsize]>>,
     /// Sub-tables for intra-module bundled functions compiled alongside this root function on
     /// `wasm32`, kept pinned and synchronized on invalidation/unloading/target replacement.
     bundled_ic_tables: OnceLock<Box<[Arc<Self>]>>,
@@ -193,8 +200,10 @@ impl FastIcTable {
             safepoint_tier2_checked: AtomicU32::new(0),
             used_wide_budget: AtomicBool::new(false),
             needs_t1_promotion: AtomicBool::new(true),
+            has_loops: AtomicBool::new(false),
             call_epoch: AtomicU64::new(0),
             megamorphic: RwLock::new(AHashMap::default()),
+            mh_slots: OnceLock::new(),
             bundled_ic_tables: OnceLock::new(),
             bundled_class_ptrs: OnceLock::new(),
             bundled_method_ptrs: OnceLock::new(),
@@ -757,6 +766,19 @@ impl FastIcTable {
         self.needs_t1_promotion.load(Ordering::Relaxed)
     }
 
+    /// Records whether this compiled function (including any inlined callees) contains a loop.
+    #[inline]
+    pub fn set_has_loops(&self, has_loops: bool) {
+        self.has_loops.store(has_loops, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if this compiled function (including any inlined callees) contains a loop.
+    #[inline]
+    #[must_use]
+    pub fn has_loops(&self) -> bool {
+        self.has_loops.load(Ordering::Relaxed)
+    }
+
     /// Returns `true` if this table has any call/indy IC sites that benefit from Tier-2 deeper
     /// inlining or profile-guided specialization (matching the `wasm32` Tier-1 prologue counter
     /// guard; 0-call methods already fold field/static layouts at Tier-1 compile time).
@@ -952,7 +974,10 @@ impl FastIcTable {
             || self.indys.iter().any(|ic| {
                 matches!(
                     ic.state_value(),
-                    IndyIc::CONSTRUCT_FAST | IndyIc::CONSTANT_VALUE
+                    IndyIc::CONSTRUCT_FAST
+                        | IndyIc::CONSTANT_VALUE
+                        | IndyIc::DIRECT_STATIC_FAST
+                        | IndyIc::DIRECT_RECEIVER_FAST
                 )
             })
     }
@@ -972,6 +997,135 @@ impl FastIcTable {
     /// Increments and returns the deoptimization count for this compiled function.
     pub fn record_deopt(&self) -> u32 {
         self.deopt_count.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Returns the index of `ic` within `self.calls`, if it belongs to this IC table.
+    #[inline]
+    fn call_ic_index(&self, ic: &CallIc) -> Option<usize> {
+        let base = self.calls.as_ptr() as usize;
+        let ptr = std::ptr::from_ref(ic) as usize;
+        if ptr < base {
+            return None;
+        }
+        let delta = ptr - base;
+        let stride = size_of::<CallIc>();
+        if !delta.is_multiple_of(stride) {
+            return None;
+        }
+        let idx = delta / stride;
+        (idx < self.calls.len()).then_some(idx)
+    }
+
+    /// Lock-free lookup of the polymorphic `MethodHandle` dispatch table attached to `ic`.
+    #[inline]
+    #[must_use]
+    pub fn lookup_mh_dispatch(&self, ic: &CallIc) -> Option<&MhDispatchTable> {
+        let slots = self.mh_slots.get()?;
+        let idx = self.call_ic_index(ic)?;
+        let ptr = slots.get(idx)?.load(Ordering::Acquire);
+        if ptr == 0 {
+            return None;
+        }
+        // SAFETY: `ptr` points to an immutable `Arc<MhDispatchTable>` retained in `self.owners`.
+        Some(unsafe { &*(ptr as *const MhDispatchTable) })
+    }
+
+    /// Snapshots the current [`MhDispatchTable`] for `ic` if `ic` is still eligible for
+    /// [`Self::upsert_mh_dispatch`] (`UNRESOLVED` or `MH_FAST` with
+    /// `updates < MhDispatchTable::MAX_UPDATES_PER_SITE`). Returns `None` if `ic` does not belong
+    /// to this table, is in an incompatible state, or is already update-saturated.
+    #[inline]
+    #[must_use]
+    pub fn mh_dispatch_snapshot(&self, ic: &CallIc) -> Option<MhDispatchTable> {
+        self.call_ic_index(ic)?;
+        let state = ic.state.load(Ordering::Acquire);
+        if state == CallIc::UNRESOLVED {
+            return Some(MhDispatchTable::default());
+        }
+        if state != CallIc::MH_FAST {
+            return None;
+        }
+        let tbl = self.lookup_mh_dispatch(ic).copied().unwrap_or_default();
+        (tbl.updates < MhDispatchTable::MAX_UPDATES_PER_SITE).then_some(tbl)
+    }
+
+    /// Atomically inserts or updates a polymorphic `MethodHandle` dispatch entry on `ic` under
+    /// `call_epoch` fencing (up to [`MH_DISPATCH_ENTRIES`] distinct entries and
+    /// [`MhDispatchTable::MAX_UPDATES_PER_SITE`] total updates per site so retained owners stay
+    /// strictly bounded).
+    pub fn upsert_mh_dispatch(
+        &self,
+        expected_epoch: u64,
+        ic: &CallIc,
+        entry: MhDispatchEntry,
+        owner: Arc<dyn Any + Send + Sync>,
+    ) -> bool {
+        if entry.key_ptr == 0 {
+            return false;
+        }
+        let Some(idx) = self.call_ic_index(ic) else {
+            return false;
+        };
+        let Some(_lock_guard) = self.begin_populate_call(ic, expected_epoch) else {
+            return false;
+        };
+        let state = ic.state.load(Ordering::Acquire);
+        if state != CallIc::UNRESOLVED && state != CallIc::MH_FAST {
+            return false;
+        }
+        let slots = self.mh_slots.get_or_init(|| {
+            std::iter::repeat_with(|| AtomicUsize::new(0))
+                .take(self.calls.len())
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let Some(slot) = slots.get(idx) else {
+            return false;
+        };
+        let cur_ptr = if state == CallIc::MH_FAST {
+            slot.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        let mut next = if cur_ptr != 0 {
+            // SAFETY: `cur_ptr` points to an immutable `Arc<MhDispatchTable>` retained in `self.owners`.
+            unsafe { *(cur_ptr as *const MhDispatchTable) }
+        } else {
+            MhDispatchTable::default()
+        };
+        if next.updates >= MhDispatchTable::MAX_UPDATES_PER_SITE {
+            return false;
+        }
+        let mut replaced = false;
+        for existing in next.entries.iter_mut().take(next.len) {
+            if existing.key_ptr == entry.key_ptr
+                && existing.expected_recv_tid == entry.expected_recv_tid
+            {
+                *existing = entry;
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            if next.len >= MH_DISPATCH_ENTRIES {
+                return false;
+            }
+            if let Some(dst) = next.entries.get_mut(next.len) {
+                *dst = entry;
+                next.len += 1;
+            }
+        }
+        next.updates = next.updates.saturating_add(1);
+        if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
+            return false;
+        }
+        self.retain_owner(owner);
+        let arc_table = Arc::new(next);
+        let next_ptr = Arc::as_ptr(&arc_table) as usize;
+        self.retain_owner(arc_table);
+        slot.store(next_ptr, Ordering::Release);
+        ic.state.store(CallIc::MH_FAST, Ordering::Release);
+        true
     }
 
     /// Looks up a previously cached fast-JIT entry point for a `CallIc::MEGAMORPHIC` site.
@@ -1149,6 +1303,17 @@ impl FastIcTable {
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if guard.values().any(|&f| f == target_addr) {
+                        return true;
+                    }
+                }
+                CallIc::MH_FAST => {
+                    if let Some(tbl) = self.lookup_mh_dispatch(ic)
+                        && tbl
+                            .entries
+                            .iter()
+                            .take(tbl.len)
+                            .any(|e| e.fn_ptr == target_addr)
+                    {
                         return true;
                     }
                 }
@@ -1330,6 +1495,61 @@ impl FastIcTable {
         true
     }
 
+    fn update_mh_slot_locked(
+        &self,
+        ic: &CallIc,
+        old_fn_ptr: usize,
+        replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
+    ) -> bool {
+        let Some(idx) = self.call_ic_index(ic) else {
+            return false;
+        };
+        let Some(slot) = self.mh_slots.get().and_then(|slots| slots.get(idx)) else {
+            return false;
+        };
+        let cur_ptr = slot.load(Ordering::Acquire);
+        if cur_ptr == 0 {
+            return false;
+        }
+        // SAFETY: `cur_ptr` points to an immutable `Arc<MhDispatchTable>` in `self.owners`.
+        let cur = unsafe { *(cur_ptr as *const MhDispatchTable) };
+        let mut next = MhDispatchTable {
+            len: 0,
+            updates: cur.updates,
+            entries: [MhDispatchEntry::default(); MH_DISPATCH_ENTRIES],
+        };
+        let mut changed = false;
+        for mut entry in cur.entries.into_iter().take(cur.len) {
+            if entry.fn_ptr == old_fn_ptr {
+                changed = true;
+                let Some((new_fn_ptr, _)) = replacement else {
+                    continue;
+                };
+                entry.fn_ptr = new_fn_ptr;
+            }
+            if let Some(dst) = next.entries.get_mut(next.len) {
+                *dst = entry;
+                next.len += 1;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        if next.len == 0 {
+            slot.store(0, Ordering::Release);
+            ic.reset_locked();
+            return true;
+        }
+        if let Some((_, new_owner)) = replacement {
+            self.retain_owner(Arc::clone(new_owner));
+        }
+        let arc_table = Arc::new(next);
+        let next_ptr = Arc::as_ptr(&arc_table) as usize;
+        self.retain_owner(arc_table);
+        slot.store(next_ptr, Ordering::Release);
+        true
+    }
+
     fn replace_or_invalidate_target_addr(
         &self,
         old_fn_ptr: usize,
@@ -1412,7 +1632,23 @@ impl FastIcTable {
                         any_changed = true;
                     }
                 }
+                CallIc::MH_FAST => {
+                    let _lock = CallIcLockGuard::acquire(ic);
+                    if ic.state.load(Ordering::Acquire) == CallIc::MH_FAST
+                        && self.update_mh_slot_locked(ic, old_fn_ptr, replacement)
+                    {
+                        any_changed = true;
+                    }
+                }
                 _ => {}
+            }
+        }
+        for ic in &self.indys {
+            if ic.update_or_reset_fn_ptr(old_fn_ptr, replacement.map(|(p, _)| p)) {
+                if let Some((_, new_owner)) = replacement {
+                    self.retain_owner(Arc::clone(new_owner));
+                }
+                any_changed = true;
             }
         }
         if let Some(bundled) = self.bundled_ic_tables.get() {
@@ -1448,8 +1684,12 @@ impl FastIcTable {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        for ic in &self.calls {
-            ic.reset();
+        for (idx, ic) in self.calls.iter().enumerate() {
+            let _lock = CallIcLockGuard::acquire(ic);
+            if let Some(slot) = self.mh_slots.get().and_then(|slots| slots.get(idx)) {
+                slot.store(0, Ordering::Release);
+            }
+            ic.reset_locked();
         }
         for ic in &self.indys {
             ic.reset();
@@ -1470,17 +1710,33 @@ impl FastIcTable {
 
     fn references_type_ids_dyn(&self, contains_type_id: &dyn Fn(u32) -> bool) -> bool {
         for ic in &self.calls {
-            let pic_addr = ic.pic_ptr.load(Ordering::Acquire);
-            if pic_addr != 0 {
-                let count = ic.pic_len().min(PIC_ENTRIES);
-                // SAFETY: `pic_addr` points to an immutable `CallIcPic` retained in `self.owners`
-                // for the lifetime of `self`.
-                let pic = unsafe { &*(pic_addr as *const CallIcPic) };
-                for &tid in pic.tids.iter().take(count) {
-                    if tid != 0 && contains_type_id(tid) {
-                        return true;
+            match ic.state.load(Ordering::Acquire) {
+                CallIc::POLYMORPHIC_FAST => {
+                    let pic_addr = ic.pic_ptr.load(Ordering::Acquire);
+                    if pic_addr != 0 {
+                        let count = ic.pic_len().min(PIC_ENTRIES);
+                        // SAFETY: `pic_addr` points to an immutable `CallIcPic` retained in `self.owners`
+                        // for the lifetime of `self`.
+                        let pic = unsafe { &*(pic_addr as *const CallIcPic) };
+                        for &tid in pic.tids.iter().take(count) {
+                            if tid != 0 && contains_type_id(tid) {
+                                return true;
+                            }
+                        }
                     }
                 }
+                CallIc::MH_FAST => {
+                    if let Some(tbl) = self.lookup_mh_dispatch(ic) {
+                        for entry in tbl.entries.iter().take(tbl.len) {
+                            if entry.expected_recv_tid != 0
+                                && contains_type_id(entry.expected_recv_tid)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         {
@@ -1592,5 +1848,168 @@ impl FastIcTable {
                 sub.reset_for_unloaded_types_dyn(contains_type_id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indy_ic_update_or_reset_and_cold_hits_preserve_payload() {
+        let table = FastIcTable::new(0, 0, 0, 0, 0, 2, Vec::new());
+        let owner1: Arc<dyn Any + Send + Sync> = Arc::new(1u64);
+        let owner2: Arc<dyn Any + Send + Sync> = Arc::new(2u64);
+
+        // Slot 0: DIRECT_STATIC_FAST pointing to 0x1000 with payload 0xDEAD_BEEF.
+        let ic0 = table.indys.first().expect("indy slot 0");
+        ic0.payload.store(0xDEAD_BEEF, Ordering::Release);
+        ic0.fn_ptr.store(0x1000, Ordering::Release);
+        ic0.state
+            .store(IndyIc::DIRECT_STATIC_FAST, Ordering::Release);
+        // Incrementing `cold_hits` must never touch `payload`.
+        assert_eq!(ic0.cold_hits.fetch_add(1, Ordering::Relaxed), 0);
+        assert_eq!(ic0.payload.load(Ordering::Acquire), 0xDEAD_BEEF);
+
+        // Slot 1: DIRECT_RECEIVER_FAST pointing to 0x2000 (unrelated target).
+        let ic1 = table.indys.get(1).expect("indy slot 1");
+        ic1.fn_ptr.store(0x2000, Ordering::Release);
+        ic1.state
+            .store(IndyIc::DIRECT_RECEIVER_FAST, Ordering::Release);
+
+        // Replacing 0x1000 -> 0x3000 updates slot 0 and preserves slot 1.
+        assert!(table.replace_target_addr(0x1000, 0x3000, &owner2));
+        assert_eq!(ic0.state_value(), IndyIc::DIRECT_STATIC_FAST);
+        assert_eq!(ic0.fn_ptr.load(Ordering::Acquire), 0x3000);
+        assert_eq!(ic1.fn_ptr.load(Ordering::Acquire), 0x2000);
+
+        // Invalidating 0x3000 resets slot 0 to UNRESOLVED and clears fn_ptr & cold_hits,
+        // without disturbing slot 1.
+        let _ = owner1;
+        table.invalidate_target_addr(0x3000);
+        assert_eq!(ic0.state_value(), IndyIc::UNRESOLVED);
+        assert_eq!(ic0.fn_ptr.load(Ordering::Acquire), 0);
+        assert_eq!(ic0.cold_hits.load(Ordering::Acquire), 0);
+        assert_eq!(ic1.state_value(), IndyIc::DIRECT_RECEIVER_FAST);
+        assert_eq!(ic1.fn_ptr.load(Ordering::Acquire), 0x2000);
+    }
+
+    #[test]
+    fn mh_dispatch_reset_calls_clears_mh_slots_and_rejects_stale_epoch() {
+        let table = FastIcTable::new(0, 0, 0, 0, 1, 0, Vec::new());
+        let ic = table.calls.first().expect("call slot 0");
+        let epoch0 = table.call_epoch();
+        let entry_a = MhDispatchEntry {
+            key_ptr: 0xAA00,
+            fn_ptr: 0x1111,
+            ..Default::default()
+        };
+        let entry_b = MhDispatchEntry {
+            key_ptr: 0xBB00,
+            fn_ptr: 0x2222,
+            ..Default::default()
+        };
+
+        assert!(table.upsert_mh_dispatch(epoch0, ic, entry_a, Arc::new(1u8)));
+        assert_eq!(ic.state_value(), CallIc::MH_FAST);
+        let tbl = table.lookup_mh_dispatch(ic).expect("mh dispatch table");
+        assert_eq!(tbl.len, 1);
+        assert_eq!(tbl.entries[0].key_ptr, 0xAA00);
+
+        // Resetting calls must clear `mh_slots` and advance `call_epoch`.
+        table.reset_calls();
+        assert_eq!(ic.state_value(), CallIc::UNRESOLVED);
+        assert!(table.lookup_mh_dispatch(ic).is_none());
+
+        // Stale epoch must be rejected.
+        assert!(!table.upsert_mh_dispatch(epoch0, ic, entry_b, Arc::new(2u8)));
+        assert_eq!(ic.state_value(), CallIc::UNRESOLVED);
+
+        // Fresh epoch must start from an empty table (not cloning pre-reset `entry_a`).
+        let epoch1 = table.call_epoch();
+        assert!(table.upsert_mh_dispatch(epoch1, ic, entry_b, Arc::new(3u8)));
+        let tbl2 = table.lookup_mh_dispatch(ic).expect("fresh mh table");
+        assert_eq!(tbl2.len, 1);
+        assert_eq!(tbl2.entries[0].key_ptr, 0xBB00);
+    }
+
+    #[test]
+    fn mh_dispatch_snapshot_and_can_accept_respect_slot_and_update_limits() {
+        let table = FastIcTable::new(0, 0, 0, 0, 2, 0, Vec::new());
+        let ic0 = table.calls.first().expect("call slot 0");
+        let ic1 = table.calls.get(1).expect("call slot 1");
+        let epoch = table.call_epoch();
+
+        // Unresolved site accepts any non-zero key.
+        let snap0 = table
+            .mh_dispatch_snapshot(ic0)
+            .expect("unresolved snapshot");
+        assert!(snap0.can_accept(0x1000, 0));
+        assert!(!snap0.can_accept(0, 0));
+
+        // Fill all MH_DISPATCH_ENTRIES slots.
+        for i in 0..MH_DISPATCH_ENTRIES {
+            let key = 0x1000 + i * 0x100;
+            let entry = MhDispatchEntry {
+                key_ptr: key,
+                fn_ptr: 0x5000 + i,
+                ..Default::default()
+            };
+            assert!(table.upsert_mh_dispatch(epoch, ic0, entry, Arc::new(i)));
+        }
+        let full_snap = table.mh_dispatch_snapshot(ic0).expect("full snapshot");
+        // Existing keys can still be replaced while under MAX_UPDATES_PER_SITE.
+        assert!(full_snap.can_accept(0x1000, 0));
+        // A 5th distinct key (or distinct recv_tid for an existing key) is rejected before compile.
+        assert!(!full_snap.can_accept(0x9999, 0));
+        assert!(!full_snap.can_accept(0x1000, 77));
+
+        // Saturate update budget on ic1 via repeated replacements (like MutableCallSite.setTarget).
+        for step in 0..MhDispatchTable::MAX_UPDATES_PER_SITE {
+            let snap = table.mh_dispatch_snapshot(ic1).expect("below update limit");
+            assert!(snap.can_accept(0x2000, 0));
+            let entry = MhDispatchEntry {
+                key_ptr: 0x2000,
+                fn_ptr: 0x6000 + step as usize,
+                ..Default::default()
+            };
+            assert!(table.upsert_mh_dispatch(epoch, ic1, entry, Arc::new(step)));
+        }
+        // Once MAX_UPDATES_PER_SITE is reached, snapshot returns None and upsert rejects.
+        assert!(table.mh_dispatch_snapshot(ic1).is_none());
+        let extra = MhDispatchEntry {
+            key_ptr: 0x2000,
+            fn_ptr: 0x7777,
+            ..Default::default()
+        };
+        assert!(!table.upsert_mh_dispatch(epoch, ic1, extra, Arc::new(999u32)));
+    }
+
+    #[test]
+    fn mh_dispatch_references_target_addr_type_ids_and_foreign_ic() {
+        let table = FastIcTable::new(0, 0, 0, 0, 1, 0, Vec::new());
+        let ic = table.calls.first().expect("call slot 0");
+        let epoch = table.call_epoch();
+        let entry = MhDispatchEntry {
+            key_ptr: 0xAA00,
+            fn_ptr: 0x1234,
+            expected_recv_tid: 777,
+            ..Default::default()
+        };
+        assert!(table.upsert_mh_dispatch(epoch, ic, entry, Arc::new(1u8)));
+
+        assert!(!table.references_target_addr(0));
+        assert!(table.references_target_addr(0x1234));
+        assert!(!table.references_target_addr(0x9999));
+
+        assert!(table.references_type_ids(|tid| tid == 777));
+        assert!(!table.references_type_ids(|tid| tid == 888));
+
+        // Foreign CallIc not owned by `table` returns None / false cleanly.
+        let other_table = FastIcTable::new(0, 0, 0, 0, 1, 0, Vec::new());
+        let foreign_ic = other_table.calls.first().expect("foreign slot 0");
+        assert!(table.lookup_mh_dispatch(foreign_ic).is_none());
+        assert!(table.mh_dispatch_snapshot(foreign_ic).is_none());
+        assert!(!table.upsert_mh_dispatch(epoch, foreign_ic, entry, Arc::new(2u8)));
     }
 }

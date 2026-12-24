@@ -367,3 +367,167 @@ async fn check_event_writers() -> Result<()> {
     }
     Ok(())
 }
+
+fn make_synthetic_event_class(
+    name: &str,
+    super_name: &str,
+    is_event_class: bool,
+    is_excluded: bool,
+    with_config_field: bool,
+) -> Result<Arc<ristretto_classloader::Class>> {
+    use ristretto_classfile::{ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType};
+    let mut pool = ConstantPool::new();
+    let this_class = pool.add_class(name)?;
+    let super_class = pool.add_class(super_name)?;
+    let mut fields = Vec::new();
+    if with_config_field {
+        let name_index = pool.add_utf8("eventConfiguration")?;
+        let descriptor_index = pool.add_utf8("Ljava/lang/Object;")?;
+        fields.push(Field {
+            access_flags: FieldAccessFlags::PRIVATE
+                | FieldAccessFlags::STATIC
+                | FieldAccessFlags::SYNTHETIC,
+            name_index,
+            descriptor_index,
+            field_type: FieldType::parse("Ljava/lang/Object;")?,
+            attributes: Vec::new(),
+        });
+    }
+    let class = ristretto_classloader::Class::from(
+        None,
+        ClassFile {
+            constant_pool: pool,
+            this_class,
+            super_class,
+            fields,
+            ..Default::default()
+        },
+    )?;
+    class.apply_jfr_preparation(&ristretto_classloader::jfr::JfrPreparation {
+        is_event_hierarchy: true,
+        is_event_class,
+        is_excluded,
+        retransform_base_bytes: None,
+    });
+    Ok(class)
+}
+
+#[tokio::test]
+async fn test_get_all_event_classes_filters_uninitialized_failed_and_excluded() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+
+    let uninit =
+        make_synthetic_event_class("test/UninitEvent", "jdk/jfr/Event", true, false, true)?;
+    let being_init =
+        make_synthetic_event_class("test/BeingInitEvent", "jdk/jfr/Event", true, false, true)?;
+    being_init.begin_initialization(1)?;
+    let failed =
+        make_synthetic_event_class("test/FailedEvent", "jdk/jfr/Event", true, false, true)?;
+    failed.begin_initialization(1)?;
+    failed.fail_initialization("boom".to_string())?;
+    let excluded =
+        make_synthetic_event_class("test/ExcludedEvent", "jdk/jfr/Event", true, true, false)?;
+    excluded.begin_initialization(1)?;
+    excluded.complete_initialization()?;
+    let ready = make_synthetic_event_class("test/ReadyEvent", "jdk/jfr/Event", true, false, true)?;
+    ready.begin_initialization(1)?;
+    ready.complete_initialization()?;
+
+    {
+        let state = jfr_state(&thread)?;
+        let mut inner = state.lock()?;
+        for cls in [&uninit, &being_init, &failed, &excluded, &ready] {
+            inner.track_event_class(cls);
+        }
+    }
+
+    let list = get_all_event_classes(thread.clone(), Parameters::default())
+        .await?
+        .expect("ArrayList");
+    let size = thread
+        .try_invoke(
+            "java/util/ArrayList",
+            "size()I",
+            std::slice::from_ref(&list),
+        )
+        .await?
+        .as_i32()?;
+    let mut names = Vec::new();
+    for i in 0..size {
+        let elem = thread
+            .try_invoke(
+                "java/util/ArrayList",
+                "get(I)Ljava/lang/Object;",
+                &[list.clone(), Value::Int(i)],
+            )
+            .await?;
+        let name = thread
+            .try_invoke("java/lang/Class", "getName()Ljava/lang/String;", &[elem])
+            .await?
+            .as_string()?;
+        names.push(name);
+    }
+
+    assert!(names.iter().any(|n| n == "test.ReadyEvent"));
+    assert!(!names.iter().any(|n| n == "test.UninitEvent"));
+    assert!(!names.iter().any(|n| n == "test.BeingInitEvent"));
+    assert!(!names.iter().any(|n| n == "test.FailedEvent"));
+    assert!(!names.iter().any(|n| n == "test.ExcludedEvent"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_configuration_does_not_leak_or_clobber_parent_event_class() -> Result<()> {
+    let (_vm, thread) = crate::test::thread().await?;
+
+    let parent =
+        make_synthetic_event_class("test/ParentEventCfg", "jdk/jfr/Event", true, false, true)?;
+    parent.begin_initialization(1)?;
+    parent.complete_initialization()?;
+
+    let child = make_synthetic_event_class(
+        "test/ExcludedChildCfg",
+        "test/ParentEventCfg",
+        true,
+        true,
+        false,
+    )?;
+    child.set_parent(Some(parent.clone()))?;
+    child.begin_initialization(1)?;
+    child.complete_initialization()?;
+
+    let parent_mirror = parent.to_object(&thread).await?;
+    let child_mirror = child.to_object(&thread).await?;
+    let sentinel = "parent-config-sentinel".to_object(&thread).await?;
+    let other = "child-clobber-attempt".to_object(&thread).await?;
+
+    assert_eq!(
+        Some(Value::from(true)),
+        set_configuration(
+            thread.clone(),
+            Parameters::new(vec![parent_mirror.clone(), sentinel.clone()])
+        )
+        .await?
+    );
+    assert_eq!(
+        Some(Value::from(false)),
+        set_configuration(
+            thread.clone(),
+            Parameters::new(vec![child_mirror.clone(), other])
+        )
+        .await?
+    );
+    let child_cfg = get_configuration(thread.clone(), Parameters::new(vec![child_mirror]))
+        .await?
+        .expect("child config value");
+    assert!(
+        child_cfg.is_null(),
+        "excluded child must not inherit parent eventConfiguration"
+    );
+
+    let parent_cfg = get_configuration(thread, Parameters::new(vec![parent_mirror]))
+        .await?
+        .expect("parent config value");
+    assert_eq!(parent_cfg.as_string()?, "parent-config-sentinel");
+    Ok(())
+}

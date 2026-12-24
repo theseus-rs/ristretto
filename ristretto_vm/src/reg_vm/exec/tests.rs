@@ -1643,3 +1643,722 @@ fn osr_headers_capture_virtual_load_loop_headers() -> Result<()> {
     );
     Ok(())
 }
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies try_resolve_reg_poly_mh across LinkToSpecial/Virtual/Interface/Static/InvokeBasic with virtual, interface, static, and field MemberNames"
+)]
+#[tokio::test]
+async fn reg_poly_mh_validates_poly_kind_and_enforces_special_dispatch() -> Result<()> {
+    use super::super::ir::{RegCallSite, RegReturnKind};
+    use super::support::{PolyMhKind, RegPolyMhAction, try_resolve_reg_poly_mh};
+    use crate::JavaObject;
+    use crate::local_variables::FrameValue;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        BaseType, ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType,
+        JAVA_8, JavaStr, MethodAccessFlags,
+    };
+    use ristretto_classloader::{Class, Object, Reference, Value};
+
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let object_cls = thread.class("java/lang/Object").await?;
+
+    let make_int_method = |pool: &mut ConstantPool<'static>,
+                           flags: MethodAccessFlags,
+                           name: &str,
+                           value: i8|
+     -> Result<ristretto_classfile::Method> {
+        let code_idx = pool.add_utf8("Code")?;
+        let name_idx = pool.add_utf8(name)?;
+        let desc_idx = pool.add_utf8("()I")?;
+        Ok(ristretto_classfile::Method {
+            access_flags: flags,
+            name_index: name_idx,
+            descriptor_index: desc_idx,
+            attributes: vec![Attribute::Code {
+                name_index: code_idx,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![Instruction::Bipush(value), Instruction::Ireturn],
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        })
+    };
+
+    // Base class with virtual `id()I`, static `stat()I`, and int field `val`.
+    let base_cls = {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("RegPolyBase")?;
+        let super_cls = pool.add_class("java/lang/Object")?;
+        let val_name = pool.add_utf8("val")?;
+        let int_desc = pool.add_utf8("I")?;
+        let id_m = make_int_method(&mut pool, MethodAccessFlags::PUBLIC, "id", 10)?;
+        let stat_m = make_int_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "stat",
+            55,
+        )?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_8,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: super_cls,
+                fields: vec![Field {
+                    access_flags: FieldAccessFlags::PUBLIC,
+                    name_index: val_name,
+                    descriptor_index: int_desc,
+                    field_type: FieldType::Base(BaseType::Int),
+                    attributes: Vec::new(),
+                }],
+                methods: vec![id_m, stat_m],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(thread.class("java/lang/Object").await?))?;
+        cls.finalize_field_layout()?;
+        let _ = cls.begin_initialization(1)?;
+        cls.complete_initialization()?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+
+    // Subclass overriding `id()I`.
+    let sub_cls = {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("RegPolySub")?;
+        let super_cls = pool.add_class("RegPolyBase")?;
+        let id_m = make_int_method(&mut pool, MethodAccessFlags::PUBLIC, "id", 20)?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_8,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: super_cls,
+                methods: vec![id_m],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(base_cls.clone()))?;
+        cls.finalize_field_layout()?;
+        let _ = cls.begin_initialization(1)?;
+        cls.complete_initialization()?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+
+    // Interface with default `id()I` and implementor overriding `id()I`.
+    let iface_cls = {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("RegPolyIface")?;
+        let super_cls = pool.add_class("java/lang/Object")?;
+        let id_m = make_int_method(&mut pool, MethodAccessFlags::PUBLIC, "id", 30)?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_8,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC
+                    | ClassAccessFlags::INTERFACE
+                    | ClassAccessFlags::ABSTRACT,
+                this_class: this_cls,
+                super_class: super_cls,
+                methods: vec![id_m],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(thread.class("java/lang/Object").await?))?;
+        cls.finalize_field_layout()?;
+        let _ = cls.begin_initialization(1)?;
+        cls.complete_initialization()?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+    let impl_cls = {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("RegPolyImpl")?;
+        let super_cls = pool.add_class("java/lang/Object")?;
+        let iface_idx = pool.add_class("RegPolyIface")?;
+        let id_m = make_int_method(&mut pool, MethodAccessFlags::PUBLIC, "id", 40)?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_8,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: super_cls,
+                interfaces: vec![iface_idx],
+                methods: vec![id_m],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(object_cls))?;
+        cls.set_interfaces(vec![iface_cls.clone()])?;
+        cls.finalize_field_layout()?;
+        let _ = cls.begin_initialization(1)?;
+        cls.complete_initialization()?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+
+    let lookup_cls = thread
+        .class("java/lang/invoke/MethodHandles$Lookup")
+        .await?;
+    let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+    let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+    let mt_void_int = thread
+        .try_invoke(
+            "java/lang/invoke/MethodType",
+            "methodType(Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+            std::slice::from_ref(&int_mirror),
+        )
+        .await?;
+    let base_mirror = base_cls.to_object(&thread).await?;
+    let iface_mirror = iface_cls.to_object(&thread).await?;
+    let id_str = "id".to_object(&thread).await?;
+
+    let dmh_virtual = thread
+        .try_invoke(
+            lookup_cls.name(),
+            "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+            &[
+                impl_lookup.clone(),
+                base_mirror.clone(),
+                id_str.clone(),
+                mt_void_int.clone(),
+            ],
+        )
+        .await?;
+    let dmh_iface = thread
+        .try_invoke(
+            lookup_cls.name(),
+            "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+            &[
+                impl_lookup.clone(),
+                iface_mirror,
+                id_str,
+                mt_void_int.clone(),
+            ],
+        )
+        .await?;
+    let dmh_static = thread
+        .try_invoke(
+            lookup_cls.name(),
+            "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+            &[
+                impl_lookup.clone(),
+                base_mirror.clone(),
+                "stat".to_object(&thread).await?,
+                mt_void_int,
+            ],
+        )
+        .await?;
+    let dmh_getter = thread
+        .try_invoke(
+            lookup_cls.name(),
+            "findGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+            &[
+                impl_lookup,
+                base_mirror,
+                "val".to_object(&thread).await?,
+                int_mirror,
+            ],
+        )
+        .await?;
+
+    let mn_virtual = dmh_virtual.as_object_ref()?.value("member")?;
+    let mn_iface = dmh_iface.as_object_ref()?.value("member")?;
+    let mn_static = dmh_static.as_object_ref()?.value("member")?;
+    let mn_getter = dmh_getter.as_object_ref()?.value("member")?;
+
+    let mut sub_raw = Object::new_in_async(gc, sub_cls.clone()).await?;
+    sub_raw.set_value("val", Value::Int(77))?;
+    let sub_obj = Value::try_from_object_async(gc, sub_raw).await?;
+    let impl_obj =
+        Value::try_from_object_async(gc, Object::new_in_async(gc, impl_cls.clone()).await?).await?;
+
+    let href_of = |v: &Value| -> FrameValue {
+        let Value::Object(Some(o)) = v else {
+            panic!("expected non-null object");
+        };
+        FrameValue::Object(o.heap_ref())
+    };
+    let site_int = RegCallSite {
+        arg_start: 0,
+        arg_len: 2,
+        dst: Some(0),
+        jvm_idx: 0,
+        profile_idx: 0,
+        has_return: true,
+        return_kind: RegReturnKind::Int,
+    };
+
+    // 1. LinkToSpecial with InvokeVirtual MemberName on a Sub receiver MUST dispatch
+    //    non-virtually to RegPolyBase.id (NOT RegPolySub.id).
+    let regs_sub_virt = [href_of(&sub_obj), href_of(&mn_virtual)];
+    let action = try_resolve_reg_poly_mh(
+        &vm,
+        gc,
+        PolyMhKind::LinkToSpecial,
+        &regs_sub_virt,
+        0,
+        &[0, 1],
+        &site_int,
+        false,
+        false,
+    );
+    match action {
+        Some(RegPolyMhAction::PushFrame { class, .. }) => {
+            assert_eq!(class.name(), "RegPolyBase");
+        }
+        _ => panic!("LinkToSpecial with InvokeVirtual MemberName must resolve to RegPolyBase.id"),
+    }
+
+    // 2. LinkToVirtual with the exact same InvokeVirtual MemberName on Sub dispatches to RegPolySub.id.
+    match try_resolve_reg_poly_mh(
+        &vm,
+        gc,
+        PolyMhKind::LinkToVirtual,
+        &regs_sub_virt,
+        0,
+        &[0, 1],
+        &site_int,
+        false,
+        false,
+    ) {
+        Some(RegPolyMhAction::PushFrame { class, .. }) => {
+            assert_eq!(class.name(), "RegPolySub");
+        }
+        _ => panic!("LinkToVirtual with InvokeVirtual MemberName must resolve to RegPolySub.id"),
+    }
+
+    // 3. LinkToSpecial with InvokeInterface MemberName on an Impl receiver MUST dispatch
+    //    non-virtually to RegPolyIface.id (NOT RegPolyImpl.id).
+    let regs_impl_iface = [href_of(&impl_obj), href_of(&mn_iface)];
+    match try_resolve_reg_poly_mh(
+        &vm,
+        gc,
+        PolyMhKind::LinkToSpecial,
+        &regs_impl_iface,
+        0,
+        &[0, 1],
+        &site_int,
+        false,
+        false,
+    ) {
+        Some(RegPolyMhAction::PushFrame { class, .. }) => {
+            assert_eq!(class.name(), "RegPolyIface");
+        }
+        _ => {
+            panic!("LinkToSpecial with InvokeInterface MemberName must resolve to RegPolyIface.id")
+        }
+    }
+
+    // 4. LinkToInterface with the same InvokeInterface MemberName on Impl dispatches to RegPolyImpl.id.
+    match try_resolve_reg_poly_mh(
+        &vm,
+        gc,
+        PolyMhKind::LinkToInterface,
+        &regs_impl_iface,
+        0,
+        &[0, 1],
+        &site_int,
+        false,
+        false,
+    ) {
+        Some(RegPolyMhAction::PushFrame { class, .. }) => {
+            assert_eq!(class.name(), "RegPolyImpl");
+        }
+        _ => {
+            panic!("LinkToInterface with InvokeInterface MemberName must resolve to RegPolyImpl.id")
+        }
+    }
+
+    // 5. Mismatched `(poly_kind, ref_kind)` pairs must return `None`:
+    //    - LinkToInterface with InvokeVirtual MemberName -> None
+    assert!(
+        try_resolve_reg_poly_mh(
+            &vm,
+            gc,
+            PolyMhKind::LinkToInterface,
+            &regs_sub_virt,
+            0,
+            &[0, 1],
+            &site_int,
+            false,
+            false,
+        )
+        .is_none()
+    );
+    //    - LinkToStatic with InvokeVirtual MemberName -> None
+    assert!(
+        try_resolve_reg_poly_mh(
+            &vm,
+            gc,
+            PolyMhKind::LinkToStatic,
+            &regs_sub_virt,
+            0,
+            &[0, 1],
+            &site_int,
+            false,
+            false,
+        )
+        .is_none()
+    );
+    //    - LinkToVirtual with InvokeStatic MemberName -> None
+    let regs_stat = [href_of(&mn_static)];
+    assert!(
+        try_resolve_reg_poly_mh(
+            &vm,
+            gc,
+            PolyMhKind::LinkToVirtual,
+            &regs_stat,
+            0,
+            &[0],
+            &site_int,
+            false,
+            false,
+        )
+        .is_none()
+    );
+    //    - LinkToSpecial with InvokeStatic MemberName -> None
+    assert!(
+        try_resolve_reg_poly_mh(
+            &vm,
+            gc,
+            PolyMhKind::LinkToSpecial,
+            &regs_stat,
+            0,
+            &[0],
+            &site_int,
+            false,
+            false,
+        )
+        .is_none()
+    );
+    //    - LinkToStatic with GetField MemberName -> None (field fast path is InvokeBasic-only)
+    let regs_sub_getter = [href_of(&sub_obj), href_of(&mn_getter)];
+    assert!(
+        try_resolve_reg_poly_mh(
+            &vm,
+            gc,
+            PolyMhKind::LinkToStatic,
+            &regs_sub_getter,
+            0,
+            &[0, 1],
+            &site_int,
+            false,
+            false,
+        )
+        .is_none()
+    );
+    //    - InvokeBasic with DirectMethodHandle$Accessor still executes the fast field read.
+    let regs_invoke_getter = [href_of(&dmh_getter), href_of(&sub_obj)];
+    match try_resolve_reg_poly_mh(
+        &vm,
+        gc,
+        PolyMhKind::InvokeBasic,
+        &regs_invoke_getter,
+        0,
+        &[0, 1],
+        &site_int,
+        false,
+        false,
+    ) {
+        Some(RegPolyMhAction::Immediate(FrameValue::Int(77))) => {}
+        _ => panic!("InvokeBasic with DirectMethodHandle$Accessor must read field value 77"),
+    }
+
+    //    - InvokeBasic with null receiver on GetField returns NullPointer; wrong receiver returns None.
+    let regs_null_getter = [href_of(&dmh_getter), FrameValue::Object(HeapRef::NULL)];
+    assert!(matches!(
+        try_resolve_reg_poly_mh(
+            &vm,
+            gc,
+            PolyMhKind::InvokeBasic,
+            &regs_null_getter,
+            0,
+            &[0, 1],
+            &site_int,
+            false,
+            false,
+        ),
+        Some(RegPolyMhAction::NullPointer)
+    ));
+    let regs_wrong_getter = [href_of(&dmh_getter), href_of(&impl_obj)];
+    assert!(
+        try_resolve_reg_poly_mh(
+            &vm,
+            gc,
+            PolyMhKind::InvokeBasic,
+            &regs_wrong_getter,
+            0,
+            &[0, 1],
+            &site_int,
+            false,
+            false,
+        )
+        .is_none()
+    );
+
+    // 6. read_member_descriptor_to_buf across MethodType (uncached), String, nested/flat Object[],
+    //    and fallback descriptor.
+    let registry = ristretto_types::ClassRegistry::for_vm(&*vm)?;
+    let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+    let long_mirror = thread.class("long").await?.to_object(&thread).await?;
+    let str_mirror = thread
+        .class("java/lang/String")
+        .await?
+        .to_object(&thread)
+        .await?;
+    let obj_mirror = thread
+        .class("java/lang/Object")
+        .await?
+        .to_object(&thread)
+        .await?;
+    let cls_arr = thread.class("[Ljava/lang/Class;").await?;
+    let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+    let mn_cls = {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("RegPolyDescHolder")?;
+        let obj_cls_ref = pool.add_class("java/lang/Object")?;
+        let f_type = pool.add_utf8("type")?;
+        let d_obj = pool.add_utf8("Ljava/lang/Object;")?;
+        let f_desc = pool.add_utf8("descriptor")?;
+        let d_str = pool.add_utf8("Ljava/lang/String;")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_8,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: obj_cls_ref,
+                fields: vec![
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: f_type,
+                        descriptor_index: d_obj,
+                        field_type: FieldType::Object(
+                            JavaStr::cow_from_str("java/lang/Object").into_owned(),
+                        ),
+                        attributes: Vec::new(),
+                    },
+                    Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: f_desc,
+                        descriptor_index: d_str,
+                        field_type: FieldType::Object(
+                            JavaStr::cow_from_str("java/lang/String").into_owned(),
+                        ),
+                        attributes: Vec::new(),
+                    },
+                ],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(thread.class("java/lang/Object").await?))?;
+        cls.finalize_field_layout()?;
+        cls
+    };
+
+    let read_desc =
+        |type_val: Value, desc_val: Value| -> Result<Option<String>> {
+            let mut obj = Object::new(mn_cls.clone())?;
+            obj.set_value("type", type_val)?;
+            obj.set_value("descriptor", desc_val)?;
+            let mn = Value::new_object(gc, Reference::Object(obj));
+            let Value::Object(Some(mn_gc)) = &mn else {
+                panic!("expected MemberName object");
+            };
+            let mut buf = [0u8; 128];
+            Ok(super::support::read_member_descriptor_to_buf(
+                gc,
+                &registry,
+                mn_gc.heap_ref(),
+                &mut buf,
+            )
+            .and_then(|n| {
+                buf.get(..n)
+                    .map(|s| String::from_utf8_lossy(s).into_owned())
+            }))
+        };
+
+    // Uncached MethodType (clear methodDescriptor so it rebuilds from ptypes/rtype).
+    let mt_uncached = thread
+        .try_invoke(
+            "java/lang/invoke/MethodType",
+            "methodType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+            &[int_mirror.clone(), str_mirror.clone()],
+        )
+        .await?;
+    mt_uncached
+        .as_object_mut()?
+        .set_value("methodDescriptor", Value::Object(None))?;
+    assert_eq!(
+        read_desc(mt_uncached, Value::Object(None))?.as_deref(),
+        Some("(Ljava/lang/String;)I")
+    );
+
+    // String type
+    let s_desc = "(J)V".to_object(&thread).await?;
+    assert_eq!(
+        read_desc(s_desc.clone(), Value::Object(None))?.as_deref(),
+        Some("(J)V")
+    );
+
+    // Nested Object[] `[rtype, Class[] ptypes]`
+    let ptypes = Value::new_object(
+        gc,
+        Reference::try_from((cls_arr, vec![int_mirror.clone(), str_mirror.clone()]))?,
+    );
+    let nested = Value::new_object(
+        gc,
+        Reference::try_from((obj_arr.clone(), vec![obj_mirror.clone(), ptypes]))?,
+    );
+    assert_eq!(
+        read_desc(nested, Value::Object(None))?.as_deref(),
+        Some("(ILjava/lang/String;)Ljava/lang/Object;")
+    );
+
+    // Flat Object[] `[rtype, p0, p1]`
+    let flat = Value::new_object(
+        gc,
+        Reference::try_from((
+            obj_arr.clone(),
+            vec![int_mirror.clone(), str_mirror, long_mirror],
+        ))?,
+    );
+    assert_eq!(
+        read_desc(flat, Value::Object(None))?.as_deref(),
+        Some("(Ljava/lang/String;J)I")
+    );
+
+    // Empty array -> None, null type + fallback descriptor -> descriptor, both null -> None.
+    let empty_arr = Value::new_object(gc, Reference::try_from((obj_arr, Vec::<Value>::new()))?);
+    assert_eq!(read_desc(empty_arr, Value::Object(None))?, None);
+    assert_eq!(
+        read_desc(Value::Object(None), s_desc)?.as_deref(),
+        Some("(J)V")
+    );
+    assert_eq!(read_desc(Value::Object(None), Value::Object(None))?, None);
+
+    // 7. InvokeBasic GetStatic across Int, Long, Float, Double, Object(Some), Object(None).
+    let static_holder = {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("RegPolyStaticFields")?;
+        let obj_cls_ref = pool.add_class("java/lang/Object")?;
+        let mut fields = Vec::new();
+        for (fname, fdesc, ftype) in [
+            ("si", "I", FieldType::Base(BaseType::Int)),
+            ("sj", "J", FieldType::Base(BaseType::Long)),
+            ("sf", "F", FieldType::Base(BaseType::Float)),
+            ("sd", "D", FieldType::Base(BaseType::Double)),
+            (
+                "so",
+                "Ljava/lang/Object;",
+                FieldType::Object(JavaStr::cow_from_str("java/lang/Object").into_owned()),
+            ),
+            (
+                "sn",
+                "Ljava/lang/Object;",
+                FieldType::Object(JavaStr::cow_from_str("java/lang/Object").into_owned()),
+            ),
+        ] {
+            let ni = pool.add_utf8(fname)?;
+            let di = pool.add_utf8(fdesc)?;
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                name_index: ni,
+                descriptor_index: di,
+                field_type: ftype,
+                attributes: Vec::new(),
+            });
+        }
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: JAVA_8,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: obj_cls_ref,
+                fields,
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(thread.class("java/lang/Object").await?))?;
+        cls.finalize_field_layout()?;
+        thread.register_class(cls.clone()).await?;
+        cls.begin_initialization(thread.logical_thread_id())?;
+        cls.complete_initialization()?;
+        cls.set_static_value("si", Value::Int(123))?;
+        cls.set_static_value("sj", Value::Long(456))?;
+        cls.set_static_value("sf", Value::Float(1.25))?;
+        cls.set_static_value("sd", Value::Double(2.5))?;
+        cls.set_static_value("so", "hi".to_object(&thread).await?)?;
+        cls.set_static_value("sn", Value::Object(None))?;
+        cls
+    };
+    let sh_mirror = static_holder.to_object(&thread).await?;
+    let impl_lookup2 = lookup_cls.static_value("IMPL_LOOKUP")?;
+    let float_mirror = thread.class("float").await?.to_object(&thread).await?;
+    let double_mirror = thread.class("double").await?.to_object(&thread).await?;
+    let long_mirror2 = thread.class("long").await?.to_object(&thread).await?;
+    for (fname, fmirror, ret_kind) in [
+        ("si", int_mirror, RegReturnKind::Int),
+        ("sj", long_mirror2, RegReturnKind::Long),
+        ("sf", float_mirror, RegReturnKind::Float),
+        ("sd", double_mirror, RegReturnKind::Double),
+        ("so", obj_mirror.clone(), RegReturnKind::Object),
+        ("sn", obj_mirror, RegReturnKind::Object),
+    ] {
+        let sg = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStaticGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup2.clone(),
+                    sh_mirror.clone(),
+                    fname.to_object(&thread).await?,
+                    fmirror,
+                ],
+            )
+            .await?;
+        let site = RegCallSite {
+            arg_start: 0,
+            arg_len: 1,
+            dst: Some(0),
+            jvm_idx: 0,
+            profile_idx: 0,
+            has_return: true,
+            return_kind: ret_kind,
+        };
+        let regs_sg = [href_of(&sg)];
+        assert!(matches!(
+            try_resolve_reg_poly_mh(
+                &vm,
+                gc,
+                PolyMhKind::InvokeBasic,
+                &regs_sg,
+                0,
+                &[0],
+                &site,
+                false,
+                false,
+            ),
+            Some(RegPolyMhAction::Immediate(_))
+        ));
+    }
+
+    Ok(())
+}

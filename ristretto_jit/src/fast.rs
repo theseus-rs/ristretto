@@ -16,8 +16,8 @@ pub use abi::{
     FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastFunction,
     FastIcTable, FastJitContext, FastShadowFrame, FastValueKind, FastVectorTypeIds, FieldIc,
     FlatHeapAbi, IndyIc, InlineFrameEntry, InvokeSlowSite, LdcIc, MAX_FAST_CALL_DEPTH,
-    MAX_REG_ARGS, PIC_ENTRIES, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc, WasmJitHost,
-    header_bits, symbols,
+    MAX_REG_ARGS, MH_DISPATCH_ENTRIES, MhDispatchEntry, MhDispatchTable, PIC_ENTRIES, StaticIc,
+    TYPE_CHECK_CACHE_LEN, TypeCheckIc, WasmJitHost, header_bits, symbols,
 };
 pub use compiler::{
     BundledCalleeCallback, FastCompiler, InlineCalleeCallback, InlineCalleeKind, InlineProvider,

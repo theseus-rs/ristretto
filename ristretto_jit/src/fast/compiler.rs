@@ -336,6 +336,15 @@ pub enum ResolvedIndyTarget {
         encoded_ptr: u64,
         owner: Option<Arc<dyn Any + Send + Sync>>,
     },
+    /// Frozen `ConstantCallSite` targeting a direct method or compiled `MethodHandle` /
+    /// `LambdaForm` thunk: inlines `(target_class_ptr, target_method_ptr)` directly into Tier-2
+    /// callers with optional receiver null-check on argument 0.
+    DirectCall {
+        target_class_ptr: usize,
+        target_method_ptr: usize,
+        has_receiver_null_check: bool,
+        owner: Option<Arc<dyn Any + Send + Sync>>,
+    },
 }
 
 impl std::fmt::Debug for ResolvedIndyTarget {
@@ -360,6 +369,17 @@ impl std::fmt::Debug for ResolvedIndyTarget {
                 .debug_struct("ConstantObject")
                 .field("type_id", type_id)
                 .field("encoded_ptr", encoded_ptr)
+                .finish_non_exhaustive(),
+            Self::DirectCall {
+                target_class_ptr,
+                target_method_ptr,
+                has_receiver_null_check,
+                ..
+            } => f
+                .debug_struct("DirectCall")
+                .field("target_class_ptr", target_class_ptr)
+                .field("target_method_ptr", target_method_ptr)
+                .field("has_receiver_null_check", has_receiver_null_check)
                 .finish_non_exhaustive(),
         }
     }
@@ -654,6 +674,34 @@ pub trait InlineProvider {
         _ctor_method_ptr: usize,
         _f: &mut InlineCalleeCallback<'_>,
     ) -> bool {
+        false
+    }
+
+    /// Supplies the target `(class_file, method)` for a resolved [`ResolvedIndyTarget::DirectCall`]
+    /// site so Tier-2 can inline a direct method or compiled `MethodHandle`/`LambdaForm` thunk.
+    fn with_indy_direct(
+        &self,
+        _target_class_ptr: usize,
+        _target_method_ptr: usize,
+        _f: &mut InlineCalleeCallback<'_>,
+    ) -> bool {
+        false
+    }
+
+    /// Resolves a pre-bound live non-null heap object constant at `(caller_class_ptr, cp_index)`
+    /// inside a synthetic `MethodHandle`/`LambdaForm` thunk, returning `(raw_header_ptr, type_id,
+    /// lifetime_owner)` for immediate constant emission with zero `LdcIc` overhead.
+    fn resolve_const_object(
+        &self,
+        _caller_class_ptr: usize,
+        _cp_index: u16,
+    ) -> Option<(usize, u32, Arc<dyn Any + Send + Sync>)> {
+        None
+    }
+
+    /// Returns `true` if `class_ptr` belongs to an ephemeral synthetic `MethodHandle`/`LambdaForm`
+    /// thunk whose frames must never deoptimize into the bytecode interpreter.
+    fn is_synthetic_thunk(&self, _class_ptr: usize) -> bool {
         false
     }
 
@@ -1154,4 +1202,67 @@ fn method_inline_key(declaring_class_ptr: usize, method: &Method) -> (usize, usi
         declaring_class_ptr,
         (usize::from(method.name_index) << 16) | usize::from(method.descriptor_index),
     )
+}
+
+#[cfg(test)]
+mod compiler_tests {
+    use super::*;
+
+    struct DummyProvider;
+    impl InlineProvider for DummyProvider {
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            _cp_index: u16,
+            _f: &mut InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn resolved_indy_target_debug_and_inline_provider_defaults() {
+        let alloc_info = ResolvedAllocInfo {
+            type_id: 42,
+            alloc_size: 24,
+            is_initialized: true,
+            is_finalizable: false,
+            is_reference_subclass: false,
+            fields: Vec::new(),
+            owner: None,
+        };
+        let t_ctor = ResolvedIndyTarget::Construct {
+            alloc_info,
+            ctor_class_ptr: 0x200,
+            ctor_method_ptr: 0x300,
+            owner: None,
+        };
+        let t_const = ResolvedIndyTarget::ConstantObject {
+            type_id: 7,
+            encoded_ptr: 0x400,
+            owner: Some(Arc::new(())),
+        };
+        let t_direct = ResolvedIndyTarget::DirectCall {
+            target_class_ptr: 0x500,
+            target_method_ptr: 0x600,
+            has_receiver_null_check: true,
+            owner: None,
+        };
+        assert!(format!("{t_ctor:?}").contains("Construct"));
+        assert!(format!("{t_const:?}").contains("ConstantObject"));
+        assert!(format!("{t_direct:?}").contains("DirectCall"));
+
+        let provider = DummyProvider;
+        let mut cb = |_cf: &ClassFile<'_>,
+                      _m: &Method,
+                      _c: usize,
+                      _mp: usize,
+                      _k: InlineCalleeKind,
+                      _o: Option<Arc<dyn Any + Send + Sync>>| {};
+        assert!(!provider.with_indy_ctor(0, 0, &mut cb));
+        assert!(!provider.with_indy_direct(0, 0, &mut cb));
+        assert!(provider.resolve_const_object(0, 0).is_none());
+        assert!(!provider.is_synthetic_thunk(0));
+    }
 }

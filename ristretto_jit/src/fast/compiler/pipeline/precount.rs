@@ -743,6 +743,7 @@ pub(super) fn precount_method(
     }
     let call_arg_types = analyze_call_arg_types(
         constant_pool,
+        method,
         declaring_class_ptr,
         declaring_method_ptr,
         instructions,
@@ -764,6 +765,10 @@ pub(super) fn precount_method(
             && analysis.folded_branch[ins_idx] != Some(false)
         {
             state.has_loops = true;
+            if !state.is_wasm32 && state.is_tier2 && state.wide_inline_budget {
+                state.max_inline_depth = state.max_inline_depth.max(6);
+                state.max_total_inline_instructions = state.max_total_inline_instructions.max(1024);
+            }
         }
         if ins.changes_control_flow() && analysis.folded_branch[ins_idx].is_none() {
             in_entry_block = false;
@@ -882,7 +887,10 @@ pub(super) fn precount_method(
                         | Constant::Float(_)
                         | Constant::Long(_)
                         | Constant::Double(_)
-                ) {
+                ) && inliner
+                    .resolve_const_object(declaring_class_ptr, u16::from(*idx))
+                    .is_none()
+                {
                     state.ldc_count += 1;
                     if is_hot {
                         state.hot_ldc_count += 1;
@@ -896,7 +904,10 @@ pub(super) fn precount_method(
                         | Constant::Float(_)
                         | Constant::Long(_)
                         | Constant::Double(_)
-                ) {
+                ) && inliner
+                    .resolve_const_object(declaring_class_ptr, *idx)
+                    .is_none()
+                {
                     state.ldc_count += 1;
                     if is_hot {
                         state.hot_ldc_count += 1;
@@ -1074,7 +1085,159 @@ pub(super) fn precount_method(
                                 continue;
                             }
                         }
-                        ResolvedIndyTarget::Construct { .. } => {}
+                        ResolvedIndyTarget::DirectCall {
+                            target_class_ptr,
+                            target_method_ptr,
+                            has_receiver_null_check,
+                            owner,
+                        } if !(state.is_wasm32 && inliner.is_synthetic_thunk(target_class_ptr))
+                            && let Some(child_budget) = remaining_shadow_budget
+                                .checked_sub(base_self_roots + self_max_call_args)
+                            && child_budget > 0 =>
+                        {
+                            let mut direct_res: Result<Option<usize>> = Ok(None);
+                            let mut try_direct = |callee_cf: &ClassFile<'_>,
+                                                  callee_method: &Method,
+                                                  c_class_ptr: usize,
+                                                  c_method_ptr: usize,
+                                                  _kind: InlineCalleeKind,
+                                                  callee_owner: Option<
+                                Arc<dyn Any + Send + Sync>,
+                            >| {
+                                let callee_key = method_inline_key(c_class_ptr, callee_method);
+                                if active_methods.get(&callee_key).copied().unwrap_or(0) > 0
+                                    || callee_method
+                                        .access_flags
+                                        .contains(MethodAccessFlags::SYNCHRONIZED)
+                                    || !FastCompiler::can_compile(callee_cf, callee_method)
+                                {
+                                    return;
+                                }
+                                let Some((callee_code, callee_exc)) =
+                                    extract_inline_code(callee_method)
+                                else {
+                                    return;
+                                };
+                                if !callee_exc.is_empty() {
+                                    return;
+                                }
+                                let callee_analysis = analyze_bytecode(
+                                    callee_code,
+                                    callee_exc,
+                                    c_class_ptr,
+                                    inliner,
+                                    true,
+                                );
+                                let callee_has_loop =
+                                    callee_code.iter().enumerate().any(|(i, ci)| {
+                                        callee_analysis.reachable[i]
+                                            && ci.branch_offsets().any(|off| off <= 0)
+                                            && callee_analysis.folded_branch[i] != Some(false)
+                                    });
+                                let has_monitors = callee_code.iter().any(|ci| {
+                                    matches!(
+                                        ci,
+                                        Instruction::Monitorenter | Instruction::Monitorexit
+                                    )
+                                });
+                                let charge = callee_analysis.hot_insns.max(1);
+                                if callee_has_loop
+                                    || has_monitors
+                                    || !callee_analysis.has_reachable_return
+                                    || callee_analysis.hot_insns > 160
+                                    || callee_analysis.live_insns > 320
+                                    || state.total_inlined_instructions + charge
+                                        > state.max_total_inline_instructions + 160
+                                {
+                                    return;
+                                }
+                                let child_scope_id = state.next_scope_id;
+                                state.next_scope_id += 1;
+                                let saved_cp = state.checkpoint();
+                                let child_inline_frame_id = (saved_cp.inline_frames_len + 1) as u32;
+                                state.inline_frames.push(InlineFrameEntry {
+                                    parent: parent_inline_frame_id,
+                                    caller_bci: bci as u32,
+                                    class_ptr: c_class_ptr,
+                                    method_ptr: c_method_ptr,
+                                });
+                                state.total_inlined_instructions += charge;
+                                *active_methods.entry(callee_key).or_insert(0) += 1;
+                                let empty_params = AHashMap::default();
+                                let indy_child_params = call_arg_types
+                                    .get(&bci)
+                                    .map_or(&empty_params, |a| &a.child_params);
+                                // `invokedynamic` DirectCall targets (synthetic thunks and
+                                // JDK 25 `String$$StringConcat` / `TypeSwitch` hidden classes)
+                                // represent the call site's own generated body and should not
+                                // lose an inline depth level to enclosing lambda wrappers.
+                                let child_depth = depth;
+                                let r = precount_method(
+                                    state,
+                                    isa,
+                                    inliner,
+                                    bundle,
+                                    active_methods,
+                                    child_scope_id,
+                                    child_inline_frame_id,
+                                    child_depth,
+                                    child_budget,
+                                    callee_cf,
+                                    callee_method,
+                                    c_class_ptr,
+                                    c_method_ptr,
+                                    false,
+                                    in_entry_block,
+                                    Some(callee_analysis),
+                                    indy_child_params,
+                                );
+                                if let Some(cnt) = active_methods.get_mut(&callee_key) {
+                                    *cnt -= 1;
+                                    if *cnt == 0 {
+                                        active_methods.remove(&callee_key);
+                                    }
+                                }
+                                match r {
+                                    Ok(child_shadow) if child_shadow <= child_budget => {
+                                        state.indy_plan.insert(
+                                            (scope_id, bci),
+                                            IndyPlanEntry::DirectCall {
+                                                target_class_ptr: c_class_ptr,
+                                                target_method_ptr: c_method_ptr,
+                                                has_receiver_null_check,
+                                                child_scope_id,
+                                                child_inline_frame_id,
+                                            },
+                                        );
+                                        if let Some(o) = &owner {
+                                            state.retained_owners.push(Arc::clone(o));
+                                        }
+                                        if let Some(o) = callee_owner {
+                                            state.retained_owners.push(o);
+                                        }
+                                        direct_res = Ok(Some(child_shadow));
+                                    }
+                                    Ok(_) => {
+                                        state.rollback(&saved_cp, child_scope_id);
+                                    }
+                                    Err(err) => {
+                                        state.rollback(&saved_cp, child_scope_id);
+                                        direct_res = Err(err);
+                                    }
+                                }
+                            };
+                            let _ = inliner.with_indy_direct(
+                                target_class_ptr,
+                                target_method_ptr,
+                                &mut try_direct,
+                            );
+                            if let Some(child_shadow) = direct_res? {
+                                max_child_shadow = max_child_shadow.max(child_shadow);
+                                continue;
+                            }
+                        }
+                        ResolvedIndyTarget::Construct { .. }
+                        | ResolvedIndyTarget::DirectCall { .. } => {}
                     }
                 }
                 state.indy_count += 1;
@@ -1350,8 +1513,30 @@ pub(super) fn precount_method(
                                 && !allow_entry_init_loop
                                 && (!callee_exc_table.is_empty()
                                     || callee_analysis.hot_insns >= 20);
+                            // Never let Tier-1 inline a call-containing looping callee into a
+                            // loop-free wrapper (such as a synthetic lambda body): the looping
+                            // callee will compile to Tier-2 with full devirtualization and indy
+                            // inlining, whereas inlining it into a Tier-1 wrapper would hijack
+                            // execution with an unoptimized Tier-1 copy of the loop. Call-free
+                            // leaf loops remain eligible for Tier-1 inlining.
+                            let callee_has_hot_call = callee_has_loop
+                                && !state.is_tier2
+                                && !caller_has_loops_or_handlers
+                                && callee_code.iter().enumerate().any(|(i, ins)| {
+                                    callee_analysis.reachable[i]
+                                        && callee_analysis.is_hot[i]
+                                        && matches!(
+                                            ins,
+                                            Instruction::Invokevirtual(_)
+                                                | Instruction::Invokespecial(_)
+                                                | Instruction::Invokestatic(_)
+                                                | Instruction::Invokeinterface(_, _)
+                                                | Instruction::Invokedynamic(_)
+                                        )
+                                });
                             if callee_has_loop
                                 && (disallow_nested_loop
+                                    || callee_has_hot_call
                                     || (state.is_wasm32 && !callee_exc_table.is_empty()))
                             {
                                 let _ = try_partial_or_bundle(state, bundle, owner);
@@ -1525,16 +1710,24 @@ pub(super) fn precount_method(
                             });
                             let saved_inlined_insns = state.total_inlined_instructions;
                             state.total_inlined_instructions += insn_charge;
-                            // Tiny non-synchronized delegation wrappers (<= 8 hot instructions, no
-                            // exception handlers, non-recursive) do not consume an inline depth
-                            // level so multi-layer OOP forwarding chains still reach leaf logic.
+                            // Tiny non-synchronized delegation wrappers (<= 8 hot instructions, or
+                            // <= 12 loop-free forwarding helpers such as multi-argument indy
+                            // wrappers, or a tiny loop-free `depth == 0` lambda/bridge thunk
+                            // forwarding into the actual target method) do not consume an inline
+                            // depth level so multi-layer OOP/lambda forwarding chains still reach
+                            // leaf logic with the same budgets as direct invocation.
                             // On `wasm32`, reserve the bonus for Tier-2+ and bound loop-free
                             // callers to `depth < 2` so deep try/catch callees are not duplicated
                             // across dozens of loop-free wrappers.
+                            let tiny_root_forwarder = depth == 0
+                                && !caller_has_loops_or_handlers
+                                && instructions.len() <= 12;
                             let allow_free_depth = !self_rec_allowed
                                 && (!state.is_wasm32 || state.is_tier2)
                                 && (exact_tid.is_none() || depth < 2)
-                                && callee_analysis.hot_insns <= 8
+                                && (callee_analysis.hot_insns <= 8
+                                    || (!callee_has_loop && callee_analysis.hot_insns <= 12)
+                                    || tiny_root_forwarder)
                                 && callee_exc_table.is_empty()
                                 && active_methods.len() < 12;
                             let child_depth = if callee_is_sync {

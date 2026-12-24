@@ -447,7 +447,7 @@ async fn fill_stack_trace_element<T: Thread + 'static>(
     Ok(())
 }
 
-fn class_loader_name(class_mirror: &Value) -> Result<Option<String>> {
+pub(crate) fn class_loader_name(class_mirror: &Value) -> Result<Option<String>> {
     let class = class_mirror.as_object_ref()?;
     let class_loader = class.value("classLoader")?;
     if class_loader.is_null() {
@@ -511,7 +511,7 @@ fn line_number(method: &Method, bytecode_index: Option<i32>) -> i32 {
     i32::from(line_number.line_number)
 }
 
-fn module_version<T: Thread + 'static>(
+pub(crate) fn module_version<T: Thread + 'static>(
     thread: &Arc<T>,
     module_name: &str,
 ) -> Result<Option<String>> {

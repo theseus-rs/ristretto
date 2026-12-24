@@ -113,13 +113,18 @@ async fn interpret_name<T: Thread + 'static>(
 
         let member = function_ref.value("member")?;
         let resolved_handle = function_ref.value("resolvedHandle").ok();
-        let param_is_primitive = named_function_param_is_primitive(
-            &function,
-            &member,
-            resolved_handle.as_ref(),
-            intrinsic_name.as_deref(),
-            type_val_opt.as_ref(),
-        );
+        let has_boxed_wrapper = args_elements.iter().any(is_boxed_primitive_wrapper);
+        let param_is_primitive = if has_boxed_wrapper {
+            named_function_param_is_primitive(
+                &function,
+                &member,
+                resolved_handle.as_ref(),
+                intrinsic_name.as_deref(),
+                type_val_opt.as_ref(),
+            )
+        } else {
+            None
+        };
         (intrinsic_name, member, resolved_handle, param_is_primitive)
     };
 
@@ -376,6 +381,23 @@ pub(super) fn is_primitive_basic_type(type_val: &Value) -> bool {
     false
 }
 
+fn is_boxed_primitive_wrapper(value: &Value) -> bool {
+    let Ok(obj_ref) = value.as_object_ref() else {
+        return false;
+    };
+    matches!(
+        obj_ref.class().name(),
+        "java/lang/Integer"
+            | "java/lang/Boolean"
+            | "java/lang/Byte"
+            | "java/lang/Short"
+            | "java/lang/Character"
+            | "java/lang/Long"
+            | "java/lang/Float"
+            | "java/lang/Double"
+    )
+}
+
 /// Resolve a `LambdaForm` argument; if it's a `Name`, look up its value.
 /// Wrapper constants in `Name.arguments` are only unboxed when `expects_primitive` is `true`,
 /// preserving boxed objects (such as `Integer` or `Boolean`) for `Object` / reference parameters.
@@ -388,18 +410,14 @@ pub(super) fn resolve_lambda_form_argument(
         return Ok(arg_val.clone());
     }
 
-    // Check if this is a Name (index reference to earlier value)
-    let class_name = get_object_class_name(arg_val);
-
-    if let Some(name) = class_name {
+    if let Ok(arg_ref) = arg_val.as_object_ref() {
+        let name = arg_ref.class().name();
         if name == "java/lang/invoke/LambdaForm$Name" {
-            // It's a Name; get its index and look up the value
-            let arg_ref = arg_val.as_object_ref()?;
             let index = usize::try_from(arg_ref.value("index")?.as_i32()?)?;
             return Ok(bounds::index(values, index, "LambdaForm name")?.clone());
         }
-        // It's a constant value; only unbox primitive wrappers when the target expects a primitive.
         if expects_primitive {
+            drop(arg_ref);
             return unbox_if_wrapper(arg_val);
         }
     }

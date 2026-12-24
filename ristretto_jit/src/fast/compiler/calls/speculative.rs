@@ -251,6 +251,7 @@ pub(super) fn try_emit_planned_invoke(
                 builder.set_cold_block(invalidated);
 
                 let used_cha_flag = if !emit.has_monitors
+                    && !emit.in_synthetic_thunk
                     && emit.ea_plan.scalar_allocs.is_empty()
                     && let Some(slot_kinds) = emit.deopt_local_types.get(&bci).cloned()
                 {
@@ -495,6 +496,7 @@ pub(super) fn try_emit_planned_invoke(
                             emit.has_allocs,
                             emit.has_hot_allocs,
                             emit.in_init_method,
+                            emit.in_synthetic_thunk,
                             parent_has_monitors,
                             outer_direct_npe,
                             outer_direct_aioobe,
@@ -623,6 +625,7 @@ pub(super) fn try_emit_planned_invoke(
                 builder.set_cold_block(invalidated);
 
                 let used_cha_flag = if !emit.has_monitors
+                    && !emit.in_synthetic_thunk
                     && emit.ea_plan.scalar_allocs.is_empty()
                     && let Some(slot_kinds) = emit.deopt_local_types.get(&bci).cloned()
                 {
@@ -883,6 +886,7 @@ pub(super) fn try_emit_planned_invoke(
                 builder.set_cold_block(invalidated);
 
                 let used_cha_flag = if !emit.has_monitors
+                    && !emit.in_synthetic_thunk
                     && emit.ea_plan.scalar_allocs.is_empty()
                     && let Some(slot_kinds) = emit.deopt_local_types.get(&bci).cloned()
                 {
@@ -1656,6 +1660,7 @@ pub(super) fn try_emit_planned_invoke(
                             emit.has_allocs,
                             emit.has_hot_allocs,
                             emit.in_init_method,
+                            emit.in_synthetic_thunk,
                             parent_has_monitors,
                             outer_direct_npe,
                             outer_direct_aioobe,

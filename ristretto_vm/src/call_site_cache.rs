@@ -107,6 +107,12 @@ type SiteEntry = OnceLock<Result<ClassHeapValue, LinkageFailure>>;
 #[derive(Debug, Default)]
 pub struct CallSiteCache {
     states: DashMap<CallSiteKey, Arc<SiteEntry>>,
+    /// Per-class cached `MethodHandles.Lookup` (`IMPL_LOOKUP.in(cls)`) keyed by `Arc::as_ptr(cls)`.
+    /// Stores a `Weak<Class>` identity witness to prevent ABA reuse if a class drops outside GC unloading.
+    lookups: DashMap<usize, (std::sync::Weak<Class>, bool, ClassHeapValue)>,
+    /// Cached immutable `MethodType` singletons for descriptors using only primitives and permanent
+    /// public `java.base` classes (`java/lang/Object`, `java/lang/String`, etc.).
+    bootstrap_method_types: DashMap<String, Value>,
     unloadable_count: AtomicUsize,
 }
 
@@ -196,6 +202,67 @@ impl CallSiteCache {
         }
     }
 
+    /// Looks up a previously cached `MethodHandles.Lookup` for `class`.
+    pub(crate) fn get_lookup(&self, class: &Arc<Class>) -> Option<Value> {
+        let key = Arc::as_ptr(class) as usize;
+        // Clone `ClassHeapValue` and drop the DashMap shard guard BEFORE calling `.to_value()`,
+        // which acquires `gc.reference_processing_lock()` (preventing lock-order inversion with
+        // GC `trace_for_class` -> `self.lookups.get`).
+        let stored = {
+            let entry = self.lookups.get(&key)?;
+            let (weak, _, val) = entry.value();
+            if weak.as_ptr() != Arc::as_ptr(class) || weak.strong_count() == 0 {
+                return None;
+            }
+            val.clone()
+        };
+        stored.to_value()
+    }
+
+    /// Caches an immutable `MethodHandles.Lookup` for `class` (GC-safe for unloadable classes).
+    pub(crate) fn insert_lookup(&self, class: &Arc<Class>, lookup: Value) {
+        let key = Arc::as_ptr(class) as usize;
+        let unrooted = class.is_unloadable();
+        // Construct `ClassHeapValue` BEFORE acquiring the DashMap shard write guard so
+        // `FlatWeak::new` (`weak_slots` lock) is never called while holding a shard lock.
+        let stored = ClassHeapValue::from_value(unrooted, lookup);
+        let weak = Arc::downgrade(class);
+        match self.lookups.entry(key) {
+            dashmap::mapref::entry::Entry::Vacant(vac) => {
+                if unrooted {
+                    self.unloadable_count.fetch_add(1, Ordering::Release);
+                }
+                vac.insert((weak, unrooted, stored));
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let (old_weak, old_unrooted, _) = occ.get();
+                if old_weak.strong_count() == 0 {
+                    let was_unrooted = *old_unrooted;
+                    occ.insert((weak, unrooted, stored));
+                    if unrooted && !was_unrooted {
+                        self.unloadable_count.fetch_add(1, Ordering::Release);
+                    } else if !unrooted && was_unrooted {
+                        self.unloadable_count.fetch_sub(1, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Looks up a cached bootstrap-only `MethodType` by descriptor.
+    pub(crate) fn get_bootstrap_method_type(&self, descriptor: &str) -> Option<Value> {
+        self.bootstrap_method_types
+            .get(descriptor)
+            .map(|e| e.value().clone())
+    }
+
+    /// Caches a permanent bootstrap-only `MethodType` by descriptor.
+    pub(crate) fn insert_bootstrap_method_type(&self, descriptor: String, method_type: Value) {
+        self.bootstrap_method_types
+            .entry(descriptor)
+            .or_insert(method_type);
+    }
+
     /// Traces all unrooted `CallSite` entries owned by unloadable classes during Young GC.
     pub(crate) fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
         if self.unloadable_count.load(Ordering::Acquire) == 0 {
@@ -204,6 +271,14 @@ impl CallSiteCache {
         for entry in &self.states {
             if entry.key().class.is_unloadable() {
                 Self::visit_entry(entry.value(), visit);
+            }
+        }
+        for entry in &self.lookups {
+            if entry.value().1 {
+                let hdr = entry.value().2.raw_header();
+                if !hdr.is_null() {
+                    visit(hdr);
+                }
             }
         }
     }
@@ -220,6 +295,14 @@ impl CallSiteCache {
         for entry in &self.states {
             if Arc::as_ptr(&entry.key().class) as usize == class_ptr {
                 Self::visit_entry(entry.value(), visit);
+            }
+        }
+        if let Some(entry) = self.lookups.get(&class_ptr)
+            && entry.value().1
+        {
+            let hdr = entry.value().2.raw_header();
+            if !hdr.is_null() {
+                visit(hdr);
             }
         }
     }
@@ -241,6 +324,16 @@ impl CallSiteCache {
                 true
             }
         });
+        self.lookups.retain(|class_ptr, (weak, unrooted, _)| {
+            if unloaded_class_ptrs.contains(class_ptr) || weak.strong_count() == 0 {
+                if *unrooted {
+                    removed_unloadable += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
         if removed_unloadable > 0 {
             self.unloadable_count
                 .fetch_sub(removed_unloadable, Ordering::Release);
@@ -250,6 +343,8 @@ impl CallSiteCache {
     /// Clear all cached call sites
     pub fn clear(&self) {
         self.states.clear();
+        self.lookups.clear();
+        self.bootstrap_method_types.clear();
         self.unloadable_count.store(0, Ordering::Release);
     }
 
@@ -458,6 +553,62 @@ mod tests {
         cache.prune_unloaded_classes(&unloaded);
         assert_eq!(cache.len(), 1);
         let _ = (vm, loader, site_obj);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_lookup_cache_unloadable_tracing_and_aba_witness() -> Result<()> {
+        use ristretto_classloader::{ClassLoader, ClassPath};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let loader = ClassLoader::new_custom("custom-lookup-loader", ClassPath::from(&[""]));
+        let mut constant_pool = ristretto_classfile::ConstantPool::new();
+        let this_class = constant_pool.add_class("UnloadableLookupHost")?;
+        let unloadable = Class::from(
+            Some(Arc::downgrade(&loader)),
+            ristretto_classfile::ClassFile {
+                constant_pool,
+                this_class,
+                ..Default::default()
+            },
+        )?;
+        let class_ptr = Arc::as_ptr(&unloadable) as usize;
+        let lookup_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+
+        let cache = CallSiteCache::new();
+        cache.insert_lookup(&unloadable, lookup_obj.clone());
+        assert!(cache.get_lookup(&unloadable).is_some());
+
+        // GC tracing visits the cached lookup for unloadable classes.
+        let mut young_visited = Vec::new();
+        cache.trace_all_for_young(&mut |h| young_visited.push(h));
+        assert_eq!(young_visited.len(), 1);
+
+        let mut class_visited = Vec::new();
+        cache.trace_for_class(class_ptr, &mut |h| class_visited.push(h));
+        assert_eq!(class_visited.len(), 1);
+
+        // Dropping the class invalidates its `Weak<Class>` witness so pruning removes it even
+        // when `unloaded_class_ptrs` is empty (preventing stale ABA lookup reuse).
+        drop(unloadable);
+        cache.prune_unloaded_classes(&AHashSet::new());
+        assert!(cache.lookups.is_empty());
+        assert_eq!(cache.unloadable_count.load(Ordering::Acquire), 0);
+
+        // Permanent class lookup + bootstrap method type + clear().
+        let obj_cls = thread.class("java/lang/Object").await?;
+        cache.insert_lookup(&obj_cls, lookup_obj.clone());
+        assert!(cache.get_lookup(&obj_cls).is_some());
+        cache.insert_bootstrap_method_type("()V".to_owned(), lookup_obj.clone());
+        assert!(cache.get_bootstrap_method_type("()V").is_some());
+        cache.clear();
+        assert!(cache.get_lookup(&obj_cls).is_none());
+        assert!(cache.get_bootstrap_method_type("()V").is_none());
+        assert!(cache.is_empty());
+
+        let _ = (vm, loader, lookup_obj);
         Ok(())
     }
 }

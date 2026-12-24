@@ -2,6 +2,8 @@ mod preload;
 #[cfg(test)]
 mod tests;
 
+#[cfg(not(target_family = "wasm"))]
+pub(super) use preload::preload_mh_thunk_provider;
 pub(super) use preload::{MegaReoptMode, build_sync_inline_provider, preload_inline_provider};
 
 use super::policy::can_redefine_classes;
@@ -9,8 +11,9 @@ use super::{Compiler, cha};
 use crate::VM;
 use crate::intrinsic_methods::MethodRegistry;
 use preload::{
-    can_inline_target_method, compatible_inline_loader, has_trivial_init_chain,
-    is_resolved_method_accessible_for_inline, same_class_loader, same_verified_nest,
+    can_inline_mh_thunk_target, can_inline_target_method, compatible_inline_loader,
+    has_trivial_init_chain, is_resolved_method_accessible_for_inline, same_class_loader,
+    same_verified_nest,
 };
 use ristretto_classloader::{Class, Method};
 use ristretto_gc::GarbageCollector;
@@ -175,6 +178,11 @@ enum PreloadedIndySite {
         encoded_ptr: u64,
         object: ristretto_classloader::GcObject,
     },
+    DirectCall {
+        target_owner: Arc<crate::fast_jit::CompiledClassOwner>,
+        target_method: Arc<Method>,
+        has_receiver_null_check: bool,
+    },
 }
 
 #[expect(
@@ -240,8 +248,25 @@ impl VmInlineProvider<'_> {
             return None;
         }
         let caller_owner = self.by_ptr.get(&caller_class_ptr)?;
-        let cp = &caller_owner.class_file.constant_pool;
         let is_iface_call = invoke_kind == ristretto_jit::fast::FAST_INVOKE_INTERFACE;
+        if let Some(thunk) = &caller_owner.mh_thunk
+            && let Some((referenced_class, declaring_class, method)) =
+                thunk.methods_by_cp.get(&cp_index)
+        {
+            if referenced_class.is_array() || (is_iface_call != referenced_class.is_interface()) {
+                return None;
+            }
+            return Some((
+                &caller_owner.class,
+                referenced_class,
+                ristretto_classloader::ResolvedMethod {
+                    declaring_class: declaring_class.clone(),
+                    method: method.clone(),
+                },
+                is_iface_call,
+            ));
+        }
+        let cp = &caller_owner.class_file.constant_pool;
         let (class_idx, nat_idx) = match cp.get(cp_index) {
             Some(ristretto_classfile::Constant::MethodRef {
                 class_index,
@@ -336,6 +361,109 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
             return false;
         };
+        if let Some(thunk) = &caller_owner.mh_thunk
+            && let Some((referenced_class, declaring_class, method)) =
+                thunk.methods_by_cp.get(&cp_index)
+        {
+            let resolved = ristretto_classloader::ResolvedMethod {
+                declaring_class: declaring_class.clone(),
+                method: method.clone(),
+            };
+            let (target, callee_kind) = match invoke_kind {
+                ristretto_jit::fast::FAST_INVOKE_STATIC => {
+                    if !resolved.method.is_static()
+                        || !matches!(resolved.declaring_class.is_initialized(), Ok(true))
+                    {
+                        return false;
+                    }
+                    (resolved, ristretto_jit::fast::InlineCalleeKind::Direct)
+                }
+                ristretto_jit::fast::FAST_INVOKE_SPECIAL => {
+                    if resolved.method.is_static() || resolved.method.is_abstract() {
+                        return false;
+                    }
+                    (resolved, ristretto_jit::fast::InlineCalleeKind::Direct)
+                }
+                ristretto_jit::fast::FAST_INVOKE_VIRTUAL => {
+                    if resolved.method.is_static() {
+                        return false;
+                    }
+                    let class_is_final = referenced_class
+                        .class_file()
+                        .access_flags
+                        .contains(ristretto_classfile::ClassAccessFlags::FINAL);
+                    let method_is_final = resolved
+                        .method
+                        .access_flags()
+                        .contains(ristretto_classfile::MethodAccessFlags::FINAL);
+                    if class_is_final || method_is_final || resolved.method.is_private() {
+                        let Ok(selected) = referenced_class.select_concrete_method(&resolved)
+                        else {
+                            return false;
+                        };
+                        (selected, ristretto_jit::fast::InlineCalleeKind::Direct)
+                    } else if let Some(cha_target) = self.ctx.compiler.and_then(|c| {
+                        c.cha_single_virtual_target(
+                            referenced_class,
+                            &resolved,
+                            self.root_method_key,
+                            self.root_compile_id,
+                        )
+                    }) {
+                        (
+                            cha_target,
+                            ristretto_jit::fast::InlineCalleeKind::ChaSpeculative,
+                        )
+                    } else {
+                        return false;
+                    }
+                }
+                ristretto_jit::fast::FAST_INVOKE_INTERFACE => {
+                    if resolved.method.is_static() {
+                        return false;
+                    }
+                    let Some(cha_target) = self.ctx.compiler.and_then(|c| {
+                        c.cha_single_interface_target(
+                            referenced_class,
+                            &resolved,
+                            self.root_method_key,
+                            self.root_compile_id,
+                        )
+                    }) else {
+                        return false;
+                    };
+                    if !cha_target.method.is_public() {
+                        return false;
+                    }
+                    (
+                        cha_target,
+                        ristretto_jit::fast::InlineCalleeKind::ChaSpeculative,
+                    )
+                }
+                _ => return false,
+            };
+            let declaring = &target.declaring_class;
+            let m = &target.method;
+            if !can_inline_mh_thunk_target(&self.ctx, &self.root_class, declaring, m) {
+                return false;
+            }
+            let Some(declaring_owner) = self.owner_for_class(declaring) else {
+                return false;
+            };
+            let declaring_ptr = Arc::as_ptr(declaring_owner) as usize;
+            let method_ptr = Arc::as_ptr(m) as usize;
+            let owner: Option<Arc<dyn std::any::Any + Send + Sync>> =
+                Some(Arc::new((declaring_owner.clone(), m.clone())));
+            f(
+                &declaring_owner.class_file,
+                m.definition(),
+                declaring_ptr,
+                method_ptr,
+                callee_kind,
+                owner,
+            );
+            return true;
+        }
         let caller_class = &caller_owner.class;
         let cp = &caller_owner.class_file.constant_pool;
         let is_iface_call = invoke_kind == ristretto_jit::fast::FAST_INVOKE_INTERFACE;
@@ -454,7 +582,10 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                     .access_flags()
                     .contains(ristretto_classfile::MethodAccessFlags::FINAL);
                 if class_is_final || method_is_final || resolved.method.is_private() {
-                    (resolved, ristretto_jit::fast::InlineCalleeKind::Direct)
+                    let Ok(selected) = referenced_class.select_concrete_method(&resolved) else {
+                        return false;
+                    };
+                    (selected, ristretto_jit::fast::InlineCalleeKind::Direct)
                 } else if let Some(cha_target) = self.ctx.compiler.and_then(|c| {
                     c.cha_single_virtual_target(
                         referenced_class,
@@ -502,7 +633,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             return false;
         }
 
-        let Some(declaring_owner) = self.by_name.get(declaring.name()) else {
+        let Some(declaring_owner) = self.owner_for_class(declaring) else {
             return false;
         };
         let declaring_ptr = Arc::as_ptr(declaring_owner) as usize;
@@ -617,7 +748,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             ) {
                 continue;
             }
-            let Some(declaring_owner) = self.by_name.get(selected.declaring_class.name()) else {
+            let Some(declaring_owner) = self.owner_for_class(&selected.declaring_class) else {
                 continue;
             };
             let declaring_ptr = Arc::as_ptr(declaring_owner) as usize;
@@ -797,6 +928,22 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                 encoded_ptr: *encoded_ptr,
                 owner: Some(Arc::new(object.clone())),
             }),
+            PreloadedIndySite::DirectCall {
+                target_owner,
+                target_method,
+                has_receiver_null_check,
+            } => {
+                let target_class_ptr = Arc::as_ptr(target_owner) as usize;
+                let target_method_ptr = Arc::as_ptr(target_method) as usize;
+                let owner: Option<Arc<dyn std::any::Any + Send + Sync>> =
+                    Some(Arc::new((target_owner.clone(), target_method.clone())));
+                Some(ristretto_jit::fast::ResolvedIndyTarget::DirectCall {
+                    target_class_ptr,
+                    target_method_ptr,
+                    has_receiver_null_check: *has_receiver_null_check,
+                    owner,
+                })
+            }
         }
     }
 
@@ -828,6 +975,58 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         true
     }
 
+    fn with_indy_direct(
+        &self,
+        target_class_ptr: usize,
+        target_method_ptr: usize,
+        f: &mut ristretto_jit::fast::InlineCalleeCallback<'_>,
+    ) -> bool {
+        if !self.allow_inlining || !self.is_tier2 {
+            return false;
+        }
+        let Some(owner) = self.by_ptr.get(&target_class_ptr) else {
+            return false;
+        };
+        let Some(method) = self.methods_by_ptr.get(&target_method_ptr) else {
+            return false;
+        };
+        let retained: Option<Arc<dyn std::any::Any + Send + Sync>> =
+            Some(Arc::new((owner.clone(), method.clone())));
+        f(
+            &owner.class_file,
+            method.definition(),
+            target_class_ptr,
+            target_method_ptr,
+            ristretto_jit::fast::InlineCalleeKind::Direct,
+            retained,
+        );
+        true
+    }
+
+    fn resolve_const_object(
+        &self,
+        caller_class_ptr: usize,
+        cp_index: u16,
+    ) -> Option<(usize, u32, Arc<dyn std::any::Any + Send + Sync>)> {
+        let owner = self.by_ptr.get(&caller_class_ptr)?;
+        let thunk = owner.mh_thunk.as_ref()?;
+        let (obj, tid) = thunk.const_objects.get(&cp_index)?;
+        let raw_ptr = obj.header_ptr() as usize;
+        (raw_ptr != 0).then(|| {
+            (
+                raw_ptr,
+                *tid,
+                Arc::new(obj.clone()) as Arc<dyn std::any::Any + Send + Sync>,
+            )
+        })
+    }
+
+    fn is_synthetic_thunk(&self, class_ptr: usize) -> bool {
+        self.by_ptr
+            .get(&class_ptr)
+            .is_some_and(|o| o.mh_thunk.is_some())
+    }
+
     fn is_partial_megamorphic_site(
         &self,
         caller_class_ptr: usize,
@@ -847,6 +1046,10 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         self.megamorphic_sites.contains(&(caller_class_ptr, bci))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles both synthetic MH thunk pre-resolved methods and normal constant-pool virtual devirtualization"
+    )]
     fn is_direct_virtual_call(
         &self,
         caller_class_ptr: usize,
@@ -859,6 +1062,45 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr) else {
             return false;
         };
+        if let Some(thunk) = &caller_owner.mh_thunk
+            && let Some((referenced_class, declaring_class, method)) =
+                thunk.methods_by_cp.get(&cp_index)
+        {
+            if referenced_class.is_array() || referenced_class.is_interface() || method.is_static()
+            {
+                return false;
+            }
+            if referenced_class
+                .class_file()
+                .access_flags
+                .contains(ristretto_classfile::ClassAccessFlags::FINAL)
+                || method
+                    .access_flags()
+                    .contains(ristretto_classfile::MethodAccessFlags::FINAL)
+                || method.is_private()
+            {
+                return true;
+            }
+            if self.ctx.can_redefine_classes {
+                return false;
+            }
+            let resolved = ristretto_classloader::ResolvedMethod {
+                declaring_class: declaring_class.clone(),
+                method: method.clone(),
+            };
+            return self
+                .ctx
+                .compiler
+                .and_then(|c| {
+                    c.cha_single_virtual_target(
+                        referenced_class,
+                        &resolved,
+                        self.root_method_key,
+                        self.root_compile_id,
+                    )
+                })
+                .is_some();
+        }
         let caller_class = &caller_owner.class;
         let cp = &caller_owner.class_file.constant_pool;
         let Some(ristretto_classfile::Constant::MethodRef {
@@ -1181,15 +1423,21 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
 
     fn resolve_alloc_size(&self, caller_class_ptr: usize, cp_index: u16) -> Option<u32> {
         let caller_owner = self.by_ptr.get(&caller_class_ptr)?;
-        let target_class_name = caller_owner
-            .class_file
-            .constant_pool
-            .try_get_class(cp_index)
-            .ok()?;
-        let target = &self
-            .by_name
-            .get(target_class_name.to_str_lossy().as_ref())?
-            .class;
+        let target: &Arc<Class> = if let Some(thunk) = &caller_owner.mh_thunk
+            && let Some(cls) = thunk.classes_by_cp.get(&cp_index)
+        {
+            cls
+        } else {
+            let target_class_name = caller_owner
+                .class_file
+                .constant_pool
+                .try_get_class(cp_index)
+                .ok()?;
+            &self
+                .by_name
+                .get(target_class_name.to_str_lossy().as_ref())?
+                .class
+        };
         if !target.is_linked()
             || target.is_interface()
             || target.is_array()
@@ -1215,6 +1463,21 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         cp_index: u16,
     ) -> Option<ristretto_jit::fast::ResolvedAllocInfo> {
         let caller_owner = self.by_ptr.get(&caller_class_ptr)?;
+        if let Some(thunk) = &caller_owner.mh_thunk
+            && let Some(target) = thunk.classes_by_cp.get(&cp_index)
+        {
+            if !target.is_linked()
+                || target.is_interface()
+                || target.is_array()
+                || target
+                    .class_file()
+                    .access_flags
+                    .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
+            {
+                return None;
+            }
+            return self.build_resolved_alloc_info(target);
+        }
         let caller_class = &caller_owner.class;
         let target_class_name = caller_owner
             .class_file
@@ -1305,7 +1568,22 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             .strip_prefix('L')
             .and_then(|s| s.strip_suffix(';'))
         {
-            let cls = self.lookup_linked_class(caller_class, name)?;
+            // Inside a synthetic MH thunk, `caller_owner.class` and pre-resolved targets may live
+            // in distinct class loaders without loading constraints, so binary names cannot
+            // uniquely identify non-bootstrap classes. Restrict exact-type inference to verified
+            // bootstrap `java/*` classes only.
+            let cls = if caller_owner.mh_thunk.is_some() {
+                if !name.starts_with("java/") {
+                    return None;
+                }
+                let candidate = self.lookup_linked_class(caller_class, name)?;
+                if !is_bootstrap_loader_class(&candidate) {
+                    return None;
+                }
+                candidate
+            } else {
+                self.lookup_linked_class(caller_class, name)?
+            };
             if !cls.is_linked()
                 || cls.is_interface()
                 || cls.is_array()
@@ -1318,6 +1596,9 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             }
             let tid = cls.gc_type_id(self.ctx.gc).ok()?;
             return (tid != 0).then(|| (tid, Some(cls as Arc<dyn std::any::Any + Send + Sync>)));
+        }
+        if caller_owner.mh_thunk.is_some() {
+            return None;
         }
         if let Some(comp_name) = descriptor
             .strip_prefix("[L")
@@ -1469,6 +1750,39 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         cp_index: u16,
     ) -> Option<ristretto_jit::fast::ResolvedTypeCheck> {
         let caller_owner = self.by_ptr.get(&caller_class_ptr)?;
+        if let Some(thunk) = &caller_owner.mh_thunk
+            && let Some(target) = thunk.classes_by_cp.get(&cp_index)
+        {
+            if target.name() == "java/lang/Object" {
+                return Some(ristretto_jit::fast::ResolvedTypeCheck {
+                    target_type_id: 0,
+                    is_exact_iff: false,
+                    is_any_object: true,
+                    owner: None,
+                });
+            }
+            if !target.is_linked()
+                || target.is_interface()
+                || target.is_array()
+                || target
+                    .class_file()
+                    .access_flags
+                    .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
+            {
+                return None;
+            }
+            let target_type_id = target.gc_type_id(self.ctx.gc).ok()?;
+            let is_exact_iff = target
+                .class_file()
+                .access_flags
+                .contains(ristretto_classfile::ClassAccessFlags::FINAL);
+            return Some(ristretto_jit::fast::ResolvedTypeCheck {
+                target_type_id,
+                is_exact_iff,
+                is_any_object: false,
+                owner: Some(target.clone()),
+            });
+        }
         let caller_class = &caller_owner.class;
         let target_class_name = caller_owner
             .class_file
@@ -1604,18 +1918,33 @@ impl VmInlineProvider<'_> {
         })
     }
 
+    fn owner_for_class(
+        &self,
+        class: &Arc<Class>,
+    ) -> Option<&Arc<crate::fast_jit::CompiledClassOwner>> {
+        if let Some(owner) = self
+            .by_name
+            .get(class.name())
+            .filter(|o| Arc::ptr_eq(&o.class, class))
+        {
+            return Some(owner);
+        }
+        self.by_ptr
+            .values()
+            .find(|o| o.mh_thunk.is_none() && Arc::ptr_eq(&o.class, class))
+    }
+
     /// Returns the `*const CompiledClassOwner` pointer identity corresponding to `declaring_class`
     /// so `FastCompiler`'s `emit.declaring_class_ptr == resolved.declaring_class_ptr` check
     /// compares matching pointer domains (`*const CompiledClassOwner` vs `*const CompiledClassOwner`).
     fn owner_ptr_for_class(&self, caller_class_ptr: usize, declaring_class: &Arc<Class>) -> usize {
         if let Some(caller_owner) = self.by_ptr.get(&caller_class_ptr)
+            && caller_owner.mh_thunk.is_none()
             && Arc::ptr_eq(&caller_owner.class, declaring_class)
         {
             return caller_class_ptr;
         }
-        self.by_name
-            .get(declaring_class.name())
-            .filter(|owner| Arc::ptr_eq(&owner.class, declaring_class))
+        self.owner_for_class(declaring_class)
             .map_or(0, |owner| Arc::as_ptr(owner) as usize)
     }
 
@@ -1625,6 +1954,13 @@ impl VmInlineProvider<'_> {
         cp_index: u16,
     ) -> Option<(Arc<Class>, Arc<ristretto_classloader::Field>)> {
         let caller_owner = self.by_ptr.get(&caller_class_ptr)?;
+        if let Some(thunk) = &caller_owner.mh_thunk
+            && let Some((declaring_class, field)) = thunk.fields_by_cp.get(&cp_index)
+        {
+            return declaring_class
+                .is_linked()
+                .then(|| (declaring_class.clone(), field.clone()));
+        }
         let caller_class = &caller_owner.class;
         let cp = &caller_owner.class_file.constant_pool;
         let (class_index, nat_index) = cp.try_get_field_ref(cp_index).ok()?;

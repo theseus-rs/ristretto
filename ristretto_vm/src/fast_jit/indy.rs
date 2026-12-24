@@ -1,20 +1,26 @@
 use super::alloc::alloc_flat_slow_raw;
 use super::exceptions::record_error;
+use super::mh_compile::{self, LoweredMh};
 use super::{
-    arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
-    field_type_to_fast_kind, guard_ffi, run_async_gc_safe_coop_then, with_fast_jit_stack,
+    CompiledClassOwner, arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits,
+    encode_opt_value, field_type_to_fast_kind, guard_ffi, run_async_gc_safe_coop_then,
+    with_fast_jit_stack,
 };
 use crate::JavaError::NullPointerException;
-use crate::instruction::{
-    check_new_target, invoke_method_handle_for_indy, resolve_call_site_for_class_file,
-};
-use crate::{Thread, VM};
-use ristretto_classfile::{
-    BaseType, ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags, ReferenceKind,
-};
+#[cfg(all(test, not(target_family = "wasm")))]
+use crate::Thread;
+use crate::VM;
+#[cfg(all(test, not(target_family = "wasm")))]
+use crate::instruction::check_new_target;
+use crate::instruction::{invoke_method_handle_for_indy, resolve_call_site_for_class_file};
+use ristretto_classfile::{BaseType, FieldType};
+#[cfg(all(test, not(target_family = "wasm")))]
+use ristretto_classfile::{ClassAccessFlags, JavaStr, MethodAccessFlags, ReferenceKind};
 use ristretto_classloader::{Class, GcObject, Method, Value};
+#[cfg(all(test, not(target_family = "wasm")))]
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::MemberNameFlags;
 use ristretto_jit::fast::{FastFunction, FastIcTable, FastJitContext, FastValueKind, IndyIc};
+#[cfg(all(test, not(target_family = "wasm")))]
 use ristretto_types::Assignable;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -118,6 +124,30 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
             let site_bci = usize::try_from(bci).unwrap_or(0);
 
             let caller_unloadable = caller_class.is_unloadable();
+            let (root_caller_class_ptr, root_caller_method_ptr) =
+                if !jit_ctx.shadow_frame_top.is_null()
+                    && jit_ctx.shadow_frame_top != vm_ctx.entry_shadow_frame_top
+                {
+                    // SAFETY: `shadow_frame_top` points to the live top `FastShadowFrame`.
+                    let sf = unsafe {
+                        &*jit_ctx
+                            .shadow_frame_top
+                            .cast::<ristretto_jit::fast::FastShadowFrame>()
+                    };
+                    (sf.class_ptr, sf.method_ptr)
+                } else {
+                    (0usize, 0usize)
+                };
+            let ic_state = ic.state.load(Ordering::Acquire);
+            let cold_indy_call_count = if ic_state == IndyIc::UNRESOLVED {
+                ic.cold_hits
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1)
+            } else {
+                0
+            };
+            let caller_class_notify = caller_class.clone();
+            let caller_method_notify = caller_method.clone();
             let Some(outcome) = run_async_gc_safe_coop_then(
                 jit_ctx,
                 vm_ctx,
@@ -141,13 +171,18 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
 
                     let is_frozen_constant_call_site = is_frozen_constant_call_site(&call_site);
 
-                    let target_method_handle = thread
-                        .try_invoke(
-                            "java/lang/invoke/CallSite",
-                            "getTarget()Ljava/lang/invoke/MethodHandle;",
-                            std::slice::from_ref(&call_site),
-                        )
-                        .await?;
+                    let target_method_handle =
+                        if let Some(target) = try_read_standard_call_site_target(&call_site) {
+                            target
+                        } else {
+                            thread
+                                .try_invoke(
+                                    "java/lang/invoke/CallSite",
+                                    "getTarget()Ljava/lang/invoke/MethodHandle;",
+                                    std::slice::from_ref(&call_site),
+                                )
+                                .await?
+                        };
 
                     let parameters = if let Some(pre) = pre_rooted_params {
                         pre
@@ -160,7 +195,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         p
                     };
 
-                    if is_frozen_constant_call_site {
+                    if ic_state == IndyIc::UNRESOLVED && is_frozen_constant_call_site {
                         if let Some(const_val) = try_extract_constant_value(
                             &target_method_handle,
                             &param_types,
@@ -172,57 +207,220 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                             });
                         }
 
-                        if let Some((target_class, ctor_method, type_id, alloc_size, ctor_fn)) =
-                            try_resolve_constructor_fast(
-                                &vm,
-                                &thread,
-                                &gc,
-                                &target_method_handle,
-                                &param_types,
-                                ret_type.as_ref(),
-                            )
-                            .await?
-                        {
-                            return Ok(IndySlowOutcome::ConstructFast {
-                                target_class,
-                                ctor_method,
-                                type_id,
-                                alloc_size,
-                                ctor_fn,
-                                parameters,
-                            });
-                        }
-
-                        if let Some((
-                            target_class,
-                            target_method,
-                            callee_fn,
-                            has_receiver_null_check,
-                        )) = try_resolve_direct_fast(
-                            &vm,
+                        if let Some(lowered) = mh_compile::lower_method_handle(
                             &thread,
+                            &gc,
+                            &caller_class,
+                            // A frozen ConstantCallSite is permanently bound to this caller's
+                            // invokedynamic site for the caller's entire lifetime, so any hidden
+                            // helper classes (e.g. JDK 25 String$$StringConcat) reachable from
+                            // target_mh are already pinned by the caller's CallSiteCache entry.
+                            true,
                             &target_method_handle,
                             &indy_desc_str,
                             &param_types,
                             ret_type.as_ref(),
-                            caller_unloadable,
                         )
                         .await?
                         {
-                            return Ok(IndySlowOutcome::FastDirect {
-                                target_class,
-                                target_method,
-                                callee_fn,
-                                has_receiver_null_check,
-                                parameters,
-                            });
+                            match lowered {
+                                LoweredMh::Constant { value } => {
+                                    return Ok(IndySlowOutcome::Constant { value, ret_type });
+                                }
+                                LoweredMh::Constructor {
+                                    target_class,
+                                    ctor_method,
+                                    type_id,
+                                    alloc_size,
+                                } => {
+                                    if !vm.method_registry().has_any_entry(
+                                        target_class.name(),
+                                        ctor_method.name(),
+                                        ctor_method.descriptor(),
+                                    ) && let Some(compiler) = vm.compiler()
+                                    {
+                                        thread.verify_class_if_needed(&vm, &target_class).await?;
+                                        if let Some(ctor_fn) = compiler
+                                            .compile_fast_eager(
+                                                &vm,
+                                                &thread,
+                                                &target_class,
+                                                &ctor_method,
+                                            )
+                                            .await
+                                            && ctor_fn.return_kind() == FastValueKind::Void
+                                            && ctor_fn.arg_kinds().len() == param_types.len() + 1
+                                            && ctor_fn.arg_kinds().first()
+                                                == Some(&FastValueKind::Object)
+                                            && ctor_fn
+                                                .arg_kinds()
+                                                .iter()
+                                                .skip(1)
+                                                .zip(param_types.iter())
+                                                .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+                                        {
+                                            return Ok(IndySlowOutcome::ConstructFast {
+                                                target_class,
+                                                ctor_method,
+                                                type_id,
+                                                alloc_size,
+                                                ctor_fn,
+                                                parameters,
+                                            });
+                                        }
+                                    }
+                                }
+                                LoweredMh::DirectMethod {
+                                    target_class,
+                                    target_method,
+                                    has_receiver_null_check,
+                                } => {
+                                    if let Some(compiler) = vm.compiler() {
+                                        let is_intrinsic = vm
+                                            .method_registry()
+                                            .bind(target_class.name(), &target_method)?;
+                                        let callee_fn = if let Some(intrinsic) = is_intrinsic {
+                                            compiler.compile_sync_intrinsic(
+                                                &thread,
+                                                &target_class,
+                                                &target_method,
+                                                intrinsic,
+                                            )
+                                        } else {
+                                            thread
+                                                .verify_class_if_needed(&vm, &target_class)
+                                                .await?;
+                                            compiler
+                                                .compile_fast_eager(
+                                                    &vm,
+                                                    &thread,
+                                                    &target_class,
+                                                    &target_method,
+                                                )
+                                                .await
+                                        };
+                                        let expected_ret_kind = ret_type
+                                            .as_ref()
+                                            .map_or(FastValueKind::Void, field_type_to_fast_kind);
+                                        if let Some(callee_fn) = callee_fn
+                                            && callee_fn.arg_kinds().len() == param_types.len()
+                                            && callee_fn.return_kind() == expected_ret_kind
+                                            && callee_fn
+                                                .arg_kinds()
+                                                .iter()
+                                                .zip(param_types.iter())
+                                                .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+                                        {
+                                            let inline_owner = direct_inline_owner(
+                                                &target_class,
+                                                &target_method,
+                                                is_intrinsic.is_some(),
+                                            );
+                                            return Ok(IndySlowOutcome::FastDirect {
+                                                target_class,
+                                                target_method,
+                                                inline_owner,
+                                                callee_fn,
+                                                has_receiver_null_check,
+                                                is_mh_thunk: false,
+                                                fallback_mh: Some(target_method_handle),
+                                                parameters,
+                                            });
+                                        }
+                                    }
+                                }
+                                LoweredMh::SyntheticThunk {
+                                    owner: thunk_owner,
+                                    method: thunk_method,
+                                } => {
+                                    // Unloadable callers must not pin strong `GcObject` constants
+                                    // inside `FastIcTable::owners`, which would self-pin the
+                                    // caller's `ClassLoader` across Full GC.
+                                    let thunk_pins_const_roots = caller_unloadable
+                                        && thunk_owner
+                                            .mh_thunk
+                                            .as_ref()
+                                            .is_some_and(|t| !t.const_objects.is_empty());
+                                    // Defer Cranelift compilation of complex synthetic thunks on
+                                    // the very first execution so 1-shot cold sites never pay
+                                    // compile latency; call #2 compiles and populates IndyIc.
+                                    if thunk_pins_const_roots
+                                        || (cold_indy_call_count < 2
+                                            && vm.configuration().batch_compilation())
+                                    {
+                                        let result = invoke_method_handle_for_indy(
+                                            &thread,
+                                            &target_method_handle,
+                                            parameters,
+                                        )
+                                        .await?;
+                                        return Ok(IndySlowOutcome::Executed {
+                                            result,
+                                            ret_type,
+                                            mark_slow_only: thunk_pins_const_roots,
+                                        });
+                                    }
+                                    let expected_ret_kind = ret_type
+                                        .as_ref()
+                                        .map_or(FastValueKind::Void, field_type_to_fast_kind);
+                                    let sig_matches = thunk_method.parameters().len()
+                                        == param_types.len()
+                                        && thunk_method
+                                            .return_type()
+                                            .map_or(FastValueKind::Void, field_type_to_fast_kind)
+                                            == expected_ret_kind
+                                        && thunk_method
+                                            .parameters()
+                                            .iter()
+                                            .zip(param_types.iter())
+                                            .all(|(tp, ft)| {
+                                                field_type_to_fast_kind(tp)
+                                                    == field_type_to_fast_kind(ft)
+                                            });
+                                    if sig_matches
+                                        && let Some(compiler) = vm.compiler()
+                                        && let Some(callee_fn) = compiler
+                                            .compile_mh_thunk(
+                                                &vm,
+                                                &thread,
+                                                &thunk_owner,
+                                                &thunk_method,
+                                            )
+                                            .await
+                                        && callee_fn.arg_kinds().len() == param_types.len()
+                                        && callee_fn.return_kind() == expected_ret_kind
+                                        && callee_fn
+                                            .arg_kinds()
+                                            .iter()
+                                            .zip(param_types.iter())
+                                            .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+                                    {
+                                        let record_inline = !caller_unloadable
+                                            && thunk_owner_can_inline(&thunk_owner);
+                                        return Ok(IndySlowOutcome::FastDirect {
+                                            target_class: thunk_owner.class.clone(),
+                                            target_method: thunk_method,
+                                            inline_owner: record_inline.then_some(thunk_owner),
+                                            callee_fn,
+                                            has_receiver_null_check: false,
+                                            is_mh_thunk: true,
+                                            fallback_mh: Some(target_method_handle),
+                                            parameters,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
 
                     let result =
                         invoke_method_handle_for_indy(&thread, &target_method_handle, parameters)
                             .await?;
-                    Ok(IndySlowOutcome::Executed { result, ret_type })
+                    Ok(IndySlowOutcome::Executed {
+                        result,
+                        ret_type,
+                        mark_slow_only: ic_state == IndyIc::UNRESOLVED,
+                    })
                 },
                 move |out| async move {
                     match out {
@@ -232,9 +430,17 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                             target_class,
                             target_method,
                             has_receiver_null_check,
+                            is_mh_thunk,
+                            fallback_mh,
                             parameters,
                             ..
                         } => {
+                            if is_mh_thunk && let Some(mh) = fallback_mh {
+                                let res =
+                                    invoke_method_handle_for_indy(&thread_fin, &mh, parameters)
+                                        .await?;
+                                return Ok(Some(res));
+                            }
                             if has_receiver_null_check
                                 && matches!(parameters.first(), None | Some(Value::Object(None)))
                             {
@@ -310,6 +516,14 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                             );
                         }
                         populate_indy_constant(ic, ic_table, call_epoch, encoded, object_owner);
+                        notify_indy_ic_population(
+                            vm_ctx.vm,
+                            ic_table,
+                            &caller_class_notify,
+                            &caller_method_notify,
+                            root_caller_class_ptr,
+                            root_caller_method_ptr,
+                        );
                     }
                     encoded as i64
                 }
@@ -344,6 +558,14 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         alloc_size,
                         &ctor_fn,
                     );
+                    notify_indy_ic_population(
+                        vm_ctx.vm,
+                        ic_table,
+                        &caller_class_notify,
+                        &caller_method_notify,
+                        root_caller_class_ptr,
+                        root_caller_method_ptr,
+                    );
                     let _ = (jit_ctx, vm_ctx);
                     // SAFETY: `ctx` is live and `&mut FastJitContext`/`&mut FastVmContext` were dropped.
                     unsafe {
@@ -358,16 +580,38 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     }
                 }
                 Ok(IndySlowOutcome::FastDirect {
+                    target_method,
+                    inline_owner,
                     callee_fn,
                     has_receiver_null_check,
                     ..
                 }) => {
+                    if !caller_unloadable
+                        && let Some(target_owner) = inline_owner
+                        && let Some(compiler) = vm_ctx.vm.compiler()
+                    {
+                        compiler.record_indy_direct_call(
+                            method_ptr as usize,
+                            site_bci,
+                            target_owner,
+                            target_method,
+                            has_receiver_null_check,
+                        );
+                    }
                     populate_indy_direct(
                         ic,
                         ic_table,
                         call_epoch,
                         &callee_fn,
                         has_receiver_null_check,
+                    );
+                    notify_indy_ic_population(
+                        vm_ctx.vm,
+                        ic_table,
+                        &caller_class_notify,
+                        &caller_method_notify,
+                        root_caller_class_ptr,
+                        root_caller_method_ptr,
                     );
                     if has_receiver_null_check && raw_args.first().copied().unwrap_or(0) == 0 {
                         record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
@@ -379,8 +623,14 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     });
                     ret as i64
                 }
-                Ok(IndySlowOutcome::Executed { result, ret_type }) => {
-                    populate_indy_slow_only(ic, ic_table, call_epoch);
+                Ok(IndySlowOutcome::Executed {
+                    result,
+                    ret_type,
+                    mark_slow_only,
+                }) => {
+                    if mark_slow_only {
+                        populate_indy_slow_only(ic, ic_table, call_epoch);
+                    }
                     encode_opt_value(Some(result), ret_type.as_ref()) as i64
                 }
                 Err(err) => {
@@ -390,6 +640,76 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
             }
         }),
     )
+}
+
+fn direct_inline_owner(
+    target_class: &Arc<Class>,
+    target_method: &Arc<Method>,
+    is_intrinsic: bool,
+) -> Option<Arc<CompiledClassOwner>> {
+    if is_intrinsic
+        || target_method.is_native()
+        || (target_class.is_unloadable() && !target_class.is_hidden())
+    {
+        return None;
+    }
+    Some(Arc::new(CompiledClassOwner {
+        class: target_class.clone(),
+        class_file: target_method
+            .class_file()
+            .cloned()
+            .unwrap_or_else(|| target_class.current_class_file()),
+        mh_thunk: None,
+    }))
+}
+
+fn thunk_owner_can_inline(thunk_owner: &CompiledClassOwner) -> bool {
+    let Some(thunk) = thunk_owner.mh_thunk.as_ref() else {
+        return true;
+    };
+    !thunk.has_unloadable_refs
+        || thunk
+            .referenced_classes
+            .iter()
+            .all(|c| !c.is_unloadable() || c.is_hidden())
+}
+
+fn notify_indy_ic_population(
+    vm: &VM,
+    ic_table: &FastIcTable,
+    caller_class: &Arc<Class>,
+    caller_method: &Arc<Method>,
+    root_caller_class_ptr: usize,
+    root_caller_method_ptr: usize,
+) {
+    let Some(compiler) = vm.compiler() else {
+        return;
+    };
+    let caller_has_loop = ristretto_jit::fast::FastCompiler::has_loop(caller_method.definition());
+    if root_caller_class_ptr != 0 && root_caller_method_ptr != 0 {
+        // SAFETY: `root_caller_class_ptr` and `root_caller_method_ptr` live in the active
+        // `FastShadowFrame` and are retained by `ic_table.owners`.
+        let root_owner = unsafe { arc_owner_from_ptr(root_caller_class_ptr as *const u8) };
+        if root_owner.mh_thunk.is_none() {
+            // SAFETY: retained by `ic_table.owners`.
+            let root_method = unsafe { arc_method_from_ptr(root_caller_method_ptr) };
+            if ic_table.has_loops()
+                || caller_has_loop
+                || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())
+            {
+                compiler.maybe_enqueue_tier2_from_ic(vm, &root_owner.class, &root_method);
+            } else {
+                compiler.register_reopt_candidate(&root_owner.class, &root_method);
+            }
+        }
+    }
+    if root_caller_method_ptr != Arc::as_ptr(caller_method) as usize {
+        if caller_has_loop {
+            compiler.maybe_enqueue_tier2_from_ic(vm, caller_class, caller_method);
+        } else {
+            compiler.register_reopt_candidate(caller_class, caller_method);
+        }
+    }
 }
 
 enum IndySlowOutcome {
@@ -408,13 +728,17 @@ enum IndySlowOutcome {
     FastDirect {
         target_class: Arc<Class>,
         target_method: Arc<Method>,
+        inline_owner: Option<Arc<CompiledClassOwner>>,
         callee_fn: Arc<FastFunction>,
         has_receiver_null_check: bool,
+        is_mh_thunk: bool,
+        fallback_mh: Option<Value>,
         parameters: Vec<Value>,
     },
     Executed {
         result: Value,
         ret_type: Option<FieldType>,
+        mark_slow_only: bool,
     },
 }
 
@@ -476,6 +800,32 @@ unsafe fn execute_construct_fast(
     };
     drop(new_obj_root);
     result
+}
+
+fn try_read_standard_call_site_target(call_site: &Value) -> Option<Value> {
+    let obj = call_site.as_object_ref().ok()?;
+    let cls_name = obj.class().name();
+    match cls_name {
+        "java/lang/invoke/ConstantCallSite" => {
+            let is_frozen = obj
+                .value("isFrozen")
+                .ok()
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(false);
+            if !is_frozen {
+                return None;
+            }
+            obj.value("target").ok().filter(|v| !v.is_null())
+        }
+        "java/lang/invoke/MutableCallSite" => obj.value("target").ok().filter(|v| !v.is_null()),
+        "java/lang/invoke/VolatileCallSite" => {
+            let slot = obj.class().object_field_offset("target").ok()?;
+            obj.value_at_slot_ordered(slot, Ordering::SeqCst)
+                .ok()
+                .filter(|v| !v.is_null())
+        }
+        _ => None,
+    }
 }
 
 fn is_frozen_constant_call_site(call_site: &Value) -> bool {
@@ -568,6 +918,7 @@ fn try_extract_constant_value(
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
 fn is_holder_class(class_name: &str) -> bool {
     let normalized = class_name.replace('.', "/");
     matches!(
@@ -580,6 +931,7 @@ fn is_holder_class(class_name: &str) -> bool {
     ) || normalized.starts_with("java/lang/invoke/LambdaForm$")
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
 async fn resolve_member_descriptor(
     thread: &Arc<Thread>,
     member_type_val: Option<Value>,
@@ -617,6 +969,7 @@ async fn resolve_member_descriptor(
     }
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
 #[expect(
     clippy::too_many_lines,
     reason = "validates DirectMethodHandle$Constructor target class, layout, exact constructor signature, and compiles <init>"
@@ -722,10 +1075,12 @@ async fn try_resolve_constructor_fast(
                     FieldType::Array(_) => ip.descriptor(),
                     FieldType::Base(_) => return Ok(None),
                 };
-                let Ok(mp_cls) = thread.class(&mp_name).await else {
+                let mp_jstr = JavaStr::cow_from_str(&mp_name);
+                let Ok(mp_cls) = thread.load_referenced_class(&target_class, &mp_jstr).await else {
                     return Ok(None);
                 };
-                let Ok(ip_cls) = thread.class(&ip_name).await else {
+                let ip_jstr = JavaStr::cow_from_str(&ip_name);
+                let Ok(ip_cls) = thread.load_referenced_class(&target_class, &ip_jstr).await else {
                     return Ok(None);
                 };
                 if !mp_cls.is_assignable_from(&**thread, &ip_cls).await? {
@@ -781,6 +1136,7 @@ async fn try_resolve_constructor_fast(
     )))
 }
 
+#[cfg(all(test, not(target_family = "wasm")))]
 #[expect(
     clippy::too_many_lines,
     reason = "validates DirectMethodHandle target kind, class initialization, exact signature, and compiles FastFunction"

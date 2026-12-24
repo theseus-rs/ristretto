@@ -333,7 +333,7 @@ async fn build_stack_trace_elements<T: Thread + 'static, F: Frame>(
             continue;
         }
         let pc = frame.program_counter();
-        let declaring_class = class.name().replace('/', ".").to_object(thread).await?;
+        let declaring_class = class.public_name().to_object(thread).await?;
         let method_name = method.name().to_object(thread).await?;
         let file_name = match class.source_file() {
             Some(source_file) => source_file.to_object(thread).await?,
@@ -363,8 +363,29 @@ async fn build_stack_trace_elements<T: Thread + 'static, F: Frame>(
             .await?;
         if vm.java_major_version() >= JAVA_11.java() {
             let class_mirror = class.to_object(thread).await?;
+            let class_loader_name =
+                match crate::java::lang::stacktraceelement::class_loader_name(&class_mirror)? {
+                    Some(name) => thread.intern_string(&name).await?,
+                    None => Value::Object(None),
+                };
+            let module_name_str = class.module_name()?;
+            let module_version_str = match module_name_str.as_deref() {
+                Some(name) => crate::java::lang::stacktraceelement::module_version(thread, name)?,
+                None => None,
+            };
+            let module_name = match module_name_str {
+                Some(name) => thread.intern_string(&name).await?,
+                None => Value::Object(None),
+            };
+            let module_version = match module_version_str {
+                Some(version) => thread.intern_string(&version).await?,
+                None => Value::Object(None),
+            };
             let mut ste_obj = ste.as_object_mut()?;
             ste_obj.set_value("declaringClassObject", class_mirror)?;
+            ste_obj.set_value("classLoaderName", class_loader_name)?;
+            ste_obj.set_value("moduleName", module_name)?;
+            ste_obj.set_value("moduleVersion", module_version)?;
         }
         elements.push(ste);
     }
@@ -1021,6 +1042,7 @@ pub async fn start_0<T: Thread + 'static>(
             // observes live threads.
             if let Some(spawn_vm) = spawn_vm.upgrade() {
                 let _ = spawn_vm.thread_handles().remove(&internal_thread_id).await;
+                spawn_vm.release_thread_resources(internal_thread_id);
             }
         });
 

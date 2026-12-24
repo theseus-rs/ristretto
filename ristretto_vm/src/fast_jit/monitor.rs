@@ -873,4 +873,62 @@ mod tests {
         assert_eq!(inf_after, INFLATED_LOCK_BIT);
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn revoked_or_shared_monitor_does_not_deflate_into_bias_ping_pong() -> crate::Result<()> {
+        use ristretto_gc::header::{BIAS_OWNER_SHIFT, INFLATED_LOCK_BIT};
+        use ristretto_types::VM as _;
+
+        let (vm, thread_a) = crate::test::thread().await?;
+        let thread_b = vm.create_thread(vm.next_thread_id()?)?;
+        let gc = vm.garbage_collector();
+        let obj_class = thread_a.class("java/lang/Object").await?;
+
+        // 1. After revoking a foreign bias via `try_enter_monitor`, repeated uncontended cycles
+        //    keep `INFLATED_LOCK_BIT` set instead of deflating back to `00` and re-biasing.
+        let val_revoked = Value::from_object(gc, Object::new(obj_class.clone())?);
+        let Value::Object(Some(obj_revoked)) = &val_revoked else {
+            return Err(InternalError("expected revoked object".to_owned()));
+        };
+        let foreign_bias = (99u64 << BIAS_OWNER_SHIFT) | THIN_LOCK_BIT;
+        // SAFETY: `obj_revoked` is rooted for the duration of this test.
+        unsafe {
+            (*obj_revoked.header_ptr())
+                .mark_word
+                .fetch_or(foreign_bias, Ordering::AcqRel);
+        }
+        assert!(thread_a.try_enter_monitor(obj_revoked)?);
+        thread_a.exit_monitor(obj_revoked)?;
+        for _ in 0..4 {
+            assert!(thread_a.try_enter_monitor_raw(&vm, gc, obj_revoked.heap_ref())?);
+            thread_a.exit_monitor_raw(&vm, gc, obj_revoked.heap_ref())?;
+        }
+        // SAFETY: `obj_revoked` is rooted.
+        let revoked_bits = unsafe {
+            (*obj_revoked.header_ptr())
+                .mark_word
+                .load(Ordering::Acquire)
+        } & LOCK_MASK;
+        assert_eq!(revoked_bits, INFLATED_LOCK_BIT);
+
+        // 2. Once two distinct threads have owned an inflated monitor, subsequent uncontended
+        //    cycles by either thread keep `INFLATED_LOCK_BIT` set.
+        let val_shared = Value::from_object(gc, Object::new(obj_class)?);
+        let Value::Object(Some(obj_shared)) = &val_shared else {
+            return Err(InternalError("expected shared object".to_owned()));
+        };
+        assert!(thread_a.try_enter_monitor_raw(&vm, gc, obj_shared.heap_ref())?);
+        thread_a.exit_monitor_raw(&vm, gc, obj_shared.heap_ref())?;
+        assert!(thread_b.try_enter_monitor_raw(&vm, gc, obj_shared.heap_ref())?);
+        thread_b.exit_monitor_raw(&vm, gc, obj_shared.heap_ref())?;
+        for _ in 0..4 {
+            assert!(thread_b.try_enter_monitor_raw(&vm, gc, obj_shared.heap_ref())?);
+            thread_b.exit_monitor_raw(&vm, gc, obj_shared.heap_ref())?;
+        }
+        // SAFETY: `obj_shared` is rooted.
+        let shared_bits =
+            unsafe { (*obj_shared.header_ptr()).mark_word.load(Ordering::Acquire) } & LOCK_MASK;
+        assert_eq!(shared_bits, INFLATED_LOCK_BIT);
+        Ok(())
+    }
 }

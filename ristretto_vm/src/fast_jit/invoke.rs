@@ -1,22 +1,26 @@
 use super::exceptions::record_error;
+use super::mh_compile::{self, LoweredMh};
 use super::{
-    arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, guard_ffi,
-    refresh_vector_type_ids, run_async_gc_safe_coop_then, with_fast_jit_stack,
+    arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
+    field_type_to_fast_kind, guard_ffi, refresh_vector_type_ids, run_async_gc_safe_coop_then,
+    with_fast_jit_stack,
 };
 use crate::Error::InternalError;
 use crate::instruction::method_resolver::resolve_method_ref_for_class_file;
 use crate::instruction::{select_interface_target_for_thread, select_virtual_target_for_thread};
 use crate::intrinsic_methods::{BoundIntrinsic, IntrinsicMethod};
 use crate::method_ref_cache::InvokeKind;
-use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags};
+use ristretto_classfile::{ClassAccessFlags, FieldType, JavaStr, MethodAccessFlags, ReferenceKind};
 use ristretto_classloader::{Class, GcObject, Method, Value};
 use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
     CallIc, CallIcTarget, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
-    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext, InvokeSlowSite,
+    FAST_INVOKE_VIRTUAL, FastFunction, FastIcTable, FastJitContext, FastValueKind, InvokeSlowSite,
+    MhDispatchEntry, MhDispatchTable,
 };
+use ristretto_types::Assignable;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[expect(
     clippy::too_many_lines,
@@ -54,6 +58,83 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                 &[]
             };
 
+            // Fast lock-free synchronous dispatch for polymorphic `MethodHandle` call sites
+            // (`invokeExact`, `invokeBasic`, `invoke`, `linkTo*`, and `MutableCallSite.dynamicInvoker()`).
+            if let Some(ic) = ic_opt
+                && ic.state.load(Ordering::Acquire) == CallIc::MH_FAST
+                && !raw_args_slice.is_empty()
+                && let Some(tbl) = ic_table.lookup_mh_dispatch(ic)
+            {
+                for entry in tbl.entries.iter().take(tbl.len) {
+                    let key_is_last = (entry.flags & MhDispatchEntry::FLAG_KEY_IS_LAST) != 0;
+                    let raw_key = if key_is_last {
+                        *raw_args_slice.last().unwrap_or(&0)
+                    } else {
+                        *raw_args_slice.first().unwrap_or(&0)
+                    };
+                    if raw_key as usize != entry.key_ptr {
+                        continue;
+                    }
+                    if entry.call_site_ptr != 0 {
+                        // SAFETY: `call_site_ptr` is rooted in `ic_table.owners` and
+                        // `target_field_offset` is the validated flat offset of `CallSite.target`.
+                        let cur_target = unsafe {
+                            let field_ptr = (entry.call_site_ptr as *const u8)
+                                .add(entry.target_field_offset as usize)
+                                .cast::<AtomicUsize>();
+                            (*field_ptr).load(Ordering::SeqCst)
+                        };
+                        if cur_target != entry.expected_target_ptr {
+                            break;
+                        }
+                    }
+                    let forwarded = if key_is_last {
+                        let Some(prefix) = raw_args_slice
+                            .len()
+                            .checked_sub(1)
+                            .and_then(|n| raw_args_slice.get(..n))
+                        else {
+                            break;
+                        };
+                        prefix
+                    } else if (entry.flags & MhDispatchEntry::FLAG_DROP_FIRST) != 0 {
+                        let Some(rest) = raw_args_slice.get(1..) else {
+                            break;
+                        };
+                        rest
+                    } else {
+                        raw_args_slice
+                    };
+                    if entry.expected_recv_tid != 0 {
+                        let Some(&raw_recv) = forwarded.first() else {
+                            break;
+                        };
+                        if raw_recv == 0 {
+                            break;
+                        }
+                        // SAFETY: receiver is non-null and rooted by caller's ShadowFrame.
+                        let recv_tid =
+                            unsafe { (*(raw_recv as usize as *const ObjectHeader)).type_id };
+                        if recv_tid != entry.expected_recv_tid {
+                            continue;
+                        }
+                    } else if (entry.flags & MhDispatchEntry::FLAG_NULL_CHECK_ARG0) != 0
+                        && forwarded.first().copied().unwrap_or(0) == 0
+                    {
+                        break;
+                    }
+                    if (entry.flags & MhDispatchEntry::FLAG_IS_CONSTANT) != 0 {
+                        return entry.constant_bits as i64;
+                    }
+                    let ret = with_fast_jit_stack(|| {
+                        // SAFETY: `entry.fn_ptr` is retained in `ic_table.owners` for the caller's
+                        // lifetime, `jit_ctx` is live, and the caller's ShadowFrame roots args.
+                        unsafe { FastFunction::call_raw_addr(entry.fn_ptr, jit_ctx, forwarded) }
+                    });
+                    return ret as i64;
+                }
+            }
+
             // Fast synchronous dispatch for `CallIc::MEGAMORPHIC` virtual/interface sites (>4
             // receiver classes): looks up `(ic_addr, recv_tid) -> fn_ptr` directly without
             // entering `run_async_gc_safe`, `block_in_place`, or `FastStackSyncGuard`.
@@ -80,6 +161,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // Capture the call-site invalidation epoch BEFORE resolving the target so a
             // concurrent class redefinition (`FastIcTable::reset_calls`) prevents publishing a
             // stale pre-redefinition `fn_ptr` or `SLOW_ONLY` state afterwards.
@@ -165,19 +247,38 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
             let caller_final_non_finalizable = vm
                 .compiler()
                 .is_some_and(|c| c.can_elide_object_init(&vm, &caller_class));
+            // Snapshot `CallIc::MH_FAST` capacity before entering the async block so saturated
+            // polymorphic `MethodHandle` sites skip lowering/Cranelift compilation completely.
+            let mh_dispatch_snapshot = ic_opt.and_then(|ic| ic_table.mh_dispatch_snapshot(ic));
             let Some(resolved_res) = run_async_gc_safe_coop_then(
                 jit_ctx,
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let resolved = resolve_method_ref_for_class_file(
-                        &thread,
-                        &caller_class,
-                        Some(&caller_cf),
-                        cp_index,
-                        invoke_kind,
-                    )
-                    .await?;
+                    let resolved = if let Some(thunk) = &mh_thunk
+                        && let Some((referenced_class, declaring_class, method)) =
+                            thunk.methods_by_cp.get(&cp_index)
+                    {
+                        let intrinsic =
+                            vm.method_registry().bind(declaring_class.name(), method)?;
+                        Arc::new(crate::method_ref_cache::ResolvedMethodRef::new(
+                            referenced_class.clone(),
+                            declaring_class.clone(),
+                            method.clone(),
+                            invoke_kind,
+                            method.descriptor().to_owned(),
+                            intrinsic,
+                        ))
+                    } else {
+                        resolve_method_ref_for_class_file(
+                            &thread,
+                            &caller_class,
+                            Some(&caller_cf),
+                            cp_index,
+                            invoke_kind,
+                        )
+                        .await?
+                    };
                     let (parameters, ret_tag, recv_tid) = if let Some(pre) = pre_rooted {
                         pre
                     } else {
@@ -246,9 +347,17 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 ));
                             };
                             crate::instruction::receiver_class(recv)?;
-                            let (target, intr) =
-                                resolved.select_special(&caller_class, vm.method_registry())?;
-                            (target.declaring_class, target.method, intr)
+                            if mh_thunk.is_some() {
+                                (
+                                    resolved.declaring_class.clone(),
+                                    resolved.method.clone(),
+                                    resolved.intrinsic,
+                                )
+                            } else {
+                                let (target, intr) =
+                                    resolved.select_special(&caller_class, vm.method_registry())?;
+                                (target.declaring_class, target.method, intr)
+                            }
                         }
                         InvokeKind::Virtual => {
                             let Some(recv) = parameters.first() else {
@@ -293,8 +402,11 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 _ => None,
                             })
                             .is_some_and(|c| c.is_unloadable());
-                    let cache_target_in_ic = caller_class.is_unloadable()
-                        || (!target_class.is_unloadable() && !recv_unloadable);
+                    let static_uninitialized = invoke_kind == InvokeKind::Static
+                        && !matches!(target_class.is_initialized(), Ok(true));
+                    let cache_target_in_ic = !static_uninitialized
+                        && (caller_class.is_unloadable()
+                            || (!target_class.is_unloadable() && !recv_unloadable));
 
                     let static_devirt = invoke_kind == InvokeKind::Virtual
                         && (resolved
@@ -405,6 +517,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         if target_class.name().starts_with("jdk/incubator/vector/")
                             || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
                         {
+                            vm.mark_vector_type_ids_dirty();
                             refresh_vector_type_ids(&vm, &gc).await;
                         }
                         return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
@@ -418,10 +531,72 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         });
                     }
 
+                    // Polymorphic `MethodHandle` (`invokeExact`, `invokeBasic`, `invoke`, `linkTo*`)
+                    // unified Fast-JIT lowering and lock-free `CallIc::MH_FAST` dispatch.
+                    let is_poly_mh = resolved.is_polymorphic
+                        && target_class.name() == "java/lang/invoke/MethodHandle";
+                    if is_poly_mh
+                        && let Some(mh_dispatch_tbl) = mh_dispatch_snapshot
+                        && !vm.is_debug_active()
+                        && !thread.has_mounted_continuation()
+                        && let Some(compiler) = vm.compiler()
+                        && let Some(mh_fast) = try_resolve_poly_mh_fast(
+                            &vm,
+                            &thread,
+                            &gc,
+                            compiler,
+                            &caller_class,
+                            target_method.name(),
+                            &resolved.method_descriptor,
+                            resolved.call_site_type_value().as_ref(),
+                            &parameters,
+                            &mh_dispatch_tbl,
+                        )
+                        .await?
+                    {
+                        return Ok::<_, crate::Error>(InvokeSlowOutcome::MhFast {
+                            entry: mh_fast.entry,
+                            owner: mh_fast.owner,
+                            callee_fn: mh_fast.callee_fn,
+                            target_class,
+                            target_method,
+                            parameters,
+                            call_site_type: resolved.call_site_type_value(),
+                        });
+                    }
+
                     // Execute via normal VM dispatch (tiered compilation/interpreter, intrinsics,
                     // native, `@CallerSensitive`, etc.). `FastStackSyncGuard` (acquired by
                     // `run_async_gc_safe`) has already mirrored the full active Fast-JIT / inlined
                     // frame chain onto `thread.stack`.
+                    #[cfg(not(target_family = "wasm"))]
+                    if direct_jit_eligible
+                        && let Some(c) = vm.compiler()
+                        && c.record_jit_slow_call_and_should_compile_eager(
+                            &vm,
+                            &target_class,
+                            &target_method,
+                        )
+                        && let Some(callee_fn) = c
+                            .compile_fast_eager(&vm, &thread, &target_class, &target_method)
+                            .await
+                    {
+                        if target_class.name().starts_with("jdk/incubator/vector/")
+                            || target_class.name() == "jdk/internal/vm/vector/VectorSupport"
+                        {
+                            vm.mark_vector_type_ids_dirty();
+                            refresh_vector_type_ids(&vm, &gc).await;
+                        }
+                        return Ok::<_, crate::Error>(InvokeSlowOutcome::FastDirect {
+                            callee_fn,
+                            target_class,
+                            target_method,
+                            parameters,
+                            recv_tid,
+                            cache_in_ic: cache_target_in_ic,
+                            devirtualizable,
+                        });
+                    }
                     let call_site_type = resolved.call_site_type_value();
                     let result = thread
                         .execute_from_fast_jit(
@@ -453,6 +628,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         recv_tid,
                         devirtualizable,
                         mark_slow_only: cache_target_in_ic
+                            && !is_poly_mh
                             && matches!(invoke_kind, InvokeKind::Static | InvokeKind::Special)
                             && permanently_slow,
                     })
@@ -473,6 +649,22 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                     &target_method,
                                     &parameters,
                                     None,
+                                )
+                                .await
+                        }
+                        InvokeSlowOutcome::MhFast {
+                            target_class,
+                            target_method,
+                            parameters,
+                            call_site_type,
+                            ..
+                        } => {
+                            thread_fin
+                                .execute_from_fast_jit(
+                                    &target_class,
+                                    &target_method,
+                                    &parameters,
+                                    call_site_type.as_ref(),
                                 )
                                 .await
                         }
@@ -534,6 +726,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                     populated,
                                     root_caller_class_ptr,
                                     root_caller_method_ptr,
+                                    site_method_ptr,
                                 );
                             }
                         }
@@ -556,6 +749,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                 false,
                                 root_caller_class_ptr,
                                 root_caller_method_ptr,
+                                site_method_ptr,
                             );
                         }
                     }
@@ -563,6 +757,36 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     let ret = with_fast_jit_stack(|| {
                         // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
                         unsafe { callee_fn.call_raw(jit_ctx, raw_args_slice) }
+                    });
+                    ret as i64
+                }
+                Ok(InvokeSlowOutcome::MhFast {
+                    entry,
+                    owner,
+                    callee_fn,
+                    ..
+                }) => {
+                    if let Some(ic) = ic_opt {
+                        let _ = ic_table.upsert_mh_dispatch(call_epoch, ic, entry, owner);
+                    }
+                    if (entry.flags & MhDispatchEntry::FLAG_IS_CONSTANT) != 0 {
+                        return entry.constant_bits as i64;
+                    }
+                    let forwarded = if (entry.flags & MhDispatchEntry::FLAG_KEY_IS_LAST) != 0 {
+                        raw_args_slice
+                            .get(..raw_args_slice.len().saturating_sub(1))
+                            .unwrap_or(&[])
+                    } else if (entry.flags & MhDispatchEntry::FLAG_DROP_FIRST) != 0 {
+                        raw_args_slice.get(1..).unwrap_or(&[])
+                    } else {
+                        raw_args_slice
+                    };
+                    let Some(callee_fn) = callee_fn else {
+                        return 0;
+                    };
+                    let ret = with_fast_jit_stack(|| {
+                        // SAFETY: `jit_ctx` is live and synced in, and caller's ShadowFrame roots args.
+                        unsafe { callee_fn.call_raw(jit_ctx, forwarded) }
                     });
                     ret as i64
                 }
@@ -610,6 +834,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                         populated,
                                         root_caller_class_ptr,
                                         root_caller_method_ptr,
+                                        site_method_ptr,
                                     );
                                 }
                             }
@@ -631,6 +856,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                     false,
                                     root_caller_class_ptr,
                                     root_caller_method_ptr,
+                                    site_method_ptr,
                                 );
                             }
                         } else if mark_slow_only {
@@ -652,11 +878,12 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
 #[inline]
 fn notify_call_ic_population(
     vm: &crate::VM,
-    _ic_table: &FastIcTable,
+    ic_table: &FastIcTable,
     ic: &CallIc,
     populated: bool,
     root_caller_class_ptr: usize,
     root_caller_method_ptr: usize,
+    site_method_ptr: usize,
 ) {
     if root_caller_class_ptr == 0 || root_caller_method_ptr == 0 {
         return;
@@ -671,6 +898,9 @@ fn notify_call_ic_population(
     // SAFETY: `root_caller_class_ptr` and `root_caller_method_ptr` live in the active
     // `FastShadowFrame` and are retained by `ic_table.owners`.
     let root_owner = unsafe { arc_owner_from_ptr(root_caller_class_ptr as *const u8) };
+    if root_owner.mh_thunk.is_some() {
+        return;
+    }
     // SAFETY: retained by `ic_table.owners`.
     let root_method = unsafe { arc_method_from_ptr(root_caller_method_ptr) };
     if state == CallIc::MEGAMORPHIC {
@@ -697,9 +927,17 @@ fn notify_call_ic_population(
                 && (root_method.code().len() <= 640
                     || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())))
         {
+            let has_effective_loop = ic_table.has_loops()
+                || ristretto_jit::fast::FastCompiler::has_loop(root_method.definition())
+                || (site_method_ptr != 0
+                    && site_method_ptr != root_caller_method_ptr
+                    && ristretto_jit::fast::FastCompiler::has_loop(
+                        // SAFETY: `site_method_ptr` comes from `ic_table.inline_frames` and
+                        // is retained by `ic_table.owners`.
+                        unsafe { arc_method_from_ptr(site_method_ptr) }.definition(),
+                    ));
             if (cfg!(target_family = "wasm") && vm.configuration().batch_compilation())
-                || (!cfg!(target_family = "wasm")
-                    && !ristretto_jit::fast::FastCompiler::has_loop(root_method.definition()))
+                || (!cfg!(target_family = "wasm") && !has_effective_loop)
             {
                 // Defer loop-free Tier-1 -> Tier-2 promotion until the function crosses
                 // `FastIcTable::T1_PROMOTE_THRESHOLD` invocations (preventing cold 1-shot
@@ -723,6 +961,15 @@ enum InvokeSlowOutcome {
         recv_tid: u32,
         cache_in_ic: bool,
         devirtualizable: bool,
+    },
+    MhFast {
+        entry: MhDispatchEntry,
+        owner: Arc<dyn std::any::Any + Send + Sync>,
+        callee_fn: Option<Arc<FastFunction>>,
+        target_class: Arc<Class>,
+        target_method: Arc<Method>,
+        parameters: Vec<Value>,
+        call_site_type: Option<Value>,
     },
     Executed {
         result: Option<Value>,
@@ -840,5 +1087,820 @@ fn encode_opt_value_tag(val: Option<Value>, ret_tag: u8) -> u64 {
         (b'B' | b'C' | b'I' | b'S' | b'Z', Some(Value::Int(v))) => i64::from(v) as u64,
         (b'L' | b'[', Some(Value::Object(Some(obj)))) => obj.header_ptr() as usize as u64,
         _ => 0,
+    }
+}
+
+struct ResolvedPolyMhFast {
+    entry: MhDispatchEntry,
+    owner: Arc<dyn std::any::Any + Send + Sync>,
+    callee_fn: Option<Arc<FastFunction>>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "resolves polymorphic MethodHandle.invokeExact/invokeBasic/invoke/linkTo* targets for CallIc::MH_FAST"
+)]
+async fn try_resolve_poly_mh_fast(
+    vm: &Arc<crate::VM>,
+    thread: &Arc<crate::Thread>,
+    gc: &Arc<ristretto_gc::GarbageCollector>,
+    compiler: &crate::jit::Compiler,
+    caller_class: &Arc<Class>,
+    method_name: &str,
+    call_site_desc: &str,
+    call_site_type: Option<&Value>,
+    parameters: &[Value],
+    mh_dispatch_tbl: &MhDispatchTable,
+) -> crate::Result<Option<ResolvedPolyMhFast>> {
+    let desc_java = JavaStr::cow_from_str(call_site_desc);
+    let Ok((param_types, ret_type)) = FieldType::parse_method_descriptor(&desc_java) else {
+        return Ok(None);
+    };
+    let expected_ret_kind = ret_type
+        .as_ref()
+        .map_or(FastValueKind::Void, field_type_to_fast_kind);
+    let caller_unloadable = caller_class.is_unloadable();
+    // Unloadable callers must not cache strong `GcObject` handles (`mh_gc`, `member_gc`,
+    // `cs_gc`, `const_objects`) in `FastIcTable::owners`, which would self-pin the caller's
+    // `ClassLoader` across Full GC.
+    if caller_unloadable {
+        return Ok(None);
+    }
+
+    match method_name {
+        "invokeExact" | "invokeBasic" | "invoke" => {
+            let Some(mh_val) = parameters.first() else {
+                return Ok(None);
+            };
+            let Value::Object(Some(mh_gc)) = mh_val else {
+                return Ok(None);
+            };
+            let mh_ptr = mh_gc.header_ptr() as usize;
+            if !mh_dispatch_tbl.can_accept(mh_ptr, 0) {
+                return Ok(None);
+            }
+            let actual_mt_val = {
+                let Ok(mh_obj) = mh_val.as_object_ref() else {
+                    return Ok(None);
+                };
+                mh_obj.value("type").ok().filter(|v| !v.is_null())
+            };
+            if matches!(method_name, "invokeExact" | "invoke") {
+                let Some(Value::Object(Some(cs_mt))) = call_site_type else {
+                    return Ok(None);
+                };
+                let Some(Value::Object(Some(type_gc))) = &actual_mt_val else {
+                    return Ok(None);
+                };
+                if type_gc.header_ptr() != cs_mt.header_ptr() {
+                    return Ok(None);
+                }
+            }
+            if mh_gc.object_class().is_ok_and(|c| c.is_unloadable()) {
+                return Ok(None);
+            }
+            if let Some(mt) = &actual_mt_val
+                && mh_compile::method_type_references_unloadable(thread, mt).await
+            {
+                return Ok(None);
+            }
+
+            let dyn_cs = mh_compile::try_extract_dynamic_invoker_call_site(mh_val);
+            let (effective_mh, cs_guard_info): (Value, Option<(GcObject, u32, GcObject)>) =
+                if let Some((cs_val, target_off, cur_target)) = dyn_cs {
+                    let (Value::Object(Some(cs_gc)), Value::Object(Some(target_gc))) =
+                        (cs_val, cur_target.clone())
+                    else {
+                        return Ok(None);
+                    };
+                    if !caller_unloadable
+                        && (cs_gc.object_class().is_ok_and(|c| c.is_unloadable())
+                            || target_gc.object_class().is_ok_and(|c| c.is_unloadable()))
+                    {
+                        return Ok(None);
+                    }
+                    (cur_target, Some((cs_gc, target_off, target_gc)))
+                } else {
+                    (mh_val.clone(), None)
+                };
+
+            let Some(lowered) = mh_compile::lower_method_handle_for_invoke(
+                thread,
+                gc,
+                caller_class,
+                caller_unloadable,
+                &effective_mh,
+                call_site_desc,
+                &param_types,
+                ret_type.as_ref(),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+
+            let (call_site_ptr, target_field_offset, expected_target_ptr, cs_owner_pair) =
+                if let Some((cs_gc, off, target_gc)) = cs_guard_info {
+                    (
+                        cs_gc.header_ptr() as usize,
+                        off,
+                        target_gc.header_ptr() as usize,
+                        Some((cs_gc, target_gc)),
+                    )
+                } else {
+                    (0usize, 0u32, 0usize, None)
+                };
+
+            match lowered {
+                LoweredMh::Constant { value } => {
+                    let encoded = encode_opt_value(Some(value.clone()), ret_type.as_ref());
+                    let const_gc = match value {
+                        Value::Object(Some(obj)) => {
+                            if !caller_unloadable
+                                && obj.object_class().is_ok_and(|c| c.is_unloadable())
+                            {
+                                return Ok(None);
+                            }
+                            Some(obj)
+                        }
+                        _ => None,
+                    };
+                    let owner: Arc<dyn std::any::Any + Send + Sync> =
+                        Arc::new((mh_gc.clone(), cs_owner_pair, const_gc));
+                    Ok(Some(ResolvedPolyMhFast {
+                        entry: MhDispatchEntry {
+                            key_ptr: mh_ptr,
+                            fn_ptr: 0,
+                            constant_bits: encoded,
+                            call_site_ptr,
+                            expected_target_ptr,
+                            target_field_offset,
+                            expected_recv_tid: 0,
+                            flags: MhDispatchEntry::FLAG_DROP_FIRST
+                                | MhDispatchEntry::FLAG_IS_CONSTANT,
+                        },
+                        owner,
+                        callee_fn: None,
+                    }))
+                }
+                LoweredMh::DirectMethod {
+                    target_class,
+                    target_method,
+                    has_receiver_null_check,
+                } => {
+                    if has_receiver_null_check
+                        && matches!(parameters.get(1), None | Some(Value::Object(None)))
+                    {
+                        return Ok(None);
+                    }
+                    if !caller_unloadable && target_class.is_unloadable() {
+                        return Ok(None);
+                    }
+                    let intrinsic = vm
+                        .method_registry()
+                        .bind(target_class.name(), &target_method)?;
+                    let callee_fn = if let Some(intr) = intrinsic {
+                        compiler.compile_sync_intrinsic(thread, &target_class, &target_method, intr)
+                    } else {
+                        thread.verify_class_if_needed(vm, &target_class).await?;
+                        compiler
+                            .compile_fast_eager(vm, thread, &target_class, &target_method)
+                            .await
+                    };
+                    let Some(callee_fn) = callee_fn else {
+                        return Ok(None);
+                    };
+                    if callee_fn.arg_kinds().len() != param_types.len()
+                        || callee_fn.return_kind() != expected_ret_kind
+                        || !callee_fn
+                            .arg_kinds()
+                            .iter()
+                            .zip(param_types.iter())
+                            .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+                    {
+                        return Ok(None);
+                    }
+                    let mut flags = MhDispatchEntry::FLAG_DROP_FIRST;
+                    if has_receiver_null_check {
+                        flags |= MhDispatchEntry::FLAG_NULL_CHECK_ARG0;
+                    }
+                    let fn_ptr = callee_fn.entry_point_addr();
+                    let owner: Arc<dyn std::any::Any + Send + Sync> =
+                        Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair));
+                    Ok(Some(ResolvedPolyMhFast {
+                        entry: MhDispatchEntry {
+                            key_ptr: mh_ptr,
+                            fn_ptr,
+                            constant_bits: 0,
+                            call_site_ptr,
+                            expected_target_ptr,
+                            target_field_offset,
+                            expected_recv_tid: 0,
+                            flags,
+                        },
+                        owner,
+                        callee_fn: Some(callee_fn),
+                    }))
+                }
+                LoweredMh::SyntheticThunk {
+                    owner: thunk_owner,
+                    method: thunk_method,
+                } => {
+                    if !caller_unloadable
+                        && thunk_owner
+                            .mh_thunk
+                            .as_ref()
+                            .is_some_and(|t| t.has_unloadable_refs)
+                    {
+                        return Ok(None);
+                    }
+                    if thunk_method.parameters().len() != param_types.len()
+                        || thunk_method
+                            .return_type()
+                            .map_or(FastValueKind::Void, field_type_to_fast_kind)
+                            != expected_ret_kind
+                        || !thunk_method
+                            .parameters()
+                            .iter()
+                            .zip(param_types.iter())
+                            .all(|(tp, ft)| {
+                                field_type_to_fast_kind(tp) == field_type_to_fast_kind(ft)
+                            })
+                    {
+                        return Ok(None);
+                    }
+                    let Some(callee_fn) = compiler
+                        .compile_mh_thunk(vm, thread, &thunk_owner, &thunk_method)
+                        .await
+                    else {
+                        return Ok(None);
+                    };
+                    if callee_fn.arg_kinds().len() != param_types.len()
+                        || callee_fn.return_kind() != expected_ret_kind
+                        || !callee_fn
+                            .arg_kinds()
+                            .iter()
+                            .zip(param_types.iter())
+                            .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+                    {
+                        return Ok(None);
+                    }
+                    let fn_ptr = callee_fn.entry_point_addr();
+                    let owner: Arc<dyn std::any::Any + Send + Sync> =
+                        Arc::new((callee_fn.clone(), mh_gc.clone(), cs_owner_pair));
+                    Ok(Some(ResolvedPolyMhFast {
+                        entry: MhDispatchEntry {
+                            key_ptr: mh_ptr,
+                            fn_ptr,
+                            constant_bits: 0,
+                            call_site_ptr,
+                            expected_target_ptr,
+                            target_field_offset,
+                            expected_recv_tid: 0,
+                            flags: MhDispatchEntry::FLAG_DROP_FIRST,
+                        },
+                        owner,
+                        callee_fn: Some(callee_fn),
+                    }))
+                }
+                LoweredMh::Constructor { .. } => Ok(None),
+            }
+        }
+        "linkToStatic" | "linkToSpecial" | "linkToVirtual" | "linkToInterface" => {
+            if parameters.is_empty() || param_types.is_empty() {
+                return Ok(None);
+            }
+            let Some(member_val) = parameters.last() else {
+                return Ok(None);
+            };
+            let Value::Object(Some(member_gc)) = member_val else {
+                return Ok(None);
+            };
+            let member_ptr = member_gc.header_ptr() as usize;
+            if member_ptr == 0 {
+                return Ok(None);
+            }
+            if matches!(method_name, "linkToStatic" | "linkToSpecial")
+                && !mh_dispatch_tbl.can_accept(member_ptr, 0)
+            {
+                return Ok(None);
+            }
+            let Some((ref_class, mname, mdesc, ref_kind)) =
+                mh_compile::extract_member_info(thread, member_val).await
+            else {
+                return Ok(None);
+            };
+            if mname.starts_with("interpret_") || ref_class.is_unloadable() {
+                return Ok(None);
+            }
+            let member_type = member_val
+                .as_object_ref()
+                .ok()
+                .and_then(|o| o.value("type").ok())
+                .filter(|v| !v.is_null());
+            if let Some(member_type) = &member_type
+                && mh_compile::member_type_references_unloadable(thread, member_type).await
+            {
+                return Ok(None);
+            }
+            let Some(forwarded_param_types) = param_types
+                .len()
+                .checked_sub(1)
+                .and_then(|n| param_types.get(..n))
+            else {
+                return Ok(None);
+            };
+            let (target_class, target_method, expected_recv_tid, null_check_arg0) =
+                match method_name {
+                    "linkToStatic" => {
+                        if ref_kind != ReferenceKind::InvokeStatic {
+                            return Ok(None);
+                        }
+                        let Ok(resolved_m) = ref_class.resolve_method(&mname, &mdesc) else {
+                            return Ok(None);
+                        };
+                        if !resolved_m.method.is_static()
+                            || !matches!(resolved_m.declaring_class.is_initialized(), Ok(true))
+                        {
+                            return Ok(None);
+                        }
+                        (resolved_m.declaring_class, resolved_m.method, 0u32, false)
+                    }
+                    "linkToSpecial" => {
+                        if !matches!(
+                            ref_kind,
+                            ReferenceKind::InvokeSpecial
+                                | ReferenceKind::InvokeVirtual
+                                | ReferenceKind::InvokeInterface
+                        ) {
+                            return Ok(None);
+                        }
+                        if matches!(parameters.first(), None | Some(Value::Object(None))) {
+                            return Ok(None);
+                        }
+                        let Ok(resolved_m) = ref_class.resolve_method(&mname, &mdesc) else {
+                            return Ok(None);
+                        };
+                        let Ok(selected) = ref_class.select_special_method(&ref_class, &resolved_m)
+                        else {
+                            return Ok(None);
+                        };
+                        if selected.method.is_static() {
+                            return Ok(None);
+                        }
+                        (selected.declaring_class, selected.method, 0u32, true)
+                    }
+                    "linkToVirtual" | "linkToInterface" => {
+                        let expected_kind_ok = if method_name == "linkToInterface" {
+                            ref_kind == ReferenceKind::InvokeInterface
+                        } else {
+                            matches!(
+                                ref_kind,
+                                ReferenceKind::InvokeVirtual | ReferenceKind::InvokeInterface
+                            )
+                        };
+                        if !expected_kind_ok {
+                            return Ok(None);
+                        }
+                        let Some(Value::Object(Some(recv_gc))) = parameters.first() else {
+                            return Ok(None);
+                        };
+                        let Ok(recv_cls) = recv_gc.object_class() else {
+                            return Ok(None);
+                        };
+                        if recv_cls.is_unloadable() {
+                            return Ok(None);
+                        }
+                        if !ref_class.is_assignable_from(&**thread, &recv_cls).await? {
+                            return Ok(None);
+                        }
+                        // SAFETY: `recv_gc` is a live rooted `GcObject`.
+                        let rtid = unsafe { (*recv_gc.header_ptr()).type_id };
+                        if rtid == 0 || !mh_dispatch_tbl.can_accept(member_ptr, rtid) {
+                            return Ok(None);
+                        }
+                        let resolved_m = if method_name == "linkToInterface" {
+                            ref_class.resolve_interface_method(&mname, &mdesc)
+                        } else {
+                            ref_class.resolve_method(&mname, &mdesc)
+                        };
+                        let Ok(resolved_m) = resolved_m else {
+                            return Ok(None);
+                        };
+                        let Ok(selected) = recv_cls.select_concrete_method(&resolved_m) else {
+                            return Ok(None);
+                        };
+                        if method_name == "linkToInterface"
+                            && !selected.method.is_public()
+                            && !selected.method.is_private()
+                        {
+                            return Ok(None);
+                        }
+                        (selected.declaring_class, selected.method, rtid, true)
+                    }
+                    _ => return Ok(None),
+                };
+
+            if !caller_unloadable && target_class.is_unloadable() {
+                return Ok(None);
+            }
+            let intrinsic = vm
+                .method_registry()
+                .bind(target_class.name(), &target_method)?;
+            let callee_fn = if let Some(intr) = intrinsic {
+                compiler.compile_sync_intrinsic(thread, &target_class, &target_method, intr)
+            } else {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    if let Some(existing) = compiler.lookup_fast_compiled(&target_method) {
+                        Some(existing)
+                    } else if compiler.record_jit_slow_call_and_should_compile_eager(
+                        vm,
+                        &target_class,
+                        &target_method,
+                    ) {
+                        thread.verify_class_if_needed(vm, &target_class).await?;
+                        compiler
+                            .compile_fast_eager(vm, thread, &target_class, &target_method)
+                            .await
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    compiler.lookup_fast_compiled(&target_method)
+                }
+            };
+            let Some(callee_fn) = callee_fn else {
+                return Ok(None);
+            };
+            if callee_fn.arg_kinds().len() != forwarded_param_types.len()
+                || callee_fn.return_kind() != expected_ret_kind
+                || !callee_fn
+                    .arg_kinds()
+                    .iter()
+                    .zip(forwarded_param_types.iter())
+                    .all(|(&ak, ft)| ak == field_type_to_fast_kind(ft))
+            {
+                return Ok(None);
+            }
+            let mut flags = MhDispatchEntry::FLAG_KEY_IS_LAST;
+            if null_check_arg0 {
+                flags |= MhDispatchEntry::FLAG_NULL_CHECK_ARG0;
+            }
+            let fn_ptr = callee_fn.entry_point_addr();
+            let owner: Arc<dyn std::any::Any + Send + Sync> =
+                Arc::new((callee_fn.clone(), member_gc.clone()));
+            Ok(Some(ResolvedPolyMhFast {
+                entry: MhDispatchEntry {
+                    key_ptr: member_ptr,
+                    fn_ptr,
+                    constant_bits: 0,
+                    call_site_ptr: 0,
+                    expected_target_ptr: 0,
+                    target_field_offset: 0,
+                    expected_recv_tid,
+                    flags,
+                },
+                owner,
+                callee_fn: Some(callee_fn),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod poly_mh_tests {
+    use super::*;
+    use crate::JavaObject;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        BaseType, ClassAccessFlags, ClassFile, ConstantPool, FieldType, JAVA_8, Method,
+        MethodAccessFlags,
+    };
+    use ristretto_classloader::{Class, Object};
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises try_resolve_poly_mh_fast across linkToStatic, linkToSpecial, linkToVirtual, and linkToInterface"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn try_resolve_poly_mh_fast_covers_link_to_variants() -> crate::Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let compiler = vm
+            .compiler()
+            .expect("JIT compiler must be enabled on multi_thread runtime");
+        let gc = vm.garbage_collector();
+        let object_cls = thread.class("java/lang/Object").await?;
+
+        let make_const_int_method = |pool: &mut ConstantPool<'static>,
+                                     flags: MethodAccessFlags,
+                                     name: &str,
+                                     ret_val: i8|
+         -> crate::Result<Method> {
+            let code_idx = pool.add_utf8("Code")?;
+            let name_idx = pool.add_utf8(name)?;
+            let desc_idx = pool.add_utf8("()I")?;
+            Ok(Method {
+                access_flags: flags,
+                name_index: name_idx,
+                descriptor_index: desc_idx,
+                attributes: vec![Attribute::Code {
+                    name_index: code_idx,
+                    max_stack: 1,
+                    max_locals: u16::from(!flags.contains(MethodAccessFlags::STATIC)),
+                    code: vec![Instruction::Bipush(ret_val), Instruction::Ireturn],
+                    exception_table: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+            })
+        };
+
+        let iface_cls = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("PolyFastIface")?;
+            let obj_ref = pool.add_class("java/lang/Object")?;
+            let m = make_const_int_method(&mut pool, MethodAccessFlags::PUBLIC, "id", 1)?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::INTERFACE
+                        | ClassAccessFlags::ABSTRACT,
+                    this_class: this_cls,
+                    super_class: obj_ref,
+                    methods: vec![m],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls.begin_initialization(thread.logical_thread_id())?;
+            cls.complete_initialization()?;
+            cls
+        };
+
+        let impl_cls = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("PolyFastImpl")?;
+            let obj_ref = pool.add_class("java/lang/Object")?;
+            let iface_ref = pool.add_class("PolyFastIface")?;
+            let m_id = make_const_int_method(&mut pool, MethodAccessFlags::PUBLIC, "id", 2)?;
+            let m_stat = make_const_int_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "stat",
+                3,
+            )?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: obj_ref,
+                    interfaces: vec![iface_ref],
+                    methods: vec![m_id, m_stat],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.set_interfaces(vec![iface_cls.clone()])?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls.begin_initialization(thread.logical_thread_id())?;
+            cls.complete_initialization()?;
+            cls
+        };
+
+        // Pre-compile methods so `lookup_fast_compiled` hits immediately.
+        let iface_id_m = iface_cls.try_get_method("id", "()I")?;
+        let impl_id_m = impl_cls.try_get_method("id", "()I")?;
+        let impl_stat_m = impl_cls.try_get_method("stat", "()I")?;
+        let _ = compiler
+            .compile_fast_eager(&vm, &thread, &iface_cls, &iface_id_m)
+            .await;
+        let _ = compiler
+            .compile_fast_eager(&vm, &thread, &impl_cls, &impl_id_m)
+            .await;
+        let _ = compiler
+            .compile_fast_eager(&vm, &thread, &impl_cls, &impl_stat_m)
+            .await;
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+        let mt_void_int = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                std::slice::from_ref(&int_mirror),
+            )
+            .await?;
+        let impl_mirror = impl_cls.to_object(&thread).await?;
+        let iface_mirror = iface_cls.to_object(&thread).await?;
+
+        let dmh_stat = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    impl_mirror.clone(),
+                    "stat".to_object(&thread).await?,
+                    mt_void_int.clone(),
+                ],
+            )
+            .await?;
+        let dmh_virt = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    impl_mirror.clone(),
+                    "id".to_object(&thread).await?,
+                    mt_void_int.clone(),
+                ],
+            )
+            .await?;
+        let dmh_iface = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    iface_mirror,
+                    "id".to_object(&thread).await?,
+                    mt_void_int,
+                ],
+            )
+            .await?;
+
+        let mn_stat = dmh_stat.as_object_ref()?.value("member")?;
+        let mn_virt = dmh_virt.as_object_ref()?.value("member")?;
+        let mn_iface = dmh_iface.as_object_ref()?.value("member")?;
+        let recv_obj =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, impl_cls.clone()).await?)
+                .await?;
+        let empty_tbl = MhDispatchTable::default();
+
+        // 1. linkToStatic
+        let res_stat = try_resolve_poly_mh_fast(
+            &vm,
+            &thread,
+            gc,
+            compiler,
+            &object_cls,
+            "linkToStatic",
+            "(Ljava/lang/Object;)I",
+            None,
+            std::slice::from_ref(&mn_stat),
+            &empty_tbl,
+        )
+        .await?;
+        assert!(res_stat.is_some());
+
+        // 2. linkToSpecial (with InvokeVirtual MemberName, non-null receiver, and null receiver -> None)
+        let res_spec = try_resolve_poly_mh_fast(
+            &vm,
+            &thread,
+            gc,
+            compiler,
+            &object_cls,
+            "linkToSpecial",
+            "(LPolyFastImpl;Ljava/lang/Object;)I",
+            None,
+            &[recv_obj.clone(), mn_virt.clone()],
+            &empty_tbl,
+        )
+        .await?;
+        assert!(res_spec.is_some());
+        assert!(
+            try_resolve_poly_mh_fast(
+                &vm,
+                &thread,
+                gc,
+                compiler,
+                &object_cls,
+                "linkToSpecial",
+                "(LPolyFastImpl;Ljava/lang/Object;)I",
+                None,
+                &[Value::Object(None), mn_virt.clone()],
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        // Mismatched ref_kind (InvokeStatic on linkToSpecial) -> None
+        assert!(
+            try_resolve_poly_mh_fast(
+                &vm,
+                &thread,
+                gc,
+                compiler,
+                &object_cls,
+                "linkToSpecial",
+                "(LPolyFastImpl;Ljava/lang/Object;)I",
+                None,
+                &[recv_obj.clone(), mn_stat.clone()],
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+
+        // 3. linkToVirtual
+        let res_virt = try_resolve_poly_mh_fast(
+            &vm,
+            &thread,
+            gc,
+            compiler,
+            &object_cls,
+            "linkToVirtual",
+            "(LPolyFastImpl;Ljava/lang/Object;)I",
+            None,
+            &[recv_obj.clone(), mn_virt.clone()],
+            &empty_tbl,
+        )
+        .await?;
+        assert!(res_virt.is_some());
+
+        // 4. linkToInterface (valid + mismatched ref_kind + wrong receiver type -> None)
+        let res_iface = try_resolve_poly_mh_fast(
+            &vm,
+            &thread,
+            gc,
+            compiler,
+            &object_cls,
+            "linkToInterface",
+            "(LPolyFastIface;Ljava/lang/Object;)I",
+            None,
+            &[recv_obj.clone(), mn_iface.clone()],
+            &empty_tbl,
+        )
+        .await?;
+        assert!(res_iface.is_some());
+        assert!(
+            try_resolve_poly_mh_fast(
+                &vm,
+                &thread,
+                gc,
+                compiler,
+                &object_cls,
+                "linkToInterface",
+                "(LPolyFastIface;Ljava/lang/Object;)I",
+                None,
+                &[recv_obj, mn_virt],
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        let wrong_recv = "nope".to_object(&thread).await?;
+        assert!(
+            try_resolve_poly_mh_fast(
+                &vm,
+                &thread,
+                gc,
+                compiler,
+                &object_cls,
+                "linkToInterface",
+                "(LPolyFastIface;Ljava/lang/Object;)I",
+                None,
+                &[wrong_recv, mn_iface],
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        // Unknown polymorphic method name -> None
+        assert!(
+            try_resolve_poly_mh_fast(
+                &vm,
+                &thread,
+                gc,
+                compiler,
+                &object_cls,
+                "unknownPoly",
+                "()I",
+                None,
+                &[],
+                &empty_tbl,
+            )
+            .await?
+            .is_none()
+        );
+        let _ = (BaseType::Int, FieldType::Base(BaseType::Int));
+        Ok(())
     }
 }

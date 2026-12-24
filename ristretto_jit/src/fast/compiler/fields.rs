@@ -1816,6 +1816,18 @@ pub(super) fn emit_ldc(
             stack.push_double(builder, c)
         }
         other_const => {
+            if let Some((raw_ptr, tid, owner)) = emit
+                .inliner
+                .resolve_const_object(emit.declaring_class_ptr, cp_idx)
+            {
+                emit.ic_table.retain_owner(owner);
+                let obj = builder.ins().iconst(emit.ptr_type, raw_ptr as i64);
+                emit.barrier_elision.record_non_null(obj);
+                if tid != 0 {
+                    emit.barrier_elision.record_type_id(obj, tid);
+                }
+                return stack.push_object(builder, obj);
+            }
             let is_patched = emit
                 .inliner
                 .has_constant_pool_patch(emit.declaring_class_ptr, cp_idx);

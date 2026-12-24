@@ -922,7 +922,8 @@ fn revoke_biased_lock_handles_unheld_inflated_and_aba() {
         (*hdr)
             .mark_word
             .fetch_or(owner7 | THIN_LOCK_BIT, Ordering::AcqRel);
-        gc.revoke_biased_lock(hdr);
+        assert!(gc.revoke_biased_lock(hdr));
+        assert!(!gc.revoke_biased_lock(hdr));
         let after = (*hdr).mark_word.load(Ordering::Acquire);
         assert_eq!(after & (LOCK_MASK | BIAS_OWNER_MASK), 0);
         assert_ne!(after & HASH_BIT, 0);
@@ -967,7 +968,7 @@ fn revoke_biased_lock_handles_unheld_inflated_and_aba() {
     }
     // SAFETY: `hdr` is rooted by `slot`.
     unsafe {
-        gc.revoke_biased_lock(hdr);
+        assert!(gc.revoke_biased_lock(hdr));
         let after = (*hdr).mark_word.load(Ordering::Acquire);
         assert_eq!(after & LOCK_MASK, INFLATED_LOCK_BIT);
         assert_eq!(after & BIAS_OWNER_MASK, 0);
@@ -1127,12 +1128,12 @@ fn collector_status_cloning_and_bias_revocation_edge_paths() {
     // 3. `revoke_biased_lock` fast-returns on unbiased headers and revokes `THIN_CONTENDED_BITS`.
     // SAFETY: `empty_hdr` is rooted.
     unsafe {
-        gc.revoke_biased_lock(empty_hdr);
+        assert!(!gc.revoke_biased_lock(empty_hdr));
         let biased_contended = (7u64 << BIAS_OWNER_SHIFT) | THIN_CONTENDED_BITS;
         (*empty_hdr)
             .mark_word
             .store(biased_contended, Ordering::Release);
-        gc.revoke_biased_lock(empty_hdr);
+        assert!(gc.revoke_biased_lock(empty_hdr));
         let after = (*empty_hdr).mark_word.load(Ordering::Acquire);
         assert_eq!(after & (LOCK_MASK | BIAS_OWNER_MASK), 0);
     }

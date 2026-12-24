@@ -128,6 +128,11 @@ pub trait JniLibraryHook: Send + Sync + fmt::Debug {
         is_static: bool,
         caller_thread_id: Option<u64>,
     );
+
+    /// Notifies the VM immediately when any library transitions to `Unloading` (before `dlclose`),
+    /// allowing cached native method pointers belonging to `handle` to be invalidated even when
+    /// `JNI_OnUnload` is not invoked.
+    fn on_library_unloaded(&self, _handle: i64) {}
 }
 
 /// Categorizes native library loading errors.
@@ -790,8 +795,13 @@ impl NativeLibraries {
             (lib.name.clone(), is_static)
         };
 
+        let hook = self.jni_hook.read().clone();
+        if let Some(hook) = &hook {
+            hook.on_library_unloaded(handle);
+        }
+
         let was_initialized = self.initialized.write().remove(&handle);
-        if was_initialized && let Some(hook) = self.jni_hook.read().clone() {
+        if was_initialized && let Some(hook) = hook {
             hook.on_unload(handle, &claimed.0, claimed.1, caller_thread_id);
         }
 

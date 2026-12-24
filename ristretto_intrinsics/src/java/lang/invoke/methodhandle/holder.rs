@@ -45,28 +45,25 @@ pub(super) fn method_handle_return_class(method_handle: &Value) -> Result<Option
 /// Checks if a class is a Holder class or similar class used for `LambdaForm` entry points.
 /// These classes have dynamically generated methods that don't have real bytecode.
 pub(super) fn is_holder_class(class_name: &str) -> bool {
-    // Class names may be in either format: java.lang.invoke.X or java/lang/invoke/X
+    if !class_name.as_bytes().contains(&b'.') {
+        return matches!(
+            class_name,
+            "java/lang/invoke/DirectMethodHandle$Holder"
+                | "java/lang/invoke/DelegatingMethodHandle$Holder"
+                | "java/lang/invoke/Invokers$Holder"
+                | "java/lang/invoke/LambdaForm$Holder"
+                | "java/lang/invoke/VarHandleGuards"
+        ) || class_name.starts_with("java/lang/invoke/LambdaForm$");
+    }
     let normalized = class_name.replace('.', "/");
-
-    // Exact matches
-    if matches!(
+    matches!(
         normalized.as_str(),
         "java/lang/invoke/DirectMethodHandle$Holder"
             | "java/lang/invoke/DelegatingMethodHandle$Holder"
             | "java/lang/invoke/Invokers$Holder"
             | "java/lang/invoke/LambdaForm$Holder"
             | "java/lang/invoke/VarHandleGuards"
-    ) {
-        return true;
-    }
-
-    // Pattern matches for dynamically generated LambdaForm classes
-    // These include LambdaForm$MH, LambdaForm$DMH, LambdaForm$BMH, etc.
-    if normalized.starts_with("java/lang/invoke/LambdaForm$") {
-        return true;
-    }
-
-    false
+    ) || normalized.starts_with("java/lang/invoke/LambdaForm$")
 }
 
 /// Dispatches a Holder method call to the actual target.

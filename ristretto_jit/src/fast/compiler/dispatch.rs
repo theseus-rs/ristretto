@@ -120,7 +120,8 @@ pub(super) fn emit_bytecode_loop(
     let mut cur_block_pc = emit.entry_bci;
     let mut active_checked_loop: Option<usize> = None;
 
-    let can_deopt_here = !emit.has_monitors && emit.ea_plan.scalar_allocs.is_empty();
+    let can_deopt_here =
+        !emit.has_monitors && emit.ea_plan.scalar_allocs.is_empty() && !emit.in_synthetic_thunk;
     let pc_of_ins: Vec<usize> = Instruction::with_offsets(instructions)
         .map(|(pc, _)| pc)
         .collect();

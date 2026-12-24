@@ -129,6 +129,14 @@ async fn create_populated_layer<T: Thread + 'static>(
     .await?;
     debug!("Created {} module objects", module_map.len());
 
+    // Immediately re-point early-bootstrap Class mirrors (primitives and boot classes loaded
+    // before ModuleBootstrap.boot()) to the canonical boot Module instances before running
+    // Java code in `populate_module_edges` or `create_configuration_object` (for example,
+    // `Paths.get` / `ModuleFinder.of` for `--module-path` modules, which triggers enum
+    // reflection checks via `AccessibleObject.checkCanSetAccessible`).
+    update_primitive_class_modules(thread, &module_map).await;
+    update_loaded_class_modules(thread, &module_map).await;
+
     // Populate reads, exportedPackages, and openPackages on Module objects
     populate_module_edges(thread, resolved_config, &module_class, &module_map).await?;
     debug!("Populated module edges");
@@ -149,9 +157,6 @@ async fn create_populated_layer<T: Thread + 'static>(
     // Register ServicesCatalog for ServiceLoader support
     register_services_catalog_on_layer(thread, resolved_config, &module_map, &layer_value).await;
 
-    // Update primitive class modules to point to java.base
-    update_primitive_class_modules(thread, &module_map).await;
-    update_loaded_class_modules(thread, &module_map).await;
     apply_enable_native_access(thread, resolved_config, &module_class, &module_map);
     apply_jdk11_illegal_access(thread, resolved_config, &layer_value).await;
 
@@ -330,19 +335,48 @@ async fn create_module_objects<T: Thread + 'static>(
 
     for rm in resolved_config.modules() {
         let desc = rm.descriptor();
-        let mut module_object =
-            Object::new_in_async(thread.vm()?.garbage_collector(), module_class.clone()).await?;
-
         let name_str = thread.intern_string(&desc.name).await?;
-        module_object.set_value_unchecked("name", name_str.clone())?;
-        module_object.set_value_unchecked("layer", layer_value.clone())?;
-        // Boot-loaded modules have a null class loader (bootstrap loader).
-        module_object.set_value_unchecked("loader", Value::Object(None))?;
-        if let Some(java_desc) = java_descriptors.get(&desc.name) {
-            module_object.set_value_unchecked("descriptor", java_desc.clone())?;
-        }
 
-        let module_value = Value::try_from_object_async(gc, module_object).await?;
+        // Reuse any early-bootstrap placeholder `java.lang.Module` (whose `layer` is still null)
+        // in place so classes loaded during `initPhase1` (including hidden/lambda classes and
+        // constant-pool cached mirrors such as `Object.class` in `AccessibleObject`) preserve
+        // pointer identity (`callerModule == declaringModule`) with the canonical boot `Module`.
+        let existing_placeholder = vm
+            .module_system()
+            .get_module(&desc.name)
+            .and_then(|defined| defined.module_object)
+            .filter(|module| {
+                module.as_object_ref().is_ok_and(|obj| {
+                    obj.class().name() == "java/lang/Module"
+                        && obj.value("layer").is_ok_and(|layer| layer.is_null())
+                })
+            });
+
+        let module_value = if let Some(existing) = existing_placeholder {
+            {
+                let mut module_obj = existing.as_object_mut()?;
+                module_obj.set_value_unchecked("name", name_str.clone())?;
+                module_obj.set_value_unchecked("layer", layer_value.clone())?;
+                // Boot-loaded modules have a null class loader (bootstrap loader).
+                module_obj.set_value_unchecked("loader", Value::Object(None))?;
+                if let Some(java_desc) = java_descriptors.get(&desc.name) {
+                    module_obj.set_value_unchecked("descriptor", java_desc.clone())?;
+                }
+            }
+            existing
+        } else {
+            let mut module_object =
+                Object::new_in_async(thread.vm()?.garbage_collector(), module_class.clone())
+                    .await?;
+            module_object.set_value_unchecked("name", name_str.clone())?;
+            module_object.set_value_unchecked("layer", layer_value.clone())?;
+            // Boot-loaded modules have a null class loader (bootstrap loader).
+            module_object.set_value_unchecked("loader", Value::Object(None))?;
+            if let Some(java_desc) = java_descriptors.get(&desc.name) {
+                module_object.set_value_unchecked("descriptor", java_desc.clone())?;
+            }
+            Value::try_from_object_async(gc, module_object).await?
+        };
 
         name_entries.push((string_hash_code(&desc.name), name_str, module_value.clone()));
 
@@ -2097,5 +2131,88 @@ mod tests {
         ));
         assert!(!is_default_native_access_system_module("java.desktop", 21));
         assert!(!is_default_native_access_system_module("jdk.net", 21));
+    }
+
+    #[tokio::test]
+    async fn test_create_module_objects_reuses_placeholder_and_preserves_identity() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let module_class = thread.class("java/lang/Module").await?;
+        let layer_class = thread.class("java/lang/ModuleLayer").await?;
+        let layer_value =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, layer_class).await?).await?;
+
+        // Simulate an early-bootstrap placeholder Module (`layer == null`) for a synthetic module.
+        let mut placeholder_obj = Object::new_in_async(gc, module_class.clone()).await?;
+        let mod_name = "test.bootstrap.placeholder";
+        let name_str = thread.intern_string(mod_name).await?;
+        placeholder_obj.set_value_unchecked("name", name_str)?;
+        placeholder_obj.set_value_unchecked("loader", Value::Object(None))?;
+        let placeholder_val = Value::try_from_object_async(gc, placeholder_obj).await?;
+
+        let mut defined = DefinedModule::new(mod_name.to_string(), false);
+        defined.module_object = Some(placeholder_val.clone());
+        vm.module_system().define_module(defined);
+
+        let mut modules = std::collections::BTreeMap::new();
+        modules.insert(
+            mod_name.to_string(),
+            ResolvedModule::new(ristretto_classloader::module::ModuleReference::new(
+                ModuleDescriptor::new(mod_name.to_string()),
+                ModuleSource::System,
+                None,
+            )),
+        );
+        let config = ResolvedConfiguration::new(
+            modules,
+            ahash::AHashMap::new(),
+            ahash::AHashMap::new(),
+            ahash::AHashMap::new(),
+        );
+
+        let java_descriptors = HashMap::new();
+        let (_, module_map) = create_module_objects(
+            &thread,
+            &config,
+            &module_class,
+            &java_descriptors,
+            &layer_value,
+        )
+        .await?;
+
+        let canonical = module_map.get(mod_name).expect("canonical module");
+        let same_ptr = match (&placeholder_val, canonical) {
+            (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
+            _ => false,
+        };
+        assert!(
+            same_ptr,
+            "create_module_objects should reuse early-bootstrap placeholder Module in place"
+        );
+        let assigned_layer = canonical.as_object_ref()?.value("layer")?;
+        assert!(
+            !assigned_layer.is_null(),
+            "reused placeholder Module should now carry the boot layer"
+        );
+
+        // Once the Module already has a non-null layer, a subsequent call allocates a fresh Module.
+        let (_, second_map) = create_module_objects(
+            &thread,
+            &config,
+            &module_class,
+            &java_descriptors,
+            &layer_value,
+        )
+        .await?;
+        let second = second_map.get(mod_name).expect("second module");
+        let reused_populated = match (canonical, second) {
+            (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
+            _ => false,
+        };
+        assert!(
+            !reused_populated,
+            "create_module_objects should not mutate a Module that already has a layer"
+        );
+        Ok(())
     }
 }
