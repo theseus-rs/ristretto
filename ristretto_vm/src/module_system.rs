@@ -85,7 +85,9 @@ impl StoredModule {
         }
     }
 
-    fn snapshot_without_upgrade(&self) -> (DefinedModule, Option<ClassHeapValue>) {
+    fn snapshot_without_upgrade(
+        &self,
+    ) -> (DefinedModule, Option<GcObjectWeak>, Option<ClassHeapValue>) {
         (
             DefinedModule {
                 name: self.name.clone(),
@@ -95,6 +97,7 @@ impl StoredModule {
                 packages: self.packages.clone(),
                 module_object: None,
             },
+            self.loader.clone(),
             self.module_object.clone(),
         )
     }
@@ -367,14 +370,21 @@ impl ModuleSystem {
     /// Gets a defined module by name.
     #[must_use]
     pub fn get_module(&self, name: &str) -> Option<DefinedModule> {
-        let (mut defined, slot) = {
+        let (mut defined, loader, slot) = {
             let modules = self.modules.read();
             let stored = modules.get(name)?;
-            if stored.loader.as_ref().is_some_and(GcObjectWeak::is_cleared) {
+            if stored
+                .loader
+                .as_ref()
+                .is_some_and(|weak| weak.target_header_raw().is_null())
+            {
                 return None;
             }
             stored.snapshot_without_upgrade()
         };
+        if loader.as_ref().is_some_and(GcObjectWeak::is_cleared) {
+            return None;
+        }
         defined.module_object = slot.and_then(|s| s.to_value());
         Some(defined)
     }
@@ -382,17 +392,23 @@ impl ModuleSystem {
     /// Returns snapshots of all dynamically defined modules.
     #[must_use]
     pub fn all_modules(&self) -> Vec<DefinedModule> {
-        let snapshots: Vec<(DefinedModule, Option<ClassHeapValue>)> = {
+        let snapshots: Vec<(DefinedModule, Option<GcObjectWeak>, Option<ClassHeapValue>)> = {
             let modules = self.modules.read();
             modules
                 .values()
-                .filter(|stored| !stored.loader.as_ref().is_some_and(GcObjectWeak::is_cleared))
+                .filter(|stored| {
+                    !stored
+                        .loader
+                        .as_ref()
+                        .is_some_and(|weak| weak.target_header_raw().is_null())
+                })
                 .map(StoredModule::snapshot_without_upgrade)
                 .collect()
         };
         snapshots
             .into_iter()
-            .map(|(mut defined, slot)| {
+            .filter(|(_, loader, _)| !loader.as_ref().is_some_and(GcObjectWeak::is_cleared))
+            .map(|(mut defined, _, slot)| {
                 defined.module_object = slot.and_then(|s| s.to_value());
                 defined
             })
@@ -516,31 +532,63 @@ impl ModuleSystem {
         // Normalize to dotted format since DefinedModule.packages stores dotted names
         let dot_package = package.replace('/', ".");
 
-        // First check the defined modules from defineModule0 calls
-        let slot = {
+        // First check the defined modules from defineModule0 calls without calling
+        // `GcObjectWeak::is_cleared()` or `to_value()` while holding `self.modules`, preserving
+        // lock ordering with `GarbageCollector::reference_lock`.
+        let mut builtin_slot = None;
+        let mut candidates: Vec<(Option<GcObjectWeak>, ClassHeapValue)> = Vec::new();
+        {
             let modules = self.modules.read();
-            let mut found = None;
             for module in modules.values() {
-                if module.packages.contains(&dot_package)
-                    && !module.loader.as_ref().is_some_and(GcObjectWeak::is_cleared)
+                if !module.packages.contains(&dot_package) {
+                    continue;
+                }
+                if module
+                    .loader
+                    .as_ref()
+                    .is_some_and(|weak| weak.target_header_raw().is_null())
                 {
-                    found.clone_from(&module.module_object);
+                    continue;
+                }
+                let Some(slot) = &module.module_object else {
+                    continue;
+                };
+                if module.loader.is_none() && candidates.is_empty() {
+                    builtin_slot = Some(slot.clone());
                     break;
                 }
+                candidates.push((module.loader.clone(), slot.clone()));
             }
-            if found.is_none()
+            if builtin_slot.is_none()
                 && let Some(module_name) =
                     self.resolved_configuration.find_module_for_package(package)
                 && let Some(module) = modules.get(module_name)
-                && !module.loader.as_ref().is_some_and(GcObjectWeak::is_cleared)
+                && !module
+                    .loader
+                    .as_ref()
+                    .is_some_and(|weak| weak.target_header_raw().is_null())
+                && let Some(slot) = &module.module_object
             {
-                found.clone_from(&module.module_object);
+                if module.loader.is_none() && candidates.is_empty() {
+                    builtin_slot = Some(slot.clone());
+                } else {
+                    candidates.push((module.loader.clone(), slot.clone()));
+                }
             }
-            found
-        };
+        }
 
-        let slot = slot?;
-        slot.to_value()
+        if let Some(slot) = builtin_slot {
+            return slot.to_value();
+        }
+        for (loader, slot) in candidates {
+            if loader.as_ref().is_some_and(GcObjectWeak::is_cleared) {
+                continue;
+            }
+            if let Some(value) = slot.to_value() {
+                return Some(value);
+            }
+        }
+        None
     }
 
     /// Sets the boot class loader's unnamed module.
@@ -727,5 +775,273 @@ mod unloading_tests {
         assert!(ms.get_module("dyn.mod").is_none());
         drop((loader_obj, mod_obj));
         Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    struct ModuleHook {
+        ms: Arc<ModuleSystem>,
+        young_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl ristretto_gc::ClassUnloadingHook for ModuleHook {
+        fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+            self.young_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.ms.visit_young_roots(visit);
+        }
+
+        fn trace_marked_full(
+            &self,
+            _cycle_id: u64,
+            is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+            visit: &mut dyn FnMut(*mut ObjectHeader),
+        ) -> bool {
+            self.ms.trace_full_conditional(is_live, visit)
+        }
+
+        fn on_full_mark_complete(
+            &self,
+            _cycle_id: u64,
+            is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+        ) {
+            self.ms.prune_unloaded(is_live);
+        }
+
+        fn on_full_sweep_complete(&self, _collector: &GarbageCollector) {}
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_module_system_full_gc_hook_does_not_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let gc = GarbageCollector::new();
+            let loader_obj =
+                GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4).expect("loader");
+            let mod_obj =
+                GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4).expect("module");
+            let mod_weak = mod_obj.downgrade();
+
+            let ms = Arc::new(ModuleSystem::empty());
+            let mut packages = AHashSet::default();
+            packages.insert("com.example.dyn".to_string());
+            ms.modules.write().insert(
+                "dyn.mod".to_string(),
+                StoredModule {
+                    name: "dyn.mod".to_string(),
+                    is_open: true,
+                    version: None,
+                    location: None,
+                    packages,
+                    loader: Some(loader_obj.downgrade()),
+                    module_object: Some(ClassHeapValue::from_value(
+                        true,
+                        Value::Object(Some(mod_obj)),
+                    )),
+                },
+            );
+            let hook = Arc::new(ModuleHook {
+                ms: Arc::clone(&ms),
+                young_calls: AtomicUsize::new(0),
+            });
+            gc.register_class_unloading_hook(hook.clone());
+
+            // Drop the direct strong handle to `mod_obj`; `loader_obj` keeps it alive through
+            // `ModuleSystem::trace_full_conditional` during Full GC under `reference_lock`.
+            gc.collect_young();
+            while hook.young_calls.load(Ordering::Acquire) == 0 {
+                if !gc.step() {
+                    std::thread::yield_now();
+                }
+            }
+            gc.collect_full().expect("full gc with live loader");
+            assert!(!mod_weak.is_cleared());
+            assert!(ms.get_module("dyn.mod").is_some());
+            assert!(ms.get_module_for_package("com/example/dyn").is_some());
+
+            // Dropping `loader_obj` allows both objects and the module entry to be reclaimed.
+            drop(loader_obj);
+            gc.collect_full().expect("full gc with dead loader");
+            assert!(mod_weak.is_cleared());
+            assert!(ms.get_module("dyn.mod").is_none());
+            assert!(ms.get_module_for_package("com/example/dyn").is_none());
+
+            gc.stop().expect("stop gc");
+            let _ = tx.send(());
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => handle.join().expect("worker join"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("worker thread panicked");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("deadlocked in ModuleSystem Full GC class-unloading hook");
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    struct LockOrderHook {
+        ms: Arc<ModuleSystem>,
+        calls: std::sync::atomic::AtomicUsize,
+        mode: std::sync::atomic::AtomicUsize,
+        workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl ristretto_gc::ClassUnloadingHook for LockOrderHook {
+        fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+            self.ms.visit_young_roots(visit);
+        }
+
+        fn trace_marked_full(
+            &self,
+            _cycle_id: u64,
+            is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+            visit: &mut dyn FnMut(*mut ObjectHeader),
+        ) -> bool {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::time::Duration;
+
+            // Call 3 runs inside `acquire_ref_lock_with_drained_marks()` while holding
+            // `reference_lock` with `satb_active == 1`.
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 3 {
+                let mode = self.mode.load(Ordering::SeqCst);
+                let reader_started = Arc::new(AtomicBool::new(false));
+                let reader_flag = Arc::clone(&reader_started);
+                let ms_reader = Arc::clone(&self.ms);
+                let reader = std::thread::spawn(move || {
+                    reader_flag.store(true, Ordering::Release);
+                    match mode {
+                        0 => assert!(ms_reader.get_module("dyn.mod").is_some()),
+                        1 => assert!(!ms_reader.all_modules().is_empty()),
+                        _ => assert!(
+                            ms_reader
+                                .get_module_for_package("com/example/dyn")
+                                .is_some()
+                        ),
+                    }
+                });
+                while !reader_started.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+
+                let writer_started = Arc::new(AtomicBool::new(false));
+                let writer_flag = Arc::clone(&writer_started);
+                let ms_writer = Arc::clone(&self.ms);
+                let writer = std::thread::spawn(move || {
+                    writer_flag.store(true, Ordering::Release);
+                    ms_writer.define_module(DefinedModule {
+                        name: format!("other.mod.{mode}"),
+                        is_open: false,
+                        version: None,
+                        location: None,
+                        packages: AHashSet::default(),
+                        module_object: None,
+                    });
+                });
+                while !writer_started.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+
+                let mut workers = self.workers.lock().expect("workers lock");
+                workers.push(reader);
+                workers.push(writer);
+            }
+            self.ms.trace_full_conditional(is_live, visit)
+        }
+
+        fn on_full_sweep_complete(&self, _collector: &GarbageCollector) {}
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_module_system_concurrent_lookup_and_define_during_full_gc_no_lock_inversion() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let gc = GarbageCollector::new();
+            let loader_obj =
+                GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4).expect("loader");
+            let mod_obj =
+                GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4).expect("module");
+
+            let ms = Arc::new(ModuleSystem::empty());
+            let mut packages = AHashSet::default();
+            packages.insert("com.example.dyn".to_string());
+            ms.modules.write().insert(
+                "dyn.mod".to_string(),
+                StoredModule {
+                    name: "dyn.mod".to_string(),
+                    is_open: true,
+                    version: None,
+                    location: None,
+                    packages,
+                    loader: Some(loader_obj.downgrade()),
+                    module_object: Some(ClassHeapValue::from_value(
+                        true,
+                        Value::Object(Some(mod_obj.clone())),
+                    )),
+                },
+            );
+
+            let hook = Arc::new(LockOrderHook {
+                ms: Arc::clone(&ms),
+                calls: AtomicUsize::new(0),
+                mode: AtomicUsize::new(0),
+                workers: Mutex::new(Vec::new()),
+            });
+            gc.register_class_unloading_hook(hook.clone());
+
+            for mode in 0..3 {
+                hook.calls.store(0, Ordering::SeqCst);
+                hook.mode.store(mode, Ordering::SeqCst);
+                gc.collect_full().expect("full gc");
+                let handles: Vec<_> = hook
+                    .workers
+                    .lock()
+                    .expect("workers lock")
+                    .drain(..)
+                    .collect();
+                assert_eq!(
+                    handles.len(),
+                    2,
+                    "mode {mode} did not exercise under-lock pass"
+                );
+                for worker in handles {
+                    worker.join().expect("worker join");
+                }
+                assert!(ms.get_module(&format!("other.mod.{mode}")).is_some());
+            }
+
+            drop((loader_obj, mod_obj));
+            gc.stop().expect("stop gc");
+            let _ = tx.send(());
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => handle.join().expect("worker join"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("worker thread panicked");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "deadlocked via ModuleSystem.modules <-> reference_lock lock-order inversion"
+                );
+            }
+        }
     }
 }

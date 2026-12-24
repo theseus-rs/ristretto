@@ -251,6 +251,10 @@ impl FlatWeak {
 
     /// Returns true if this weak reference still points to `target_header`, without resurrecting
     /// the referent during concurrent marking.
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC callbacks such as
+    /// [`ClassUnloadingHook`](crate::ClassUnloadingHook) (and mutators holding locks acquired by
+    /// those callbacks) must not call this method.
     #[must_use]
     pub fn refers_to(&self, target_header: *mut ObjectHeader) -> bool {
         if target_header.is_null() {
@@ -269,6 +273,10 @@ impl FlatWeak {
 
     /// Returns true if this weak reference has been cleared, without resurrecting the referent
     /// during concurrent marking.
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC callbacks such as
+    /// [`ClassUnloadingHook`](crate::ClassUnloadingHook) must read [`Self::target_header_raw`]
+    /// instead, and mutators must not call this while holding any lock acquired by those callbacks.
     #[must_use]
     pub fn is_cleared(&self) -> bool {
         let gc = self.collector.upgrade();
@@ -311,6 +319,10 @@ impl FlatWeak {
 
     /// Returns true if `self` and `other` refer to the same heap object (or both have been
     /// cleared), without resurrecting either referent during concurrent marking.
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC callbacks such as
+    /// [`ClassUnloadingHook`](crate::ClassUnloadingHook) (and mutators holding locks acquired by
+    /// those callbacks) must not call this method.
     #[must_use]
     pub fn same_target(&self, other: &Self) -> bool {
         let load_raw = |slot: &WeakSlot| -> *mut ObjectHeader {

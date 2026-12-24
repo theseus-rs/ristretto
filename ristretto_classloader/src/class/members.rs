@@ -537,7 +537,15 @@ impl Class {
                     .write()
                     .map_err(|error| PoisonedLock(error.to_string()))?;
                 match object_guard.as_ref() {
-                    Some(existing) if !existing.is_cleared() => Some(existing.clone()),
+                    Some(existing)
+                        if !matches!(
+                            existing,
+                            ClassHeapValue::Unrooted { weak, .. }
+                                if weak.target_header_raw().is_null()
+                        ) =>
+                    {
+                        Some(existing.clone())
+                    }
                     _ => {
                         *object_guard = candidate.take();
                         self.mirror_header.store(new_header, Ordering::Release);

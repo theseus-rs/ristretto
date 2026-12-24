@@ -28,12 +28,19 @@ impl GcObjectWeak {
     }
 
     /// Returns true if this weak handle still refers to `target`.
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC tracing hooks and
+    /// callers holding locks acquired by GC class-unloading hooks must not call this method.
     #[must_use]
     pub fn refers_to(&self, target: &GcObject) -> bool {
         self.inner.refers_to(target.header)
     }
 
     /// Returns true if this weak handle has been cleared (explicitly or by GC).
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC tracing hooks must
+    /// read [`Self::target_header_raw`] instead, and mutators must not call this while holding any
+    /// lock acquired by GC class-unloading hooks.
     #[must_use]
     pub fn is_cleared(&self) -> bool {
         self.inner.is_cleared()
@@ -41,6 +48,9 @@ impl GcObjectWeak {
 
     /// Returns true if `self` and `other` refer to the same heap object (or both have been
     /// cleared), without resurrecting either referent.
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC tracing hooks and
+    /// callers holding locks acquired by GC class-unloading hooks must not call this method.
     #[must_use]
     pub fn same_target(&self, other: &Self) -> bool {
         self.inner.same_target(&other.inner)
@@ -149,6 +159,9 @@ impl ClassHeapValue {
     }
 
     /// Returns the raw [`ObjectHeader`] pointer if this entry holds a non-null, uncleared object.
+    ///
+    /// GC class-unloading hooks call this while the collector may already hold `reference_lock`, so
+    /// the cleared check stays lock-free.
     #[inline]
     #[must_use]
     pub fn raw_header(&self) -> *mut ObjectHeader {
@@ -156,7 +169,7 @@ impl ClassHeapValue {
             Self::Strong(Value::Object(Some(obj))) => obj.header_ptr(),
             Self::Strong(_) => std::ptr::null_mut(),
             Self::Unrooted { header, weak } => {
-                if weak.is_cleared() {
+                if weak.target_header_raw().is_null() {
                     std::ptr::null_mut()
                 } else {
                     header.0
@@ -167,13 +180,16 @@ impl ClassHeapValue {
 
     /// Returns the raw [`ObjectHeader`] pointer if this entry holds an unrooted, uncleared object,
     /// or null for strong/cleared entries.
+    ///
+    /// GC class-unloading hooks call this while the collector may already hold `reference_lock`, so
+    /// the cleared check stays lock-free.
     #[inline]
     #[must_use]
     pub fn unrooted_header_raw(&self) -> *mut ObjectHeader {
         match self {
             Self::Strong(_) => std::ptr::null_mut(),
             Self::Unrooted { header, weak } => {
-                if weak.is_cleared() {
+                if weak.target_header_raw().is_null() {
                     std::ptr::null_mut()
                 } else {
                     header.0
@@ -183,6 +199,9 @@ impl ClassHeapValue {
     }
 
     /// Returns `true` if this entry holds an unrooted reference that has been cleared by GC.
+    ///
+    /// Takes `reference_processing_lock()` while SATB marking is active, so GC tracing hooks and
+    /// callers holding locks acquired by GC class-unloading hooks must not call this method.
     #[inline]
     #[must_use]
     pub fn is_cleared(&self) -> bool {
@@ -535,6 +554,117 @@ impl Drop for FlatRefArrayWriteGuard<'_> {
             };
             if changed {
                 let _ = self.array.set(idx, cur.clone());
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod unloading_hook_tests {
+    use super::*;
+    use ristretto_classfile::BaseType;
+    use ristretto_gc::ClassUnloadingHook;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct ClassHeapValueHook {
+        owner: GcObjectWeak,
+        value: ClassHeapValue,
+        young_calls: AtomicUsize,
+        full_calls: AtomicUsize,
+    }
+
+    impl ClassUnloadingHook for ClassHeapValueHook {
+        fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+            self.young_calls.fetch_add(1, Ordering::Release);
+            let h1 = self.value.raw_header();
+            let h2 = self.value.unrooted_header_raw();
+            assert_eq!(h1, h2);
+            if !h1.is_null() {
+                visit(h1);
+            }
+        }
+
+        fn trace_marked_full(
+            &self,
+            _cycle_id: u64,
+            is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+            visit: &mut dyn FnMut(*mut ObjectHeader),
+        ) -> bool {
+            self.full_calls.fetch_add(1, Ordering::Release);
+            let owner_hdr = self.owner.target_header_raw();
+            let h1 = self.value.raw_header();
+            let h2 = self.value.unrooted_header_raw();
+            assert_eq!(h1, h2);
+            if !owner_hdr.is_null() && is_live(owner_hdr) && !h1.is_null() && !is_live(h1) {
+                visit(h1);
+                true
+            } else {
+                false
+            }
+        }
+
+        fn on_full_sweep_complete(&self, _collector: &GarbageCollector) {}
+    }
+
+    #[test]
+    fn test_class_heap_value_raw_header_in_class_unloading_hook_does_not_deadlock() {
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let gc = GarbageCollector::new();
+            let owner =
+                GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 8).expect("alloc owner");
+            let obj =
+                GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 8).expect("alloc target");
+            let expected_hdr = obj.header_ptr();
+            let value = ClassHeapValue::unrooted(Value::Object(Some(obj)));
+            assert_eq!(value.raw_header(), expected_hdr);
+            assert_eq!(value.unrooted_header_raw(), expected_hdr);
+
+            let hook = Arc::new(ClassHeapValueHook {
+                owner: owner.downgrade(),
+                value: value.clone(),
+                young_calls: AtomicUsize::new(0),
+                full_calls: AtomicUsize::new(0),
+            });
+            gc.register_class_unloading_hook(hook.clone());
+
+            gc.collect_young();
+            while hook.young_calls.load(Ordering::Acquire) == 0 {
+                if !gc.step() {
+                    std::thread::yield_now();
+                }
+            }
+            // `owner` keeps `value` alive conditionally via `trace_marked_full` under `reference_lock`.
+            gc.collect_full().expect("full gc with live owner");
+            assert!(hook.young_calls.load(Ordering::Acquire) >= 1);
+            assert!(hook.full_calls.load(Ordering::Acquire) >= 3);
+            assert_eq!(value.raw_header(), expected_hdr);
+            assert_eq!(value.unrooted_header_raw(), expected_hdr);
+
+            // Drop `owner`; next Full GC must clear `value`'s weak witness without deadlocking.
+            drop(owner);
+            gc.collect_full().expect("full gc after dropping owner");
+            // Second cycle ensures the hook also observes cleared entries cleanly under `reference_lock`.
+            gc.collect_full().expect("full gc with cleared weak");
+            assert!(value.raw_header().is_null());
+            assert!(value.unrooted_header_raw().is_null());
+            assert!(value.is_cleared());
+
+            gc.stop().expect("stop gc");
+            let _ = tx.send(());
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => handle.join().expect("worker join"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("worker thread panicked");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "deadlocked calling ClassHeapValue::raw_header/unrooted_header_raw inside ClassUnloadingHook"
+                );
             }
         }
     }

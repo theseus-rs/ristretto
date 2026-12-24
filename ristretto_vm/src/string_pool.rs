@@ -57,7 +57,9 @@ impl StringPool {
                 let mut strings = self.strings.write();
                 let lookup_key = pending.as_ref().map(|(k, _)| k);
                 match lookup_key.and_then(|k| strings.get(k)) {
-                    Some(existing) if !existing.is_cleared() => Some(existing.clone()),
+                    Some(existing) if !existing.target_header_raw().is_null() => {
+                        Some(existing.clone())
+                    }
                     _ => {
                         if let Some((k, w)) = pending.take() {
                             strings.insert(k, w);
@@ -111,7 +113,7 @@ impl StringPool {
     /// Removes all entries whose weak `java.lang.String` reference has been cleared by GC.
     pub fn prune_cleared(&self) {
         let mut strings = self.strings.write();
-        strings.retain(|_, weak| !weak.is_cleared());
+        strings.retain(|_, weak| !weak.target_header_raw().is_null());
     }
 
     /// Returns the current number of entries stored in the pool (for tests and diagnostics).
@@ -228,5 +230,74 @@ mod tests {
         assert_same_string(&first, &winner1);
         assert_same_string(&first, &winner2);
         Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_string_pool_prune_cleared_stays_lock_free_under_reference_lock() {
+        use ristretto_classfile::BaseType;
+        use ristretto_classloader::GcObject;
+        use ristretto_gc::{ClassUnloadingHook, GarbageCollector, ObjectHeader};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        struct PoolPruneHook(Arc<StringPool>);
+
+        impl ClassUnloadingHook for PoolPruneHook {
+            fn trace_all_for_young(&self, _visit: &mut dyn FnMut(*mut ObjectHeader)) {}
+
+            fn trace_marked_full(
+                &self,
+                _cycle_id: u64,
+                _is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+                _visit: &mut dyn FnMut(*mut ObjectHeader),
+            ) -> bool {
+                // Exercises `prune_cleared()` while `acquire_ref_lock_with_drained_marks()`
+                // holds `reference_lock` with `satb_active == 1`.
+                self.0.prune_cleared();
+                false
+            }
+
+            fn on_full_sweep_complete(&self, _collector: &GarbageCollector) {}
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let gc = GarbageCollector::new();
+            let pool = Arc::new(StringPool::new());
+            let kept =
+                GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4).expect("kept alloc");
+            let ephemeral = GcObject::try_new_primitive_array(&gc, &BaseType::Byte, 4)
+                .expect("ephemeral alloc");
+
+            let _ = pool
+                .insert_or_get_live(JavaString::from("kept"), Value::Object(Some(kept.clone())));
+            let _ = pool.insert_or_get_live(
+                JavaString::from("ephemeral"),
+                Value::Object(Some(ephemeral)),
+            );
+            assert_eq!(pool.len(), 2);
+
+            gc.register_class_unloading_hook(Arc::new(PoolPruneHook(Arc::clone(&pool))));
+            gc.collect_full().expect("first full gc");
+            gc.collect_full().expect("second full gc");
+            assert_eq!(pool.len(), 1);
+
+            drop(kept);
+            gc.stop().expect("stop gc");
+            let _ = tx.send(());
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => handle.join().expect("worker join"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("worker thread panicked");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!(
+                    "deadlocked calling StringPool::prune_cleared() while reference_lock was held"
+                );
+            }
+        }
     }
 }
