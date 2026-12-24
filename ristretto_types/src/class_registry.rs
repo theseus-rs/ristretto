@@ -610,7 +610,7 @@ impl ClassRegistry {
     /// Traces all unrooted class/loader/package/initiated references conservatively during a
     /// Young GC so young objects referenced from live unloadable metadata survive minor cycles.
     ///
-    /// Runs inside the GC class-unloading hook and reads weak targets lock-free;
+    /// Runs inside the GC class-unloading hook and reads weak targets lock-free.
     pub fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
         if self.unloadable_tracking_count.load(Ordering::Acquire) == 0 {
             return;
@@ -1393,5 +1393,135 @@ mod tests {
         let _ = (orphan_mirror, hidden_mirror, hidden_arr_mirror);
         gc.stop()?;
         Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    struct RegistryHook {
+        registry: Arc<ClassRegistry>,
+        young_calls: AtomicUsize,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl ristretto_gc::ClassUnloadingHook for RegistryHook {
+        fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
+            self.young_calls.fetch_add(1, Ordering::Release);
+            self.registry.trace_all_for_young(visit);
+        }
+
+        fn trace_marked_full(
+            &self,
+            cycle_id: u64,
+            is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+            visit: &mut dyn FnMut(*mut ObjectHeader),
+        ) -> bool {
+            self.registry.trace_marked_full(
+                cycle_id,
+                is_live,
+                &mut |hdr| {
+                    if is_live(hdr) {
+                        false
+                    } else {
+                        visit(hdr);
+                        true
+                    }
+                },
+                &mut |_, _| {},
+            )
+        }
+
+        fn on_full_mark_complete(
+            &self,
+            cycle_id: u64,
+            is_live: &dyn Fn(*mut ObjectHeader) -> bool,
+        ) {
+            self.registry.on_full_mark_complete(cycle_id, is_live);
+        }
+
+        fn on_full_sweep_complete(&self, _collector: &GarbageCollector) {}
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_class_registry_gc_hooks_stay_lock_free_under_real_cycles() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let gc = GarbageCollector::new();
+            let registry = Arc::new(ClassRegistry::default());
+            let hook = Arc::new(RegistryHook {
+                registry: Arc::clone(&registry),
+                young_calls: AtomicUsize::new(0),
+            });
+            gc.register_class_unloading_hook(hook.clone());
+
+            let base_class =
+                Class::from(None, make_class_file("java/lang/Object").expect("cf")).expect("cls");
+            let custom_loader = ClassLoader::new_custom("custom", ClassPath::new(Vec::new()));
+            let loader_val = alloc_obj(&gc, &base_class).expect("loader");
+            let Value::Object(Some(loader_ref)) = &loader_val else {
+                panic!("expected loader object");
+            };
+            let loader_weak = loader_ref.downgrade();
+            registry.insert_custom_loader(
+                loader_ref.identity(),
+                custom_loader.clone(),
+                loader_ref.heap_ref(),
+                loader_weak.clone(),
+            );
+
+            let defined_class = Class::from(
+                Some(Arc::downgrade(&custom_loader)),
+                make_class_file("custom/HookTest").expect("cf"),
+            )
+            .expect("defined");
+            registry.register_unloadable_class(defined_class.clone());
+            let defined_mirror = alloc_obj(&gc, &base_class).expect("mirror");
+            let Value::Object(Some(mirror_ref)) = &defined_mirror else {
+                panic!("expected mirror object");
+            };
+            let mirror_weak = mirror_ref.downgrade();
+            registry.register_mirror(&defined_mirror, defined_class.clone());
+            registry.register_initiated_class(&gc, &loader_val, "custom/HookTest", &defined_mirror);
+
+            // Drive a real Young GC cycle so `trace_all_for_young` runs under `satb_active == 2`,
+            // then run Full GC with live roots.
+            gc.collect_young();
+            while hook.young_calls.load(Ordering::Acquire) == 0 {
+                if !gc.step() {
+                    std::thread::yield_now();
+                }
+            }
+            gc.collect_full().expect("live full gc");
+            assert!(!loader_weak.is_cleared());
+            assert!(!mirror_weak.is_cleared());
+
+            // Drop all strong roots and confirm clean Full GC unloading without deadlocking.
+            drop(defined_mirror);
+            drop(loader_val);
+            drop(defined_class);
+            drop(custom_loader);
+            gc.collect_full().expect("unloading full gc");
+            assert!(loader_weak.is_cleared());
+            assert!(mirror_weak.is_cleared());
+            let pending = registry.take_and_prune_pending_unload();
+            assert_eq!(pending.dead_loaders.len(), 1);
+            assert_eq!(pending.dead_classes.len(), 1);
+            assert_eq!(pending.dead_initiated_loaders.len(), 1);
+
+            gc.stop().expect("stop gc");
+            let _ = tx.send(());
+        });
+
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => handle.join().expect("worker join"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("worker thread panicked");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("deadlocked executing ClassRegistry GC class-unloading hooks");
+            }
+        }
     }
 }
