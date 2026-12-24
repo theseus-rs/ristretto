@@ -32,8 +32,7 @@ public final class Test {
         return screen.width * 10000 + screen.height;
     }
 
-    public static int openAwtCanvasAndPaint() throws Exception {
-        final CountDownLatch painted = new CountDownLatch(1);
+    private static void showAwtCanvas(final CountDownLatch painted) {
         final Frame frame = new Frame("Ristretto AWT Test");
         frame.setLayout(new BorderLayout());
         Canvas canvas = new Canvas() {
@@ -59,8 +58,18 @@ public final class Test {
         frame.setLocation(40, 40);
         frame.setVisible(true);
         canvas.repaint();
+    }
 
-        boolean ok = painted.await(20, TimeUnit.SECONDS);
+    public static int openAwtCanvasAndPaint() throws Exception {
+        final CountDownLatch painted = new CountDownLatch(1);
+        EventQueue.invokeAndWait(new Runnable() {
+            @Override
+            public void run() {
+                showAwtCanvas(painted);
+            }
+        });
+        // Wait off the event thread and allow for first-use font loading on busy runners.
+        boolean ok = painted.await(60, TimeUnit.SECONDS);
         Toolkit.getDefaultToolkit().sync();
         Thread.sleep(50);
         if (!ok) {

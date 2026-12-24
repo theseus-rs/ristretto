@@ -596,7 +596,7 @@ public class SyntheticShapes {
         .filter(|m| {
             cf.constant_pool
                 .try_get_utf8(m.name_index)
-                .is_ok_and(|n| n.to_rust_string().starts_with("lambda$arr$"))
+                .is_ok_and(|n| n.to_rust_string().starts_with("lambda$useArrayCtors$"))
         })
         .count();
     assert_eq!(

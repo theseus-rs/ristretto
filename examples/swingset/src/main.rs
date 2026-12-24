@@ -244,9 +244,10 @@ mod tests {
         vm: &VM,
         backend: &VirtualDisplayBackend,
     ) -> Result<(Value, usize)> {
-        let mut instance = Value::Object(None);
-        for _ in 0..600 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        // On QEMU the event thread can still be building the frame after
+        // 30 seconds. Allow startup and painting to share one deadline.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let instance = loop {
             let inst = vm
                 .try_invoke(
                     "org/ristretto/swingset/RistrettoSwingSet",
@@ -254,24 +255,23 @@ mod tests {
                     &[] as &[Value],
                 )
                 .await?;
-            if !inst.is_null() {
-                instance = inst;
-                break;
+            if !inst.is_null() || tokio::time::Instant::now() >= deadline {
+                break inst;
             }
-        }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
 
-        let mut painted = 0usize;
-        for _ in 0..600 {
-            painted = backend
+        let painted = loop {
+            let painted: usize = backend
                 .window_list()
                 .iter()
                 .map(|&wid| backend.window_painted_pixel_count(wid))
                 .sum();
-            if painted > 2000 {
-                break;
+            if painted > 2000 || tokio::time::Instant::now() >= deadline {
+                break painted;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        };
         Ok((instance, painted))
     }
 

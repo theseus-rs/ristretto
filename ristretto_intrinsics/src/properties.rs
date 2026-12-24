@@ -619,8 +619,10 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     #[cfg(target_family = "wasm")]
     properties.insert("user.home", Cow::Borrowed("/tmp"));
     properties.insert("user.language", Cow::Owned(language_owned));
+    // Containers may run with a UID that has no passwd entry. Like OpenJDK,
+    // report an unknown user rather than failing system property initialization.
     #[cfg(not(target_family = "wasm"))]
-    let username = whoami::username().map_err(|error| InternalError(error.to_string()))?;
+    let username = whoami::username().unwrap_or_else(|_| "?".to_owned());
     #[cfg(target_family = "wasm")]
     let username = String::new();
     properties.insert("user.name", username.into());

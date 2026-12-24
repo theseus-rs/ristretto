@@ -279,6 +279,14 @@ pub fn run_verified(
     run_verified_with_args(jdk_home, classes, main_class, &[])
 }
 
+/// Build a host `java` command with `-XX:-UsePerfData` so concurrent test processes do not
+/// contend on `/tmp/hsperfdata_*` and emit `HotSpot` `[warning][perf,memops]` lines to stdout.
+pub fn java_command(jdk_home: &Path) -> Command {
+    let mut cmd = Command::new(ristretto_test_util::jdk::tool_path(jdk_home, "java"));
+    cmd.arg("-XX:-UsePerfData");
+    cmd
+}
+
 pub fn run_verified_with_args(
     jdk_home: &Path,
     classes: &BTreeMap<String, Vec<u8>>,
@@ -294,8 +302,7 @@ pub fn run_verified_with_args(
         }
         std::fs::write(&dst, bytes).expect("write class");
     }
-    let java_bin = ristretto_test_util::jdk::tool_path(jdk_home, "java");
-    let out = Command::new(&java_bin)
+    let out = java_command(jdk_home)
         .arg("-Xverify:all")
         .args(args)
         .arg("-cp")
@@ -420,8 +427,7 @@ pub fn run_differential(
     let (ristretto_stdout, openjdk_stdout) = if main_class.is_empty() {
         (String::new(), String::new())
     } else {
-        let jvm_exe = ristretto_test_util::jdk::tool_path(jdk_home, "java");
-        let ristretto_out = Command::new(&jvm_exe)
+        let ristretto_out = java_command(jdk_home)
             .arg("-Xverify:all")
             .arg("-cp")
             .arg(tmp_ristretto.path())
@@ -435,7 +441,7 @@ pub fn run_differential(
             String::from_utf8_lossy(&ristretto_out.stderr),
         );
 
-        let openjdk_out = Command::new(&jvm_exe)
+        let openjdk_out = java_command(jdk_home)
             .arg("-Xverify:all")
             .arg("-cp")
             .arg(tmp_jdk.path())
@@ -659,7 +665,7 @@ pub fn run_javac_oracle_batch(jdk_home: &Path, cases: &[JavacOracleCase]) {
     drop(stream);
 
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compiler/JavacOracle.java");
-    let out = Command::new(ristretto_test_util::jdk::tool_path(jdk_home, "java"))
+    let out = java_command(jdk_home)
         .arg("-Xmx512m")
         .arg(&helper)
         .arg(&batch)
@@ -699,7 +705,7 @@ pub fn verify_classes_hotspot_batch(
     drop(stream);
 
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compiler/Verify.java");
-    let mut cmd = Command::new(ristretto_test_util::jdk::tool_path(jdk_home, "java"));
+    let mut cmd = java_command(jdk_home);
     cmd.args(["-Xverify:all", "-Xmx512m"]);
     if let Some(cp) = extra_cp {
         cmd.arg("-cp").arg(cp);
@@ -741,7 +747,7 @@ pub fn verify_module_classes_hotspot(
     std::fs::write(&list_file, &names).expect("write class list");
 
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compiler/VerifyModule.java");
-    let out = Command::new(ristretto_test_util::jdk::tool_path(jdk_home, "java"))
+    let out = java_command(jdk_home)
         .arg("-Xverify:all")
         .arg("-Xmx512m")
         .arg(format!(

@@ -14,6 +14,13 @@ leak-timeout = "10s"
 # Serialize full cross-OS JDK intrinsic inventory scans so concurrent processes do not
 # download multiple JDK archives simultaneously and trigger GitHub secondary rate limits.
 jdk-registry = { max-threads = 1 }
+# Concurrent GUI VMs can starve the AWT event thread on Intel macOS runners.
+macos-gui = { max-threads = 1 }
+
+[[profile.ci.overrides]]
+platform = 'cfg(all(target_os = "macos", target_arch = "x86_64"))'
+filter = 'package(ristretto_vm) & test(/^gui::headful_gui_java_/)'
+test-group = "macos-gui"
 
 [[profile.default.overrides]]
 filter = 'package(ristretto_vm) & test(/^intrinsic_methods::registry::tests::test_runtime_v/)'

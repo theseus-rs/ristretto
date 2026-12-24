@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[cfg(not(target_family = "wasm"))]
-static FILE_TRANSACTION_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILE_TRANSACTION_NONCE: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 /// Starts transactional writes for resolved artifacts.
 pub trait ArtifactDestination: fmt::Debug + Send + Sync {

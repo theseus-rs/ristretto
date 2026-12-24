@@ -241,6 +241,8 @@ pub struct CompilerOptions {
     pub module_path: Vec<PathBuf>,
     /// Module source path entries (`--module-source-path`).
     pub module_source_path: Vec<PathBuf>,
+    /// Version recorded in the generated module descriptor (`--module-version`).
+    pub module_version: Option<String>,
     /// Patched modules (`--patch-module <module>=<paths>`).
     pub patch_modules: BTreeMap<String, Vec<PathBuf>>,
     /// Extra exports (`--add-exports`).
@@ -326,6 +328,7 @@ impl Default for CompilerOptions {
             prefer_source: false,
             module_path: Vec::new(),
             module_source_path: Vec::new(),
+            module_version: None,
             patch_modules: BTreeMap::new(),
             add_exports: Vec::new(),
             add_modules: Vec::new(),
@@ -394,6 +397,7 @@ impl CompilerOptions {
             && let Some((_, flag)) = [
                 (!self.module_path.is_empty(), "--module-path"),
                 (!self.module_source_path.is_empty(), "--module-source-path"),
+                (self.module_version.is_some(), "--module-version"),
                 (!self.patch_modules.is_empty(), "--patch-module"),
                 (!self.add_exports.is_empty(), "--add-exports"),
                 (!self.add_modules.is_empty(), "--add-modules"),
@@ -572,6 +576,7 @@ impl CompilerOptions {
                     | "--system"
                     | "--boot-class-path"
                     | "--processor-module-path"
+                    | "--module-version"
                     | "--module-source-path"
                     | "--processor-path"),
                     value,
@@ -623,6 +628,24 @@ impl CompilerOptions {
                     } else {
                         opts.module_source_path.extend(split_path_list(&val));
                     }
+                }
+                "--module-version" => {
+                    let version = next_val(&mut i, arg)?;
+                    // ModuleDescriptor.Version requires a number first and
+                    // nonempty components after the pre-release/build separators.
+                    if !version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        || version.split_once(['-', '+']).is_some_and(|(_, rest)| {
+                            rest.is_empty()
+                                || rest
+                                    .split_once('+')
+                                    .is_some_and(|(_, build)| build.is_empty())
+                        })
+                    {
+                        return Err(Error::InvalidOption(format!(
+                            "bad value for --module-version option: '{version}'"
+                        )));
+                    }
+                    opts.module_version = Some(version);
                 }
                 "--patch-module" => {
                     let val = next_val(&mut i, "--patch-module")?;
@@ -1141,9 +1164,11 @@ pub(crate) fn legacy_jdk_archives(home: &Path, include_extensions: bool) -> Vec<
     let mut jars: Vec<_> = [
         "jre/lib/rt.jar",
         "jre/lib/jce.jar",
+        "jre/lib/jfr.jar",
         "jre/lib/jsse.jar",
         "jre/lib/charsets.jar",
         "lib/rt.jar",
+        "lib/jfr.jar",
     ]
     .into_iter()
     .map(|rel| home.join(rel))

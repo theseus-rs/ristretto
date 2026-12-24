@@ -86,12 +86,15 @@ def tools_for_target(target: str) -> list[ToolSpec]:
     return list(TOOLS)
 
 
-def features_for_tool(tool: ToolSpec, *, audio_gui: bool, tls: str) -> list[str]:
+def features_for_tool(tool: ToolSpec, *, target: str, audio_gui: bool, tls: str) -> list[str]:
     features: list[str] = []
     if tool.has_cli:
         features.append("cli")
     if tool.has_audio_gui and audio_gui:
-        features.extend(["audio", "gui"])
+        features.append("audio")
+        # Android command-line bundles have no Activity for the desktop windowing backend.
+        if "-android" not in target:
+            features.append("gui")
     features.extend(tool.extra_features)
     if tool.has_tls:
         if tls == "aws-lc-rs":
@@ -104,7 +107,7 @@ def features_for_tool(tool: ToolSpec, *, audio_gui: bool, tls: str) -> list[str]
 
 
 def uses_default_features(*, target: str, audio_gui: bool, tls: str) -> bool:
-    return (not is_wasm_target(target)) and audio_gui and tls == "aws-lc-rs"
+    return not is_wasm_target(target) and "-android" not in target and audio_gui and tls == "aws-lc-rs"
 
 
 def build_command(
@@ -130,7 +133,7 @@ def build_command(
         cmd.append("--no-default-features")
         qualified: list[str] = []
         for tool in selected_tools:
-            for feature in features_for_tool(tool, audio_gui=audio_gui, tls=tls):
+            for feature in features_for_tool(tool, target=target, audio_gui=audio_gui, tls=tls):
                 qualified.append(f"{tool.package}/{feature}")
         if qualified:
             cmd.extend(["--features", ",".join(qualified)])
@@ -143,7 +146,7 @@ def java_verify_args(*, target: str, audio_gui: bool, tls: str) -> list[str]:
     if uses_default_features(target=target, audio_gui=audio_gui, tls=tls):
         return args
     java_spec = next(tool for tool in TOOLS if tool.package == "ristretto_java")
-    feats = features_for_tool(java_spec, audio_gui=audio_gui, tls=tls)
+    feats = features_for_tool(java_spec, target=target, audio_gui=audio_gui, tls=tls)
     args.append("--no-default-features")
     if feats:
         args.extend(["--features", ",".join(feats)])

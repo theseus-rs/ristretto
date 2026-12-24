@@ -245,7 +245,7 @@ impl Transport for HttpTransport {
                 }
                 None => {}
             }
-            let response = request_builder.send().await?;
+            let response = send_with_transient_retries(request_builder).await?;
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(None);
             }
@@ -265,6 +265,53 @@ impl Transport for HttpTransport {
                 from_cache: false,
             }))
         })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+const MAX_TRANSIENT_HTTP_RETRIES: u32 = 5;
+
+#[cfg(not(target_family = "wasm"))]
+const MAX_RETRY_AFTER_SECS: u64 = 30;
+
+#[cfg(not(target_family = "wasm"))]
+fn transient_retry_delay(
+    headers: &reqwest::header::HeaderMap,
+    attempt: u32,
+) -> std::time::Duration {
+    if let Some(secs) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return std::time::Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    let millis = 500u64.saturating_mul(1u64 << attempt.min(4));
+    std::time::Duration::from_millis(millis)
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn send_with_transient_retries(
+    request_builder: reqwest::RequestBuilder,
+) -> std::result::Result<reqwest::Response, reqwest::Error> {
+    let mut attempt = 0u32;
+    loop {
+        let Some(cloned) = request_builder.try_clone() else {
+            return request_builder.send().await;
+        };
+        let response = cloned.send().await?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE
+        ) && attempt < MAX_TRANSIENT_HTTP_RETRIES
+        {
+            let delay = transient_retry_delay(response.headers(), attempt);
+            drop(response);
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+            continue;
+        }
+        return Ok(response);
     }
 }
 
@@ -314,13 +361,15 @@ fn client_builder(tls: &TlsConfiguration) -> Result<reqwest::ClientBuilder> {
             })
             .collect::<Result<Vec<_>>>()?;
         let builder = {
+            let base = reqwest::Client::builder()
+                .user_agent(concat!("ristretto-resolver/", env!("CARGO_PKG_VERSION")));
             #[cfg(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring"))]
             {
-                reqwest::Client::builder().tls_backend_rustls()
+                base.tls_backend_rustls()
             }
             #[cfg(not(any(feature = "tls-rustls-aws-lc-rs", feature = "tls-rustls-ring")))]
             {
-                reqwest::Client::builder()
+                base
             }
         };
         Ok(if tls.default_roots {
@@ -340,7 +389,8 @@ fn client_builder(tls: &TlsConfiguration) -> Result<reqwest::ClientBuilder> {
                 "TLS trust configuration requires a resolver TLS feature".to_string(),
             ));
         }
-        Ok(reqwest::Client::builder())
+        Ok(reqwest::Client::builder()
+            .user_agent(concat!("ristretto-resolver/", env!("CARGO_PKG_VERSION"))))
     }
 }
 
@@ -983,6 +1033,77 @@ mod tests {
             kind: ResourceKind::Artifact,
         };
         assert!(FileTransport.get(&request).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn retries_transient_http_rate_limit_and_service_unavailable() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind retry HTTP fixture");
+        let address = listener.local_addr().expect("retry HTTP fixture address");
+        let responses: [&'static [u8]; 3] = [
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        ];
+        let server = tokio::spawn(async move {
+            let mut seen_requests = Vec::new();
+            for response in responses {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = vec![0; 16 * 1024];
+                let count = stream.read(&mut request).await?;
+                request.truncate(count);
+                seen_requests.push(request);
+                stream.write_all(response).await?;
+            }
+            Ok::<Vec<Vec<u8>>, std::io::Error>(seen_requests)
+        });
+
+        let url = format!("http://{address}/artifact.pom");
+        let repository = RemoteRepository::new("retry-test", format!("http://{address}/"))
+            .expect("retry repository");
+        let request = TransportRequest {
+            repository,
+            url,
+            kind: ResourceKind::Pom,
+        };
+        let mut response = HttpTransport::default()
+            .get(&request)
+            .await
+            .expect("retried HTTP request")
+            .expect("retried HTTP response");
+        let body = response
+            .body
+            .next()
+            .await
+            .expect("body chunk")
+            .expect("body bytes");
+        assert_eq!(body.as_ref(), b"ok");
+        let seen = server.await.expect("server task").expect("server requests");
+        assert_eq!(seen.len(), 3);
+        assert!(
+            String::from_utf8_lossy(seen.first().expect("first request"))
+                .to_ascii_lowercase()
+                .contains("user-agent: ristretto-resolver/")
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            super::transient_retry_delay(&headers, 0),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            super::transient_retry_delay(&headers, 2),
+            std::time::Duration::from_secs(2)
+        );
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_static("999"),
+        );
+        assert_eq!(
+            super::transient_retry_delay(&headers, 0),
+            std::time::Duration::from_secs(super::MAX_RETRY_AFTER_SECS)
+        );
     }
 }
 

@@ -1949,6 +1949,9 @@ pub(super) fn check_overrides_and_abstracts(
             // descriptor can return a wider type, e.g. Object for B<String>.get().
             if ret_ok
                 && !m.is_abstract()
+                // A superclass which already implements this interface supplies
+                // its own erased bridge, e.g. Enum.compareTo(Object).
+                && !is_erased_subtype(table, m.owner, sup.owner)
                 && m.descriptor != sup.descriptor
                 && !cls
                     .methods

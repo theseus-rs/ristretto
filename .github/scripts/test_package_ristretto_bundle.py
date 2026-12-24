@@ -82,6 +82,16 @@ class PackageBundleTests(unittest.TestCase):
         self.assertIn("ristretto_lsp/cli", features)
         self.assertIn("ristretto_lsp/tls-rustls-ring", features)
 
+    def test_android_bundles_keep_audio_without_desktop_gui(self) -> None:
+        for target in ("arm-linux-androideabi", "aarch64-linux-android"):
+            cmd = pkg.build_command(build_tool="cross", target=target, audio_gui=True, tls="ring")
+            features = set(cmd[cmd.index("--features") + 1].split(","))
+            for package in ("ristretto_appletviewer", "ristretto_java", "ristretto_javaws"):
+                self.assertIn(f"{package}/audio", features)
+                self.assertNotIn(f"{package}/gui", features)
+            args = pkg.java_verify_args(target=target, audio_gui=True, tls="ring")
+            self.assertEqual(args[-1], "audio,tls-rustls-ring")
+
     def test_cross_audio_target_keeps_audio_gui_with_ring(self) -> None:
         cmd = pkg.build_command(
             build_tool="cross",

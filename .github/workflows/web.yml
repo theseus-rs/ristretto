@@ -195,7 +195,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/oranda/releases/download/v0.6.1/oranda-installer.sh | sh
-          oranda build
+          for attempt in 1 2 3; do
+            if oranda build; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
           cp -R web/dist/. public/
           touch public/.nojekyll
 

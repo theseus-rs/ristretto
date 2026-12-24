@@ -25,6 +25,16 @@ fn corpus_compile_and_verify_jdk25_java_xml() {
         .expect("java.xml corpus thread panicked");
 }
 
+fn is_module_source(path: &str) -> bool {
+    // Javadoc examples in src.zip are not compilation units of the module.
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("java"))
+        && !path
+            .split('/')
+            .any(|part| matches!(part, "snippet-files" | "doc-files"))
+}
+
 fn run_java_xml_corpus() {
     let Some(jdk_home) =
         ristretto_test_util::jdk::require_openjdk_25_home(&["javac", "java"], &["lib/src.zip"])
@@ -44,9 +54,7 @@ fn run_java_xml_corpus() {
         let mut entry = archive.by_index(i).expect("zip entry");
         let name = entry.name().expect("zip entry name").into_owned();
         if let Some(rel) = name.strip_prefix("java.xml/")
-            && Path::new(rel)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("java"))
+            && is_module_source(rel)
         {
             let mut text = String::new();
             entry.read_to_string(&mut text).expect("read java source");
@@ -308,9 +316,7 @@ fn run_jdk25_all_modules_corpus() {
         let mut entry = archive.by_index(i).expect("zip entry");
         let name = entry.name().expect("zip entry name").into_owned();
         if let Some((module, rel)) = name.split_once('/')
-            && Path::new(rel)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("java"))
+            && is_module_source(rel)
         {
             let mut text = String::new();
             entry.read_to_string(&mut text).expect("read java source");

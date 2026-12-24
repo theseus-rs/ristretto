@@ -267,14 +267,19 @@ impl InferenceContext {
                 self.constrain_return(h, l, a);
             }
             (
-                TypeArg::Wildcard {
-                    upper: Some(au), ..
-                },
+                TypeArg::Wildcard { upper, .. },
                 TypeArg::Wildcard {
                     upper: Some(pu), ..
                 },
             ) => {
-                self.constrain_subtype(h, au, pu);
+                // The upper bound of an unbounded capture also constrains
+                // ? extends T, even if other arguments suggest a narrower T.
+                let bound = upper
+                    .as_deref()
+                    .or(declared_bound)
+                    .cloned()
+                    .unwrap_or_else(Type::object);
+                self.constrain_subtype(h, &bound, pu);
             }
             (
                 TypeArg::Wildcard {

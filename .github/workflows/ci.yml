@@ -783,10 +783,29 @@ jobs:
             --exclude spring_boot \
             --exclude ristretto_vm
 
+      # The JDK's Java resource reader uses native byte order for lib/modules.
+      # The default x64 image is little-endian and cannot be read on s390x.
+      - name: Install big-endian Java 25 runtime for s390x
+        if: ${{ matrix.platform == 'linux-s390x' }}
+        id: s390x_java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          architecture: s390x
+
       # Keep host benchmark and subprocess helper tests on native runners, as for RISC-V above.
       - name: Tests (linux-s390x)
         if: ${{ matrix.platform == 'linux-s390x' }}
         env:
+          # The JDK retains SourceFile attributes stripped from the JRE. Mount
+          # its runtime files without exposing emulated tools as host javac.
+          CROSS_CONTAINER_OPTS: >-
+            --volume ${{ steps.s390x_java.outputs.path }}/lib:/opt/java-25/lib:ro
+            --volume ${{ steps.s390x_java.outputs.path }}/conf:/opt/java-25/conf:ro
+            --volume ${{ steps.s390x_java.outputs.path }}/legal:/opt/java-25/legal:ro
+            --volume ${{ steps.s390x_java.outputs.path }}/release:/opt/java-25/release:ro
+            --env RISTRETTO_JDK_25_HOME=/opt/java-25
           CARGO_TERM_COLOR: always
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUST_BACKTRACE: 1

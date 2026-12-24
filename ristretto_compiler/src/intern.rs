@@ -13,10 +13,10 @@ use ahash::RandomState;
 use hashbrown::HashTable;
 use indexmap::IndexSet;
 use parking_lot::RwLock;
+use portable_atomic::{AtomicU64, Ordering};
 use std::cell::Cell;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Leaf chunk size = 4,096 strings (`2^12`).

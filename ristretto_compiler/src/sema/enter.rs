@@ -3721,7 +3721,8 @@ fn resolve_type_ref_full(
             }
             if explicit_raw_outer {
                 is_raw = true;
-            } else if owner.is_none() {
+            } else if owner.is_none() && !is_raw {
+                // A raw inner type also erases the enclosing type (JLS 4.8).
                 owner = infer_inner_class_owner_scoped(
                     &internal,
                     enclosing_class,
@@ -7867,6 +7868,13 @@ fn scan_expr_for_local_anons_inner(
                 let base_ty = if nc.qualifier.is_some() {
                     Type::Error
                 } else {
+                    // A nested anonymous class can extend a member inherited by
+                    // its still-unregistered enclosing anonymous or local class.
+                    let owner_ctx = out
+                        .iter()
+                        .rev()
+                        .find(|cls| cls.internal_name == owner)
+                        .and_then(|cls| build_unregistered_self(cls, table));
                     resolve_type_ref_full(
                         &nc.ty,
                         owner,
@@ -7875,7 +7883,7 @@ fn scan_expr_for_local_anons_inner(
                         file_id,
                         &tv_scope,
                         table,
-                        None,
+                        owner_ctx.as_ref(),
                         out,
                         &mut dummy_diags,
                         TypeUseSink::Table,

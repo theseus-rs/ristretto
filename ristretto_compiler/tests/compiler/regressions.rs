@@ -144,7 +144,7 @@ fn binary_compatible_enum_reordering() {
     }
     let out = Command::new(ristretto_test_util::jdk::tool_path(home, "java"))
         .current_dir(dir.path())
-        .args(["-Xverify:all", "-cp", ".", "Main"])
+        .args(["-XX:-UsePerfData", "-Xverify:all", "-cp", ".", "Main"])
         .output()
         .expect("java");
     assert!(out.status.success(), "{out:?}");
@@ -913,6 +913,7 @@ mod review {
         }
         let java = ristretto_test_util::jdk::tool_path(openjdk_25_home().expect("JDK"), "java");
         let output = Command::new(java)
+            .arg("-XX:-UsePerfData")
             .arg("--module-path")
             .arg(dir.path())
             .args(["--describe-module", "demo"])

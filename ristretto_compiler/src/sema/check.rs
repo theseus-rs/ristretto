@@ -1190,13 +1190,19 @@ impl BodyChecker<'_> {
             format!("{pkg}/{}", name_ident.name)
         };
 
-        let prev = std::mem::replace(&mut self.current_class, internal_name.clone());
         let type_target = if matches!(decl, TypeDecl::Annotation(_)) {
             "ANNOTATION_TYPE"
         } else {
             "TYPE"
         };
+        // The scope of member types starts at the class body (JLS 6.3).
+        // A nested class cannot shadow an import on its own declaration.
+        let prev = std::mem::replace(
+            &mut self.current_class,
+            enclosing.unwrap_or(&internal_name).to_owned(),
+        );
         self.check_annotations_for_target(decl_anns, type_target);
+        self.current_class.clone_from(&internal_name);
         self.check_header_annotations(decl);
         if self.lint_enabled
             && let Some(cls) = self.table.get_class(&internal_name)
@@ -4450,13 +4456,8 @@ impl BodyChecker<'_> {
                         })
                         .unwrap_or_else(|| ClassType::simple("java/lang/Object"))
                 } else {
-                    self.table
-                        .get_class(&self.current_class)
-                        .and_then(|c| match default_class_type(&c) {
-                            Type::Class(ct) => Some(ct),
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| ClassType::simple(self.current_class.clone()))
+                    // A this(...) call retains the enclosing class's type arguments.
+                    default_class_type_with_owner(self.table, &cls)
                 };
                 if call.is_super
                     && let Some(sc) = self.table.get_class_sym(target_ct.internal_name)
@@ -8791,6 +8792,7 @@ impl BodyChecker<'_> {
             }
         }
 
+        let mut rechecked_calls = smallvec::SmallVec::<[usize; 2]>::new();
         // Run JLS §15.12 3 phases: 0 = strict (no boxing, no varargs), 1 = loose (boxing, no varargs), 2 = varargs.
         let last_phase = if self.version.supports_generics() {
             2u8
@@ -8999,6 +9001,11 @@ impl BodyChecker<'_> {
                             let saved_diag_len = self.diagnostics.items().len();
                             let saved_type = self.sema.get_type(arg_expr).clone();
                             let saved_res = self.sema.get_resolution(arg_expr).cloned();
+                            if call_has_poly_arg(self.arena, arg_expr)
+                                && !rechecked_calls.contains(&i)
+                            {
+                                rechecked_calls.push(i);
+                            }
                             let rechecked = self.check_expr(arg_expr, Some(formal));
                             let recheck_ok = self.diagnostics.items().len() == saved_diag_len
                                 && if phase == 0 {
@@ -9072,10 +9079,25 @@ impl BodyChecker<'_> {
                                     cand.subst_params.get(i)
                                 };
                             orig_fp.map(|fp| {
+                                // A lambda result supplies another lower bound on T.
+                                // Earlier arguments alone cannot fix that return type.
+                                let open_return = if matches!(
+                                    self.arena.expr(strip_parens(self.arena, arg_expr)).kind,
+                                    ExprKind::Lambda(_)
+                                ) && let Some(ft) =
+                                    self.table.resolve_functional_interface(fp)
+                                    && let Type::TypeVar(tv) = ft.sam_return_type
+                                    && tv.owner == METHOD_TYPE_VAR_TAG
+                                {
+                                    Some(tv.name)
+                                } else {
+                                    None
+                                };
                                 let arg_constrained_map: AHashMap<Symbol, Type> = m_subst
                                     .iter()
                                     .filter(|(k, _)| {
-                                        !m_unconstrained.contains(*k)
+                                        open_return != Some(**k)
+                                            && !m_unconstrained.contains(*k)
                                             && effective_args.iter().enumerate().any(|(j, a)| {
                                                 let fp_j = if phase == 2
                                                     && j >= cand
@@ -9305,6 +9327,12 @@ impl BodyChecker<'_> {
                                 inst_params.get(i)
                             };
                         if !matches!(formal_ref, Some(Type::Class(fc)) if !fc.args.is_empty()) {
+                            // A speculative overload check can leave nested lambdas
+                            // attributed to a rejected return type. Restore the
+                            // selected target, even for a non-generic parameter.
+                            if rechecked_calls.contains(&i) {
+                                let _ = self.check_expr(arg_expr, formal_ref);
+                            }
                             continue;
                         }
                     }
@@ -9849,6 +9877,25 @@ impl BodyChecker<'_> {
                                     let _ = self.check_expr(re_expr, Some(&re_formal));
                                 }
                             }
+                        }
+                    }
+                    // Lambda attribution can begin with an upper bound for an open
+                    // return variable. Use the inferred result for the implementation
+                    // method and instantiated LambdaMetafactory descriptor.
+                    for (&arg, formal) in args.iter().zip(&inst_params) {
+                        let id = strip_parens(self.arena, arg);
+                        if let Some(target) = self.sema.lambda_targets.get_mut(&id)
+                            && let Some(resolved) = self.table.resolve_functional_interface(formal)
+                            && resolved.sam_param_types == target.sam_param_types
+                            && resolved.sam_return_type != target.sam_return_type
+                            && is_subtype(
+                                self.table,
+                                &resolved.sam_return_type,
+                                &target.sam_return_type,
+                            )
+                        {
+                            target.sam_return_type = resolved.sam_return_type;
+                            target.instantiated_descriptor = resolved.instantiated_descriptor;
                         }
                     }
                     for tp in &cand.symbol.type_params {
@@ -10583,7 +10630,9 @@ impl BodyChecker<'_> {
                         raw_ty.internal_symbol(),
                         formal.internal_symbol(),
                     )
-                    || matches!(formal, Type::TypeVar(_) | Type::Error)
+                    // A diamond expression still has to satisfy the erased upper
+                    // bound of a candidate's inference variable (JLS 15.12.2).
+                    || formal.is_error()
                     || formal.is_object()
             }
             ExprKind::Lambda(lam) => {

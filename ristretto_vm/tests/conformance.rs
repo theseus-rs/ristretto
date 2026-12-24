@@ -227,6 +227,7 @@ struct IsolatedRequest {
     jvm_args: Vec<String>,
     system_properties: Vec<(String, String)>,
     arguments: Vec<String>,
+    headful: bool,
     interpreted: bool,
     worker_threads: usize,
 }
@@ -833,6 +834,14 @@ fn conformance_isolated_worker() {
             .add_system_property("user.dir", user_dir)
             .stdout(Arc::new(sync::Mutex::new(stdout)))
             .interpreted(request.interpreted);
+        // AppKit requires the main thread, which belongs to the Rust test harness.
+        // Exercise the same AWT peers as the GUI integration suite on macOS.
+        #[cfg(all(feature = "gui", target_os = "macos"))]
+        if request.headful {
+            builder = builder.display_backend(Arc::new(ristretto_vm::VirtualDisplayBackend::new(
+                1280, 720,
+            )));
+        }
         if let Some(cds_archive) = &request.cds_archive {
             builder = builder
                 .class_data_archive(cds_archive.clone())
@@ -2859,6 +2868,7 @@ fn run_isolated(
             jvm_args: expand_case_jvm_args(case),
             system_properties: expand_case_system_properties(case),
             arguments: args.clone(),
+            headful: case.headful,
             interpreted: engine.is_interpreted(),
             worker_threads,
         };
@@ -2949,6 +2959,7 @@ fn isolated_java_output_survives_nonzero_exit_and_libtest_progress() -> Result<(
         jvm_args: vec![],
         system_properties: vec![],
         arguments: vec![message.into()],
+        headful: false,
         interpreted: true,
         worker_threads: 1,
     };
@@ -3141,9 +3152,13 @@ async fn run_vm_invocation(
 
 #[cfg(not(target_family = "wasm"))]
 fn strip_verbatim(path: &Path) -> String {
-    let s = path.to_string_lossy().to_string();
-    s.strip_prefix(r"\\?\")
-        .map_or_else(|| s.clone(), str::to_string)
+    let s = path.to_string_lossy();
+    let dir = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    // Fixture paths in the catalogs use '/', while Windows reports native separators.
+    #[cfg(windows)]
+    return dir.replace('/', "\\");
+    #[cfg(not(windows))]
+    dir.to_owned()
 }
 
 #[cfg(not(target_family = "wasm"))]

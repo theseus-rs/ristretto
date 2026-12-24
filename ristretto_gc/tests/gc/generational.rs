@@ -47,6 +47,22 @@ fn young(gc: &GarbageCollector) {
 }
 
 #[test]
+fn full_scan_keeps_new_young_roots_visible_to_the_next_minor_collection() -> Result<()> {
+    let gc = collector(false, false);
+    // Scan an empty chunk so it is eligible for skipping in minor collections.
+    drop(Gc::new(&gc, 0u64));
+    young(&gc);
+
+    // Reuse the slot immediately before a full scan clears the chunk's dirty bit.
+    let root = Gc::new(&gc, 42u64).into_rooted();
+    gc.collect_full()?;
+    young(&gc);
+    assert_eq!(gc.statistics()?.live_objects, 1);
+    assert_eq!(*root, 42);
+    Ok(())
+}
+
+#[test]
 fn periodic_full_collection_does_not_need_another_allocation_request() -> Result<()> {
     {
         let gc = GarbageCollector::with_config(
