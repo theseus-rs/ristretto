@@ -303,7 +303,7 @@ fn verify(generate: fn(&mut Corpus)) {
         failures.join("\n")
     );
     let mut java = Command::new(ristretto_test_util::jdk::tool_path(home, "java"));
-    java.args(["-Xverify:all", "-Xmx256m", "-cp"])
+    java.args(["-XX:-UsePerfData", "-Xverify:all", "-Xmx256m", "-cp"])
         .arg(tmp.path());
     let helper =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compiler/Verify.java");

@@ -27,7 +27,9 @@ fn compile_gui_fixture() -> Result<PathBuf> {
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source = root.join("tests/fixtures/gui");
-    let output = root.join("../target/gui-fixtures");
+    // Nextest runs each Java version in a separate process. A shared directory
+    // lets javac overwrite Test.class while another VM is loading it.
+    let output = root.join(format!("../target/gui-fixtures-{}", std::process::id()));
     let home = common::java::home(JAVA_25_VERSION)?;
     common::java::compile(
         &home,

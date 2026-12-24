@@ -88,7 +88,7 @@ pub struct PendingAnonClass {
     pub members: Vec<MemberDecl>,
 }
 
-/// Synthetic array constructor helper method (`lambda$arr$N(I)[T`) for `T[]::new` method references.
+/// Synthetic array constructor helper method (`lambda$method$N(I)[T`) for `T[]::new` method references.
 #[derive(Clone, Debug)]
 pub struct PendingArrayCtor {
     /// Synthetic method name.
@@ -5361,8 +5361,8 @@ impl<'a> BodyEmitter<'a> {
     fn lambda_helper_name(&mut self, prefix: &str) -> String {
         let class = self.table.get_source_class(self.class_name);
         loop {
-            *self.lambda_counter += 1;
             let name = format!("lambda${prefix}{}", self.lambda_counter);
+            *self.lambda_counter += 1;
             if !class.is_some_and(|cls| {
                 let symbol = Symbol::intern(&name);
                 cls.method_indices_by_name(symbol).map_or_else(
@@ -5731,7 +5731,10 @@ impl<'a> BodyEmitter<'a> {
                 {
                     existing.name.clone()
                 } else {
-                    let name = self.lambda_helper_name("arr$");
+                    let name = self.lambda_helper_name(&format!(
+                        "{}$",
+                        self.method_name.replace(['<', '>'], "_")
+                    ));
                     self.pending_array_ctors.push(PendingArrayCtor {
                         name: name.clone(),
                         array_type: arr_ty.clone(),

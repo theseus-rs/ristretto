@@ -902,7 +902,6 @@ impl GarbageCollector {
                 let visited = self.global_roots.visit_chunk(
                     usize::from(shard_idx),
                     usize::from(chunk_idx),
-                    kind == CollectionKind::Young,
                     |obj_hdr| {
                         self.mark_header_for_worker(
                             obj_hdr,
@@ -1060,10 +1059,9 @@ impl GarbageCollector {
             },
         );
         // Re-scan only GlobalRoots chunks dirtied (or freshly allocated) since RootScan.
-        self.global_roots
-            .visit_dirty_chunks(kind == CollectionKind::Young, |hdr| {
-                satb_roots.push(hdr);
-            });
+        self.global_roots.visit_dirty_chunks(|hdr| {
+            satb_roots.push(hdr);
+        });
         if kind == CollectionKind::Young && self.has_class_unloading_hooks.load(Ordering::Acquire) {
             self.visit_class_unloading_young_roots(&mut satb_roots);
         }

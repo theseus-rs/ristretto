@@ -1062,7 +1062,23 @@ fn emit_class_with_members(
 
     // Emit synthesized Enum methods (`values()`, `valueOf(String)`)
     let values_field = super::synthetic_field_name(cls, "$VALUES");
+    let mut values_factory = String::new();
     if cls.kind == ClassKind::Enum {
+        values_factory.push_str("$values");
+        while cls
+            .methods
+            .iter()
+            .any(|m| m.name == values_factory.as_str() && m.params.is_empty())
+        {
+            values_factory.push('$');
+        }
+        cf_methods.push(emit_enum_values_factory(
+            &mut cp,
+            cls,
+            enum_constants,
+            &values_factory,
+            options,
+        )?);
         cf_methods.push(emit_enum_values(&mut cp, cls, &values_field, options)?);
         cf_methods.push(emit_enum_value_of(&mut cp, cls, options)?);
     }
@@ -1159,6 +1175,7 @@ fn emit_class_with_members(
             &static_inits,
             enum_constants,
             &values_field,
+            &values_factory,
             uses_assertions,
             arena,
             file,
@@ -1531,7 +1548,7 @@ fn emit_class_with_members(
             &mut cp,
             arena,
             class_anns,
-            &cls.internal_name,
+            cls.enclosing_class.as_deref().unwrap_or(&cls.internal_name),
             file.id,
             table,
             sema,
@@ -2465,6 +2482,7 @@ fn emit_clinit(
     static_inits: &[StaticInitItem<'_>],
     enum_constants: &[EnumConstant],
     values_field: &str,
+    values_factory: &str,
     uses_assertions: bool,
     arena: &AstArena,
     file: &SourceFile,
@@ -2545,7 +2563,6 @@ fn emit_clinit(
     if cls.kind == ClassKind::Enum {
         let cls_desc = format!("L{};", cls.internal_name);
         let arr_desc = format!("[L{};", cls.internal_name);
-        let cidx = emitter.cp.class(&cls.internal_name)?;
         let mut enum_anon_counter = 0u32;
         for (ord, ec) in enum_constants.iter().enumerate() {
             let Some(crate::sema::env::Resolution::Method(m)) =
@@ -2615,21 +2632,11 @@ fn emit_clinit(
                 .field_ref(&cls.internal_name, &ec.name.name, &cls_desc)?;
             emitter.code.emit(Instruction::Putstatic(fref));
         }
-        emitter
-            .code
-            .emit_int_const(emitter.cp, i32::try_from(enum_constants.len()).unwrap_or(0))?;
-        emitter.code.emit(Instruction::Anewarray(cidx));
-        for (ord, ec) in enum_constants.iter().enumerate() {
-            emitter.code.emit(Instruction::Dup);
+        let factory =
             emitter
-                .code
-                .emit_int_const(emitter.cp, i32::try_from(ord).unwrap_or(0))?;
-            let fref = emitter
                 .cp
-                .field_ref(&cls.internal_name, &ec.name.name, &cls_desc)?;
-            emitter.code.emit(Instruction::Getstatic(fref));
-            emitter.code.emit(Instruction::Aastore);
-        }
+                .method_ref(&cls.internal_name, values_factory, &format!("(){arr_desc}"))?;
+        emitter.code.emit(Instruction::Invokestatic(factory));
         let vfref = emitter
             .cp
             .field_ref(&cls.internal_name, values_field, &arr_desc)?;
@@ -3448,6 +3455,41 @@ fn emit_record_object_method(
     Ok(method)
 }
 
+// Keep array construction in a private synthetic method as javac does. This
+// also leaves space in <clinit> for large enums with many constant initializers.
+fn emit_enum_values_factory(
+    cp: &mut ConstantPoolBuilder,
+    cls: &ClassSymbol,
+    constants: &[EnumConstant],
+    name: &str,
+    options: &CompilerOptions,
+) -> Result<Method> {
+    let desc = format!("L{};", cls.internal_name);
+    let mut method = Method {
+        access_flags: MethodAccessFlags::PRIVATE
+            | MethodAccessFlags::STATIC
+            | MethodAccessFlags::SYNTHETIC,
+        name_index: cp.utf8(name)?,
+        descriptor_index: cp.utf8(&format!("()[{desc}"))?,
+        attributes: Vec::new(),
+    };
+    let mut code = CodeBuilder::new(0);
+    code.emit_int_const(cp, i32::try_from(constants.len()).unwrap_or(0))?;
+    code.emit(Instruction::Anewarray(cp.class(&cls.internal_name)?));
+    for (ord, constant) in constants.iter().enumerate() {
+        code.emit(Instruction::Dup);
+        code.emit_int_const(cp, i32::try_from(ord).unwrap_or(0))?;
+        let field = cp.field_ref(&cls.internal_name, &constant.name.name, &desc)?;
+        code.emit(Instruction::Getstatic(field));
+        code.emit(Instruction::Aastore);
+    }
+    code.emit(Instruction::Areturn);
+    method
+        .attributes
+        .push(code.finish(cp, &method, options.debug_info)?);
+    Ok(method)
+}
+
 fn emit_enum_values(
     cp: &mut ConstantPoolBuilder,
     cls: &ClassSymbol,
@@ -3861,9 +3903,17 @@ fn emit_inner_classes_attr(
             crate::sema::env::method_access_flags(inner.source_modifiers, false, true, false);
         // Strip ACC_SUPER (0x0020, invalid in InnerClasses) and replace visibility/static bits
         // with the declared inner modifiers.
-        NestedClassAccessFlags::from_bits_truncate(
+        let mut flags = NestedClassAccessFlags::from_bits_truncate(
             (inner.access_flags & !0x002f) | (modifiers & 0x000f),
-        )
+        );
+        // Local declarations cannot spell out the implicit static modifier.
+        if matches!(
+            inner.kind,
+            ClassKind::Interface | ClassKind::Enum | ClassKind::Record | ClassKind::Annotation
+        ) {
+            flags.insert(NestedClassAccessFlags::STATIC);
+        }
+        flags
     };
 
     let mut seen: ahash::AHashSet<Symbol> = ahash::AHashSet::new();
@@ -4159,7 +4209,10 @@ fn emit_module_info(
         module: Box::new(ModuleAttribute {
             module_name_index,
             flags,
-            version_index: 0,
+            version_index: match &options.module_version {
+                Some(version) => cp.utf8(version)?,
+                None => 0,
+            },
             requires,
             exports,
             opens,

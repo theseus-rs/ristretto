@@ -639,6 +639,7 @@ fn multi_jdk_8_to_25_differential_compile_and_execute() {
 
         let jvm_bin = ristretto_test_util::jdk::tool_path(&jdk_home, "java");
         let r_run = Command::new(&jvm_bin)
+            .arg("-XX:-UsePerfData")
             .arg("-Xverify:all")
             .arg("-cp")
             .arg(tmp_r.path())
@@ -651,6 +652,7 @@ fn multi_jdk_8_to_25_differential_compile_and_execute() {
             String::from_utf8_lossy(&r_run.stderr)
         );
         let o_run = Command::new(&jvm_bin)
+            .arg("-XX:-UsePerfData")
             .arg("-Xverify:all")
             .arg("-cp")
             .arg(tmp_o.path())

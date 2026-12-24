@@ -159,7 +159,7 @@ mod test {
 
         let final_power = match Box::pin(compile_and_run(configuration_builder)).await {
             Ok(power) => power,
-            Err(error) => panic!("failed to compile and run custom_intrinsics example: {error}"),
+            Err(error) => panic!("failed to compile and run custom_intrinsics example: {error:?}"),
         };
 
         assert!((final_power - 0.75).abs() < f64::EPSILON);

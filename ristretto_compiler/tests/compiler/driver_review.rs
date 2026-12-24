@@ -1965,6 +1965,7 @@ mod round4 {
             .expect("incremental");
         assert!(d.join("out/m/hidden/Helper.class").is_file());
         let out = Command::new(ristretto_test_util::jdk::tool_path(home, "java"))
+            .arg("-XX:-UsePerfData")
             .arg("-p")
             .arg(d.join("out"))
             .args(["-m", "m/api.Main"])

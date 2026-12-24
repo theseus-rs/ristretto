@@ -18,7 +18,7 @@ use crate::{
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-static CACHE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_NONCE: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 #[derive(Debug)]
 struct TemporaryPath(PathBuf);

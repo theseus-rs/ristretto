@@ -141,7 +141,6 @@ fn openjdk_only_option(message: &str) -> bool {
                 "--add-reads"
                     | "--default-module-for-created-files"
                     | "--module"
-                    | "--module-version"
                     | "--upgrade-module-path"
             )
         )

@@ -989,6 +989,7 @@ fn respect_configured_source_encoding() {
 
     let java_bin = ristretto_test_util::jdk::tool_path(jdk_home, "java");
     let run = Command::new(&java_bin)
+        .arg("-XX:-UsePerfData")
         .arg("-Dfile.encoding=UTF-8")
         .arg("-Dstdout.encoding=UTF-8")
         .arg("-Xverify:all")
@@ -1998,5 +1999,79 @@ fn make_compiler_smoke() {
         None,
         ErrorFormat::Classic,
         ColorMode::Never,
+    );
+}
+
+#[test]
+fn generic_calls_with_wildcards_and_lambda_results() {
+    let src = indoc! {r#"
+        import java.util.*;
+        import java.util.function.Supplier;
+        public class Main {
+            static <T> T[] set(T[] a, Supplier<? extends T> s) { return a; }
+            static <T> T or(T value, Supplier<T> other) { return value; }
+            static <T> Supplier<T> empty() { return null; }
+            static <T> T first(Supplier<T>... values) { return values[1].get(); }
+            static void eq(int a, Integer b) { System.out.println(b); }
+            static void eq(double a, Double b) { System.out.println(b); }
+            static <T extends Comparable<?>> void f(T v) {}
+            static void f(Iterable<?> v) { System.out.println("iterable"); }
+            public static void main(String[] args) {
+                Object obj = new Object();
+                System.out.println(or("foo", () -> obj));
+                System.out.println(set(new Boolean[1], (Supplier<?>)null).length);
+                eq(1, first(empty(), () -> 1));
+                f(new ArrayList<>(List.of("x")));
+            }
+        }
+    "#};
+    run_differential(
+        &[("Main.java", src)],
+        "Main",
+        SourceVersion::Java25,
+        &[],
+        |_| {},
+    );
+}
+
+#[test]
+fn nested_declarations_and_inherited_member_types() {
+    let src = indoc! {r#"
+        import java.util.function.Consumer;
+        import java.lang.reflect.Modifier;
+        class Base<T> {
+            protected class Handler implements Runnable {
+                Handler() { this(Base::ignore); }
+                Handler(Consumer<T> action) {}
+                public void run() {}
+            }
+            static <U> U ignore(Object value) { return null; }
+            protected Runnable get() { return null; }
+        }
+        public class Main<T> {
+            @Deprecated static class Inner { static class Deprecated {} }
+            public class Member<U> {}
+            public Member raw;
+            enum Color { RED, BLUE; static void $values() {} }
+            public static void main(String[] args) throws Exception {
+                record Pair(int x, int y) {}
+                System.out.println(Modifier.isStatic(Pair.class.getModifiers()));
+                System.out.println(Inner.class.isAnnotationPresent(Deprecated.class));
+                System.out.println(Main.class.getField("raw").getGenericType());
+                System.out.println(Color.values().length);
+                new Base<String>() {
+                    protected Runnable get() {
+                        return new Handler() { public void run() { System.out.println("ok"); } };
+                    }
+                }.get().run();
+            }
+        }
+    "#};
+    run_differential(
+        &[("Main.java", src)],
+        "Main",
+        SourceVersion::Java25,
+        &[],
+        |_| {},
     );
 }

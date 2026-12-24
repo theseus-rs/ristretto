@@ -1,6 +1,8 @@
 //! Ristretto `javac` CLI entry point.
 
 #![forbid(unsafe_code)]
+// Nightly build-std targets need more depth to resolve Tokio's shutdown task.
+#![recursion_limit = "256"]
 #![expect(clippy::print_stderr, reason = "CLI prints compiler errors to stderr")]
 #![cfg_attr(
     feature = "ristretto",

@@ -919,13 +919,12 @@ impl GlobalRoots {
         chunks
     }
 
-    /// Scans one 512-slot `GlobalChunk` incrementally during `Marking`, updating `has_young` on
-    /// Young collections so pure-old chunks are skipped in O(1) on subsequent minor cycles.
+    /// Refresh `has_young` even on full collections. The snapshot cleared `dirty`, and
+    /// surviving roots may still be young when the next minor collection starts.
     pub(crate) fn visit_chunk(
         &self,
         shard_idx: usize,
         chunk_idx: usize,
-        track_young: bool,
         mut visitor: impl FnMut(*mut ObjectHeader),
     ) -> usize {
         let Some(shard) = self.inner.shards.get(shard_idx) else {
@@ -940,37 +939,24 @@ impl GlobalRoots {
         }
         // SAFETY: non-null published chunk stays live until `GlobalShard::drop`.
         let chunk = unsafe { &*chunk_ptr };
-        if track_young {
-            chunk.has_young.store(false, Ordering::SeqCst);
-        }
         let mut saw_young = false;
         let mut visited = 0usize;
         for cell in &chunk.slots {
             let obj = cell.load(Ordering::Acquire);
             if !obj.is_null() {
-                if track_young {
-                    // SAFETY: `obj` points to a live header (Sweep cannot run before Remark).
-                    if !unsafe { &*obj }.is_old() {
-                        saw_young = true;
-                    }
-                }
+                // SAFETY: `obj` points to a live header (Sweep cannot run before Remark).
+                saw_young = saw_young || !unsafe { &*obj }.is_old();
                 visitor(obj);
                 visited += 1;
             }
         }
-        if track_young && saw_young {
-            chunk.has_young.store(true, Ordering::Release);
-        }
+        chunk.has_young.store(saw_young, Ordering::Release);
         visited
     }
 
     /// Scans only chunks dirtied since `snapshot_chunks_for_root_scan` (plus any chunks allocated
     /// during `Marking`, which start `dirty = true`) for `execute_remark`.
-    pub(crate) fn visit_dirty_chunks(
-        &self,
-        track_young: bool,
-        mut visitor: impl FnMut(*mut ObjectHeader),
-    ) {
+    pub(crate) fn visit_dirty_chunks(&self, mut visitor: impl FnMut(*mut ObjectHeader)) {
         for shard in &self.inner.shards {
             let chunk_count = shard.allocated_chunks.load(Ordering::Acquire);
             for chunk_slot in shard.chunks.iter().take(chunk_count) {
@@ -987,16 +973,12 @@ impl GlobalRoots {
                 for cell in &chunk.slots {
                     let obj = cell.load(Ordering::Acquire);
                     if !obj.is_null() {
-                        if track_young {
-                            // SAFETY: `obj` points to a live header (Sweep cannot run before Remark).
-                            if !unsafe { &*obj }.is_old() {
-                                saw_young = true;
-                            }
-                        }
+                        // SAFETY: `obj` points to a live header (Sweep cannot run before Remark).
+                        saw_young = saw_young || !unsafe { &*obj }.is_old();
                         visitor(obj);
                     }
                 }
-                if track_young && saw_young {
+                if saw_young {
                     chunk.has_young.store(true, Ordering::Release);
                 }
             }
@@ -1260,20 +1242,20 @@ mod tests {
         let old_slot = table.insert(old_ptr);
         assert_eq!(table.peek(old_slot), Some(old_ptr));
 
-        // Initial Young snapshot includes the newly dirtied chunk; visiting with `track_young`
+        // Initial Young snapshot includes the newly dirtied chunk; visiting
         // sees only old-gen objects and clears `has_young`.
         let first_chunks = table.snapshot_chunks_for_root_scan(false);
         assert_eq!(first_chunks.len(), 1);
         let mut visited = Vec::new();
         for (s, c) in first_chunks {
-            table.visit_chunk(usize::from(s), usize::from(c), true, |p| visited.push(p));
+            table.visit_chunk(usize::from(s), usize::from(c), |p| visited.push(p));
         }
         assert_eq!(visited, [old_ptr]);
 
         // With no mutations since snapshot, Remark's `visit_dirty_chunks` scans zero roots,
         // and the next Young cycle skips the pure-old chunk completely in O(1).
         let mut dirty_visited = Vec::new();
-        table.visit_dirty_chunks(true, |p| dirty_visited.push(p));
+        table.visit_dirty_chunks(|p| dirty_visited.push(p));
         assert_eq!(dirty_visited, [] as [*mut ObjectHeader; 0]);
         assert_eq!(
             table.snapshot_chunks_for_root_scan(false),
@@ -1288,7 +1270,7 @@ mod tests {
         let young_slot = table.insert(young_ptr);
         assert_eq!(table.peek(young_slot), Some(young_ptr));
         let mut remark_visited = Vec::new();
-        table.visit_dirty_chunks(true, |p| remark_visited.push(p));
+        table.visit_dirty_chunks(|p| remark_visited.push(p));
         assert!(remark_visited.contains(&young_ptr));
 
         // Subsequent Young snapshot includes the chunk because `has_young` is now true.
@@ -1314,7 +1296,7 @@ mod tests {
         let chunks = table.snapshot_chunks_for_root_scan(true);
         let mut seen = 0usize;
         for (s, c) in chunks {
-            table.visit_chunk(usize::from(s), usize::from(c), false, |p| {
+            table.visit_chunk(usize::from(s), usize::from(c), |p| {
                 if p == ptr {
                     seen += 1;
                 }

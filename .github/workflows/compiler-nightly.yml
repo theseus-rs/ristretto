@@ -139,7 +139,7 @@ jobs:
           - name: gson
             repo: https://github.com/google/gson.git
             ref: gson-parent-2.12.1
-            module_args: "-pl gson"
+            module_args: "-pl gson -Pdisable-error-prone"
           - name: commons-lang
             repo: https://github.com/apache/commons-lang.git
             ref: rel/commons-lang-3.17.0
@@ -151,11 +151,15 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install --no-self-update
 
-      - name: Install JDK 25
+      # Gson's ProGuard cannot read JDK 25 classes. Commons Lang 3.17's
+      # timezone assertions depend on the timezone data shipped with 17.0.18.
+      - name: Install JDK 25 for Ristretto and JDK 17 for Maven
         uses: actions/setup-java@v5
         with:
-          distribution: corretto
-          java-version: '25'
+          distribution: temurin
+          java-version: |
+            25
+            17.0.18
 
       - name: Cache Rust build artifacts
         uses: swatinem/rust-cache@v2
@@ -177,13 +181,23 @@ jobs:
           WRAPPER="$(mktemp -d)/ristretto-javac"
           cat > "$WRAPPER" <<EOF
           #!/usr/bin/env bash
+          export JAVA_HOME="$JAVA_HOME_25_X64" JAVA_VERSION=25
+          if [[ "\$1" != "-version" ]]; then touch "$WRAPPER.invoked"; fi
           exec "$JAVAC_BIN" --backend=ristretto "\$@"
           EOF
           chmod +x "$WRAPPER"
           WORK="$(mktemp -d)"
           git clone --depth 1 --branch "${{ matrix.ref }}" "${{ matrix.repo }}" "$WORK/src"
           cd "$WORK/src"
+          if [[ "${{ matrix.name }}" == gson ]]; then
+            # The disable-error-prone profile leaves the javac plugin on the
+            # processor path. Keep native lint warnings visible without -Werror.
+            sed -i '/<annotationProcessorPaths>/,/<\/annotationProcessorPaths>/d; s/<failOnWarning>true/<failOnWarning>false/' pom.xml
+          fi
+          # The Commons parent POM overrides Maven's standard compiler properties.
           mvn -B test ${{ matrix.module_args }} \
+            -Dcommons.compiler.fork=true \
+            -Dcommons.compiler.javac="$WRAPPER" \
             -Dmaven.compiler.fork=true \
             -Dmaven.compiler.executable="$WRAPPER" \
             -Dmaven.javadoc.skip=true \
@@ -191,3 +205,4 @@ jobs:
             -Dspotbugs.skip=true \
             -Drat.skip=true \
             -Denforcer.skip=true
+          test -f "$WRAPPER.invoked"

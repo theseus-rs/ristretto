@@ -550,7 +550,7 @@ impl TypeVar {
     #[inline]
     #[must_use]
     pub fn next_capture_id() -> u64 {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use portable_atomic::{AtomicU64, Ordering};
         static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
         NEXT_CAPTURE_ID.fetch_add(1, Ordering::Relaxed)
     }

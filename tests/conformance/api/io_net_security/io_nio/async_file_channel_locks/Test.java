@@ -65,7 +65,15 @@ public class Test {
 
             ByteBuffer eof = ByteBuffer.allocate(1);
             int eofResult = channel.read(eof, 1024).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
-            System.out.println("EOF result: " + eofResult);
+            // The same overlapped read beyond EOF on Windows OpenJDK 11 can
+            // complete with either zero bytes or the usual EOF sentinel.
+            boolean zeroByteCompletion = eofResult == 0
+                    && "11".equals(System.getProperty("java.specification.version"))
+                    && System.getProperty("os.name").startsWith("Windows");
+            if ((eofResult != -1 && !zeroByteCompletion) || eof.position() != 0) {
+                throw new AssertionError("Unexpected EOF read: " + eofResult + ", position: " + eof.position());
+            }
+            System.out.println("EOF buffer position: " + eof.position());
             System.out.println("Final size: " + channel.size());
         } finally {
             Files.deleteIfExists(path);

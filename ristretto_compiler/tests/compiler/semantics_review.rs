@@ -402,7 +402,7 @@ mod round_two {
             .expect("client");
         fs::write(dir.join("Main.class"), &output.classes["Main"]).expect("write client");
         let out = Command::new(ristretto_test_util::jdk::tool_path(jdk, "java"))
-            .args(["-Xverify:all", "-cp"])
+            .args(["-XX:-UsePerfData", "-Xverify:all", "-cp"])
             .arg(dir)
             .arg("Main")
             .output()
@@ -466,7 +466,7 @@ mod round_two {
         let compiler = Compiler::with_classpath(opts, cp);
         compiler.compile_files().expect("inherited public method");
         let out = Command::new(ristretto_test_util::jdk::tool_path(jdk, "java"))
-            .args(["-Xverify:all", "--module-path"])
+            .args(["-XX:-UsePerfData", "-Xverify:all", "--module-path"])
             .arg(out_dir)
             .args(["-m", "app/test.Main"])
             .output()

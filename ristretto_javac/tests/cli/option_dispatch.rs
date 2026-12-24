@@ -54,6 +54,52 @@ fn package_info_with_processors() {
 }
 
 #[test]
+fn native_module_version() {
+    use ristretto_classfile::ClassFile;
+    use ristretto_classfile::attributes::Attribute;
+
+    let tmp = project();
+    fs::write(tmp.path().join("module-info.java"), "module demo {}").expect("descriptor");
+    let output = javac(
+        tmp.path(),
+        false,
+        &[
+            "--backend=ristretto",
+            "--module-version=2.0.17",
+            "module-info.java",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let bytes = fs::read(tmp.path().join("module-info.class")).expect("module-info");
+    let class = ClassFile::from_bytes(&bytes).expect("class");
+    let index = class
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            Attribute::Module { module, .. } => Some(module.version_index),
+            _ => None,
+        })
+        .expect("Module attribute");
+    assert_eq!(
+        class
+            .constant_pool
+            .try_get_utf8(index)
+            .expect("version")
+            .to_rust_string(),
+        "2.0.17"
+    );
+
+    for version in ["v2", "1-", "1-preview+"] {
+        let output = javac(
+            tmp.path(),
+            false,
+            &["--module-version", version, "module-info.java"],
+        );
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+    }
+}
+
+#[test]
 fn module_selection_without_explicit_sources() {
     let tmp = project();
     let root = tmp.path().join("src/demo");
