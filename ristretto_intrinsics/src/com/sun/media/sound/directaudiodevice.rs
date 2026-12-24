@@ -191,8 +191,8 @@ pub fn n_is_still_draining<T: ristretto_types::Thread + 'static>(
 ) -> Result<Option<Value>> {
     let _is_source = parameters.pop_int()?;
     let handle_id = parameters.pop_long()?;
-    let audio = thread
-        .vm()?
+    let vm = thread.vm()?;
+    let audio = vm
         .resource_manager()
         .get_or_init(super::audio_state::AudioState::new)?;
     let handles = audio.audio_handles();
@@ -200,6 +200,14 @@ pub fn n_is_still_draining<T: ristretto_types::Thread + 'static>(
     if let Some(handle) = guard.get(&handle_id) {
         #[cfg(not(target_family = "wasm"))]
         if !handle.device_available {
+            return Ok(Some(Value::from(false)));
+        }
+        #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
+        if vm
+            .display_backend()
+            .and_then(|b| b.audio_bridge())
+            .is_none()
+        {
             return Ok(Some(Value::from(false)));
         }
         let buf = handle
@@ -776,10 +784,6 @@ pub fn n_stop<T: ristretto_types::Thread + 'static>(
 }
 
 #[intrinsic_method("com/sun/media/sound/DirectAudioDevice.nWrite(J[BIIIFF)I", Any)]
-#[cfg_attr(
-    not(all(target_family = "wasm", target_os = "unknown")),
-    expect(clippy::cast_sign_loss)
-)]
 pub fn n_write<T: ristretto_types::Thread + 'static>(
     thread: Arc<T>,
     mut parameters: Parameters,
@@ -803,9 +807,11 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
         if let Some(handle) = guard.get(&handle_id)
             && let Ok(bytes) = data.as_bytes()
         {
-            let start = offset as usize;
-            let end = (offset + len) as usize;
-            if end <= bytes.len()
+            let (Ok(start), Ok(length)) = (usize::try_from(offset), usize::try_from(len)) else {
+                return Ok(Some(Value::Int(0)));
+            };
+            if let Some(end) = start.checked_add(length)
+                && end <= bytes.len()
                 && let Some(pcm_bytes) = bytes.get(start..end)
             {
                 if let Some(bridge) = vm.display_backend().and_then(|b| b.audio_bridge()) {
@@ -819,29 +825,41 @@ pub fn n_write<T: ristretto_types::Thread + 'static>(
                     );
                     return Ok(Some(Value::Int(len)));
                 }
-                #[cfg(not(target_family = "wasm"))]
-                if !handle.device_available {
-                    // No native audio device is attached (e.g. headless CI); discard PCM bytes
-                    // without blocking Java's SourceDataLine.write() loop.
+                #[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
+                {
+                    // No host audio bridge is attached on headless WASI; discard PCM bytes without
+                    // filling an undrained buffer that would wedge `SourceDataLine.write()`.
                     handle.byte_position.fetch_add(
                         i64::try_from(pcm_bytes.len()).unwrap_or(0),
                         Ordering::Relaxed,
                     );
                     return Ok(Some(Value::Int(len)));
                 }
-                let mut buf = handle.buffer.lock().map_err(|_| {
-                    ristretto_types::Error::InternalError("buffer lock poisoned".into())
-                })?;
-                // Limit how much we write to available buffer space to create
-                // backpressure, matching JDK native nWrite behavior.
-                let available = handle.buffer_size_bytes.saturating_sub(buf.len());
-                let to_write = available.min(end - start);
-                let actual_end = start + to_write;
-                if let Some(bytes_to_write) = bytes.get(start..actual_end) {
-                    for &byte in bytes_to_write {
-                        buf.push_back(byte);
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    if !handle.device_available {
+                        // No native audio device is attached (e.g. headless CI); discard PCM bytes
+                        // without blocking Java's SourceDataLine.write() loop.
+                        handle.byte_position.fetch_add(
+                            i64::try_from(pcm_bytes.len()).unwrap_or(0),
+                            Ordering::Relaxed,
+                        );
+                        return Ok(Some(Value::Int(len)));
                     }
-                    return Ok(Some(Value::Int(i32::try_from(to_write)?)));
+                    let mut buf = handle.buffer.lock().map_err(|_| {
+                        ristretto_types::Error::InternalError("buffer lock poisoned".into())
+                    })?;
+                    // Limit how much we write to available buffer space to create
+                    // backpressure, matching JDK native nWrite behavior.
+                    let available = handle.buffer_size_bytes.saturating_sub(buf.len());
+                    let to_write = available.min(end - start);
+                    let actual_end = start + to_write;
+                    if let Some(bytes_to_write) = bytes.get(start..actual_end) {
+                        for &byte in bytes_to_write {
+                            buf.push_back(byte);
+                        }
+                        return Ok(Some(Value::Int(i32::try_from(to_write)?)));
+                    }
                 }
             }
         }

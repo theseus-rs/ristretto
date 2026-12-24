@@ -170,6 +170,20 @@ where
         }
     }
 
+    /// Non-blocking synchronous lookup for fast-sync intrinsics. Returns `None` if a lease table is
+    /// active or the handle map read lock is contended so the caller can fall back to `get().await`.
+    pub fn try_with_sync<Q, R>(&self, key: &Q, f: impl FnOnce(&V) -> R) -> Option<Option<R>>
+    where
+        K: Borrow<Q>,
+        Q: ?Sized + Hash + Eq,
+    {
+        if self.pending.get().is_some() {
+            return None;
+        }
+        let guard = self.handles.try_read().ok()?;
+        Some(guard.get(key).map(f))
+    }
+
     /// Takes exclusive access to a single handle without retaining the registry
     /// lock across I/O. The key stays reserved until the guard is dropped, even
     /// if the task is cancelled. Returns `None` for a missing key.

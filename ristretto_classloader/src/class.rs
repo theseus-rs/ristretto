@@ -807,14 +807,32 @@ impl Class {
         self.metaspace_charged.store(false, Ordering::Release);
     }
 
-    /// Returns `true` if this class (excluding `java/lang/Object`) declares an instance
+    /// Returns `true` if `method` is an empty, non-native, non-abstract, non-synchronized
+    /// `finalize()V` override (`return;` only). Matching `HotSpot`'s `ClassFileParser`
+    /// optimization, classes whose resolved `finalize()V` is empty (e.g. `sun.java2d.SunGraphics2D`
+    /// overriding `java.awt.Graphics.finalize()`) do not require `java.lang.ref.Finalizer`
+    /// registration.
+    #[inline]
+    pub(crate) fn is_empty_finalize(method: &Method) -> bool {
+        !method.is_native()
+            && !method.is_abstract()
+            && !method
+                .access_flags()
+                .contains(MethodAccessFlags::SYNCHRONIZED)
+            && matches!(
+                method.code().as_slice(),
+                [ristretto_classfile::attributes::Instruction::Return]
+            )
+    }
+
+    /// Returns `true` if this class (excluding `java/lang/Object`) declares a non-empty instance
     /// `finalize()V` override.
     #[must_use]
     pub fn declares_finalizer(&self) -> bool {
         self.name() != "java/lang/Object"
             && self
                 .method("finalize", "()V")
-                .is_some_and(|m| !m.is_static())
+                .is_some_and(|m| !m.is_static() && !m.is_private() && !Self::is_empty_finalize(&m))
     }
 
     /// Returns `true` if any linked subclass of this class overrides `java/lang/Object.finalize()V`.

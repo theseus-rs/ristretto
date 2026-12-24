@@ -88,9 +88,21 @@ pub const THIN_CONTENDED_BITS: u64 = 0b11 << LOCK_SHIFT;
 pub const HASH_BIT: u64 = 1 << 14;
 /// Bit 15: LOS object allocated outside the contiguous arena via `std::alloc`.
 pub const EXTERNAL_LOS_BIT: u64 = 1 << 15;
-/// Bits 16..63: 48-bit identity hash, `ObjectId`, thin-lock owner, or monitor index.
+/// Bits 16..52: 36-bit identity hash / `ObjectId` (up to ~68.7B unique identities).
 pub const ID_HASH_SHIFT: u32 = 16;
-pub const ID_HASH_MASK: u64 = !((1u64 << ID_HASH_SHIFT) - 1);
+pub const ID_HASH_BITS: u32 = 36;
+pub const ID_HASH_VALUE_MASK: u64 = (1u64 << ID_HASH_BITS) - 1;
+pub const ID_HASH_MASK: u64 = ID_HASH_VALUE_MASK << ID_HASH_SHIFT;
+/// Bits 52..64: 12-bit biased-lock owner thread ID (`0` = unbiased, `1..=4095` = biased owner),
+/// completely disjoint from `HASH_BIT` and `ID_HASH_MASK` so hashed/deflated objects bias freely.
+pub const BIAS_OWNER_SHIFT: u32 = 52;
+pub const BIAS_OWNER_MAX: u64 = (1u64 << (64 - BIAS_OWNER_SHIFT)) - 1;
+pub const BIAS_OWNER_MASK: u64 = BIAS_OWNER_MAX << BIAS_OWNER_SHIFT;
+/// Bitmask selecting the biased-lock check bits (`BIAS_OWNER_MASK | LOCK_MASK`).
+///
+/// An object is biased to a thread with `1 <= bias_id <= BIAS_OWNER_MAX` when
+/// `(mark_word & BIAS_CHECK_MASK) == (bias_id << BIAS_OWNER_SHIFT) | THIN_LOCK_BIT`.
+pub const BIAS_CHECK_MASK: u64 = BIAS_OWNER_MASK | LOCK_MASK;
 
 /// Mask + color value pair for full-cycle header marking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -307,19 +319,19 @@ impl ObjectHeader {
         (self.mark_word.load(Ordering::Relaxed) & IS_REFERENCE_BIT) != 0
     }
 
-    /// Returns or lazily assigns a unique 48-bit identity stored in `mark_word[16..64]`.
+    /// Returns or lazily assigns a unique 36-bit identity stored in `mark_word[16..52]`.
     #[inline]
     pub fn get_or_init_id(&self, allocate_id: impl FnOnce() -> u64) -> u64 {
         let word = self.mark_word.load(Ordering::Acquire);
         if (word & HASH_BIT) != 0 {
-            return word >> ID_HASH_SHIFT;
+            return (word & ID_HASH_MASK) >> ID_HASH_SHIFT;
         }
-        let fresh = allocate_id() & ((1u64 << 48) - 1);
+        let fresh = allocate_id() & ID_HASH_VALUE_MASK;
         let fresh = if fresh == 0 { 1 } else { fresh };
         let mut cur = word;
         loop {
             if (cur & HASH_BIT) != 0 {
-                return cur >> ID_HASH_SHIFT;
+                return (cur & ID_HASH_MASK) >> ID_HASH_SHIFT;
             }
             let next = (cur & !ID_HASH_MASK) | HASH_BIT | (fresh << ID_HASH_SHIFT);
             match self.mark_word.compare_exchange_weak(
@@ -334,12 +346,19 @@ impl ObjectHeader {
         }
     }
 
-    /// Reads an already-assigned 48-bit identity without allocating one.
+    /// Reads an already-assigned 36-bit identity without allocating one.
     #[inline]
     #[must_use]
     pub fn existing_id(&self) -> Option<u64> {
         let word = self.mark_word.load(Ordering::Acquire);
-        ((word & HASH_BIT) != 0).then_some(word >> ID_HASH_SHIFT)
+        ((word & HASH_BIT) != 0).then_some((word & ID_HASH_MASK) >> ID_HASH_SHIFT)
+    }
+
+    /// Returns `true` if `mark_word[52..64]` currently holds a non-zero biased-lock owner ID.
+    #[inline]
+    #[must_use]
+    pub fn is_monitor_biased(&self) -> bool {
+        (self.mark_word.load(Ordering::Acquire) & BIAS_OWNER_MASK) != 0
     }
 }
 
@@ -599,6 +618,10 @@ impl TypePageDir {
     }
 }
 
+/// Number of lock-free flat `type_id -> Class mirror` slots cached directly in [`TypeTable`]
+/// for inline JIT `Object.getClass()` fast paths.
+pub const FAST_CLASS_MIRROR_SLOTS: usize = 8192;
+
 /// Lock-free-read per-collector table mapping `klass_id: u32` -> [`TypeDescriptor`], with safe
 /// post-sweep slot recycling for unloaded classes.
 ///
@@ -610,6 +633,7 @@ pub struct TypeTable {
     next_id: AtomicU32,
     free_ids: std::sync::Mutex<Vec<u32>>,
     active_dynamic: AtomicU32,
+    fast_class_mirrors: Box<[AtomicPtr<ObjectHeader>]>,
 }
 
 // SAFETY: `TypeDescriptor`, `TypePage`, and `TypePageDir` allocations are immutable once published and freed in `Drop`.
@@ -671,6 +695,10 @@ impl TypeTable {
             next_id: AtomicU32::new(FIRST_DYNAMIC_TYPE_ID),
             free_ids: std::sync::Mutex::new(Vec::new()),
             active_dynamic: AtomicU32::new(0),
+            fast_class_mirrors: std::iter::repeat_with(|| AtomicPtr::new(std::ptr::null_mut()))
+                .take(FAST_CLASS_MIRROR_SLOTS)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
         };
         let primitives: [(u32, u8); 8] = [
             (TYPE_ID_BOOLEAN_ARRAY, 1),
@@ -792,9 +820,29 @@ impl TypeTable {
             .get(slot_idx)
             .expect("TypeTable slot index verified within bounds");
         let raw = Box::into_raw(Box::new(CompiledTypeEntry::from_descriptor(descriptor)));
+        if let Some(mirror_slot) = self.fast_class_mirrors.get(index) {
+            mirror_slot.store(std::ptr::null_mut(), Ordering::Release);
+        }
         slot.store(raw, Ordering::Release);
         self.active_dynamic.fetch_add(1, Ordering::Relaxed);
         id
+    }
+
+    /// Returns the pinned raw pointer to the flat `FAST_CLASS_MIRROR_SLOTS`-entry
+    /// `type_id -> *mut ObjectHeader` cache for inline JIT `Object.getClass()` dispatch.
+    #[inline]
+    #[must_use]
+    pub fn fast_class_mirrors_ptr(&self) -> *const usize {
+        self.fast_class_mirrors.as_ptr().cast::<usize>()
+    }
+
+    /// Publishes or clears the cached `java.lang.Class` mirror header for `id` in the flat
+    /// `Object.getClass()` fast table (ignored if `id >= FAST_CLASS_MIRROR_SLOTS`).
+    #[inline]
+    pub fn set_fast_class_mirror(&self, id: u32, mirror: *mut ObjectHeader) {
+        if let Some(slot) = self.fast_class_mirrors.get(id as usize) {
+            slot.store(mirror, Ordering::Release);
+        }
     }
 
     /// Associates unloadable class mirror headers with `id` so live instances/arrays keep their
@@ -863,6 +911,9 @@ impl TypeTable {
         let old_ptr = entry_slot.swap(std::ptr::null_mut(), Ordering::AcqRel);
         if old_ptr.is_null() {
             return false;
+        }
+        if let Some(mirror_slot) = self.fast_class_mirrors.get(index) {
+            mirror_slot.store(std::ptr::null_mut(), Ordering::Release);
         }
         // SAFETY: caller guarantees zero live references to `id` remain after Full GC sweep;
         // `old_ptr` was allocated via `Box::into_raw` in `register`.
@@ -1362,5 +1413,20 @@ mod tests {
         assert!(table.unregister(id));
         // Double unregister returns false on already-cleared slot.
         assert!(!table.unregister(id));
+    }
+
+    #[test]
+    fn get_or_init_id_never_produces_zero_on_36bit_wrap() {
+        let hdr = ObjectHeader {
+            mark_word: AtomicU64::new(0),
+            type_id: 1,
+            aux: 0,
+        };
+        // Value whose low 36 bits wrap to zero (`1 << ID_HASH_BITS`) must map to 1, never 0.
+        let assigned = hdr.get_or_init_id(|| 1u64 << ID_HASH_BITS);
+        assert_eq!(assigned, 1);
+        assert_ne!(hdr.mark_word.load(Ordering::Acquire) & HASH_BIT, 0);
+        // Subsequent call observes the cached ID without invoking the generator again.
+        assert_eq!(hdr.get_or_init_id(|| 999), 1);
     }
 }

@@ -490,17 +490,22 @@ impl Tlab {
         slot.shadow_frame_top
             .store(self.shadow_frame_top.cast_mut(), Ordering::Release);
         #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
-        slot.acknowledge_self_with_epoch_recorded(
+        slot.acknowledge_self_with_epochs_recorded(
             collector.handshake().epoch_atomic(),
+            collector.handshake().fence_epoch_atomic(),
             collector.pause_recorder(),
             |ptr| {
-                collector.enqueue_mark_root(ptr);
+                collector.enqueue_mark_root_if_marking(ptr);
             },
         );
         #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
-        slot.acknowledge_self_with_epoch(collector.handshake().epoch_atomic(), |ptr| {
-            collector.enqueue_mark_root(ptr);
-        });
+        slot.acknowledge_self_with_epochs(
+            collector.handshake().epoch_atomic(),
+            collector.handshake().fence_epoch_atomic(),
+            |ptr| {
+                collector.enqueue_mark_root_if_marking(ptr);
+            },
+        );
         collector.handshake().record_mutator_ttsp();
         // Re-read after handshake in case mark color flipped.
         self.alloc_mark_word = collector.current_alloc_mark_word();
@@ -577,6 +582,34 @@ fn has_pending_jit_tlab_for(slot: &MutatorSlot) -> bool {
             !pending.flushed && std::ptr::eq(pending.slot_ptr, slot)
         })
         .unwrap_or(false)
+}
+
+/// Flushes any deferred JIT TLAB bump state for `slot` into `slot.tlab` before detaching.
+#[inline]
+pub(crate) fn flush_pending_jit_tlab_for_slot(slot: &MutatorSlot) {
+    if has_pending_jit_tlab_for(slot) {
+        let mut guard = slot
+            .tlab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tlab) = guard.as_mut() {
+            flush_pending_jit_tlab_into(tlab, slot);
+        }
+    }
+}
+
+/// Temporarily clears the thread-local `CURRENT_CONTEXT` pointer and returns its previous value.
+#[inline]
+pub(crate) fn clear_current_context_tls() -> *const ExecutionContextInner {
+    CURRENT_CONTEXT
+        .try_with(|cell| cell.replace(std::ptr::null()))
+        .unwrap_or(std::ptr::null())
+}
+
+/// Restores the thread-local `CURRENT_CONTEXT` pointer saved by [`clear_current_context_tls`].
+#[inline]
+pub(crate) fn restore_current_context_tls(prev: *const ExecutionContextInner) {
+    let _ = CURRENT_CONTEXT.try_with(|cell| cell.set(prev));
 }
 
 /// Returns the currently attached `MutatorSlot` on this OS thread, if any.
@@ -877,6 +910,7 @@ impl ExecutionContext {
                 flush_pending_jit_tlab_into(tlab, &self.inner.slot);
             }
         }
+        crate::handshake::run_detach_hooks();
         let prev_ctx = CURRENT_CONTEXT
             .try_with(|cell| {
                 let old = cell.get();
@@ -1098,22 +1132,45 @@ impl ExecutionContext {
         };
         drop(guard);
         #[cfg(target_family = "wasm")]
-        if self.inner.collector.satb_is_active() && !crate::cell::has_guards() {
-            while !self.inner.collector.step() {}
-            let guard = self
-                .inner
-                .slot
-                .tlab
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(tlab) = guard.as_ref() {
-                return (tlab.cursor, tlab.limit, tlab.alloc_mark_word);
+        if self.inner.collector.is_cycle_active() && !crate::cell::has_guards() {
+            // Use a plain module-level atomic counter (single-threaded wasm32, no TLS) because
+            // `wasm32-wasip3` resets `thread_local!` state across component export calls.
+            static WASM_SAFEPOINT_GC_STRIDE: AtomicU8 = AtomicU8::new(0);
+            // Adaptively pace incremental GC steps on single-threaded Wasm based on heap occupancy:
+            // spread normal Young GCs smoothly over ~2s (~2% CPU, avoiding multi-percent
+            // throughput cliffs on interactive frame pacing) while accelerating seamlessly under
+            // higher heap occupancy so tight-heap workloads never stall on allocation assists.
+            let max_heap = self.inner.collector.max_heap_bytes();
+            let mask: u8 = if max_heap == usize::MAX {
+                3
+            } else {
+                let live = self.inner.collector.live_bytes();
+                if live >= crate::pacing::mul_percent(max_heap, 75) {
+                    1
+                } else {
+                    3
+                }
+            };
+            let next = WASM_SAFEPOINT_GC_STRIDE
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if (next & mask) == 0 {
+                let _ = self.inner.collector.step();
+                let guard = self
+                    .inner
+                    .slot
+                    .tlab
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(tlab) = guard.as_ref() {
+                    return (tlab.cursor, tlab.limit, tlab.alloc_mark_word);
+                }
+                return (
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    self.inner.collector.current_alloc_mark_word(),
+                );
             }
-            return (
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                self.inner.collector.current_alloc_mark_word(),
-            );
         }
         res
     }

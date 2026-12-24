@@ -12,14 +12,17 @@ pub(crate) mod wasm_backend;
 
 pub use abi::{
     AastoreIc, AbiLayout, AllocIc, CallIc, CallIcMega, CallIcPopulateGuard, CallIcTarget,
-    DeoptFrameDesc, DeoptReason, DeoptSite, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL,
-    FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastFunction, FastIcTable,
-    FastJitContext, FastShadowFrame, FastValueKind, FastVectorTypeIds, FieldIc, FlatHeapAbi,
-    IndyIc, InlineFrameEntry, LdcIc, MAX_FAST_CALL_DEPTH, MAX_REG_ARGS, PIC_ENTRIES, StaticIc,
-    TYPE_CHECK_CACHE_LEN, TypeCheckIc, WasmJitHost, header_bits, symbols,
+    DeoptFrameDesc, DeoptReason, DeoptSite, DeoptTrapSite, FAST_INVOKE_INTERFACE,
+    FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC, FAST_INVOKE_VIRTUAL, FastFieldKind, FastFunction,
+    FastIcTable, FastJitContext, FastShadowFrame, FastValueKind, FastVectorTypeIds, FieldIc,
+    FlatHeapAbi, IndyIc, InlineFrameEntry, InvokeSlowSite, LdcIc, MAX_FAST_CALL_DEPTH,
+    MAX_REG_ARGS, PIC_ENTRIES, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc, WasmJitHost,
+    header_bits, symbols,
 };
 pub use compiler::{
-    FastCompiler, InlineCalleeCallback, InlineCalleeKind, InlineProvider, ResolvedAllocInfo,
-    ResolvedFieldLayout, ResolvedInstanceField, ResolvedStaticField, SpeculativeCalleeCallback,
+    BundledCalleeCallback, FastCompiler, InlineCalleeCallback, InlineCalleeKind, InlineProvider,
+    IntegerLayout, ResolvedAllocInfo, ResolvedFieldLayout, ResolvedIndyTarget,
+    ResolvedInstanceField, ResolvedStaticField, ResolvedTypeCheck, SpeculativeCalleeCallback,
+    StringLayout,
 };
 pub use wasm_backend::CompiledWasmModule;

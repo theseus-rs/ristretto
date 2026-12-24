@@ -24,7 +24,10 @@ fn compile_fast_jit_fixture() -> Result<PathBuf> {
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let source = root.join("tests/fixtures/fast_jit");
-    let output = root.join("../target/fast-jit-fixtures");
+    let output = root.join(format!(
+        "../target/fast-jit-fixtures-{}",
+        std::process::id()
+    ));
     let home = common::java::home(JAVA_25_VERSION)?;
     common::java::compile(
         &home,
@@ -239,6 +242,47 @@ fn fast_jit_xbatch_compiles_synchronously_on_first_call() -> Result<()> {
             .as_i32()?;
         assert_eq!(gc_stress, 1);
 
+        assert_eq!(
+            vm.try_invoke(
+                "Test",
+                "runTryCatchMergeNullCheckRegression()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?,
+            1
+        );
+        assert_eq!(
+            vm.try_invoke(
+                "Test",
+                "runInitInlinedGetterFinalFieldRegression()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?,
+            64 * 42
+        );
+        assert_eq!(
+            vm.try_invoke(
+                "Test",
+                "runSynchronizedChaFallbackRegression()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?,
+            200
+        );
+        assert_eq!(
+            vm.try_invoke(
+                "Test",
+                "runLeafCatchStackOverflowRegression()I",
+                &[] as &[Value],
+            )
+            .await?
+            .as_i32()?,
+            77
+        );
+
         // Host errors (`Error::Exit`) use sentinel `HOST_ERROR_SENTINEL` (0x1) and must unwind
         // past Java `finally` (`catch_type == 0`) blocks rather than passing 0x1 into Java code.
         // Run this last on `vm` because `System.exit(42)` marks the VM as halted.
@@ -373,6 +417,84 @@ fn fast_jit_missing_catch_class_propagates_ncdfe_past_catch_all() -> Result<()> 
                 "catch-all finally must not run on catch-type resolution error (interpreted={interpreted})"
             );
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn fast_jit_invokevirtual_get_class_on_interface_throws_icce() -> Result<()> {
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Method, MethodAccessFlags,
+    };
+
+    let mut cp = ConstantPool::default();
+    let this_class = cp.add_class("JitInterfaceGetClassTest")?;
+    let super_class = cp.add_class("java/lang/Object")?;
+    let runnable_class = cp.add_class("java/lang/Runnable")?;
+    let bad_get_class = cp.add_method_ref(runnable_class, "getClass", "()Ljava/lang/Class;")?;
+    let run_name = cp.add_utf8("run")?;
+    let run_desc = cp.add_utf8("(Ljava/lang/Object;)Ljava/lang/Class;")?;
+    let code_name = cp.add_utf8("Code")?;
+
+    let cf = ClassFile {
+        version: ristretto_classfile::JAVA_21,
+        access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+        constant_pool: cp,
+        this_class,
+        super_class,
+        methods: vec![Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: run_name,
+            descriptor_index: run_desc,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 1,
+                max_locals: 1,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokevirtual(bad_get_class),
+                    Instruction::Areturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        }],
+        ..Default::default()
+    };
+
+    let mut bytes = Vec::new();
+    cf.to_bytes(&mut bytes)?;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("JitInterfaceGetClassTest.class"), &bytes)?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let config = ConfigurationBuilder::new()
+            .java_version(JAVA_25_VERSION)
+            .class_path(ClassPath::from(&[dir.path().to_path_buf()]))
+            .verify_mode(ristretto_vm::VerifyMode::None)
+            .batch_compilation(false)
+            .interpreted(false)
+            .build()?;
+        let vm = VM::new(config).await?;
+        let obj = vm.object("java/lang/Object", "", &[] as &[Value]).await?;
+        let res = vm
+            .try_invoke(
+                "JitInterfaceGetClassTest",
+                "run(Ljava/lang/Object;)Ljava/lang/Class;",
+                &[obj],
+            )
+            .await;
+        let Err(ristretto_vm::Error::Throwable(throwable)) = res else {
+            panic!("expected Throwable(IncompatibleClassChangeError), got {res:?}");
+        };
+        assert_eq!(
+            throwable.as_object_ref()?.class().name(),
+            "java/lang/IncompatibleClassChangeError",
+        );
         Ok(())
     })
 }

@@ -502,8 +502,6 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
-            // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
-            let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let obj_tid = obj_rooted.type_id();
@@ -534,9 +532,13 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
             };
             match res {
                 Ok(target) => {
-                    populate_type_check_ic(ic, ic_table, &target, &gc);
-                    if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
-                        ic.record_positive_tid(obj_tid);
+                    if !ic_ptr.is_null() {
+                        // SAFETY: non-null `ic_ptr` points to a pinned `TypeCheckIc` in `ic_table`.
+                        let ic = unsafe { &*ic_ptr };
+                        populate_type_check_ic(ic, ic_table, &target, &gc);
+                        if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                            ic.record_positive_tid(obj_tid);
+                        }
                     }
                 }
                 Err(err) => {
@@ -572,8 +574,6 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
-            // SAFETY: `ic_ptr` points to a pinned `TypeCheckIc` owned by the compiled function's IC table.
-            let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let obj_tid = obj_rooted.type_id();
@@ -594,9 +594,17 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
             };
             match res {
                 Ok((target, ok)) => {
-                    populate_type_check_ic(ic, ic_table, &target, &gc);
-                    if ok && obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
-                        ic.record_positive_tid(obj_tid);
+                    if !ic_ptr.is_null() {
+                        // SAFETY: non-null `ic_ptr` points to a pinned `TypeCheckIc` in `ic_table`.
+                        let ic = unsafe { &*ic_ptr };
+                        populate_type_check_ic(ic, ic_table, &target, &gc);
+                        if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                            if ok {
+                                ic.record_positive_tid(obj_tid);
+                            } else {
+                                ic.record_negative_tid(obj_tid);
+                            }
+                        }
                     }
                     i32::from(ok)
                 }

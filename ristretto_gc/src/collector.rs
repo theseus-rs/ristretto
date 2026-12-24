@@ -84,7 +84,16 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------------------------------------------------------
 
 /// Number of Immix blocks prepared (bitmap-cleared) per parallel / incremental `Preparing` slice.
-const PREP_BATCH_SIZE: usize = 32;
+#[cfg(not(target_family = "wasm"))]
+const PREP_BATCH_SIZE: usize = 128;
+#[cfg(target_family = "wasm")]
+const PREP_BATCH_SIZE: usize = 16;
+
+/// Number of Immix blocks swept per parallel / incremental `Sweeping` slice.
+#[cfg(not(target_family = "wasm"))]
+const SWEEP_BATCH_SIZE: usize = 32;
+#[cfg(target_family = "wasm")]
+const SWEEP_BATCH_SIZE: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CycleStage {
@@ -394,6 +403,8 @@ pub struct GarbageCollector {
     verbose: AtomicBool,
     /// Serializes phase transitions and step execution (never acquired on mutator fast paths).
     step_lock: Mutex<()>,
+    /// Serializes rare biased-lock handshakes so concurrent revokers coordinate cleanly.
+    bias_revoke_lock: Mutex<()>,
     /// Incremental cycle state machine.
     cycle: Mutex<CycleState>,
     /// Condition variable notifying workers and callers of cycle start/completion.
@@ -548,6 +559,7 @@ impl GarbageCollector {
             peak_heap_bytes: AtomicUsize::new(0),
             verbose: AtomicBool::new(false),
             step_lock: Mutex::new(()),
+            bias_revoke_lock: Mutex::new(()),
             cycle: Mutex::new(CycleState::default()),
             cycle_cv: Condvar::new(),
             work_pool: MarkWorkPool::new(),
@@ -763,6 +775,20 @@ impl GarbageCollector {
                 .allocation_stall
                 .record_duration(started.map(|t| t.elapsed()));
         }
+    }
+
+    /// Returns `true` while a collection cycle is currently in progress.
+    #[inline]
+    #[must_use]
+    pub fn is_cycle_active(&self) -> bool {
+        self.cycle_active.load(Ordering::Acquire)
+    }
+
+    /// Returns the current live managed heap bytes (lock-free atomic read).
+    #[inline]
+    #[must_use]
+    pub fn live_bytes(&self) -> usize {
+        self.managed_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns true if execution contexts are supported (always true on Immix).
@@ -1283,7 +1309,7 @@ impl GarbageCollector {
                 CycleStage::Sweeping => {
                     let total = cycle.sweep_blocks.len();
                     let start = cycle.sweep_cursor;
-                    let end = start.saturating_add(32).min(total);
+                    let end = start.saturating_add(SWEEP_BATCH_SIZE).min(total);
                     if start < end {
                         cycle.sweep_cursor = end;
                         cycle.active_sweepers += 1;
@@ -1492,7 +1518,15 @@ impl GarbageCollector {
         // cycle startup.
         self.active_mark_barriers
             .store(MARK_BARRIERS_OPEN, Ordering::Release);
-        self.satb_active.store(1, Ordering::SeqCst);
+        // Encode `1` for Full GC and `2` for Young GC so JIT SATB write barriers can inline-skip
+        // `OLD_BIT` objects during Young collections without crossing FFI (`!= 0` stays true for
+        // both, and `1` preserves Full-GC / existing test expectations).
+        let satb_mode: u8 = if cycle.kind == CollectionKind::Full {
+            1
+        } else {
+            2
+        };
+        self.satb_active.store(satb_mode, Ordering::SeqCst);
 
         if let Some(started) = cycle.prep_started_at.take() {
             let elapsed = started.elapsed();

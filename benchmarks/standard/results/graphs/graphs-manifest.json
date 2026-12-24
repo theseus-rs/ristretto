@@ -1,6 +1,6 @@
 {
-  "category_geomean.svg": "58b23ea10d14efed5c0fee93c44d0cbafb1be667c1e329604287ffce662b8c61",
-  "memory_peak_rss.svg": "588404d807bbdaba2a923e0b387fd9b5fd2cc0a5e15ce2dcd78b80f084647511",
-  "normalized_vs_c2.svg": "d01b86e34a757d5b6720acf8c13642a0d4d30c4e95bb65df7dfc0cfc1619a905",
-  "warmup_curves.svg": "533e37174c8451eff637d572e746c3761d5e6fab0f4f013212708666d39568aa"
+  "category_geomean.svg": "1db39b5d310ece30eac0f7969a63e87f4b293295af2832142a8446af1f235b6b",
+  "memory_peak_rss.svg": "51bbed76777b1fb03930767dbb8d8c5e6a4ea66239d2129b336dcd98f98cb7b9",
+  "normalized_vs_c2.svg": "773285cae27aba221f6326c997505749b0b5249f009b35bf0a28b26d8a4770b0",
+  "warmup_curves.svg": "dc26f6dcc083629c9bd619817b71a31abbf0985c0b2530b3100887c1ce997802"
 }

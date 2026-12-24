@@ -30,7 +30,7 @@ const MIN_BOUNDED_TRIGGER_BYTES: usize = 256 * 1024;
 /// Default DATAS headroom multiplier (`1.0` == 2x live set, matching `GOGC=100`).
 const DEFAULT_HEADROOM_MULTIPLIER: f64 = 1.0;
 const MIN_HEADROOM_MULTIPLIER: f64 = 0.35;
-const MAX_HEADROOM_MULTIPLIER: f64 = 2.0;
+const MAX_HEADROOM_MULTIPLIER: f64 = 3.0;
 
 /// EWMA smoothing coefficients.
 const ALPHA_ALLOC_RATE: f64 = 0.30;
@@ -119,6 +119,16 @@ pub(crate) struct CycleCompletionOutput {
     pub should_trigger_old_gc: bool,
 }
 
+/// Computes `(value * percent) / 100` without intermediate overflow on 32-bit targets (such as
+/// `wasm32`, where `256 MiB * 88` exceeds `u32::MAX`).
+#[inline]
+#[must_use]
+pub(crate) const fn mul_percent(value: usize, percent: usize) -> usize {
+    (value / 100)
+        .saturating_mul(percent)
+        .saturating_add(((value % 100).saturating_mul(percent)) / 100)
+}
+
 /// Adaptive ZGC/Go pacing and .NET DATAS dynamic heap & worker controller.
 #[derive(Debug)]
 pub(crate) struct PacingController {
@@ -158,6 +168,10 @@ pub(crate) struct PacingController {
     old_mortality_ppm: u64,
     /// Completed Full GC cycles observed (for adaptive tenuring warmup).
     full_samples: u64,
+    /// Surviving `GEN_OLD` occupancy recorded at the end of the most recent Full GC cycle,
+    /// preventing back-to-back Full GC thrashing when a permanently-live old generation exceeds
+    /// the static IHOP percentage.
+    last_full_old_gen_bytes: usize,
     /// EWMA promotion rate into `GEN_OLD` (bytes/sec).
     promotion_rate_bps: f64,
     /// Adaptive G1-style IHOP threshold (bytes) for triggering old/full collection.
@@ -204,6 +218,7 @@ impl PacingController {
             high_survival_streak: 0,
             old_mortality_ppm: 0,
             full_samples: 0,
+            last_full_old_gen_bytes: 0,
             promotion_rate_bps: 0.0,
             ihop_bytes: initial_ihop,
             thresholds: PacingThresholds {
@@ -498,6 +513,7 @@ impl PacingController {
         // 8. G1/V8 dynamic tenuring age & adaptive IHOP old-gen occupancy trigger (P2A).
         if input.kind == CollectionKind::Full {
             self.full_samples = self.full_samples.saturating_add(1);
+            self.last_full_old_gen_bytes = input.old_gen_bytes;
             if let Some(mort_ppm) = input.old_mortality_ppm {
                 if self.full_samples == 1 {
                     self.old_mortality_ppm = mort_ppm;
@@ -559,9 +575,15 @@ impl PacingController {
             self.full_cycle_ns,
             self.full_cycle_var,
         );
+        let old_gen_growth_floor = if self.full_samples == 0 {
+            0
+        } else {
+            let min_growth = (self.last_full_old_gen_bytes / 8).max(BLOCK_SIZE * 16);
+            self.last_full_old_gen_bytes.saturating_add(min_growth)
+        };
         let should_trigger_old_gc = input.kind == CollectionKind::Young
             && config.allocation_threshold != usize::MAX
-            && input.old_gen_bytes >= self.ihop_bytes;
+            && input.old_gen_bytes >= self.ihop_bytes.max(old_gen_growth_floor);
 
         CycleCompletionOutput {
             thresholds: self.thresholds,
@@ -583,13 +605,13 @@ impl PacingController {
     ) -> usize {
         let cap = config.soft_max_heap_bytes.min(config.max_heap_bytes);
         let basis = if cap < usize::MAX {
-            cap.min(soft_heap_target.max((cap * 60) / 100))
+            cap.min(soft_heap_target.max(mul_percent(cap, 60)))
         } else {
             soft_heap_target
         };
-        let min_ihop = ((basis * MIN_IHOP_PERCENT) / 100).max(BLOCK_SIZE * 4);
-        let max_ihop = ((basis * MAX_IHOP_PERCENT) / 100).max(min_ihop);
-        let default_ihop = ((basis * DEFAULT_IHOP_PERCENT) / 100).clamp(min_ihop, max_ihop);
+        let min_ihop = mul_percent(basis, MIN_IHOP_PERCENT).max(BLOCK_SIZE * 4);
+        let max_ihop = mul_percent(basis, MAX_IHOP_PERCENT).max(min_ihop);
+        let default_ihop = mul_percent(basis, DEFAULT_IHOP_PERCENT).clamp(min_ihop, max_ihop);
 
         if promotion_rate_bps <= 0.0 || full_cycle_ns <= 0.0 {
             return default_ihop;
@@ -662,8 +684,12 @@ impl PacingController {
             MAX_ASSIST_STEPS_PER_REFILL
         };
 
-        // Small hole refills (< 4 KiB) do at most 1 step unless critically close to ceiling.
-        if min_bytes < 4096 && pressure_milli < 950 {
+        // Small hole refills (< 4 KiB) or cooperative single-threaded mutators (`!has_background_workers`)
+        // perform at most 1 incremental step per refill until critically close to the hard ceiling,
+        // keeping per-allocation pause latency well under a single display frame budget.
+        if (!has_background_workers && pressure_milli < 970)
+            || (min_bytes < 4096 && pressure_milli < 950)
+        {
             base_steps.min(1)
         } else {
             base_steps
@@ -717,7 +743,7 @@ impl PacingController {
             };
             base.max(config.initial_heap_bytes)
         } else {
-            ((ceiling * 60) / 100)
+            mul_percent(ceiling, 60)
                 .max(config.initial_heap_bytes.min(ceiling))
                 .max(MIN_BOUNDED_TRIGGER_BYTES.min(ceiling))
         }
@@ -729,7 +755,7 @@ impl PacingController {
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "DATAS headroom multiplier is bounded in 0.35..=2.0"
+            reason = "DATAS headroom multiplier is bounded in 0.35..=3.0"
         )]
         let desired = ((live_basis as f64) * (1.0 + self.headroom_multiplier))
             .min(usize::MAX as f64) as usize;
@@ -818,7 +844,7 @@ impl PacingController {
 
         let proactive_headroom = predicted_alloc
             .saturating_add(safety_reserve)
-            .min((target * 55) / 100);
+            .min(mul_percent(target, 55));
         // Never set `occupancy_trigger` below current `live_bytes` (plus minimum post-GC headroom),
         // or a steady-state live set will re-trigger proactive collection on every single TLAB refill.
         let min_post_gc_headroom = (target / 8).max(MIN_BOUNDED_TRIGGER_BYTES);
@@ -829,7 +855,7 @@ impl PacingController {
             .max(floor_above_live);
         if soft_cap < usize::MAX {
             // Never delay proactive trigger past 85% of the effective cap.
-            occupancy_trigger = occupancy_trigger.min((soft_cap * 85) / 100);
+            occupancy_trigger = occupancy_trigger.min(mul_percent(soft_cap, 85));
         }
 
         // Adaptive young debt trigger scales with DATAS headroom (`target - live`) so large

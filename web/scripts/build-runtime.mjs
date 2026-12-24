@@ -37,7 +37,7 @@ if (!process.argv.includes('--skip-rust')) {
       env: {
         ...process.env,
         CARGO_TARGET_WASM32_WASIP3_RUSTFLAGS:
-          '-C link-arg=-zstack-size=8388608 -C link-arg=--export-table -C link-arg=--growable-table',
+          '-C link-arg=-zstack-size=8388608 -C link-arg=--export-table -C link-arg=--growable-table -C target-feature=+simd128,+bulk-memory',
       },
     },
   );

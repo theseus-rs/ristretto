@@ -1,8 +1,8 @@
+use super::alloc::alloc_flat_slow_raw;
 use super::exceptions::record_error;
 use super::{
     arc_method_from_ptr, arc_owner_from_ptr, ctx_and_vm, decode_field_bits, encode_opt_value,
-    field_type_to_fast_kind, guard_ffi, root_thin_lock, run_async_gc_safe_coop_then,
-    with_fast_jit_stack,
+    field_type_to_fast_kind, guard_ffi, run_async_gc_safe_coop_then, with_fast_jit_stack,
 };
 use crate::JavaError::NullPointerException;
 use crate::instruction::{
@@ -38,8 +38,6 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
         ctx,
         "jit_fast_invokedynamic_slow",
         std::panic::AssertUnwindSafe(|| {
-            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
-            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: `ic_ptr` points to a pinned `IndyIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             let raw_args_slice = if nargs > 0 {
@@ -63,17 +61,22 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     )]
                     let type_id = payload as u32;
                     let alloc_size = (payload >> 32) as usize;
-                    return execute_construct_fast(
-                        jit_ctx,
-                        vm_ctx,
-                        bci,
-                        type_id,
-                        alloc_size,
-                        ctor_fn_addr,
-                        raw_args_slice,
-                    );
+                    // SAFETY: `ctx` is live and no `&mut FastJitContext`/`&mut FastVmContext` is active.
+                    return unsafe {
+                        execute_construct_fast(
+                            ctx,
+                            bci,
+                            type_id,
+                            alloc_size,
+                            ctor_fn_addr,
+                            raw_args_slice,
+                        )
+                    };
                 }
             }
+
+            // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
+            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
 
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by `FastIcTable`.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
@@ -290,17 +293,47 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         }
                         populate_indy_slow_only(ic, ic_table, call_epoch);
                     } else {
+                        if let Some(obj) = &object_owner
+                            && let Ok(target_class) = obj.object_class()
+                            && !target_class.is_unloadable()
+                            && let Ok(type_id) = target_class.gc_type_id(vm_ctx.gc)
+                            && type_id != 0
+                            && let Some(compiler) = vm_ctx.vm.compiler()
+                        {
+                            compiler.record_indy_constant_object(
+                                method_ptr as usize,
+                                site_bci,
+                                target_class,
+                                type_id,
+                                obj.clone(),
+                                encoded,
+                            );
+                        }
                         populate_indy_constant(ic, ic_table, call_epoch, encoded, object_owner);
                     }
                     encoded as i64
                 }
                 Ok(IndySlowOutcome::ConstructFast {
                     target_class,
+                    ctor_method,
                     type_id,
                     alloc_size,
                     ctor_fn,
                     ..
                 }) => {
+                    if !caller_unloadable
+                        && !target_class.is_unloadable()
+                        && let Some(compiler) = vm_ctx.vm.compiler()
+                    {
+                        compiler.record_indy_construct(
+                            method_ptr as usize,
+                            site_bci,
+                            target_class.clone(),
+                            ctor_method,
+                            type_id,
+                            alloc_size,
+                        );
+                    }
                     let ctor_fn_addr = ctor_fn.entry_point_addr();
                     populate_indy_construct(
                         ic,
@@ -311,15 +344,18 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         alloc_size,
                         &ctor_fn,
                     );
-                    execute_construct_fast(
-                        jit_ctx,
-                        vm_ctx,
-                        bci,
-                        type_id,
-                        alloc_size as usize,
-                        ctor_fn_addr,
-                        &raw_args,
-                    )
+                    let _ = (jit_ctx, vm_ctx);
+                    // SAFETY: `ctx` is live and `&mut FastJitContext`/`&mut FastVmContext` were dropped.
+                    unsafe {
+                        execute_construct_fast(
+                            ctx,
+                            bci,
+                            type_id,
+                            alloc_size as usize,
+                            ctor_fn_addr,
+                            &raw_args,
+                        )
+                    }
                 }
                 Ok(IndySlowOutcome::FastDirect {
                     callee_fn,
@@ -382,44 +418,34 @@ enum IndySlowOutcome {
     },
 }
 
-fn execute_construct_fast(
-    jit_ctx: &mut FastJitContext,
-    vm_ctx: &mut super::FastVmContext<'_>,
+/// # Safety
+/// `ctx` must point to the live `FastJitContext` pinned on `execute_fast`'s stack, with no active
+/// `&mut FastJitContext` or `&mut FastVmContext` references live in the caller.
+unsafe fn execute_construct_fast(
+    ctx: *mut FastJitContext,
     bci: i32,
     type_id: u32,
     alloc_size: usize,
     ctor_fn_addr: usize,
     raw_args: &[u64],
 ) -> i64 {
-    let href = {
-        let _thin_lock_root = root_thin_lock(jit_ctx, vm_ctx.gc);
-        match vm_ctx.gc_ctx.jit_alloc_flat_slow(
-            jit_ctx.tlab_cursor,
-            jit_ctx.tlab_span_start,
-            jit_ctx.local_alloc_objects,
-            jit_ctx.shadow_frame_top.cast(),
-            alloc_size,
-            type_id,
-            0,
-            0,
-        ) {
-            Ok((href, cur, lim, mw)) => {
-                jit_ctx.tlab_cursor = cur;
-                jit_ctx.tlab_limit = lim;
-                jit_ctx.tlab_span_start = cur;
-                jit_ctx.alloc_mark_word = mw;
-                jit_ctx.local_alloc_objects = 0;
-                href
-            }
-            Err(err) => {
-                record_error(jit_ctx, vm_ctx, bci, err.into());
-                return 0;
-            }
+    // SAFETY: caller guarantees `ctx` is live and unaliased.
+    let href = match unsafe { alloc_flat_slow_raw(ctx, alloc_size, type_id, 0, 0) } {
+        Ok(href) => href,
+        Err(err) => {
+            // SAFETY: `alloc_flat_slow_raw` has returned.
+            let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            record_error(jit_ctx, vm_ctx, bci, err.into());
+            return 0;
         }
     };
 
     // Root the newly allocated instance across the constructor call in case `<init>` triggers GC.
-    let new_obj_root = GcObject::from_live_header_rooted(vm_ctx.gc, href.0);
+    let new_obj_root = {
+        // SAFETY: `vm_ctx` outlives `jit_ctx` and we take only a shared reference to clone `gc`.
+        let vm_ctx = unsafe { &*(*ctx).vm_ctx.cast::<super::FastVmContext<'_>>() };
+        GcObject::from_live_header_rooted(vm_ctx.gc, href.0)
+    };
     let new_obj_bits = href.0 as usize as u64;
     let mut stack_buf = [0u64; 8];
     let mut heap_buf = Vec::new();
@@ -438,11 +464,12 @@ fn execute_construct_fast(
 
     let _ = with_fast_jit_stack(|| {
         // SAFETY: `ctor_fn_addr` is owned by `ic_table` (or the caller's `Arc<FastFunction>`),
-        // `jit_ctx` is live and synced in, `new_obj_root` roots `this`, and the caller's
+        // `ctx` is live and synced in, `new_obj_root` roots `this`, and the caller's
         // `ShadowFrame` roots all reference entries in `raw_args`.
-        unsafe { FastFunction::call_raw_addr(ctor_fn_addr, jit_ctx, ctor_args) }
+        unsafe { FastFunction::call_raw_addr(ctor_fn_addr, ctx, ctor_args) }
     });
-    let result = if jit_ctx.pending_exception != 0 {
+    // SAFETY: `call_raw_addr` has returned.
+    let result = if unsafe { (*ctx).pending_exception } != 0 {
         0
     } else {
         new_obj_bits as i64

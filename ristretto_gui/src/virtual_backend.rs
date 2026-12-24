@@ -221,6 +221,7 @@ impl VirtualWindow {
     }
 
     fn take_dirty_rgba(&mut self) -> Option<WindowFrameUpdate> {
+        const CHUNK_PIXELS: usize = 1024;
         let dirty_rect = self.dirty.take()?;
         let clamped = clamp_rect(dirty_rect, self.geometry.width, self.geometry.height);
         if clamped.is_empty() {
@@ -231,28 +232,75 @@ impl VirtualWindow {
         let origin_y = usize::try_from(clamped.y.max(0)).unwrap_or(0);
         let patch_width = clamped.width as usize;
         let patch_height = clamped.height as usize;
-        let mut rgba = vec![0u8; patch_width * patch_height * 4];
+        let byte_len = patch_width.saturating_mul(patch_height).saturating_mul(4);
+        let mut rgba = Vec::with_capacity(byte_len);
         let transparent = self.transparent;
-        for (dst_row_idx, row) in (origin_y..(origin_y + patch_height)).enumerate() {
-            let row_start = row * stride + origin_x;
-            let row_end = (row_start + patch_width).min(self.pixels.len());
-            let Some(pixel_row) = self.pixels.get(row_start..row_end) else {
-                continue;
-            };
-            let dst_base = dst_row_idx * patch_width * 4;
-            let Some(dst_bytes) = rgba.get_mut(dst_base..dst_base + pixel_row.len() * 4) else {
-                continue;
-            };
-            let (dst_pixels, _) = dst_bytes.as_chunks_mut::<4>();
-            if transparent {
-                for (&argb, dst) in pixel_row.iter().zip(dst_pixels) {
-                    let [b, g, r, a] = argb.to_le_bytes();
-                    *dst = [r, g, b, a];
+        // Pack pixels through an L1-resident staging chunk so we skip a full-frame zero-fill
+        // of `rgba` (e.g. ~1 MiB per 640x400 frame) while keeping the inner swizzle 8-wide
+        // SIMD-vectorizable (`wasm32+simd128` / `x86_64` SSE2/AVX2).
+        let mut scratch = [[0u8; 4]; CHUNK_PIXELS];
+        let pack_slice =
+            |pixel_slice: &[u32], rgba: &mut Vec<u8>, scratch: &mut [[u8; 4]; CHUNK_PIXELS]| {
+                for src_chunk in pixel_slice.chunks(CHUNK_PIXELS) {
+                    let Some(dst_slice) = scratch.get_mut(..src_chunk.len()) else {
+                        continue;
+                    };
+                    let (src_8, src_rem) = src_chunk.as_chunks::<8>();
+                    let (dst_8, dst_rem) = dst_slice.as_chunks_mut::<8>();
+                    if transparent {
+                        for (sc, dc) in src_8.iter().zip(dst_8.iter_mut()) {
+                            for (&argb, dst) in sc.iter().zip(dc.iter_mut()) {
+                                let rgba_word = (argb & 0xFF00_FF00)
+                                    | ((argb & 0x00FF_0000) >> 16)
+                                    | ((argb & 0x0000_00FF) << 16);
+                                *dst = rgba_word.to_le_bytes();
+                            }
+                        }
+                        for (&argb, dst) in src_rem.iter().zip(dst_rem.iter_mut()) {
+                            let rgba_word = (argb & 0xFF00_FF00)
+                                | ((argb & 0x00FF_0000) >> 16)
+                                | ((argb & 0x0000_00FF) << 16);
+                            *dst = rgba_word.to_le_bytes();
+                        }
+                    } else {
+                        for (sc, dc) in src_8.iter().zip(dst_8.iter_mut()) {
+                            for (&argb, dst) in sc.iter().zip(dc.iter_mut()) {
+                                let rgba_word = (argb & 0x0000_FF00)
+                                    | ((argb & 0x00FF_0000) >> 16)
+                                    | ((argb & 0x0000_00FF) << 16)
+                                    | 0xFF00_0000;
+                                *dst = rgba_word.to_le_bytes();
+                            }
+                        }
+                        for (&argb, dst) in src_rem.iter().zip(dst_rem.iter_mut()) {
+                            let rgba_word = (argb & 0x0000_FF00)
+                                | ((argb & 0x00FF_0000) >> 16)
+                                | ((argb & 0x0000_00FF) << 16)
+                                | 0xFF00_0000;
+                            *dst = rgba_word.to_le_bytes();
+                        }
+                    }
+                    rgba.extend_from_slice(dst_slice.as_flattened());
                 }
-            } else {
-                for (&argb, dst) in pixel_row.iter().zip(dst_pixels) {
-                    let [b, g, r, _] = argb.to_le_bytes();
-                    *dst = [r, g, b, 0xFF];
+            };
+        if origin_x == 0
+            && patch_width == stride
+            && let Some(full_slice) = self
+                .pixels
+                .get(origin_y * stride..origin_y * stride + patch_height * stride)
+        {
+            pack_slice(full_slice, &mut rgba, &mut scratch);
+        } else {
+            for row in origin_y..(origin_y + patch_height) {
+                let row_start = row * stride + origin_x;
+                let row_end = (row_start + patch_width).min(self.pixels.len());
+                let Some(pixel_row) = self.pixels.get(row_start..row_end) else {
+                    rgba.resize(rgba.len() + patch_width * 4, 0);
+                    continue;
+                };
+                pack_slice(pixel_row, &mut rgba, &mut scratch);
+                if pixel_row.len() < patch_width {
+                    rgba.resize(rgba.len() + (patch_width - pixel_row.len()) * 4, 0);
                 }
             }
         }
@@ -1420,5 +1468,126 @@ mod tests {
         backend.destroy_window(id)?;
         assert_eq!(backend.window_list(), Vec::new());
         Ok(())
+    }
+
+    #[test]
+    fn test_take_dirty_rgba_contiguous_subrect_and_transparency() -> Result<()> {
+        let backend = VirtualDisplayBackend::new(800, 600);
+        // 1. Opaque window > 1024 pixels (40x30 = 1200 px) exercises multi-chunk + tail swizzle.
+        let opaque_id = backend.create_window(WindowConfig {
+            title: "Opaque".to_string(),
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 30,
+            visible: true,
+            transparent: false,
+            ..WindowConfig::default()
+        })?;
+        assert!(backend.with_surface_mut(opaque_id, &mut |pixels, _w, _h| {
+            for (idx, px) in pixels.iter_mut().enumerate() {
+                let r = u32::try_from(idx % 251).unwrap_or(0);
+                let g = u32::try_from((idx * 3) % 251).unwrap_or(0);
+                let b = u32::try_from((idx * 7) % 251).unwrap_or(0);
+                // Deliberately leave high alpha byte = 0x12; opaque path must force 0xFF.
+                *px = 0x1200_0000 | (r << 16) | (g << 8) | b;
+            }
+        }));
+        let frames = backend.take_dirty_frames();
+        assert_eq!(frames.len(), 1);
+        if let Some(full) = frames.first() {
+            assert_eq!(full.dirty_rect, Rect::new(0, 0, 40, 30));
+            assert_eq!(full.rgba.len(), 40 * 30 * 4);
+            for idx in [0usize, 7, 8, 1023, 1024, 1199] {
+                let r = u8::try_from(idx % 251).unwrap_or(0);
+                let g = u8::try_from((idx * 3) % 251).unwrap_or(0);
+                let b = u8::try_from((idx * 7) % 251).unwrap_or(0);
+                assert_eq!(
+                    full.rgba.get(idx * 4..idx * 4 + 4),
+                    Some([r, g, b, 0xFF].as_slice())
+                );
+            }
+        }
+
+        // 2. Clipped sub-rect update exercises row-by-row stride path.
+        assert!(backend.with_surface_mut_dirty(
+            opaque_id,
+            Some(Rect::new(5, 4, 11, 6)),
+            &mut |pixels, w, _h| {
+                for y in 4..10usize {
+                    for x in 5..16usize {
+                        if let Some(px) = pixels.get_mut(y * (w as usize) + x) {
+                            *px = 0x00_11_22_33;
+                        }
+                    }
+                }
+            }
+        ));
+        let sub_frames = backend.take_dirty_frames();
+        assert_eq!(sub_frames.len(), 1);
+        if let Some(sub) = sub_frames.first() {
+            assert_eq!(sub.dirty_rect, Rect::new(5, 4, 11, 6));
+            assert_eq!(sub.rgba.len(), 11 * 6 * 4);
+            assert_eq!(
+                sub.rgba.get(0..4),
+                Some([0x11, 0x22, 0x33, 0xFF].as_slice())
+            );
+            assert_eq!(
+                sub.rgba.get((11 * 6 - 1) * 4..),
+                Some([0x11, 0x22, 0x33, 0xFF].as_slice())
+            );
+        }
+
+        // 3. Transparent window preserves alpha byte verbatim across contiguous chunks.
+        let alpha_id = backend.create_window(WindowConfig {
+            title: "Transparent".to_string(),
+            x: 0,
+            y: 0,
+            width: 35,
+            height: 31,
+            visible: true,
+            transparent: true,
+            ..WindowConfig::default()
+        })?;
+        assert!(backend.with_surface_mut(alpha_id, &mut |pixels, _w, _h| {
+            pixels.fill(0x80_AA_BB_CC);
+        }));
+        let alpha_frames = backend.take_dirty_frames();
+        assert_eq!(alpha_frames.len(), 1);
+        if let Some(alpha) = alpha_frames.first() {
+            assert_eq!(alpha.rgba.len(), 35 * 31 * 4);
+            assert_eq!(
+                alpha.rgba.get(0..4),
+                Some([0xAA, 0xBB, 0xCC, 0x80].as_slice())
+            );
+            assert_eq!(
+                alpha.rgba.get((35 * 31 - 1) * 4..),
+                Some([0xAA, 0xBB, 0xCC, 0x80].as_slice())
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_take_dirty_rgba_zero_fills_truncated_buffer() {
+        // Truncated backing buffer zero-fills missing rows instead of returning a short buffer.
+        let mut win = VirtualWindow::new(
+            WindowId(99),
+            WindowConfig {
+                title: "Truncated".to_string(),
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+                visible: true,
+                ..WindowConfig::default()
+            },
+            1.0,
+        );
+        win.pixels.truncate(4);
+        win.dirty = Some(Rect::new(0, 0, 4, 4));
+        let update = win.take_dirty_rgba().expect("dirty frame");
+        assert_eq!(update.rgba.len(), 4 * 4 * 4);
     }
 }

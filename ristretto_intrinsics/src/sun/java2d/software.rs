@@ -11,8 +11,12 @@ mod surface;
 
 pub(crate) use composite::{ClipRegion, CompositeOp, Sg2dDrawContext, blend_over_bg};
 pub(crate) use glyph::{GlyphDrawMode, draw_glyph_list};
+#[cfg(test)]
+pub(crate) use pixel::PixelFormat;
 pub(crate) use pixel::{premultiply_argb, unpremultiply_argb};
 pub(crate) use surface::LcdGammaLut;
+#[cfg(test)]
+pub(crate) use surface::{BackingKind, DisplaySurfaceRef};
 pub(crate) use surface::{SurfaceDesc, SurfaceWriter};
 
 use ahash::AHashMap;

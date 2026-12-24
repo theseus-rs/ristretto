@@ -185,7 +185,7 @@ async fn receiver_identity_polymorphism_and_overflow() -> Result<()> {
     thread.register_class(base.clone()).await?;
     let (frame, index) = caller(&thread, &base)?;
     let mut receivers = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..=crate::method_ref_cache::ReceiverCache::CAPACITY {
         // These classes are deliberately unregistered and have identical names. Dispatch must
         // use the object's class, and may never reload it or accept a name-only guard.
         let receiver = target("SameReceiverName", Some(MethodAccessFlags::PUBLIC), false)?;
@@ -205,7 +205,7 @@ async fn receiver_identity_polymorphism_and_overflow() -> Result<()> {
             &frame,
             &mut arguments(&vm, Some(receiver))?,
             Instruction::Invokevirtual(index),
-            slot < 4,
+            slot < crate::method_ref_cache::ReceiverCache::CAPACITY,
         )
         .await?;
         assert!(Arc::ptr_eq(&call.class, receiver));
@@ -374,6 +374,10 @@ async fn private_receiver_methods_do_not_override_virtual_targets() -> Result<()
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises default, override, private, static, overflow, and rejected interface targets"
+)]
 async fn interface_default_override_and_rejected_targets() -> Result<()> {
     let (vm, thread) = crate::test::thread().await?;
     let interface = target("DefaultInterface", Some(MethodAccessFlags::PUBLIC), true)?;
@@ -393,6 +397,14 @@ async fn interface_default_override_and_rejected_targets() -> Result<()> {
     private.set_interfaces(vec![child_interface.clone()])?;
     let private_child = target("PrivateChild", None, false)?;
     private_child.set_parent(Some(private.clone()))?;
+    let extra_receivers: Vec<Arc<Class>> = (0..crate::method_ref_cache::ReceiverCache::CAPACITY
+        - 4)
+        .map(|idx| {
+            let extra = target(&format!("ExtraReceiver{idx}"), None, false)?;
+            extra.set_interfaces(vec![child_interface.clone()])?;
+            Ok(extra)
+        })
+        .collect::<Result<_>>()?;
     let static_receiver = target(
         "StaticReceiver",
         Some(MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC),
@@ -404,10 +416,13 @@ async fn interface_default_override_and_rejected_targets() -> Result<()> {
         (&overrides, &overrides),
         (&private, &interface),
         (&private_child, &interface),
-        (&static_receiver, &interface),
-    ] {
+    ]
+    .into_iter()
+    .chain(extra_receivers.iter().map(|extra| (extra, &interface)))
+    .chain([(&static_receiver, &interface)])
+    {
         for sync in [false, true] {
-            // The fifth receiver exceeds the four-entry cache and keeps using slow selection.
+            // The receiver past `ReceiverCache::CAPACITY` exceeds the cache and keeps using slow selection.
             let sync = sync && !Arc::ptr_eq(receiver, &static_receiver);
             let call = dispatch(
                 &frame,

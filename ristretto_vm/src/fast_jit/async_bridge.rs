@@ -1,0 +1,676 @@
+use super::FastVmContext;
+#[cfg(not(target_family = "wasm"))]
+use super::exceptions::FastStackSyncGuard;
+#[cfg(target_family = "wasm")]
+use super::exceptions::OwnedFastStackSyncGuard;
+use super::monitor;
+#[cfg(target_family = "wasm")]
+use super::wasm_rt;
+#[cfg(target_family = "wasm")]
+use crate::Error::InternalError;
+use crate::Result;
+#[cfg(target_family = "wasm")]
+use crate::Thread;
+use ristretto_classloader::Value;
+#[cfg(target_family = "wasm")]
+use ristretto_gc::GarbageCollector;
+use ristretto_jit::fast::{FastJitContext, FastShadowFrame};
+use std::future::Future;
+#[cfg(target_family = "wasm")]
+use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use tokio::runtime::Handle;
+
+#[cfg(target_family = "wasm")]
+pub(super) enum CoopResume {
+    /// Slow-path bytecode operation completed; push optional result and advance innermost PC past
+    /// the completed instruction.
+    AdvancePc(Option<Value>),
+    /// Entry prologue operation (e.g. `ACC_SYNCHRONIZED` monitor acquisition) completed; resume at
+    /// the current PC (`0`) without advancing.
+    AtCurrentPc,
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) type PendingCoopFuture =
+    std::pin::Pin<Box<dyn Future<Output = Result<CoopResume>> + 'static>>;
+
+#[cfg(target_family = "wasm")]
+pub(super) enum WasmCoopResumePlan {
+    /// Pending cooperative operation completed the entire compiled call with no frames left.
+    Finished(Result<Option<Value>>),
+    /// Reconstructed outer->inner Java frames (with held `ACC_SYNCHRONIZED` monitors attached)
+    /// ready to resume in the Register-VM interpreter.
+    ResumeFrames {
+        frames: Vec<crate::thread::DeoptFrameInput>,
+        initial_error: Option<crate::Error>,
+    },
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) async fn prepare_wasm_coop_resume(
+    mut coop_frames: Vec<crate::thread::DeoptFrameInput>,
+    pending_coop_future: Option<PendingCoopFuture>,
+    gc: &Arc<GarbageCollector>,
+    thread: &Arc<Thread>,
+) -> WasmCoopResumePlan {
+    coop_frames.reverse();
+    let mut initial_error: Option<crate::Error> = None;
+    wasm_rt::clear_slice_deadline();
+    if let Some(fut) = pending_coop_future {
+        let outcome = fut.await;
+        wasm_rt::clear_slice_deadline();
+        match outcome {
+            Ok(CoopResume::AdvancePc(opt_val)) => {
+                if coop_frames.is_empty() {
+                    return WasmCoopResumePlan::Finished(Ok(opt_val));
+                }
+                if let Some(inner) = coop_frames.last_mut() {
+                    if let Some(val) = opt_val {
+                        inner.stack.push(val);
+                    }
+                    if let Some(next_bci) = inner.method.next_offset(inner.bci) {
+                        inner.bci = next_bci;
+                    } else {
+                        return WasmCoopResumePlan::Finished(Err(InternalError(format!(
+                            "Cannot advance cooperative PC past end of {}.{}{} (bci={})",
+                            inner.class.name(),
+                            inner.method.name(),
+                            inner.method.descriptor(),
+                            inner.bci,
+                        ))));
+                    }
+                }
+            }
+            Ok(CoopResume::AtCurrentPc) => {
+                if coop_frames.is_empty() {
+                    return WasmCoopResumePlan::Finished(Ok(None));
+                }
+            }
+            Err(err) => {
+                if coop_frames.is_empty() {
+                    return WasmCoopResumePlan::Finished(Err(err));
+                }
+                initial_error = Some(err);
+            }
+        }
+    } else {
+        let peer_yield_us = if wasm_rt::is_coop_yield_suppressed() {
+            0
+        } else {
+            wasm_rt::coop_yield_fair(thread.id()).await
+        };
+        wasm_rt::step_gc_coop_slice_with_peer_us(gc, peer_yield_us);
+    }
+
+    // Re-attach any held `ACC_SYNCHRONIZED` monitors from `thread.explicit_monitors` onto the
+    // reconstructed frames so `run_interpreter` releases them automatically on normal/exception exit.
+    for frame in &mut coop_frames {
+        if frame
+            .method
+            .access_flags()
+            .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+        {
+            let lock_obj = if frame.method.is_static() {
+                frame.class.object().ok().flatten().and_then(|v| match v {
+                    Value::Object(Some(obj)) => Some(obj),
+                    _ => None,
+                })
+            } else {
+                // Prefer the dedicated `u16::MAX` sentinel emitted by `snapshot_deopt_locals`
+                // whenever slot 0 was overwritten or unavailable; fall back to slot 0 (`this`).
+                let mon = frame
+                    .locals
+                    .iter()
+                    .find_map(|(slot, val)| {
+                        if *slot == u16::MAX
+                            && let Value::Object(Some(obj)) = val
+                        {
+                            Some(obj.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        frame.locals.iter().find_map(|(slot, val)| {
+                            if *slot == 0
+                                && let Value::Object(Some(obj)) = val
+                            {
+                                Some(obj.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                frame.locals.retain(|(slot, _)| *slot != u16::MAX);
+                mon
+            };
+            if let Some(obj) = lock_obj {
+                frame.sync_monitor = thread.take_explicit_monitor_as_guard(&obj, gc);
+            }
+        }
+    }
+
+    WasmCoopResumePlan::ResumeFrames {
+        frames: coop_frames,
+        initial_error,
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) async fn resume_wasm_coop_yield(
+    coop_frames: Vec<crate::thread::DeoptFrameInput>,
+    pending_coop_future: Option<PendingCoopFuture>,
+    gc: &Arc<GarbageCollector>,
+    thread: &Arc<Thread>,
+) -> Result<Option<Value>> {
+    match prepare_wasm_coop_resume(coop_frames, pending_coop_future, gc, thread).await {
+        WasmCoopResumePlan::Finished(res) => res,
+        WasmCoopResumePlan::ResumeFrames {
+            frames,
+            initial_error,
+        } => {
+            thread
+                .execute_deopt_frames_with_error(frames, true, initial_error)
+                .await
+        }
+    }
+}
+
+#[inline]
+pub(super) fn tlab_sync_out(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>) {
+    tlab_sync_out_inner(jit_ctx, vm_ctx, false);
+}
+
+#[inline]
+fn tlab_sync_out_inner(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    exclude_top_frame: bool,
+) {
+    let shadow_top = if exclude_top_frame
+        && !jit_ctx.shadow_frame_top.is_null()
+        && jit_ctx.shadow_frame_top != vm_ctx.entry_shadow_frame_top
+    {
+        // SAFETY: `shadow_frame_top` points to the live top `FastShadowFrame` pushed since
+        // `execute_fast` entry (`entry_shadow_frame_top`). During deoptimization, the top frame's
+        // live references are already rooted in the reconstructed interpreter frames, so publishing
+        // `top_sf.prev` prevents stale spilled slots in the dead JIT frame from pinning unreachable
+        // objects across GC.
+        unsafe { (*jit_ctx.shadow_frame_top.cast::<FastShadowFrame>()).prev }
+    } else {
+        jit_ctx.shadow_frame_top
+    };
+    vm_ctx.gc_ctx.jit_tlab_sync_out(
+        jit_ctx.tlab_cursor,
+        jit_ctx.tlab_span_start,
+        jit_ctx.local_alloc_objects,
+        shadow_top.cast(),
+    );
+    jit_ctx.tlab_span_start = jit_ctx.tlab_cursor;
+    jit_ctx.local_alloc_objects = 0;
+}
+
+#[inline]
+pub(super) fn tlab_sync_in(jit_ctx: &mut FastJitContext, vm_ctx: &FastVmContext<'_>) {
+    let (cur, lim, mw) = vm_ctx.gc_ctx.jit_tlab_sync_in();
+    jit_ctx.tlab_cursor = cur;
+    jit_ctx.tlab_limit = lim;
+    jit_ctx.tlab_span_start = cur;
+    jit_ctx.alloc_mark_word = mw;
+    jit_ctx.local_alloc_objects = 0;
+}
+
+/// Minimum remaining native stack required before entering or re-entering compiled fast-JIT code
+/// or bridging into async slow-path resolution/compilation from an active JIT frame.
+///
+/// Sized above the maximum bounded direct-JIT recursion footprint (`MAX_FAST_CALL_DEPTH = 1536`
+/// with frame-weighted depth costs) so Windows' 1 MiB main-thread and 2 MiB worker-thread stacks
+/// transparently grow to a fresh 6 MiB fiber segment rather than hitting `STATUS_STACK_OVERFLOW`.
+#[cfg(not(target_family = "wasm"))]
+const FAST_JIT_RED_ZONE: usize = 3 * 1024 * 1024 + 512 * 1024;
+#[cfg(not(target_family = "wasm"))]
+const FAST_JIT_STACK_BYTES: usize = 6 * 1024 * 1024;
+
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    static NATIVE_FAST_JIT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` when the current OS thread is executing synchronous native Fast JIT code on a
+/// Tokio worker thread (so waking a parked peer Java thread directly via `Notify::notify_one`
+/// would place it into this worker's unstealable LIFO slot until the next async boundary).
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn is_in_fast_jit() -> bool {
+    NATIVE_FAST_JIT_DEPTH.with(|depth| depth.get() > 0)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct NativeFastJitActiveGuard;
+
+#[cfg(not(target_family = "wasm"))]
+impl NativeFastJitActiveGuard {
+    #[inline]
+    pub(super) fn enter() -> Self {
+        NATIVE_FAST_JIT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for NativeFastJitActiveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        NATIVE_FAST_JIT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct NativeFastJitSuspendGuard {
+    saved: u32,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl NativeFastJitSuspendGuard {
+    #[inline]
+    fn enter() -> Self {
+        let saved = NATIVE_FAST_JIT_DEPTH.with(|depth| depth.replace(0));
+        Self { saved }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for NativeFastJitSuspendGuard {
+    #[inline]
+    fn drop(&mut self) {
+        NATIVE_FAST_JIT_DEPTH.with(|depth| depth.set(self.saved));
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(super) fn with_fast_jit_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(FAST_JIT_RED_ZONE, FAST_JIT_STACK_BYTES, f)
+}
+
+#[cfg(target_family = "wasm")]
+#[inline]
+pub(super) fn with_fast_jit_stack<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Runs an async VM slow-path future synchronously on non-wasm targets.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn run_async_gc_safe<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    future: F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    run_async_gc_safe_inner(jit_ctx, vm_ctx, future, false)
+}
+
+/// Runs an async VM slow-path future synchronously on `wasm32` (for non-blocking helpers such as
+/// exception construction or catch-type resolution).
+#[cfg(target_family = "wasm")]
+pub(super) fn run_async_gc_safe<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    future: F,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>> + 'static,
+    T: 'static,
+{
+    // Drive synchronously with unconstrained polling + immediate re-wakes (these internal
+    // helpers never wait on user sleeps or contended monitors).
+    match poll_wasm_future_sync(jit_ctx, vm_ctx, future, false, true) {
+        WasmPollSync::Ready(res) => res,
+        WasmPollSync::Pending(_) => Err(InternalError(
+            "synchronous fast JIT helper unexpectedly suspended on wasm32".to_owned(),
+        )),
+    }
+}
+
+/// Runs an async slow-path future with `wasm32` cooperative suspension support: on native targets,
+/// runs synchronously via `block_in_place` + `Handle::block_on`.
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::needless_pass_by_ref_mut,
+    clippy::unnecessary_wraps,
+    reason = "matches wasm32 signature which mutates vm_ctx.pending_coop_future and returns None on yield"
+)]
+pub(super) fn run_async_gc_safe_coop<F, T, M>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+    _map_on_coop: M,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+    M: FnOnce(T) -> Option<Value>,
+{
+    Some(run_async_gc_safe_inner(jit_ctx, vm_ctx, future, false))
+}
+
+/// Variant of [`run_async_gc_safe_coop`] for synchronized method entry prologues where the
+/// resumed frame must begin execution at BCI `0` rather than advancing past instruction `0`.
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::needless_pass_by_ref_mut,
+    clippy::unnecessary_wraps,
+    reason = "matches wasm32 signature which mutates vm_ctx.pending_coop_future and returns None on yield"
+)]
+pub(super) fn run_async_gc_safe_coop_prologue<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    Some(run_async_gc_safe_inner(jit_ctx, vm_ctx, future, false))
+}
+
+/// Variant of [`run_async_gc_safe_coop`] for synchronized method entry prologues where the
+/// resumed frame must begin execution at BCI `0` rather than advancing past instruction `0`.
+#[cfg(target_family = "wasm")]
+pub(super) fn run_async_gc_safe_coop_prologue<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + 'static,
+    T: 'static,
+{
+    match poll_wasm_future_sync(jit_ctx, vm_ctx, future, false, false) {
+        WasmPollSync::Ready(res) => Some(res),
+        WasmPollSync::Pending(pinned) => {
+            vm_ctx.pending_coop_future = Some(Box::pin(async move {
+                let _ = pinned.await?;
+                Ok(CoopResume::AtCurrentPc)
+            }));
+            jit_ctx.pending_exception = FastJitContext::COOP_YIELD_SENTINEL;
+            None
+        }
+    }
+}
+
+/// Runs an async slow-path future with `wasm32` cooperative suspension support: if the future
+/// cannot complete synchronously, stashes it into `vm_ctx.pending_coop_future` mapped through
+/// `map_on_coop` to produce the JVM operand-stack value on resume, sets `COOP_YIELD_SENTINEL`,
+/// and returns `None`.
+#[cfg(target_family = "wasm")]
+pub(super) fn run_async_gc_safe_coop<F, T, M>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+    map_on_coop: M,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + 'static,
+    T: 'static,
+    M: FnOnce(T) -> Option<Value> + 'static,
+{
+    match poll_wasm_future_sync(jit_ctx, vm_ctx, future, false, false) {
+        WasmPollSync::Ready(res) => Some(res),
+        WasmPollSync::Pending(pinned) => {
+            vm_ctx.pending_coop_future = Some(Box::pin(async move {
+                let res = pinned.await?;
+                Ok(CoopResume::AdvancePc(map_on_coop(res)))
+            }));
+            jit_ctx.pending_exception = FastJitContext::COOP_YIELD_SENTINEL;
+            None
+        }
+    }
+}
+
+/// Variant of [`run_async_gc_safe_coop`] for deoptimization traps (`exclude_top_frame = true`).
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::needless_pass_by_ref_mut,
+    clippy::unnecessary_wraps,
+    reason = "matches wasm32 signature which mutates vm_ctx.pending_coop_future and returns None on yield"
+)]
+pub(super) fn run_async_gc_safe_deopt_coop<F, T, M>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+    _map_on_coop: M,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+    M: FnOnce(T) -> Option<Value>,
+{
+    Some(run_async_gc_safe_inner(jit_ctx, vm_ctx, future, true))
+}
+
+/// Variant of [`run_async_gc_safe_coop`] for deoptimization traps (`exclude_top_frame = true`).
+#[cfg(target_family = "wasm")]
+pub(super) fn run_async_gc_safe_deopt_coop<F, T, M>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+    map_on_coop: M,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + 'static,
+    T: 'static,
+    M: FnOnce(T) -> Option<Value> + 'static,
+{
+    match poll_wasm_future_sync(jit_ctx, vm_ctx, future, true, false) {
+        WasmPollSync::Ready(res) => Some(res),
+        WasmPollSync::Pending(pinned) => {
+            vm_ctx.pending_coop_future = Some(Box::pin(async move {
+                let res = pinned.await?;
+                Ok(CoopResume::AdvancePc(map_on_coop(res)))
+            }));
+            jit_ctx.pending_exception = FastJitContext::COOP_YIELD_SENTINEL;
+            None
+        }
+    }
+}
+
+/// Variant of [`run_async_gc_safe_coop`] whose cooperative completion runs an async finisher
+/// (used by `invoke_slow` / `invokedynamic_slow` / `alloc_slow` when `<clinit>` or BSM suspends).
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::needless_pass_by_ref_mut,
+    clippy::unnecessary_wraps,
+    reason = "matches wasm32 signature which mutates vm_ctx.pending_coop_future and returns None on yield"
+)]
+pub(super) fn run_async_gc_safe_coop_then<F, T, M, MF>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+    _finish_on_coop: M,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+    M: FnOnce(T) -> MF,
+    MF: Future<Output = Result<Option<Value>>>,
+{
+    Some(run_async_gc_safe_inner(jit_ctx, vm_ctx, future, false))
+}
+
+/// Variant of [`run_async_gc_safe_coop`] whose cooperative completion runs an async finisher
+/// (used by `invoke_slow` / `invokedynamic_slow` / `alloc_slow` when `<clinit>` or BSM suspends).
+#[cfg(target_family = "wasm")]
+pub(super) fn run_async_gc_safe_coop_then<F, T, M, MF>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &mut FastVmContext<'_>,
+    future: F,
+    finish_on_coop: M,
+) -> Option<Result<T>>
+where
+    F: Future<Output = Result<T>> + 'static,
+    T: 'static,
+    M: FnOnce(T) -> MF + 'static,
+    MF: Future<Output = Result<Option<Value>>> + 'static,
+{
+    match poll_wasm_future_sync(jit_ctx, vm_ctx, future, false, false) {
+        WasmPollSync::Ready(res) => Some(res),
+        WasmPollSync::Pending(pinned) => {
+            vm_ctx.pending_coop_future = Some(Box::pin(async move {
+                let out = pinned.await?;
+                Ok(CoopResume::AdvancePc(finish_on_coop(out).await?))
+            }));
+            jit_ctx.pending_exception = FastJitContext::COOP_YIELD_SENTINEL;
+            None
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+enum WasmPollSync<T> {
+    Ready(Result<T>),
+    Pending(std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'static>>),
+}
+
+#[cfg(target_family = "wasm")]
+fn poll_wasm_future_sync<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    future: F,
+    exclude_top_frame: bool,
+    ignore_deadline: bool,
+) -> WasmPollSync<T>
+where
+    F: Future<Output = Result<T>> + 'static,
+    T: 'static,
+{
+    use std::task::{Context, Poll};
+
+    monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+    let _suspend_hooks = ristretto_gc::handshake::SafepointHookGuard::suspend();
+    let exit_state = vm_ctx.vm.cached_exit_state().cloned();
+    let thread_id = vm_ctx.thread.id();
+    if let Some(state) = &exit_state
+        && state.is_shutting_down_for(thread_id)
+    {
+        return WasmPollSync::Ready(Err(crate::Error::Exit(state.exit_code().unwrap_or(0))));
+    }
+
+    let stack_sync = OwnedFastStackSyncGuard::enter(jit_ctx, vm_ctx, exclude_top_frame);
+    tlab_sync_out_inner(jit_ctx, vm_ctx, exclude_top_frame);
+
+    // Wrap the entire `async move` block (including `tokio::select!`) in `coop::unconstrained` so
+    // `tokio::select!`'s own cooperative budget check never returns spurious `Poll::Pending` when
+    // the enclosing Tokio task entered Fast-JIT with an exhausted coop budget.
+    let mut wrapped: std::pin::Pin<Box<dyn Future<Output = Result<T>> + 'static>> =
+        Box::pin(tokio::task::coop::unconstrained(async move {
+            let _sync = stack_sync;
+            if let Some(state) = exit_state {
+                tokio::select! {
+                    biased;
+                    () = state.notified_shutdown_for(thread_id) => {
+                        Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
+                    }
+                    res = future => res,
+                }
+            } else {
+                future.await
+            }
+        }));
+
+    let suppress = ignore_deadline || wasm_rt::is_coop_yield_suppressed();
+    let _suppress_coop = ignore_deadline.then(wasm_rt::SuppressCoopYieldGuard::enter);
+    let rewake_guard = wasm_rt::RewakeWakerGuard::acquire();
+    let flag = rewake_guard.flag();
+    let mut cx = Context::from_waker(rewake_guard.waker());
+    let max_rewakes: usize = if suppress { 1024 } else { 32 };
+    let mut deferred_polls: usize = 0;
+    let mut outcome: Option<Result<T>> = None;
+    for attempt in 0..=max_rewakes {
+        let _ = flag.take();
+        match wrapped.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => {
+                outcome = Some(res);
+                break;
+            }
+            Poll::Pending => {
+                let rewake = flag.take();
+                if rewake {
+                    deferred_polls = 0;
+                } else if suppress && deferred_polls < 256 {
+                    // Tokio's `yield_now()` defers its waker on the runtime context rather than
+                    // invoking `wake_by_ref()` synchronously; step cooperative GC and re-poll so
+                    // strictly synchronous helpers (`convert_error_to_throwable`, class loading,
+                    // GC allocation recovery) complete without spurious suspension.
+                    deferred_polls += 1;
+                    vm_ctx.gc.step();
+                } else {
+                    break;
+                }
+                if attempt == max_rewakes || (!suppress && wasm_rt::coop_turn_expired()) {
+                    break;
+                }
+            }
+        }
+    }
+    tlab_sync_in(jit_ctx, vm_ctx);
+    match outcome {
+        Some(res) => WasmPollSync::Ready(res),
+        None => WasmPollSync::Pending(wrapped),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run_async_gc_safe_inner<F, T>(
+    jit_ctx: &mut FastJitContext,
+    vm_ctx: &FastVmContext<'_>,
+    future: F,
+    exclude_top_frame: bool,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send,
+    T: Send,
+{
+    monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+    let _suspend_hooks = ristretto_gc::handshake::SafepointHookGuard::suspend();
+    let exit_state = vm_ctx.vm.cached_exit_state().cloned();
+    let thread_id = vm_ctx.thread.id();
+    if let Some(state) = &exit_state
+        && state.is_shutting_down_for(thread_id)
+    {
+        return Err(crate::Error::Exit(state.exit_code().unwrap_or(0)));
+    }
+    let _stack_sync = if exclude_top_frame {
+        FastStackSyncGuard::enter_excluding_top(jit_ctx, vm_ctx)
+    } else {
+        FastStackSyncGuard::enter(jit_ctx, vm_ctx)
+    };
+    tlab_sync_out_inner(jit_ctx, vm_ctx, exclude_top_frame);
+    let _suspend_jit = NativeFastJitSuspendGuard::enter();
+    let gc_ctx = vm_ctx.gc_ctx;
+    let out = gc_ctx.detach_while(|| {
+        tokio::task::block_in_place(|| {
+            with_fast_jit_stack(|| {
+                Handle::current().block_on(gc_ctx.scope(async move {
+                    if let Some(state) = exit_state {
+                        tokio::select! {
+                            biased;
+                            () = state.notified_shutdown_for(thread_id) => {
+                                Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
+                            }
+                            res = future => res,
+                        }
+                    } else {
+                        future.await
+                    }
+                }))
+            })
+        })
+    });
+    tlab_sync_in(jit_ctx, vm_ctx);
+    out
+}

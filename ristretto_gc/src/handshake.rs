@@ -22,6 +22,184 @@ use std::sync::{Arc, Mutex};
 
 thread_local! {
     static CURRENT_ATTACHED_SLOT: Cell<*const MutatorSlot> = const { Cell::new(std::ptr::null()) };
+    /// Active thread-local pre-safepoint/pre-detach hook stack (e.g. Fast-JIT thin/biased lock
+    /// inflation). Uses a per-thread `Vec` so `SafepointHookGuard::push` does zero heap
+    /// allocation after the first call on each thread.
+    static SAFEPOINT_HOOKS: std::cell::RefCell<Vec<SafepointHookEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Fast-path cached length of `SAFEPOINT_HOOKS`.
+    static SAFEPOINT_HOOK_LEN: Cell<usize> = const { Cell::new(0) };
+    /// Active slice start index inside `SAFEPOINT_HOOKS` (raised by `SafepointHookGuard::suspend`
+    /// so outer frames whose thin locks were already inflated are never re-entered while nested
+    /// async/JIT frames run).
+    static SAFEPOINT_HOOK_BASE: Cell<usize> = const { Cell::new(0) };
+    /// Re-entrancy guard preventing safepoint/detach hooks from recursing infinitely if a hook
+    /// itself performs an allocation or monitor operation that triggers a safepoint check.
+    static IN_SAFEPOINT_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Bitmask bit in [`MutatorSlot::safepoint_flag`] indicating a GC root-scan / remark handshake.
+pub const SAFEPOINT_GC_BIT: u8 = 1;
+/// Bitmask bit in [`MutatorSlot::safepoint_flag`] indicating a lightweight fence-only handshake
+/// (CHA invalidation / biased-lock revocation) that must NOT run GC root/SATB scanning.
+pub const SAFEPOINT_FENCE_BIT: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct SafepointHookEntry {
+    on_safepoint: fn(*mut ()),
+    on_detach: fn(*mut ()),
+    ctx: *mut (),
+}
+
+/// RAII guard registering thread-local pre-safepoint and pre-detach callbacks.
+///
+/// Used, for example, to inflate contended or active biased/thin locks before acknowledging any
+/// fence handshake or transitioning to `MUTATOR_DETACHED`.
+pub struct SafepointHookGuard {
+    _private: (),
+}
+
+/// RAII guard temporarily suspending outer registered safepoint/detach hooks while keeping newly
+/// pushed inner hooks active.
+pub struct SafepointHookSuspendGuard {
+    prev_base: usize,
+}
+
+impl std::fmt::Debug for SafepointHookGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SafepointHookGuard").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for SafepointHookSuspendGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SafepointHookSuspendGuard")
+            .finish_non_exhaustive()
+    }
+}
+
+impl SafepointHookGuard {
+    /// Registers `(on_safepoint, on_detach)` on the current OS thread until the returned guard is
+    /// dropped. Supports arbitrary LIFO nesting with zero steady-state heap allocation.
+    ///
+    /// # Safety
+    /// `ctx` must remain valid for dereferencing by `on_safepoint` / `on_detach` for the entire
+    /// lifetime of the returned guard (whenever not suspended via [`Self::suspend`]).
+    #[must_use]
+    pub unsafe fn push(on_safepoint: fn(*mut ()), on_detach: fn(*mut ()), ctx: *mut ()) -> Self {
+        let _ = SAFEPOINT_HOOKS.try_with(|hooks| {
+            let mut list = hooks.borrow_mut();
+            list.push(SafepointHookEntry {
+                on_safepoint,
+                on_detach,
+                ctx,
+            });
+            let len = list.len();
+            let _ = SAFEPOINT_HOOK_LEN.try_with(|c| c.set(len));
+        });
+        Self { _private: () }
+    }
+
+    /// Temporarily suspends all currently registered hooks on this OS thread until the returned
+    /// guard is dropped. Any hooks pushed inside the guarded scope remain active.
+    #[must_use]
+    pub fn suspend() -> SafepointHookSuspendGuard {
+        let len = SAFEPOINT_HOOK_LEN.try_with(Cell::get).unwrap_or(0);
+        let prev_base = SAFEPOINT_HOOK_BASE
+            .try_with(|cell| cell.replace(len))
+            .unwrap_or(0);
+        SafepointHookSuspendGuard { prev_base }
+    }
+}
+
+impl Drop for SafepointHookGuard {
+    fn drop(&mut self) {
+        let _ = SAFEPOINT_HOOKS.try_with(|hooks| {
+            let mut list = hooks.borrow_mut();
+            let _ = list.pop();
+            let len = list.len();
+            let _ = SAFEPOINT_HOOK_LEN.try_with(|c| c.set(len));
+            let _ = SAFEPOINT_HOOK_BASE.try_with(|c| {
+                if c.get() > len {
+                    c.set(len);
+                }
+            });
+        });
+    }
+}
+
+impl Drop for SafepointHookSuspendGuard {
+    fn drop(&mut self) {
+        let _ = SAFEPOINT_HOOK_BASE.try_with(|cell| cell.set(self.prev_base));
+    }
+}
+
+#[inline]
+fn run_hooks_with(is_detach: bool) {
+    struct ResetFlag;
+    impl Drop for ResetFlag {
+        fn drop(&mut self) {
+            let _ = IN_SAFEPOINT_HOOK.try_with(|cell| cell.set(false));
+        }
+    }
+
+    let len = SAFEPOINT_HOOK_LEN.try_with(Cell::get).unwrap_or(0);
+    let base = SAFEPOINT_HOOK_BASE.try_with(Cell::get).unwrap_or(0);
+    if len <= base {
+        return;
+    }
+    let already_in = IN_SAFEPOINT_HOOK
+        .try_with(|cell| {
+            let prev = cell.get();
+            if !prev {
+                cell.set(true);
+            }
+            prev
+        })
+        .unwrap_or(true);
+    if already_in {
+        return;
+    }
+    let _reset = ResetFlag;
+    let mut stack_buf = [SafepointHookEntry {
+        on_safepoint: |_| {},
+        on_detach: |_| {},
+        ctx: std::ptr::null_mut(),
+    }; 8];
+    let mut heap_buf = Vec::new();
+    let count = SAFEPOINT_HOOKS
+        .try_with(|hooks| {
+            let list = hooks.borrow();
+            let active = list.get(base..).unwrap_or(&[]);
+            if let Some(dst) = stack_buf.get_mut(..active.len()) {
+                dst.copy_from_slice(active);
+            } else {
+                heap_buf.extend_from_slice(active);
+            }
+            active.len()
+        })
+        .unwrap_or(0);
+    let slice = stack_buf.get(..count).unwrap_or(heap_buf.as_slice());
+    for entry in slice.iter().rev() {
+        if is_detach {
+            (entry.on_detach)(entry.ctx);
+        } else {
+            (entry.on_safepoint)(entry.ctx);
+        }
+    }
+}
+
+/// Invokes all active thread-local pre-safepoint hooks (guarded against re-entrancy).
+#[inline]
+pub(crate) fn run_safepoint_hooks() {
+    run_hooks_with(false);
+}
+
+/// Invokes all active thread-local pre-detach hooks (e.g., inflating all active thin/biased
+/// locks before transitioning to `MUTATOR_DETACHED`).
+#[inline]
+pub(crate) fn run_detach_hooks() {
+    run_hooks_with(true);
 }
 
 /// Returns the [`MutatorSlot`] currently attached on this OS thread, if any.
@@ -62,11 +240,18 @@ pub type FrameRootScanner = Box<dyn Fn(&mut dyn FnMut(*mut ObjectHeader)) + Send
 pub struct MutatorSlot {
     /// `0` = `MUTATOR_DETACHED`, `1..u32::MAX` = attached depth, `u32::MAX` = `MUTATOR_SCANNING`.
     pub state: AtomicU32,
-    /// Set to `1` by collector when a thread-local handshake is requested.
-    /// Polled in 1 instruction at JIT backedges, method entries, and TLAB refills.
+    /// Non-zero when a thread-local GC (`SAFEPOINT_GC_BIT`) or fence (`SAFEPOINT_FENCE_BIT`)
+    /// handshake is requested. Polled in 1 instruction at JIT backedges, method entries, and TLAB
+    /// refills.
     pub safepoint_flag: AtomicU8,
-    /// Highest handshake epoch completed for this mutator.
+    /// Highest GC handshake epoch completed for this mutator.
     pub acked_epoch: AtomicU64,
+    /// Highest fence-only handshake epoch completed for this mutator (strictly decoupled from
+    /// GC root scanning so fence handshakes never run `scan_roots_and_satb`).
+    pub acked_fence_epoch: AtomicU64,
+    /// Address of the owning [`HandshakeCoordinator`] (0 if standalone/unregistered), used to
+    /// ensure `detach_current_mutator_while` only detaches slots belonging to that coordinator.
+    coordinator_ptr: AtomicUsize,
     /// Set to `true` when the owning context/thread is dropped.
     pub retired: AtomicBool,
     /// Active JIT [`ShadowFrame`] chain head (updated by mutator while attached).
@@ -128,6 +313,8 @@ impl MutatorSlot {
             state: AtomicU32::new(MUTATOR_DETACHED),
             safepoint_flag: AtomicU8::new(0),
             acked_epoch: AtomicU64::new(current_epoch),
+            acked_fence_epoch: AtomicU64::new(0),
+            coordinator_ptr: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             shadow_frame_top: AtomicPtr::new(std::ptr::null_mut()),
             frame_root_scanner: Mutex::new(None),
@@ -414,6 +601,7 @@ impl MutatorSlot {
     ) {
         loop {
             let target_epoch = epoch_source.load(Ordering::SeqCst);
+            run_safepoint_hooks();
             if self.acked_epoch.load(Ordering::Acquire) < target_epoch {
                 #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
                 let _stall = pause_recorder.map(|recorder| {
@@ -434,12 +622,103 @@ impl MutatorSlot {
             }
         }
     }
+
+    /// Dekker-ordered dual-epoch safepoint acknowledgment against both GC root-scan
+    /// (`gc_epoch_source`) and fence-only (`fence_epoch_source`) epochs.
+    ///
+    /// - Always invokes thread-local pre-safepoint hooks (e.g., biased/thin-lock inflation)
+    ///   before acknowledging either epoch, including on Dekker retry iterations.
+    /// - Only invokes `scan_roots_and_satb` when `gc_epoch_source` has advanced past
+    ///   `acked_epoch`, so fence-only handshakes (`CHA` / biased-lock revocation) never scan
+    ///   roots or touch GC bitmaps/worklists during `Idle`/`Preparing`/`RefProcess`/`Sweeping`.
+    pub fn acknowledge_self_with_epochs(
+        &self,
+        gc_epoch_source: &AtomicU64,
+        fence_epoch_source: &AtomicU64,
+        root_sink: impl FnMut(*mut ObjectHeader),
+    ) {
+        self.acknowledge_self_with_epochs_inner(
+            gc_epoch_source,
+            fence_epoch_source,
+            #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+            None,
+            root_sink,
+        );
+    }
+
+    /// Dual-epoch variant of [`Self::acknowledge_self_with_epochs`] recording GC self-scan stalls.
+    #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+    pub fn acknowledge_self_with_epochs_recorded(
+        &self,
+        gc_epoch_source: &AtomicU64,
+        fence_epoch_source: &AtomicU64,
+        pause_recorder: Option<&crate::pause_recorder::PauseRecorder>,
+        root_sink: impl FnMut(*mut ObjectHeader),
+    ) {
+        self.acknowledge_self_with_epochs_inner(
+            gc_epoch_source,
+            fence_epoch_source,
+            pause_recorder,
+            root_sink,
+        );
+    }
+
+    fn acknowledge_self_with_epochs_inner(
+        &self,
+        gc_epoch_source: &AtomicU64,
+        fence_epoch_source: &AtomicU64,
+        #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))] pause_recorder: Option<
+            &crate::pause_recorder::PauseRecorder,
+        >,
+        mut root_sink: impl FnMut(*mut ObjectHeader),
+    ) {
+        loop {
+            let gc_target = gc_epoch_source.load(Ordering::SeqCst);
+            let fence_target = fence_epoch_source.load(Ordering::SeqCst);
+            let need_gc = self.acked_epoch.load(Ordering::Acquire) < gc_target;
+            let need_fence = self.acked_fence_epoch.load(Ordering::Acquire) < fence_target;
+
+            // MUST run pre-safepoint hooks AFTER loading `fence_target` (SeqCst) and BEFORE
+            // `scan_roots_and_satb` / publishing `acked_fence_epoch`: a bias revoker writes
+            // `THIN_CONTENDED_BITS` (SeqCst) before incrementing `fence_epoch` (SeqCst), so any
+            // mutator observing `fence_target >= revoker_epoch` is guaranteed to observe
+            // `THIN_CONTENDED_BITS` and inflate its held lock before acknowledging.
+            run_safepoint_hooks();
+
+            if need_gc {
+                #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
+                let _stall = pause_recorder.map(|recorder| {
+                    recorder.record_stall(crate::pause_recorder::StallKind::HandshakeSelfScan)
+                });
+                // SAFETY: called by the owning mutator at its own safepoint poll.
+                unsafe {
+                    self.scan_roots_and_satb(&mut root_sink);
+                }
+            }
+            self.safepoint_flag.store(0, Ordering::SeqCst);
+            if need_gc {
+                self.acked_epoch.store(gc_target, Ordering::Release);
+            }
+            if need_fence {
+                self.acked_fence_epoch
+                    .store(fence_target, Ordering::Release);
+            }
+            let latest_gc = gc_epoch_source.load(Ordering::SeqCst);
+            let latest_fence = fence_epoch_source.load(Ordering::SeqCst);
+            if self.acked_epoch.load(Ordering::Acquire) >= latest_gc
+                && self.acked_fence_epoch.load(Ordering::Acquire) >= latest_fence
+            {
+                break;
+            }
+        }
+    }
 }
 
 /// Coordinates asynchronous thread-local handshakes across all registered mutators.
 #[derive(Debug)]
 pub struct HandshakeCoordinator {
     epoch: AtomicU64,
+    fence_epoch: AtomicU64,
     mutators: Mutex<Vec<Arc<MutatorSlot>>>,
     /// Records individual handshake round durations for latency telemetry.
     pub(crate) handshake_timing: Timing,
@@ -471,6 +750,7 @@ impl HandshakeCoordinator {
     pub fn new() -> Self {
         Self {
             epoch: AtomicU64::new(0),
+            fence_epoch: AtomicU64::new(0),
             mutators: Mutex::new(Vec::new()),
             handshake_timing: Timing::default(),
             round_histogram: LatencyHistogram::new(),
@@ -529,11 +809,19 @@ impl HandshakeCoordinator {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Reference to the atomic handshake epoch counter for Dekker-ordered self-acknowledgment.
+    /// Reference to the atomic GC handshake epoch counter for Dekker-ordered self-acknowledgment.
     #[inline]
     #[must_use]
     pub const fn epoch_atomic(&self) -> &AtomicU64 {
         &self.epoch
+    }
+
+    /// Reference to the atomic fence-only handshake epoch counter for Dekker-ordered
+    /// self-acknowledgment without GC root scanning.
+    #[inline]
+    #[must_use]
+    pub const fn fence_epoch_atomic(&self) -> &AtomicU64 {
+        &self.fence_epoch
     }
 
     /// Registers a new mutator slot and returns its handle.
@@ -543,6 +831,10 @@ impl HandshakeCoordinator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = Arc::new(MutatorSlot::new(self.epoch.load(Ordering::Acquire)));
+        slot.acked_fence_epoch
+            .store(self.fence_epoch.load(Ordering::Acquire), Ordering::Relaxed);
+        slot.coordinator_ptr
+            .store(std::ptr::from_ref(self) as usize, Ordering::Relaxed);
         list.push(slot.clone());
         slot
     }
@@ -692,11 +984,13 @@ impl HandshakeCoordinator {
             list.clone()
         };
 
-        // First, request safepoint on all slots. SeqCst pairs with `acknowledge_self_with_epoch`
-        // so mutator flag clearing can never erase a newly published handshake request.
+        // First, request safepoint on all slots. SeqCst `fetch_or` preserves any concurrent
+        // `SAFEPOINT_FENCE_BIT` and pairs with `acknowledge_self_with_epochs` so mutator flag
+        // clearing can never erase a newly published handshake request.
         for slot in &slots {
             if slot.acked_epoch.load(Ordering::Acquire) < target_epoch {
-                slot.safepoint_flag.store(1, Ordering::SeqCst);
+                slot.safepoint_flag
+                    .fetch_or(SAFEPOINT_GC_BIT, Ordering::SeqCst);
             }
         }
 
@@ -710,13 +1004,14 @@ impl HandshakeCoordinator {
                 current.tlab_epoch.fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
-            current.acknowledge_self_with_epoch_recorded(
+            current.acknowledge_self_with_epochs_recorded(
                 &self.epoch,
+                &self.fence_epoch,
                 pause_recorder,
                 &mut root_sink,
             );
             #[cfg(not(all(feature = "pause-recorder", target_has_atomic = "64")))]
-            current.acknowledge_self_with_epoch(&self.epoch, &mut root_sink);
+            current.acknowledge_self_with_epochs(&self.epoch, &self.fence_epoch, &mut root_sink);
             if diagnostics_enabled {
                 self.record_mutator_ttsp();
             }
@@ -755,10 +1050,12 @@ impl HandshakeCoordinator {
                         unsafe {
                             slot.scan_roots_and_satb(&mut root_sink);
                         }
-                        slot.safepoint_flag.store(0, Ordering::SeqCst);
+                        slot.safepoint_flag
+                            .fetch_and(!SAFEPOINT_GC_BIT, Ordering::SeqCst);
                         slot.acked_epoch.store(target_epoch, Ordering::Release);
                     } else {
-                        slot.safepoint_flag.store(0, Ordering::SeqCst);
+                        slot.safepoint_flag
+                            .fetch_and(!SAFEPOINT_GC_BIT, Ordering::SeqCst);
                     }
                     slot.state.store(MUTATOR_DETACHED, Ordering::Release);
                     if diagnostics_enabled {
@@ -823,5 +1120,139 @@ impl HandshakeCoordinator {
         }
 
         target_epoch
+    }
+
+    /// Temporarily detaches the calling thread's currently attached [`MutatorSlot`] (if any) for
+    /// the duration of `operation`, preventing AB-BA deadlocks when acquiring locks or waiting on
+    /// [`Self::execute_fence_handshake`] from inside an attached mutator scope.
+    pub fn detach_current_mutator_while<R>(&self, operation: impl FnOnce() -> R) -> R {
+        #[cfg(target_family = "wasm")]
+        {
+            operation()
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            struct RestoreGuard {
+                slot_ptr: *const MutatorSlot,
+                saved_depth: u32,
+                prev_tls: *const MutatorSlot,
+                prev_ctx: *const crate::tlab::ExecutionContextInner,
+            }
+            impl Drop for RestoreGuard {
+                fn drop(&mut self) {
+                    // SAFETY: `slot_ptr` stays live on the calling thread's stack across `operation`.
+                    unsafe {
+                        (&*self.slot_ptr).resume_attach(self.saved_depth, self.prev_tls);
+                    }
+                    crate::tlab::restore_current_context_tls(self.prev_ctx);
+                }
+            }
+            let self_ptr = CURRENT_ATTACHED_SLOT
+                .try_with(Cell::get)
+                .unwrap_or(std::ptr::null());
+            if self_ptr.is_null() {
+                return operation();
+            }
+            // SAFETY: `self_ptr` was bound by an active `AttachGuard` higher on this thread's stack.
+            let slot_ref = unsafe { &*self_ptr };
+            let owner_coord = slot_ref.coordinator_ptr.load(Ordering::Relaxed);
+            if owner_coord != 0 && owner_coord != std::ptr::from_ref(self) as usize {
+                return operation();
+            }
+            // Inflate any active thin/biased locks and flush deferred JIT TLAB bumps before
+            // exposing this slot as `MUTATOR_DETACHED`.
+            run_detach_hooks();
+            crate::tlab::flush_pending_jit_tlab_for_slot(slot_ref);
+            let prev_ctx = crate::tlab::clear_current_context_tls();
+            let (saved_depth, prev_tls) = slot_ref.suspend_attach();
+            let _guard = RestoreGuard {
+                slot_ptr: self_ptr,
+                saved_depth,
+                prev_tls,
+                prev_ctx,
+            };
+            operation()
+        }
+    }
+
+    /// Runs a lightweight thread-local fence handshake across all other registered mutators
+    /// without scanning roots or modifying TLAB mark words.
+    ///
+    /// Uses a dedicated `fence_epoch` and `SAFEPOINT_FENCE_BIT` strictly decoupled from GC
+    /// `epoch` / `SAFEPOINT_GC_BIT`, so fence handshakes never invoke `scan_roots_and_satb` or
+    /// `enqueue_mark_root` during `Idle`, `Preparing`, `RefProcess`, or `Sweeping`.
+    pub fn execute_fence_handshake(&self) {
+        #[cfg(target_family = "wasm")]
+        {
+            // Single-threaded cooperative Wasm has no concurrent OS mutator threads.
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let self_ptr = CURRENT_ATTACHED_SLOT
+                .try_with(Cell::get)
+                .unwrap_or(std::ptr::null());
+            let target_epoch = self.fence_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            let slots: Vec<Arc<MutatorSlot>> = {
+                let mut list = self
+                    .mutators
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                list.retain(|slot| !slot.retired.load(Ordering::Acquire));
+                list.clone()
+            };
+
+            for slot in &slots {
+                if std::ptr::eq(Arc::as_ptr(slot), self_ptr)
+                    || slot.retired.load(Ordering::Acquire)
+                    || slot.acked_fence_epoch.load(Ordering::Acquire) >= target_epoch
+                {
+                    continue;
+                }
+                if slot.state.load(Ordering::SeqCst) != MUTATOR_DETACHED {
+                    slot.safepoint_flag
+                        .fetch_or(SAFEPOINT_FENCE_BIT, Ordering::SeqCst);
+                }
+            }
+
+            let mut done = vec![false; slots.len()];
+            loop {
+                let mut pending = false;
+                for (slot, slot_done) in slots.iter().zip(done.iter_mut()) {
+                    if *slot_done {
+                        continue;
+                    }
+                    if std::ptr::eq(Arc::as_ptr(slot), self_ptr)
+                        || slot.retired.load(Ordering::Acquire)
+                        || slot.acked_fence_epoch.load(Ordering::Acquire) >= target_epoch
+                    {
+                        *slot_done = true;
+                        continue;
+                    }
+                    if slot
+                        .state
+                        .compare_exchange(
+                            MUTATOR_DETACHED,
+                            MUTATOR_SCANNING,
+                            Ordering::SeqCst,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        slot.acked_fence_epoch
+                            .fetch_max(target_epoch, Ordering::Release);
+                        slot.state.store(MUTATOR_DETACHED, Ordering::Release);
+                        *slot_done = true;
+                    } else {
+                        slot.safepoint_flag
+                            .fetch_or(SAFEPOINT_FENCE_BIT, Ordering::SeqCst);
+                        pending = true;
+                    }
+                }
+                if !pending {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
     }
 }

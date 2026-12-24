@@ -93,6 +93,22 @@ pub(crate) async fn load_constant_async(
         index,
     )
     .await?;
+    if let Value::Object(Some(obj)) = &value
+        && matches!(
+            class_file.constant_pool.get(index),
+            Some(Constant::String(_) | Constant::Class(_))
+        )
+        && Arc::ptr_eq(&class_file, &frame.class().current_class_file())
+        && frame.class().constant_pool_patch(index)?.is_none()
+        && let Ok(entries) = frame.alloc_refs()
+        && let Some(entry) = entries.get(index)
+        && entry.ldc_ref.get().is_none()
+    {
+        let _ = entry.ldc_ref.set(ristretto_classloader::GcObjectWeak::new(
+            obj,
+            ristretto_gc::ReferenceKind::Weak,
+        ));
+    }
     stack.push(value)?;
     Ok(Continue)
 }

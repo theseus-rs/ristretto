@@ -130,17 +130,27 @@ pub fn scale<T: Thread + 'static>(
                     sx_lut.push(usize::try_from(sx).unwrap_or(0));
                 }
                 row_buf.resize(span_len, 0);
+                let mut prev_sy: Option<i32> = None;
+                let mut prev_row_valid = false;
                 for y in cy0..cy1 {
                     let sample_y = f64::mul_add(f64::from(y) + 0.5 - dy1, scale_y, f64::from(sy1));
                     #[expect(clippy::cast_possible_truncation)]
                     let sy = (sample_y.floor() as i32).clamp(row_min, row_max);
-                    let row_base = src_desc.base_offset
-                        + usize::try_from(sy).unwrap_or(0) * src_desc.scanline_stride;
-                    if let Some(src_row) = src_data.get(row_base..row_base + src_desc.width) {
-                        for (dst_px, &col) in row_buf.iter_mut().zip(sx_lut.iter()) {
-                            *dst_px =
-                                src_row.get(col).copied().unwrap_or(0).cast_unsigned() | alpha_mask;
+                    if prev_sy != Some(sy) {
+                        prev_sy = Some(sy);
+                        let row_base = src_desc.base_offset
+                            + usize::try_from(sy).unwrap_or(0) * src_desc.scanline_stride;
+                        if let Some(src_row) = src_data.get(row_base..row_base + src_desc.width) {
+                            for (dst_px, &col) in row_buf.iter_mut().zip(sx_lut.iter()) {
+                                *dst_px = src_row.get(col).copied().unwrap_or(0).cast_unsigned()
+                                    | alpha_mask;
+                            }
+                            prev_row_valid = true;
+                        } else {
+                            prev_row_valid = false;
                         }
+                    }
+                    if prev_row_valid {
                         if direct_write {
                             writer.write_argb_scanline(cx0, y, &row_buf);
                         } else {

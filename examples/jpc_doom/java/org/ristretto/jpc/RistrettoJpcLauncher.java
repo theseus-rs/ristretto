@@ -55,9 +55,10 @@ public final class RistrettoJpcLauncher {
     private static final String LINUX_HDA = "mem:resources/images/linux.img";
     private static final String DOOM_FDA = "mem:resources/images/floppy.img";
     private static final String DOOM_HDA = "mem:resources/images/doom.img";
-    // Poll VGA dirty pages at 50 Hz in graphics mode (matching upstream JPC's PCMonitor.Updater)
-    // so DOOM's 35 Hz Mode X page flips are captured without dropping frames; text boot stays at 10 Hz.
-    private static final long GRAPHICS_POLL_MS = 20L;
+    // Deadline-paced VGA dirty-page polling at ~83 Hz (12 ms period) in graphics mode avoids
+    // beat-frequency aliasing against DOOM's 35 Hz (28.57 ms) Mode X page flips while skipping
+    // repaints whenever VGA memory is clean; text boot stays at 10 Hz.
+    private static final long GRAPHICS_POLL_MS = 12L;
     private static final long TEXT_POLL_MS = 100L;
 
     public enum Mode {
@@ -431,10 +432,21 @@ public final class RistrettoJpcLauncher {
                 boolean readyShown = false;
                 boolean doomGraphicsShown = false;
                 boolean graphicsMode = false;
+                long nextPollNs = System.nanoTime();
                 while (running) {
-                    try {
-                        Thread.sleep(graphicsMode ? GRAPHICS_POLL_MS : TEXT_POLL_MS);
-                    } catch (InterruptedException ignored) {}
+                    long periodNs = (graphicsMode ? GRAPHICS_POLL_MS : TEXT_POLL_MS) * 1_000_000L;
+                    nextPollNs += periodNs;
+                    long nowNs = System.nanoTime();
+                    long remNs = nextPollNs - nowNs;
+                    if (remNs > 0L) {
+                        long sleepMs = remNs / 1_000_000L;
+                        int sleepNs = (int) (remNs % 1_000_000L);
+                        try {
+                            Thread.sleep(sleepMs, sleepNs);
+                        } catch (InterruptedException ignored) {}
+                    } else if (remNs < -2L * periodNs) {
+                        nextPollNs = nowNs;
+                    }
                     if (!running) {
                         break;
                     }
