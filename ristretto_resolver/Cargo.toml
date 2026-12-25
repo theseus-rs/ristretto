@@ -20,7 +20,7 @@ futures-util = { workspace = true }
 md-5 = { workspace = true }
 portable-atomic = { workspace = true }
 quick-xml = { workspace = true, features = ["serialize"] }
-ristretto_pom = { path = "../ristretto_pom", version = "0.37.0" }
+ristretto_pom = { path = "../ristretto_pom", version = "0.38.0" }
 serde = { workspace = true, features = ["derive"] }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
