@@ -21,7 +21,7 @@ workspace = true
 ahash = { workspace = true }
 parking_lot = { workspace = true }
 portable-atomic = { workspace = true }
-ristretto_types = { path = "../ristretto_types", version = "0.37.0" }
+ristretto_types = { path = "../ristretto_types", version = "0.38.0" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
