@@ -68,6 +68,7 @@ pub(super) fn emit_inlined_callee<'a>(
     has_allocs: bool,
     has_hot_allocs: bool,
     parent_in_init: bool,
+    parent_in_synthetic_thunk: bool,
     parent_has_monitors: bool,
     outer_direct_npe: Option<Block>,
     outer_direct_aioobe: Option<Block>,
@@ -547,6 +548,8 @@ pub(super) fn emit_inlined_callee<'a>(
             return_val_fact: None,
             in_cold_bytecode: false,
             in_throw_only_bytecode: false,
+            in_synthetic_thunk: parent_in_synthetic_thunk
+                || inliner.is_synthetic_thunk(callee_class_ptr),
         };
 
         emit_bytecode_loop(

@@ -126,6 +126,13 @@ pub async fn get_all_event_classes<T: Thread + 'static>(
         .object("java/util/ArrayList", "", &[] as &[Value])
         .await?;
     for cls in event_classes {
+        // HotSpot's `JVM.getAllEventClasses()` only exposes initialized, non-excluded concrete
+        // event classes so querying `FlightRecorder.getEventTypes()` or starting a recording
+        // never triggers `<clinit>` on passively loaded classes or throws `NoClassDefFoundError`
+        // for classes whose `<clinit>` previously failed.
+        if cls.is_jfr_excluded() || !matches!(cls.is_initialized(), Ok(true)) {
+            continue;
+        }
         let mirror = cls.to_object(&thread).await?;
         let _ = thread
             .try_invoke(
@@ -198,7 +205,7 @@ pub async fn get_configuration<T: Thread + 'static>(
     };
     let class = get_class(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let val = class
-        .static_value("eventConfiguration")
+        .declared_static_value("eventConfiguration")
         .unwrap_or_else(|_| Value::null());
     Ok(Some(val))
 }
@@ -216,7 +223,7 @@ pub async fn get_handler<T: Thread + 'static>(
     };
     let class = get_class(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let val = class
-        .static_value("eventHandler")
+        .declared_static_value("eventHandler")
         .unwrap_or_else(|_| Value::null());
     Ok(Some(val))
 }
@@ -431,7 +438,7 @@ pub async fn set_configuration<T: Thread + 'static>(
     };
     let class = get_class_no_init(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let ok = class
-        .set_static_value("eventConfiguration", Value::Object(config_ref))
+        .set_declared_static_value("eventConfiguration", Value::Object(config_ref))
         .is_ok();
     Ok(Some(Value::from(ok)))
 }
@@ -450,7 +457,7 @@ pub async fn set_handler<T: Thread + 'static>(
     };
     let class = get_class_no_init(&*thread, &Value::Object(Some(clazz_ref))).await?;
     let ok = class
-        .set_static_value("eventHandler", Value::Object(handler_ref))
+        .set_declared_static_value("eventHandler", Value::Object(handler_ref))
         .is_ok();
     Ok(Some(Value::from(ok)))
 }

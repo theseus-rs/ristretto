@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use super::inliner::preload_mh_thunk_provider;
 use super::inliner::{VmInlineProvider, preload_inline_provider};
 #[cfg(not(target_family = "wasm"))]
 use super::policy::can_redefine_classes;
@@ -53,6 +55,7 @@ fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, boo
             ))
         || (matches!(class_name, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
             && method_name == "unpark")
+        || (class_name == "java/lang/ref/Reference" && matches!(method_name, "get0" | "refersTo0"))
         || (class_name == "java/lang/System"
             && matches!(method_name, "currentTimeMillis" | "nanoTime"))
         || matches!(
@@ -108,6 +111,7 @@ impl Compiler {
         let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
             class: class.clone(),
             class_file: class_file.clone(),
+            mh_thunk: None,
         });
         let mut cha_guard = ChaCompileGuard::begin(&self.cha);
         self.ensure_core_layouts(vm.garbage_collector());
@@ -258,6 +262,7 @@ impl Compiler {
                                 .or_insert_with(|| FastInvocationEntry {
                                     declaring_class_ptr,
                                     count: std::sync::atomic::AtomicU32::new(0),
+                                    jit_slow_hits: std::sync::atomic::AtomicU32::new(0),
                                     threshold: 0,
                                     #[cfg(target_family = "wasm")]
                                     start_ms: std::sync::atomic::AtomicU32::new(0),
@@ -415,6 +420,7 @@ impl Compiler {
                 FastInvocationEntry {
                     declaring_class_ptr,
                     count: std::sync::atomic::AtomicU32::new(0),
+                    jit_slow_hits: std::sync::atomic::AtomicU32::new(0),
                     threshold,
                     #[cfg(target_family = "wasm")]
                     start_ms: std::sync::atomic::AtomicU32::new(start_ms),
@@ -582,6 +588,7 @@ impl Compiler {
         let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
             class: class.clone(),
             class_file: class_file.clone(),
+            mh_thunk: None,
         });
         let mut cha_guard = ChaCompileGuard::begin(&self.cha);
         self.ensure_core_layouts(vm.garbage_collector());
@@ -610,13 +617,7 @@ impl Compiler {
                 crate::fast_jit::wasm_rt::note_wasm_compile_elapsed(elapsed_ns);
                 self.metrics
                     .record_compile(elapsed_ns, method.code().len() as u64, true);
-                let inlined_ptrs: Vec<usize> = function
-                    .ic_table()
-                    .inline_frames
-                    .iter()
-                    .filter_map(|frame| inliner.by_ptr.get(&frame.class_ptr))
-                    .map(|owner| Arc::as_ptr(&owner.class) as usize)
-                    .collect();
+                let inlined_ptrs = collect_inlined_class_ptrs(&function, &inliner);
                 // Keep `CompiledClassOwner` (class + exact ClassFile) and `method` alive for as long
                 // as the compiled code exists so `FastShadowFrame` raw pointers remain valid.
                 function
@@ -697,6 +698,143 @@ impl Compiler {
             crate::fast_jit::wasm_rt::coop_yield_fair(thread.id()).await;
         }
         published
+    }
+
+    /// Records a call across the expensive Fast-JIT -> interpreter FFI boundary.
+    ///
+    /// At `16` slow-path hits, schedules the callee on the high-priority background queue so it
+    /// compiles off-thread ahead of cold bootstrap jobs with zero mutator stall; if it is still
+    /// uncompiled by `128` hits (`32` for non-JDK methods), returns `true` so the caller compiles
+    /// it synchronously and immediately populates `CallIc::DIRECT_FAST`.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn record_jit_slow_call_and_should_compile_eager(
+        &self,
+        vm: &VM,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+    ) -> bool {
+        const JIT_SLOW_BG_THRESHOLD: u32 = 16;
+        if self.interpreted
+            || self
+                .bootstrapping
+                .load(std::sync::atomic::Ordering::Acquire)
+            || method.is_native()
+            || method.is_abstract()
+            || is_daemon_blocking_method(class, method)
+        {
+            return false;
+        }
+        let key = cache_key(method);
+        if self.fast_cache.contains_key(&key) {
+            return false;
+        }
+        let hits = if let Some(inv_entry) = self.fast_invocations.get(&key) {
+            inv_entry
+                .jit_slow_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1
+        } else {
+            return false;
+        };
+        if hits == JIT_SLOW_BG_THRESHOLD && self.batch_compilation_enabled {
+            self.enqueue_tier1_background_prio(vm, class, method, true);
+            return false;
+        }
+        let eager_threshold = if is_jdk_class_name(class.name()) {
+            512
+        } else {
+            32
+        };
+        hits >= eager_threshold
+    }
+
+    /// Compiles an ephemeral synthetic `MethodHandle`/`LambdaForm` thunk immediately into a
+    /// standalone [`ristretto_jit::fast::FastFunction`] with inline preloading of its pre-resolved
+    /// targets.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async signature shared with native implementation"
+        )
+    )]
+    pub(crate) async fn compile_mh_thunk(
+        &self,
+        vm: &VM,
+        thread: &Thread,
+        owner: &Arc<crate::fast_jit::CompiledClassOwner>,
+        method: &Arc<Method>,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        // On `wasm32`, synthetic `MhThunk.invoke` frames cannot be resumed by the Register VM
+        // after a cooperative yield; keep synthetic thunks on the standard MH path on `wasm32`.
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (vm, thread, owner, method);
+            None
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.interpreted || self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            if !ristretto_jit::fast::FastCompiler::can_compile(
+                &owner.class_file,
+                method.definition(),
+            ) {
+                return None;
+            }
+            let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+            let mut cha_guard = ChaCompileGuard::begin(&self.cha);
+            self.ensure_core_layouts(vm.garbage_collector());
+            let inliner = preload_mh_thunk_provider(vm, self, owner, method, cha_guard.id()).await;
+            let class_ptr = Arc::as_ptr(owner) as usize;
+            let method_ptr = Arc::as_ptr(method) as usize;
+            let function = self
+                .compile_fast_detached(
+                    thread,
+                    &owner.class_file,
+                    method.definition(),
+                    class_ptr,
+                    method_ptr,
+                    &inliner,
+                )
+                .ok()?;
+            let mut inlined_class_ptrs = collect_inlined_class_ptrs(&function, &inliner);
+            if let Some(thunk) = &owner.mh_thunk {
+                for cls in &thunk.referenced_classes {
+                    let cls_ptr = Arc::as_ptr(cls) as usize;
+                    if !inlined_class_ptrs.contains(&cls_ptr) {
+                        inlined_class_ptrs.push(cls_ptr);
+                    }
+                }
+            }
+            let mut retired = self
+                .retired_fast_functions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+                || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+                || cha_guard.finish_is_stale()
+            {
+                return None;
+            }
+            function
+                .ic_table()
+                .retain_owner(Arc::new((owner.clone(), method.clone())));
+            let compiled = Arc::new(function);
+            // Register the compiled thunk so `invalidate_all`, `invalidate_cha_dependents`, and
+            // `on_classes_unloaded` sweep its ICs and evict caller `IndyIc`/`CallIc::MH_FAST`
+            // entries pointing at it.
+            retired.push((
+                cache_key(method),
+                Arc::as_ptr(&owner.class) as usize,
+                inlined_class_ptrs,
+                Arc::clone(&compiled),
+            ));
+            drop(retired);
+            Some(compiled)
+        }
     }
 
     fn resolve_trampoline_intrinsic(

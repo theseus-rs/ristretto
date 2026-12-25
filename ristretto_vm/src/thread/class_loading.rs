@@ -622,9 +622,6 @@ impl Thread {
             .into());
         }
 
-        if class_name == "jdk/internal/vm/vector/VectorSupport" {
-            vm.mark_vector_support_loaded();
-        }
         if class.is_linked() {
             return Ok(class);
         }
@@ -708,6 +705,11 @@ impl Thread {
         self.check_supertype_package_access(&class).await?;
         class.enforce_overriding_loading_constraints()?;
         class.finalize_field_layout()?;
+        if class.name().starts_with("jdk/incubator/vector/")
+            || class.name().starts_with("jdk/internal/vm/vector/")
+        {
+            vm.mark_vector_type_ids_dirty();
+        }
         if class.is_unloadable() {
             ristretto_types::ClassRegistry::for_vm(&*vm)?.register_unloadable_class(class.clone());
         }
@@ -964,6 +966,9 @@ impl Thread {
         } else if result.is_ok()
             && let Ok(vm) = self.vm()
         {
+            if class.name() == "jdk/internal/vm/vector/VectorSupport" {
+                vm.mark_vector_type_ids_dirty();
+            }
             let elapsed_ns = init_start.map_or(0, |s| {
                 u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
             });
@@ -1064,6 +1069,33 @@ impl Thread {
             return Err(error);
         }
 
+        // Auto-register concrete jdk.jfr.Event subclasses before <clinit> runs (matching
+        // HotSpot's <clinit> prologue injection of FlightRecorder.register) so static
+        // initializers can call EventType.getEventType(MyEvent.class) during initialization.
+        if ristretto_classloader::jfr::should_auto_register_event_class(class)
+            && let Ok(vm) = self.vm()
+        {
+            if vm.java_class_file_version().major() <= ristretto_classfile::JAVA_8.major() {
+                let _ = self
+                    .class("jdk/jfr/internal/EventHandlerProxyCreator")
+                    .await;
+            }
+            let fr_class = match self.class("jdk/jfr/FlightRecorder").await {
+                Ok(fr_class) => fr_class,
+                Err(error) => return self.fail_class_initializer(class, error).await,
+            };
+            let mirror = match class.to_object(self).await {
+                Ok(mirror) => mirror,
+                Err(error) => return self.fail_class_initializer(class, error).await,
+            };
+            if let Err(error) = self
+                .invoke(fr_class.name(), "register(Ljava/lang/Class;)V", &[mirror])
+                .await
+            {
+                return self.fail_class_initializer(class, error).await;
+            }
+        }
+
         // Step 8: Execute <clinit>, if present.
         if let Some(class_initializer) = class.class_initializer()
             && let Err(error) = self
@@ -1075,25 +1107,6 @@ impl Thread {
 
         // Step 9: Mark the class as initialized, including classes without <clinit>.
         class.complete_initialization()?;
-
-        // Auto-register concrete jdk.jfr.Event subclasses after <clinit> completes unless
-        // excluded or marked with @jdk.jfr.Registered(false).
-        if ristretto_classloader::jfr::should_auto_register_event_class(class)
-            && let Ok(vm) = self.vm()
-        {
-            if vm.java_class_file_version().major() <= ristretto_classfile::JAVA_8.major() {
-                let _ = self
-                    .class("jdk/jfr/internal/EventHandlerProxyCreator")
-                    .await;
-            }
-            if let Ok(fr_class) = self.class("jdk/jfr/FlightRecorder").await
-                && let Ok(mirror) = class.to_object(self).await
-            {
-                let _ = self
-                    .try_invoke(fr_class.name(), "register(Ljava/lang/Class;)V", &[mirror])
-                    .await;
-            }
-        }
         Ok(())
     }
 
@@ -1205,6 +1218,8 @@ impl Thread {
         debug!("register class: {class}");
         let vm = self.vm()?;
         vm.method_registry().validate_class(&class)?;
+        let is_vector_class = class.name().starts_with("jdk/incubator/vector/")
+            || class.name().starts_with("jdk/internal/vm/vector/");
         vm.charge_metaspace_for_class(&class, 0).await?;
         if let Some(compiler) = vm.compiler()
             && compiler.on_class_linked(&class)
@@ -1222,11 +1237,16 @@ impl Thread {
         }
         if let Some(loader) = class.class_loader()? {
             loader.register(class).await?;
-            return Ok(());
+        } else {
+            let class_loader_lock = vm.class_loader();
+            let class_loader = class_loader_lock.read().await;
+            class_loader.register(class).await?;
         }
-        let class_loader_lock = vm.class_loader();
-        let class_loader = class_loader_lock.read().await;
-        class_loader.register(class).await?;
+        // Mark vector type IDs dirty strictly AFTER `loader.register(class)` publishes the class
+        // so concurrent `refresh_vector_type_ids` scans never miss the newly registered class.
+        if is_vector_class {
+            vm.mark_vector_type_ids_dirty();
+        }
         Ok(())
     }
 }

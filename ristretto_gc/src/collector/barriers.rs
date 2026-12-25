@@ -126,17 +126,20 @@ impl GarbageCollector {
     /// thread-local fence handshake guarantees the former owner has either exited or inflated
     /// the monitor. Preserves `HASH_BIT` and `ID_HASH_MASK` untouched.
     ///
+    /// Returns `true` if a biased owner was observed and subjected to revocation, or `false` if
+    /// the header was already unbiased.
+    ///
     /// # Safety
     /// `header` must point to a valid live object allocated in this collector.
     #[cold]
-    pub unsafe fn revoke_biased_lock(&self, header: *const ObjectHeader) {
+    pub unsafe fn revoke_biased_lock(&self, header: *const ObjectHeader) -> bool {
         use crate::header::{BIAS_OWNER_MASK, LOCK_MASK, THIN_CONTENDED_BITS, THIN_LOCK_BIT};
 
         // SAFETY: caller guarantees `header` is live.
         let mw = unsafe { &(*header).mark_word };
         let initial = mw.load(Ordering::Acquire);
         if (initial & BIAS_OWNER_MASK) == 0 {
-            return;
+            return false;
         }
         // Detach the calling thread's active MutatorSlot (if any) BEFORE acquiring
         // `bias_revoke_lock` or running `execute_fence_handshake` so two concurrent revokers (or
@@ -150,7 +153,7 @@ impl GarbageCollector {
             let owner_bits = loop {
                 let cur_owner = word & BIAS_OWNER_MASK;
                 if cur_owner == 0 {
-                    return;
+                    return false;
                 }
                 match word & LOCK_MASK {
                     THIN_LOCK_BIT => {
@@ -166,7 +169,7 @@ impl GarbageCollector {
                         }
                     }
                     THIN_CONTENDED_BITS => break cur_owner,
-                    _ => return,
+                    _ => return false,
                 }
             };
             self.handshake.execute_fence_handshake();
@@ -181,11 +184,12 @@ impl GarbageCollector {
                 let unbiased = after & !(LOCK_MASK | BIAS_OWNER_MASK);
                 match mw.compare_exchange_weak(after, unbiased, Ordering::AcqRel, Ordering::Acquire)
                 {
-                    Ok(_) => return,
+                    Ok(_) => return true,
                     Err(observed) => after = observed,
                 }
             }
-        });
+            true
+        })
     }
 
     /// Returns or lazily assigns the stable 36-bit [`ObjectId`] stored inside `header`'s mark word.

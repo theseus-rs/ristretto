@@ -39,27 +39,39 @@ use tracing::debug;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<()> {
+    startup_trace!("[cli] entry point");
+    let cli = Arguments::parse();
+    startup_trace!("[cli] argument parse");
     #[cfg(all(not(target_family = "wasm"), feature = "gui"))]
     {
+        if cli.x_options.start_on_first_thread {
+            // Run `main()` directly on OS thread 0 so native frameworks such as GLFW/AppKit can
+            // own the first thread without `winit` event-loop contention.
+            return launch(cli, None);
+        }
         // Lazily runs the OS native event loop on the main thread if (and only if) the JVM opens
         // a headful AWT/Swing window; CLI programs incur zero GUI initialization overhead.
         // Also gives Linux musl a worker thread with well-defined stack bounds.
-        ristretto_vm::run_with_gui(|backend| launch(Some(backend)))
+        ristretto_vm::run_with_gui(move |backend| launch(cli, Some(backend)))
     }
     #[cfg(not(all(not(target_family = "wasm"), feature = "gui")))]
     {
         #[cfg(all(target_os = "linux", target_env = "musl"))]
         {
+            if cli.x_options.start_on_first_thread {
+                return launch(cli, None);
+            }
             // musl reports only the currently mapped part of the initial thread's stack.
             // A spawned thread has known bounds for the VM's native stack checks.
             std::thread::Builder::new()
                 .name("main".to_owned())
-                .spawn(|| launch(None))?
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || launch(cli, None))?
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         }
         #[cfg(not(all(target_os = "linux", target_env = "musl")))]
-        launch(None)
+        launch(cli, None)
     }
 }
 
@@ -75,9 +87,10 @@ fn main() -> Result<()> {
     clippy::exit,
     reason = "CLI launcher terminates with the JVM exit code"
 )]
-async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Result<()> {
-    startup_trace!("[cli] entry point");
-    let cli = Arguments::parse();
+async fn launch(
+    cli: Arguments,
+    display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>,
+) -> Result<()> {
     logging::initialize()?;
     startup_trace!("[cli] initialization");
     let mut vm_holder = None;
@@ -100,29 +113,35 @@ async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) 
     not(target_os = "dragonfly"),
     not(any(target_arch = "mips", target_arch = "mips64"))
 ))]
-#[tokio::main]
 #[expect(
     clippy::exit,
     reason = "CLI launcher terminates with the JVM exit code"
 )]
-async fn launch(display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>) -> Result<()> {
-    startup_trace!("[cli] entry point");
-    let cli = Arguments::parse();
-    startup_trace!("[cli] argument parse");
-    logging::initialize()?;
-    startup_trace!("[cli] logging initialize");
-    let mut vm_holder = None;
-    match common_main_with_display(cli, &mut vm_holder, display_backend).await {
-        Ok(()) => {}
-        Err(Error::Exit(code)) => {
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
-            std::process::exit(code);
+fn launch(
+    cli: Arguments,
+    display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>,
+) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .map_err(|err| InternalError(format!("failed to initialize Tokio runtime: {err}")))?;
+    runtime.block_on(async move {
+        logging::initialize()?;
+        startup_trace!("[cli] logging initialize");
+        let mut vm_holder = None;
+        match common_main_with_display(cli, &mut vm_holder, display_backend).await {
+            Ok(()) => {}
+            Err(Error::Exit(code)) => {
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                std::process::exit(code);
+            }
+            Err(_) => std::process::exit(1),
         }
-        Err(_) => std::process::exit(1),
-    }
-    startup_trace!("[cli] main executed");
-    Ok(())
+        startup_trace!("[cli] main executed");
+        Ok(())
+    })
 }
 
 fn launcher_class_path(value: &std::ffi::OsStr) -> ClassPath {

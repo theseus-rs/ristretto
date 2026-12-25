@@ -21,6 +21,7 @@ mod fields;
 mod indy;
 mod intrinsics;
 mod invoke;
+pub(crate) mod mh_compile;
 mod monitor;
 #[cfg(target_family = "wasm")]
 pub(crate) mod wasm_rt;
@@ -42,7 +43,8 @@ use async_bridge::{
 };
 use async_bridge::{
     run_async_gc_safe, run_async_gc_safe_coop, run_async_gc_safe_coop_prologue,
-    run_async_gc_safe_coop_then, run_async_gc_safe_deopt_coop, tlab_sync_in, with_fast_jit_stack,
+    run_async_gc_safe_coop_then, run_async_gc_safe_deopt_coop, tlab_sync_in,
+    with_fast_jit_leaf_stack, with_fast_jit_stack,
 };
 #[cfg(not(target_family = "wasm"))]
 use ristretto_classfile::JavaStr;
@@ -342,7 +344,8 @@ async fn refresh_vector_type_ids(_vm: &VM, _gc: &GarbageCollector) {}
     reason = "populates all 18 128-bit Vector/Mask/Species type IDs and payload/species offsets in one pass"
 )]
 async fn refresh_vector_type_ids(vm: &VM, gc: &GarbageCollector) {
-    if !vm.is_vector_support_loaded() {
+    let target_gen = vm.vector_type_ids_gen();
+    if vm.vector_type_ids_synced_gen() >= target_gen {
         return;
     }
     let tids = vm.vector_type_ids();
@@ -352,6 +355,7 @@ async fn refresh_vector_type_ids(vm: &VM, gc: &GarbageCollector) {
         .find_loaded(JavaStr::cow_from_str("jdk/internal/vm/vector/VectorSupport").as_ref())
         .await
     else {
+        vm.mark_vector_type_ids_synced(target_gen);
         return;
     };
 
@@ -499,6 +503,7 @@ async fn refresh_vector_type_ids(vm: &VM, gc: &GarbageCollector) {
             }
         }
     }
+    vm.mark_vector_type_ids_synced(target_gen);
 }
 
 /// Host VM context living on the Rust stack across a top-level [`execute_fast`] call.
@@ -707,11 +712,20 @@ pub(crate) async fn execute_fast(
         };
         #[cfg(not(target_family = "wasm"))]
         let _active_guard = NativeFastJitActiveGuard::enter();
-        with_fast_jit_stack(|| {
-            // SAFETY: `ctx_ptr` is initialized, `parameters` keep all object args rooted across
-            // the call, and `_guard` flushes TLAB state back into `gc_ctx` on return.
-            unsafe { function.call_raw(ctx_ptr, raw_args) }
-        })
+        let is_leaf = function.ic_table().calls.is_empty() && function.ic_table().indys.is_empty();
+        if is_leaf {
+            with_fast_jit_leaf_stack(|| {
+                // SAFETY: `ctx_ptr` is initialized, `parameters` keep all object args rooted across
+                // the call, and `_guard` flushes TLAB state back into `gc_ctx` on return.
+                unsafe { function.call_raw(ctx_ptr, raw_args) }
+            })
+        } else {
+            with_fast_jit_stack(|| {
+                // SAFETY: `ctx_ptr` is initialized, `parameters` keep all object args rooted across
+                // the call, and `_guard` flushes TLAB state back into `gc_ctx` on return.
+                unsafe { function.call_raw(ctx_ptr, raw_args) }
+            })
+        }
     };
     #[cfg(target_family = "wasm")]
     drop(wasm_stack);
@@ -1067,6 +1081,9 @@ unsafe fn ctx_and_vm<'a>(
 pub(crate) struct CompiledClassOwner {
     pub(crate) class: Arc<Class>,
     pub(crate) class_file: Arc<ristretto_classfile::ClassFile<'static>>,
+    /// Pre-resolved classes, methods, fields, and constant objects when this owner backs a
+    /// compiled `MethodHandle` / `LambdaForm` synthetic thunk.
+    pub(crate) mh_thunk: Option<Arc<mh_compile::MhThunkContext>>,
 }
 
 /// Reconstructs a cloned `Arc<CompiledClassOwner>` from a pinned `class_ptr` retained in `FastIcTable`.
@@ -1389,6 +1406,7 @@ mod tests {
         let owner = Arc::new(CompiledClassOwner {
             class: Arc::clone(&class),
             class_file: Arc::new(cf),
+            mh_thunk: None,
         });
         let owner_ptr = Arc::as_ptr(&owner) as usize;
 

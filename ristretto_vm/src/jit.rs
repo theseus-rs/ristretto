@@ -456,10 +456,40 @@ struct Tier2Job {
         target_os = "solaris"
     ))
 ))]
-type Tier2Worker = (
-    std::sync::mpsc::SyncSender<Tier2Job>,
-    std::thread::JoinHandle<()>,
-);
+struct BgCompileQueue {
+    high: std::collections::VecDeque<Tier2Job>,
+    low: std::collections::VecDeque<Tier2Job>,
+    closed: bool,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+struct BgCompileChannel {
+    queue: std::sync::Mutex<BgCompileQueue>,
+    cvar: std::sync::Condvar,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+type Tier2Worker = (Arc<BgCompileChannel>, std::thread::JoinHandle<()>);
 
 #[cfg(any(
     target_family = "wasm",
@@ -492,6 +522,7 @@ type OsrCacheKey = (usize, usize, Vec<ristretto_jit::fast::FastValueKind>);
 struct FastInvocationEntry {
     declaring_class_ptr: usize,
     count: std::sync::atomic::AtomicU32,
+    jit_slow_hits: std::sync::atomic::AtomicU32,
     threshold: u32,
     #[cfg(target_family = "wasm")]
     start_ms: std::sync::atomic::AtomicU32,
@@ -572,6 +603,13 @@ pub(crate) enum RecordedIndyTarget {
         type_id: u32,
         object: ristretto_classloader::GcObject,
         encoded: u64,
+    },
+    /// Frozen `ConstantCallSite` targeting a direct method or compiled `MethodHandle`/`LambdaForm`
+    /// synthetic thunk (inlined directly into Tier-2 callers).
+    DirectCall {
+        target_owner: Arc<crate::fast_jit::CompiledClassOwner>,
+        target_method: Arc<Method>,
+        has_receiver_null_check: bool,
     },
 }
 
@@ -765,6 +803,20 @@ pub struct Compiler {
     ))]
     tier2_attempts: DashMap<usize, u8>,
     /// Methods currently queued or compiling on the background Tier-2 worker thread.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    tier1_in_flight: dashmap::DashSet<usize>,
     #[cfg(any(
         target_family = "wasm",
         all(
@@ -1084,6 +1136,7 @@ impl Compiler {
                 observed_call_receivers: DashMap::new(),
                 observed_receivers_gen: std::sync::atomic::AtomicU64::new(0),
                 tier2_attempts: DashMap::new(),
+                tier1_in_flight: dashmap::DashSet::new(),
                 tier2_in_flight: dashmap::DashSet::new(),
                 reprofiled_mega: DashMap::new(),
                 observed_mega_hits: DashMap::new(),
@@ -1191,6 +1244,7 @@ impl Compiler {
             observed_call_receivers: DashMap::new(),
             observed_receivers_gen: std::sync::atomic::AtomicU64::new(0),
             tier2_attempts: DashMap::new(),
+            tier1_in_flight: dashmap::DashSet::new(),
             tier2_in_flight: dashmap::DashSet::new(),
             reprofiled_mega: DashMap::new(),
             observed_mega_hits: DashMap::new(),
@@ -1281,6 +1335,25 @@ impl Compiler {
             });
     }
 
+    /// Records a frozen `ConstantCallSite` direct method or compiled `MethodHandle`/`LambdaForm`
+    /// thunk for `(method_key, bci)` so Tier-2 can inline it directly into callers.
+    pub(crate) fn record_indy_direct_call(
+        &self,
+        method_key: usize,
+        bci: usize,
+        target_owner: Arc<crate::fast_jit::CompiledClassOwner>,
+        target_method: Arc<Method>,
+        has_receiver_null_check: bool,
+    ) {
+        self.indy_targets
+            .entry((method_key, bci))
+            .or_insert(RecordedIndyTarget::DirectCall {
+                target_owner,
+                target_method,
+                has_receiver_null_check,
+            });
+    }
+
     /// Looks up a previously resolved frozen `ConstantCallSite` target for `(method_key, bci)`.
     pub(super) fn lookup_indy_target(
         &self,
@@ -1332,6 +1405,7 @@ impl Compiler {
         self.osr_bci_index.clear();
         self.fast_invocations.clear();
         self.tier2_attempts.clear();
+        self.tier1_in_flight.clear();
         self.tier2_in_flight.clear();
         self.reprofiled_mega.clear();
         self.observed_mega_hits.clear();
@@ -1353,6 +1427,10 @@ impl Compiler {
 
     /// Evicts compiled functions and resets inline caches referencing unloaded classes or
     /// `TypeTable` IDs before those `type_id`s are recycled.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sweeps retired functions, fast_cache, osr_cache, indy_targets, and mh_thunk_cache on class unloading"
+    )]
     pub(crate) fn on_classes_unloaded(
         &self,
         unloaded_class_ptrs: &ahash::AHashSet<usize>,
@@ -1366,12 +1444,14 @@ impl Compiler {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
 
         let mut dropped_methods: ahash::AHashSet<usize> = ahash::AHashSet::default();
+        let mut evicted_addrs: Vec<usize> = Vec::new();
 
         retired.retain(|(mkey, decl_ptr, inlined, func)| {
             let belongs_to_unloaded = unloaded_class_ptrs.contains(decl_ptr)
                 || inlined.iter().any(|p| unloaded_class_ptrs.contains(p));
             if belongs_to_unloaded {
                 dropped_methods.insert(*mkey);
+                evicted_addrs.push(func.entry_point_addr());
                 func.ic_table()
                     .reset_for_unloaded_types(|tid| unloaded_type_ids.contains(&tid));
                 false
@@ -1390,6 +1470,7 @@ impl Compiler {
         let evict_drop = evict_cache_for_unloaded(
             &self.fast_cache,
             &mut retired,
+            &mut evicted_addrs,
             unloaded_class_ptrs,
             unloaded_type_ids,
             |&k| k,
@@ -1404,6 +1485,7 @@ impl Compiler {
         let evicted_osr = evict_cache_for_unloaded(
             &self.osr_cache,
             &mut retired,
+            &mut evicted_addrs,
             unloaded_class_ptrs,
             unloaded_type_ids,
             |k| k.0,
@@ -1411,6 +1493,21 @@ impl Compiler {
         for (method_ptr, osr_bci, _) in evicted_osr {
             dropped_methods.insert(method_ptr);
             self.osr_bci_index.remove(&(method_ptr, osr_bci));
+        }
+        for old_addr in evicted_addrs {
+            for (_, _, _, existing) in retired.iter() {
+                existing.ic_table().invalidate_target_addr(old_addr);
+            }
+            for entry in self.fast_cache.iter() {
+                if let Some(func) = &entry.value().function {
+                    func.ic_table().invalidate_target_addr(old_addr);
+                }
+            }
+            for entry in &self.osr_cache {
+                if let Some(func) = &entry.value().function {
+                    func.ic_table().invalidate_target_addr(old_addr);
+                }
+            }
         }
         self.fast_invocations.retain(|method_ptr, entry| {
             let keep = !unloaded_class_ptrs.contains(&entry.declaring_class_ptr);
@@ -1451,6 +1548,39 @@ impl Compiler {
             });
         self.stabilized_mega_callees
             .retain(|method_ptr| !dropped_methods.contains(method_ptr));
+        self.indy_targets.retain(|(method_ptr, _), target| {
+            if dropped_methods.contains(method_ptr) {
+                return false;
+            }
+            match target {
+                RecordedIndyTarget::Construct {
+                    target_class,
+                    type_id,
+                    ..
+                }
+                | RecordedIndyTarget::ConstantObject {
+                    target_class,
+                    type_id,
+                    ..
+                } => {
+                    !unloaded_class_ptrs.contains(&(Arc::as_ptr(target_class) as usize))
+                        && !unloaded_type_ids.contains(type_id)
+                }
+                RecordedIndyTarget::DirectCall { target_owner, .. } => {
+                    if unloaded_class_ptrs.contains(&(Arc::as_ptr(&target_owner.class) as usize)) {
+                        return false;
+                    }
+                    if let Some(thunk) = &target_owner.mh_thunk {
+                        !thunk
+                            .referenced_classes
+                            .iter()
+                            .any(|c| unloaded_class_ptrs.contains(&(Arc::as_ptr(c) as usize)))
+                    } else {
+                        true
+                    }
+                }
+            }
+        });
         self.non_finalizable_assumed_classes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1731,8 +1861,17 @@ impl Compiler {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.take()
             };
-            if let Some((tx, handle)) = worker {
-                drop(tx);
+            if let Some((channel, handle)) = worker {
+                {
+                    let mut q = channel
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.closed = true;
+                    q.high.clear();
+                    q.low.clear();
+                }
+                channel.cvar.notify_all();
                 if handle.thread().id() != std::thread::current().id() {
                     let _ = handle.join();
                 }
@@ -1791,6 +1930,14 @@ impl Compiler {
             .get(&key)
             .map(|entry| entry.function.is_some())
     }
+
+    #[cfg(test)]
+    pub(crate) fn retired_fast_functions_len(&self) -> usize {
+        self.retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
 }
 
 #[cfg(not(any(
@@ -1836,4 +1983,9 @@ impl Compiler {
 
     /// Signals VM teardown so background Tier-2 workers discard pending jobs and exit cleanly.
     pub(crate) fn shutdown(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn retired_fast_functions_len(&self) -> usize {
+        0
+    }
 }

@@ -393,18 +393,27 @@ impl Thread {
     /// or `Ok(false)` if another thread owns the monitor and the caller must fall back to async
     /// [`Self::enter_monitor`].
     pub(crate) fn try_enter_monitor(&self, reference: &GcObject) -> Result<bool> {
-        if !reference.try_inflate_monitor_sync() {
+        let (inflated, mut bias_revoked) = reference.try_inflate_monitor_sync_with_revocation();
+        if !inflated {
             return Ok(false);
         }
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
         let monitor = vm.monitor_registry().monitor(id);
+        if bias_revoked {
+            monitor.disable_deflation();
+        }
         let logical_id = self.logical_thread_id();
         if !monitor.try_acquire(logical_id)? {
             return Ok(false);
         }
-        if !reference.try_inflate_monitor_sync() {
+        let (still_inflated, revoked_again) = reference.try_inflate_monitor_sync_with_revocation();
+        bias_revoked |= revoked_again;
+        if bias_revoked {
+            monitor.disable_deflation();
+        }
+        if !still_inflated {
             let _ = monitor.release(logical_id);
             return Ok(false);
         }
@@ -495,11 +504,14 @@ impl Thread {
     }
 
     pub(crate) async fn enter_monitor(&self, reference: &GcObject) -> Result<()> {
-        reference.inflate_monitor_async().await;
+        let initial_revoked = reference.inflate_monitor_async_with_revocation().await;
         let vm = self.vm()?;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
         let monitor = vm.monitor_registry().monitor(id);
+        if initial_revoked {
+            monitor.disable_deflation();
+        }
         let object = reference.rooted_clone();
         // Reserve a non-reused cancellation identity before acquiring ownership.
         let serial = self
@@ -511,7 +523,9 @@ impl Thread {
             .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
         let logical_id = self.logical_thread_id();
         loop {
-            reference.inflate_monitor_async().await;
+            if reference.inflate_monitor_async_with_revocation().await {
+                monitor.disable_deflation();
+            }
             if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
                 let track_time = ristretto_types::VM::metrics(&*vm)
                     .thread_contention_monitoring_enabled
@@ -525,7 +539,11 @@ impl Thread {
                 );
                 monitor.acquire(logical_id).await?;
             }
-            if reference.try_inflate_monitor_sync() {
+            let (inflated, revoked) = reference.try_inflate_monitor_sync_with_revocation();
+            if revoked {
+                monitor.disable_deflation();
+            }
+            if inflated {
                 break;
             }
             let _ = monitor.release(logical_id);
@@ -550,7 +568,7 @@ impl Thread {
     /// cleanup stay fully synchronized with Java `synchronized` blocks.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn enter_monitor_pinned(&self, reference: &GcObject) -> Result<()> {
-        reference.inflate_monitor_async().await;
+        let initial_revoked = reference.inflate_monitor_async_with_revocation().await;
         let id = get_monitor_id(reference)
             .ok_or_else(|| InternalError("object has no monitor identity".to_owned()))?;
         // Scope `Arc<VM>` so it is dropped BEFORE any `.await`; otherwise a daemon native thread
@@ -563,6 +581,9 @@ impl Thread {
                 .load(Ordering::Relaxed);
             (monitor, track_time)
         };
+        if initial_revoked {
+            monitor.disable_deflation();
+        }
         let object = reference.rooted_clone();
         let serial = self
             .explicit_monitors
@@ -573,7 +594,9 @@ impl Thread {
             .map_err(|_| InternalError("monitor acquisition serial exhausted".to_owned()))?;
         let logical_id = self.logical_thread_id();
         loop {
-            reference.inflate_monitor_async().await;
+            if reference.inflate_monitor_async_with_revocation().await {
+                monitor.disable_deflation();
+            }
             if !monitor.try_acquire(logical_id)? {
                 let _status = BlockedStatus::new(
                     self.carrier_object().await,
@@ -584,7 +607,11 @@ impl Thread {
                 );
                 monitor.acquire(logical_id).await?;
             }
-            if reference.try_inflate_monitor_sync() {
+            let (inflated, revoked) = reference.try_inflate_monitor_sync_with_revocation();
+            if revoked {
+                monitor.disable_deflation();
+            }
+            if inflated {
                 break;
             }
             let _ = monitor.release(logical_id);

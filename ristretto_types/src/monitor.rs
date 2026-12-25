@@ -1,5 +1,6 @@
 use crate::{Error, Result};
 use ahash::AHashMap;
+use portable_atomic::AtomicU64;
 use ristretto_classloader::Value;
 use ristretto_gc::sync::Mutex;
 use std::collections::VecDeque;
@@ -144,6 +145,12 @@ pub struct Monitor {
     /// Latched once `Object.wait` or virtual-thread monitor queuing touches this monitor so
     /// wait/notify/VT-resume paths always observe a stable inflated header.
     has_used_wait_or_vt: AtomicBool,
+    /// Last logical thread ID that acquired this heavy monitor (`0` = never acquired).
+    last_owner: AtomicU64,
+    /// Latched once multiple threads own this monitor, contention occurs, or a biased lock on this
+    /// object is revoked so shared monitors remain inflated instead of deflating and re-biasing
+    /// into repeated global fence handshakes.
+    disallow_deflation: AtomicBool,
     /// Consecutive uncontended releases without waiters; once `>= 2`, eligible for thin deflation.
     uncontended_releases: AtomicU32,
     /// Shared per-VM unblock queue for waking virtual threads.
@@ -169,6 +176,8 @@ impl Monitor {
             vt_wait_set: Mutex::new(VecDeque::new()),
             active_waiters: AtomicUsize::new(0),
             has_used_wait_or_vt: AtomicBool::new(false),
+            last_owner: AtomicU64::new(0),
+            disallow_deflation: AtomicBool::new(false),
             uncontended_releases: AtomicU32::new(0),
             unblock_queue: None,
         }
@@ -186,8 +195,26 @@ impl Monitor {
             vt_wait_set: Mutex::new(VecDeque::new()),
             active_waiters: AtomicUsize::new(0),
             has_used_wait_or_vt: AtomicBool::new(false),
+            last_owner: AtomicU64::new(0),
+            disallow_deflation: AtomicBool::new(false),
             uncontended_releases: AtomicU32::new(0),
             unblock_queue: Some(unblock_queue),
+        }
+    }
+
+    /// Permanently disables deflation back to unlocked (`00`) on this monitor (e.g. after biased
+    /// lock revocation) so shared monitors do not ping-pong through global fence handshakes.
+    #[inline]
+    pub fn disable_deflation(&self) {
+        self.disallow_deflation.store(true, Ordering::Release);
+        self.uncontended_releases.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_acquire_owner(&self, thread_id: u64) {
+        let prev = self.last_owner.swap(thread_id, Ordering::AcqRel);
+        if prev != 0 && prev != thread_id {
+            self.disallow_deflation.store(true, Ordering::Release);
         }
     }
 
@@ -219,13 +246,14 @@ impl Monitor {
         match self.lock.try_acquire() {
             Ok(permit) => {
                 permit.forget();
+                self.record_acquire_owner(thread_id);
                 let mut state = self.state.lock();
                 state.owner = Some(thread_id);
                 state.entry_count = count_to_set;
                 Ok(true)
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
-                self.uncontended_releases.store(0, Ordering::Relaxed);
+                self.disable_deflation();
                 Ok(false)
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
@@ -297,14 +325,22 @@ impl Monitor {
             }
         }
 
-        self.uncontended_releases.store(0, Ordering::Relaxed);
-        let _waiter_guard = WaiterCountGuard::enter(&self.active_waiters);
-        let permit = self
-            .lock
-            .acquire()
-            .await
-            .map_err(|_| Error::InternalError("Monitor semaphore closed".into()))?;
+        let permit = match self.lock.try_acquire() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                self.disable_deflation();
+                let _waiter_guard = WaiterCountGuard::enter(&self.active_waiters);
+                self.lock
+                    .acquire()
+                    .await
+                    .map_err(|_| Error::InternalError("Monitor semaphore closed".into()))?
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(Error::InternalError("Monitor semaphore closed".into()));
+            }
+        };
         permit.forget();
+        self.record_acquire_owner(thread_id);
 
         {
             let mut state = self.state.lock();
@@ -335,13 +371,14 @@ impl Monitor {
         match self.lock.try_acquire() {
             Ok(permit) => {
                 permit.forget();
+                self.record_acquire_owner(thread_id);
                 let mut state = self.state.lock();
                 state.owner = Some(thread_id);
                 state.entry_count = 1;
                 Ok(true)
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
-                self.uncontended_releases.store(0, Ordering::Relaxed);
+                self.disable_deflation();
                 Ok(false)
             }
             Err(tokio::sync::TryAcquireError::Closed) => {
@@ -389,6 +426,7 @@ impl Monitor {
                 state.owner = None;
                 if let Some(deflate) = on_deflate {
                     if !self.has_used_wait_or_vt.load(Ordering::Acquire)
+                        && !self.disallow_deflation.load(Ordering::Acquire)
                         && self.active_waiters.load(Ordering::Acquire) == 0
                         && self.vt_entry_waiter_count.load(Ordering::Acquire) == 0
                     {
@@ -1024,5 +1062,53 @@ mod tests {
             monitor.try_acquire(1),
             Err(Error::InternalError(_))
         ));
+    }
+
+    #[test]
+    fn test_monitor_deflation_disabled_after_multi_thread_contention_or_revocation() -> Result<()> {
+        // 1. Single-threaded consecutive uncontended releases deflate on the 2nd release.
+        let single = Monitor::new();
+        let mut deflations = 0u32;
+        for _ in 0..2 {
+            assert!(single.try_acquire(1)?);
+            single.release_and_try_deflate(1, || deflations += 1)?;
+        }
+        assert_eq!(deflations, 1);
+
+        // 2. Once a second distinct thread owns the monitor, deflation is permanently disabled.
+        let shared = Monitor::new();
+        let mut shared_deflations = 0u32;
+        assert!(shared.try_acquire(1)?);
+        shared.release_and_try_deflate(1, || shared_deflations += 1)?;
+        assert!(shared.try_acquire(2)?);
+        shared.release_and_try_deflate(2, || shared_deflations += 1)?;
+        for _ in 0..4 {
+            assert!(shared.try_acquire(2)?);
+            shared.release_and_try_deflate(2, || shared_deflations += 1)?;
+        }
+        assert_eq!(shared_deflations, 0);
+
+        // 3. Once contention occurs, deflation is permanently disabled even for the original owner.
+        let contended = Monitor::new();
+        let mut contended_deflations = 0u32;
+        assert!(contended.try_acquire(1)?);
+        assert!(!contended.try_acquire(2)?);
+        contended.release_and_try_deflate(1, || contended_deflations += 1)?;
+        for _ in 0..4 {
+            assert!(contended.try_acquire(1)?);
+            contended.release_and_try_deflate(1, || contended_deflations += 1)?;
+        }
+        assert_eq!(contended_deflations, 0);
+
+        // 4. Explicit `disable_deflation()` (used on biased-lock revocation) prevents deflation.
+        let revoked = Monitor::new();
+        revoked.disable_deflation();
+        let mut revoked_deflations = 0u32;
+        for _ in 0..4 {
+            assert!(revoked.try_acquire(1)?);
+            revoked.release_and_try_deflate(1, || revoked_deflations += 1)?;
+        }
+        assert_eq!(revoked_deflations, 0);
+        Ok(())
     }
 }

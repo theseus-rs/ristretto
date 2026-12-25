@@ -15,9 +15,11 @@ fn register_inline_owner(
 ) {
     let ptr = Arc::as_ptr(owner) as usize;
     by_ptr.insert(ptr, owner.clone());
-    by_name
-        .entry(owner.class.name().to_owned())
-        .or_insert_with(|| owner.clone());
+    if owner.mh_thunk.is_none() {
+        by_name
+            .entry(owner.class.name().to_owned())
+            .or_insert_with(|| owner.clone());
+    }
     let mut current = owner.class.parent().ok().flatten();
     while let Some(cur) = current {
         if by_name.contains_key(cur.name()) {
@@ -26,6 +28,7 @@ fn register_inline_owner(
         let cur_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
             class_file: cur.current_class_file(),
             class: cur.clone(),
+            mh_thunk: None,
         });
         let cur_ptr = Arc::as_ptr(&cur_owner) as usize;
         by_name.insert(cur.name().to_owned(), cur_owner.clone());
@@ -42,19 +45,38 @@ pub(super) fn same_class_loader(a: &Class, b: &Class) -> bool {
     }
 }
 
+pub(super) fn register_inline_class_owner(
+    class: &Arc<Class>,
+    by_ptr: &mut ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
+    by_name: &mut ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
+) -> Arc<crate::fast_jit::CompiledClassOwner> {
+    if let Some(existing) = by_name
+        .get(class.name())
+        .filter(|o| Arc::ptr_eq(&o.class, class))
+    {
+        return existing.clone();
+    }
+    if let Some(existing) = by_ptr
+        .values()
+        .find(|o| o.mh_thunk.is_none() && Arc::ptr_eq(&o.class, class))
+    {
+        return existing.clone();
+    }
+    let owner = Arc::new(crate::fast_jit::CompiledClassOwner {
+        class_file: class.current_class_file(),
+        class: class.clone(),
+        mh_thunk: None,
+    });
+    register_inline_owner(&owner, by_ptr, by_name);
+    owner
+}
+
 pub(super) fn register_inline_class(
     class: &Arc<Class>,
     by_ptr: &mut ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: &mut ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
 ) {
-    if by_name.contains_key(class.name()) {
-        return;
-    }
-    let owner = Arc::new(crate::fast_jit::CompiledClassOwner {
-        class_file: class.current_class_file(),
-        class: class.clone(),
-    });
-    register_inline_owner(&owner, by_ptr, by_name);
+    let _ = register_inline_class_owner(class, by_ptr, by_name);
 }
 
 /// Returns `true` if initializing `class` per JVMS §5.5 is guaranteed to execute zero `<clinit>`
@@ -309,7 +331,9 @@ pub(super) fn can_inline_target_method(
     method: &Arc<Method>,
 ) -> bool {
     let same_caller_loader = same_class_loader(caller_class, declaring);
-    if !compatible_inline_loader(root_class, declaring) {
+    if !(compatible_inline_loader(root_class, declaring)
+        || (same_caller_loader && is_bootstrap_loader(declaring)))
+    {
         return false;
     }
     if !same_caller_loader {
@@ -322,6 +346,48 @@ pub(super) fn can_inline_target_method(
         if !bootstrap_target_ok && !bootstrap_higher_order_callback_ok {
             return false;
         }
+    }
+    if method.is_native()
+        || method.is_abstract()
+        || declaring.is_jfr_event_hierarchy()
+        || (!declaring.is_verified()
+            && Thread::should_verify_class_with_mode(ctx.verify_mode, declaring))
+        || is_stack_sensitive_method(declaring, method)
+        || is_daemon_blocking_method(declaring, method)
+        || (method.is_static()
+            && method
+                .access_flags()
+                .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED))
+        || method.code().iter().any(|ins| {
+            matches!(
+                ins,
+                ristretto_classfile::attributes::Instruction::Monitorenter
+                    | ristretto_classfile::attributes::Instruction::Monitorexit
+            )
+        })
+    {
+        return false;
+    }
+    !ctx.method_registry
+        .has_any_entry(declaring.name(), method.name(), method.descriptor())
+}
+
+/// Checks JIT inlining safety invariants for a pre-authorized `MethodHandle`/`LambdaForm` thunk
+/// target (whose JVM visibility was already validated by `java.lang.invoke`).
+pub(super) fn can_inline_mh_thunk_target(
+    ctx: &InlineContext<'_>,
+    root_class: &Arc<Class>,
+    declaring: &Arc<Class>,
+    method: &Arc<Method>,
+) -> bool {
+    if !compatible_inline_loader(root_class, declaring)
+        && !is_bootstrap_loader(declaring)
+        && !same_class_loader(root_class, declaring)
+    {
+        return false;
+    }
+    if !root_class.is_unloadable() && declaring.is_unloadable() && !declaring.is_hidden() {
+        return false;
     }
     if method.is_native()
         || method.is_abstract()
@@ -1479,6 +1545,7 @@ fn enqueue_hidden_sam_methods(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "preloads recorded ConstantCallSite indy targets into inline provider maps and BFS worklist"
 )]
 fn preload_recorded_indy_site(
@@ -1578,6 +1645,259 @@ fn preload_recorded_indy_site(
                 );
             }
         }
+        RecordedIndyTarget::DirectCall {
+            target_owner,
+            target_method,
+            has_receiver_null_check,
+        } => {
+            if target_owner.mh_thunk.is_some() {
+                if !root_class.is_unloadable()
+                    && target_owner.mh_thunk.as_ref().is_some_and(|t| {
+                        t.has_unloadable_refs
+                            && t.referenced_classes
+                                .iter()
+                                .any(|c| c.is_unloadable() && !c.is_hidden())
+                    })
+                {
+                    return;
+                }
+                by_ptr.insert(Arc::as_ptr(&target_owner) as usize, target_owner.clone());
+                if let Some(thunk) = &target_owner.mh_thunk {
+                    for cls in &thunk.referenced_classes {
+                        register_inline_class(cls, by_ptr, by_name);
+                    }
+                    for (_, declaring, m) in thunk.methods_by_cp.values() {
+                        let decl_owner = register_inline_class_owner(declaring, by_ptr, by_name);
+                        methods_by_ptr
+                            .entry(Arc::as_ptr(m) as usize)
+                            .or_insert_with(|| m.clone());
+                        if depth + 1 < max_depth
+                            && visited_methods.len() < max_methods
+                            && visited_methods.insert(cache_key(m))
+                        {
+                            worklist.push_back((decl_owner, m.clone(), depth + 2));
+                        }
+                    }
+                }
+            } else {
+                if !can_inline_mh_thunk_target(ctx, root_class, &target_owner.class, &target_method)
+                {
+                    return;
+                }
+                register_inline_owner(&target_owner, by_ptr, by_name);
+            }
+            methods_by_ptr
+                .entry(Arc::as_ptr(&target_method) as usize)
+                .or_insert_with(|| target_method.clone());
+            indy_sites.insert(
+                (Arc::as_ptr(cur_method) as usize, bci),
+                PreloadedIndySite::DirectCall {
+                    target_owner: target_owner.clone(),
+                    target_method: target_method.clone(),
+                    has_receiver_null_check,
+                },
+            );
+            if depth < max_depth
+                && visited_methods.len() < max_methods
+                && visited_methods.insert(cache_key(&target_method))
+            {
+                worklist.push_back((target_owner, target_method, depth + 1));
+            }
+        }
+    }
+}
+
+/// Builds a [`VmInlineProvider`] specifically for compiling a standalone synthetic
+/// `MethodHandle`/`LambdaForm` thunk, preloading its pre-resolved targets and 1-hop callees.
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "preloads pre-resolved thunk references and bounded transitive callees for immediate JIT compilation"
+)]
+pub(in crate::jit) async fn preload_mh_thunk_provider<'a>(
+    vm: &'a VM,
+    compiler: &'a Compiler,
+    root_owner: &Arc<crate::fast_jit::CompiledClassOwner>,
+    root_method: &Arc<Method>,
+    root_compile_id: u64,
+) -> VmInlineProvider<'a> {
+    const MAX_DEPTH: usize = 5;
+    const MAX_METHODS: usize = 64;
+
+    let mut by_ptr = ahash::AHashMap::default();
+    let mut by_name = ahash::AHashMap::default();
+    let mut methods_by_ptr = ahash::AHashMap::default();
+    let indy_sites = ahash::AHashMap::default();
+    let speculative_by_site = ahash::AHashMap::default();
+    let megamorphic_sites = ahash::AHashSet::default();
+    let partial_megamorphic_sites = ahash::AHashSet::default();
+    let stabilized_loop_callees = ahash::AHashSet::default();
+
+    by_ptr.insert(Arc::as_ptr(root_owner) as usize, root_owner.clone());
+    register_inline_class(&root_owner.class, &mut by_ptr, &mut by_name);
+    methods_by_ptr.insert(Arc::as_ptr(root_method) as usize, root_method.clone());
+
+    let mut visited_methods = ahash::AHashSet::default();
+    visited_methods.insert(cache_key(root_method));
+    let mut worklist: VecDeque<(Arc<crate::fast_jit::CompiledClassOwner>, Arc<Method>, usize)> =
+        VecDeque::new();
+
+    if let Some(thunk) = &root_owner.mh_thunk {
+        for cls in &thunk.referenced_classes {
+            register_inline_class(cls, &mut by_ptr, &mut by_name);
+        }
+        for (_, declaring, method) in thunk.methods_by_cp.values() {
+            let decl_owner = register_inline_class_owner(declaring, &mut by_ptr, &mut by_name);
+            methods_by_ptr
+                .entry(Arc::as_ptr(method) as usize)
+                .or_insert_with(|| method.clone());
+            if visited_methods.len() < MAX_METHODS && visited_methods.insert(cache_key(method)) {
+                worklist.push_back((decl_owner, method.clone(), 1));
+            }
+        }
+    }
+
+    while let Some((cur_owner, cur_method, depth)) = worklist.pop_front() {
+        methods_by_ptr
+            .entry(Arc::as_ptr(&cur_method) as usize)
+            .or_insert_with(|| cur_method.clone());
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
+            if let ristretto_classfile::attributes::Attribute::Code { code, .. } = attr {
+                Some(code)
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+        let cp = &cur_owner.class_file.constant_pool;
+        let hot_mask = preload_hot_mask(instructions);
+        for (ins_idx, ins) in instructions.iter().enumerate() {
+            if !hot_mask.get(ins_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let (class_index, method_nat, is_interface) = match ins {
+                ristretto_classfile::attributes::Instruction::Invokestatic(i)
+                | ristretto_classfile::attributes::Instruction::Invokespecial(i)
+                | ristretto_classfile::attributes::Instruction::Invokevirtual(i) => {
+                    if let Some(ristretto_classfile::Constant::MethodRef {
+                        class_index,
+                        name_and_type_index,
+                    }) = cp.get(*i)
+                    {
+                        (*class_index, Some(*name_and_type_index), false)
+                    } else {
+                        continue;
+                    }
+                }
+                ristretto_classfile::attributes::Instruction::Invokeinterface(i, _) => {
+                    if let Some(ristretto_classfile::Constant::InterfaceMethodRef {
+                        class_index,
+                        name_and_type_index,
+                    }) = cp.get(*i)
+                    {
+                        (*class_index, Some(*name_and_type_index), true)
+                    } else {
+                        continue;
+                    }
+                }
+                ristretto_classfile::attributes::Instruction::Getfield(i)
+                | ristretto_classfile::attributes::Instruction::Putfield(i)
+                | ristretto_classfile::attributes::Instruction::Getstatic(i)
+                | ristretto_classfile::attributes::Instruction::Putstatic(i) => {
+                    if let Some(ristretto_classfile::Constant::FieldRef { class_index, .. }) =
+                        cp.get(*i)
+                    {
+                        (*class_index, None, false)
+                    } else {
+                        continue;
+                    }
+                }
+                ristretto_classfile::attributes::Instruction::New(i)
+                | ristretto_classfile::attributes::Instruction::Checkcast(i)
+                | ristretto_classfile::attributes::Instruction::Instanceof(i) => (*i, None, false),
+                _ => continue,
+            };
+            let Ok(target_class_name) = cp.try_get_class(class_index) else {
+                continue;
+            };
+            let target_str = target_class_name.to_str_lossy();
+            if target_str.starts_with('[') {
+                continue;
+            }
+            let target_class = if let Some(existing) = by_name.get(target_str.as_ref()) {
+                existing.class.clone()
+            } else {
+                let loaded_opt = {
+                    let cha = compiler
+                        .cha
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cha.find_linked_class(target_str.as_ref(), |c| {
+                        compatible_inline_loader(&cur_owner.class, c) || is_bootstrap_loader(c)
+                    })
+                };
+                if let Some(loaded) = loaded_opt {
+                    register_inline_class(&loaded, &mut by_ptr, &mut by_name);
+                    loaded
+                } else {
+                    continue;
+                }
+            };
+            if let Some(nat_idx) = method_nat
+                && let Ok((name_idx, desc_idx)) = cp.try_get_name_and_type(nat_idx)
+                && let (Ok(mname), Ok(mdesc)) =
+                    (cp.try_get_utf8(*name_idx), cp.try_get_utf8(*desc_idx))
+            {
+                let resolved = if is_interface {
+                    target_class
+                        .resolve_interface_method(&mname.to_str_lossy(), &mdesc.to_str_lossy())
+                } else {
+                    target_class.resolve_method(&mname.to_str_lossy(), &mdesc.to_str_lossy())
+                };
+                if let Ok(resolved) = resolved
+                    && visited_methods.len() < MAX_METHODS
+                    && visited_methods.insert(cache_key(&resolved.method))
+                {
+                    let decl_owner = register_inline_class_owner(
+                        &resolved.declaring_class,
+                        &mut by_ptr,
+                        &mut by_name,
+                    );
+                    worklist.push_back((decl_owner, resolved.method, depth + 1));
+                }
+            }
+        }
+    }
+
+    let ctx = InlineContext::from_vm(vm);
+    let object_array_type_id = vm.cached_object_array_type_id();
+    VmInlineProvider {
+        ctx,
+        allow_inlining: !ctx.can_redefine_classes,
+        is_tier2: false,
+        wide_inline_budget: !cfg!(target_family = "wasm"),
+        is_mega_specialized: false,
+        mega_profile_threshold: Some(
+            ristretto_jit::fast::CallIcMega::MEGA_PROFILE_PROMOTE_THRESHOLD,
+        ),
+        root_class: root_owner.class.clone(),
+        root_method_key: cache_key(root_method),
+        root_compile_id,
+        root_is_clinit_ptr: None,
+        by_ptr,
+        by_name,
+        methods_by_ptr,
+        indy_sites,
+        speculative_by_site,
+        megamorphic_sites,
+        partial_megamorphic_sites,
+        stabilized_loop_callees,
+        has_bundled_mega_callee: false,
+        object_array_type_id,
     }
 }
 

@@ -14,7 +14,7 @@ use super::ir::{
 use cfg::{
     PendingLookupSwitch, PendingPatch, PendingTableSwitch, SlotCat, VReg, VSlot, analyze_cfg,
     branch_target_for_offset, compute_param_local_slots, iload_local, local_load_info,
-    local_store_index, lookup_method_sig, return_narrow_for,
+    local_store_index, lookup_method_return_kind, lookup_method_sig, return_narrow_for,
 };
 use ristretto_classfile::ClassFile;
 use ristretto_classfile::attributes::{Instruction, LookupSwitch, TableSwitch};
@@ -776,6 +776,7 @@ impl Lowerer<'_> {
             _ => return None,
         };
         let (argc, ret_cat) = lookup_method_sig(self.class_file, cp, has_receiver)?;
+        let return_kind = lookup_method_return_kind(self.class_file, cp)?;
         // Materialize all live stack slots (including call arguments) to canonical regs so
         // cold async fallback or StackOverflowError sees an exact operand stack!
         self.materialize_all(idx)?;
@@ -806,6 +807,7 @@ impl Lowerer<'_> {
             jvm_idx: u32::try_from(idx).ok()?,
             profile_idx: site_idx,
             has_return: ret_cat.is_some(),
+            return_kind,
         });
         self.emit_with_sync(
             RegOp::Invoke {

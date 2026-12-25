@@ -57,6 +57,7 @@ pub(super) extern "C" fn jit_fast_getfield_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // SAFETY: `ic_ptr` points to a pinned `FieldIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -71,23 +72,33 @@ pub(super) extern "C" fn jit_fast_getfield_slow(
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let vm = thread.vm()?;
-                    let field_refs = vm
-                        .field_ref_cache()
-                        .for_class_file(&caller_class, Some(&caller_cf));
-                    let Some(entry) = field_refs.get(cp_index) else {
-                        return Err(
-                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                        );
+                    let resolved = if let Some(thunk) = &mh_thunk
+                        && let Some((declaring_class, field)) = thunk.fields_by_cp.get(&cp_index)
+                    {
+                        crate::field_ref_cache::ResolvedFieldRef::from_pre_resolved(
+                            declaring_class.clone(),
+                            field.clone(),
+                        )?
+                    } else {
+                        let vm = thread.vm()?;
+                        let field_refs = vm
+                            .field_ref_cache()
+                            .for_class_file(&caller_class, Some(&caller_cf));
+                        let Some(entry) = field_refs.get(cp_index) else {
+                            return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(
+                                cp_index,
+                            )
+                            .into());
+                        };
+                        crate::field_ref_cache::resolve_field_reference_in_class_file(
+                            &thread,
+                            &caller_class,
+                            &caller_cf,
+                            entry,
+                            cp_index,
+                        )
+                        .await?
                     };
-                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                        &thread,
-                        &caller_class,
-                        &caller_cf,
-                        entry,
-                        cp_index,
-                    )
-                    .await?;
                     resolved.check_kind(false)?;
                     let Some(owner) = obj_rooted else {
                         return Err(NullPointerException(None).into());
@@ -137,6 +148,10 @@ pub(super) extern "C" fn jit_fast_getfield_slow(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "resolves putfield IC slow path including synthetic MH thunks, access checks, and GC write barriers"
+)]
 pub(super) extern "C" fn jit_fast_putfield_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -157,6 +172,7 @@ pub(super) extern "C" fn jit_fast_putfield_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // SAFETY: `ic_ptr` points to a pinned `FieldIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -179,25 +195,37 @@ pub(super) extern "C" fn jit_fast_putfield_slow(
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let vm = thread.vm()?;
-                    let field_refs = vm
-                        .field_ref_cache()
-                        .for_class_file(&caller_class, Some(&caller_cf));
-                    let Some(entry) = field_refs.get(cp_index) else {
-                        return Err(
-                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                        );
+                    let resolved = if let Some(thunk) = &mh_thunk
+                        && let Some((declaring_class, field)) = thunk.fields_by_cp.get(&cp_index)
+                    {
+                        crate::field_ref_cache::ResolvedFieldRef::from_pre_resolved(
+                            declaring_class.clone(),
+                            field.clone(),
+                        )?
+                    } else {
+                        let vm = thread.vm()?;
+                        let field_refs = vm
+                            .field_ref_cache()
+                            .for_class_file(&caller_class, Some(&caller_cf));
+                        let Some(entry) = field_refs.get(cp_index) else {
+                            return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(
+                                cp_index,
+                            )
+                            .into());
+                        };
+                        let resolved =
+                            crate::field_ref_cache::resolve_field_reference_in_class_file(
+                                &thread,
+                                &caller_class,
+                                &caller_cf,
+                                entry,
+                                cp_index,
+                            )
+                            .await?;
+                        resolved.check_write_from(&caller_class, method_hint)?;
+                        resolved
                     };
-                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                        &thread,
-                        &caller_class,
-                        &caller_cf,
-                        entry,
-                        cp_index,
-                    )
-                    .await?;
                     resolved.check_kind(false)?;
-                    resolved.check_write_from(&caller_class, method_hint)?;
                     let Some(owner) = obj_rooted else {
                         return Err(NullPointerException(None).into());
                     };
@@ -263,6 +291,7 @@ pub(super) extern "C" fn jit_fast_getstatic_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // SAFETY: `ic_ptr` points to a pinned `StaticIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -274,23 +303,33 @@ pub(super) extern "C" fn jit_fast_getstatic_slow(
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let vm = thread.vm()?;
-                    let field_refs = vm
-                        .field_ref_cache()
-                        .for_class_file(&caller_class, Some(&caller_cf));
-                    let Some(entry) = field_refs.get(cp_index) else {
-                        return Err(
-                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                        );
+                    let resolved = if let Some(thunk) = &mh_thunk
+                        && let Some((declaring_class, field)) = thunk.fields_by_cp.get(&cp_index)
+                    {
+                        crate::field_ref_cache::ResolvedFieldRef::from_pre_resolved(
+                            declaring_class.clone(),
+                            field.clone(),
+                        )?
+                    } else {
+                        let vm = thread.vm()?;
+                        let field_refs = vm
+                            .field_ref_cache()
+                            .for_class_file(&caller_class, Some(&caller_cf));
+                        let Some(entry) = field_refs.get(cp_index) else {
+                            return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(
+                                cp_index,
+                            )
+                            .into());
+                        };
+                        crate::field_ref_cache::resolve_field_reference_in_class_file(
+                            &thread,
+                            &caller_class,
+                            &caller_cf,
+                            entry,
+                            cp_index,
+                        )
+                        .await?
                     };
-                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                        &thread,
-                        &caller_class,
-                        &caller_cf,
-                        entry,
-                        cp_index,
-                    )
-                    .await?;
                     resolved.check_kind(true)?;
                     if !resolved.declaring_class.is_initialized()? {
                         thread.initialize_class(&resolved.declaring_class).await?;
@@ -348,6 +387,7 @@ pub(super) extern "C" fn jit_fast_putstatic_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // SAFETY: `ic_ptr` points to a pinned `StaticIc` owned by the compiled function's IC table.
             let ic = unsafe { &*ic_ptr };
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
@@ -369,25 +409,37 @@ pub(super) extern "C" fn jit_fast_putstatic_slow(
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let vm = thread.vm()?;
-                    let field_refs = vm
-                        .field_ref_cache()
-                        .for_class_file(&caller_class, Some(&caller_cf));
-                    let Some(entry) = field_refs.get(cp_index) else {
-                        return Err(
-                            ristretto_classfile::Error::InvalidConstantPoolIndex(cp_index).into(),
-                        );
+                    let resolved = if let Some(thunk) = &mh_thunk
+                        && let Some((declaring_class, field)) = thunk.fields_by_cp.get(&cp_index)
+                    {
+                        crate::field_ref_cache::ResolvedFieldRef::from_pre_resolved(
+                            declaring_class.clone(),
+                            field.clone(),
+                        )?
+                    } else {
+                        let vm = thread.vm()?;
+                        let field_refs = vm
+                            .field_ref_cache()
+                            .for_class_file(&caller_class, Some(&caller_cf));
+                        let Some(entry) = field_refs.get(cp_index) else {
+                            return Err(ristretto_classfile::Error::InvalidConstantPoolIndex(
+                                cp_index,
+                            )
+                            .into());
+                        };
+                        let resolved =
+                            crate::field_ref_cache::resolve_field_reference_in_class_file(
+                                &thread,
+                                &caller_class,
+                                &caller_cf,
+                                entry,
+                                cp_index,
+                            )
+                            .await?;
+                        resolved.check_write_from(&caller_class, method_hint)?;
+                        resolved
                     };
-                    let resolved = crate::field_ref_cache::resolve_field_reference_in_class_file(
-                        &thread,
-                        &caller_class,
-                        &caller_cf,
-                        entry,
-                        cp_index,
-                    )
-                    .await?;
                     resolved.check_kind(true)?;
-                    resolved.check_write_from(&caller_class, method_hint)?;
                     if !resolved.declaring_class.is_initialized()? {
                         thread.initialize_class(&resolved.declaring_class).await?;
                     }
@@ -502,6 +554,7 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let obj_tid = obj_rooted.type_id();
@@ -512,12 +565,18 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                    let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    let target = if let Some(thunk) = &mh_thunk
+                        && let Some(cls) = thunk.classes_by_cp.get(&cp_index)
+                    {
+                        cls.clone()
+                    } else {
+                        let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                        resolve_symbolic_class(&thread, &caller_class, class_name).await?
+                    };
                     let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
                     if !ok {
                         let source_class_name = obj_rooted.class_name()?.replace('/', ".");
-                        let target_class_name = class_name.to_rust_string().replace('/', ".");
+                        let target_class_name = target.name().replace('/', ".");
                         return Err(ClassCastException {
                             source_class_name,
                             target_class_name,
@@ -574,6 +633,7 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let obj_tid = obj_rooted.type_id();
@@ -583,8 +643,14 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                    let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    let target = if let Some(thunk) = &mh_thunk
+                        && let Some(cls) = thunk.classes_by_cp.get(&cp_index)
+                    {
+                        cls.clone()
+                    } else {
+                        let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                        resolve_symbolic_class(&thread, &caller_class, class_name).await?
+                    };
                     let ok = is_instance_of(&thread, &obj_rooted, &target).await?;
                     Ok::<_, crate::Error>((target, ok))
                 },
@@ -682,6 +748,21 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
+            if let Some(thunk) = &owner.mh_thunk
+                && let Ok(cp_index) = u16::try_from(cp_idx)
+                && let Some((obj, _)) = thunk.const_objects.get(&cp_index)
+            {
+                let addr = obj.header_ptr() as usize as u64;
+                if addr != 0 && !ic_ptr.is_null() && !ic_table_ptr.is_null() {
+                    // SAFETY: `ic_ptr` and `ic_table_ptr` point to the caller's pinned `FastIcTable`.
+                    let (ic, ic_table) = unsafe { (&*ic_ptr, &*ic_table_ptr) };
+                    if ic.value.load(Ordering::Acquire) == 0 {
+                        ic_table.retain_owner(Arc::new(obj.clone()));
+                        ic.value.store(addr, Ordering::Release);
+                    }
+                }
+                return addr as i64;
+            }
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
             let thread = vm_ctx.thread.clone();
@@ -723,4 +804,84 @@ pub(super) extern "C" fn jit_fast_ldc_slow(
             }
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn populate_type_check_ic_covers_all_target_shapes() -> crate::Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let ic_table = FastIcTable::new(0, 0, 0, 0, 0, 0, Vec::new());
+
+        // 1. java/lang/Object -> ANY_OBJECT
+        let obj_cls = thread.class("java/lang/Object").await?;
+        let ic_obj = TypeCheckIc::default();
+        populate_type_check_ic(&ic_obj, &ic_table, &obj_cls, gc);
+        assert_eq!(
+            ic_obj.state.load(Ordering::Acquire),
+            TypeCheckIc::ANY_OBJECT
+        );
+        // Second call is a no-op because state != UNRESOLVED.
+        populate_type_check_ic(&ic_obj, &ic_table, &obj_cls, gc);
+        assert_eq!(
+            ic_obj.state.load(Ordering::Acquire),
+            TypeCheckIc::ANY_OBJECT
+        );
+
+        // 2. Primitive array -> EXACT_IFF_PRIM_ARRAY
+        let int_arr_cls = thread.class("[I").await?;
+        let ic_prim = TypeCheckIc::default();
+        populate_type_check_ic(&ic_prim, &ic_table, &int_arr_cls, gc);
+        assert_eq!(
+            ic_prim.state.load(Ordering::Acquire),
+            TypeCheckIc::EXACT_IFF_PRIM_ARRAY
+        );
+        assert_ne!(ic_prim.target_type_id.load(Ordering::Relaxed), 0);
+
+        // 3. Final non-array class -> EXACT_IFF_FINAL
+        let str_cls = thread.class("java/lang/String").await?;
+        let ic_final = TypeCheckIc::default();
+        populate_type_check_ic(&ic_final, &ic_table, &str_cls, gc);
+        assert_eq!(
+            ic_final.state.load(Ordering::Acquire),
+            TypeCheckIc::EXACT_IFF_FINAL
+        );
+
+        // 4. Non-final concrete class and object array -> EXACT_MATCH_ONLY
+        let list_cls = thread.class("java/util/ArrayList").await?;
+        let ic_concrete = TypeCheckIc::default();
+        populate_type_check_ic(&ic_concrete, &ic_table, &list_cls, gc);
+        assert_eq!(
+            ic_concrete.state.load(Ordering::Acquire),
+            TypeCheckIc::EXACT_MATCH_ONLY
+        );
+        let str_arr_cls = thread.class("[Ljava/lang/String;").await?;
+        let ic_obj_arr = TypeCheckIc::default();
+        populate_type_check_ic(&ic_obj_arr, &ic_table, &str_arr_cls, gc);
+        assert_eq!(
+            ic_obj_arr.state.load(Ordering::Acquire),
+            TypeCheckIc::SUBTYPE_CACHE
+        );
+
+        // 5. Interface and abstract class -> SUBTYPE_CACHE
+        let iface_cls = thread.class("java/lang/Comparable").await?;
+        let ic_iface = TypeCheckIc::default();
+        populate_type_check_ic(&ic_iface, &ic_table, &iface_cls, gc);
+        assert_eq!(
+            ic_iface.state.load(Ordering::Acquire),
+            TypeCheckIc::SUBTYPE_CACHE
+        );
+        let abstract_cls = thread.class("java/lang/Number").await?;
+        let ic_abs = TypeCheckIc::default();
+        populate_type_check_ic(&ic_abs, &ic_table, &abstract_cls, gc);
+        assert_eq!(
+            ic_abs.state.load(Ordering::Acquire),
+            TypeCheckIc::SUBTYPE_CACHE
+        );
+
+        Ok(())
+    }
 }

@@ -1525,6 +1525,65 @@ impl EaCollector<'_> {
                                     state.stack.push(AbsVal::Alloc(key));
                                 }
                             }
+                            Some(IndyPlanEntry::DirectCall {
+                                target_class_ptr,
+                                target_method_ptr,
+                                has_receiver_null_check,
+                                child_scope_id,
+                                ..
+                            }) => {
+                                let mut call_args = Vec::with_capacity(ps.len());
+                                for _ in 0..ps.len() {
+                                    call_args.push(pop(&mut state.stack));
+                                }
+                                call_args.reverse();
+                                if has_receiver_null_check && let Some(&recv) = call_args.first() {
+                                    self.record_call_recv((scope_id, bci), recv);
+                                }
+                                let outer_saved = self.outer_live_allocs.len();
+                                Self::collect_live_allocs(
+                                    &state,
+                                    liveness.as_ref(),
+                                    bci,
+                                    &mut self.outer_live_allocs,
+                                );
+                                let inliner = self.inliner;
+                                let mut called = false;
+                                let mut ret_val = None;
+                                let _ = inliner.with_indy_direct(
+                                    target_class_ptr,
+                                    target_method_ptr,
+                                    &mut |cf, m, cptr, _, _, _| {
+                                        called = true;
+                                        ret_val = self.analyze_scope(
+                                            child_scope_id,
+                                            cf,
+                                            m,
+                                            cptr,
+                                            &call_args,
+                                            false,
+                                        );
+                                    },
+                                );
+                                self.outer_live_allocs.truncate(outer_saved);
+                                if !called {
+                                    for &a in &call_args {
+                                        self.mark_escaped(a);
+                                    }
+                                }
+                                if self.aborted {
+                                    return returns_ref.then_some(AbsVal::Escaped);
+                                }
+                                if let Some(r) = rt {
+                                    let is_ref =
+                                        matches!(r, FieldType::Object(_) | FieldType::Array(_));
+                                    if is_ref {
+                                        state.stack.push(ret_val.unwrap_or(AbsVal::Escaped));
+                                    } else {
+                                        state.stack.push(AbsVal::TopNonRef);
+                                    }
+                                }
+                            }
                             None => {
                                 for _ in 0..ps.len() {
                                     let a = pop(&mut state.stack);

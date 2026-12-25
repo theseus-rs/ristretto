@@ -73,3 +73,11 @@ java = "$jdk17_plus"
 timeout_secs = 180
 evidence = ["Test.java#main"]
 expect = "Default JFR Configuration loads, FlightRecorderListener observes recording state changes, and EventStream.openFile streams dumped custom events."
+
+[[case]]
+id = "API.MODULES.JFR_EVENT_INITIALIZATION_AND_CLASSLOADING"
+spec = ["jfr"]
+java = "$all"
+timeout_secs = 180
+evidence = ["Test.java#main"]
+expect = "Concrete jdk.jfr.Event subclasses (direct, abstract-derived, concrete-derived, and custom ClassLoader hierarchies) auto-register before <clinit> so EventType.getEventType succeeds during initialization, honor @Registered inheritance and overrides, avoid initializing passively loaded events during getEventTypes()/Recording.start(), and recover cleanly after a failing Event <clinit>."

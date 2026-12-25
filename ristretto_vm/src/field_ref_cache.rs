@@ -150,6 +150,40 @@ impl ResolvedFieldRef {
         self.field.field_type()
     }
 
+    /// Constructs a [`ResolvedFieldRef`] directly from an already-resolved, access-checked
+    /// `(declaring_class, field)` pair (used by compiled `MethodHandle`/`LambdaForm` thunks).
+    pub(crate) fn from_pre_resolved(
+        declaring_class: Arc<Class>,
+        field: Arc<Field>,
+    ) -> Result<Arc<Self>> {
+        let slot = declaring_class.field_storage_slot(&field)?;
+        let flags = field.access_flags();
+        let is_final = flags.contains(FieldAccessFlags::FINAL);
+        let is_volatile = flags.contains(FieldAccessFlags::VOLATILE);
+        let storage = if flags.contains(FieldAccessFlags::STATIC) {
+            FieldStorage::Static(declaring_class.static_storage(slot)?)
+        } else {
+            let layout = declaring_class.instance_layout()?;
+            let (byte_offset, kind) = declaring_class.field_byte_offset(slot)?;
+            let is_referent = layout.referent_byte_offset == Some(byte_offset);
+            FieldStorage::Instance {
+                byte_offset,
+                kind,
+                is_volatile,
+                is_referent,
+            }
+        };
+        Ok(Arc::new(Self {
+            declaring_class,
+            field,
+            storage,
+            is_final,
+            is_volatile,
+            protected_receiver: None,
+            receivers: ReceiverChecks::default(),
+        }))
+    }
+
     pub(crate) fn is_static(&self) -> bool {
         matches!(self.storage, FieldStorage::Static(_))
     }

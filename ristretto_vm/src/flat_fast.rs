@@ -13,9 +13,10 @@ use crate::local_variables::FrameValue;
 use crate::reference_cache::ReferenceCache;
 use ahash::AHashSet;
 use ristretto_classloader::gc_object::{
-    flat_array_length_raw, flat_header_class_ref, flat_read_byte_elem_raw, flat_read_field_raw,
-    flat_read_prim_elem_raw, flat_read_ref_elem_checked, flat_try_write_ref_elem_fast,
-    flat_write_byte_elem_raw, flat_write_field_raw, flat_write_prim_elem_raw,
+    flat_array_length_raw, flat_header_class, flat_header_class_ref, flat_read_byte_elem_raw,
+    flat_read_field_raw, flat_read_prim_elem_raw, flat_read_ref_elem_checked,
+    flat_try_write_ref_elem_fast, flat_write_byte_elem_raw, flat_write_field_raw,
+    flat_write_prim_elem_raw,
 };
 use ristretto_classloader::{
     AtomicPrimitiveElement, Class, FastArrayAccess, FastRefStore, FlatFieldKind, GcObject,
@@ -118,6 +119,14 @@ pub(crate) fn object_handle_i64(gc: &GarbageCollector, href: HeapRef) -> i64 {
     unsafe { gc.register_flat_handle(href.0) }
 }
 
+/// Returns the stable [`ristretto_gc::ObjectId`] for a live non-null flat [`HeapRef`].
+#[inline]
+#[must_use]
+pub(crate) fn object_identity(gc: &GarbageCollector, href: HeapRef) -> ristretto_gc::ObjectId {
+    // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
+    unsafe { gc.flat_object_identity(href.0) }
+}
+
 /// Attempts to ensure a live non-null flat [`HeapRef`]'s monitor header state is inflated.
 #[inline]
 #[must_use]
@@ -139,6 +148,14 @@ pub(crate) fn try_deflate_monitor_sync(href: HeapRef) {
 pub(crate) fn header_class_ref(gc: &GarbageCollector, href: HeapRef) -> Option<&Class> {
     // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
     unsafe { flat_header_class_ref(gc, href.0) }
+}
+
+/// Clones the `Arc<Class>` for a live non-null flat [`HeapRef`].
+#[inline]
+#[must_use]
+pub(crate) fn header_class_arc(gc: &GarbageCollector, href: HeapRef) -> Option<Arc<Class>> {
+    // SAFETY: `href` is a live non-null flat object in `gc` owned by the active interpreter stack.
+    unsafe { flat_header_class(gc, href.0) }
 }
 
 /// Recursively checks whether `src` or any of its superinterfaces equals `target`.
@@ -238,6 +255,125 @@ pub(crate) fn read_field(
         RawFieldValue::Double(v) => FrameValue::Double(v),
         RawFieldValue::Object(r) => FrameValue::Object(r),
     }
+}
+
+/// Reads an instance field by name synchronously from a live non-null flat [`HeapRef`].
+#[inline]
+#[must_use]
+pub(crate) fn read_named_field_sync(
+    gc: &GarbageCollector,
+    href: HeapRef,
+    field_name: &str,
+) -> Option<FrameValue> {
+    if href.is_null() {
+        return None;
+    }
+    let cls = header_class_ref(gc, href)?;
+    let layout = cls.instance_layout().ok()?;
+    let (idx, field) = layout
+        .fields
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, f)| f.name() == field_name)?;
+    let byte_offset = *layout.slot_offsets.get(idx)?;
+    let kind = FlatFieldKind::from_field_type(field.field_type());
+    let volatile = field
+        .access_flags()
+        .contains(ristretto_classfile::FieldAccessFlags::VOLATILE);
+    let is_referent = field.name() == "referent"
+        && cls
+            .java_reference_field_slot(ristretto_classloader::JavaReferenceField::Referent)
+            .ok()
+            == Some(idx);
+    Some(read_field(
+        gc,
+        href,
+        byte_offset,
+        kind,
+        volatile,
+        is_referent,
+    ))
+}
+
+/// Reads an instance field by storage slot index synchronously from a live non-null [`HeapRef`].
+#[inline]
+#[must_use]
+pub(crate) fn read_slot_field_sync(
+    gc: &GarbageCollector,
+    href: HeapRef,
+    slot: usize,
+) -> Option<FrameValue> {
+    if href.is_null() {
+        return None;
+    }
+    let cls = header_class_ref(gc, href)?;
+    let layout = cls.instance_layout().ok()?;
+    let field = layout.fields.get(slot)?;
+    let byte_offset = *layout.slot_offsets.get(slot)?;
+    let kind = FlatFieldKind::from_field_type(field.field_type());
+    let volatile = field
+        .access_flags()
+        .contains(ristretto_classfile::FieldAccessFlags::VOLATILE);
+    let is_referent = field.name() == "referent"
+        && cls
+            .java_reference_field_slot(ristretto_classloader::JavaReferenceField::Referent)
+            .ok()
+            == Some(slot);
+    Some(read_field(
+        gc,
+        href,
+        byte_offset,
+        kind,
+        volatile,
+        is_referent,
+    ))
+}
+
+/// Copies a compact ASCII Latin-1 `java/lang/String` directly into a caller-provided stack buffer
+/// with zero heap allocation. Returns `None` for non-ASCII, UTF-16, Java 8 `char[]`, or oversized
+/// strings so callers can fall back to the general path.
+#[inline]
+pub(crate) fn read_ascii_string_to_buf<'a>(
+    gc: &GarbageCollector,
+    str_href: HeapRef,
+    buf: &'a mut [u8],
+) -> Option<&'a str> {
+    if str_href.is_null() {
+        return None;
+    }
+    let cls = header_class_ref(gc, str_href)?;
+    if cls.name() != "java/lang/String" {
+        return None;
+    }
+    let FrameValue::Int(coder) = read_named_field_sync(gc, str_href, "coder")? else {
+        return None;
+    };
+    if coder != 0 {
+        return None;
+    }
+    let FrameValue::Object(val_href) = read_named_field_sync(gc, str_href, "value")? else {
+        return None;
+    };
+    if val_href.is_null() || header_type_id(val_href) != ristretto_gc::TYPE_ID_BYTE_ARRAY {
+        return None;
+    }
+    let len = array_length(gc, val_href)?;
+    if len > buf.len() {
+        return None;
+    }
+    for (i, dst) in buf.iter_mut().take(len).enumerate() {
+        let idx = i32::try_from(i).ok()?;
+        let FastArrayAccess::Ok(b) = read_byte_elem(val_href, idx) else {
+            return None;
+        };
+        let byte = b.to_ne_bytes()[0];
+        if byte >= 0x80 {
+            return None;
+        }
+        *dst = byte;
+    }
+    std::str::from_utf8(buf.get(..len)?).ok()
 }
 
 /// Writes an instance field directly at `byte_offset` from a `Copy` [`FrameValue`].
@@ -454,6 +590,66 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_named_slot_and_ascii_string_to_buf_paths() -> Result<()> {
+        use crate::JavaObject;
+        use ristretto_classloader::Value;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Null HeapRef returns None for all sync helpers.
+        assert!(read_named_field_sync(gc, HeapRef::NULL, "value").is_none());
+        assert!(read_slot_field_sync(gc, HeapRef::NULL, 0).is_none());
+        let mut buf = [0u8; 8];
+        assert!(read_ascii_string_to_buf(gc, HeapRef::NULL, &mut buf).is_none());
+
+        // Non-String object fails read_ascii_string_to_buf and missing field/slot returns None.
+        let int_obj = thread
+            .object("java/lang/Integer", "I", &[Value::Int(42)])
+            .await?;
+        let Value::Object(Some(int_gc)) = &int_obj else {
+            panic!("expected Integer object");
+        };
+        assert!(matches!(
+            read_named_field_sync(gc, int_gc.heap_ref(), "value"),
+            Some(FrameValue::Int(42))
+        ));
+        assert!(read_named_field_sync(gc, int_gc.heap_ref(), "noSuchField").is_none());
+        assert!(matches!(
+            read_slot_field_sync(gc, int_gc.heap_ref(), 0),
+            Some(FrameValue::Int(42))
+        ));
+        assert!(read_slot_field_sync(gc, int_gc.heap_ref(), 999).is_none());
+        assert!(read_ascii_string_to_buf(gc, int_gc.heap_ref(), &mut buf).is_none());
+
+        // ASCII String succeeds, small buffer returns None, non-ASCII / UTF-16 returns None.
+        let ascii_s = "hello".to_object(&thread).await?;
+        let Value::Object(Some(ascii_gc)) = &ascii_s else {
+            panic!("expected String object");
+        };
+        assert_eq!(
+            read_ascii_string_to_buf(gc, ascii_gc.heap_ref(), &mut buf),
+            Some("hello")
+        );
+        let mut tiny = [0u8; 2];
+        assert!(read_ascii_string_to_buf(gc, ascii_gc.heap_ref(), &mut tiny).is_none());
+
+        let latin1_high = "\u{00E9}".to_object(&thread).await?;
+        let Value::Object(Some(latin1_gc)) = &latin1_high else {
+            panic!("expected Latin-1 String");
+        };
+        assert!(read_ascii_string_to_buf(gc, latin1_gc.heap_ref(), &mut buf).is_none());
+
+        let utf16_s = "\u{1F600}".to_object(&thread).await?;
+        let Value::Object(Some(utf16_gc)) = &utf16_s else {
+            panic!("expected UTF-16 String");
+        };
+        assert!(read_ascii_string_to_buf(gc, utf16_gc.heap_ref(), &mut buf).is_none());
+
         Ok(())
     }
 }

@@ -39,6 +39,7 @@ resolution, an end-to-end Spring Boot + PostgreSQL showcase, and `javax.sound` a
 | [`swingset`](swingset/README.md) | Clean-room Ristretto SwingSet showcase supporting Desktop Swing, AppletViewer (`--applet`), and JNLP Web Start (`--jnlp`) | `cargo run --release -p swingset` |
 | [`jpc_doom`](jpc_doom/README.md) | Pure-Java JPC x86 PC emulator booting FreeDOS and launching Shareware DOOM v1.9 with Sound Blaster / AdLib audio (`--freedos` for clean FreeDOS 1.4) | `cargo run --release -p jpc_doom` |
 | [`jpc_linux`](jpc_linux/README.md) | Pure-Java JPC x86 PC emulator booting modern Tiny Core Linux 16.2 (Linux 6.12.11) into an interactive shell | `cargo run --release -p jpc_linux` |
+| [`minecraft`](minecraft/README.md) | Download and play official Minecraft: Java Edition (`1.21.11`, Java 21, LWJGL 3 over JNI) in `--demo` mode or via optional Microsoft `--login` | `cargo run --release -p minecraft` |
 | [`sound_midi`](sound_midi/README.md) | Play a MIDI file (`entertainer.mid`) via `javax.sound.midi` | `cargo run -p sound_midi` |
 | [`sound_wav`](sound_wav/README.md) | Play a WAV file (`test.wav`) via `javax.sound.sampled` | `cargo run -p sound_wav` |
 
@@ -81,16 +82,17 @@ cargo test --profile release-tests \
   -p embedded_jvm \
   -p in_memory_compiler \
   -p jni_rs \
+  -p minecraft \
   -p read_class \
   -p spring_boot \
   -p write_class
 ```
 
-Run the network-dependent tests (`runtime_class_loader`, `resolver`, `sqlite_jdbc`, `spring_boot`, `jpc_doom`, and `jpc_linux`), which are marked
+Run the network-dependent tests (`runtime_class_loader`, `resolver`, `sqlite_jdbc`, `spring_boot`, `jpc_doom`, `jpc_linux`, and `minecraft`), which are marked
 `#[ignore = "requires network access"]`:
 
 ```shell
-cargo test --profile release-tests -p runtime_class_loader -p resolver -p sqlite_jdbc -p spring_boot -p jpc_doom -p jpc_linux -- --ignored
+cargo test --profile release-tests -p runtime_class_loader -p resolver -p sqlite_jdbc -p spring_boot -p jpc_doom -p jpc_linux -p minecraft -- --ignored
 ```
 
 ## Runtime Caching and Pre-Installed JDKs
@@ -114,5 +116,5 @@ environment variables (checked in order):
 All example crates compile under workspace checks for both native targets and WebAssembly
 (`wasm32-unknown-unknown` and `wasm32-wasip3`). The `ristretto_vm` examples automatically switch to
 a single-threaded Tokio runtime (`#[tokio::main(flavor = "current_thread")]`) on `wasm` targets.
-[`resolver`](resolver/README.md), [`jni_native`](jni_native/README.md), [`jni_rs`](jni_rs/README.md), [`sqlite_jdbc`](sqlite_jdbc/README.md), [`spring_boot`](spring_boot/README.md), [`jpc_doom`](jpc_doom/README.md), and [`jpc_linux`](jpc_linux/README.md) compile to no-op stubs on `wasm` because dynamic JNI shared libraries target native hosts and `ristretto_resolver`
+[`resolver`](resolver/README.md), [`jni_native`](jni_native/README.md), [`jni_rs`](jni_rs/README.md), [`sqlite_jdbc`](sqlite_jdbc/README.md), [`spring_boot`](spring_boot/README.md), [`jpc_doom`](jpc_doom/README.md), [`jpc_linux`](jpc_linux/README.md), and [`minecraft`](minecraft/README.md) compile to no-op stubs on `wasm` because dynamic JNI shared libraries target native hosts and `ristretto_resolver`
 expects callers on WebAssembly to register a custom `Transport` (and `postgresql_embedded` / JPC asset downloads target native hosts; JPC is also built into the browser desktop).

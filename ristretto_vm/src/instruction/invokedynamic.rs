@@ -136,11 +136,11 @@ use crate::operand_stack::OperandStack;
 use crate::thread::Thread;
 use crate::{JavaObject, Result};
 use ristretto_classfile::attributes::{Attribute, BootstrapMethod};
-use ristretto_classfile::{Constant, ConstantPool, FieldType, JavaStr};
+use ristretto_classfile::{Constant, ConstantPool, FieldType, JavaStr, ReferenceKind};
 use ristretto_classloader::{Class, Reference, Value};
 use ristretto_intrinsics::call_method_handle_target;
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::{
-    LookupModeFlags, check_method_access,
+    LookupModeFlags, MemberNameFlags, check_method_access,
 };
 use ristretto_types::Assignable;
 use std::sync::Arc;
@@ -284,11 +284,16 @@ async fn get_field_type_class(
     caller: &Arc<Class>,
     field_type: Option<FieldType>,
 ) -> Result<Value> {
-    let class_name = if let Some(field_type) = field_type {
-        field_type.class_name()
-    } else {
-        "void".to_string()
-    };
+    if let Some(FieldType::Base(base)) = field_type {
+        let prim_name = base.class_name();
+        let class = thread.class(prim_name).await?;
+        return class.to_object(thread).await;
+    }
+    if field_type.is_none() {
+        let class = thread.class("void").await?;
+        return class.to_object(thread).await;
+    }
+    let class_name = field_type.map_or_else(|| "void".to_string(), |ft| ft.class_name());
     // Per JVM spec §5.4.3.5, resolving field/method types for method handles and
     // method types should NOT trigger class initialization.
     let class_name_java = JavaStr::cow_from_str(&class_name);
@@ -311,47 +316,94 @@ async fn get_field_type_class(
 ///
 /// Returns an error if the method descriptor is invalid or if any of the field types cannot be
 /// resolved.
+fn is_permanent_bootstrap_field_type(ft: &FieldType) -> bool {
+    match ft {
+        FieldType::Base(_) => true,
+        FieldType::Object(name) => matches!(
+            name.as_bytes(),
+            b"java/lang/Object"
+                | b"java/lang/String"
+                | b"java/lang/Class"
+                | b"java/lang/invoke/MethodHandle"
+                | b"java/lang/invoke/MethodType"
+                | b"java/lang/invoke/MethodHandles$Lookup"
+                | b"java/lang/invoke/CallSite"
+                | b"java/lang/invoke/TypeDescriptor"
+        ),
+        FieldType::Array(inner) => is_permanent_bootstrap_field_type(inner),
+    }
+}
+
 pub(super) async fn get_method_type(
     thread: &Thread,
     caller: &Arc<Class>,
     method_descriptor: &str,
 ) -> Result<Value> {
-    let method_descriptor = JavaStr::cow_from_str(method_descriptor);
-    let (argument_types, return_type) = FieldType::parse_method_descriptor(&method_descriptor)?;
+    let vm = thread.vm()?;
+    if let Some(cached) = vm
+        .call_site_cache()
+        .get_bootstrap_method_type(method_descriptor)
+    {
+        return Ok(cached);
+    }
+
+    let method_descriptor_java = JavaStr::cow_from_str(method_descriptor);
+    let (argument_types, return_type) =
+        FieldType::parse_method_descriptor(&method_descriptor_java)?;
+    let cacheable = return_type
+        .as_ref()
+        .is_none_or(is_permanent_bootstrap_field_type)
+        && argument_types.iter().all(is_permanent_bootstrap_field_type);
     let return_class = get_field_type_class(thread, caller, return_type).await?;
 
     let method_type_class = thread.class("java.lang.invoke.MethodType").await?;
-    if argument_types.is_empty() {
+    let result = if argument_types.is_empty() {
         let method = method_type_class.try_get_method(
             "methodType",
             "(Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
         )?;
-        return thread
+        thread
             .try_execute(&method_type_class, &method, &[return_class])
-            .await;
-    }
+            .await?
+    } else if argument_types.len() == 1 {
+        let first_argument =
+            get_field_type_class(thread, caller, argument_types.into_iter().next()).await?;
+        let method = method_type_class.try_get_method(
+            "methodType",
+            "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+        )?;
+        thread
+            .try_execute(&method_type_class, &method, &[return_class, first_argument])
+            .await?
+    } else {
+        let first_argument =
+            get_field_type_class(thread, caller, argument_types.first().cloned()).await?;
+        let mut argument_classes: Vec<Value> = Vec::with_capacity(argument_types.len() - 1);
+        for argument_type in argument_types.iter().skip(1) {
+            let argument_class =
+                get_field_type_class(thread, caller, Some(argument_type.clone())).await?;
+            argument_classes.push(argument_class);
+        }
+        let class_array = thread.class("[Ljava/lang/Class;").await?;
+        let reference_array = Reference::try_from((class_array, argument_classes))?;
+        let arguments =
+            Value::try_new_object_async(vm.garbage_collector(), reference_array).await?;
 
-    let first_argument =
-        get_field_type_class(thread, caller, argument_types.first().cloned()).await?;
-    let mut argument_classes: Vec<Value> = Vec::with_capacity(argument_types.len() - 1);
-    for argument_type in argument_types.iter().skip(1) {
-        let argument_class =
-            get_field_type_class(thread, caller, Some(argument_type.clone())).await?;
-        argument_classes.push(argument_class);
-    }
-    let class_array = thread.class("[Ljava/lang/Class;").await?;
-    let reference_array = Reference::try_from((class_array, argument_classes))?;
-    let arguments =
-        Value::try_new_object_async(thread.vm()?.garbage_collector(), reference_array).await?;
+        let method = method_type_class.try_get_method(
+            "methodType",
+            "(Ljava/lang/Class;Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+        )?;
+        let arguments = vec![return_class, first_argument, arguments];
+        thread
+            .try_execute(&method_type_class, &method, &arguments)
+            .await?
+    };
 
-    let method = method_type_class.try_get_method(
-        "methodType",
-        "(Ljava/lang/Class;Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
-    )?;
-    let arguments = vec![return_class, first_argument, arguments];
-    thread
-        .try_execute(&method_type_class, &method, &arguments)
-        .await
+    if cacheable {
+        vm.call_site_cache()
+            .insert_bootstrap_method_type(method_descriptor.to_owned(), result.clone());
+    }
+    Ok(result)
 }
 
 /// Resolve the symbolic member before loading the classes in its descriptor.
@@ -383,7 +435,12 @@ async fn link_method_handle(
             );
         }
     };
-    let owner = resolve_bootstrap_class(thread, caller, pool.try_get_class(class_index)?).await?;
+    let owner_name = pool.try_get_class(class_index)?;
+    let owner = if owner_name.as_bytes() == caller.name().as_bytes() {
+        caller.clone()
+    } else {
+        resolve_bootstrap_class(thread, caller, owner_name).await?
+    };
     let (name_index, descriptor_index) = pool.try_get_name_and_type(name_and_type_index)?;
     let member_name = pool.try_get_utf8(*name_index)?;
     let descriptor = pool.try_get_utf8(*descriptor_index)?;
@@ -428,11 +485,22 @@ async fn link_method_handle(
     };
     // A bootstrap handle is a symbolic reference of the class containing the constant.
     // The JDK linker applies that class's lookup privileges and special-caller semantics.
+    let member_name_val = thread
+        .vm()?
+        .string_pool()
+        .intern_java_str(thread, member_name)
+        .await?;
+    let caller_obj = caller.to_object(thread).await?;
+    let owner_obj = if Arc::ptr_eq(caller, &owner) {
+        caller_obj.clone()
+    } else {
+        owner.to_object(thread).await?
+    };
     thread.try_invoke(
         "java/lang/invoke/MethodHandleNatives",
         "linkMethodHandleConstant(Ljava/lang/Class;ILjava/lang/Class;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
-        &[caller.to_object(thread).await?, Value::Int(i32::from(reference_kind.kind())),
-          owner.to_object(thread).await?, member_name.to_object(thread).await?, member_type],
+        &[caller_obj, Value::Int(i32::from(reference_kind.kind())),
+          owner_obj, member_name_val, member_type],
     ).await
 }
 
@@ -796,25 +864,34 @@ async fn resolve_call_site_uncached_for_class_file(
     )
     .await?;
 
-    let lookup_class = thread
-        .class("java/lang/invoke/MethodHandles$Lookup")
-        .await?;
-    let caller_lookup = thread
-        .try_invoke(
-            lookup_class.name(),
-            "in(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;",
-            &[
-                lookup_class.static_value("IMPL_LOOKUP")?,
-                current_class.to_object(thread).await?,
-            ],
-        )
-        .await?;
-    let mut arguments = vec![caller_lookup, method_name, method_type.clone()];
-    arguments.extend(static_arguments);
-    let array = Reference::try_from((thread.class("[Ljava/lang/Object;").await?, arguments))?;
-    let arguments = Value::try_new_object_async(thread.vm()?.garbage_collector(), array).await?;
+    let vm = thread.vm()?;
+    let caller_lookup = if let Some(cached) = vm.call_site_cache().get_lookup(current_class) {
+        cached
+    } else {
+        let lookup_class = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let lookup = thread
+            .try_invoke(
+                lookup_class.name(),
+                "in(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;",
+                &[
+                    lookup_class.static_value("IMPL_LOOKUP")?,
+                    current_class.to_object(thread).await?,
+                ],
+            )
+            .await?;
+        vm.call_site_cache()
+            .insert_lookup(current_class, lookup.clone());
+        lookup
+    };
+    let mut raw_arguments = Vec::with_capacity(3 + static_arguments.len());
+    raw_arguments.push(caller_lookup);
+    raw_arguments.push(method_name);
+    raw_arguments.push(method_type.clone());
+    raw_arguments.extend(static_arguments);
 
-    match invoke_call_site_bootstrap(thread, handle, arguments, method_type).await {
+    match invoke_call_site_bootstrap(thread, handle, raw_arguments, method_type).await {
         Ok(site) => Ok(site),
         Err(error) => {
             let cause = super::convert_error_to_throwable(thread, error).await?;
@@ -850,29 +927,359 @@ async fn resolve_call_site_uncached_for_class_file(
     }
 }
 
+fn read_standard_call_site_target(site: &Value) -> Option<Value> {
+    let obj = site.as_object_ref().ok()?;
+    match obj.class().name() {
+        "java/lang/invoke/ConstantCallSite" => {
+            let frozen = obj
+                .value("isFrozen")
+                .ok()
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(false);
+            frozen
+                .then(|| obj.value("target").ok())
+                .flatten()
+                .filter(|v| !v.is_null())
+        }
+        "java/lang/invoke/MutableCallSite" => obj.value("target").ok().filter(|v| !v.is_null()),
+        "java/lang/invoke/VolatileCallSite" => {
+            let slot = obj.class().object_field_offset("target").ok()?;
+            obj.value_at_slot_ordered(slot, std::sync::atomic::Ordering::SeqCst)
+                .ok()
+                .filter(|v| !v.is_null())
+        }
+        _ => None,
+    }
+}
+
+fn bsm_member_descriptor_sync(
+    member: &ristretto_classloader::FlatObjectView<'_>,
+) -> Option<String> {
+    if let Ok(mtype) = member.value("type")
+        && !mtype.is_null()
+    {
+        if let Ok(s) = mtype.as_string() {
+            return Some(s);
+        }
+        if let Ok(mt) = mtype.as_object_ref()
+            && mt.class().name() == "java/lang/invoke/MethodType"
+        {
+            if let Ok(cached) = mt.value("methodDescriptor")
+                && !cached.is_null()
+                && let Ok(s) = cached.as_string()
+            {
+                return Some(s);
+            }
+            let rtype = mt.value("rtype").ok()?;
+            let rname = rtype
+                .as_object_ref()
+                .ok()?
+                .value("name")
+                .ok()?
+                .as_string()
+                .ok()?;
+            let mut desc = String::with_capacity(64);
+            desc.push('(');
+            if let Ok(ptypes) = mt.value("ptypes")
+                && !ptypes.is_null()
+                && let Ok(pref) = ptypes.as_reference()
+                && let Ok((_, elems)) = pref.as_class_vec_ref()
+            {
+                for elem in elems {
+                    let pname = elem
+                        .as_object_ref()
+                        .ok()?
+                        .value("name")
+                        .ok()?
+                        .as_string()
+                        .ok()?;
+                    desc.push_str(&Class::convert_to_descriptor(&pname));
+                }
+            }
+            desc.push(')');
+            desc.push_str(&Class::convert_to_descriptor(&rname));
+            return Some(desc);
+        }
+    }
+    member.value("descriptor").ok()?.as_string().ok()
+}
+
+/// Fast-path direct static invocation for standard `DirectMethodHandle` (and `AsVarargsCollector`
+/// wrapping one) bootstrap methods, bypassing `MethodHandle.invokeWithArguments`'s
+/// `genericMethodType`/`spreadInvoker`/`asType` adapter overhead while preserving exact JVM
+/// assignability, varargs packing, and exception semantics.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates direct static BSM target, checks reference assignability, packs varargs, and invokes directly"
+)]
+async fn try_invoke_direct_static_bsm(
+    thread: &Arc<Thread>,
+    handle: &Value,
+    raw_args: &[Value],
+) -> Result<Option<Value>> {
+    let (inner_handle, is_varargs) = {
+        let Ok(obj) = handle.as_object_ref() else {
+            return Ok(None);
+        };
+        if obj.class().name() == "java/lang/invoke/MethodHandleImpl$AsVarargsCollector" {
+            let Ok(target) = obj.value("target") else {
+                return Ok(None);
+            };
+            if target.is_null() {
+                return Ok(None);
+            }
+            (target, true)
+        } else {
+            (handle.clone(), false)
+        }
+    };
+
+    let (clazz_val, bsm_name, bsm_desc, flags) = {
+        let Ok(obj) = inner_handle.as_object_ref() else {
+            return Ok(None);
+        };
+        if obj.class().name() != "java/lang/invoke/DirectMethodHandle" {
+            return Ok(None);
+        }
+        let Ok(member_val) = obj.value("member") else {
+            return Ok(None);
+        };
+        if member_val.is_null() {
+            return Ok(None);
+        }
+        let Ok(member) = member_val.as_object_ref() else {
+            return Ok(None);
+        };
+        let Ok(clazz) = member.value("clazz") else {
+            return Ok(None);
+        };
+        let Ok(name) = member.value("name").and_then(|v| v.as_string()) else {
+            return Ok(None);
+        };
+        let Some(desc) = bsm_member_descriptor_sync(&member) else {
+            return Ok(None);
+        };
+        let Ok(flags) = member.value("flags").and_then(|v| v.as_i32()) else {
+            return Ok(None);
+        };
+        (clazz, name, desc, flags)
+    };
+
+    let ref_kind_bits = (flags
+        & (MemberNameFlags::REFERENCE_KIND_MASK.bits()
+            << MemberNameFlags::REFERENCE_KIND_SHIFT.bits()))
+        >> MemberNameFlags::REFERENCE_KIND_SHIFT.bits();
+    let Ok(ref_kind_byte) = u8::try_from(ref_kind_bits) else {
+        return Ok(None);
+    };
+    let Ok(ref_kind) = ReferenceKind::try_from(ref_kind_byte) else {
+        return Ok(None);
+    };
+    if ref_kind != ReferenceKind::InvokeStatic {
+        return Ok(None);
+    }
+
+    let Ok(bsm_class) =
+        ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, &clazz_val).await
+    else {
+        return Ok(None);
+    };
+    let Ok(resolved) = bsm_class.resolve_method(&bsm_name, &bsm_desc) else {
+        return Ok(None);
+    };
+    if !resolved.method.is_static()
+        || !matches!(resolved.method.return_type(), Some(FieldType::Object(_)))
+    {
+        return Ok(None);
+    }
+    let param_types = resolved.method.parameters();
+
+    // Extract the exact `Class<?>` mirrors from `inner_handle`'s `MethodType.ptypes` so
+    // assignability checks and varargs array construction respect the BSM's defining loader
+    // rather than resolving by string name against the system class loader.
+    let ptype_mirrors: Vec<Value> = {
+        let Ok(obj) = inner_handle.as_object_ref() else {
+            return Ok(None);
+        };
+        let Ok(mt_val) = obj.value("type") else {
+            return Ok(None);
+        };
+        if mt_val.is_null() {
+            return Ok(None);
+        }
+        let Ok(mt_obj) = mt_val.as_object_ref() else {
+            return Ok(None);
+        };
+        let Ok(ptypes_val) = mt_obj.value("ptypes") else {
+            return Ok(None);
+        };
+        let Ok(ptypes_ref) = ptypes_val.as_reference() else {
+            return Ok(None);
+        };
+        let Ok((_, mirrors)) = ptypes_ref.as_class_vec_ref() else {
+            return Ok(None);
+        };
+        mirrors
+    };
+    if ptype_mirrors.len() != param_types.len() {
+        return Ok(None);
+    }
+    let mut param_classes: Vec<Arc<Class>> = Vec::with_capacity(ptype_mirrors.len());
+    for mirror in &ptype_mirrors {
+        let Ok(cls) =
+            ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, mirror).await
+        else {
+            return Ok(None);
+        };
+        param_classes.push(cls);
+    }
+
+    let is_ref_arg_assignable =
+        |arg: &Value, expected_cls: &Arc<Class>| -> Option<Option<Arc<Class>>> {
+            if expected_cls.is_primitive() {
+                return None;
+            }
+            if arg.is_null() || expected_cls.name() == "java/lang/Object" {
+                return Some(None);
+            }
+            let arg_cls = match arg {
+                Value::Object(Some(gc_obj)) => gc_obj.object_class().ok()?,
+                _ => return None,
+            };
+            if Arc::ptr_eq(&arg_cls, expected_cls) {
+                return Some(None);
+            }
+            Some(Some(arg_cls))
+        };
+
+    let direct_args = if is_varargs {
+        let Some((last_cls, fixed_classes)) = param_classes.split_last() else {
+            return Ok(None);
+        };
+        if !last_cls.is_array() {
+            return Ok(None);
+        }
+        let Ok(elem_cls) = thread.array_component_class(last_cls).await else {
+            return Ok(None);
+        };
+        if elem_cls.is_primitive() {
+            return Ok(None);
+        }
+        let fixed_count = fixed_classes.len();
+        let (Some(fixed_slice), Some(trailing_slice)) =
+            (raw_args.get(..fixed_count), raw_args.get(fixed_count..))
+        else {
+            return Ok(None);
+        };
+        // Single trailing null or array argument may pass directly as the varargs array in
+        // `AsVarargsCollector`; defer that edge case to `invokeWithArguments`.
+        if raw_args.len() == param_classes.len()
+            && let Some(last_arg) = raw_args.last()
+            && (last_arg.is_null()
+                || last_arg
+                    .as_reference()
+                    .is_ok_and(|r| !matches!(&*r, ristretto_classloader::FlatReference::Object(_))))
+        {
+            return Ok(None);
+        }
+        for (arg, expected_cls) in fixed_slice.iter().zip(fixed_classes.iter()) {
+            let Some(need_check) = is_ref_arg_assignable(arg, expected_cls) else {
+                return Ok(None);
+            };
+            if let Some(arg_cls) = need_check
+                && !expected_cls.is_assignable_from(&**thread, &arg_cls).await?
+            {
+                return Ok(None);
+            }
+        }
+        if elem_cls.name() != "java/lang/Object" && !trailing_slice.is_empty() {
+            for arg in trailing_slice {
+                let Some(need_check) = is_ref_arg_assignable(arg, &elem_cls) else {
+                    return Ok(None);
+                };
+                if let Some(arg_cls) = need_check
+                    && !elem_cls.is_assignable_from(&**thread, &arg_cls).await?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let array_ref = Reference::try_from((last_cls.clone(), trailing_slice.to_vec()))?;
+        let packed =
+            Value::try_new_object_async(thread.vm()?.garbage_collector(), array_ref).await?;
+        let mut args = Vec::with_capacity(fixed_count + 1);
+        args.extend_from_slice(fixed_slice);
+        args.push(packed);
+        args
+    } else {
+        if raw_args.len() != param_classes.len() {
+            return Ok(None);
+        }
+        for (arg, expected_cls) in raw_args.iter().zip(param_classes.iter()) {
+            let Some(need_check) = is_ref_arg_assignable(arg, expected_cls) else {
+                return Ok(None);
+            };
+            if let Some(arg_cls) = need_check
+                && !expected_cls.is_assignable_from(&**thread, &arg_cls).await?
+            {
+                return Ok(None);
+            }
+        }
+        raw_args.to_vec()
+    };
+
+    if !resolved.declaring_class.is_initialized()? {
+        thread.initialize_class(&resolved.declaring_class).await?;
+    }
+    let result = thread
+        .try_execute(&resolved.declaring_class, &resolved.method, &direct_args)
+        .await?;
+    Ok(Some(result))
+}
+
 /// Invoke the bootstrap and check the target before publishing the call site.
 async fn invoke_call_site_bootstrap(
-    thread: &Thread,
+    thread: &Arc<Thread>,
     handle: Value,
-    arguments: Value,
+    raw_arguments: Vec<Value>,
     expected_type: Value,
 ) -> Result<Value> {
-    let site = thread
-        .try_invoke(
-            "java/lang/invoke/MethodHandle",
-            "invokeWithArguments([Ljava/lang/Object;)Ljava/lang/Object;",
-            &[handle, arguments],
-        )
-        .await?;
-    let call_site = thread.class("java/lang/invoke/CallSite").await?;
-    let is_site = thread
-        .try_invoke(
-            "java/lang/Class",
-            "isInstance(Ljava/lang/Object;)Z",
-            &[call_site.to_object(thread).await?, site.clone()],
-        )
-        .await?;
-    if !is_site.as_bool()? {
+    let site = if let Some(direct) =
+        try_invoke_direct_static_bsm(thread, &handle, &raw_arguments).await?
+    {
+        direct
+    } else {
+        let array =
+            Reference::try_from((thread.class("[Ljava/lang/Object;").await?, raw_arguments))?;
+        let arguments =
+            Value::try_new_object_async(thread.vm()?.garbage_collector(), array).await?;
+        thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandle",
+                "invokeWithArguments([Ljava/lang/Object;)Ljava/lang/Object;",
+                &[handle, arguments],
+            )
+            .await?
+    };
+
+    let site_is_call_site = if site.is_null() {
+        false
+    } else if let Ok(site_cls) = site.as_object_ref().map(|o| o.class().clone()) {
+        if matches!(
+            site_cls.name(),
+            "java/lang/invoke/ConstantCallSite"
+                | "java/lang/invoke/MutableCallSite"
+                | "java/lang/invoke/VolatileCallSite"
+        ) {
+            true
+        } else {
+            let call_site = thread.class("java/lang/invoke/CallSite").await?;
+            call_site.is_assignable_from(&**thread, &site_cls).await?
+        }
+    } else {
+        false
+    };
+    if !site_is_call_site {
         let cause = thread
             .object(
                 "java/lang/ClassCastException",
@@ -882,28 +1289,50 @@ async fn invoke_call_site_bootstrap(
             .await?;
         return Err(crate::Error::Throwable(cause));
     }
-    let target = thread
-        .try_invoke(
-            "java/lang/invoke/CallSite",
-            "getTarget()Ljava/lang/invoke/MethodHandle;",
-            std::slice::from_ref(&site),
-        )
-        .await?;
-    let actual_type = thread
-        .try_invoke(
-            "java/lang/invoke/MethodHandle",
-            "type()Ljava/lang/invoke/MethodType;",
-            &[target],
-        )
-        .await?;
-    let matches = thread
-        .try_invoke(
-            "java/lang/invoke/MethodType",
-            "equals(Ljava/lang/Object;)Z",
-            &[actual_type, expected_type],
-        )
-        .await?;
-    if !matches.as_bool()? {
+    let target = if let Some(direct_target) = read_standard_call_site_target(&site) {
+        direct_target
+    } else {
+        thread
+            .try_invoke(
+                "java/lang/invoke/CallSite",
+                "getTarget()Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&site),
+            )
+            .await?
+    };
+    let actual_type = target
+        .as_object_ref()
+        .ok()
+        .and_then(|o| o.value("type").ok())
+        .filter(|v| !v.is_null());
+    let actual_type = if let Some(t) = actual_type {
+        t
+    } else {
+        thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandle",
+                "type()Ljava/lang/invoke/MethodType;",
+                &[target],
+            )
+            .await?
+    };
+    let same_ptr = matches!(
+        (&actual_type, &expected_type),
+        (Value::Object(Some(a)), Value::Object(Some(b))) if a.header_ptr() == b.header_ptr()
+    );
+    let matches = if same_ptr {
+        true
+    } else {
+        thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "equals(Ljava/lang/Object;)Z",
+                &[actual_type, expected_type],
+            )
+            .await?
+            .as_bool()?
+    };
+    if !matches {
         return Err(crate::JavaError::WrongMethodTypeException(
             "CallSite target does not match the invokedynamic method type".into(),
         )
@@ -954,13 +1383,17 @@ pub(crate) async fn invokedynamic(
 
     // Step 1: Resolve the call site (this may be cached on subsequent calls)
     let call_site = resolve_call_site(frame, method_index).await?;
-    let target_method_handle = thread
-        .try_invoke(
-            "java/lang/invoke/CallSite",
-            "getTarget()Ljava/lang/invoke/MethodHandle;",
-            &[call_site],
-        )
-        .await?;
+    let target_method_handle = if let Some(direct) = read_standard_call_site_target(&call_site) {
+        direct
+    } else {
+        thread
+            .try_invoke(
+                "java/lang/invoke/CallSite",
+                "getTarget()Ljava/lang/invoke/MethodHandle;",
+                &[call_site],
+            )
+            .await?
+    };
 
     // Step 3: Get the method type to determine argument count and types
     let constant_pool = frame.constant_pool();
@@ -1039,7 +1472,11 @@ pub(crate) async fn invoke_method_handle_for_indy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ristretto_classfile::{ClassFile, ReferenceKind};
+    use ristretto_classfile::attributes::Instruction;
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, Field, FieldAccessFlags, JAVA_7, Method, MethodAccessFlags,
+        ReferenceKind,
+    };
 
     #[tokio::test]
     async fn cache_linkage_errors_from_bootstrap_handles_and_arguments() -> Result<()> {
@@ -1097,6 +1534,3972 @@ mod tests {
                 Some(Err(_))
             ));
         }
+        Ok(())
+    }
+
+    async fn call_site_target(thread: &Arc<Thread>, call_site: &Value) -> Result<Value> {
+        thread
+            .try_invoke(
+                "java/lang/invoke/CallSite",
+                "getTarget()Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(call_site),
+            )
+            .await
+    }
+
+    async fn register_test_class(
+        thread: &Arc<Thread>,
+        class_file: ClassFile<'static>,
+    ) -> Result<Arc<Class>> {
+        let class = Class::from(None, class_file)?;
+        class.set_parent(Some(thread.class("java/lang/Object").await?))?;
+        thread.register_class(class.clone()).await?;
+        Ok(class)
+    }
+
+    fn make_method(
+        pool: &mut ConstantPool<'static>,
+        access_flags: MethodAccessFlags,
+        name: &str,
+        descriptor: &str,
+        max_stack: u16,
+        max_locals: u16,
+        code: Vec<Instruction>,
+    ) -> Result<Method> {
+        let code_attr_name = pool.add_utf8("Code")?;
+        let name_index = pool.add_utf8(name)?;
+        let descriptor_index = pool.add_utf8(descriptor)?;
+        Ok(Method {
+            access_flags,
+            name_index,
+            descriptor_index,
+            attributes: vec![Attribute::Code {
+                name_index: code_attr_name,
+                max_stack,
+                max_locals,
+                code,
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn unified_string_concat_handles_all_primitives_objects_null_and_char_array() -> Result<()>
+    {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("UnifiedConcatTestHost")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let bsm_owner = pool.add_class("java/lang/invoke/StringConcatFactory")?;
+        let bsm_mref = pool.add_method_ref(
+            bsm_owner,
+            "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let bsm_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
+        let recipe = pool.add_string(
+            "[\u{0002}] \u{0001},\u{0001},\u{0001},\u{0001},\u{0001},\u{0001},\u{0001},\u{0001},\u{0001},\u{0001},\u{0001} (\u{0002})",
+        )?;
+        let c1 = pool.add_string("HDR")?;
+        let c2 = pool.add_integer(42)?;
+        let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+        let desc = "(ZBSCIJFDLjava/lang/String;Ljava/lang/Object;[C)Ljava/lang/String;";
+        let indy_idx = pool.add_invoke_dynamic(0, "makeConcatWithConstants", desc)?;
+        let host = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class,
+                super_class,
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr_name,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: bsm_handle,
+                        arguments: vec![recipe, c1, c2],
+                    }],
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let cf = host.current_class_file();
+        let site = resolve_call_site_uncached_for_class_file(&thread, &host, &cf, indy_idx).await?;
+        let target = call_site_target(&thread, &site).await?;
+
+        let chars = Value::new_object(vm.garbage_collector(), Reference::from(vec!['a', 'b']));
+        let hello = "hi".to_object(&thread).await?;
+        let out = invoke_method_handle_for_indy(
+            &thread,
+            &target,
+            vec![
+                Value::from(true),
+                Value::Int(-7),
+                Value::Int(300),
+                Value::Int(i32::from(b'Z')),
+                Value::Int(123_456),
+                Value::Long(9_000_000_000),
+                Value::Float(1.5),
+                Value::Double(2.25),
+                hello,
+                Value::Object(None),
+                chars,
+            ],
+        )
+        .await?
+        .as_string()?;
+
+        assert!(
+            out.starts_with("[HDR] true,-7,300,Z,123456,9000000000,1.5,2.25,hi,null,[C@")
+                && out.ends_with(" (42)"),
+            "unexpected concat result: {out}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_string_concat_make_concat_and_bootstrap_errors() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("UnifiedConcatSimpleHost")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let bsm_owner = pool.add_class("java/lang/invoke/StringConcatFactory")?;
+        let make_concat_mref = pool.add_method_ref(
+            bsm_owner,
+            "makeConcat",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let make_concat_handle =
+            pool.add_method_handle(ReferenceKind::InvokeStatic, make_concat_mref)?;
+        let make_const_mref = pool.add_method_ref(
+            bsm_owner,
+            "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let make_const_handle =
+            pool.add_method_handle(ReferenceKind::InvokeStatic, make_const_mref)?;
+        let bad_recipe = pool.add_string("\u{0001}")?;
+        let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+        let desc = "(Ljava/lang/String;I)Ljava/lang/String;";
+        let ok_indy = pool.add_invoke_dynamic(0, "makeConcat", desc)?;
+        let bad_indy = pool.add_invoke_dynamic(1, "makeConcatWithConstants", desc)?;
+        let dummy_method = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "dummy",
+            "()V",
+            0,
+            0,
+            vec![Instruction::Return],
+        )?;
+        let host = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class,
+                super_class,
+                methods: vec![dummy_method],
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr_name,
+                    methods: vec![
+                        BootstrapMethod {
+                            bootstrap_method_ref: make_concat_handle,
+                            arguments: Vec::new(),
+                        },
+                        BootstrapMethod {
+                            bootstrap_method_ref: make_const_handle,
+                            arguments: vec![bad_recipe],
+                        },
+                    ],
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let cf = host.current_class_file();
+        let method = host.try_get_method("dummy", "()V")?;
+        let site =
+            resolve_call_site_for_class_file(&thread, &host, &method, &cf, 0, ok_indy).await?;
+        let target = call_site_target(&thread, &site).await?;
+        let null_and_num = invoke_method_handle_for_indy(
+            &thread,
+            &target,
+            vec![Value::Object(None), Value::Int(99)],
+        )
+        .await?
+        .as_string()?;
+        assert_eq!(null_and_num, "null99");
+
+        // Mismatched recipe placeholder count must throw BootstrapMethodError and cache the
+        // failure for subsequent resolutions of the same call site (JVMS §5.4.3).
+        for _ in 0..2 {
+            let err = resolve_call_site_for_class_file(&thread, &host, &method, &cf, 5, bad_indy)
+                .await
+                .unwrap_err();
+            let crate::Error::Throwable(throwable) = err else {
+                panic!("expected Throwable BootstrapMethodError, got {err}");
+            };
+            assert_eq!(
+                throwable.as_object_ref()?.class().name(),
+                "java/lang/BootstrapMethodError"
+            );
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises equals, hashCode, toString, float/double edge cases, and non-final class through JDK ObjectMethods.bootstrap"
+    )]
+    #[tokio::test]
+    async fn unified_object_methods_equals_hash_code_and_to_string_semantics() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("UnifiedRecordPoint")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let field_specs = [
+            ("id", "I"),
+            ("flag", "Z"),
+            ("score", "F"),
+            ("weight", "D"),
+            ("label", "Ljava/lang/String;"),
+        ];
+        let mut fields = Vec::with_capacity(field_specs.len());
+        let mut getter_handles = Vec::with_capacity(field_specs.len());
+        for (fname, fdesc) in field_specs {
+            let name_index = pool.add_utf8(fname)?;
+            let descriptor_index = pool.add_utf8(fdesc)?;
+            fields.push(Field {
+                access_flags: FieldAccessFlags::PRIVATE | FieldAccessFlags::FINAL,
+                name_index,
+                descriptor_index,
+                field_type: FieldType::parse(fdesc)?,
+                attributes: Vec::new(),
+            });
+            let fref = pool.add_field_ref(this_class, fname, fdesc)?;
+            getter_handles.push(pool.add_method_handle(ReferenceKind::GetField, fref)?);
+        }
+        let bsm_owner = pool.add_class("java/lang/runtime/ObjectMethods")?;
+        let bsm_mref = pool.add_method_ref(
+            bsm_owner,
+            "bootstrap",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
+        )?;
+        let bsm_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
+        let names_str = pool.add_string("id;flag;score;weight;label")?;
+        let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+        let mut bsm_args = vec![this_class, names_str];
+        bsm_args.extend(getter_handles);
+        let eq_indy =
+            pool.add_invoke_dynamic(0, "equals", "(LUnifiedRecordPoint;Ljava/lang/Object;)Z")?;
+        let hc_indy = pool.add_invoke_dynamic(0, "hashCode", "(LUnifiedRecordPoint;)I")?;
+        let ts_indy =
+            pool.add_invoke_dynamic(0, "toString", "(LUnifiedRecordPoint;)Ljava/lang/String;")?;
+
+        let record_class = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC
+                    | ClassAccessFlags::SUPER
+                    | ClassAccessFlags::FINAL,
+                this_class,
+                super_class,
+                fields,
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr_name,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: bsm_handle,
+                        arguments: bsm_args,
+                    }],
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let cf = record_class.current_class_file();
+        let eq_site =
+            resolve_call_site_uncached_for_class_file(&thread, &record_class, &cf, eq_indy).await?;
+        let eq_target = call_site_target(&thread, &eq_site).await?;
+        let hc_site =
+            resolve_call_site_uncached_for_class_file(&thread, &record_class, &cf, hc_indy).await?;
+        let hc_target = call_site_target(&thread, &hc_site).await?;
+        let ts_site =
+            resolve_call_site_uncached_for_class_file(&thread, &record_class, &cf, ts_indy).await?;
+        let ts_target = call_site_target(&thread, &ts_site).await?;
+
+        let make_instance =
+            |id: i32, flag: bool, score: f32, weight: f64, label: Value| -> Result<Value> {
+                let mut obj = ristretto_classloader::Object::new(record_class.clone())?;
+                obj.set_value("id", Value::Int(id))?;
+                obj.set_value("flag", Value::from(flag))?;
+                obj.set_value("score", Value::Float(score))?;
+                obj.set_value("weight", Value::Double(weight))?;
+                obj.set_value("label", label)?;
+                Ok(Value::new_object(
+                    vm.garbage_collector(),
+                    Reference::Object(obj),
+                ))
+            };
+
+        let a = make_instance(7, true, f32::NAN, -0.0, "ok".to_object(&thread).await?)?;
+        let b = make_instance(7, true, f32::NAN, -0.0, "ok".to_object(&thread).await?)?;
+        let c = make_instance(7, true, f32::NAN, 0.0, "ok".to_object(&thread).await?)?;
+        let d = make_instance(7, true, f32::NAN, -0.0, Value::Object(None))?;
+
+        // NaN == NaN is true; -0.0 == +0.0 is false; null and wrong type are false.
+        assert!(
+            invoke_method_handle_for_indy(&thread, &eq_target, vec![a.clone(), b.clone()])
+                .await?
+                .as_bool()?
+        );
+        assert!(
+            !invoke_method_handle_for_indy(&thread, &eq_target, vec![a.clone(), c])
+                .await?
+                .as_bool()?
+        );
+        assert!(
+            !invoke_method_handle_for_indy(&thread, &eq_target, vec![a.clone(), d.clone()])
+                .await?
+                .as_bool()?
+        );
+        assert!(
+            !invoke_method_handle_for_indy(
+                &thread,
+                &eq_target,
+                vec![a.clone(), Value::Object(None)]
+            )
+            .await?
+            .as_bool()?
+        );
+        assert!(
+            !invoke_method_handle_for_indy(
+                &thread,
+                &eq_target,
+                vec![a.clone(), "not-a-record".to_object(&thread).await?]
+            )
+            .await?
+            .as_bool()?
+        );
+
+        let ha = invoke_method_handle_for_indy(&thread, &hc_target, vec![a.clone()])
+            .await?
+            .as_i32()?;
+        let hb = invoke_method_handle_for_indy(&thread, &hc_target, vec![b])
+            .await?
+            .as_i32()?;
+        assert_eq!(ha, hb);
+
+        let ts = invoke_method_handle_for_indy(&thread, &ts_target, vec![d])
+            .await?
+            .as_string()?;
+        assert_eq!(
+            ts,
+            "UnifiedRecordPoint[id=7, flag=true, score=NaN, weight=-0.0, label=null]"
+        );
+
+        // Non-final class must also work seamlessly through JDK ObjectMethods.bootstrap.
+        let mut nf_pool = ConstantPool::default();
+        let nf_this = nf_pool.add_class("UnifiedNonFinalObj")?;
+        let nf_super = nf_pool.add_class("java/lang/Object")?;
+        let nf_bsm_owner = nf_pool.add_class("java/lang/runtime/ObjectMethods")?;
+        let nf_bsm_mref = nf_pool.add_method_ref(
+            nf_bsm_owner,
+            "bootstrap",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
+        )?;
+        let nf_bsm_handle = nf_pool.add_method_handle(ReferenceKind::InvokeStatic, nf_bsm_mref)?;
+        let nf_empty = nf_pool.add_string("")?;
+        let nf_bsm_attr = nf_pool.add_utf8("BootstrapMethods")?;
+        let nf_eq_indy =
+            nf_pool.add_invoke_dynamic(0, "equals", "(LUnifiedNonFinalObj;Ljava/lang/Object;)Z")?;
+        let non_final = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: nf_pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: nf_this,
+                super_class: nf_super,
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: nf_bsm_attr,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: nf_bsm_handle,
+                        arguments: vec![nf_this, nf_empty],
+                    }],
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+        let nf_cf = non_final.current_class_file();
+        let nf_site =
+            resolve_call_site_uncached_for_class_file(&thread, &non_final, &nf_cf, nf_eq_indy)
+                .await?;
+        let nf_target = call_site_target(&thread, &nf_site).await?;
+        let nf_inst = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(ristretto_classloader::Object::new(non_final)?),
+        );
+        assert!(
+            invoke_method_handle_for_indy(
+                &thread,
+                &nf_target,
+                vec![nf_inst.clone(), nf_inst.clone()]
+            )
+            .await?
+            .as_bool()?
+        );
+        assert!(
+            !invoke_method_handle_for_indy(&thread, &nf_target, vec![nf_inst, Value::Object(None)])
+                .await?
+                .as_bool()?
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_object_methods_empty_record() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("UnifiedEmptyRecord")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let bsm_owner = pool.add_class("java/lang/runtime/ObjectMethods")?;
+        let bsm_mref = pool.add_method_ref(
+            bsm_owner,
+            "bootstrap",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/TypeDescriptor;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/invoke/MethodHandle;)Ljava/lang/Object;",
+        )?;
+        let bsm_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
+        let empty_names = pool.add_string("")?;
+        let bsm_attr = pool.add_utf8("BootstrapMethods")?;
+        let hc_indy = pool.add_invoke_dynamic(0, "hashCode", "(LUnifiedEmptyRecord;)I")?;
+        let ts_indy =
+            pool.add_invoke_dynamic(0, "toString", "(LUnifiedEmptyRecord;)Ljava/lang/String;")?;
+
+        let empty_class = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC
+                    | ClassAccessFlags::SUPER
+                    | ClassAccessFlags::FINAL,
+                this_class,
+                super_class,
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: bsm_handle,
+                        arguments: vec![this_class, empty_names],
+                    }],
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let cf = empty_class.current_class_file();
+        let hc_site =
+            resolve_call_site_uncached_for_class_file(&thread, &empty_class, &cf, hc_indy).await?;
+        let hc_target = call_site_target(&thread, &hc_site).await?;
+        let ts_site =
+            resolve_call_site_uncached_for_class_file(&thread, &empty_class, &cf, ts_indy).await?;
+        let ts_target = call_site_target(&thread, &ts_site).await?;
+
+        let inst = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(ristretto_classloader::Object::new(empty_class)?),
+        );
+        assert_eq!(
+            invoke_method_handle_for_indy(&thread, &hc_target, vec![inst.clone()])
+                .await?
+                .as_i32()?,
+            0
+        );
+        assert_eq!(
+            invoke_method_handle_for_indy(&thread, &ts_target, vec![inst])
+                .await?
+                .as_string()?,
+            "UnifiedEmptyRecord[]"
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds hot bytecode loops exercising unified StringConcatFactory and LambdaMetafactory under Fast-JIT"
+    )]
+    #[tokio::test]
+    async fn unified_string_concat_and_lambda_metafactory_hot_jit_loops() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("UnifiedHotIndyLoops")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+
+        // BSM 0: StringConcatFactory.makeConcatWithConstants("k=\u{0001}:\u{0001}")
+        let scf_owner = pool.add_class("java/lang/invoke/StringConcatFactory")?;
+        let scf_mref = pool.add_method_ref(
+            scf_owner,
+            "makeConcatWithConstants",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let scf_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, scf_mref)?;
+        let recipe = pool.add_string("k=\u{0001}:\u{0001}")?;
+
+        // BSM 1 & 2: LambdaMetafactory.metafactory for stateless and capturing IntUnaryOperator
+        let lmf_owner = pool.add_class("java/lang/invoke/LambdaMetafactory")?;
+        let lmf_mref = pool.add_method_ref(
+            lmf_owner,
+            "metafactory",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+        )?;
+        let lmf_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, lmf_mref)?;
+        let sam_mt = pool.add_method_type("(I)I")?;
+        let stateless_impl_mref = pool.add_method_ref(this_class, "statelessImpl", "(I)I")?;
+        let stateless_impl_mh =
+            pool.add_method_handle(ReferenceKind::InvokeStatic, stateless_impl_mref)?;
+        let capturing_impl_mref = pool.add_method_ref(this_class, "capturingImpl", "(II)I")?;
+        let capturing_impl_mh =
+            pool.add_method_handle(ReferenceKind::InvokeStatic, capturing_impl_mref)?;
+
+        let str_ok = pool.add_string("ok")?;
+        let str_cls = pool.add_class("java/lang/String")?;
+        let str_len_mref = pool.add_method_ref(str_cls, "length", "()I")?;
+        let iuo_cls = pool.add_class("java/util/function/IntUnaryOperator")?;
+        let apply_iref = pool.add_interface_method_ref(iuo_cls, "applyAsInt", "(I)I")?;
+
+        let concat_indy = pool.add_invoke_dynamic(
+            0,
+            "makeConcatWithConstants",
+            "(Ljava/lang/String;I)Ljava/lang/String;",
+        )?;
+        let stateless_indy =
+            pool.add_invoke_dynamic(1, "applyAsInt", "()Ljava/util/function/IntUnaryOperator;")?;
+        let capturing_indy =
+            pool.add_invoke_dynamic(2, "applyAsInt", "(I)Ljava/util/function/IntUnaryOperator;")?;
+        let bsm_attr = pool.add_utf8("BootstrapMethods")?;
+
+        // static int statelessImpl(int x) { return x * 3 + 1; }
+        let stateless_impl = make_method(
+            &mut pool,
+            MethodAccessFlags::PRIVATE | MethodAccessFlags::STATIC,
+            "statelessImpl",
+            "(I)I",
+            2,
+            1,
+            vec![
+                Instruction::Iload_0,
+                Instruction::Iconst_3,
+                Instruction::Imul,
+                Instruction::Iconst_1,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        // static int capturingImpl(int k, int x) { return x + k; }
+        let capturing_impl = make_method(
+            &mut pool,
+            MethodAccessFlags::PRIVATE | MethodAccessFlags::STATIC,
+            "capturingImpl",
+            "(II)I",
+            2,
+            2,
+            vec![
+                Instruction::Iload_1,
+                Instruction::Iload_0,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        // static int runConcat(int n):
+        //   int acc = 0;
+        //   for (int i = 0; i < n; i++) {
+        //       String s = (i & 1) == 0 ? null : "ok";
+        //       acc += ("k=" + s + ":" + i).length();
+        //   }
+        //   return acc;
+        // Byte offsets:
+        //  0: iconst_0 (1)
+        //  1: istore_1 (1)          // acc = 0
+        //  2: iconst_0 (1)
+        //  3: istore_2 (1)          // i = 0
+        //  4: iload_2 (1)           // loop header
+        //  5: iload_0 (1)
+        //  6: if_icmpge +33 -> 39   // 6 + 33 = 39
+        //  9: iload_2 (1)
+        // 10: iconst_1 (1)
+        // 11: iand (1)
+        // 12: ifne +7 -> 19         // 12 + 7 = 19
+        // 15: aconst_null (1)
+        // 16: goto +6 -> 22         // 16 + 6 = 22
+        // 19: ldc_w str_ok (3)
+        // 22: iload_2 (1)
+        // 23: invokedynamic concat_indy (5)
+        // 28: invokevirtual String.length (3)
+        // 31: iload_1 (1)
+        // 32: iadd (1)
+        // 33: istore_1 (1)
+        // 34: iinc 2, 1 (3)
+        // 37: goto -33 -> 4         // 37 - 33 = 4
+        // 40? Wait: 37 + 3 = 40! So if_icmpge at 6 must jump +34 -> 40!
+        let run_concat = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "runConcat",
+            "(I)I",
+            3,
+            3,
+            vec![
+                Instruction::Iconst_0,
+                Instruction::Istore_1,
+                Instruction::Iconst_0,
+                Instruction::Istore_2,
+                Instruction::Iload_2,
+                Instruction::Iload_0,
+                Instruction::If_icmpge(34),
+                Instruction::Iload_2,
+                Instruction::Iconst_1,
+                Instruction::Iand,
+                Instruction::Ifne(7),
+                Instruction::Aconst_null,
+                Instruction::Goto(6),
+                Instruction::Ldc_w(str_ok),
+                Instruction::Iload_2,
+                Instruction::Invokedynamic(concat_indy),
+                Instruction::Invokevirtual(str_len_mref),
+                Instruction::Iload_1,
+                Instruction::Iadd,
+                Instruction::Istore_1,
+                Instruction::Iinc(2, 1),
+                Instruction::Goto(-33),
+                Instruction::Iload_1,
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        // static int runLambdas(int n):
+        //   int acc = 0;
+        //   for (int i = 0; i < n; i++) {
+        //       IntUnaryOperator f1 = x -> x * 3 + 1;
+        //       IntUnaryOperator f2 = x -> x + (i & 7);
+        //       acc += f1.applyAsInt(i) + f2.applyAsInt(i);
+        //   }
+        //   return acc;
+        // Byte offsets:
+        //  0: iconst_0 (1)
+        //  1: istore_1 (1)
+        //  2: iconst_0 (1)
+        //  3: istore_2 (1)
+        //  4: iload_2 (1)           // loop header
+        //  5: iload_0 (1)
+        //  6: if_icmpge +37 -> 43   // 6 + 37 = 43
+        //  9: invokedynamic stateless_indy (5)
+        // 14: iload_2 (1)
+        // 15: invokeinterface applyAsInt (5)
+        // 20: iload_2 (1)
+        // 21: bipush 7 (2)
+        // 23: iand (1)
+        // 24: invokedynamic capturing_indy (5)
+        // 29: iload_2 (1)
+        // 30: invokeinterface applyAsInt (5)
+        // 35: iadd (1)
+        // 36: iload_1 (1)
+        // 37: iadd (1)
+        // 38: istore_1 (1)
+        // 39: iinc 2, 1 (3)
+        // 42: goto -38 -> 4         // 42 - 38 = 4
+        // 45: iload_1 (1)           // 6 + 39 = 45!
+        // 46: ireturn (1)
+        let run_lambdas = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "runLambdas",
+            "(I)I",
+            4,
+            3,
+            vec![
+                Instruction::Iconst_0,
+                Instruction::Istore_1,
+                Instruction::Iconst_0,
+                Instruction::Istore_2,
+                Instruction::Iload_2,
+                Instruction::Iload_0,
+                Instruction::If_icmpge(39),
+                Instruction::Invokedynamic(stateless_indy),
+                Instruction::Iload_2,
+                Instruction::Invokeinterface(apply_iref, 2),
+                Instruction::Iload_2,
+                Instruction::Bipush(7),
+                Instruction::Iand,
+                Instruction::Invokedynamic(capturing_indy),
+                Instruction::Iload_2,
+                Instruction::Invokeinterface(apply_iref, 2),
+                Instruction::Iadd,
+                Instruction::Iload_1,
+                Instruction::Iadd,
+                Instruction::Istore_1,
+                Instruction::Iinc(2, 1),
+                Instruction::Goto(-38),
+                Instruction::Iload_1,
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        let cls = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class,
+                super_class,
+                methods: vec![stateless_impl, capturing_impl, run_concat, run_lambdas],
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr,
+                    methods: vec![
+                        BootstrapMethod {
+                            bootstrap_method_ref: scf_handle,
+                            arguments: vec![recipe],
+                        },
+                        BootstrapMethod {
+                            bootstrap_method_ref: lmf_handle,
+                            arguments: vec![sam_mt, stateless_impl_mh, sam_mt],
+                        },
+                        BootstrapMethod {
+                            bootstrap_method_ref: lmf_handle,
+                            arguments: vec![sam_mt, capturing_impl_mh, sam_mt],
+                        },
+                    ],
+                }],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let n = 4_000i32;
+        let expected_concat: i32 = (0..n)
+            .map(|i| {
+                let s = if (i & 1) == 0 { "null" } else { "ok" };
+                i32::try_from(format!("k={s}:{i}").len()).unwrap_or(0)
+            })
+            .sum();
+        let expected_lambdas: i32 = (0..n).fold(0i32, |acc, i| {
+            let f1 = i.wrapping_mul(3).wrapping_add(1);
+            let f2 = i.wrapping_add(i & 7);
+            acc.wrapping_add(f1.wrapping_add(f2))
+        });
+
+        let concat_method = cls.try_get_method("runConcat", "(I)I")?;
+        let lambda_method = cls.try_get_method("runLambdas", "(I)I")?;
+        for _ in 0..3 {
+            let got_concat = thread
+                .execute(&cls, &concat_method, &[Value::Int(n)])
+                .await?
+                .expect("expected int")
+                .as_i32()?;
+            assert_eq!(got_concat, expected_concat);
+
+            let got_lambdas = thread
+                .execute(&cls, &lambda_method, &[Value::Int(n)])
+                .await?
+                .expect("expected int")
+                .as_i32()?;
+            assert_eq!(got_lambdas, expected_lambdas);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises MethodHandles combinators and MutableCallSite.setTarget() immediate visibility under Fast-JIT"
+    )]
+    #[tokio::test]
+    async fn unified_method_handle_combinators_and_mutable_call_site_jit() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("UnifiedMhCombinatorTest")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let mh_cls = pool.add_class("java/lang/invoke/MethodHandle")?;
+        let invoke_exact_mref = pool.add_method_ref(mh_cls, "invokeExact", "(I)I")?;
+
+        // static int addMul(int mul, int add, int x) { return x * mul + add; }
+        let add_mul = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "addMul",
+            "(III)I",
+            2,
+            3,
+            vec![
+                Instruction::Iload_2,
+                Instruction::Iload_0,
+                Instruction::Imul,
+                Instruction::Iload_1,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+        // static int dbl(int x) { return x + x; }
+        let dbl = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "dbl",
+            "(I)I",
+            2,
+            1,
+            vec![
+                Instruction::Iload_0,
+                Instruction::Iload_0,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+        // static boolean isEven(int x) { return (x & 1) == 0; }
+        // 0: iload_0 (1), 1: iconst_1 (1), 2: iand (1), 3: ifne +5 -> 8, 6: iconst_1 (1), 7: ireturn (1), 8: iconst_0 (1), 9: ireturn (1)
+        let is_even = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "isEven",
+            "(I)Z",
+            2,
+            1,
+            vec![
+                Instruction::Iload_0,
+                Instruction::Iconst_1,
+                Instruction::Iand,
+                Instruction::Ifne(5),
+                Instruction::Iconst_1,
+                Instruction::Ireturn,
+                Instruction::Iconst_0,
+                Instruction::Ireturn,
+            ],
+        )?;
+        // static int runLoop(MethodHandle mh, int n):
+        //   int acc = 0;
+        //   for (int i = 0; i < n; i++) acc += (int) mh.invokeExact(i);
+        //   return acc;
+        //  0: iconst_0 (1), 1: istore_2 (1), 2: iconst_0 (1), 3: istore_3 (1)
+        //  4: iload_3 (1), 5: iload_1 (1), 6: if_icmpge +18 -> 24
+        //  9: aload_0 (1), 10: iload_3 (1), 11: invokevirtual MethodHandle.invokeExact (3)
+        // 14: iload_2 (1), 15: iadd (1), 16: istore_2 (1)
+        // 17: iinc 3, 1 (3), 20: goto -16 -> 4 (3)
+        // 23: iload_2 (1), 24: ireturn (1) -> if_icmpge at 6 jumps +17 -> 23!
+        let run_loop = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "runLoop",
+            "(Ljava/lang/invoke/MethodHandle;I)I",
+            3,
+            4,
+            vec![
+                Instruction::Iconst_0,
+                Instruction::Istore_2,
+                Instruction::Iconst_0,
+                Instruction::Istore_3,
+                Instruction::Iload_3,
+                Instruction::Iload_1,
+                Instruction::If_icmpge(17),
+                Instruction::Aload_0,
+                Instruction::Iload_3,
+                Instruction::Invokevirtual(invoke_exact_mref),
+                Instruction::Iload_2,
+                Instruction::Iadd,
+                Instruction::Istore_2,
+                Instruction::Iinc(3, 1),
+                Instruction::Goto(-16),
+                Instruction::Iload_2,
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        let cls = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class,
+                super_class,
+                methods: vec![add_mul, dbl, is_even, run_loop],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let cls_mirror = cls.to_object(&thread).await?;
+
+        let mt_iii = get_method_type(&thread, &cls, "(III)I").await?;
+        let mt_ii = get_method_type(&thread, &cls, "(I)I").await?;
+        let mt_int_bool = get_method_type(&thread, &cls, "(I)Z").await?;
+
+        let mh_add_mul = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[impl_lookup.clone(), cls_mirror.clone(), "addMul".to_object(&thread).await?, mt_iii],
+            )
+            .await?;
+        let mh_dbl = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[impl_lookup.clone(), cls_mirror.clone(), "dbl".to_object(&thread).await?, mt_ii],
+            )
+            .await?;
+        let mh_is_even = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[impl_lookup, cls_mirror, "isEven".to_object(&thread).await?, mt_int_bool],
+            )
+            .await?;
+
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let mh_arr_cls = thread.class("[Ljava/lang/invoke/MethodHandle;").await?;
+
+        // bind1(x) = addMul(2, 1, x) = 2x + 1
+        let bind1_args = Value::new_object(
+            thread.vm()?.garbage_collector(),
+            Reference::try_from((
+                obj_arr_cls.clone(),
+                vec![
+                    2i32.to_object(&thread).await?,
+                    1i32.to_object(&thread).await?,
+                ],
+            ))?,
+        );
+        let mh_bind1 = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_add_mul.clone(), Value::Int(0), bind1_args],
+            )
+            .await?;
+
+        // bind2(x) = addMul(3, 5, x) = 3x + 5
+        let bind2_args = Value::new_object(
+            thread.vm()?.garbage_collector(),
+            Reference::try_from((
+                obj_arr_cls,
+                vec![
+                    3i32.to_object(&thread).await?,
+                    5i32.to_object(&thread).await?,
+                ],
+            ))?,
+        );
+        let mh_bind2 = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_add_mul, Value::Int(0), bind2_args],
+            )
+            .await?;
+
+        // filtered(x) = bind1(dbl(x)) = 4x + 1
+        let filter_arr = Value::new_object(
+            thread.vm()?.garbage_collector(),
+            Reference::try_from((mh_arr_cls, vec![mh_dbl]))?,
+        );
+        let mh_filtered = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "filterArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_bind1.clone(), Value::Int(0), filter_arr],
+            )
+            .await?;
+
+        // guarded(x) = isEven(x) ? bind1(x) : filtered(x)
+        let mh_guarded = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "guardWithTest(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodHandle;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_is_even, mh_bind1.clone(), mh_filtered.clone()],
+            )
+            .await?;
+
+        // MutableCallSite initially targeting mh_bind1, later swapped to mh_bind2.
+        let mcs = thread
+            .object(
+                "java/lang/invoke/MutableCallSite",
+                "Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&mh_bind1),
+            )
+            .await?;
+        let mcs_invoker = thread
+            .try_invoke(
+                "java/lang/invoke/CallSite",
+                "dynamicInvoker()Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&mcs),
+            )
+            .await?;
+
+        let run_loop_method =
+            cls.try_get_method("runLoop", "(Ljava/lang/invoke/MethodHandle;I)I")?;
+        let n = 500i32;
+
+        let expected_bind1: i32 = (0..n).map(|x| x * 2 + 1).sum();
+        let expected_bind2: i32 = (0..n).map(|x| x * 3 + 5).sum();
+        let expected_filtered: i32 = (0..n).map(|x| (x * 2) * 2 + 1).sum();
+        let expected_guarded: i32 = (0..n)
+            .map(|x| if (x & 1) == 0 { x * 2 + 1 } else { x * 4 + 1 })
+            .sum();
+
+        for (mh, expected) in [
+            (&mh_bind1, expected_bind1),
+            (&mh_filtered, expected_filtered),
+            (&mh_guarded, expected_guarded),
+            (&mcs_invoker, expected_bind1),
+        ] {
+            for _ in 0..3 {
+                let got = thread
+                    .execute(&cls, &run_loop_method, &[mh.clone(), Value::Int(n)])
+                    .await?
+                    .expect("expected int")
+                    .as_i32()?;
+                assert_eq!(got, expected);
+            }
+        }
+
+        // Flip MutableCallSite target after runLoop has been compiled and cached!
+        thread
+            .invoke(
+                "java/lang/invoke/MutableCallSite",
+                "setTarget(Ljava/lang/invoke/MethodHandle;)V",
+                &[mcs, mh_bind2],
+            )
+            .await?;
+        let after_swap = thread
+            .execute(&cls, &run_loop_method, &[mcs_invoker, Value::Int(n)])
+            .await?
+            .expect("expected int")
+            .as_i32()?;
+        assert_eq!(
+            after_swap, expected_bind2,
+            "MutableCallSite.setTarget() must be immediately visible after JIT compilation"
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests direct-static BSM varargs single-array forwarding and non-CallSite BSM return error wrapping"
+    )]
+    #[tokio::test]
+    async fn direct_static_bsm_varargs_single_array_and_non_callsite_return() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("DirectStaticBsmEdgeHost")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+
+        // static CallSite varargsBsm(Lookup l, String n, MethodType t, Object... args):
+        // returns ConstantCallSite wrapping MethodHandles.constant(int.class, args.length)
+        let mh_cls = pool.add_class("java/lang/invoke/MethodHandles")?;
+        let integer_cls = pool.add_class("java/lang/Integer")?;
+        let int_type_fref = pool.add_field_ref(integer_cls, "TYPE", "Ljava/lang/Class;")?;
+        let int_value_of = pool.add_method_ref(integer_cls, "valueOf", "(I)Ljava/lang/Integer;")?;
+        let mh_constant = pool.add_method_ref(
+            mh_cls,
+            "constant",
+            "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+        )?;
+        let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+        let ccs_init =
+            pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+        let varargs_bsm = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC | MethodAccessFlags::VARARGS,
+            "varargsBsm",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+            5,
+            4,
+            vec![
+                Instruction::New(ccs_cls),
+                Instruction::Dup,
+                Instruction::Getstatic(int_type_fref),
+                Instruction::Aload_3,
+                Instruction::Arraylength,
+                Instruction::Invokestatic(int_value_of),
+                Instruction::Invokestatic(mh_constant),
+                Instruction::Invokespecial(ccs_init),
+                Instruction::Areturn,
+            ],
+        )?;
+
+        // static int primitiveBsm(Lookup l, String n, MethodType t) { return 42; }
+        let primitive_bsm = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "primitiveBsm",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)I",
+            1,
+            3,
+            vec![Instruction::Bipush(42), Instruction::Ireturn],
+        )?;
+
+        // static Object[] arrayBsm(Lookup l, String n, MethodType t) { return new Object[0]; }
+        let array_bsm = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "arrayBsm",
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)[Ljava/lang/Object;",
+            1,
+            3,
+            vec![
+                Instruction::Iconst_0,
+                Instruction::Anewarray(super_class),
+                Instruction::Areturn,
+            ],
+        )?;
+
+        let cls = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class,
+                super_class,
+                methods: vec![varargs_bsm, primitive_bsm, array_bsm],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let cls_mirror = cls.to_object(&thread).await?;
+        let mt_i = get_method_type(&thread, &cls, "()I").await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+
+        // 1. Varargs BSM with a single trailing Object[] of length 3: must NOT double-wrap into Object[][]{arr}!
+        let mt_varargs = get_method_type(
+            &thread,
+            &cls,
+            "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;[Ljava/lang/Object;)Ljava/lang/invoke/CallSite;",
+        )
+        .await?;
+        let mh_varargs = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    cls_mirror.clone(),
+                    "varargsBsm".to_object(&thread).await?,
+                    mt_varargs,
+                ],
+            )
+            .await?;
+        // 1a. Varargs BSM with 3 separate trailing args takes the direct-static fast path (length 3).
+        let fast_args = vec![
+            impl_lookup.clone(),
+            "test".to_object(&thread).await?,
+            mt_i.clone(),
+            "a".to_object(&thread).await?,
+            "b".to_object(&thread).await?,
+            "c".to_object(&thread).await?,
+        ];
+        let fast_site = try_invoke_direct_static_bsm(&thread, &mh_varargs, &fast_args)
+            .await?
+            .expect("3 separate varargs should take direct-static fast path");
+        let fast_target = call_site_target(&thread, &fast_site).await?;
+        assert_eq!(
+            invoke_method_handle_for_indy(&thread, &fast_target, Vec::new())
+                .await?
+                .as_i32()?,
+            3
+        );
+
+        // 1b. Single trailing Object[] to varargs BSM must defer out of the direct fast path to
+        // `MethodHandle.invokeWithArguments` so JDK varargs-collector semantics match exactly
+        // (`invokeWithArguments` uses `genericMethodType(4)`, collecting the single Object arg into
+        // a 1-element `Object[]`).
+        let three_elem_arr = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((
+                obj_arr_cls,
+                vec![
+                    "a".to_object(&thread).await?,
+                    "b".to_object(&thread).await?,
+                    "c".to_object(&thread).await?,
+                ],
+            ))?,
+        );
+        let single_array_args = vec![
+            impl_lookup.clone(),
+            "test".to_object(&thread).await?,
+            mt_i.clone(),
+            three_elem_arr,
+        ];
+        assert!(
+            try_invoke_direct_static_bsm(&thread, &mh_varargs, &single_array_args)
+                .await?
+                .is_none(),
+            "single trailing array argument to varargs BSM must defer to invokeWithArguments"
+        );
+        let site = invoke_call_site_bootstrap(&thread, mh_varargs, single_array_args, mt_i.clone())
+            .await?;
+        let target = call_site_target(&thread, &site).await?;
+        let observed_len = invoke_method_handle_for_indy(&thread, &target, Vec::new())
+            .await?
+            .as_i32()?;
+        assert_eq!(
+            observed_len, 1,
+            "deferred varargs BSM must match MethodHandle.invokeWithArguments semantics"
+        );
+
+        // 2. BSM returning primitive int or Object[] must fail with ClassCastException (not InternalError).
+        for (bsm_name, bsm_desc) in [
+            (
+                "primitiveBsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)I",
+            ),
+            (
+                "arrayBsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)[Ljava/lang/Object;",
+            ),
+        ] {
+            let bad_type = get_method_type(&thread, &cls, bsm_desc).await?;
+            let bad_handle = thread
+                .try_invoke(
+                    lookup_cls.name(),
+                    "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                    &[
+                        impl_lookup.clone(),
+                        cls_mirror.clone(),
+                        bsm_name.to_object(&thread).await?,
+                        bad_type,
+                    ],
+                )
+                .await?;
+            let err = invoke_call_site_bootstrap(
+                &thread,
+                bad_handle,
+                vec![
+                    impl_lookup.clone(),
+                    "bad".to_object(&thread).await?,
+                    mt_i.clone(),
+                ],
+                mt_i.clone(),
+            )
+            .await
+            .unwrap_err();
+            let crate::Error::Throwable(throwable) = err else {
+                panic!("expected Throwable ClassCastException for {bsm_name}, got {err}");
+            };
+            assert_eq!(
+                throwable.as_object_ref()?.class().name(),
+                "java/lang/ClassCastException",
+                "non-CallSite BSM {bsm_name} must throw ClassCastException"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs genuine and spoofed BoundMethodHandle dynamic invokers and verifies CallSite extraction"
+    )]
+    #[tokio::test]
+    async fn dynamic_invoker_extraction_accepts_real_and_rejects_spoofed_bound_getter() -> Result<()>
+    {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("DynInvokerVerifyHost")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+
+        // static int spoofTarget(MethodType mt, MethodHandle getTarget, int x) { return x + 77; }
+        let spoof_target = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "spoofTarget",
+            "(Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;I)I",
+            2,
+            3,
+            vec![
+                Instruction::Iload_2,
+                Instruction::Bipush(77),
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+        // static int realTarget(int x) { return x + 1; }
+        let real_target = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "realTarget",
+            "(I)I",
+            2,
+            1,
+            vec![
+                Instruction::Iload_0,
+                Instruction::Iconst_1,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        let cls = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class,
+                super_class,
+                methods: vec![spoof_target, real_target],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let host_mirror = cls.to_object(&thread).await?;
+        let call_site_cls = thread.class("java/lang/invoke/CallSite").await?;
+        let call_site_mirror = call_site_cls.to_object(&thread).await?;
+
+        let mt_ii = get_method_type(&thread, &cls, "(I)I").await?;
+        let mh_real = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    host_mirror.clone(),
+                    "realTarget".to_object(&thread).await?,
+                    mt_ii.clone(),
+                ],
+            )
+            .await?;
+
+        let mcs = thread
+            .object(
+                "java/lang/invoke/MutableCallSite",
+                "Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&mh_real),
+            )
+            .await?;
+        let real_invoker = thread
+            .try_invoke(
+                "java/lang/invoke/CallSite",
+                "dynamicInvoker()Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&mcs),
+            )
+            .await?;
+        assert!(
+            crate::fast_jit::mh_compile::try_extract_dynamic_invoker_call_site(&real_invoker)
+                .is_some(),
+            "genuine MutableCallSite.dynamicInvoker() must be recognized"
+        );
+
+        // Spoofed BoundMethodHandle binding `(cs.type(), cs.getTarget.bindTo(mcs))` to an arbitrary method!
+        let mt_get_target =
+            get_method_type(&thread, &cls, "()Ljava/lang/invoke/MethodHandle;").await?;
+        let mh_get_target = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    call_site_mirror,
+                    "getTarget".to_object(&thread).await?,
+                    mt_get_target,
+                ],
+            )
+            .await?;
+        let bound_get_target = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandle",
+                "bindTo(Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_get_target, mcs],
+            )
+            .await?;
+        let mt_spoof = get_method_type(
+            &thread,
+            &cls,
+            "(Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;I)I",
+        )
+        .await?;
+        let mh_spoof_target = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    host_mirror,
+                    "spoofTarget".to_object(&thread).await?,
+                    mt_spoof,
+                ],
+            )
+            .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let insert_args = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((obj_arr_cls, vec![mt_ii, bound_get_target]))?,
+        );
+        let spoofed = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_spoof_target, Value::Int(0), insert_args],
+            )
+            .await?;
+        assert!(
+            crate::fast_jit::mh_compile::try_extract_dynamic_invoker_call_site(&spoofed).is_none(),
+            "arbitrary BMH binding (MethodType, bound getTarget) must NOT be misidentified as CallSite.dynamicInvoker()"
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compiles a throwing MethodHandle combinator thunk under Fast-JIT and inspects exception stack frames"
+    )]
+    #[tokio::test]
+    async fn mh_thunk_frames_omitted_from_exception_stack_trace() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let mut pool = ConstantPool::default();
+        let this_class = pool.add_class("MhThunkStackTraceHost")?;
+        let super_class = pool.add_class("java/lang/Object")?;
+        let ise_cls = pool.add_class("java/lang/IllegalStateException")?;
+        let ise_init = pool.add_method_ref(ise_cls, "<init>", "()V")?;
+        let mh_cls = pool.add_class("java/lang/invoke/MethodHandle")?;
+        let invoke_exact_mref = pool.add_method_ref(mh_cls, "invokeExact", "(I)I")?;
+
+        // static int maybeThrow(int k, int x): if (x < 0) throw new IllegalStateException(); return x + k;
+        // 0: iload_1 (1), 1: ifge +11 -> 12 (3), 4: new ise (3), 7: dup (1), 8: invokespecial (3), 11: athrow (1)
+        // 12: iload_1 (1), 13: iload_0 (1), 14: iadd (1), 15: ireturn (1)
+        let maybe_throw = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "maybeThrow",
+            "(II)I",
+            2,
+            2,
+            vec![
+                Instruction::Iload_1,
+                Instruction::Ifge(11),
+                Instruction::New(ise_cls),
+                Instruction::Dup,
+                Instruction::Invokespecial(ise_init),
+                Instruction::Athrow,
+                Instruction::Iload_1,
+                Instruction::Iload_0,
+                Instruction::Iadd,
+                Instruction::Ireturn,
+            ],
+        )?;
+        // static int callOnce(MethodHandle mh, int x) { return (int) mh.invokeExact(x); }
+        let call_once = make_method(
+            &mut pool,
+            MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            "callOnce",
+            "(Ljava/lang/invoke/MethodHandle;I)I",
+            2,
+            2,
+            vec![
+                Instruction::Aload_0,
+                Instruction::Iload_1,
+                Instruction::Invokevirtual(invoke_exact_mref),
+                Instruction::Ireturn,
+            ],
+        )?;
+
+        let cls = register_test_class(
+            &thread,
+            ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class,
+                super_class,
+                methods: vec![maybe_throw, call_once],
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let cls_mirror = cls.to_object(&thread).await?;
+        let mt_iii = get_method_type(&thread, &cls, "(II)I").await?;
+        let mh_target = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    cls_mirror,
+                    "maybeThrow".to_object(&thread).await?,
+                    mt_iii,
+                ],
+            )
+            .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let bound_args = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((obj_arr_cls, vec![5i32.to_object(&thread).await?]))?,
+        );
+        let mh_bound = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_target, Value::Int(0), bound_args],
+            )
+            .await?;
+
+        let call_once_method =
+            cls.try_get_method("callOnce", "(Ljava/lang/invoke/MethodHandle;I)I")?;
+        // Warm up past JIT + MH_FAST compilation threshold.
+        for i in 0..1_200i32 {
+            let v = thread
+                .execute(&cls, &call_once_method, &[mh_bound.clone(), Value::Int(i)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, i + 5);
+        }
+
+        // Trigger IllegalStateException through the compiled synthetic MH thunk.
+        let err = thread
+            .execute(&cls, &call_once_method, &[mh_bound, Value::Int(-1)])
+            .await
+            .unwrap_err();
+        let crate::Error::Throwable(throwable) = err else {
+            panic!("expected Throwable IllegalStateException, got {err}");
+        };
+        assert_eq!(
+            throwable.as_object_ref()?.class().name(),
+            "java/lang/IllegalStateException"
+        );
+        let trace_val = thread
+            .try_invoke(
+                "java/lang/Throwable",
+                "getStackTrace()[Ljava/lang/StackTraceElement;",
+                std::slice::from_ref(&throwable),
+            )
+            .await?;
+        let frames: Vec<String> = {
+            let trace_ref = trace_val.as_reference()?;
+            let (_, elems) = trace_ref.as_class_vec_ref()?;
+            let mut out = Vec::with_capacity(elems.len());
+            for elem in elems {
+                let obj = elem.as_object_ref()?;
+                let mname = obj.value("methodName")?.as_string()?;
+                out.push(mname);
+            }
+            out
+        };
+        assert!(
+            frames.iter().any(|m| m == "maybeThrow"),
+            "expected maybeThrow in stack trace: {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|m| m.contains("mh_thunk") || m.contains("MhThunk")),
+            "synthetic MH thunk frame must not leak into Java stack traces: {frames:?}"
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "defines same-named final classes in two URLClassLoaders and verifies invokedynamic MethodHandle combinator cast enforcement under Fast-JIT"
+    )]
+    #[tokio::test]
+    async fn mh_combinator_cross_loader_same_name_final_class_does_not_elide_cast() -> Result<()> {
+        use ristretto_classfile::{BaseType, Field, FieldAccessFlags, FieldType};
+        use ristretto_classloader::Object;
+        use ristretto_types::ClassRegistry;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let url_arr_cls = thread.class("[Ljava/net/URL;").await?;
+        let empty_urls =
+            Value::new_object(gc, Reference::try_from((url_arr_cls, Vec::<Value>::new()))?);
+        let first_loader = thread
+            .object(
+                "java/net/URLClassLoader",
+                "[Ljava/net/URL;",
+                std::slice::from_ref(&empty_urls),
+            )
+            .await?;
+        let second_loader = thread
+            .object(
+                "java/net/URLClassLoader",
+                "[Ljava/net/URL;",
+                std::slice::from_ref(&empty_urls),
+            )
+            .await?;
+
+        let define_in_loader = |loader: Value, java_name: &'static str, cf: ClassFile<'static>| {
+            let thr = thread.clone();
+            let vm_ref = vm.clone();
+            async move {
+                let mut bytes = Vec::new();
+                cf.to_bytes(&mut bytes)?;
+                let len = i32::try_from(bytes.len())
+                    .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+                let signed: Vec<i8> = bytes.into_iter().map(u8::cast_signed).collect();
+                let byte_arr =
+                    Value::new_object(vm_ref.garbage_collector(), Reference::from(signed));
+                let mirror = thr
+                    .try_invoke(
+                        "java/lang/ClassLoader",
+                        "defineClass(Ljava/lang/String;[BII)Ljava/lang/Class;",
+                        &[
+                            loader,
+                            java_name.to_object(&thr).await?,
+                            byte_arr,
+                            Value::Int(0),
+                            Value::Int(len),
+                        ],
+                    )
+                    .await?;
+                let cls = ClassRegistry::for_vm(&*vm_ref)?
+                    .class(&mirror)
+                    .ok_or_else(|| {
+                        crate::Error::InternalError(format!("missing registered class {java_name}"))
+                    })?;
+                Ok::<(Arc<Class>, Value), crate::Error>((cls, mirror))
+            }
+        };
+
+        // Loader 1: `public final class CrossLoaderBox { public int val; public int tag() { return val + 100; } }`
+        let (first_box, first_box_mirror) = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("CrossLoaderBox")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let val_name = pool.add_utf8("val")?;
+            let int_desc = pool.add_utf8("I")?;
+            let val_fref = pool.add_field_ref(this_cls, "val", "I")?;
+            let tag_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC,
+                "tag",
+                "()I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Getfield(val_fref),
+                    Instruction::Bipush(100),
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+            )?;
+            define_in_loader(
+                first_loader.clone(),
+                "CrossLoaderBox",
+                ClassFile {
+                    version: JAVA_7,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::FINAL
+                        | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![Field {
+                        access_flags: FieldAccessFlags::PUBLIC,
+                        name_index: val_name,
+                        descriptor_index: int_desc,
+                        field_type: FieldType::Base(BaseType::Int),
+                        attributes: Vec::new(),
+                    }],
+                    methods: vec![tag_method],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        // Loader 1 caller using `invokedynamic` with a `ConstantCallSite` holding `TARGET`.
+        let (first_caller, _) = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("CrossLoaderCaller")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let target_name = pool.add_utf8("TARGET")?;
+            let mh_desc = pool.add_utf8("Ljava/lang/invoke/MethodHandle;")?;
+            let target_fref =
+                pool.add_field_ref(this_cls, "TARGET", "Ljava/lang/invoke/MethodHandle;")?;
+            let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+            let ccs_init =
+                pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+            let bsm_mref = pool.add_method_ref(
+                this_cls,
+                "bsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )?;
+            let bsm_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
+            let indy_idx = pool.add_invoke_dynamic(0, "bridge", "(LCrossLoaderBox;)I")?;
+            let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+
+            let bsm_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "bsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                3,
+                3,
+                vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Getstatic(target_fref),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let call_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "call",
+                "(LCrossLoaderBox;)I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokedynamic(indy_idx),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            define_in_loader(
+                first_loader.clone(),
+                "CrossLoaderCaller",
+                ClassFile {
+                    version: JAVA_7,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![Field {
+                        access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                        name_index: target_name,
+                        descriptor_index: mh_desc,
+                        field_type: FieldType::Object(
+                            JavaStr::cow_from_str("java/lang/invoke/MethodHandle").into_owned(),
+                        ),
+                        attributes: Vec::new(),
+                    }],
+                    methods: vec![bsm_method, call_method],
+                    attributes: vec![Attribute::BootstrapMethods {
+                        name_index: bsm_attr_name,
+                        methods: vec![BootstrapMethod {
+                            bootstrap_method_ref: bsm_handle,
+                            arguments: Vec::new(),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        // Loader 2: `public final class CrossLoaderBox { public long pad; public int val; public int tag() { return val + 200; } }`
+        let (second_box, second_box_mirror) = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("CrossLoaderBox")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let pad_name = pool.add_utf8("pad")?;
+            let long_desc = pool.add_utf8("J")?;
+            let val_name = pool.add_utf8("val")?;
+            let int_desc = pool.add_utf8("I")?;
+            let val_fref = pool.add_field_ref(this_cls, "val", "I")?;
+            let tag_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC,
+                "tag",
+                "()I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Getfield(val_fref),
+                    Instruction::Sipush(200),
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+            )?;
+            define_in_loader(
+                second_loader.clone(),
+                "CrossLoaderBox",
+                ClassFile {
+                    version: JAVA_7,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::FINAL
+                        | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: pad_name,
+                            descriptor_index: long_desc,
+                            field_type: FieldType::Base(BaseType::Long),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: val_name,
+                            descriptor_index: int_desc,
+                            field_type: FieldType::Base(BaseType::Int),
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    methods: vec![tag_method],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+        assert!(!Arc::ptr_eq(&first_box, &second_box));
+
+        // Loader 2 consumer: `public static int readTag(CrossLoaderBox b) { return b == null ? 0 : b.tag(); }`
+        let (_second_consumer, consumer_mirror) = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("CrossLoaderConsumer")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let box_cls = pool.add_class("CrossLoaderBox")?;
+            let tag_mref = pool.add_method_ref(box_cls, "tag", "()I")?;
+            // 0: aload_0 (1), 1: ifnonnull +5 -> 6 (3), 4: iconst_0 (1), 5: ireturn (1)
+            // 6: aload_0 (1), 7: invokevirtual tag (3), 10: ireturn (1)
+            let read_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "readTag",
+                "(LCrossLoaderBox;)I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Ifnonnull(5),
+                    Instruction::Iconst_0,
+                    Instruction::Ireturn,
+                    Instruction::Aload_0,
+                    Instruction::Invokevirtual(tag_mref),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            define_in_loader(
+                second_loader.clone(),
+                "CrossLoaderConsumer",
+                ClassFile {
+                    version: JAVA_7,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    methods: vec![read_method],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+
+        let mt_second = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[int_mirror.clone(), second_box_mirror],
+            )
+            .await?;
+        let mt_first = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[int_mirror, first_box_mirror],
+            )
+            .await?;
+        let mh_read = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    consumer_mirror,
+                    "readTag".to_object(&thread).await?,
+                    mt_second,
+                ],
+            )
+            .await?;
+        // Bridge `(L1/CrossLoaderBox;)I` -> `Class.cast(L2/CrossLoaderBox)` -> `L2/CrossLoaderConsumer.readTag`.
+        let mh_bridge = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "explicitCastArguments(Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_read, mt_first],
+            )
+            .await?;
+
+        first_caller.set_static_value("TARGET", mh_bridge)?;
+        let call_method = first_caller.try_get_method("call", "(LCrossLoaderBox;)I")?;
+        // Warm up with `null` past Fast-JIT + MH thunk compilation so the synthetic thunk
+        // compiles with parameter descriptor `(LCrossLoaderBox;)I` and `checkcast L2/CrossLoaderBox`.
+        for _ in 0..1_200 {
+            let res = thread
+                .execute(&first_caller, &call_method, &[Value::Object(None)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(res, 0);
+        }
+
+        // Now pass a live instance of `L1/CrossLoaderBox`; the cast to `L2/CrossLoaderBox`
+        // must NOT be elided and must throw `ClassCastException`.
+        let mut raw_obj = Object::new_in_async(gc, first_box.clone()).await?;
+        raw_obj.set_value("val", Value::Int(7))?;
+        let first_instance = Value::try_from_object_async(gc, raw_obj).await?;
+        let err = thread
+            .execute(&first_caller, &call_method, &[first_instance])
+            .await
+            .unwrap_err();
+        let crate::Error::Throwable(throwable) = err else {
+            panic!("expected Throwable ClassCastException, got {err}");
+        };
+        assert_eq!(
+            throwable.as_object_ref()?.class().name(),
+            "java/lang/ClassCastException",
+            "cross-loader same-name final class cast inside MH thunk must not be elided"
+        );
+        let _ = (first_loader, second_loader);
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "defines interface default method, implementor, and verifier-legal Object receiver caller to test DirectMethodHandle$Special checkReceiver under Fast-JIT"
+    )]
+    #[tokio::test]
+    async fn direct_mh_special_interface_enforces_check_receiver() -> Result<()> {
+        use ristretto_classfile::JAVA_8;
+        let (vm, thread) = crate::test::thread().await?;
+        let object_cls = thread.class("java/lang/Object").await?;
+
+        // Interface `SpecialIfaceHost` with `default int ping() { return 42; }`
+        let iface = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("SpecialIfaceHost")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let ping = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC,
+                "ping",
+                "()I",
+                1,
+                1,
+                vec![Instruction::Bipush(42), Instruction::Ireturn],
+            )?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::INTERFACE
+                        | ClassAccessFlags::ABSTRACT,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    methods: vec![ping],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        // Concrete implementor `SpecialIfaceImpl implements SpecialIfaceHost`
+        let impl_cls = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("SpecialIfaceImpl")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let iface_idx = pool.add_class("SpecialIfaceHost")?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    interfaces: vec![iface_idx],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.set_interfaces(vec![iface.clone()])?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        // Caller passing an `Object` slot to `MethodHandle.invokeExact(LSpecialIfaceHost;)I`
+        // (valid per JVMS §4.10.1.2 because interface types verify as `java/lang/Object`).
+        let caller = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("SpecialIfaceCaller")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let mh_cls = pool.add_class("java/lang/invoke/MethodHandle")?;
+            let invoke_exact_mref =
+                pool.add_method_ref(mh_cls, "invokeExact", "(LSpecialIfaceHost;)I")?;
+            let call_special = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callSpecial",
+                "(Ljava/lang/invoke/MethodHandle;Ljava/lang/Object;)I",
+                2,
+                2,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Invokevirtual(invoke_exact_mref),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            register_test_class(
+                &thread,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    methods: vec![call_special],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let iface_mirror = iface.to_object(&thread).await?;
+        let mt_i = get_method_type(&thread, &caller, "()I").await?;
+        let dmh_special = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findSpecial(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    iface_mirror.clone(),
+                    "ping".to_object(&thread).await?,
+                    mt_i,
+                    iface_mirror,
+                ],
+            )
+            .await?;
+        assert_eq!(
+            dmh_special.as_object_ref()?.class().name(),
+            "java/lang/invoke/DirectMethodHandle$Special"
+        );
+
+        let good_impl = Value::try_from_object_async(
+            vm.garbage_collector(),
+            ristretto_classloader::Object::new_in_async(vm.garbage_collector(), impl_cls).await?,
+        )
+        .await?;
+        let call_method = caller.try_get_method(
+            "callSpecial",
+            "(Ljava/lang/invoke/MethodHandle;Ljava/lang/Object;)I",
+        )?;
+
+        // Warm up past Fast-JIT + MH_FAST lowering threshold with a valid implementing receiver.
+        for _ in 0..1_200 {
+            let v = thread
+                .execute(
+                    &caller,
+                    &call_method,
+                    &[dmh_special.clone(), good_impl.clone()],
+                )
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, 42);
+        }
+
+        // Now pass a plain `java/lang/Object` (does NOT implement `SpecialIfaceHost`);
+        // `DirectMethodHandle$Special.checkReceiver` MUST throw `IncompatibleClassChangeError`.
+        let bad_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        let err = thread
+            .execute(&caller, &call_method, &[dmh_special.clone(), bad_obj])
+            .await
+            .unwrap_err();
+        let crate::Error::Throwable(throwable) = err else {
+            panic!("expected Throwable IncompatibleClassChangeError, got {err}");
+        };
+        assert_eq!(
+            throwable.as_object_ref()?.class().name(),
+            "java/lang/IncompatibleClassChangeError",
+            "interface DirectMethodHandle$Special must enforce checkReceiver on non-implementing object"
+        );
+
+        // Null receiver must throw NullPointerException.
+        let npe_err = thread
+            .execute(&caller, &call_method, &[dmh_special, Value::Object(None)])
+            .await
+            .unwrap_err();
+        let crate::Error::Throwable(npe) = npe_err else {
+            panic!("expected Throwable NullPointerException, got {npe_err}");
+        };
+        assert_eq!(
+            npe.as_object_ref()?.class().name(),
+            "java/lang/NullPointerException"
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies polymorphic CallIc::MH_FAST saturation for >4 distinct BoundMethodHandles and >32 MutableCallSite.setTarget() updates"
+    )]
+    #[tokio::test]
+    async fn poly_mh_fast_saturation_stops_recompiling_and_leaking_thunks() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let cls = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("PolyMhFastSaturation")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let mh_cls = pool.add_class("java/lang/invoke/MethodHandle")?;
+            let invoke_exact_mref = pool.add_method_ref(mh_cls, "invokeExact", "(I)I")?;
+            let add_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "add",
+                "(II)I",
+                2,
+                2,
+                vec![
+                    Instruction::Iload_0,
+                    Instruction::Iload_1,
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let call_poly = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callPoly",
+                "(Ljava/lang/invoke/MethodHandle;I)I",
+                2,
+                2,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Iload_1,
+                    Instruction::Invokevirtual(invoke_exact_mref),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let call_dyn = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callDyn",
+                "(Ljava/lang/invoke/MethodHandle;I)I",
+                2,
+                2,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Iload_1,
+                    Instruction::Invokevirtual(invoke_exact_mref),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            register_test_class(
+                &thread,
+                ClassFile {
+                    version: JAVA_7,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    methods: vec![add_method, call_poly, call_dyn],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let cls_mirror = cls.to_object(&thread).await?;
+        let mt_iii = get_method_type(&thread, &cls, "(II)I").await?;
+        let mh_add = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    cls_mirror,
+                    "add".to_object(&thread).await?,
+                    mt_iii,
+                ],
+            )
+            .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+
+        let make_bmh = |k: i32| {
+            let thr = thread.clone();
+            let base = mh_add.clone();
+            let arr_cls = obj_arr_cls.clone();
+            async move {
+                let bound_args = Value::new_object(
+                    gc,
+                    Reference::try_from((arr_cls, vec![k.to_object(&thr).await?]))?,
+                );
+                thr.try_invoke(
+                    "java/lang/invoke/MethodHandles",
+                    "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                    &[base, Value::Int(0), bound_args],
+                )
+                .await
+            }
+        };
+
+        // Part A: More than MH_DISPATCH_ENTRIES (4) distinct BoundMethodHandles at one site.
+        let handles = [
+            make_bmh(1).await?,
+            make_bmh(2).await?,
+            make_bmh(3).await?,
+            make_bmh(4).await?,
+            make_bmh(5).await?,
+            make_bmh(6).await?,
+        ];
+        let [h1, h2, h3, h4, h5, h6] = &handles;
+        let call_poly = cls.try_get_method("callPoly", "(Ljava/lang/invoke/MethodHandle;I)I")?;
+        let retired_initial = vm
+            .compiler()
+            .map_or(0, crate::jit::Compiler::retired_fast_functions_len);
+        // Warm up past Fast-JIT + MH_FAST threshold and fill all 4 dispatch slots.
+        for i in 0..1_200i32 {
+            let v = thread
+                .execute(&cls, &call_poly, &[h1.clone(), Value::Int(i)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, i + 1);
+        }
+        for (h, k) in [(h2, 2i32), (h3, 3i32), (h4, 4i32)] {
+            let v = thread
+                .execute(&cls, &call_poly, &[h.clone(), Value::Int(10)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, 10 + k);
+        }
+        let retired_after_fill = vm
+            .compiler()
+            .map_or(0, crate::jit::Compiler::retired_fast_functions_len);
+        if let Some(compiler) = vm.compiler() {
+            assert!(
+                compiler.lookup_fast_compiled(&call_poly).is_some(),
+                "callPoly should be Fast-JIT compiled"
+            );
+            assert!(
+                retired_after_fill > retired_initial,
+                "first 4 BoundMethodHandles should compile synthetic thunks into MH_FAST"
+            );
+        }
+        // Invoking a 5th and 6th distinct BoundMethodHandle repeatedly must NOT compile new
+        // thunks or grow `retired_fast_functions`.
+        for iter in 0..100i32 {
+            let v5 = thread
+                .execute(&cls, &call_poly, &[h5.clone(), Value::Int(iter)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v5, iter + 5);
+            let v6 = thread
+                .execute(&cls, &call_poly, &[h6.clone(), Value::Int(iter)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v6, iter + 6);
+        }
+        let retired_after_overflow = vm
+            .compiler()
+            .map_or(0, crate::jit::Compiler::retired_fast_functions_len);
+        assert_eq!(
+            retired_after_overflow, retired_after_fill,
+            "saturated CallIc::MH_FAST (>4 BoundMethodHandles) must not recompile or leak thunks"
+        );
+
+        // Part B: MutableCallSite.dynamicInvoker() updated more than 32 times.
+        let mcs = thread
+            .object(
+                "java/lang/invoke/MutableCallSite",
+                "Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(h1),
+            )
+            .await?;
+        let dyn_invoker = thread
+            .try_invoke(
+                "java/lang/invoke/CallSite",
+                "dynamicInvoker()Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&mcs),
+            )
+            .await?;
+        let call_dyn = cls.try_get_method("callDyn", "(Ljava/lang/invoke/MethodHandle;I)I")?;
+        for i in 0..1_200i32 {
+            let v = thread
+                .execute(&cls, &call_dyn, &[dyn_invoker.clone(), Value::Int(i)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, i + 1);
+        }
+        // Saturate the 32-update limit on this site.
+        for step in 2..=34i32 {
+            let next_target = make_bmh(step).await?;
+            let _ = thread
+                .invoke(
+                    "java/lang/invoke/MutableCallSite",
+                    "setTarget(Ljava/lang/invoke/MethodHandle;)V",
+                    &[mcs.clone(), next_target],
+                )
+                .await?;
+            let v = thread
+                .execute(&cls, &call_dyn, &[dyn_invoker.clone(), Value::Int(10)])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, 10 + step);
+        }
+        let retired_after_32_updates = vm
+            .compiler()
+            .map_or(0, crate::jit::Compiler::retired_fast_functions_len);
+        if let Some(compiler) = vm.compiler() {
+            assert!(
+                compiler.lookup_fast_compiled(&call_dyn).is_some(),
+                "callDyn should be Fast-JIT compiled"
+            );
+            assert!(
+                retired_after_32_updates > retired_after_overflow,
+                "first 32 MutableCallSite target updates should compile synthetic thunks"
+            );
+        }
+        // Perform 20 more setTarget() changes and repeated invocations; must stay flat.
+        for step in 35..=54i32 {
+            let next_target = make_bmh(step).await?;
+            let _ = thread
+                .invoke(
+                    "java/lang/invoke/MutableCallSite",
+                    "setTarget(Ljava/lang/invoke/MethodHandle;)V",
+                    &[mcs.clone(), next_target],
+                )
+                .await?;
+            for iter in 0..10i32 {
+                let v = thread
+                    .execute(&cls, &call_dyn, &[dyn_invoker.clone(), Value::Int(iter)])
+                    .await?
+                    .expect("int")
+                    .as_i32()?;
+                assert_eq!(v, iter + step);
+            }
+        }
+        let retired_after_54_updates = vm
+            .compiler()
+            .map_or(0, crate::jit::Compiler::retired_fast_functions_len);
+        assert_eq!(
+            retired_after_54_updates, retired_after_32_updates,
+            "saturated MutableCallSite.dynamicInvoker() (>32 updates) must not recompile or leak thunks"
+        );
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "defines single-implementor interface and Fast-JIT invokeExact/invokedynamic callers to verify DirectMethodHandle$Interface checkReceiver under CHA"
+    )]
+    #[tokio::test]
+    async fn direct_mh_interface_enforces_check_receiver_under_cha_single_implementor() -> Result<()>
+    {
+        use ristretto_classfile::{BaseType, Field, FieldAccessFlags, FieldType, JAVA_8};
+        use ristretto_classloader::Object;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let object_cls = thread.class("java/lang/Object").await?;
+
+        // Interface `DmhIfaceChaTarget` with abstract `int readVal()`.
+        let iface = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("DmhIfaceChaTarget")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let mname = pool.add_utf8("readVal")?;
+            let mdesc = pool.add_utf8("()I")?;
+            let read_val = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+                name_index: mname,
+                descriptor_index: mdesc,
+                attributes: Vec::new(),
+            };
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::INTERFACE
+                        | ClassAccessFlags::ABSTRACT,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    methods: vec![read_val],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        // Unique concrete implementor with instance fields so unchecked CHA devirtualization
+        // on a plain `java/lang/Object` would read out of bounds.
+        let impl_cls = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("DmhIfaceChaImpl")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let iface_idx = pool.add_class("DmhIfaceChaTarget")?;
+            let pad_name = pool.add_utf8("pad")?;
+            let long_desc = pool.add_utf8("J")?;
+            let val_name = pool.add_utf8("val")?;
+            let int_desc = pool.add_utf8("I")?;
+            let val_fref = pool.add_field_ref(this_cls, "val", "I")?;
+            let read_val = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC,
+                "readVal",
+                "()I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Getfield(val_fref),
+                    Instruction::Bipush(10),
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    interfaces: vec![iface_idx],
+                    fields: vec![
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: pad_name,
+                            descriptor_index: long_desc,
+                            field_type: FieldType::Base(BaseType::Long),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: val_name,
+                            descriptor_index: int_desc,
+                            field_type: FieldType::Base(BaseType::Int),
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    methods: vec![read_val],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls))?;
+            cls.set_interfaces(vec![iface.clone()])?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        // Caller exercising both `MethodHandle.invokeExact` (MH_FAST) and `invokedynamic`
+        // (ConstantCallSite) with verifier-legal `Object` receiver passed to interface slot.
+        let caller = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("DmhIfaceChaCaller")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let mh_cls = pool.add_class("java/lang/invoke/MethodHandle")?;
+            let target_name = pool.add_utf8("TARGET")?;
+            let mh_desc = pool.add_utf8("Ljava/lang/invoke/MethodHandle;")?;
+            let target_fref =
+                pool.add_field_ref(this_cls, "TARGET", "Ljava/lang/invoke/MethodHandle;")?;
+            let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+            let ccs_init =
+                pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+            let bsm_mref = pool.add_method_ref(
+                this_cls,
+                "bsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )?;
+            let bsm_handle = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
+            let indy_idx = pool.add_invoke_dynamic(0, "read", "(LDmhIfaceChaTarget;)I")?;
+            let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+            let invoke_exact_mref =
+                pool.add_method_ref(mh_cls, "invokeExact", "(LDmhIfaceChaTarget;)I")?;
+
+            let bsm_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "bsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                3,
+                3,
+                vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Getstatic(target_fref),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let call_exact = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callExact",
+                "(Ljava/lang/invoke/MethodHandle;Ljava/lang/Object;)I",
+                2,
+                2,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Invokevirtual(invoke_exact_mref),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let call_indy = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callIndy",
+                "(Ljava/lang/Object;)I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokedynamic(indy_idx),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            register_test_class(
+                &thread,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![Field {
+                        access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                        name_index: target_name,
+                        descriptor_index: mh_desc,
+                        field_type: FieldType::Object(
+                            JavaStr::cow_from_str("java/lang/invoke/MethodHandle").into_owned(),
+                        ),
+                        attributes: Vec::new(),
+                    }],
+                    methods: vec![bsm_method, call_exact, call_indy],
+                    attributes: vec![Attribute::BootstrapMethods {
+                        name_index: bsm_attr_name,
+                        methods: vec![BootstrapMethod {
+                            bootstrap_method_ref: bsm_handle,
+                            arguments: Vec::new(),
+                        }],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let iface_mirror = iface.to_object(&thread).await?;
+        let mt_i = get_method_type(&thread, &caller, "()I").await?;
+        let dmh_iface = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    iface_mirror,
+                    "readVal".to_object(&thread).await?,
+                    mt_i,
+                ],
+            )
+            .await?;
+        assert_eq!(
+            dmh_iface.as_object_ref()?.class().name(),
+            "java/lang/invoke/DirectMethodHandle$Interface"
+        );
+        caller.set_static_value("TARGET", dmh_iface.clone())?;
+
+        let mut raw_impl = Object::new_in_async(gc, impl_cls).await?;
+        raw_impl.set_value("val", Value::Int(32))?;
+        let good_impl = Value::try_from_object_async(gc, raw_impl).await?;
+
+        let call_exact = caller.try_get_method(
+            "callExact",
+            "(Ljava/lang/invoke/MethodHandle;Ljava/lang/Object;)I",
+        )?;
+        let call_indy = caller.try_get_method("callIndy", "(Ljava/lang/Object;)I")?;
+
+        // Warm up past Fast-JIT + MH thunk + CHA single-implementor devirtualization.
+        for _ in 0..1_200 {
+            let v1 = thread
+                .execute(
+                    &caller,
+                    &call_exact,
+                    &[dmh_iface.clone(), good_impl.clone()],
+                )
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v1, 42);
+            let v2 = thread
+                .execute(&caller, &call_indy, std::slice::from_ref(&good_impl))
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v2, 42);
+        }
+        if let Some(compiler) = vm.compiler() {
+            assert!(
+                compiler.lookup_fast_compiled(&call_exact).is_some(),
+                "callExact should be Fast-JIT compiled"
+            );
+            assert!(
+                compiler.lookup_fast_compiled(&call_indy).is_some(),
+                "callIndy should be Fast-JIT compiled"
+            );
+        }
+
+        // Plain `java/lang/Object` does NOT implement `DmhIfaceChaTarget`: both paths MUST throw
+        // `IncompatibleClassChangeError` instead of executing CHA-devirtualized `DmhIfaceChaImpl.readVal`.
+        let bad_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        for (label, res) in [
+            (
+                "invokeExact",
+                thread
+                    .execute(&caller, &call_exact, &[dmh_iface.clone(), bad_obj.clone()])
+                    .await,
+            ),
+            (
+                "invokedynamic",
+                thread
+                    .execute(&caller, &call_indy, std::slice::from_ref(&bad_obj))
+                    .await,
+            ),
+        ] {
+            let err = res.unwrap_err();
+            let crate::Error::Throwable(throwable) = err else {
+                panic!("{label}: expected Throwable IncompatibleClassChangeError, got {err}");
+            };
+            assert_eq!(
+                throwable.as_object_ref()?.class().name(),
+                "java/lang/IncompatibleClassChangeError",
+                "{label}: DirectMethodHandle$Interface must enforce checkReceiver under CHA"
+            );
+        }
+
+        // Null receiver MUST throw NullPointerException on both paths.
+        for (label, res) in [
+            (
+                "invokeExact",
+                thread
+                    .execute(&caller, &call_exact, &[dmh_iface, Value::Object(None)])
+                    .await,
+            ),
+            (
+                "invokedynamic",
+                thread
+                    .execute(&caller, &call_indy, &[Value::Object(None)])
+                    .await,
+            ),
+        ] {
+            let err = res.unwrap_err();
+            let crate::Error::Throwable(throwable) = err else {
+                panic!("{label}: expected Throwable NullPointerException, got {err}");
+            };
+            assert_eq!(
+                throwable.as_object_ref()?.class().name(),
+                "java/lang/NullPointerException",
+                "{label}: DirectMethodHandle$Interface must throw NPE on null"
+            );
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "defines conflicting default interfaces, final implementor, and abstract target to verify Fast-JIT MethodHandle selection errors"
+    )]
+    #[tokio::test]
+    async fn fast_jit_mh_conflicting_defaults_and_abstract_throw_linkage_errors() -> Result<()> {
+        use ristretto_classfile::{Field, FieldAccessFlags, FieldType, JAVA_8};
+        use ristretto_classloader::Object;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let object_cls = thread.class("java/lang/Object").await?;
+
+        let make_default_iface = |name: &'static str, ret_val: i8| {
+            let thr = thread.clone();
+            let obj = object_cls.clone();
+            async move {
+                let mut pool = ConstantPool::default();
+                let this_cls = pool.add_class(name)?;
+                let super_cls = pool.add_class("java/lang/Object")?;
+                let m = make_method(
+                    &mut pool,
+                    MethodAccessFlags::PUBLIC,
+                    "conflict",
+                    "()I",
+                    1,
+                    1,
+                    vec![Instruction::Bipush(ret_val), Instruction::Ireturn],
+                )?;
+                let cls = Class::from(
+                    None,
+                    ClassFile {
+                        version: JAVA_8,
+                        constant_pool: pool,
+                        access_flags: ClassAccessFlags::PUBLIC
+                            | ClassAccessFlags::INTERFACE
+                            | ClassAccessFlags::ABSTRACT,
+                        this_class: this_cls,
+                        super_class: super_cls,
+                        methods: vec![m],
+                        ..Default::default()
+                    },
+                )?;
+                cls.set_parent(Some(obj))?;
+                cls.finalize_field_layout()?;
+                thr.register_class(cls.clone()).await?;
+                Ok::<Arc<Class>, crate::Error>(cls)
+            }
+        };
+
+        let iface_a = make_default_iface("ConflictDefaultIfaceA", 11).await?;
+        let iface_b = make_default_iface("ConflictDefaultIfaceB", 22).await?;
+        let abstract_iface = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("AbstractOnlyIface")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let mname = pool.add_utf8("missing")?;
+            let mdesc = pool.add_utf8("()I")?;
+            let abs_m = Method {
+                access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+                name_index: mname,
+                descriptor_index: mdesc,
+                attributes: Vec::new(),
+            };
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::INTERFACE
+                        | ClassAccessFlags::ABSTRACT,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    methods: vec![abs_m],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls.clone()))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        // Final class implementing conflicting defaults (A, B) and unimplemented abstract method,
+        // plus a normal `ok()I` method used to warm up the Fast-JIT caller.
+        let final_impl = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("ConflictFinalImpl")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let a_idx = pool.add_class("ConflictDefaultIfaceA")?;
+            let b_idx = pool.add_class("ConflictDefaultIfaceB")?;
+            let c_idx = pool.add_class("AbstractOnlyIface")?;
+            let ok_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC,
+                "ok",
+                "()I",
+                1,
+                1,
+                vec![Instruction::Bipush(99), Instruction::Ireturn],
+            )?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC
+                        | ClassAccessFlags::FINAL
+                        | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    interfaces: vec![a_idx, b_idx, c_idx],
+                    methods: vec![ok_method],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls))?;
+            cls.set_interfaces(vec![iface_a, iface_b, abstract_iface])?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        // Caller with Fast-JIT compiled `invokeExact` and `invokedynamic` sites.
+        let caller = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("ConflictCaller")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let mh_cls = pool.add_class("java/lang/invoke/MethodHandle")?;
+            let invoke_exact_mref =
+                pool.add_method_ref(mh_cls, "invokeExact", "(LConflictFinalImpl;)I")?;
+            let target_special_name = pool.add_utf8("TARGET_SPECIAL")?;
+            let target_virtual_name = pool.add_utf8("TARGET_VIRTUAL")?;
+            let mh_desc = pool.add_utf8("Ljava/lang/invoke/MethodHandle;")?;
+            let target_special_fref = pool.add_field_ref(
+                this_cls,
+                "TARGET_SPECIAL",
+                "Ljava/lang/invoke/MethodHandle;",
+            )?;
+            let target_virtual_fref = pool.add_field_ref(
+                this_cls,
+                "TARGET_VIRTUAL",
+                "Ljava/lang/invoke/MethodHandle;",
+            )?;
+            let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+            let ccs_init =
+                pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+            let bsm_special_mref = pool.add_method_ref(
+                this_cls,
+                "bsmSpecial",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )?;
+            let bsm_virtual_mref = pool.add_method_ref(
+                this_cls,
+                "bsmVirtual",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )?;
+            let bsm_special_h =
+                pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_special_mref)?;
+            let bsm_virtual_h =
+                pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_virtual_mref)?;
+            let indy_special_idx = pool.add_invoke_dynamic(0, "sp", "(LConflictFinalImpl;)I")?;
+            let indy_virtual_idx = pool.add_invoke_dynamic(1, "vt", "(LConflictFinalImpl;)I")?;
+            let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+
+            let bsm_special = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "bsmSpecial",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                3,
+                3,
+                vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Getstatic(target_special_fref),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let bsm_virtual = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "bsmVirtual",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                3,
+                3,
+                vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Getstatic(target_virtual_fref),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let call_exact = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callExact",
+                "(Ljava/lang/invoke/MethodHandle;LConflictFinalImpl;)I",
+                2,
+                2,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Invokevirtual(invoke_exact_mref),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let call_indy_special = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callIndySpecial",
+                "(LConflictFinalImpl;)I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokedynamic(indy_special_idx),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let call_indy_virtual = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callIndyVirtual",
+                "(LConflictFinalImpl;)I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokedynamic(indy_virtual_idx),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let mh_ft = FieldType::Object(
+                JavaStr::cow_from_str("java/lang/invoke/MethodHandle").into_owned(),
+            );
+            register_test_class(
+                &thread,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                            name_index: target_special_name,
+                            descriptor_index: mh_desc,
+                            field_type: mh_ft.clone(),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                            name_index: target_virtual_name,
+                            descriptor_index: mh_desc,
+                            field_type: mh_ft,
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    methods: vec![
+                        bsm_special,
+                        bsm_virtual,
+                        call_exact,
+                        call_indy_special,
+                        call_indy_virtual,
+                    ],
+                    attributes: vec![Attribute::BootstrapMethods {
+                        name_index: bsm_attr_name,
+                        methods: vec![
+                            BootstrapMethod {
+                                bootstrap_method_ref: bsm_special_h,
+                                arguments: Vec::new(),
+                            },
+                            BootstrapMethod {
+                                bootstrap_method_ref: bsm_virtual_h,
+                                arguments: Vec::new(),
+                            },
+                        ],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let impl_mirror = final_impl.to_object(&thread).await?;
+        let mt_i = get_method_type(&thread, &caller, "()I").await?;
+
+        let mh_ok = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    impl_mirror.clone(),
+                    "ok".to_object(&thread).await?,
+                    mt_i.clone(),
+                ],
+            )
+            .await?;
+        let mh_conflict_special = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findSpecial(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    impl_mirror.clone(),
+                    "conflict".to_object(&thread).await?,
+                    mt_i.clone(),
+                    impl_mirror.clone(),
+                ],
+            )
+            .await?;
+        let mh_conflict_virtual = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    impl_mirror.clone(),
+                    "conflict".to_object(&thread).await?,
+                    mt_i.clone(),
+                ],
+            )
+            .await?;
+        let mh_abstract_special = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findSpecial(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    impl_mirror.clone(),
+                    "missing".to_object(&thread).await?,
+                    mt_i.clone(),
+                    impl_mirror.clone(),
+                ],
+            )
+            .await?;
+        let mh_abstract_virtual = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    impl_mirror,
+                    "missing".to_object(&thread).await?,
+                    mt_i,
+                ],
+            )
+            .await?;
+
+        caller.set_static_value("TARGET_SPECIAL", mh_conflict_special.clone())?;
+        caller.set_static_value("TARGET_VIRTUAL", mh_conflict_virtual.clone())?;
+
+        let instance =
+            Value::try_from_object_async(gc, Object::new_in_async(gc, final_impl).await?).await?;
+        let call_exact = caller.try_get_method(
+            "callExact",
+            "(Ljava/lang/invoke/MethodHandle;LConflictFinalImpl;)I",
+        )?;
+        let call_indy_special =
+            caller.try_get_method("callIndySpecial", "(LConflictFinalImpl;)I")?;
+        // Helper class in `java/lang/invoke` with the same defining loader as `MethodHandle` so
+        // package-private `MethodHandle.linkToSpecial` is accessible under JVMS access checks and
+        // executes directly through Fast-JIT's `linkToSpecial` path.
+        let link_caller = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("java/lang/invoke/ConflictLinkSpecialCaller")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let mh_cls = pool.add_class("java/lang/invoke/MethodHandle")?;
+            let link_to_special_mref = pool.add_method_ref(
+                mh_cls,
+                "linkToSpecial",
+                "(LConflictFinalImpl;Ljava/lang/Object;)I",
+            )?;
+            let call_link_special = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callLinkSpecial",
+                "(LConflictFinalImpl;Ljava/lang/Object;)I",
+                2,
+                2,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Invokestatic(link_to_special_mref),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let mh_boot_cls = thread.class("java/lang/invoke/MethodHandle").await?;
+            let boot_loader = mh_boot_cls.class_loader()?.as_ref().map(Arc::downgrade);
+            let cls = Class::from(
+                boot_loader,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    methods: vec![call_link_special],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(thread.class("java/lang/Object").await?))?;
+            cls.finalize_field_layout()?;
+            thread.register_class(cls.clone()).await?;
+            cls
+        };
+
+        let call_indy_virtual =
+            caller.try_get_method("callIndyVirtual", "(LConflictFinalImpl;)I")?;
+        let call_link_special = link_caller.try_get_method(
+            "callLinkSpecial",
+            "(LConflictFinalImpl;Ljava/lang/Object;)I",
+        )?;
+
+        // Warm up `callExact` into Fast-JIT with `mh_ok`.
+        for _ in 0..1_200 {
+            let v = thread
+                .execute(&caller, &call_exact, &[mh_ok.clone(), instance.clone()])
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, 99);
+        }
+
+        // Also eagerly compile the indy and linkToSpecial callers so they execute under Fast-JIT.
+        if let Some(compiler) = vm.compiler() {
+            let _ = compiler
+                .compile_fast_eager(&vm, &thread, &caller, &call_indy_special)
+                .await;
+            let _ = compiler
+                .compile_fast_eager(&vm, &thread, &caller, &call_indy_virtual)
+                .await;
+            let _ = compiler
+                .compile_fast_eager(&vm, &thread, &link_caller, &call_link_special)
+                .await;
+        }
+
+        // Verify `linkToSpecial` works for a valid non-conflicting MemberName, then verify
+        // conflicting-default and abstract MemberNames throw the exact JVM linkage errors.
+        let ok_member = mh_ok.as_object_ref()?.value("member")?;
+        let ok_res = thread
+            .execute(
+                &link_caller,
+                &call_link_special,
+                &[instance.clone(), ok_member],
+            )
+            .await?
+            .expect("int")
+            .as_i32()?;
+        assert_eq!(ok_res, 99);
+
+        let conflict_special_member = mh_conflict_special.as_object_ref()?.value("member")?;
+        for _ in 0..5 {
+            let err = thread
+                .execute(
+                    &link_caller,
+                    &call_link_special,
+                    &[instance.clone(), conflict_special_member.clone()],
+                )
+                .await
+                .unwrap_err();
+            let crate::Error::Throwable(t) = err else {
+                panic!("linkToSpecial conflict: expected IncompatibleClassChangeError, got {err}");
+            };
+            assert_eq!(
+                t.as_object_ref()?.class().name(),
+                "java/lang/IncompatibleClassChangeError",
+                "linkToSpecial must throw IncompatibleClassChangeError for conflicting defaults"
+            );
+        }
+        let abstract_special_member = mh_abstract_special.as_object_ref()?.value("member")?;
+        for _ in 0..5 {
+            let err = thread
+                .execute(
+                    &link_caller,
+                    &call_link_special,
+                    &[instance.clone(), abstract_special_member.clone()],
+                )
+                .await
+                .unwrap_err();
+            let crate::Error::Throwable(t) = err else {
+                panic!("linkToSpecial abstract: expected AbstractMethodError, got {err}");
+            };
+            assert_eq!(
+                t.as_object_ref()?.class().name(),
+                "java/lang/AbstractMethodError",
+                "linkToSpecial must throw AbstractMethodError for abstract targets"
+            );
+        }
+
+        // Conflicting default methods MUST throw `IncompatibleClassChangeError` on every call.
+        for (label, mh) in [
+            ("invokeExact InvokeSpecial", &mh_conflict_special),
+            ("invokeExact final InvokeVirtual", &mh_conflict_virtual),
+        ] {
+            for _ in 0..5 {
+                let err = thread
+                    .execute(&caller, &call_exact, &[mh.clone(), instance.clone()])
+                    .await
+                    .unwrap_err();
+                let crate::Error::Throwable(t) = err else {
+                    panic!("{label}: expected IncompatibleClassChangeError, got {err}");
+                };
+                assert_eq!(
+                    t.as_object_ref()?.class().name(),
+                    "java/lang/IncompatibleClassChangeError",
+                    "{label} must throw IncompatibleClassChangeError for conflicting defaults"
+                );
+            }
+        }
+        for (label, method) in [
+            ("invokedynamic InvokeSpecial", &call_indy_special),
+            ("invokedynamic final InvokeVirtual", &call_indy_virtual),
+        ] {
+            for _ in 0..5 {
+                let err = thread
+                    .execute(&caller, method, std::slice::from_ref(&instance))
+                    .await
+                    .unwrap_err();
+                let crate::Error::Throwable(t) = err else {
+                    panic!("{label}: expected IncompatibleClassChangeError, got {err}");
+                };
+                assert_eq!(
+                    t.as_object_ref()?.class().name(),
+                    "java/lang/IncompatibleClassChangeError",
+                    "{label} must throw IncompatibleClassChangeError for conflicting defaults"
+                );
+            }
+        }
+
+        // Unimplemented abstract methods MUST throw `AbstractMethodError` under Fast-JIT.
+        for (label, mh) in [
+            ("abstract InvokeSpecial", &mh_abstract_special),
+            ("abstract final InvokeVirtual", &mh_abstract_virtual),
+        ] {
+            for _ in 0..5 {
+                let err = thread
+                    .execute(&caller, &call_exact, &[mh.clone(), instance.clone()])
+                    .await
+                    .unwrap_err();
+                let crate::Error::Throwable(t) = err else {
+                    panic!("{label}: expected AbstractMethodError, got {err}");
+                };
+                assert_eq!(
+                    t.as_object_ref()?.class().name(),
+                    "java/lang/AbstractMethodError",
+                    "{label} must throw AbstractMethodError"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies IndyIc::SLOW_ONLY and DIRECT_RECEIVER_FAST null-receiver paths do not repeatedly recompile or leak thunks"
+    )]
+    #[tokio::test]
+    async fn indy_slow_only_and_direct_receiver_null_do_not_recompile_thunks() -> Result<()> {
+        use ristretto_classfile::{Field, FieldAccessFlags, FieldType};
+        use ristretto_jit::fast::IndyIc;
+        use ristretto_types::ClassRegistry;
+        use std::sync::atomic::Ordering;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Part A: Regular caller with a frozen ConstantCallSite targeting a BoundMethodHandle
+        // synthetic thunk whose IndyIc is in `SLOW_ONLY`, plus a `DIRECT_RECEIVER_FAST` site
+        // targeting `String.length()I`.
+        let caller = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("IndySlowOnlyCaller")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let target_bmh_name = pool.add_utf8("TARGET_BMH")?;
+            let target_len_name = pool.add_utf8("TARGET_LEN")?;
+            let mh_desc = pool.add_utf8("Ljava/lang/invoke/MethodHandle;")?;
+            let target_bmh_fref =
+                pool.add_field_ref(this_cls, "TARGET_BMH", "Ljava/lang/invoke/MethodHandle;")?;
+            let target_len_fref =
+                pool.add_field_ref(this_cls, "TARGET_LEN", "Ljava/lang/invoke/MethodHandle;")?;
+            let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+            let ccs_init =
+                pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+            let bsm_bmh_mref = pool.add_method_ref(
+                this_cls,
+                "bsmBmh",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )?;
+            let bsm_len_mref = pool.add_method_ref(
+                this_cls,
+                "bsmLen",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )?;
+            let bsm_bmh_h = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_bmh_mref)?;
+            let bsm_len_h = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_len_mref)?;
+            let indy_bmh = pool.add_invoke_dynamic(0, "bmh", "(I)I")?;
+            let indy_len = pool.add_invoke_dynamic(1, "len", "(Ljava/lang/String;)I")?;
+            let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+
+            let add_method = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "add",
+                "(II)I",
+                2,
+                2,
+                vec![
+                    Instruction::Iload_0,
+                    Instruction::Iload_1,
+                    Instruction::Iadd,
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let bsm_bmh = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "bsmBmh",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                3,
+                3,
+                vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Getstatic(target_bmh_fref),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let bsm_len = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "bsmLen",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                3,
+                3,
+                vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Getstatic(target_len_fref),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let call_bmh = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callBmh",
+                "(I)I",
+                2,
+                1,
+                vec![
+                    Instruction::Iload_0,
+                    Instruction::Invokedynamic(indy_bmh),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let call_len = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "callLen",
+                "(Ljava/lang/String;)I",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokedynamic(indy_len),
+                    Instruction::Ireturn,
+                ],
+            )?;
+            let mh_ft = FieldType::Object(
+                JavaStr::cow_from_str("java/lang/invoke/MethodHandle").into_owned(),
+            );
+            register_test_class(
+                &thread,
+                ClassFile {
+                    version: JAVA_7,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: super_cls,
+                    fields: vec![
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                            name_index: target_bmh_name,
+                            descriptor_index: mh_desc,
+                            field_type: mh_ft.clone(),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                            name_index: target_len_name,
+                            descriptor_index: mh_desc,
+                            field_type: mh_ft,
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    methods: vec![add_method, bsm_bmh, bsm_len, call_bmh, call_len],
+                    attributes: vec![Attribute::BootstrapMethods {
+                        name_index: bsm_attr_name,
+                        methods: vec![
+                            BootstrapMethod {
+                                bootstrap_method_ref: bsm_bmh_h,
+                                arguments: Vec::new(),
+                            },
+                            BootstrapMethod {
+                                bootstrap_method_ref: bsm_len_h,
+                                arguments: Vec::new(),
+                            },
+                        ],
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await?
+        };
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let caller_mirror = caller.to_object(&thread).await?;
+        let mt_iii = get_method_type(&thread, &caller, "(II)I").await?;
+        let mh_add = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    caller_mirror,
+                    "add".to_object(&thread).await?,
+                    mt_iii,
+                ],
+            )
+            .await?;
+        let obj_arr_cls = thread.class("[Ljava/lang/Object;").await?;
+        let bound_args = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr_cls.clone(), vec![7i32.to_object(&thread).await?]))?,
+        );
+        let mh_bmh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_add, Value::Int(0), bound_args],
+            )
+            .await?;
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let mt_i = get_method_type(&thread, &caller, "()I").await?;
+        let mh_len = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    str_mirror,
+                    "length".to_object(&thread).await?,
+                    mt_i,
+                ],
+            )
+            .await?;
+
+        caller.set_static_value("TARGET_BMH", mh_bmh)?;
+        caller.set_static_value("TARGET_LEN", mh_len)?;
+
+        let call_bmh = caller.try_get_method("callBmh", "(I)I")?;
+        let call_len = caller.try_get_method("callLen", "(Ljava/lang/String;)I")?;
+
+        if let Some(compiler) = vm.compiler() {
+            // Compile `callBmh` eagerly and force its IndyIc into `SLOW_ONLY` (mirroring a
+            // site rejected by FastCompiler or wasm32); subsequent calls must NOT recompile or
+            // push new synthetic thunks into `retired_fast_functions`.
+            let bmh_fn = compiler
+                .compile_fast_eager(&vm, &thread, &caller, &call_bmh)
+                .await
+                .expect("compiled callBmh");
+            let bmh_ic = bmh_fn.ic_table().indys.first().expect("bmh IndyIc");
+            bmh_ic.state.store(IndyIc::SLOW_ONLY, Ordering::Release);
+
+            let retired_before = compiler.retired_fast_functions_len();
+            for i in 0..50i32 {
+                let v = thread
+                    .execute(&caller, &call_bmh, &[Value::Int(i)])
+                    .await?
+                    .expect("int")
+                    .as_i32()?;
+                assert_eq!(v, i + 7);
+            }
+            assert_eq!(bmh_ic.state_value(), IndyIc::SLOW_ONLY);
+            assert_eq!(
+                compiler.retired_fast_functions_len(),
+                retired_before,
+                "IndyIc::SLOW_ONLY must not recompile synthetic thunks on repeated calls"
+            );
+
+            // Compile `callLen`, populate `DIRECT_RECEIVER_FAST`, then hammer with `null`.
+            let len_fn = compiler
+                .compile_fast_eager(&vm, &thread, &caller, &call_len)
+                .await
+                .expect("compiled callLen");
+            let hello = "hello".to_object(&thread).await?;
+            let v = thread
+                .execute(&caller, &call_len, std::slice::from_ref(&hello))
+                .await?
+                .expect("int")
+                .as_i32()?;
+            assert_eq!(v, 5);
+            let len_ic = len_fn.ic_table().indys.first().expect("len IndyIc");
+            assert_eq!(len_ic.state_value(), IndyIc::DIRECT_RECEIVER_FAST);
+
+            let retired_before_null = compiler.retired_fast_functions_len();
+            for _ in 0..20 {
+                let err = thread
+                    .execute(&caller, &call_len, &[Value::Object(None)])
+                    .await
+                    .unwrap_err();
+                let crate::Error::Throwable(t) = err else {
+                    panic!("expected NullPointerException, got {err}");
+                };
+                assert_eq!(
+                    t.as_object_ref()?.class().name(),
+                    "java/lang/NullPointerException"
+                );
+            }
+            assert_eq!(len_ic.state_value(), IndyIc::DIRECT_RECEIVER_FAST);
+            assert_eq!(
+                compiler.retired_fast_functions_len(),
+                retired_before_null,
+                "DIRECT_RECEIVER_FAST null-receiver slow path must not recompile or corrupt IndyIc"
+            );
+        }
+
+        // Part B: Natural `IndyIc::SLOW_ONLY` transition on an unloadable caller with a
+        // `ConstantCallSite` whose synthetic thunk carries a `const_objects` root.
+        let url_arr_cls = thread.class("[Ljava/net/URL;").await?;
+        let empty_urls =
+            Value::new_object(gc, Reference::try_from((url_arr_cls, Vec::<Value>::new()))?);
+        let custom_loader = thread
+            .object(
+                "java/net/URLClassLoader",
+                "[Ljava/net/URL;",
+                std::slice::from_ref(&empty_urls),
+            )
+            .await?;
+        let unloadable_caller = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("UnloadableSlowOnlyCaller")?;
+            let super_cls = pool.add_class("java/lang/Object")?;
+            let target_name = pool.add_utf8("TARGET")?;
+            let mh_desc = pool.add_utf8("Ljava/lang/invoke/MethodHandle;")?;
+            let target_fref =
+                pool.add_field_ref(this_cls, "TARGET", "Ljava/lang/invoke/MethodHandle;")?;
+            let ccs_cls = pool.add_class("java/lang/invoke/ConstantCallSite")?;
+            let ccs_init =
+                pool.add_method_ref(ccs_cls, "<init>", "(Ljava/lang/invoke/MethodHandle;)V")?;
+            let bsm_mref = pool.add_method_ref(
+                this_cls,
+                "bsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+            )?;
+            let bsm_h = pool.add_method_handle(ReferenceKind::InvokeStatic, bsm_mref)?;
+            let indy_idx =
+                pool.add_invoke_dynamic(0, "concat", "(Ljava/lang/String;)Ljava/lang/String;")?;
+            let bsm_attr_name = pool.add_utf8("BootstrapMethods")?;
+            let bsm = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "bsm",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                3,
+                3,
+                vec![
+                    Instruction::New(ccs_cls),
+                    Instruction::Dup,
+                    Instruction::Getstatic(target_fref),
+                    Instruction::Invokespecial(ccs_init),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let call = make_method(
+                &mut pool,
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                "call",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                2,
+                1,
+                vec![
+                    Instruction::Aload_0,
+                    Instruction::Invokedynamic(indy_idx),
+                    Instruction::Areturn,
+                ],
+            )?;
+            let cf = ClassFile {
+                version: JAVA_7,
+                constant_pool: pool,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                this_class: this_cls,
+                super_class: super_cls,
+                fields: vec![Field {
+                    access_flags: FieldAccessFlags::PUBLIC | FieldAccessFlags::STATIC,
+                    name_index: target_name,
+                    descriptor_index: mh_desc,
+                    field_type: FieldType::Object(
+                        JavaStr::cow_from_str("java/lang/invoke/MethodHandle").into_owned(),
+                    ),
+                    attributes: Vec::new(),
+                }],
+                methods: vec![bsm, call],
+                attributes: vec![Attribute::BootstrapMethods {
+                    name_index: bsm_attr_name,
+                    methods: vec![BootstrapMethod {
+                        bootstrap_method_ref: bsm_h,
+                        arguments: Vec::new(),
+                    }],
+                }],
+                ..Default::default()
+            };
+            let mut bytes = Vec::new();
+            cf.to_bytes(&mut bytes)?;
+            let len = i32::try_from(bytes.len())
+                .map_err(|e| crate::Error::InternalError(e.to_string()))?;
+            let signed: Vec<i8> = bytes.into_iter().map(u8::cast_signed).collect();
+            let byte_arr = Value::new_object(gc, Reference::from(signed));
+            let mirror = thread
+                .try_invoke(
+                    "java/lang/ClassLoader",
+                    "defineClass(Ljava/lang/String;[BII)Ljava/lang/Class;",
+                    &[
+                        custom_loader.clone(),
+                        "UnloadableSlowOnlyCaller".to_object(&thread).await?,
+                        byte_arr,
+                        Value::Int(0),
+                        Value::Int(len),
+                    ],
+                )
+                .await?;
+            ClassRegistry::for_vm(&*vm)?.class(&mirror).ok_or_else(|| {
+                crate::Error::InternalError("missing unloadable caller".to_owned())
+            })?
+        };
+        assert!(unloadable_caller.is_unloadable());
+
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let mt_ss = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[str_mirror.clone(), str_mirror.clone()],
+            )
+            .await?;
+        let mh_concat = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    str_mirror,
+                    "concat".to_object(&thread).await?,
+                    mt_ss,
+                ],
+            )
+            .await?;
+        let prefix_args = Value::new_object(
+            gc,
+            Reference::try_from((obj_arr_cls, vec!["pre:".to_object(&thread).await?]))?,
+        );
+        let mh_bound_str = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "insertArguments(Ljava/lang/invoke/MethodHandle;I[Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
+                &[mh_concat, Value::Int(0), prefix_args],
+            )
+            .await?;
+        unloadable_caller.set_static_value("TARGET", mh_bound_str)?;
+
+        let unl_call =
+            unloadable_caller.try_get_method("call", "(Ljava/lang/String;)Ljava/lang/String;")?;
+        if let Some(compiler) = vm.compiler() {
+            let unl_fn = compiler
+                .compile_fast_eager(&vm, &thread, &unloadable_caller, &unl_call)
+                .await
+                .expect("compiled unloadable call");
+            let arg = "ok".to_object(&thread).await?;
+            // First call lowers the BMH thunk, detects `const_objects` on an unloadable caller,
+            // and marks `IndyIc::SLOW_ONLY`.
+            let first = thread
+                .execute(&unloadable_caller, &unl_call, std::slice::from_ref(&arg))
+                .await?
+                .expect("string")
+                .as_string()?;
+            assert_eq!(first, "pre:ok");
+            let unl_ic = unl_fn.ic_table().indys.first().expect("unloadable IndyIc");
+            assert_eq!(unl_ic.state_value(), IndyIc::SLOW_ONLY);
+
+            let retired_before = compiler.retired_fast_functions_len();
+            for _ in 0..50 {
+                let res = thread
+                    .execute(&unloadable_caller, &unl_call, std::slice::from_ref(&arg))
+                    .await?
+                    .expect("string")
+                    .as_string()?;
+                assert_eq!(res, "pre:ok");
+            }
+            assert_eq!(unl_ic.state_value(), IndyIc::SLOW_ONLY);
+            assert_eq!(compiler.retired_fast_functions_len(), retired_before);
+        }
+        let _ = custom_loader;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises all bsm_member_descriptor_sync and try_invoke_direct_static_bsm branches"
+    )]
+    #[tokio::test]
+    async fn bsm_member_descriptor_sync_and_direct_static_bsm_paths() -> Result<()> {
+        use ristretto_classfile::{
+            ClassAccessFlags, ClassFile, ConstantPool, Field, FieldAccessFlags, FieldType, JAVA_8,
+            JavaStr,
+        };
+        use ristretto_classloader::{Class, Object, Reference};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let object_cls = thread.class("java/lang/Object").await?;
+
+        // Synthetic MemberName holder with `type` + `descriptor` to test all branches of
+        // `bsm_member_descriptor_sync`.
+        let holder_cls = {
+            let mut pool = ConstantPool::default();
+            let this_cls = pool.add_class("BsmDescHolder")?;
+            let obj_cls_ref = pool.add_class("java/lang/Object")?;
+            let f_type = pool.add_utf8("type")?;
+            let d_obj = pool.add_utf8("Ljava/lang/Object;")?;
+            let f_desc = pool.add_utf8("descriptor")?;
+            let d_str = pool.add_utf8("Ljava/lang/String;")?;
+            let cls = Class::from(
+                None,
+                ClassFile {
+                    version: JAVA_8,
+                    constant_pool: pool,
+                    access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                    this_class: this_cls,
+                    super_class: obj_cls_ref,
+                    fields: vec![
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: f_type,
+                            descriptor_index: d_obj,
+                            field_type: FieldType::Object(
+                                JavaStr::cow_from_str("java/lang/Object").into_owned(),
+                            ),
+                            attributes: Vec::new(),
+                        },
+                        Field {
+                            access_flags: FieldAccessFlags::PUBLIC,
+                            name_index: f_desc,
+                            descriptor_index: d_str,
+                            field_type: FieldType::Object(
+                                JavaStr::cow_from_str("java/lang/String").into_owned(),
+                            ),
+                            attributes: Vec::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )?;
+            cls.set_parent(Some(object_cls))?;
+            cls.finalize_field_layout()?;
+            cls
+        };
+        let make_holder = |t: Value, d: Value| -> Result<Value> {
+            let mut o = Object::new(holder_cls.clone())?;
+            o.set_value("type", t)?;
+            o.set_value("descriptor", d)?;
+            Ok(Value::new_object(gc, Reference::Object(o)))
+        };
+
+        let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+        let str_mirror = thread
+            .class("java/lang/String")
+            .await?
+            .to_object(&thread)
+            .await?;
+        let obj_mirror = thread
+            .class("java/lang/Object")
+            .await?
+            .to_object(&thread)
+            .await?;
+
+        // 1. String type
+        let s_desc = "(I)Ljava/lang/String;".to_object(&thread).await?;
+        let h_str = make_holder(s_desc.clone(), Value::Object(None))?;
+        assert_eq!(
+            bsm_member_descriptor_sync(&*h_str.as_object_ref()?).as_deref(),
+            Some("(I)Ljava/lang/String;")
+        );
+
+        // 2. MethodType with uncached methodDescriptor (rebuilds from ptypes + rtype)
+        let mt = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                &[str_mirror.clone(), obj_mirror.clone()],
+            )
+            .await?;
+        mt.as_object_mut()?
+            .set_value("methodDescriptor", Value::Object(None))?;
+        let h_mt = make_holder(mt.clone(), Value::Object(None))?;
+        assert_eq!(
+            bsm_member_descriptor_sync(&*h_mt.as_object_ref()?).as_deref(),
+            Some("(Ljava/lang/Object;)Ljava/lang/String;")
+        );
+
+        // 3. Null type falls back to `descriptor` field; both null -> None.
+        let h_fallback = make_holder(Value::Object(None), s_desc)?;
+        assert_eq!(
+            bsm_member_descriptor_sync(&*h_fallback.as_object_ref()?).as_deref(),
+            Some("(I)Ljava/lang/String;")
+        );
+        let h_none = make_holder(Value::Object(None), Value::Object(None))?;
+        assert_eq!(bsm_member_descriptor_sync(&*h_none.as_object_ref()?), None);
+
+        // 4. try_invoke_direct_static_bsm: non-DirectMethodHandle, non-static, and valid static call.
+        assert!(
+            try_invoke_direct_static_bsm(&thread, &Value::Object(None), &[])
+                .await?
+                .is_none()
+        );
+        let id_mh = thread
+            .try_invoke(
+                "java/lang/invoke/MethodHandles",
+                "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+                std::slice::from_ref(&obj_mirror),
+            )
+            .await?;
+        assert!(
+            try_invoke_direct_static_bsm(&thread, &id_mh, &[])
+                .await?
+                .is_none()
+        );
+
+        let lookup_cls = thread
+            .class("java/lang/invoke/MethodHandles$Lookup")
+            .await?;
+        let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+        let mt_virt = thread
+            .try_invoke(
+                "java/lang/invoke/MethodType",
+                "methodType(Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+                std::slice::from_ref(&int_mirror),
+            )
+            .await?;
+        let virt_mh = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findVirtual(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup.clone(),
+                    str_mirror.clone(),
+                    "length".to_object(&thread).await?,
+                    mt_virt,
+                ],
+            )
+            .await?;
+        assert!(
+            try_invoke_direct_static_bsm(&thread, &virt_mh, &[])
+                .await?
+                .is_none()
+        );
+
+        // Direct static BSM: String.valueOf(Object) -> String
+        let static_mh = thread
+            .try_invoke(
+                lookup_cls.name(),
+                "findStatic(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;",
+                &[
+                    impl_lookup,
+                    str_mirror,
+                    "valueOf".to_object(&thread).await?,
+                    mt,
+                ],
+            )
+            .await?;
+        let arg_s = "hello".to_object(&thread).await?;
+        let direct_res = try_invoke_direct_static_bsm(&thread, &static_mh, &[arg_s]).await?;
+        assert_eq!(direct_res.expect("result").as_string()?, "hello");
+        // Wrong arg count returns None cleanly (defers to invokeWithArguments).
+        assert!(
+            try_invoke_direct_static_bsm(&thread, &static_mh, &[])
+                .await?
+                .is_none()
+        );
+
         Ok(())
     }
 }

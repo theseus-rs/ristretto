@@ -160,6 +160,64 @@ impl<'a> BorrowedObject<'a> {
         (!mirror_hdr.is_null()).then_some(BorrowedReturn::PinnedHeader(mirror_hdr))
     }
 
+    /// Lock-free read of `java.lang.ref.Reference.referent` with the SATB read barrier.
+    #[inline]
+    #[must_use]
+    pub fn try_read_referent_fast(self) -> Option<BorrowedReturn> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let slot = class
+            .java_reference_field_slot(crate::JavaReferenceField::Referent)
+            .ok()?;
+        let layout = class.instance_layout().ok()?;
+        let byte_offset = *layout.slot_offsets.get(slot)?;
+        // SAFETY: `byte_offset` is `Reference.referent` inside this live rooted object.
+        let raw = unsafe {
+            super::flat_read_field_raw(
+                self.collector,
+                self.header,
+                byte_offset,
+                FlatFieldKind::Reference,
+                false,
+                true,
+            )
+        };
+        match raw {
+            super::RawFieldValue::Object(href) if href.is_null() => Some(BorrowedReturn::Null),
+            super::RawFieldValue::Object(href) => Some(BorrowedReturn::Object(
+                GcObject::from_live_header_rooted(self.collector, href.0),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Lock-free `java.lang.ref.Reference.refersTo0(Object)` check without resurrecting the referent.
+    #[inline]
+    #[must_use]
+    pub fn try_referent_refers_to_fast(self, target: Option<Self>) -> Option<bool> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return None;
+        }
+        // SAFETY: `self.header` is live for `'a`.
+        let class = unsafe { flat_header_class_ref(self.collector, self.header) }?;
+        let slot = class
+            .java_reference_field_slot(crate::JavaReferenceField::Referent)
+            .ok()?;
+        let layout = class.instance_layout().ok()?;
+        let byte_offset = *layout.slot_offsets.get(slot)?;
+        let candidate = target.map_or(std::ptr::null_mut(), |t| t.header);
+        // SAFETY: `byte_offset` is `Reference.referent` inside this live rooted object.
+        Some(unsafe {
+            self.collector
+                .refers_to_barrier(self.header, byte_offset as usize, candidate)
+        })
+    }
+
     /// Returns whether this borrowed object's linked class declares a non-empty finalizer, or
     /// `None` if the class layout is not yet linked. Arrays never have finalizers.
     #[inline]

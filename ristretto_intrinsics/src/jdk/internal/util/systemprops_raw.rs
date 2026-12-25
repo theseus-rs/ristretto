@@ -140,6 +140,12 @@ pub async fn vm_properties<T: Thread + 'static>(
     system_properties.insert("java.vm.vendor".to_string(), "ristretto".to_string());
     system_properties.insert("java.vm.version".to_string(), vm_version.to_string());
     system_properties.insert("java.vm.name".to_string(), vm_name);
+    let vm_info = if vm.is_jit_enabled() {
+        "mixed mode"
+    } else {
+        "interpreted mode"
+    };
+    system_properties.insert("java.vm.info".to_string(), vm_info.to_string());
     if vm.is_jit_enabled() {
         system_properties
             .entry("sun.management.compiler".to_string())

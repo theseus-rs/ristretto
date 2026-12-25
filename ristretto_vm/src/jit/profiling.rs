@@ -94,11 +94,19 @@ pub(super) fn collect_inlined_class_ptrs(
     inliner: &VmInlineProvider<'_>,
 ) -> Vec<usize> {
     let mut ptrs: Vec<usize> = Vec::new();
+    let mut push_cls = |cls: &Arc<Class>| {
+        let cls_ptr = Arc::as_ptr(cls) as usize;
+        if !ptrs.contains(&cls_ptr) {
+            ptrs.push(cls_ptr);
+        }
+    };
     let mut push_owner = |owner_ptr: usize| {
         if let Some(owner) = inliner.by_ptr.get(&owner_ptr) {
-            let cls_ptr = Arc::as_ptr(&owner.class) as usize;
-            if !ptrs.contains(&cls_ptr) {
-                ptrs.push(cls_ptr);
+            push_cls(&owner.class);
+            if let Some(thunk) = &owner.mh_thunk {
+                for cls in &thunk.referenced_classes {
+                    push_cls(cls);
+                }
             }
         }
     };
@@ -120,6 +128,7 @@ pub(super) fn collect_inlined_class_ptrs(
 pub(super) fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
     cache: &DashMap<K, FastCacheEntry>,
     retired: &mut Vec<RetiredFastEntry>,
+    evicted_addrs: &mut Vec<usize>,
     unloaded_class_ptrs: &ahash::AHashSet<usize>,
     unloaded_type_ids: &ahash::AHashSet<u32>,
     method_key_of: impl Fn(&K) -> usize,
@@ -135,6 +144,7 @@ pub(super) fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
                 .any(|p| unloaded_class_ptrs.contains(p));
         if belongs_to_unloaded {
             if let Some(func) = &val.function {
+                evicted_addrs.push(func.entry_point_addr());
                 func.ic_table()
                     .reset_for_unloaded_types(|tid| unloaded_type_ids.contains(&tid));
             }

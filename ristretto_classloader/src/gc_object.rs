@@ -696,28 +696,38 @@ impl GcObject {
         unsafe { Self::try_deflate_header_sync(self.header) }
     }
 
-    /// Attempts to ensure this object's monitor header state is inflated (`INFLATED_LOCK_BIT`).
+    /// Attempts to ensure this object's monitor header state is inflated (`INFLATED_LOCK_BIT`),
+    /// returning `(inflated, bias_revoked)`.
     ///
-    /// - If already inflated (`10`), returns `true`.
-    /// - If unlocked (`00`), atomically transitions `00 -> 10` and returns `true`.
-    /// - If thin-locked by another thread (`01`), marks contended (`01 -> 11`) and returns `false`.
-    /// - If already thin-locked + contended (`11`), returns `false`.
+    /// - If already inflated (`10`), returns `(true, false)`.
+    /// - If unlocked (`00`), atomically transitions `00 -> 10` and returns `(true, false)`.
+    /// - If biased to another thread, revokes the bias via a fence handshake and retries inflation,
+    ///   reporting `bias_revoked = true` so callers can prevent deflation/re-biasing ping-pong.
+    /// - If thin-locked by another thread (`01`), marks contended (`01 -> 11`) and returns `(false, false)`.
+    /// - If already thin-locked + contended (`11`), returns `(false, false)`.
     #[inline]
     #[must_use]
-    pub fn try_inflate_monitor_sync(&self) -> bool {
+    pub fn try_inflate_monitor_sync_with_revocation(&self) -> (bool, bool) {
         // SAFETY: `self` keeps `self.header` rooted and live.
         if unsafe { Self::try_inflate_header_sync(self.header) } {
-            return true;
+            return (true, false);
         }
         #[cfg(not(target_family = "wasm"))]
         if self.is_monitor_biased() {
             // SAFETY: `self` keeps `self.header` rooted and live.
             unsafe {
-                self.collector.revoke_biased_lock(self.header);
-                return Self::try_inflate_header_sync(self.header);
+                let revoked = self.collector.revoke_biased_lock(self.header);
+                return (Self::try_inflate_header_sync(self.header), revoked);
             }
         }
-        false
+        (false, false)
+    }
+
+    /// Attempts to ensure this object's monitor header state is inflated (`INFLATED_LOCK_BIT`).
+    #[inline]
+    #[must_use]
+    pub fn try_inflate_monitor_sync(&self) -> bool {
+        self.try_inflate_monitor_sync_with_revocation().0
     }
 
     /// Returns `true` if this object's monitor header is currently biased to a thread
@@ -750,11 +760,19 @@ impl GcObject {
 
     /// Ensures this object's monitor header state is inflated (`INFLATED_LOCK_BIT`), cooperatively
     /// waiting if another thread currently owns a Fast-JIT thin or biased lock on this object.
-    pub async fn inflate_monitor_async(&self) {
+    ///
+    /// Returns `true` if biased-lock revocation occurred while inflating this monitor.
+    pub async fn inflate_monitor_async_with_revocation(&self) -> bool {
+        let mut any_revoked = false;
         #[cfg(not(target_family = "wasm"))]
         {
             let mut spin = 0u32;
-            while !self.try_inflate_monitor_sync() {
+            loop {
+                let (inflated, revoked) = self.try_inflate_monitor_sync_with_revocation();
+                any_revoked |= revoked;
+                if inflated {
+                    return any_revoked;
+                }
                 if spin < 8 {
                     spin += 1;
                     tokio::task::yield_now().await;
@@ -765,10 +783,21 @@ impl GcObject {
         }
         #[cfg(target_family = "wasm")]
         {
-            while !self.try_inflate_monitor_sync() {
+            loop {
+                let (inflated, revoked) = self.try_inflate_monitor_sync_with_revocation();
+                any_revoked |= revoked;
+                if inflated {
+                    return any_revoked;
+                }
                 tokio::task::yield_now().await;
             }
         }
+    }
+
+    /// Ensures this object's monitor header state is inflated (`INFLATED_LOCK_BIT`), cooperatively
+    /// waiting if another thread currently owns a Fast-JIT thin or biased lock on this object.
+    pub async fn inflate_monitor_async(&self) {
+        let _ = self.inflate_monitor_async_with_revocation().await;
     }
 
     /// Atomically publishes the inflated monitor state (`10`) in this object's `mark_word` after

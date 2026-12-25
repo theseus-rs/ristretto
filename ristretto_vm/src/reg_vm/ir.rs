@@ -666,6 +666,52 @@ pub(crate) struct RegLookupSwitch {
     pub(crate) pairs: Box<[(i32, u32)]>,
 }
 
+/// Expected JVM return value category at a [`RegCallSite`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegReturnKind {
+    Void,
+    Int,
+    Long,
+    Float,
+    Double,
+    Object,
+}
+
+impl RegReturnKind {
+    #[inline]
+    pub(crate) const fn from_opt_field_type(ft: Option<&ristretto_classfile::FieldType>) -> Self {
+        match ft {
+            None => Self::Void,
+            Some(ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Long)) => {
+                Self::Long
+            }
+            Some(ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Float)) => {
+                Self::Float
+            }
+            Some(ristretto_classfile::FieldType::Base(ristretto_classfile::BaseType::Double)) => {
+                Self::Double
+            }
+            Some(ristretto_classfile::FieldType::Base(_)) => Self::Int,
+            Some(
+                ristretto_classfile::FieldType::Object(_)
+                | ristretto_classfile::FieldType::Array(_),
+            ) => Self::Object,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn matches_frame_value(self, fv: crate::local_variables::FrameValue) -> bool {
+        matches!(
+            (self, fv),
+            (Self::Int, crate::local_variables::FrameValue::Int(_))
+                | (Self::Long, crate::local_variables::FrameValue::Long(_))
+                | (Self::Float, crate::local_variables::FrameValue::Float(_))
+                | (Self::Double, crate::local_variables::FrameValue::Double(_))
+                | (Self::Object, crate::local_variables::FrameValue::Object(_))
+        )
+    }
+}
+
 /// Per-call-site register metadata stored out-of-line from [`RegOp::Invoke`].
 #[derive(Debug)]
 pub(crate) struct RegCallSite {
@@ -681,6 +727,8 @@ pub(crate) struct RegCallSite {
     pub(crate) profile_idx: u16,
     /// True if this call site expects a return value pushed/stored.
     pub(crate) has_return: bool,
+    /// Expected return category for polymorphic call-site validation.
+    pub(crate) return_kind: RegReturnKind,
 }
 
 /// Source value for a live JVM operand-stack slot when materializing a Register-VM frame back to

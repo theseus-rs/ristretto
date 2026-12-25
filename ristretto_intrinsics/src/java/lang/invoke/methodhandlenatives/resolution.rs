@@ -4,14 +4,14 @@ use super::access::{
 use super::member::member_field_type;
 use super::{LookupModeFlags, MemberNameFlags};
 use crate::bounds;
-use crate::java::lang::class::{get_class, get_class_name, get_class_no_init};
+use crate::java::lang::class::{get_class_name, get_class_no_init};
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{
     FieldAccessFlags, FieldType, JAVA_8, JAVA_11, JAVA_17, JavaStr, MethodAccessFlags,
     ReferenceKind,
 };
 use ristretto_classloader::{
-    Class, Method, MethodResolutionError, POLYMORPHIC_METHODS, ResolvedMethod, Value,
+    Class, Method, MethodResolutionError, Object, POLYMORPHIC_METHODS, ResolvedMethod, Value,
 };
 use ristretto_macros::{async_method, intrinsic_method};
 use ristretto_types::Error::InternalError;
@@ -20,6 +20,16 @@ use ristretto_types::JavaError::{
 };
 use ristretto_types::{Error, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
+
+/// Allocates a boxed `java/lang/Long` directly in Rust without executing a Java `Long.<init>` frame.
+async fn box_long_fast<T: Thread + 'static>(thread: &T, value: i64) -> Result<Value> {
+    let vm = thread.vm()?;
+    let gc = vm.garbage_collector();
+    let long_class = thread.class("java/lang/Long").await?;
+    let mut obj = Object::new_in_async(gc, long_class).await?;
+    obj.set_value("value", Value::Long(value))?;
+    Ok(Value::try_from_object_async(gc, obj).await?)
+}
 
 /// Resolves synthetic methods for `...$Holder` classes.
 #[expect(clippy::needless_pass_by_value)]
@@ -409,7 +419,7 @@ async fn resolve_method<T: Thread + 'static>(
         member_self.value("type")?
     };
 
-    let (parameter_descriptors, return_descriptor, type_mirrors) = {
+    let (parameter_descriptors, return_descriptor, type_mirrors, prebuilt_descriptor) = {
         let class_name = {
             let method_type_ref = method_type.as_object_ref()?;
             method_type_ref.class().name().to_string()
@@ -417,23 +427,32 @@ async fn resolve_method<T: Thread + 'static>(
 
         if class_name == "java/lang/invoke/MethodType" {
             let method_type_ref = method_type.as_object_ref()?;
-            let parameter_types = method_type_ref.value("ptypes")?;
-            let parameters: Vec<Value> = parameter_types.try_into()?;
-            let mut parameter_descriptors = Vec::with_capacity(parameters.len());
-            let mut mirrors = Vec::with_capacity(parameters.len() + 1);
-            for parameter in parameters {
-                let class_object = parameter.as_object_ref()?;
-                let class_name = get_class_name(&class_object)?;
-                let descriptor = Class::convert_to_descriptor(&class_name);
-                drop(class_object);
-                parameter_descriptors.push(descriptor);
-                mirrors.push(parameter);
+            if lookup_mode_flags.contains(LookupModeFlags::TRUSTED)
+                && class.name() != "java/lang/Object"
+                && let Ok(cached_desc) = method_type_ref.value("methodDescriptor")
+                && !cached_desc.is_null()
+                && let Ok(desc_str) = cached_desc.as_string()
+            {
+                (Vec::new(), String::new(), Vec::new(), Some(desc_str))
+            } else {
+                let parameter_types = method_type_ref.value("ptypes")?;
+                let parameters: Vec<Value> = parameter_types.try_into()?;
+                let mut parameter_descriptors = Vec::with_capacity(parameters.len());
+                let mut mirrors = Vec::with_capacity(parameters.len() + 1);
+                for parameter in parameters {
+                    let class_object = parameter.as_object_ref()?;
+                    let class_name = get_class_name(&class_object)?;
+                    let descriptor = Class::convert_to_descriptor(&class_name);
+                    drop(class_object);
+                    parameter_descriptors.push(descriptor);
+                    mirrors.push(parameter);
+                }
+                let return_type = method_type_ref.value("rtype")?;
+                let return_class_name = get_class_name(&*return_type.as_object_ref()?)?;
+                let return_descriptor = Class::convert_to_descriptor(&return_class_name);
+                mirrors.push(return_type);
+                (parameter_descriptors, return_descriptor, mirrors, None)
             }
-            let return_type = method_type_ref.value("rtype")?;
-            let return_class_name = get_class_name(&*return_type.as_object_ref()?)?;
-            let return_descriptor = Class::convert_to_descriptor(&return_class_name);
-            mirrors.push(return_type);
-            (parameter_descriptors, return_descriptor, mirrors)
         } else if class_name.starts_with('[') {
             let method_type_ref = method_type.as_reference()?;
             let (_class, elements) = method_type_ref.as_class_vec_ref()?;
@@ -457,36 +476,48 @@ async fn resolve_method<T: Thread + 'static>(
                 mirrors.push(parameter.clone());
             }
             mirrors.push(return_type.clone());
-            (parameter_descriptors, return_descriptor, mirrors)
+            (parameter_descriptors, return_descriptor, mirrors, None)
         } else if class_name == "java/lang/String" {
             let descriptor = method_type.as_string()?;
-            let descriptor_js = JavaStr::cow_from_str(&descriptor);
-            let (params, ret) = FieldType::parse_method_descriptor(&descriptor_js)?;
-            let parameter_descriptors: Vec<String> =
-                params.iter().map(FieldType::descriptor).collect();
-            let return_descriptor = ret.map_or_else(|| "V".to_string(), |r| r.descriptor());
-            (parameter_descriptors, return_descriptor, Vec::new())
+            if class.name() == "java/lang/Object" {
+                let descriptor_js = JavaStr::cow_from_str(&descriptor);
+                let (params, ret) = FieldType::parse_method_descriptor(&descriptor_js)?;
+                let parameter_descriptors: Vec<String> =
+                    params.iter().map(FieldType::descriptor).collect();
+                let return_descriptor = ret.map_or_else(|| "V".to_string(), |r| r.descriptor());
+                (
+                    parameter_descriptors,
+                    return_descriptor,
+                    Vec::new(),
+                    Some(descriptor),
+                )
+            } else {
+                (Vec::new(), String::new(), Vec::new(), Some(descriptor))
+            }
         } else {
             return Err(InternalError(["Unsupported type: ", &class_name].concat()));
         }
     };
 
     let method_name = name.as_string()?;
-    let mut method_descriptor = String::with_capacity(
-        parameter_descriptors.iter().map(String::len).sum::<usize>() + return_descriptor.len() + 2,
-    );
-    method_descriptor.push('(');
-    for descriptor in &parameter_descriptors {
-        method_descriptor.push_str(descriptor);
-    }
-    method_descriptor.push(')');
-    method_descriptor.push_str(&return_descriptor);
+    let method_descriptor = if let Some(desc) = prebuilt_descriptor {
+        desc
+    } else {
+        let mut method_descriptor = String::with_capacity(
+            parameter_descriptors.iter().map(String::len).sum::<usize>()
+                + return_descriptor.len()
+                + 2,
+        );
+        method_descriptor.push('(');
+        for descriptor in &parameter_descriptors {
+            method_descriptor.push_str(descriptor);
+        }
+        method_descriptor.push(')');
+        method_descriptor.push_str(&return_descriptor);
+        method_descriptor
+    };
     let (resolved_class, method, is_lambda_method) = match class.name() {
-        "java/lang/invoke/DelegatingMethodHandle$Holder"
-        | "java/lang/invoke/DirectMethodHandle$Holder"
-        | "java/lang/invoke/Invokers$Holder"
-        | "java/lang/invoke/MethodHandle"
-        | "java/lang/invoke/VarHandle" => {
+        "java/lang/invoke/MethodHandle" | "java/lang/invoke/VarHandle" => {
             let holder = class.clone();
             let method = resolve_holder_methods(holder, &method_name, &method_descriptor);
             let method = match method {
@@ -658,20 +689,22 @@ async fn resolve_method<T: Thread + 'static>(
             ),
             Err(MethodResolutionError::IncompatibleClassChange(_))
         );
-    let declaring_class = if deferred_conflict {
-        class.to_object(thread).await?
+    let declaring_class = if deferred_conflict || Arc::ptr_eq(&resolved_class, class) {
+        None
     } else {
-        resolved_class.to_object(thread).await?
+        Some(resolved_class.to_object(thread).await?)
     };
     {
         // vmindex is used by OpenJDK MethodHandle implementation.
         // For methods, it's typically a vtable index or similar.
         // Since we intercept execution, we can use 0 or a placeholder.
         // Must be a boxed Long object to match the field type Ljava/lang/Object;
-        let vmindex = 0i64.to_object(thread).await?;
+        let vmindex = box_long_fast(thread, 0).await?;
         let mut member_self = member_self.as_object_mut()?;
         member_self.set_value("flags", Value::from(flags))?;
-        member_self.set_value("clazz", declaring_class)?;
+        if let Some(declaring_class) = declaring_class {
+            member_self.set_value("clazz", declaring_class)?;
+        }
         member_self.set_value("vmindex", vmindex)?;
     }
     Ok(Some(member_self))
@@ -763,10 +796,16 @@ async fn resolve_field<T: Thread + 'static>(
         | i32::from(field_access_flags.bits());
     {
         let field_offset = declaring.field_storage_slot(&field)?;
-        let vmindex = (i64::try_from(field_offset)?).to_object(thread).await?;
-        let mirror = declaring.to_object(thread).await?;
+        let vmindex = box_long_fast(thread, i64::try_from(field_offset)?).await?;
+        let mirror = if Arc::ptr_eq(&declaring, class) {
+            None
+        } else {
+            Some(declaring.to_object(thread).await?)
+        };
         let mut member_self = member_self.as_object_mut()?;
-        member_self.set_value("clazz", mirror)?;
+        if let Some(mirror) = mirror {
+            member_self.set_value("clazz", mirror)?;
+        }
         member_self.set_value("flags", Value::from(flags))?;
         member_self.set_value("vmindex", vmindex)?;
     }
@@ -795,7 +834,7 @@ pub async fn resolve_0<T: Thread + 'static>(
     let caller = if caller.is_null() {
         None
     } else {
-        Some(get_class(&thread, &caller).await?)
+        Some(get_class_no_init(&*thread, &caller).await?)
     };
     let member_self = parameters.pop()?;
     // Java 8 represents a trusted lookup by passing a null caller.
@@ -820,7 +859,7 @@ pub async fn resolve_1<T: Thread + 'static>(
     let caller = if caller.is_null() {
         None
     } else {
-        let caller = get_class(&thread, &caller).await?;
+        let caller = get_class_no_init(&*thread, &caller).await?;
         Some(caller)
     };
     let member_self = parameters.pop()?;
@@ -856,7 +895,7 @@ pub async fn resolve_2<T: Thread + 'static>(
     let caller = if caller.is_null() {
         None
     } else {
-        let caller = get_class(&thread, &caller).await?;
+        let caller = get_class_no_init(&*thread, &caller).await?;
         Some(caller)
     };
     let member_self = parameters.pop()?;

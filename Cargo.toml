@@ -86,6 +86,7 @@ version = "0.37.0"
 [workspace.dependencies]
 ahash = "0.8.17"
 anstyle = "1.0.15"
+apple-native-keyring-store = { version = "1.0.3", default-features = false }
 arboard = "3.7.0"
 async-recursion = "1.2.0"
 bitflags = "2.13.2"
@@ -96,15 +97,15 @@ clap = "4.6.10"
 core-foundation-sys = "0.8.7"
 coreaudio-sys = { version = "0.2.18", features = ["audio_unit"] }
 cpal = "0.18.2"
-cranelift = "0.138.1"
-cranelift-codegen = "0.138.1"
+cranelift = "0.139.1"
+cranelift-codegen = "0.139.1"
 criterion = { version = "0.8.2", default-features = false }
 dashmap = "6.2.1"
 dirs = "7.0.0"
 elliptic-curve = { version = "0.14.3", default-features = false, features = ["arithmetic", "ecdh", "sec1"] }
 filetime = "0.2.30"
 flate2 = "1.1.11"
-fancy-regex = "0.21.0"
+fancy-regex = "0.22.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 getrandom = { version = "0.4.4", features = ["wasm_js"] }
 glob = "0.3.4"
@@ -115,6 +116,7 @@ indoc = "2.0.9"
 indexmap = "2.15.0"
 jiff = "1.1.1"
 jni = "0.22.5"
+keyring-core = { version = "1.1.0", default-features = false }
 libc = "0.2.191"
 libjpeg-turbo-rs = "0.10.2"
 libloading = "0.9.1"
@@ -125,7 +127,7 @@ memchr = "2.8.4"
 memmap2 = "0.9.12"
 md-5 = "0.11.0"
 midir = "0.11.2"
-mimalloc = { version = "0.1.52", default-features = false }
+mimalloc = { version = "3.7.3", default-features = false }
 nix = "0.32.0"
 open = "5.4.5"
 os_info = "3.15.0"
@@ -139,7 +141,7 @@ pollster = "1.0.3"
 portable-atomic = "1.15.0"
 postgresql_embedded = { version = "0.22.0", default-features = false }
 proc-macro2 = "1.0.107"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 quote = "1.0.47"
 rayon = "1.12.0"
 regex = "1.13.2"
@@ -162,8 +164,9 @@ tar = "0.4.47"
 target-lexicon = "0.13.6"
 tempfile = "3.27.0"
 test-log = "0.2.21"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 thread-priority = "3.1.1"
+# Keep tokio on 1.54.x until 1.55+ stops calling Condvar::wait_timeout (__wasilibc_futex_wait) on non-atomics wasm32-wasip3.
 tokio = { version = "1.54.2", default-features = false, features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1.45"
 tracing-subscriber = "0.3.24"
@@ -172,19 +175,21 @@ url = "2.5.9"
 # Keep walkdir on 2.5.x until 3.x stops calling `Path::canonicalize()` unconditionally on wasm32-wasip3.
 walkdir = "2.5.1"
 wasm-bindgen-futures = "0.4.80"
-wasm-encoder = "0.263.0"
-wasmparser = "0.263.0"
-wasmtime = { version = "51.0.2", default-features = false, features = ["cranelift", "gc", "gc-drc", "runtime", "std", "component-model"] }
-wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p3"] }
-wasmtime-wasi-http = { version = "51.0.2", default-features = false, features = ["p3"] }
+wasm-encoder = "0.264.0"
+wasmparser = "0.264.0"
+wasmtime = { version = "52.0.1", default-features = false, features = ["cranelift", "gc", "gc-drc", "runtime", "std", "component-model"] }
+wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p3"] }
+wasmtime-wasi-http = { version = "52.0.1", default-features = false, features = ["p3"] }
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12", "gles"] }
 whoami = "2.1.3"
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_Security"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
-wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc"] }
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros", "realloc"] }
 wstd = "0.7.0"
+zbus-secret-service-keyring-store = { version = "2.0.0", default-features = false }
 zerocopy = "0.8.66"
-zip = { version = "9.10.0", default-features = false }
+zip = { version = "9.10.1", default-features = false }
 
 [workspace.lints.rust]
 deprecated_safe = { level = "deny", priority = -1 }

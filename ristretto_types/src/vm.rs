@@ -184,6 +184,9 @@ pub trait VM: Send + Sync {
     /// Get the thread handles manager.
     fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Self::ThreadType>>;
 
+    /// Releases per-thread VM resources (such as retained JNI environments) when a Java thread exits.
+    fn release_thread_resources(&self, _thread_id: u64) {}
+
     /// Get the monitor registry.
     fn monitor_registry(&self) -> &MonitorRegistry;
 
@@ -368,6 +371,10 @@ impl<V: VM> VM for Arc<V> {
 
     fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Self::ThreadType>> {
         (**self).thread_handles()
+    }
+
+    fn release_thread_resources(&self, thread_id: u64) {
+        (**self).release_thread_resources(thread_id);
     }
 
     fn file_handles(&self) -> &FileHandleManager {

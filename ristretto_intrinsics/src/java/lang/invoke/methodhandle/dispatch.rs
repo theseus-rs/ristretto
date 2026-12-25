@@ -3,11 +3,11 @@ use super::lambda_form::get_object_class_name;
 use crate::bounds;
 use crate::java::lang::class::get_class_name;
 use crate::java::lang::invoke::methodhandlenatives::{MemberNameFlags, member_field_offset};
-use ristretto_classfile::{CONSTRUCTOR_NAME, JavaStr, ReferenceKind};
+use ristretto_classfile::{CONSTRUCTOR_NAME, JAVA_8, JavaStr, ReferenceKind};
 use ristretto_classloader::{Class, Object, ResolvedMethod, Value};
 use ristretto_macros::async_method;
-use ristretto_types::Error::InternalError;
-use ristretto_types::JavaError::NullPointerException;
+use ristretto_types::Error::{ContinuationPreempt, ContinuationYield, Exit, InternalError};
+use ristretto_types::JavaError::{ClassCastException, NullPointerException};
 use ristretto_types::{Result, Thread, VM, method_resolution};
 use std::sync::Arc;
 use tracing::debug;
@@ -106,16 +106,46 @@ fn find_static_lambda_method<T: Thread + 'static>(
     None
 }
 
+/// Fast synchronous extraction of a `MethodType`'s JVM method descriptor string directly from
+/// its cached `methodDescriptor` field or its `ptypes`/`rtype` mirrors (zero Java frames).
+fn method_type_descriptor_sync(method_type: &Value) -> Option<String> {
+    let mt = method_type.as_object_ref().ok()?;
+    if let Ok(cached) = mt.value("methodDescriptor")
+        && !cached.is_null()
+        && let Ok(descriptor) = cached.as_string()
+    {
+        return Some(descriptor);
+    }
+    let rtype = mt.value("rtype").ok()?;
+    if rtype.is_null() {
+        return None;
+    }
+    let return_name = get_class_name(&*rtype.as_object_ref().ok()?).ok()?;
+    let ptypes = mt.value("ptypes").ok()?;
+    let mut descriptor = String::with_capacity(32);
+    descriptor.push('(');
+    if !ptypes.is_null() {
+        let ptypes_ref = ptypes.as_reference().ok()?;
+        let (_, elements) = ptypes_ref.as_class_vec_ref().ok()?;
+        for element in elements {
+            let param_name = get_class_name(&*element.as_object_ref().ok()?).ok()?;
+            descriptor.push_str(&Class::convert_to_descriptor(&param_name));
+        }
+    }
+    descriptor.push(')');
+    descriptor.push_str(&Class::convert_to_descriptor(&return_name));
+    Some(descriptor)
+}
+
 /// `MethodType` is immutable, and the JDK caches its descriptor after the first request.
-/// Reuse that value for every kind of method-handle target, retaining Java's implementation
-/// for an empty cache or a JDK without the cache field. No class-loader or receiver is cached.
+/// Reuse that value for every kind of method-handle target, falling back to reading `ptypes`/`rtype`
+/// directly and finally Java's implementation for unusual layouts.
 pub(super) async fn method_type_descriptor<T: Thread + 'static>(
     thread: &Arc<T>,
     method_type: &Value,
 ) -> Result<String> {
-    let cached = method_type.as_object_ref()?.value("methodDescriptor").ok();
-    if let Some(descriptor) = cached.filter(|value| !value.is_null()) {
-        return Ok(descriptor.as_string()?);
+    if let Some(descriptor) = method_type_descriptor_sync(method_type) {
+        return Ok(descriptor);
     }
     thread
         .invoke(
@@ -127,6 +157,67 @@ pub(super) async fn method_type_descriptor<T: Thread + 'static>(
         .ok_or_else(|| InternalError("Invalid MethodType".to_string()))?
         .as_string()
         .map_err(Into::into)
+}
+
+/// Resolves a `MemberName`'s descriptor string from its `type` (`MethodType`, `String`, or
+/// `OpenJDK`'s lazy `Object[]`/`Class[]` representation) or fallback `descriptor` field.
+pub(super) async fn resolve_member_name_descriptor<T: Thread + 'static>(
+    thread: &Arc<T>,
+    member_type: Option<&Value>,
+    member_descriptor: Option<&Value>,
+) -> Result<String> {
+    if let Some(type_val) = member_type {
+        if let Some(class_name) = get_object_class_name(type_val) {
+            if class_name == "java/lang/invoke/MethodType" {
+                return method_type_descriptor(thread, type_val).await;
+            }
+            if class_name == "java/lang/String" {
+                return Ok(type_val.as_string()?);
+            }
+            if let Some(desc_val) = member_descriptor
+                && let Ok(descriptor) = desc_val.as_string()
+            {
+                return Ok(descriptor);
+            }
+            return Err(InternalError(
+                ["MemberName has unknown type class: ", &class_name].concat(),
+            ));
+        }
+        if let Ok(arr_ref) = type_val.as_reference()
+            && let Ok((_, elements)) = arr_ref.as_class_vec_ref()
+            && let Some(first) = elements.first()
+        {
+            let rname = get_class_name(&*first.as_object_ref()?)?;
+            let mut desc = String::with_capacity(32);
+            desc.push('(');
+            if elements.len() == 2
+                && let Some(second) = elements.get(1)
+                && let Ok(second_ref) = second.as_reference()
+                && let Ok((_, ptypes)) = second_ref.as_class_vec_ref()
+            {
+                for param in ptypes {
+                    let pname = get_class_name(&*param.as_object_ref()?)?;
+                    desc.push_str(&Class::convert_to_descriptor(&pname));
+                }
+            } else {
+                for param in elements.iter().skip(1) {
+                    let pname = get_class_name(&*param.as_object_ref()?)?;
+                    desc.push_str(&Class::convert_to_descriptor(&pname));
+                }
+            }
+            desc.push(')');
+            desc.push_str(&Class::convert_to_descriptor(&rname));
+            return Ok(desc);
+        }
+    }
+    if let Some(desc_val) = member_descriptor
+        && let Ok(descriptor) = desc_val.as_string()
+    {
+        return Ok(descriptor);
+    }
+    Err(InternalError(
+        "MemberName missing type/descriptor".to_string(),
+    ))
 }
 
 /// Helper: Actually invokes the target referenced by a `MethodHandle`.
@@ -146,40 +237,78 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         let flags = member.value("flags")?.as_i32()?;
         (class, member_type, member_name, member_descriptor, flags)
     };
-    let target_class_name = {
+
+    // Fast ClassRegistry lookup avoids allocating/converting the Class mirror's name string
+    // and avoids re-entering `thread.resolve_class` on every MethodHandle call.
+    let cached_target_class = thread.vm().ok().and_then(|vm| {
+        ristretto_types::ClassRegistry::for_vm(&*vm)
+            .ok()?
+            .class(&member_class)
+    });
+    let holder_class = if let Some(cls) = &cached_target_class {
+        is_holder_class(cls.name())
+    } else {
         let target_class_object = member_class.as_object_ref()?;
-        get_class_name(&target_class_object)?
+        let name = get_class_name(&target_class_object)?;
+        is_holder_class(&name)
     };
 
-    // Handle Holder classes and LambdaForm classes specially; these are synthetic entry points
-    // that may have dynamically generated methods not present in the pre-compiled class files.
-    // We use the LambdaForm interpreter to dispatch these methods.
-    if is_holder_class(&target_class_name) {
-        debug!(
-            "call_method_handle_target: dispatching to holder method {target_class_name}::{member_name}"
-        );
+    // Uncompiled LambdaForm interpreter entry points (`LambdaForm$LFI.interpret_*`):
+    // interpret directly in Rust without boxing into `Object[]` on cold calls, while bumping
+    // `invocationCounter` and compiling to bytecode once warm (`256` calls, avoiding ASM
+    // compilation churn during cold startup while hot JIT sites are lowered directly).
+    if holder_class && member_name.starts_with("interpret_") {
+        const LAMBDA_FORM_COMPILE_THRESHOLD: i32 = 256;
+        if let Some(mh_val) = arguments.first() {
+            let should_compile = {
+                mh_val
+                    .as_object_ref()
+                    .ok()
+                    .and_then(|mh| mh.value("form").ok())
+                    .filter(|f| !f.is_null())
+                    .and_then(|form| {
+                        let mut form_mut = form.as_object_mut().ok()?;
+                        let compiled = form_mut
+                            .value("isCompiled")
+                            .ok()
+                            .and_then(|v| v.as_bool().ok())
+                            .unwrap_or(false);
+                        if compiled {
+                            return None;
+                        }
+                        let count = form_mut
+                            .value("invocationCounter")
+                            .ok()
+                            .and_then(|v| v.as_i32().ok())?;
+                        if count < LAMBDA_FORM_COMPILE_THRESHOLD {
+                            let next = count + 1;
+                            let _ = form_mut.set_value("invocationCounter", Value::Int(next));
+                            (next >= LAMBDA_FORM_COMPILE_THRESHOLD).then_some(form.clone())
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if let Some(form) = should_compile {
+                let compile_method = if thread
+                    .vm()
+                    .is_ok_and(|vm| vm.java_class_file_version() <= &JAVA_8)
+                {
+                    "compileToBytecode()Ljava/lang/invoke/MemberName;"
+                } else {
+                    "compileToBytecode()V"
+                };
+                if let Err(err @ (Exit(_) | ContinuationYield | ContinuationPreempt { .. })) =
+                    thread
+                        .invoke("java/lang/invoke/LambdaForm", compile_method, &[form])
+                        .await
+                {
+                    return Err(err);
+                }
+            }
+        }
         return dispatch_holder_method(thread, &member_name, arguments).await;
     }
-
-    debug!("call_method_handle_target: NOT a holder class: {target_class_name}");
-
-    let target_class = match crate::java::lang::class::get_class(&*thread, &member_class).await {
-        Ok(c) => c,
-        Err(e) => {
-            debug!(
-                "call_method_handle_target: Failed to load class '{}': {:?}",
-                target_class_name, e
-            );
-            return Err(e);
-        }
-    };
-
-    debug!(
-        "call_method_handle_target: target_class={}, member_name={}, args={}",
-        target_class_name,
-        member_name,
-        arguments.len()
-    );
 
     // Get flags to determine the kind of member and operation
     let reference_kind_value = (flags
@@ -188,6 +317,43 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         >> MemberNameFlags::REFERENCE_KIND_SHIFT.bits();
     let reference_kind_value = u8::try_from(reference_kind_value)?;
     let reference_kind = ReferenceKind::try_from(reference_kind_value)?;
+
+    let target_class = if let Some(cls) = cached_target_class {
+        if matches!(
+            reference_kind,
+            ReferenceKind::InvokeStatic | ReferenceKind::GetStatic | ReferenceKind::PutStatic
+        ) && !cls.is_initialized()?
+        {
+            thread.resolve_class(&cls, true).await?
+        } else {
+            cls
+        }
+    } else {
+        match crate::java::lang::class::get_class(&*thread, &member_class).await {
+            Ok(c) => c,
+            Err(e) => {
+                if holder_class {
+                    debug!(
+                        "call_method_handle_target: falling back to holder dispatch for {member_name}"
+                    );
+                    return dispatch_holder_method(thread, &member_name, arguments).await;
+                }
+                debug!(
+                    "call_method_handle_target: Failed to load class for {member_name}: {:?}",
+                    e
+                );
+                return Err(e);
+            }
+        }
+    };
+    let target_class_name = target_class.name();
+
+    debug!(
+        "call_method_handle_target: target_class={}, member_name={}, args={}",
+        target_class_name,
+        member_name,
+        arguments.len()
+    );
 
     if matches!(
         reference_kind,
@@ -214,6 +380,19 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                     )))
                     .into());
                 }
+                {
+                    let recv_ref = receiver.as_object_ref()?;
+                    let recv_cls = recv_ref.class();
+                    if !Arc::ptr_eq(recv_cls, &target_class)
+                        && !is_same_or_subclass_of(recv_cls, &target_class)?
+                    {
+                        return Err(ClassCastException {
+                            source_class_name: recv_cls.name().to_string(),
+                            target_class_name: target_class.name().to_string(),
+                        }
+                        .into());
+                    }
+                }
                 if reference_kind == ReferenceKind::GetField {
                     Ok(receiver.as_object_ref()?.value(slot)?)
                 } else {
@@ -226,36 +405,41 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
         };
     }
 
-    let member_descriptor = if let Ok(type_val) = &member_type {
-        let type_class = get_object_class_name(type_val);
-
-        if let Some(class_name) = type_class {
-            if class_name == "java/lang/invoke/MethodType" {
-                method_type_descriptor(&thread, type_val).await?
-            } else {
-                // Unknown type; try to use descriptor field
-                if let Ok(descriptor) = member_descriptor.and_then(|value| value.as_string()) {
-                    descriptor
-                } else {
-                    return Err(InternalError(
-                        ["MemberName has unknown type class: ", &class_name].concat(),
-                    ));
-                }
-            }
-        } else if let Ok(descriptor) = member_descriptor.and_then(|value| value.as_string()) {
-            descriptor
-        } else {
-            return Err(InternalError(
-                "MemberName missing type/descriptor".to_string(),
-            ));
+    let member_descriptor = match resolve_member_name_descriptor(
+        &thread,
+        member_type.as_ref().ok(),
+        member_descriptor.as_ref().ok(),
+    )
+    .await
+    {
+        Ok(desc) => desc,
+        Err(_) if holder_class => {
+            return dispatch_holder_method(thread, &member_name, arguments).await;
         }
-    } else if let Ok(descriptor) = member_descriptor.and_then(|value| value.as_string()) {
-        descriptor
-    } else {
-        return Err(InternalError(
-            "MemberName missing type/descriptor".to_string(),
-        ));
+        Err(err) => return Err(err),
     };
+
+    // For compiled `$Holder` / `LambdaForm$*` classes, execute the real JVM bytecode directly
+    // whenever a matching non-native method exists; only fall back to the Rust holder/LambdaForm
+    // interpreter when the target is a synthetic placeholder without bytecode.
+    if holder_class {
+        if reference_kind == ReferenceKind::InvokeStatic
+            && let Ok(target) = target_class.resolve_method(&member_name, &member_descriptor)
+            && target.method.is_static()
+            && !target.method.is_native()
+            && !target.method.is_abstract()
+            && target.method.parameters().len() == arguments.len()
+        {
+            let result = thread
+                .execute(&target.declaring_class, &target.method, &arguments)
+                .await?;
+            return Ok(result.unwrap_or_else(Value::null));
+        }
+        debug!(
+            "call_method_handle_target: holder bytecode miss for {target_class_name}::{member_name}{member_descriptor}, using fallback"
+        );
+        return dispatch_holder_method(thread, &member_name, arguments).await;
+    }
 
     debug!(
         "call_method_handle_target: class={}, name={}, descriptor={}, kind={:?}, args={}",
@@ -272,7 +456,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                 return Err(InternalError(
                     [
                         "InvokeVirtual/Interface requires receiver: ",
-                        &target_class_name,
+                        target_class_name,
                         ".",
                         &member_name,
                         &member_descriptor,
@@ -287,7 +471,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                 return Err(NullPointerException(Some(
                     [
                         "Cannot invoke virtual method ",
-                        &target_class_name,
+                        target_class_name,
                         ".",
                         &member_name,
                         &member_descriptor,
@@ -330,7 +514,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                             InternalError(
                                 [
                                     "Static lambda method not found: ",
-                                    &target_class_name,
+                                    target_class_name,
                                     ".",
                                     &member_name,
                                     &member_descriptor,

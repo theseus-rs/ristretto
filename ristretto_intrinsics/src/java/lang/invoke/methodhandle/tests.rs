@@ -1231,3 +1231,174 @@ async fn test_named_function_param_is_primitive_and_basic_types() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_resolve_member_name_descriptor_variants() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+    let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+    let str_mirror = thread
+        .class("java/lang/String")
+        .await?
+        .to_object(&thread)
+        .await?;
+    let obj_mirror = thread
+        .class("java/lang/Object")
+        .await?
+        .to_object(&thread)
+        .await?;
+    let cls_arr = thread.class("[Ljava/lang/Class;").await?;
+    let obj_arr = thread.class("[Ljava/lang/Object;").await?;
+
+    // String type
+    let desc_str = "(I)V".to_object(&thread).await?;
+    assert_eq!(
+        dispatch::resolve_member_name_descriptor(&thread, Some(&desc_str), None).await?,
+        "(I)V"
+    );
+
+    // Nested Object[] `[rtype, Class[] ptypes]`
+    let ptypes = Value::new_object(
+        gc,
+        Reference::try_from((cls_arr, vec![int_mirror.clone(), str_mirror.clone()]))?,
+    );
+    let nested = Value::new_object(
+        gc,
+        Reference::try_from((obj_arr.clone(), vec![obj_mirror.clone(), ptypes]))?,
+    );
+    assert_eq!(
+        dispatch::resolve_member_name_descriptor(&thread, Some(&nested), None).await?,
+        "(ILjava/lang/String;)Ljava/lang/Object;"
+    );
+
+    // Flat Object[] `[rtype, p0, p1]`
+    let flat = Value::new_object(
+        gc,
+        Reference::try_from((obj_arr, vec![int_mirror, str_mirror, obj_mirror]))?,
+    );
+    assert_eq!(
+        dispatch::resolve_member_name_descriptor(&thread, Some(&flat), None).await?,
+        "(Ljava/lang/String;Ljava/lang/Object;)I"
+    );
+
+    // Unknown type class with fallback descriptor vs error
+    let unknown = thread
+        .object("java/lang/Object", "", &[] as &[Value])
+        .await?;
+    assert_eq!(
+        dispatch::resolve_member_name_descriptor(&thread, Some(&unknown), Some(&desc_str)).await?,
+        "(I)V"
+    );
+    assert!(
+        dispatch::resolve_member_name_descriptor(&thread, Some(&unknown), None)
+            .await
+            .is_err()
+    );
+
+    // None type with fallback descriptor vs missing both error
+    assert_eq!(
+        dispatch::resolve_member_name_descriptor(&thread, None, Some(&desc_str)).await?,
+        "(I)V"
+    );
+    assert!(
+        dispatch::resolve_member_name_descriptor(&thread, None, None)
+            .await
+            .is_err()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_call_method_handle_target_interpret_threshold_and_field_cast() -> Result<()> {
+    let (vm, thread) = crate::test::thread().await?;
+    let gc = vm.garbage_collector();
+
+    // 1. Trigger `LambdaForm$LFI.interpret_*` warm-up counter and `compileToBytecode` at 256.
+    let int_mirror = thread.class("int").await?.to_object(&thread).await?;
+    let id_mh = thread
+        .try_invoke(
+            "java/lang/invoke/MethodHandles",
+            "identity(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+            std::slice::from_ref(&int_mirror),
+        )
+        .await?;
+    let form = id_mh.as_object_ref()?.value("form")?;
+    let lfi_cls = thread.class("java/lang/invoke/LambdaForm$Holder").await?;
+    let mn_cls = thread.class("java/lang/invoke/MemberName").await?;
+    let lfi_mirror = lfi_cls.to_object(&thread).await?;
+    let mut mn_obj = Object::new(mn_cls.clone())?;
+    mn_obj.set_value("clazz", lfi_mirror)?;
+    mn_obj.set_value("name", "interpret_I".to_object(&thread).await?)?;
+    mn_obj.set_value(
+        "flags",
+        Value::Int(
+            MemberNameFlags::IS_METHOD.bits()
+                | (i32::from(ReferenceKind::InvokeStatic.kind())
+                    << MemberNameFlags::REFERENCE_KIND_SHIFT.bits()),
+        ),
+    )?;
+    let lfi_member = Value::new_object(gc, Reference::Object(mn_obj));
+
+    // Set `isCompiled = false` and `invocationCounter = 254` to exercise both cold increment
+    // and compilation trigger on the next call.
+    {
+        let mut form_mut = form.as_object_mut()?;
+        let _ = form_mut.set_value("isCompiled", Value::Int(0));
+        let _ = form_mut.set_value("invocationCounter", Value::Int(254));
+    }
+    let r1 = call_method_handle_target(
+        Arc::clone(&thread),
+        &lfi_member,
+        vec![id_mh.clone(), Value::Int(12)],
+    )
+    .await?;
+    assert_eq!(r1, Value::Int(12));
+    let r2 = call_method_handle_target(
+        Arc::clone(&thread),
+        &lfi_member,
+        vec![id_mh.clone(), Value::Int(34)],
+    )
+    .await?;
+    assert_eq!(r2, Value::Int(34));
+    let r3 = call_method_handle_target(
+        Arc::clone(&thread),
+        &lfi_member,
+        vec![id_mh, Value::Int(56)],
+    )
+    .await?;
+    assert_eq!(r3, Value::Int(56));
+
+    // 2. GetField on a mismatched receiver triggers ClassCastException.
+    let lookup_cls = thread
+        .class("java/lang/invoke/MethodHandles$Lookup")
+        .await?;
+    let impl_lookup = lookup_cls.static_value("IMPL_LOOKUP")?;
+    let int_cls_mirror = thread
+        .class("java/lang/Integer")
+        .await?
+        .to_object(&thread)
+        .await?;
+    let getter_mh = thread
+        .try_invoke(
+            lookup_cls.name(),
+            "findGetter(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/MethodHandle;",
+            &[
+                impl_lookup,
+                int_cls_mirror,
+                "value".to_object(&thread).await?,
+                int_mirror,
+            ],
+        )
+        .await?;
+    let getter_member = getter_mh.as_object_ref()?.value("member")?;
+    let wrong_receiver = "not-an-integer".to_object(&thread).await?;
+    let cast_err =
+        call_method_handle_target(Arc::clone(&thread), &getter_member, vec![wrong_receiver]).await;
+    assert!(
+        cast_err.is_err(),
+        "GetField with mismatched receiver class must fail with ClassCastException"
+    );
+
+    Ok(())
+}

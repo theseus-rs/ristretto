@@ -136,9 +136,11 @@ pub struct VM {
         )
     ))]
     vector_type_ids: Box<ristretto_jit::fast::FastVectorTypeIds>,
-    /// Set once `jdk/internal/vm/vector/VectorSupport` has been linked in this VM so non-vector
-    /// programs skip `refresh_vector_type_ids` with a single relaxed atomic load.
-    vector_support_loaded: std::sync::atomic::AtomicBool,
+    /// Monotonic counter incremented after any `jdk/incubator/vector/` or
+    /// `jdk/internal/vm/vector/` class is registered in its class loader.
+    vector_type_ids_gen: std::sync::atomic::AtomicU64,
+    /// Last `vector_type_ids_gen` fully published into `vector_type_ids`.
+    vector_type_ids_synced_gen: std::sync::atomic::AtomicU64,
     /// Cached `VmExitState` handle avoiding per-slow-path `ResourceManager` `RwLock` lookups.
     exit_state: OnceLock<Arc<ristretto_types::VmExitState>>,
     /// The monitor registry for object monitors.
@@ -800,13 +802,24 @@ impl VM {
     }
 
     #[inline]
-    pub(crate) fn is_vector_support_loaded(&self) -> bool {
-        self.vector_support_loaded.load(Ordering::Acquire)
+    pub(crate) fn vector_type_ids_gen(&self) -> u64 {
+        self.vector_type_ids_gen.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub(crate) fn mark_vector_support_loaded(&self) {
-        self.vector_support_loaded.store(true, Ordering::Release);
+    pub(crate) fn vector_type_ids_synced_gen(&self) -> u64 {
+        self.vector_type_ids_synced_gen.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_vector_type_ids_dirty(&self) {
+        self.vector_type_ids_gen.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn mark_vector_type_ids_synced(&self, generation: u64) {
+        self.vector_type_ids_synced_gen
+            .fetch_max(generation, Ordering::Release);
     }
 
     #[inline]
@@ -1340,6 +1353,13 @@ impl ristretto_types::VM for VM {
 
     fn thread_handles(&self) -> &HandleManager<u64, ThreadHandle<Thread>> {
         Self::thread_handles(self)
+    }
+
+    fn release_thread_resources(&self, thread_id: u64) {
+        #[cfg(not(target_family = "wasm"))]
+        self.jni.release_thread_env(thread_id);
+        #[cfg(target_family = "wasm")]
+        let _ = thread_id;
     }
 
     fn monitor_registry(&self) -> &MonitorRegistry {

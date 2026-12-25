@@ -115,6 +115,14 @@ pub(super) enum IndyPlanEntry {
     },
     /// Constant singleton heap object (e.g. stateless lambda) lowered to a single immediate load.
     ConstantObject { type_id: u32, encoded_ptr: u64 },
+    /// Direct static/receiver method or compiled `MethodHandle`/`LambdaForm` thunk inlined directly.
+    DirectCall {
+        target_class_ptr: usize,
+        target_method_ptr: usize,
+        has_receiver_null_check: bool,
+        child_scope_id: usize,
+        child_inline_frame_id: u32,
+    },
 }
 
 /// Callee queued to be compiled as function `wasm_func_idx` (`>= 1`) inside a multi-function
@@ -305,6 +313,8 @@ pub(super) struct PrecountCheckpoint {
     indy_count: usize,
     max_call_args: usize,
     total_inlined_instructions: usize,
+    max_inline_depth: usize,
+    max_total_inline_instructions: usize,
     has_loops: bool,
     has_allocs: bool,
     has_hot_allocs: bool,
@@ -340,6 +350,8 @@ impl PrecountState {
             indy_count: self.indy_count,
             max_call_args: self.max_call_args,
             total_inlined_instructions: self.total_inlined_instructions,
+            max_inline_depth: self.max_inline_depth,
+            max_total_inline_instructions: self.max_total_inline_instructions,
             has_loops: self.has_loops,
             has_allocs: self.has_allocs,
             has_hot_allocs: self.has_hot_allocs,
@@ -374,6 +386,8 @@ impl PrecountState {
         self.indy_count = cp.indy_count;
         self.max_call_args = cp.max_call_args;
         self.total_inlined_instructions = cp.total_inlined_instructions;
+        self.max_inline_depth = cp.max_inline_depth;
+        self.max_total_inline_instructions = cp.max_total_inline_instructions;
         self.has_loops = cp.has_loops;
         self.has_allocs = cp.has_allocs;
         self.has_hot_allocs = cp.has_hot_allocs;

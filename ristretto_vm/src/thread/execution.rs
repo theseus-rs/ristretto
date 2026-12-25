@@ -299,7 +299,7 @@ impl Thread {
         } else {
             return Ok(MonitorGuard::default());
         };
-        owner.inflate_monitor_async().await;
+        let initial_revoked = owner.inflate_monitor_async_with_revocation().await;
         let Some(id) = get_monitor_id(&owner) else {
             return Ok(MonitorGuard::default());
         };
@@ -311,52 +311,29 @@ impl Thread {
                 .load(Ordering::Relaxed);
             (monitor, track_time)
         };
+        if initial_revoked {
+            monitor.disable_deflation();
+        }
         let logical_id = self.logical_thread_id();
         loop {
-            owner.inflate_monitor_async().await;
+            if owner.inflate_monitor_async_with_revocation().await {
+                monitor.disable_deflation();
+            }
             if !monitor.try_acquire(logical_id)? && !self.try_preempt_for_monitor(&monitor).await? {
-                struct SyncBlockedGuard<'a> {
-                    carrier: Value,
-                    metrics: &'a ristretto_types::ThreadMetrics,
-                    track_time: bool,
-                    started_at: Option<std::time::Instant>,
-                }
-                impl Drop for SyncBlockedGuard<'_> {
-                    fn drop(&mut self) {
-                        let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
-                            &self.carrier,
-                            ristretto_intrinsics::java::lang::thread::ThreadState::RUNNABLE,
-                        );
-                        self.metrics.clear_waiting_monitor();
-                        let elapsed_ns = self.started_at.map_or(0, |s| {
-                            u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
-                        });
-                        self.metrics.record_blocked(elapsed_ns, self.track_time);
-                    }
-                }
-                let carrier = self.carrier_object().await;
-                let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
-                    &carrier,
-                    ristretto_intrinsics::java::lang::thread::ThreadState::BLOCKED,
-                );
-                self.metrics.set_waiting_monitor(
+                self.acquire_sync_monitor_blocked(
+                    &monitor,
                     id,
                     Value::Object(Some(owner.rooted_clone())),
-                    true,
-                );
-                let _guard = SyncBlockedGuard {
-                    carrier,
-                    metrics: &self.metrics,
+                    logical_id,
                     track_time,
-                    started_at: if track_time {
-                        ristretto_types::metrics::monotonic_now()
-                    } else {
-                        None
-                    },
-                };
-                monitor.acquire(logical_id).await?;
+                )
+                .await?;
             }
-            if owner.try_inflate_monitor_sync() {
+            let (inflated, revoked) = owner.try_inflate_monitor_sync_with_revocation();
+            if revoked {
+                monitor.disable_deflation();
+            }
+            if inflated {
                 break;
             }
             let _ = monitor.release(logical_id);
@@ -367,6 +344,55 @@ impl Thread {
             logical_id,
             Value::Object(Some(owner)),
         ))
+    }
+
+    /// Blocks waiting to acquire `monitor` while reporting `BLOCKED` thread status and contention
+    /// metrics.
+    async fn acquire_sync_monitor_blocked(
+        &self,
+        monitor: &ristretto_types::monitor::Monitor,
+        id: i64,
+        owner: Value,
+        logical_id: u64,
+        track_time: bool,
+    ) -> Result<()> {
+        struct SyncBlockedGuard<'a> {
+            carrier: Value,
+            metrics: &'a ristretto_types::ThreadMetrics,
+            track_time: bool,
+            started_at: Option<std::time::Instant>,
+        }
+        impl Drop for SyncBlockedGuard<'_> {
+            fn drop(&mut self) {
+                let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
+                    &self.carrier,
+                    ristretto_intrinsics::java::lang::thread::ThreadState::RUNNABLE,
+                );
+                self.metrics.clear_waiting_monitor();
+                let elapsed_ns = self.started_at.map_or(0, |s| {
+                    u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                });
+                self.metrics.record_blocked(elapsed_ns, self.track_time);
+            }
+        }
+        let carrier = self.carrier_object().await;
+        let _ = ristretto_intrinsics::java::lang::thread::set_thread_status(
+            &carrier,
+            ristretto_intrinsics::java::lang::thread::ThreadState::BLOCKED,
+        );
+        self.metrics.set_waiting_monitor(id, owner, true);
+        let _guard = SyncBlockedGuard {
+            carrier,
+            metrics: &self.metrics,
+            track_time,
+            started_at: if track_time {
+                ristretto_types::metrics::monotonic_now()
+            } else {
+                None
+            },
+        };
+        monitor.acquire(logical_id).await?;
+        Ok(())
     }
 
     #[cfg(all(not(target_family = "wasm"), not(target_os = "solaris")))]

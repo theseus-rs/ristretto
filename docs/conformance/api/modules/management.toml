@@ -95,3 +95,12 @@ spec = ["mgmt"]
 java = "$all"
 evidence = ["Test.java#main"]
 expect = "CompilationMXBean exposes a non-null ObjectName when present and MemoryPoolMXBeans report valid heap and non-heap MemoryUsage."
+
+[[case]]
+id = "API.MODULES.MANAGEMENT_THREAD_DUMP_HIDDEN_CLASSES_AND_VM_INFO"
+spec = ["mgmt"]
+java = "$all"
+match_engine = true
+contended = true
+evidence = ["Test.java#main"]
+expect = "System property java.vm.info reports mixed or interpreted mode matching the active engine, Thread.getAllStackTraces() and ThreadMXBean.dumpAllThreads() format hidden/lambda class names with JEP 371 '/' suffixes (never '+0x') with JDK 11+ module and class loader metadata, and shared synchronized monitors stay consistent under concurrent handoff."

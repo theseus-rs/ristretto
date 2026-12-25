@@ -9,6 +9,7 @@ use crate::{Error, Result, Thread, VM};
 use ristretto_classfile::{BaseType, FieldType};
 use ristretto_classloader::{Class, Method, Value};
 use ristretto_intrinsics::native_library::{DowncallFrame, invoke_raw_downcall, libraries};
+use ristretto_types::Thread as _;
 use std::sync::Arc;
 
 /// Marshalled JNI argument with its C ABI classification.
@@ -135,23 +136,38 @@ async fn defining_loader_id(thread: &Arc<Thread>, class: &Arc<Class>) -> Result<
 /// Resolves a JNI native method function pointer (first checking `RegisterNatives`, then loaded
 /// dynamic and static native libraries scoped to `class`'s defining class loader using short and
 /// overloaded long JNI symbol names).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by JNI dispatch unit tests")
+)]
 pub(crate) fn resolve_jni_symbol(
     vm: &VM,
     class: &Arc<Class>,
     method: &Method,
     loader_id: Option<u64>,
 ) -> Option<usize> {
+    resolve_jni_symbol_with_handle(vm, class, method, loader_id).map(|(_, addr)| addr)
+}
+
+/// Resolves a JNI native method `(library_handle, fn_ptr)` (`library_handle == 0` when bound via
+/// `RegisterNatives`).
+fn resolve_jni_symbol_with_handle(
+    vm: &VM,
+    class: &Arc<Class>,
+    method: &Method,
+    loader_id: Option<u64>,
+) -> Option<(i64, usize)> {
     if let Some(fn_ptr) =
         vm.jni_runtime()
             .find_registered_native(class, method.name(), method.descriptor())
     {
-        return Some(fn_ptr);
+        return Some((0, fn_ptr));
     }
 
     let libs = libraries(vm).ok()?;
     let candidates = candidate_symbol_names(class.name(), method.name(), method.descriptor());
-    let address = libs.find_any_for_loader(loader_id, &candidates)?;
-    usize::try_from(address).ok()
+    let (handle, address) = libs.resolve_for_loader(loader_id, &candidates)?;
+    Some((handle, usize::try_from(address).ok()?))
 }
 
 /// Resolves and invokes a JNI native method for `(class, method)` with Java `parameters`.
@@ -166,20 +182,50 @@ pub(crate) async fn invoke_jni_native_method(
     method: &Arc<Method>,
     parameters: &[Value],
 ) -> Result<Option<Value>> {
-    let loader_id = Some(defining_loader_id(thread, class).await?);
-    let Some(target_addr) = resolve_jni_symbol(vm, class, method, loader_id) else {
-        return Err(UnsatisfiedLinkError(
-            [
-                "'",
-                class.name(),
-                ".",
-                method.name(),
-                method.descriptor(),
-                "'",
-            ]
-            .concat(),
-        )
-        .into());
+    let runtime = vm.jni_runtime();
+    let target_addr = if let Some(cached) = runtime.find_cached_native(class, method) {
+        cached
+    } else {
+        let epoch = runtime.native_cache_epoch();
+        let resolved = if let Some(fn_ptr) =
+            runtime.find_registered_native(class, method.name(), method.descriptor())
+        {
+            Some((0i64, fn_ptr))
+        } else {
+            let loader_id = Some(defining_loader_id(thread, class).await?);
+            let libs = libraries(vm.as_ref()).ok();
+            let candidates =
+                candidate_symbol_names(class.name(), method.name(), method.descriptor());
+            // Detach from GC safepoints around dynamic-linker `dlsym` traversal so cold lookups
+            // across large native library dependency graphs (e.g. macOS dyld / LWJGL / OpenGL)
+            // never stall concurrent GC or bias-revocation handshakes.
+            let mut found = None;
+            thread.detach_gc_scope(&mut || {
+                if let Some(libs) = &libs
+                    && let Some((handle, address)) = libs.resolve_for_loader(loader_id, &candidates)
+                    && let Ok(addr) = usize::try_from(address)
+                {
+                    found = Some((handle, addr));
+                }
+            });
+            found
+        };
+        let Some((lib_handle, addr)) = resolved else {
+            return Err(UnsatisfiedLinkError(
+                [
+                    "'",
+                    class.name(),
+                    ".",
+                    method.name(),
+                    method.descriptor(),
+                    "'",
+                ]
+                .concat(),
+            )
+            .into());
+        };
+        runtime.cache_resolved_native(epoch, class, method, addr, lib_handle);
+        addr
     };
 
     // For static native methods, obtain the class mirror before entering the native frame.
@@ -192,23 +238,44 @@ pub(crate) async fn invoke_jni_native_method(
         parameters.first().cloned().unwrap_or_else(Value::null)
     };
 
-    let env_guard = vm.jni_runtime().enter_native_call(Arc::clone(thread));
-    let mut args = Vec::with_capacity(2 + method.parameters().len());
-    args.push(JniArg::Ptr(env_guard.env_ptr().expose_provenance() as u64));
-
+    let env_guard = runtime.enter_native_call(Arc::clone(thread));
+    let method_params = method.parameters();
+    let total_args = 2 + method_params.len();
+    let env_arg = JniArg::Ptr(env_guard.env_ptr().expose_provenance() as u64);
     let second_ref = env_guard.env_box().new_local_ref(&class_or_this);
-    args.push(JniArg::Ptr(second_ref.addr() as u64));
-
+    let second_arg = JniArg::Ptr(second_ref.addr() as u64);
     let param_offset = usize::from(!method.is_static());
-    for (idx, param_type) in method.parameters().iter().enumerate() {
-        let value = parameters
-            .get(param_offset + idx)
-            .cloned()
-            .unwrap_or_else(Value::null);
-        args.push(marshal_arg(&env_guard, param_type, &value)?);
-    }
 
-    let (mut frame, _stack_buf) = build_downcall_frame(target_addr as u64, &args);
+    let (mut frame, _stack_buf) = if total_args <= 16 {
+        let mut inline_args = [JniArg::Ptr(0); 16];
+        inline_args[0] = env_arg;
+        inline_args[1] = second_arg;
+        for (idx, param_type) in method_params.iter().enumerate() {
+            let value = parameters
+                .get(param_offset + idx)
+                .cloned()
+                .unwrap_or_else(Value::null);
+            if let Some(slot) = inline_args.get_mut(2 + idx) {
+                *slot = marshal_arg(&env_guard, param_type, &value)?;
+            }
+        }
+        build_downcall_frame(
+            target_addr as u64,
+            inline_args.get(..total_args).unwrap_or(&inline_args),
+        )
+    } else {
+        let mut args = Vec::with_capacity(total_args);
+        args.push(env_arg);
+        args.push(second_arg);
+        for (idx, param_type) in method_params.iter().enumerate() {
+            let value = parameters
+                .get(param_offset + idx)
+                .cloned()
+                .unwrap_or_else(Value::null);
+            args.push(marshal_arg(&env_guard, param_type, &value)?);
+        }
+        build_downcall_frame(target_addr as u64, &args)
+    };
     invoke_raw_downcall(thread, &mut frame, true, 0, 0)?;
 
     // Check pending exception first: per JNI spec, if a native method returns with a pending

@@ -109,6 +109,7 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
             let owner = unsafe { arc_owner_from_ptr(class_ptr) };
             let caller_class = owner.class.clone();
             let caller_cf = owner.class_file.clone();
+            let mh_thunk = owner.mh_thunk.clone();
             // SAFETY: `ic_table_ptr` points to the compiled function's pinned `FastIcTable`.
             let ic_table = unsafe { &*ic_table_ptr };
             let thread = vm_ctx.thread.clone();
@@ -119,8 +120,14 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
                 vm_ctx,
                 async move {
                     let cp_index = u16::try_from(cp_idx)?;
-                    let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
-                    let target = resolve_symbolic_class(&thread, &caller_class, class_name).await?;
+                    let target = if let Some(thunk) = &mh_thunk
+                        && let Some(cls) = thunk.classes_by_cp.get(&cp_index)
+                    {
+                        cls.clone()
+                    } else {
+                        let class_name = caller_cf.constant_pool.try_get_class(cp_index)?;
+                        resolve_symbolic_class(&thread, &caller_class, class_name).await?
+                    };
                     check_new_target(&target)?;
                     if !target.is_initialized()? {
                         thread.initialize_class(&target).await?;
@@ -151,7 +158,7 @@ pub(super) extern "C" fn jit_fast_alloc_object_slow(
                 }
             };
 
-            if state == AllocIc::UNRESOLVED {
+            if state == AllocIc::UNRESOLVED && matches!(target.is_initialized(), Ok(true)) {
                 ic_table.retain_owner(target);
                 ic.type_id.store(type_id, Ordering::Relaxed);
                 ic.alloc_size.store(size as u32, Ordering::Relaxed);

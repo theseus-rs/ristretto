@@ -1,0 +1,36 @@
+[package]
+description = "Example downloading and playing Minecraft Java Edition inside Ristretto."
+edition.workspace = true
+license.workspace = true
+name = "minecraft"
+publish = false
+version.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+dirs = { workspace = true }
+keyring-core = { workspace = true }
+reqwest = { workspace = true, default-features = false, features = ["rustls"] }
+ristretto_classloader = { path = "../../ristretto_classloader", default-features = false }
+ristretto_gc = { path = "../../ristretto_gc" }
+ristretto_vm = { path = "../../ristretto_vm" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha1 = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+url = { workspace = true }
+zip = { workspace = true, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { workspace = true, features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { workspace = true, features = ["rt-tokio", "crypto-rust"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tempfile = { workspace = true }

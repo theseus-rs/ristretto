@@ -1,6 +1,6 @@
 use ristretto_classfile::VersionSpecification::{GreaterThanOrEqual, LessThanOrEqual};
 use ristretto_classfile::{JAVA_8, JAVA_11, JAVA_17, JAVA_21};
-use ristretto_classloader::{GcObject, JavaReferenceField, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, GcObject, JavaReferenceField, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::{Parameters, Result};
 use ristretto_types::{Thread, VM};
@@ -20,10 +20,25 @@ pub fn clear_0<T: Thread + 'static>(
     Ok(None)
 }
 
+/// Zero-refcount fast path for `java/lang/ref/Reference.get0()Ljava/lang/Object;`.
+///
+/// # Errors
+/// Never returns an error; delegates malformed argument lists to `get_0`.
+pub fn get_0_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [BorrowedValue::Object(Some(reference))] = args else {
+        return Ok(None);
+    };
+    Ok(reference.try_read_referent_fast())
+}
+
 // JDK-8352565 was backported to 21.0.13 and 25.0.5; earlier updates lack get0().
 #[intrinsic_method(
     "java/lang/ref/Reference.get0()Ljava/lang/Object;",
-    GreaterThanOrEqual(JAVA_21)
+    GreaterThanOrEqual(JAVA_21),
+    fast_sync = get_0_fast
 )]
 pub fn get_0<T: Thread + 'static>(
     _thread: Arc<T>,
@@ -75,9 +90,30 @@ pub fn has_reference_pending_list<T: Thread + 'static>(
     )))
 }
 
+/// Zero-refcount fast path for `java/lang/ref/Reference.refersTo0(Ljava/lang/Object;)Z`.
+///
+/// # Errors
+/// Never returns an error; delegates malformed argument lists to `refers_to_0`.
+pub fn refers_to_0_fast<T: Thread + 'static>(
+    _thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [
+        BorrowedValue::Object(Some(reference)),
+        BorrowedValue::Object(target),
+    ] = args
+    else {
+        return Ok(None);
+    };
+    Ok(reference
+        .try_referent_refers_to_fast(*target)
+        .map(|matched| BorrowedReturn::Int(i32::from(matched))))
+}
+
 #[intrinsic_method(
     "java/lang/ref/Reference.refersTo0(Ljava/lang/Object;)Z",
-    GreaterThanOrEqual(JAVA_17)
+    GreaterThanOrEqual(JAVA_17),
+    fast_sync = refers_to_0_fast
 )]
 pub fn refers_to_0<T: Thread + 'static>(
     _thread: Arc<T>,

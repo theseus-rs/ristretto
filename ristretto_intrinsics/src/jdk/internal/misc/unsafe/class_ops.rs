@@ -10,7 +10,7 @@ use crate::java::lang::reflect::field::reflected_field;
 use ahash::AHashMap;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThanOrEqual};
 use ristretto_classfile::{ClassFile, Constant, FieldAccessFlags, JAVA_11, JavaString};
-use ristretto_classloader::{Class, Object, Value};
+use ristretto_classloader::{BorrowedReturn, BorrowedValue, Class, Object, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{ClassFormatError, NullPointerException};
@@ -235,6 +235,11 @@ pub async fn define_anonymous_class_0<T: Thread + 'static>(
             false
         } else if let Some(loader) = &class_loader {
             loader.is_jfr_event_superclass(&super_str).await
+                || (loader.loader_type().is_none()
+                    && thread
+                        .load_referenced_class(&host_class, super_name)
+                        .await
+                        .is_ok_and(|super_cls| super_cls.is_jfr_event_hierarchy()))
         } else {
             false
         }
@@ -389,9 +394,32 @@ pub async fn define_hidden_class<T: Thread + 'static>(
     Ok(Some(class_object))
 }
 
+/// Zero-refcount fast path for `jdk/internal/misc/Unsafe.ensureClassInitialized0(Ljava/lang/Class;)V`
+/// when the target class is already initialized.
+///
+/// # Errors
+/// Returns an error if the VM or class registry cannot be accessed.
+pub fn ensure_class_initialized_0_fast<T: Thread + 'static>(
+    thread: &Arc<T>,
+    args: &[BorrowedValue<'_>],
+) -> Result<Option<BorrowedReturn>> {
+    let [_, BorrowedValue::Object(Some(mirror))] = args else {
+        return Ok(None);
+    };
+    let vm = thread.vm()?;
+    let reg = ristretto_types::ClassRegistry::for_vm(&*vm)?;
+    if let Some(cls) = reg.class_by_identity(mirror.identity())
+        && matches!(cls.is_initialized(), Ok(true))
+    {
+        return Ok(Some(BorrowedReturn::Void));
+    }
+    Ok(None)
+}
+
 #[intrinsic_method(
     "jdk/internal/misc/Unsafe.ensureClassInitialized0(Ljava/lang/Class;)V",
-    GreaterThanOrEqual(JAVA_11)
+    GreaterThanOrEqual(JAVA_11),
+    fast_sync = ensure_class_initialized_0_fast
 )]
 pub async fn ensure_class_initialized_0<T: Thread + 'static>(
     thread: Arc<T>,

@@ -369,3 +369,168 @@ fn disjoint_same_class_allocs_merge_for_scalar_replacement_while_overlapping_rej
     assert!(plan2.scalar_allocs.is_empty());
     assert!(plan2.scalar_alloc_aliases.is_empty());
 }
+
+#[test]
+fn indy_direct_call_with_scalar_receiver_records_non_null_call() {
+    struct IndyDirectProvider {
+        callee_cf: ClassFile<'static>,
+    }
+
+    impl InlineProvider for IndyDirectProvider {
+        fn with_inline_callee(
+            &self,
+            _caller_class_ptr: usize,
+            _invoke_kind: u32,
+            _cp_index: u16,
+            _f: &mut super::super::InlineCalleeCallback<'_>,
+        ) -> bool {
+            false
+        }
+
+        fn with_indy_direct(
+            &self,
+            _target_class_ptr: usize,
+            _target_method_ptr: usize,
+            f: &mut super::super::InlineCalleeCallback<'_>,
+        ) -> bool {
+            f(
+                &self.callee_cf,
+                &self.callee_cf.methods[0],
+                0x2000,
+                0x2001,
+                InlineCalleeKind::Direct,
+                None,
+            );
+            true
+        }
+
+        fn resolve_alloc_info(&self, class_ptr: usize, cp_idx: u16) -> Option<ResolvedAllocInfo> {
+            TestAllocProvider.resolve_alloc_info(class_ptr, cp_idx)
+        }
+
+        fn resolve_instance_field(
+            &self,
+            caller_class_ptr: usize,
+            cp_index: u16,
+        ) -> Option<super::super::ResolvedInstanceField> {
+            TestAllocProvider.resolve_instance_field(caller_class_ptr, cp_index)
+        }
+    }
+
+    let mut flag_builder = settings::builder();
+    flag_builder.set("opt_level", "speed").expect("opt");
+    let flags = settings::Flags::new(flag_builder);
+    let isa = cranelift::native::builder()
+        .expect("native isa")
+        .finish(flags)
+        .expect("finish isa");
+
+    // Callee: int readV(Box self) { return self.v; }
+    let mut callee_cp = ConstantPool::new();
+    let callee_this = callee_cp.add_class("Box").expect("callee this");
+    let callee_fld = callee_cp
+        .add_field_ref(callee_this, "v", "I")
+        .expect("callee fld");
+    let callee_name = callee_cp.add_utf8("readV").expect("callee name");
+    let callee_desc = callee_cp.add_utf8("()I").expect("callee desc");
+    let callee_code_attr = callee_cp.add_utf8("Code").expect("callee code");
+    let callee_method = Method {
+        access_flags: MethodAccessFlags::PUBLIC,
+        name_index: callee_name,
+        descriptor_index: callee_desc,
+        attributes: vec![Attribute::Code {
+            name_index: callee_code_attr,
+            max_stack: 2,
+            max_locals: 1,
+            code: vec![
+                Instruction::Aload_0,
+                Instruction::Getfield(callee_fld),
+                Instruction::Ireturn,
+            ],
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let callee_class_file = ClassFile {
+        version: Version::Java8 { minor: 0 },
+        constant_pool: callee_cp,
+        this_class: callee_this,
+        super_class: callee_this,
+        methods: vec![callee_method],
+        ..Default::default()
+    };
+
+    // Root: Box b = new Box(); b.v = 7; return indy_readV(b);
+    let mut cp = ConstantPool::new();
+    let this_class = cp.add_class("IndyScalarHost").expect("this");
+    let box_class = cp.add_class("Box").expect("box");
+    let fld = cp.add_field_ref(box_class, "v", "I").expect("fld");
+    let indy_idx = cp.add_invoke_dynamic(0, "readV", "(LBox;)I").expect("indy");
+    let name_idx = cp.add_utf8("run").expect("name");
+    let desc_idx = cp.add_utf8("()I").expect("desc");
+    let code_name = cp.add_utf8("Code").expect("code");
+    // 0: New(box) (3), 3: Dup (1), 4: Bipush(7) (2), 6: Putfield(fld) (3), 9: Invokedynamic (5), 14: Ireturn (1)
+    let code = vec![
+        Instruction::New(box_class),
+        Instruction::Dup,
+        Instruction::Bipush(7),
+        Instruction::Putfield(fld),
+        Instruction::Invokedynamic(indy_idx),
+        Instruction::Ireturn,
+    ];
+    let method = Method {
+        access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+        name_index: name_idx,
+        descriptor_index: desc_idx,
+        attributes: vec![Attribute::Code {
+            name_index: code_name,
+            max_stack: 3,
+            max_locals: 1,
+            code,
+            exception_table: Vec::new(),
+            attributes: Vec::new(),
+        }],
+    };
+    let cf = ClassFile {
+        version: Version::Java8 { minor: 0 },
+        constant_pool: cp,
+        this_class,
+        super_class: box_class,
+        methods: vec![method],
+        ..Default::default()
+    };
+
+    let inline_plan = AHashMap::default();
+    let mut indy_plan = AHashMap::default();
+    indy_plan.insert(
+        (0usize, 9usize),
+        IndyPlanEntry::DirectCall {
+            target_class_ptr: 0x2000,
+            target_method_ptr: 0x2001,
+            has_receiver_null_check: true,
+            child_scope_id: 1,
+            child_inline_frame_id: 1,
+        },
+    );
+
+    let provider = IndyDirectProvider {
+        callee_cf: callee_class_file,
+    };
+    let plan = analyze_escape(
+        CompileTarget::Native(isa.as_ref()),
+        &provider,
+        &inline_plan,
+        &indy_plan,
+        &cf,
+        &cf.methods[0],
+        0x1000,
+    );
+    assert!(
+        plan.scalar_allocs.contains_key(&(0, 0)),
+        "Box allocation should be scalar-replaced across IndyPlanEntry::DirectCall"
+    );
+    assert!(
+        plan.scalar_non_null_calls.contains(&(0, 9)),
+        "IndyPlanEntry::DirectCall with scalar receiver must record scalar_non_null_calls so receiver null check is elided"
+    );
+}

@@ -187,6 +187,59 @@ impl Class {
         })
     }
 
+    /// Get a static field value declared directly on this class (does not search superclasses).
+    ///
+    /// # Errors
+    ///
+    /// if the field is not declared on this class.
+    pub fn declared_static_value<K: FieldKey>(&self, key: K) -> Result<Value> {
+        let Some((index, field)) = key.get_field(&self.static_fields) else {
+            return Err(FieldNotFound {
+                class_name: self.name().to_string(),
+                field_name: key.to_string(),
+            });
+        };
+        let Some(storage) = self.static_values.get(index) else {
+            return Err(FieldNotFound {
+                class_name: self.name().to_string(),
+                field_name: key.to_string(),
+            });
+        };
+        let ordering = if field.access_flags().contains(FieldAccessFlags::VOLATILE) {
+            Ordering::SeqCst
+        } else {
+            Ordering::Acquire
+        };
+        storage.load_ordered(ordering)
+    }
+
+    /// Set a static field value declared directly on this class (does not search superclasses).
+    ///
+    /// # Errors
+    ///
+    /// if the field is not declared on this class or the value fails type checks.
+    pub fn set_declared_static_value<K: FieldKey>(&self, key: K, value: Value) -> Result<()> {
+        let Some((index, field)) = key.get_field(&self.static_fields) else {
+            return Err(FieldNotFound {
+                class_name: self.name().to_string(),
+                field_name: key.to_string(),
+            });
+        };
+        let Some(storage) = self.static_values.get(index) else {
+            return Err(FieldNotFound {
+                class_name: self.name().to_string(),
+                field_name: key.to_string(),
+            });
+        };
+        let value = field.checked_value(value)?;
+        let ordering = if field.access_flags().contains(FieldAccessFlags::VOLATILE) {
+            Ordering::SeqCst
+        } else {
+            Ordering::Release
+        };
+        storage.store_ordered(value, ordering)
+    }
+
     /// Set a static field value.
     ///
     /// # Errors

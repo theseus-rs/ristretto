@@ -183,14 +183,13 @@ fn walk_scope(
                     }
                 }
             }
-            Instruction::Invokedynamic(_) => {
-                if let Some(IndyPlanEntry::Construct {
+            Instruction::Invokedynamic(_) => match indy_plan.get(&(scope_id, bci)) {
+                Some(IndyPlanEntry::Construct {
                     ctor_class_ptr,
                     ctor_method_ptr,
                     child_scope_id,
                     ..
-                }) = indy_plan.get(&(scope_id, bci))
-                {
+                }) => {
                     let child_sid = *child_scope_id;
                     let _ = inliner.with_indy_ctor(
                         *ctor_class_ptr,
@@ -211,7 +210,34 @@ fn walk_scope(
                         },
                     );
                 }
-            }
+                Some(IndyPlanEntry::DirectCall {
+                    target_class_ptr,
+                    target_method_ptr,
+                    child_scope_id,
+                    ..
+                }) => {
+                    let child_sid = *child_scope_id;
+                    let _ = inliner.with_indy_direct(
+                        *target_class_ptr,
+                        *target_method_ptr,
+                        &mut |cf, m, cptr, _, _, _| {
+                            walk_scope(
+                                child_sid,
+                                cf,
+                                m,
+                                cptr,
+                                inliner,
+                                inline_plan,
+                                indy_plan,
+                                plan,
+                                visited_scopes,
+                                summaries,
+                            );
+                        },
+                    );
+                }
+                Some(IndyPlanEntry::ConstantObject { .. }) | None => {}
+            },
             _ => {
                 let Some(target) = CallTarget::from_instruction(ins) else {
                     continue;
