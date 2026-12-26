@@ -1,0 +1,256 @@
+name: External JVM suites
+
+on:
+  schedule:
+    # Weekly deep external suite run across Java LTS 8-25 (Sunday 03:00 UTC).
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Which external suite(s) to run'
+        type: choice
+        default: all
+        options:
+          - all
+          - jcstress
+          - jsr166
+          - oss-runtime
+          - dacapo
+          - renaissance
+          - gc-extended
+          - jmh
+      java_version:
+        description: 'Java LTS version(s) to test'
+        type: choice
+        default: all
+        options:
+          - all
+          - '8'
+          - '11'
+          - '17'
+          - '21'
+          - '25'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jcstress:
+    name: jcstress Java ${{ matrix.java }} (${{ matrix.platform }})
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'jcstress') &&
+      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - run: .github/scripts/setup-linux.sh
+      - id: jdk_host
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: '25'
+      - id: jdk_target
+        if: ${{ matrix.java != '25' }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: ${{ matrix.java }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ext-jcstress-${{ matrix.platform }}
+          shared-key: ext-suites-${{ matrix.platform }}
+      - name: Build Ristretto java binary
+        run: cargo build --release --locked -p ristretto_java --bin java
+      - name: Run jcstress core JMM litmus smoke preset (Java ${{ matrix.java }})
+        run: |
+          TARGET_JDK="${{ matrix.java == '25' && steps.jdk_host.outputs.path || steps.jdk_target.outputs.path }}"
+          python3 tests/external/jcstress/run_jcstress.py \
+            --jdk "${{ steps.jdk_host.outputs.path }}" \
+            --target-jdk "$TARGET_JDK" \
+            --java-version "${{ matrix.java }}" \
+            --ristretto-java target/release/java \
+            --preset all-smoke \
+            --mode quick \
+            --out-json target/external/jcstress-java${{ matrix.java }}-${{ matrix.platform }}.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-jcstress-java${{ matrix.java }}-${{ matrix.platform }}
+          path: target/external/
+          retention-days: 14
+
+  jsr166-tck:
+    name: JSR-166 concurrency TCK (Java ${{ matrix.java }})
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'jsr166') &&
+      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - run: .github/scripts/setup-linux.sh
+      - id: jdk
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: ${{ matrix.java }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ext-jsr166
+          shared-key: ext-suites-linux-x64
+      - run: cargo build --release --locked -p ristretto_java --bin java
+      - name: Run JSR-166 TCK on Ristretto (Java ${{ matrix.java }})
+        run: |
+          python3 tests/external/jsr166/run_jsr166_tck.py \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --java-version "${{ matrix.java }}" \
+            --ristretto-java target/release/java \
+            --engines jit \
+            --out-json target/external/jsr166-java${{ matrix.java }}.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-jsr166-java${{ matrix.java }}
+          path: target/external/
+          retention-days: 14
+
+  oss-runtime:
+    name: OSS Maven suites on Ristretto JVM (Java ${{ matrix.java }})
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'oss-runtime') &&
+      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - run: .github/scripts/setup-linux.sh
+      - id: jdk
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: ${{ matrix.java }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ext-oss
+          shared-key: ext-suites-linux-x64
+      - run: cargo build --release --locked -p ristretto_java --bin java
+      - name: Execute OSS Maven test suites on Ristretto (Java ${{ matrix.java }})
+        run: |
+          python3 tests/external/oss_runtime/run_oss_suites.py \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --java-version "${{ matrix.java }}" \
+            --ristretto-java target/release/java \
+            --projects slf4j-api gson commons-lang jackson-core \
+            --out-json target/external/oss_runtime-java${{ matrix.java }}.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-oss-runtime-java${{ matrix.java }}
+          path: target/external/
+          retention-days: 14
+
+  app-benchmarks:
+    name: Application & subsystem suites (${{ matrix.suite }} Java ${{ matrix.java }})
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == matrix.suite) &&
+      (github.event_name != 'workflow_dispatch' || inputs.java_version == 'all' || inputs.java_version == matrix.java)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [ dacapo, renaissance, gc-extended, jmh ]
+        java: [ '8', '11', '17', '21', '25' ]
+        exclude:
+          # DaCapo 23.11 Chopin and Renaissance 0.16 require JDK 11+.
+          - suite: dacapo
+            java: '8'
+          - suite: renaissance
+            java: '8'
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - run: .github/scripts/setup-linux.sh
+      - id: jdk
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: ${{ matrix.java }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ext-bench-${{ matrix.suite }}
+          shared-key: ext-suites-linux-x64
+      - run: cargo build --release --locked -p ristretto_java --bin java
+      - name: Run DaCapo 23.11 Chopin (Java ${{ matrix.java }})
+        if: ${{ matrix.suite == 'dacapo' }}
+        run: |
+          python3 benchmarks/dacapo/run_dacapo.py \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --java-version "${{ matrix.java }}" \
+            --ristretto-java target/release/java \
+            --workloads avrora fop luindex lusearch pmd sunflow zxing \
+            --size small --iterations 3 \
+            --out-json target/external/dacapo-java${{ matrix.java }}.json \
+            --out-bmf target/external/dacapo-java${{ matrix.java }}-bmf.json
+      - name: Run Renaissance Suite (MIT, Java ${{ matrix.java }})
+        if: ${{ matrix.suite == 'renaissance' }}
+        run: |
+          python3 benchmarks/renaissance/run_renaissance.py \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --java-version "${{ matrix.java }}" \
+            --ristretto-java target/release/java \
+            --workloads fj-kmeans future-genetic mnemonics par-mnemonics scrabble \
+            --repetitions 4 \
+            --out-json target/external/renaissance-java${{ matrix.java }}.json \
+            --out-bmf target/external/renaissance-java${{ matrix.java }}-bmf.json
+      - name: Run Extended GC Regimes (Java ${{ matrix.java }})
+        if: ${{ matrix.suite == 'gc-extended' }}
+        run: |
+          python3 benchmarks/gc/run_extended_gc.py \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --java-version "${{ matrix.java }}" \
+            --ristretto-java target/release/java \
+            --heap-mib 512 --occupancy-pct 60 --mutators 1 2 4 --workers 1 2 \
+            --seconds 5 \
+            --out-json target/external/gc_extended-java${{ matrix.java }}.json
+      - name: Run JMH Subsystem Benchmarks (Java ${{ matrix.java }})
+        if: ${{ matrix.suite == 'jmh' }}
+        run: |
+          python3 benchmarks/jmh/run_jmh.py \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --java-version "${{ matrix.java }}" \
+            --ristretto-java target/release/java \
+            --forks 1 --warmup 2 --measure 3 \
+            --out-json target/external/jmh-java${{ matrix.java }}.json \
+            --out-bmf target/external/jmh-java${{ matrix.java }}-bmf.json
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-${{ matrix.suite }}-java${{ matrix.java }}
+          path: target/external/
+          retention-days: 14

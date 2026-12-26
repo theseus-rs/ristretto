@@ -95,6 +95,18 @@ jobs:
           - compiler_workspace_incremental_edits
           - compiler_options_argfile
           - lsp_jsonrpc_and_formatter
+          # jit & structured verifier differential fuzzing
+          - jit_regvm_differential
+          - classfile_verifier_structured
+          # vm archive & wire protocol fuzzing
+          - cds_archive_from_bytes
+          - vm_jdwp_packet_from_bytes
+          # jdk tool parser fuzzing
+          - appletviewer_html_from_str
+          - javaws_jnlp_from_str
+          - keytool_vm_options
+          - jarsigner_vm_options
+          - javadoc_vm_options_and_comments
         include:
           - target: base_type_parse
             option: -max_len=1

@@ -40,7 +40,12 @@ parking_lot = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
+
+[[bench]]
+harness = false
+name = "gc"
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = { workspace = true }

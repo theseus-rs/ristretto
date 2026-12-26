@@ -1,0 +1,95 @@
+version = 2
+suite = "tools/java"
+id_prefix = "TOOL.JAVA."
+
+[spec]
+java = "https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html"
+
+[[case]]
+id = "TOOL.JAVA.CLASSPATH_AND_PROPERTIES"
+spec = ["java"]
+java = "$all"
+tool = "java"
+oracle = "differential"
+tool_args = [
+  "-Dristretto.demo=ok",
+  "-cp",
+  "{class_dir}",
+  "Main",
+  "alpha",
+  "beta",
+]
+expect = "Launches a class from -cp with -D system properties and forwards CLI arguments identically to reference java."
+
+[[case]]
+id = "TOOL.JAVA.EXECUTABLE_JAR_PIPELINE"
+spec = ["java"]
+java = "$all"
+tool = "java"
+oracle = "spec"
+expect = "Creates an executable JAR with Main-Class and launches it with java -jar."
+
+[[case.pipeline]]
+tool = "jar"
+args = ["cfe", "{work_dir}/runnable.jar", "JarEntry", "-C", "{class_dir}", "JarEntry.class"]
+expect_files = ["runnable.jar"]
+
+[[case.pipeline]]
+tool = "java"
+args = ["-jar", "{work_dir}/runnable.jar", "from-jar"]
+stdout_contains = ["JAR_ENTRY:from-jar"]
+
+[[case]]
+id = "TOOL.JAVA.ASSERTIONS_AND_PROPERTIES"
+spec = ["java"]
+java = "$all"
+tool = "java"
+oracle = "differential"
+tool_args = [
+  "-ea",
+  "-Ddemo.flag=enabled",
+  "-cp",
+  "{class_dir}",
+  "AssertMain",
+]
+expect = "Enables assertions (-ea) and forwards -D system properties identically to reference java."
+
+[[case]]
+id = "TOOL.JAVA.CDS_DUMP_AND_AUTO"
+spec = ["java"]
+java = "$jdk11_plus"
+tool = "java"
+oracle = "spec"
+expect = "Dumps a Ristretto CDS archive with -Xshare:dump and executes with -Xshare:on and -Xshare:auto."
+
+[[case.pipeline]]
+tool = "java"
+args = [
+  "-Xshare:dump",
+  "-XX:SharedArchiveFile={work_dir}/app.rcds",
+  "-cp",
+  "{class_dir}",
+  "CdsMain",
+]
+expect_files = ["app.rcds"]
+stdout_contains = ["CDS_OK"]
+
+[[case.pipeline]]
+tool = "java"
+args = [
+  "-Xshare:on",
+  "-XX:SharedArchiveFile={work_dir}/app.rcds",
+  "-cp",
+  "{class_dir}",
+  "CdsMain",
+]
+stdout_contains = ["CDS_OK"]
+
+[[case]]
+id = "TOOL.JAVA.MISSING_MAIN_CLASS_ERROR"
+spec = ["java"]
+java = "$all"
+tool = "java"
+oracle = "exit_code"
+tool_args = ["-cp", "{class_dir}", "NoSuchMainClass404"]
+expect = "Exits with a non-zero status matching reference java when the main class cannot be found."

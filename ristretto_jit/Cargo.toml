@@ -33,4 +33,9 @@ wasmparser = { workspace = true }
 wasmtime = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 indexmap = { workspace = true }
+
+[[bench]]
+harness = false
+name = "jit"

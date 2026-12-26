@@ -71,6 +71,7 @@ CATEGORIES = ("awfy-micro", "awfy-macro", "scimark2")
 
 NATIVE_RUNTIMES = ("ristretto-jit", "openjdk-c2", "openjdk-c1")
 WASI_RUNTIMES = ("ristretto-wasi", "ristretto-int", "openjdk-int")
+WASI_JIT_RUNTIMES = ("ristretto-wasi-jit", "ristretto-wasi", "openjdk-c2", "openjdk-c1")
 
 
 def default_binary(profile: bool = False) -> Path:
@@ -82,6 +83,14 @@ def default_binary(profile: bool = False) -> Path:
 
 def default_wasm() -> Path:
     return ROOT / "target" / "wasm32-wasip3" / "release" / "examples" / "standard_bench.wasm"
+
+
+def default_wasi_jit_wasm() -> Path:
+    return ROOT / "target" / "wasm32-wasip3" / "release" / "examples" / "wasm_jit_guest.wasm"
+
+
+def default_wasi_jit_runner() -> Path:
+    return ROOT / "web" / "scripts" / "run-wasi-jit-guest.mjs"
 
 
 def java_exe(jdk: Path) -> Path:
@@ -343,12 +352,40 @@ def build_command(
     wasm_path: Path | None,
     wasmtime_bin: Path | None,
     wasm_jdk: Path | None = None,
+    wasi_jit_wasm: Path | None = None,
+    node_bin: Path | None = None,
+    wasi_jit_runner: Path | None = None,
 ) -> list[str]:
     driver_args = ["StandardBenchDriver", bench.name, str(warmup), str(measured), str(inner)]
     if runtime == "ristretto-jit":
         return [str(ristretto_bin), str(jdk), str(classes), str(heap_mib), str(workers), "jit", *driver_args]
     if runtime == "ristretto-int":
         return [str(ristretto_bin), str(jdk), str(classes), str(heap_mib), str(workers), "int", *driver_args]
+    if runtime == "ristretto-wasi-jit":
+        assert wasi_jit_wasm is not None and node_bin is not None
+        runner_script = wasi_jit_runner or default_wasi_jit_runner()
+        guest_jdk = wasm_jdk or jdk
+        return [
+            str(node_bin),
+            str(runner_script),
+            "--wasm",
+            str(wasi_jit_wasm),
+            "--dir",
+            f"{guest_jdk}:/jdk",
+            "--dir",
+            f"{classes}:/classes",
+            "--",
+            "--java-home",
+            "/jdk",
+            "--class-path",
+            "/classes",
+            "--heap-mib",
+            str(heap_mib),
+            "--main-class",
+            driver_args[0],
+            "--",
+            *driver_args[1:],
+        ]
     if runtime == "ristretto-wasi":
         assert wasm_path is not None and wasmtime_bin is not None
         guest_jdk = wasm_jdk or jdk
@@ -737,12 +774,15 @@ def run_profile_mode(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run AWFY + SciMark2 comparison against OpenJDK 25")
-    parser.add_argument("--mode", choices=("native", "wasi", "profile"), required=True)
+    parser.add_argument("--mode", choices=("native", "wasi", "wasi-jit", "profile"), required=True)
     parser.add_argument("--jdk", type=Path, required=True, help="Path to OpenJDK 25 home")
     parser.add_argument("--wasm-jdk", type=Path, default=None, help="Linux/POSIX OpenJDK 25 home for WASI guest (required when host is Windows)")
     parser.add_argument("--ristretto", type=Path, default=default_binary(False))
     parser.add_argument("--profile-binary", type=Path, default=default_binary(True))
     parser.add_argument("--wasm", type=Path, default=default_wasm())
+    parser.add_argument("--wasi-jit-wasm", type=Path, default=default_wasi_jit_wasm())
+    parser.add_argument("--wasi-jit-runner", type=Path, default=default_wasi_jit_runner())
+    parser.add_argument("--node", type=Path, default=Path("node"))
     parser.add_argument("--wasmtime", type=Path, default=None)
     parser.add_argument("--benchmarks", nargs="+", choices=list(BENCHMARK_BY_NAME.keys()), default=None)
     parser.add_argument("--cpus", nargs="+", type=int, default=None)
@@ -759,7 +799,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.warmup is None:
-        args.warmup = 10 if args.mode in ("native", "profile") else 2
+        args.warmup = 10 if args.mode in ("native", "profile") else (5 if args.mode == "wasi-jit" else 2)
     if args.measured is None:
         args.measured = 10 if args.mode in ("native", "profile") else 5
 
@@ -802,6 +842,17 @@ def main() -> int:
         baseline_rt = "openjdk-c2"
         if not args.ristretto.is_file():
             raise FileNotFoundError(f"Ristretto binary not found: {args.ristretto}")
+    elif args.mode == "wasi-jit":
+        runtimes = WASI_JIT_RUNTIMES
+        baseline_rt = "openjdk-c2"
+        if not args.wasi_jit_wasm.is_file():
+            raise FileNotFoundError(f"WASI JIT guest module not found: {args.wasi_jit_wasm}")
+        if not args.wasi_jit_runner.is_file():
+            raise FileNotFoundError(f"WASI JIT runner script not found: {args.wasi_jit_runner}")
+        if not args.wasm.is_file():
+            raise FileNotFoundError(f"WASI module not found: {args.wasm}")
+        if not args.wasmtime or not args.wasmtime.is_file():
+            raise FileNotFoundError(f"Wasmtime binary not found: {args.wasmtime}")
     else:
         runtimes = WASI_RUNTIMES
         baseline_rt = "openjdk-int"
@@ -831,7 +882,7 @@ def main() -> int:
 
     with raw_jsonl.open("w", encoding="utf-8") as log_f:
         for idx_j, (rep, bench, rt) in enumerate(jobs, start=1):
-            inner = bench.native_inner if args.mode == "native" else bench.wasi_inner
+            inner = bench.native_inner if args.mode in ("native", "wasi-jit") else bench.wasi_inner
             cmd = build_command(
                 rt,
                 bench,
@@ -844,9 +895,12 @@ def main() -> int:
                 args.workers,
                 args.cpus,
                 args.ristretto,
-                args.wasm if args.mode == "wasi" else None,
-                args.wasmtime if args.mode == "wasi" else None,
+                args.wasm if args.mode in ("wasi", "wasi-jit") else None,
+                args.wasmtime if args.mode in ("wasi", "wasi-jit") else None,
                 args.wasm_jdk.resolve() if args.wasm_jdk else None,
+                args.wasi_jit_wasm if args.mode == "wasi-jit" else None,
+                args.node if args.mode == "wasi-jit" else None,
+                args.wasi_jit_runner if args.mode == "wasi-jit" else None,
             )
             res = execute_process(cmd, timeout=args.timeout, cpus=args.cpus)
             if res["affinity_enforced"]:

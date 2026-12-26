@@ -34,8 +34,13 @@ rustls = { workspace = true, features = ["ring"], optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 
 [dev-dependencies]
+criterion = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+
+[[bench]]
+harness = false
+name = "resolver"
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -4,8 +4,8 @@ use super::inliner::{VmInlineProvider, preload_inline_provider};
 #[cfg(not(target_family = "wasm"))]
 use super::policy::can_redefine_classes;
 use super::policy::{
-    is_daemon_blocking_method, is_jdk_class_name, is_stack_sensitive_method, log_fast_jit_outcome,
-    log_fast_jit_symbol,
+    is_daemon_blocking_method, is_jdk_class_name, is_stack_sensitive_method,
+    jit_stress_xcomp_enabled, log_fast_jit_outcome, log_fast_jit_symbol,
 };
 use super::profiling::{collect_inlined_class_ptrs, tier2_call_threshold};
 use super::{ChaCompileGuard, Compiler, FastCacheEntry, FastInvocationEntry, cache_key};
@@ -348,7 +348,10 @@ impl Compiler {
             }
             drop(inv_entry);
             #[cfg(not(target_family = "wasm"))]
-            if self.batch_compilation_enabled && !can_redefine_classes(vm) {
+            if self.batch_compilation_enabled
+                && !jit_stress_xcomp_enabled()
+                && !can_redefine_classes(vm)
+            {
                 self.enqueue_tier1_background(vm, class, method);
                 return None;
             }
@@ -382,7 +385,9 @@ impl Compiler {
         // tasks cleanly instead of trapping them inside `block_in_place`.
         // Eagerly compile `VectorSupport` intrinsics so 128-bit Cranelift SIMD kicks in immediately.
         let has_loop = ristretto_jit::fast::FastCompiler::has_loop(method.definition());
+        let stress_xcomp = jit_stress_xcomp_enabled();
         let eager = name == "jdk/internal/vm/vector/VectorSupport"
+            || (stress_xcomp && method_name != "<clinit>")
             || (!is_jdk
                 && method_name != "<clinit>"
                 && (!self.batch_compilation_enabled

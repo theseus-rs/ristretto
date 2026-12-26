@@ -138,6 +138,33 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(len(awfy_macro), 5)
         self.assertEqual(len(scimark), 5)
 
+    def test_wasi_jit_command_builder(self) -> None:
+        bench = runner.BENCHMARK_BY_NAME["Mandelbrot"]
+        cmd = runner.build_command(
+            "ristretto-wasi-jit",
+            bench,
+            bench.native_inner,
+            5,
+            5,
+            Path("/jdk"),
+            Path("/classes"),
+            256,
+            0,
+            None,
+            Path("/ristretto"),
+            Path("/standard.wasm"),
+            Path("/wasmtime"),
+            Path("/linux-jdk"),
+            Path("/wasm_jit_guest.wasm"),
+            Path("node"),
+            Path("/run-wasi-jit-guest.mjs"),
+        )
+        self.assertEqual(cmd[0], "node")
+        self.assertIn("--wasm", cmd)
+        self.assertIn("StandardBenchDriver", cmd)
+        self.assertIn("Mandelbrot", cmd)
+        self.assertIn("ristretto-wasi-jit", plotter.RUNTIME_META)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 
 RUNTIME_META: dict[str, tuple[str, str, bool]] = {
     "ristretto-jit": ("Ristretto Immix JIT", "#0072b2", True),
+    "ristretto-wasi-jit": ("Ristretto Wasm JIT (wasm32-wasip3)", "#56b4e9", True),
     "openjdk-c2": ("OpenJDK 25 C2 (Default)", "#e69f00", False),
     "openjdk-c1": ("OpenJDK 25 C1 (Tier 1)", "#009e73", False),
     "ristretto-wasi": ("Ristretto WASI (wasm32-wasip3)", "#0072b2", True),

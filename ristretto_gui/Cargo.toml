@@ -33,6 +33,13 @@ rfd = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+harness = false
+name = "gui"
+
 [features]
 default = ["native"]
 native = [
