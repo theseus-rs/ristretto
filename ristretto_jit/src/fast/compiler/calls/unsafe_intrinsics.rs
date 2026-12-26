@@ -1,0 +1,1612 @@
+//! Direct Cranelift IR lowering for hot `jdk/internal/misc/Unsafe` and `sun/misc/Unsafe`
+//! off-heap (`base == null`) and primitive-array (`base != null`) memory and atomic CAS operations.
+//!
+//! - **Off-heap (`base == null`, native 64-bit)**: verifies `ctx.native_mem_occupancy != null`
+//!   (enabled iff foreign host memory access is permitted), `addr >= 0x1_0000`, alignment /
+//!   single-2 MiB-bucket containment, and a `0` bit in `NativeMemory`'s lock-free occupancy
+//!   bitmap before issuing a direct hardware load/store/CAS with JMM ordering.
+//! - **Primitive arrays (`base != null`, native 64-bit & `wasm32`)**: verifies `type_id` is in
+//!   `[TYPE_ID_BOOLEAN_ARRAY..=TYPE_ID_DOUBLE_ARRAY]`, checks overflow-proof byte bounds
+//!   (`byte_len >= N && (offset as u64) <= byte_len - N`), and accesses the flat array payload
+//!   directly.
+//! - Any guard miss (VM-managed `NativeMemory`, OOB/UAF, foreign access disabled, unaligned
+//!   ordered access, reference arrays, instance/static field slot indices, or null `Unsafe`
+//!   receiver) falls through cleanly to the cold `CallIc` fallback.
+
+use super::super::{EmitCtx, emit_seqcst_store, i64_to_ptr, ptr_to_i64};
+use crate::fast::abi::{
+    FAST_CLASS_MIRROR_SLOTS, MANAGED_OCCUPANCY_BITS, MANAGED_OCCUPANCY_BUCKET_BYTES,
+    MANAGED_OCCUPANCY_SHIFT,
+};
+use crate::instruction::CallTarget;
+use cranelift::codegen::ir::{AtomicRmwOp, BlockArg, MemFlagsData};
+use cranelift::prelude::*;
+use ristretto_classfile::{Constant, ConstantPool};
+
+/// Minimum foreign host virtual address permitted for direct off-heap `Unsafe` lowering
+/// (matches `ristretto_intrinsics::foreign_memory::MIN_FOREIGN_HOST_ADDRESS`).
+const MIN_FOREIGN_HOST_ADDRESS: i64 = 0x1_0000;
+
+/// Packed 2-bit element-size shift table indexed by `(type_id - 1) * 2` for
+/// `TYPE_ID_BOOLEAN_ARRAY (1)` through `TYPE_ID_DOUBLE_ARRAY (8)`:
+/// `1:bool(0), 2:byte(0), 3:char(1), 4:short(1), 5:int(2), 6:long(3), 7:float(2), 8:double(3)`.
+const PRIM_ARRAY_SHIFT_TABLE: i64 = 0xEE50;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnsafeMemOrder {
+    Plain,
+    Opaque,
+    Acquire,
+    Release,
+    Volatile,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnsafeElem {
+    Boolean,
+    Byte,
+    Char,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+}
+
+impl UnsafeElem {
+    #[inline]
+    const fn byte_width(self) -> usize {
+        match self {
+            Self::Boolean | Self::Byte => 1,
+            Self::Char | Self::Short => 2,
+            Self::Int | Self::Float => 4,
+            Self::Long | Self::Double => 8,
+        }
+    }
+
+    #[inline]
+    const fn mem_type(self) -> Type {
+        match self {
+            Self::Boolean | Self::Byte => types::I8,
+            Self::Char | Self::Short => types::I16,
+            Self::Int | Self::Float => types::I32,
+            Self::Long | Self::Double => types::I64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnsafeRefOp {
+    Get { order: UnsafeMemOrder },
+    Put { order: UnsafeMemOrder },
+    Cas { return_bool: bool },
+    Xchg,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnsafePrimOp {
+    Get {
+        elem: UnsafeElem,
+        order: UnsafeMemOrder,
+        has_base: bool,
+        unaligned_big_endian_arg: bool,
+    },
+    Put {
+        elem: UnsafeElem,
+        order: UnsafeMemOrder,
+        has_base: bool,
+        unaligned_big_endian_arg: bool,
+    },
+    Cas {
+        is_long: bool,
+        return_bool: bool,
+    },
+    Rmw {
+        is_long: bool,
+        is_add: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum UnsafeInlineOp {
+    Prim(UnsafePrimOp),
+    Ref(UnsafeRefOp),
+}
+
+impl UnsafeInlineOp {
+    #[inline]
+    pub(super) const fn expected_raw_args(self) -> usize {
+        match self {
+            Self::Prim(UnsafePrimOp::Get {
+                has_base: false, ..
+            }) => 2,
+            Self::Prim(
+                UnsafePrimOp::Get {
+                    has_base: true,
+                    unaligned_big_endian_arg: false,
+                    ..
+                }
+                | UnsafePrimOp::Put {
+                    has_base: false, ..
+                },
+            )
+            | Self::Ref(UnsafeRefOp::Get { .. }) => 3,
+            Self::Prim(
+                UnsafePrimOp::Get {
+                    has_base: true,
+                    unaligned_big_endian_arg: true,
+                    ..
+                }
+                | UnsafePrimOp::Put {
+                    has_base: true,
+                    unaligned_big_endian_arg: false,
+                    ..
+                }
+                | UnsafePrimOp::Rmw { .. },
+            )
+            | Self::Ref(UnsafeRefOp::Put { .. } | UnsafeRefOp::Xchg) => 4,
+            Self::Prim(
+                UnsafePrimOp::Put {
+                    has_base: true,
+                    unaligned_big_endian_arg: true,
+                    ..
+                }
+                | UnsafePrimOp::Cas { .. },
+            )
+            | Self::Ref(UnsafeRefOp::Cas { .. }) => 5,
+        }
+    }
+}
+
+/// Classifies an `invokevirtual` targeting `jdk/internal/misc/Unsafe` or `sun/misc/Unsafe`
+/// eligible for direct Cranelift hardware load/store/CAS lowering.
+pub(super) fn classify_unsafe_op(
+    pool: &ConstantPool<'_>,
+    target: CallTarget,
+) -> Option<UnsafeInlineOp> {
+    let CallTarget::Virtual(index) = target else {
+        return None;
+    };
+    let Some(Constant::MethodRef {
+        class_index,
+        name_and_type_index,
+    }) = pool.get(index)
+    else {
+        return None;
+    };
+    let class_name = pool.try_get_class(*class_index).ok()?.as_bytes();
+    if class_name != b"jdk/internal/misc/Unsafe" && class_name != b"sun/misc/Unsafe" {
+        return None;
+    }
+    let (name_idx, desc_idx) = pool.try_get_name_and_type(*name_and_type_index).ok()?;
+    let method_name = pool.try_get_utf8(*name_idx).ok()?.as_bytes();
+    let descriptor = pool.try_get_utf8(*desc_idx).ok()?.as_bytes();
+
+    if let Some(ref_op) = classify_unsafe_ref_op(method_name, descriptor) {
+        return Some(UnsafeInlineOp::Ref(ref_op));
+    }
+    classify_unsafe_prim_op(method_name, descriptor).map(UnsafeInlineOp::Prim)
+}
+
+fn classify_unsafe_ref_op(method_name: &[u8], descriptor: &[u8]) -> Option<UnsafeRefOp> {
+    match (method_name, descriptor) {
+        // ---- Reference (Object, long) getters ----
+        (b"getReference" | b"getObject", b"(Ljava/lang/Object;J)Ljava/lang/Object;") => {
+            Some(UnsafeRefOp::Get {
+                order: UnsafeMemOrder::Plain,
+            })
+        }
+        (b"getReferenceOpaque", b"(Ljava/lang/Object;J)Ljava/lang/Object;") => {
+            Some(UnsafeRefOp::Get {
+                order: UnsafeMemOrder::Opaque,
+            })
+        }
+        (b"getReferenceAcquire", b"(Ljava/lang/Object;J)Ljava/lang/Object;") => {
+            Some(UnsafeRefOp::Get {
+                order: UnsafeMemOrder::Acquire,
+            })
+        }
+        (
+            b"getReferenceVolatile" | b"getObjectVolatile",
+            b"(Ljava/lang/Object;J)Ljava/lang/Object;",
+        ) => Some(UnsafeRefOp::Get {
+            order: UnsafeMemOrder::Volatile,
+        }),
+        // ---- Reference (Object, long, Object) putters ----
+        (b"putReference" | b"putObject", b"(Ljava/lang/Object;JLjava/lang/Object;)V") => {
+            Some(UnsafeRefOp::Put {
+                order: UnsafeMemOrder::Plain,
+            })
+        }
+        (b"putReferenceOpaque", b"(Ljava/lang/Object;JLjava/lang/Object;)V") => {
+            Some(UnsafeRefOp::Put {
+                order: UnsafeMemOrder::Opaque,
+            })
+        }
+        (
+            b"putReferenceRelease" | b"putOrderedObject",
+            b"(Ljava/lang/Object;JLjava/lang/Object;)V",
+        ) => Some(UnsafeRefOp::Put {
+            order: UnsafeMemOrder::Release,
+        }),
+        (
+            b"putReferenceVolatile" | b"putObjectVolatile",
+            b"(Ljava/lang/Object;JLjava/lang/Object;)V",
+        ) => Some(UnsafeRefOp::Put {
+            order: UnsafeMemOrder::Volatile,
+        }),
+        // ---- Atomic reference CAS / XCHG ----
+        (
+            b"compareAndSetReference" | b"compareAndSetObject" | b"compareAndSwapObject",
+            b"(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+        ) => Some(UnsafeRefOp::Cas { return_bool: true }),
+        (
+            b"compareAndExchangeReference" | b"compareAndExchangeObject",
+            b"(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+        ) => Some(UnsafeRefOp::Cas { return_bool: false }),
+        (
+            b"getAndSetReference" | b"getAndSetObject",
+            b"(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;",
+        ) => Some(UnsafeRefOp::Xchg),
+        _ => None,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single exhaustive dispatch table covering all primitive Unsafe memory and CAS overloads"
+)]
+fn classify_unsafe_prim_op(method_name: &[u8], descriptor: &[u8]) -> Option<UnsafePrimOp> {
+    match (method_name, descriptor) {
+        // ---- (Object, long) getters ----
+        (b"getBoolean", b"(Ljava/lang/Object;J)Z") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getBooleanOpaque", b"(Ljava/lang/Object;J)Z") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getBooleanAcquire", b"(Ljava/lang/Object;J)Z") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getBooleanVolatile", b"(Ljava/lang/Object;J)Z") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getByte", b"(Ljava/lang/Object;J)B") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getByteOpaque", b"(Ljava/lang/Object;J)B") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getByteAcquire", b"(Ljava/lang/Object;J)B") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getByteVolatile", b"(Ljava/lang/Object;J)B") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getChar" | b"getCharUnaligned", b"(Ljava/lang/Object;J)C") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getCharUnaligned", b"(Ljava/lang/Object;JZ)C") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"getCharOpaque", b"(Ljava/lang/Object;J)C") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getCharAcquire", b"(Ljava/lang/Object;J)C") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getCharVolatile", b"(Ljava/lang/Object;J)C") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getShort" | b"getShortUnaligned", b"(Ljava/lang/Object;J)S") => {
+            Some(UnsafePrimOp::Get {
+                elem: UnsafeElem::Short,
+                order: UnsafeMemOrder::Plain,
+                has_base: true,
+                unaligned_big_endian_arg: false,
+            })
+        }
+        (b"getShortUnaligned", b"(Ljava/lang/Object;JZ)S") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"getShortOpaque", b"(Ljava/lang/Object;J)S") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getShortAcquire", b"(Ljava/lang/Object;J)S") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getShortVolatile", b"(Ljava/lang/Object;J)S") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getInt" | b"getIntUnaligned", b"(Ljava/lang/Object;J)I") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getIntUnaligned", b"(Ljava/lang/Object;JZ)I") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"getIntOpaque", b"(Ljava/lang/Object;J)I") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getIntAcquire", b"(Ljava/lang/Object;J)I") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getIntVolatile", b"(Ljava/lang/Object;J)I") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getLong" | b"getLongUnaligned", b"(Ljava/lang/Object;J)J") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getLongUnaligned", b"(Ljava/lang/Object;JZ)J") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"getLongOpaque", b"(Ljava/lang/Object;J)J") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getLongAcquire", b"(Ljava/lang/Object;J)J") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getLongVolatile", b"(Ljava/lang/Object;J)J") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getFloat", b"(Ljava/lang/Object;J)F") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getFloatOpaque", b"(Ljava/lang/Object;J)F") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getFloatAcquire", b"(Ljava/lang/Object;J)F") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getFloatVolatile", b"(Ljava/lang/Object;J)F") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getDouble", b"(Ljava/lang/Object;J)D") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getDoubleOpaque", b"(Ljava/lang/Object;J)D") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getDoubleAcquire", b"(Ljava/lang/Object;J)D") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Acquire,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getDoubleVolatile", b"(Ljava/lang/Object;J)D") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+
+        // ---- Direct off-heap (long) getters ----
+        (b"getByte", b"(J)B") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getChar", b"(J)C") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getShort", b"(J)S") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getInt", b"(J)I") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getLong" | b"getAddress", b"(J)J") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getFloat", b"(J)F") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"getDouble", b"(J)D") => Some(UnsafePrimOp::Get {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+
+        // ---- (Object, long, val) putters ----
+        (b"putBoolean", b"(Ljava/lang/Object;JZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putBooleanOpaque", b"(Ljava/lang/Object;JZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putBooleanRelease", b"(Ljava/lang/Object;JZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Release,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putBooleanVolatile", b"(Ljava/lang/Object;JZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Boolean,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putByte", b"(Ljava/lang/Object;JB)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putByteOpaque", b"(Ljava/lang/Object;JB)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putByteRelease", b"(Ljava/lang/Object;JB)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Release,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putByteVolatile", b"(Ljava/lang/Object;JB)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putChar" | b"putCharUnaligned", b"(Ljava/lang/Object;JC)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putCharUnaligned", b"(Ljava/lang/Object;JCZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"putCharOpaque", b"(Ljava/lang/Object;JC)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putCharRelease", b"(Ljava/lang/Object;JC)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Release,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putCharVolatile", b"(Ljava/lang/Object;JC)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putShort" | b"putShortUnaligned", b"(Ljava/lang/Object;JS)V") => {
+            Some(UnsafePrimOp::Put {
+                elem: UnsafeElem::Short,
+                order: UnsafeMemOrder::Plain,
+                has_base: true,
+                unaligned_big_endian_arg: false,
+            })
+        }
+        (b"putShortUnaligned", b"(Ljava/lang/Object;JSZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"putShortOpaque", b"(Ljava/lang/Object;JS)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putShortRelease", b"(Ljava/lang/Object;JS)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Release,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putShortVolatile", b"(Ljava/lang/Object;JS)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putInt" | b"putIntUnaligned", b"(Ljava/lang/Object;JI)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putIntUnaligned", b"(Ljava/lang/Object;JIZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"putIntOpaque", b"(Ljava/lang/Object;JI)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putIntRelease" | b"putOrderedInt", b"(Ljava/lang/Object;JI)V") => {
+            Some(UnsafePrimOp::Put {
+                elem: UnsafeElem::Int,
+                order: UnsafeMemOrder::Release,
+                has_base: true,
+                unaligned_big_endian_arg: false,
+            })
+        }
+        (b"putIntVolatile", b"(Ljava/lang/Object;JI)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putLong" | b"putLongUnaligned", b"(Ljava/lang/Object;JJ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putLongUnaligned", b"(Ljava/lang/Object;JJZ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: true,
+        }),
+        (b"putLongOpaque", b"(Ljava/lang/Object;JJ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putLongRelease" | b"putOrderedLong", b"(Ljava/lang/Object;JJ)V") => {
+            Some(UnsafePrimOp::Put {
+                elem: UnsafeElem::Long,
+                order: UnsafeMemOrder::Release,
+                has_base: true,
+                unaligned_big_endian_arg: false,
+            })
+        }
+        (b"putLongVolatile", b"(Ljava/lang/Object;JJ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putFloat", b"(Ljava/lang/Object;JF)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putFloatOpaque", b"(Ljava/lang/Object;JF)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putFloatRelease", b"(Ljava/lang/Object;JF)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Release,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putFloatVolatile", b"(Ljava/lang/Object;JF)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putDouble", b"(Ljava/lang/Object;JD)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Plain,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putDoubleOpaque", b"(Ljava/lang/Object;JD)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Opaque,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putDoubleRelease", b"(Ljava/lang/Object;JD)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Release,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putDoubleVolatile", b"(Ljava/lang/Object;JD)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Volatile,
+            has_base: true,
+            unaligned_big_endian_arg: false,
+        }),
+
+        // ---- Direct off-heap (long, val) putters ----
+        (b"putByte", b"(JB)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Byte,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putChar", b"(JC)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Char,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putShort", b"(JS)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Short,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putInt", b"(JI)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Int,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putLong" | b"putAddress", b"(JJ)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Long,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putFloat", b"(JF)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Float,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+        (b"putDouble", b"(JD)V") => Some(UnsafePrimOp::Put {
+            elem: UnsafeElem::Double,
+            order: UnsafeMemOrder::Plain,
+            has_base: false,
+            unaligned_big_endian_arg: false,
+        }),
+
+        // ---- Atomic CAS (int / long) ----
+        (b"compareAndSetInt" | b"compareAndSwapInt", b"(Ljava/lang/Object;JII)Z") => {
+            Some(UnsafePrimOp::Cas {
+                is_long: false,
+                return_bool: true,
+            })
+        }
+        (b"compareAndExchangeInt", b"(Ljava/lang/Object;JII)I") => Some(UnsafePrimOp::Cas {
+            is_long: false,
+            return_bool: false,
+        }),
+        (b"compareAndSetLong" | b"compareAndSwapLong", b"(Ljava/lang/Object;JJJ)Z") => {
+            Some(UnsafePrimOp::Cas {
+                is_long: true,
+                return_bool: true,
+            })
+        }
+        (b"compareAndExchangeLong", b"(Ljava/lang/Object;JJJ)J") => Some(UnsafePrimOp::Cas {
+            is_long: true,
+            return_bool: false,
+        }),
+        // ---- Atomic RMW (getAndAdd / getAndSet int / long) ----
+        (b"getAndAddInt", b"(Ljava/lang/Object;JI)I") => Some(UnsafePrimOp::Rmw {
+            is_long: false,
+            is_add: true,
+        }),
+        (b"getAndAddLong", b"(Ljava/lang/Object;JJ)J") => Some(UnsafePrimOp::Rmw {
+            is_long: true,
+            is_add: true,
+        }),
+        (b"getAndSetInt", b"(Ljava/lang/Object;JI)I") => Some(UnsafePrimOp::Rmw {
+            is_long: false,
+            is_add: false,
+        }),
+        (b"getAndSetLong", b"(Ljava/lang/Object;JJ)J") => Some(UnsafePrimOp::Rmw {
+            is_long: true,
+            is_add: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Emits the inline hardware fast path for reference `Unsafe` loads, stores, CAS, and XCHG across
+/// both reference arrays (`FastInstanceMeta::FLAG_REF_ARRAY`) and non-`Reference` object instances
+/// (exact slot verified via `FastInstanceMeta::all_ref_word_bitmap`), including full SATB and
+/// generational card-table barriers.
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_wrap,
+    clippy::missing_asserts_for_indexing,
+    reason = "single unified lowering covering reference-array and object-instance reference Unsafe ops with SATB and card barriers"
+)]
+fn emit_unsafe_ref_fast_path(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    op: UnsafeRefOp,
+    raw_args: &[Value],
+    call_ic_fallback: Block,
+    done_block: Block,
+) {
+    let ro = MemFlagsData::trusted().with_readonly(true);
+    let ptr_type = emit.ptr_type;
+    let recv = i64_to_ptr(builder, ptr_type, raw_args[0]);
+    if !emit.barrier_elision.is_known_non_null(recv) {
+        let recv_ok = builder.create_block();
+        builder
+            .ins()
+            .brif(recv, recv_ok, &[], call_ic_fallback, &[]);
+        builder.switch_to_block(recv_ok);
+    }
+
+    let base_ptr = i64_to_ptr(builder, ptr_type, raw_args[1]);
+    let base_ok = builder.create_block();
+    builder
+        .ins()
+        .brif(base_ptr, base_ok, &[], call_ic_fallback, &[]);
+    builder.switch_to_block(base_ok);
+
+    let offset = raw_args[2];
+    let ptr_bytes = i64::from(emit.abi.ptr_bytes);
+    let misalign = builder.ins().band_imm_u(offset, ptr_bytes - 1);
+    let align_ok = builder.create_block();
+    builder
+        .ins()
+        .brif(misalign, call_ic_fallback, &[], align_ok, &[]);
+    builder.switch_to_block(align_ok);
+
+    let tid = builder
+        .ins()
+        .load(types::I32, ro, base_ptr, emit.heap.type_id_offset as i32);
+    let meta_base = builder
+        .ins()
+        .load(ptr_type, ro, emit.ctx_ptr, emit.abi.ctx_instance_meta);
+    let has_meta = builder.ins().icmp_imm_s(IntCC::NotEqual, meta_base, 0);
+    let not_prim_arr = builder.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, tid, 8);
+    let tid_in_tbl =
+        builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, tid, FAST_CLASS_MIRROR_SLOTS as i64);
+    let can_meta = builder.ins().band(has_meta, not_prim_arr);
+    let can_meta = builder.ins().band(can_meta, tid_in_tbl);
+    let meta_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(can_meta, meta_blk, &[], call_ic_fallback, &[]);
+
+    builder.switch_to_block(meta_blk);
+    let tid_ptr = if ptr_type == types::I64 {
+        builder.ins().uextend(types::I64, tid)
+    } else {
+        tid
+    };
+    let meta_off = builder.ins().ishl_imm_s(tid_ptr, 4); // `size_of::<FastInstanceMeta>() == 16`
+    let entry_ptr = builder.ins().iadd(meta_base, meta_off);
+    let flags = builder.ins().load(types::I32, ro, entry_ptr, 4);
+    // Bit 2 (`4`) is `FastInstanceMeta::FLAG_REF_ARRAY`.
+    let is_ref_arr = builder.ins().band_imm_u(flags, 4);
+    let ref_arr_blk = builder.create_block();
+    let inst_blk = builder.create_block();
+    let perform_blk = builder.create_block();
+    builder.append_block_param(perform_blk, ptr_type);
+    builder
+        .ins()
+        .brif(is_ref_arr, ref_arr_blk, &[], inst_blk, &[]);
+
+    // ---- Reference array (`offset` is byte offset from array payload start) ----
+    builder.switch_to_block(ref_arr_blk);
+    let aux = builder
+        .ins()
+        .load(types::I32, ro, base_ptr, emit.heap.aux_offset as i32);
+    let aux64 = builder.ins().uextend(types::I64, aux);
+    let byte_len = builder
+        .ins()
+        .ishl_imm_s(aux64, i64::from(emit.abi.ref_shift));
+    let len_ok = builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte_len, ptr_bytes);
+    let ref_arr_bounds = builder.create_block();
+    builder
+        .ins()
+        .brif(len_ok, ref_arr_bounds, &[], call_ic_fallback, &[]);
+
+    builder.switch_to_block(ref_arr_bounds);
+    let max_off = builder.ins().iadd_imm_s(byte_len, -ptr_bytes);
+    let arr_in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, offset, max_off);
+    let ref_arr_addr = builder.create_block();
+    builder
+        .ins()
+        .brif(arr_in_bounds, ref_arr_addr, &[], call_ic_fallback, &[]);
+
+    builder.switch_to_block(ref_arr_addr);
+    let payload = builder
+        .ins()
+        .iadd_imm_s(base_ptr, i64::from(emit.heap.header_size));
+    let arr_off_ptr = i64_to_ptr(builder, ptr_type, offset);
+    let elem_addr = builder.ins().iadd(payload, arr_off_ptr);
+    builder
+        .ins()
+        .jump(perform_blk, &[BlockArg::Value(elem_addr)]);
+
+    // ---- Object instance (`offset` is flat byte offset >= HEADER_SIZE) ----
+    builder.switch_to_block(inst_blk);
+    // Reject classes with >64-word ref fields (`FLAG_OVERFLOW_REFS = 1`) or `Reference.referent`
+    // (`FLAG_HAS_REFERENT = 2`, which requires `read_referent_barrier`/`write_referent_barrier`).
+    let bad_flags = builder.ins().band_imm_u(flags, 3);
+    let inst_size_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(bad_flags, call_ic_fallback, &[], inst_size_blk, &[]);
+
+    builder.switch_to_block(inst_size_blk);
+    let inst_size = builder.ins().load(types::I32, ro, entry_ptr, 0);
+    let hdr_plus_ptr = i64::from(emit.heap.header_size) + ptr_bytes;
+    let size_ok =
+        builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, inst_size, hdr_plus_ptr);
+    let inst_bounds_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(size_ok, inst_bounds_blk, &[], call_ic_fallback, &[]);
+
+    builder.switch_to_block(inst_bounds_blk);
+    let rel = builder
+        .ins()
+        .iadd_imm_s(offset, -i64::from(emit.heap.header_size));
+    let inst_size64 = builder.ins().uextend(types::I64, inst_size);
+    let max_rel = builder.ins().iadd_imm_s(inst_size64, -hdr_plus_ptr);
+    let inst_in_bounds = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, rel, max_rel);
+    let inst_bmp_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(inst_in_bounds, inst_bmp_blk, &[], call_ic_fallback, &[]);
+
+    builder.switch_to_block(inst_bmp_blk);
+    let w = builder.ins().ushr_imm_u(rel, i64::from(emit.abi.ref_shift));
+    let w_in_bmp = builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, w, 64);
+    let inst_bit_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(w_in_bmp, inst_bit_blk, &[], call_ic_fallback, &[]);
+
+    builder.switch_to_block(inst_bit_blk);
+    let ref_bitmap = builder.ins().load(types::I64, ro, entry_ptr, 8);
+    let shifted = builder.ins().ushr(ref_bitmap, w);
+    let is_ref_slot = builder.ins().band_imm_u(shifted, 1);
+    let inst_addr_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(is_ref_slot, inst_addr_blk, &[], call_ic_fallback, &[]);
+
+    builder.switch_to_block(inst_addr_blk);
+    let inst_off_ptr = i64_to_ptr(builder, ptr_type, offset);
+    let inst_slot_addr = builder.ins().iadd(base_ptr, inst_off_ptr);
+    builder
+        .ins()
+        .jump(perform_blk, &[BlockArg::Value(inst_slot_addr)]);
+
+    // ---- Perform memory op with GC barriers ----
+    builder.switch_to_block(perform_blk);
+    let addr = builder.block_params(perform_blk)[0];
+    match op {
+        UnsafeRefOp::Get { order } => {
+            let val = match order {
+                UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire | UnsafeMemOrder::Volatile => {
+                    builder
+                        .ins()
+                        .atomic_load(ptr_type, MemFlagsData::trusted(), addr)
+                }
+                UnsafeMemOrder::Plain | UnsafeMemOrder::Release => {
+                    builder
+                        .ins()
+                        .load(ptr_type, MemFlagsData::trusted(), addr, 0)
+                }
+            };
+            let encoded = ptr_to_i64(builder, ptr_type, val);
+            builder.ins().jump(done_block, &[BlockArg::Value(encoded)]);
+        }
+        UnsafeRefOp::Put { order } => {
+            let new_val = i64_to_ptr(builder, ptr_type, raw_args[3]);
+            emit.emit_satb_pre_write_slot(builder, addr);
+            match order {
+                UnsafeMemOrder::Volatile => {
+                    emit_seqcst_store(builder, emit.isa, new_val, addr);
+                }
+                UnsafeMemOrder::Release => {
+                    if emit.isa.name() == "x64" {
+                        builder
+                            .ins()
+                            .store(MemFlagsData::trusted(), new_val, addr, 0);
+                    } else {
+                        builder
+                            .ins()
+                            .atomic_store(MemFlagsData::trusted(), new_val, addr);
+                    }
+                }
+                UnsafeMemOrder::Plain | UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire => {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), new_val, addr, 0);
+                }
+            }
+            emit.emit_card_mark_only(builder, base_ptr, addr, new_val, false);
+            let zero64 = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(done_block, &[BlockArg::Value(zero64)]);
+        }
+        UnsafeRefOp::Cas { return_bool } => {
+            let exp = i64_to_ptr(builder, ptr_type, raw_args[3]);
+            let new_v = i64_to_ptr(builder, ptr_type, raw_args[4]);
+            let prev = builder
+                .ins()
+                .atomic_cas(MemFlagsData::trusted(), addr, exp, new_v);
+            let succeeded = builder.ins().icmp(IntCC::Equal, prev, exp);
+            let cas_ok = builder.create_block();
+            let cas_done = builder.create_block();
+            builder.ins().brif(succeeded, cas_ok, &[], cas_done, &[]);
+
+            builder.switch_to_block(cas_ok);
+            // No safepoint exists between `atomic_cas` and the SATB/card barriers below; `prev`
+            // is the exact overwritten reference (zero TOCTOU race and zero extra memory load).
+            emit.emit_satb_barrier_for_old_val(builder, prev);
+            emit.emit_card_mark_only(builder, base_ptr, addr, new_v, false);
+            builder.ins().jump(cas_done, &[]);
+
+            builder.switch_to_block(cas_done);
+            let encoded = if return_bool {
+                builder.ins().uextend(types::I64, succeeded)
+            } else {
+                ptr_to_i64(builder, ptr_type, prev)
+            };
+            builder.ins().jump(done_block, &[BlockArg::Value(encoded)]);
+        }
+        UnsafeRefOp::Xchg => {
+            let new_v = i64_to_ptr(builder, ptr_type, raw_args[3]);
+            let prev = builder.ins().atomic_rmw(
+                ptr_type,
+                MemFlagsData::trusted(),
+                AtomicRmwOp::Xchg,
+                addr,
+                new_v,
+            );
+            emit.emit_satb_barrier_for_old_val(builder, prev);
+            emit.emit_card_mark_only(builder, base_ptr, addr, new_v, false);
+            let encoded = ptr_to_i64(builder, ptr_type, prev);
+            builder.ins().jump(done_block, &[BlockArg::Value(encoded)]);
+        }
+    }
+}
+
+/// Emits the inline hardware fast path for `op`, jumping to `done_block(result_i64)` on hit and
+/// `call_ic_fallback` on any guard miss.
+#[expect(
+    clippy::too_many_lines,
+    clippy::cast_possible_wrap,
+    clippy::missing_asserts_for_indexing,
+    reason = "single unified lowering covering off-heap occupancy guard, primitive-array bounds guard, and hardware load/store/CAS; arity is validated by classify_unsafe_inline"
+)]
+pub(super) fn emit_unsafe_inline_fast_path(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    op: UnsafeInlineOp,
+    raw_args: &[Value],
+    call_ic_fallback: Block,
+    done_block: Block,
+) {
+    let op = match op {
+        UnsafeInlineOp::Ref(ref_op) => {
+            emit_unsafe_ref_fast_path(
+                emit,
+                builder,
+                ref_op,
+                raw_args,
+                call_ic_fallback,
+                done_block,
+            );
+            return;
+        }
+        UnsafeInlineOp::Prim(prim_op) => prim_op,
+    };
+    let ro = MemFlagsData::trusted().with_readonly(true);
+    let recv = i64_to_ptr(builder, emit.ptr_type, raw_args[0]);
+    if !emit.barrier_elision.is_known_non_null(recv) {
+        let recv_ok = builder.create_block();
+        builder
+            .ins()
+            .brif(recv, recv_ok, &[], call_ic_fallback, &[]);
+        builder.switch_to_block(recv_ok);
+    }
+
+    let (has_base, width, needs_natural_alignment, mutates_memory) = match op {
+        UnsafePrimOp::Get {
+            elem,
+            order,
+            has_base,
+            ..
+        } => (
+            has_base,
+            elem.byte_width(),
+            order != UnsafeMemOrder::Plain && elem.byte_width() > 1,
+            false,
+        ),
+        UnsafePrimOp::Put {
+            elem,
+            order,
+            has_base,
+            ..
+        } => (
+            has_base,
+            elem.byte_width(),
+            order != UnsafeMemOrder::Plain && elem.byte_width() > 1,
+            true,
+        ),
+        UnsafePrimOp::Cas { is_long, .. } | UnsafePrimOp::Rmw { is_long, .. } => {
+            (true, if is_long { 8 } else { 4 }, true, true)
+        }
+    };
+
+    let offset = if has_base { raw_args[2] } else { raw_args[1] };
+
+    // On wasm32 there is no direct raw host pointer access; off-heap-only overloads always take
+    // the fallback immediately.
+    if !has_base && emit.abi.is_wasm32 {
+        builder.ins().jump(call_ic_fallback, &[]);
+        return;
+    }
+
+    let perform_blk = builder.create_block();
+    builder.append_block_param(perform_blk, emit.ptr_type);
+
+    let emit_offheap_path = |builder: &mut FunctionBuilder<'_>| {
+        let occ_ptr = builder.ins().load(
+            emit.ptr_type,
+            ro,
+            emit.ctx_ptr,
+            emit.abi.ctx_native_mem_occupancy,
+        );
+        let has_occ = builder.create_block();
+        builder
+            .ins()
+            .brif(occ_ptr, has_occ, &[], call_ic_fallback, &[]);
+        builder.switch_to_block(has_occ);
+
+        // Signed `offset >= 0x1_0000` proves `offset >= 0`, above guard page, and `offset + 8`
+        // cannot overflow.
+        let ge_min = builder.ins().icmp_imm_s(
+            IntCC::SignedGreaterThanOrEqual,
+            offset,
+            MIN_FOREIGN_HOST_ADDRESS,
+        );
+        let min_ok = builder.create_block();
+        builder
+            .ins()
+            .brif(ge_min, min_ok, &[], call_ic_fallback, &[]);
+        builder.switch_to_block(min_ok);
+
+        if width > 1 {
+            let align_ok = builder.create_block();
+            if needs_natural_alignment {
+                // Natural alignment also guarantees the access never crosses a 2 MiB bucket.
+                let misalign = builder.ins().band_imm_u(offset, (width - 1) as i64);
+                builder
+                    .ins()
+                    .brif(misalign, call_ic_fallback, &[], align_ok, &[]);
+            } else {
+                let in_bucket = builder
+                    .ins()
+                    .band_imm_u(offset, (MANAGED_OCCUPANCY_BUCKET_BYTES - 1) as i64);
+                let fits = builder.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThanOrEqual,
+                    in_bucket,
+                    (MANAGED_OCCUPANCY_BUCKET_BYTES - width) as i64,
+                );
+                builder
+                    .ins()
+                    .brif(fits, align_ok, &[], call_ic_fallback, &[]);
+            }
+            builder.switch_to_block(align_ok);
+        }
+
+        let bucket = builder
+            .ins()
+            .ushr_imm_u(offset, i64::from(MANAGED_OCCUPANCY_SHIFT));
+        let idx = builder
+            .ins()
+            .band_imm_u(bucket, (MANAGED_OCCUPANCY_BITS - 1) as i64);
+        let word_idx = builder.ins().ushr_imm_u(idx, 6);
+        let word_off = builder.ins().ishl_imm_s(word_idx, 3);
+        let word_addr = builder.ins().iadd(occ_ptr, word_off);
+        let word = builder
+            .ins()
+            .atomic_load(types::I64, MemFlagsData::trusted(), word_addr);
+        let bit_idx = builder.ins().band_imm_u(idx, 63);
+        let shifted = builder.ins().ushr(word, bit_idx);
+        let occupied = builder.ins().band_imm_u(shifted, 1);
+        builder.ins().brif(
+            occupied,
+            call_ic_fallback,
+            &[],
+            perform_blk,
+            &[BlockArg::Value(offset)],
+        );
+    };
+
+    if has_base {
+        let base_ptr = i64_to_ptr(builder, emit.ptr_type, raw_args[1]);
+        let heap_blk = builder.create_block();
+        if emit.abi.is_wasm32 {
+            builder
+                .ins()
+                .brif(base_ptr, heap_blk, &[], call_ic_fallback, &[]);
+        } else {
+            let offheap_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(base_ptr, heap_blk, &[], offheap_blk, &[]);
+            builder.switch_to_block(offheap_blk);
+            emit_offheap_path(builder);
+        }
+
+        builder.switch_to_block(heap_blk);
+        debug_assert_eq!(emit.heap.type_id_boolean_array, 1);
+        debug_assert_eq!(emit.heap.type_id_byte_array, 2);
+        debug_assert_eq!(emit.heap.type_id_char_array, 3);
+        debug_assert_eq!(emit.heap.type_id_short_array, 4);
+        debug_assert_eq!(emit.heap.type_id_int_array, 5);
+        debug_assert_eq!(emit.heap.type_id_long_array, 6);
+        debug_assert_eq!(emit.heap.type_id_float_array, 7);
+        debug_assert_eq!(emit.heap.type_id_double_array, 8);
+
+        let tid = builder
+            .ins()
+            .load(types::I32, ro, base_ptr, emit.heap.type_id_offset as i32);
+        let tid_m1 = builder.ins().iadd_imm_s(tid, -1);
+        let is_prim_arr = builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, tid_m1, 8);
+        let prim_ok = builder.create_block();
+        let inst_chk = builder.create_block();
+        builder.ins().brif(is_prim_arr, prim_ok, &[], inst_chk, &[]);
+
+        // ---- Object-instance fast path (`tid > 8`, flat byte offset `>= HEADER_SIZE`) ----
+        builder.switch_to_block(inst_chk);
+        let meta_base =
+            builder
+                .ins()
+                .load(emit.ptr_type, ro, emit.ctx_ptr, emit.abi.ctx_instance_meta);
+        let has_meta = builder.ins().icmp_imm_s(IntCC::NotEqual, meta_base, 0);
+        let tid_in_tbl =
+            builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, tid, FAST_CLASS_MIRROR_SLOTS as i64);
+        let can_inst = builder.ins().band(has_meta, tid_in_tbl);
+        let inst_meta_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(can_inst, inst_meta_blk, &[], call_ic_fallback, &[]);
+
+        builder.switch_to_block(inst_meta_blk);
+        let tid_ptr = if emit.ptr_type == types::I64 {
+            builder.ins().uextend(types::I64, tid)
+        } else {
+            tid
+        };
+        let meta_off = builder.ins().ishl_imm_s(tid_ptr, 4); // `size_of::<FastInstanceMeta>() == 16`
+        let entry_ptr = builder.ins().iadd(meta_base, meta_off);
+        let inst_size = builder.ins().load(types::I32, ro, entry_ptr, 0);
+        let hdr_plus_w = i64::from(emit.heap.header_size) + (width as i64);
+        let inst_size_ok =
+            builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, inst_size, hdr_plus_w);
+        let inst_bounds_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(inst_size_ok, inst_bounds_blk, &[], call_ic_fallback, &[]);
+
+        // Overflow-proof bounds check: `offset >= HEADER_SIZE && (offset - HEADER_SIZE) <= inst_size - HEADER_SIZE - width`.
+        // This simultaneously rejects negative offsets, header-overlapping offsets (`< 16`),
+        // `STATIC_FIELD_OFFSET_MASK` (`1 << 62`), and past-the-end offsets in one unsigned compare!
+        builder.switch_to_block(inst_bounds_blk);
+        let rel = builder
+            .ins()
+            .iadd_imm_s(offset, -i64::from(emit.heap.header_size));
+        let inst_size64 = builder.ins().uextend(types::I64, inst_size);
+        let max_rel = builder.ins().iadd_imm_s(inst_size64, -hdr_plus_w);
+        let inst_in_bounds = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, rel, max_rel);
+        let inst_align_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(inst_in_bounds, inst_align_blk, &[], call_ic_fallback, &[]);
+
+        builder.switch_to_block(inst_align_blk);
+        if needs_natural_alignment {
+            let misalign = builder.ins().band_imm_u(offset, (width - 1) as i64);
+            let inst_aligned = builder.create_block();
+            builder
+                .ins()
+                .brif(misalign, call_ic_fallback, &[], inst_aligned, &[]);
+            builder.switch_to_block(inst_aligned);
+        }
+
+        // For mutating primitive ops (`Put` / `Cas` / `Rmw`), verify no GC reference slot overlaps
+        // `[offset, offset + width)` using `FastInstanceMeta::all_ref_word_bitmap`.
+        if mutates_memory {
+            let flags = builder.ins().load(types::I32, ro, entry_ptr, 4);
+            let overflow_refs = builder.ins().band_imm_u(flags, 1);
+            let no_overflow_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(overflow_refs, call_ic_fallback, &[], no_overflow_blk, &[]);
+            builder.switch_to_block(no_overflow_blk);
+
+            let ref_bitmap = builder.ins().load(types::I64, ro, entry_ptr, 8);
+            let w0 = builder.ins().ushr_imm_u(rel, i64::from(emit.abi.ref_shift));
+            let rel_last = builder.ins().iadd_imm_s(rel, (width as i64) - 1);
+            let w1 = builder
+                .ins()
+                .ushr_imm_u(rel_last, i64::from(emit.abi.ref_shift));
+            let w1_in_bmp = builder.ins().icmp_imm_u(IntCC::UnsignedLessThan, w1, 64);
+            let bmp_chk_blk = builder.create_block();
+            let bmp_ok_blk = builder.create_block();
+            // If `w1 >= 64` and `overflow_refs == 0`, there are NO reference fields at word >= 64,
+            // so we only need to check `w0` if `w0 < 64` (conservatively fall back if `w0 < 64 && w1 >= 64`).
+            let w0_ge_64 = builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, w0, 64);
+            let hi_ok_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(w1_in_bmp, bmp_chk_blk, &[], hi_ok_blk, &[]);
+
+            builder.switch_to_block(hi_ok_blk);
+            builder
+                .ins()
+                .brif(w0_ge_64, bmp_ok_blk, &[], call_ic_fallback, &[]);
+
+            builder.switch_to_block(bmp_chk_blk);
+            let shifted0 = builder.ins().ushr(ref_bitmap, w0);
+            let shifted1 = builder.ins().ushr(ref_bitmap, w1);
+            let mut overlap = builder.ins().bor(shifted0, shifted1);
+            if width > emit.abi.ptr_bytes as usize {
+                // On 32-bit targets, an unaligned 8-byte write can span 3 pointer words (`w0`, `w0+1`, `w1`).
+                let w_mid = builder.ins().iadd_imm_s(w0, 1);
+                let shifted_mid = builder.ins().ushr(ref_bitmap, w_mid);
+                overlap = builder.ins().bor(overlap, shifted_mid);
+            }
+            let overlap_bit = builder.ins().band_imm_u(overlap, 1);
+            builder
+                .ins()
+                .brif(overlap_bit, call_ic_fallback, &[], bmp_ok_blk, &[]);
+
+            builder.switch_to_block(bmp_ok_blk);
+        }
+
+        let inst_off_ptr = i64_to_ptr(builder, emit.ptr_type, offset);
+        let inst_elem_addr = builder.ins().iadd(base_ptr, inst_off_ptr);
+        builder
+            .ins()
+            .jump(perform_blk, &[BlockArg::Value(inst_elem_addr)]);
+
+        // ---- Primitive-array fast path (`tid` in `1..=8`, byte offset relative to payload) ----
+        builder.switch_to_block(prim_ok);
+
+        let shift_bits = builder.ins().ishl_imm_s(tid_m1, 1);
+        let table_v = builder.ins().iconst(types::I32, PRIM_ARRAY_SHIFT_TABLE);
+        let shifted_tbl = builder.ins().ushr(table_v, shift_bits);
+        let elem_shift = builder.ins().band_imm_u(shifted_tbl, 3);
+
+        let aux = builder
+            .ins()
+            .load(types::I32, ro, base_ptr, emit.heap.aux_offset as i32);
+        let aux64 = builder.ins().uextend(types::I64, aux);
+        let byte_len = builder.ins().ishl(aux64, elem_shift);
+
+        // Overflow-proof bounds check: `byte_len >= width && (offset as u64) <= byte_len - width`.
+        let len_ok =
+            builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, byte_len, width as i64);
+        let bounds_chk = builder.create_block();
+        builder
+            .ins()
+            .brif(len_ok, bounds_chk, &[], call_ic_fallback, &[]);
+        builder.switch_to_block(bounds_chk);
+
+        let max_off = builder.ins().iadd_imm_s(byte_len, -(width as i64));
+        let in_bounds = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, offset, max_off);
+        let align_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(in_bounds, align_blk, &[], call_ic_fallback, &[]);
+        builder.switch_to_block(align_blk);
+
+        if needs_natural_alignment {
+            let misalign = builder.ins().band_imm_u(offset, (width - 1) as i64);
+            let aligned_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(misalign, call_ic_fallback, &[], aligned_blk, &[]);
+            builder.switch_to_block(aligned_blk);
+        }
+
+        let payload = builder
+            .ins()
+            .iadd_imm_s(base_ptr, i64::from(emit.heap.header_size));
+        let off_ptr = i64_to_ptr(builder, emit.ptr_type, offset);
+        let elem_addr = builder.ins().iadd(payload, off_ptr);
+        builder
+            .ins()
+            .jump(perform_blk, &[BlockArg::Value(elem_addr)]);
+    } else {
+        emit_offheap_path(builder);
+    }
+
+    builder.switch_to_block(perform_blk);
+    let addr = builder.block_params(perform_blk)[0];
+    match op {
+        UnsafePrimOp::Get {
+            elem,
+            order,
+            unaligned_big_endian_arg,
+            ..
+        } => {
+            let ty = elem.mem_type();
+            let raw = match order {
+                UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire | UnsafeMemOrder::Volatile => {
+                    builder.ins().atomic_load(ty, MemFlagsData::trusted(), addr)
+                }
+                UnsafeMemOrder::Plain | UnsafeMemOrder::Release => {
+                    builder.ins().load(ty, MemFlagsData::trusted(), addr, 0)
+                }
+            };
+            let val = if unaligned_big_endian_arg {
+                let be_i32 = builder.ins().ireduce(types::I32, raw_args[3]);
+                let need_swap = if cfg!(target_endian = "little") {
+                    builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::Equal, be_i32, 0)
+                };
+                let swapped = builder.ins().bswap(raw);
+                builder.ins().select(need_swap, swapped, raw)
+            } else {
+                raw
+            };
+            let encoded = match elem {
+                UnsafeElem::Boolean => {
+                    let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, val, 0);
+                    builder.ins().uextend(types::I64, nz)
+                }
+                UnsafeElem::Byte | UnsafeElem::Short | UnsafeElem::Int => {
+                    builder.ins().sextend(types::I64, val)
+                }
+                UnsafeElem::Char | UnsafeElem::Float => builder.ins().uextend(types::I64, val),
+                UnsafeElem::Long | UnsafeElem::Double => val,
+            };
+            builder.ins().jump(done_block, &[BlockArg::Value(encoded)]);
+        }
+        UnsafePrimOp::Put {
+            elem,
+            order,
+            has_base,
+            unaligned_big_endian_arg,
+        } => {
+            let val_raw = if has_base { raw_args[3] } else { raw_args[2] };
+            let ty = elem.mem_type();
+            let narrowed = if elem == UnsafeElem::Boolean {
+                let i32_v = builder.ins().ireduce(types::I32, val_raw);
+                let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, i32_v, 0);
+                builder.ins().uextend(types::I8, nz)
+            } else if ty == types::I64 {
+                val_raw
+            } else {
+                builder.ins().ireduce(ty, val_raw)
+            };
+            let val = if unaligned_big_endian_arg {
+                let be_i32 = builder.ins().ireduce(types::I32, raw_args[4]);
+                let need_swap = if cfg!(target_endian = "little") {
+                    builder.ins().icmp_imm_s(IntCC::NotEqual, be_i32, 0)
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::Equal, be_i32, 0)
+                };
+                let swapped = builder.ins().bswap(narrowed);
+                builder.ins().select(need_swap, swapped, narrowed)
+            } else {
+                narrowed
+            };
+            match order {
+                UnsafeMemOrder::Volatile => {
+                    emit_seqcst_store(builder, emit.isa, val, addr);
+                }
+                UnsafeMemOrder::Release => {
+                    if emit.isa.name() == "x64" {
+                        builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
+                    } else {
+                        builder
+                            .ins()
+                            .atomic_store(MemFlagsData::trusted(), val, addr);
+                    }
+                }
+                UnsafeMemOrder::Plain | UnsafeMemOrder::Opaque | UnsafeMemOrder::Acquire => {
+                    builder.ins().store(MemFlagsData::trusted(), val, addr, 0);
+                }
+            }
+            let zero64 = builder.ins().iconst(types::I64, 0);
+            builder.ins().jump(done_block, &[BlockArg::Value(zero64)]);
+        }
+        UnsafePrimOp::Cas {
+            is_long,
+            return_bool,
+        } => {
+            let (exp, new_v) = if is_long {
+                (raw_args[3], raw_args[4])
+            } else {
+                (
+                    builder.ins().ireduce(types::I32, raw_args[3]),
+                    builder.ins().ireduce(types::I32, raw_args[4]),
+                )
+            };
+            let prev = builder
+                .ins()
+                .atomic_cas(MemFlagsData::trusted(), addr, exp, new_v);
+            let encoded = if return_bool {
+                let eq = builder.ins().icmp(IntCC::Equal, prev, exp);
+                builder.ins().uextend(types::I64, eq)
+            } else if is_long {
+                prev
+            } else {
+                builder.ins().sextend(types::I64, prev)
+            };
+            builder.ins().jump(done_block, &[BlockArg::Value(encoded)]);
+        }
+        UnsafePrimOp::Rmw { is_long, is_add } => {
+            let (ty, operand) = if is_long {
+                (types::I64, raw_args[3])
+            } else {
+                (types::I32, builder.ins().ireduce(types::I32, raw_args[3]))
+            };
+            let rmw_op = if is_add {
+                AtomicRmwOp::Add
+            } else {
+                AtomicRmwOp::Xchg
+            };
+            let prev = builder
+                .ins()
+                .atomic_rmw(ty, MemFlagsData::trusted(), rmw_op, addr, operand);
+            let encoded = if is_long {
+                prev
+            } else {
+                builder.ins().sextend(types::I64, prev)
+            };
+            builder.ins().jump(done_block, &[BlockArg::Value(encoded)]);
+        }
+    }
+}

@@ -47,7 +47,7 @@ pub use agent::{
     NativeAgent,
 };
 pub use assertions::AssertionConfiguration;
-pub use assignable::Assignable;
+pub use assignable::{Assignable, is_assignable_from_sync};
 pub use class_registry::{ClassRegistry, PendingUnload, VmExitState};
 pub use display::{
     AudioBridge, ClipboardData, CursorKind, DEFAULT_SYSTEM_COLORS, DesktopAction, DisplayBackend,

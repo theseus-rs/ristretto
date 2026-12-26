@@ -8,7 +8,9 @@ use super::policy::{
     log_fast_jit_symbol,
 };
 use super::profiling::{collect_inlined_class_ptrs, tier2_call_threshold};
-use super::{ChaCompileGuard, Compiler, FastCacheEntry, FastInvocationEntry, cache_key};
+use super::{
+    ChaCompileGuard, Compiler, FastCacheEntry, FastInvocationEntry, InFlightGuard, cache_key,
+};
 use crate::{Thread, VM};
 use ristretto_classloader::{Class, Method};
 use std::sync::Arc;
@@ -26,10 +28,15 @@ pub(super) fn with_compile_stack<R>(f: impl FnOnce() -> R) -> R {
 }
 
 fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, bool) {
+    let is_unsafe = matches!(class_name, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe");
     let may_touch_monitors = (class_name == "java/lang/Object"
         && matches!(method_name, "wait" | "notify" | "notifyAll"))
         || (class_name == "java/lang/Thread" && method_name == "holdsLock")
-        || matches!(class_name, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
+        || (is_unsafe
+            && matches!(
+                method_name,
+                "monitorEnter" | "monitorExit" | "tryMonitorEnter" | "park"
+            ))
         || class_name.starts_with("java/lang/management/")
         || class_name.starts_with("sun/management/");
     let is_identity_hash = (class_name == "java/lang/Object" && method_name == "hashCode")
@@ -53,8 +60,26 @@ fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, boo
                     | "getSuperclass"
                     | "getModifiers"
             ))
-        || (matches!(class_name, "jdk/internal/misc/Unsafe" | "sun/misc/Unsafe")
-            && method_name == "unpark")
+        || (is_unsafe
+            && (method_name.starts_with("get")
+                || method_name.starts_with("put")
+                || method_name.starts_with("compareAnd")
+                || matches!(
+                    method_name,
+                    "loadFence"
+                        | "storeFence"
+                        | "fullFence"
+                        | "unpark"
+                        | "addressSize"
+                        | "addressSize0"
+                        | "pageSize"
+                        | "arrayBaseOffset"
+                        | "arrayBaseOffset0"
+                        | "copyMemory"
+                        | "copyMemory0"
+                        | "setMemory"
+                        | "setMemory0"
+                )))
         || (class_name == "java/lang/ref/Reference" && matches!(method_name, "get0" | "refersTo0"))
         || (class_name == "java/lang/System"
             && matches!(method_name, "currentTimeMillis" | "nanoTime"))
@@ -68,6 +93,10 @@ fn sync_intrinsic_flags(class_name: &str, method_name: &str) -> (bool, bool, boo
 impl Compiler {
     /// Compiles and caches an On-Stack Replacement (OSR) loop-header entry point for `(method,
     /// osr_bci, local_kinds)` so hot interpreted loops promote directly into native Cranelift code.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "compiles, validates, registers IC tables, and publishes an OSR loop entry atomically"
+    )]
     pub(crate) async fn compile_osr(
         &self,
         vm: &VM,
@@ -95,6 +124,14 @@ impl Compiler {
         let declaring_class_ptr = Arc::as_ptr(class) as usize;
         let method_key = cache_key(method);
         let osr_key = (method_key, osr_bci, local_kinds.to_vec());
+        if let Some(entry) = self.osr_cache.get(&osr_key) {
+            return entry.function.clone();
+        }
+        let osr_flight_key = (method_key, osr_bci);
+        if !self.osr_in_flight.insert(osr_flight_key) {
+            return self.osr_cache.get(&osr_key)?.function.clone();
+        }
+        let osr_guard = InFlightGuard(&self.osr_in_flight, osr_flight_key);
         if let Some(entry) = self.osr_cache.get(&osr_key) {
             return entry.function.clone();
         }
@@ -163,7 +200,8 @@ impl Compiler {
         }
         let ok = compiled.is_some();
         self.osr_bci_index.insert((method_key, osr_bci), ok);
-        self.osr_cache
+        let published = self
+            .osr_cache
             .entry(osr_key)
             .or_insert(FastCacheEntry {
                 declaring_class_ptr,
@@ -172,7 +210,12 @@ impl Compiler {
                 compiled_recv_gen: 0,
             })
             .function
-            .clone()
+            .clone();
+        if let Some(func) = &published {
+            self.register_function_ic_tables(0, func);
+        }
+        drop(osr_guard);
+        published
     }
 
     /// Returns cached OSR status for `(method, osr_bci)`:
@@ -220,7 +263,13 @@ impl Compiler {
             drop(entry);
             if let Some(func) = &cached {
                 let tier = func.tier();
-                if tier <= 2 {
+                if tier <= 2
+                    && !self.tier2_in_flight.contains(&key)
+                    && self
+                        .tier2_attempts
+                        .get(&key)
+                        .is_none_or(|a| *a < super::MAX_TIER2_ATTEMPTS)
+                {
                     let ic_tbl = func.ic_table();
                     let has_hot_mega_for_promote = if cfg!(target_family = "wasm") {
                         if ic_tbl.has_megamorphic_sites() {
@@ -242,7 +291,7 @@ impl Compiler {
                             false
                         }
                     } else {
-                        ic_tbl.has_megamorphic_sites() && ic_tbl.has_hot_megamorphic_profile()
+                        ic_tbl.has_mega_profile_ready() && ic_tbl.has_hot_megamorphic_profile()
                     };
                     let wants_promote = (tier == 1
                         && if cfg!(target_family = "wasm") {
@@ -380,7 +429,6 @@ impl Compiler {
         // Never eagerly compile JDK bootstrap or daemon-thread methods on first call (even under
         // `-Xbatch`), so cold bootstrap stays fast and Tokio shutdown/halt can cancel idle daemon
         // tasks cleanly instead of trapping them inside `block_in_place`.
-        // Eagerly compile `VectorSupport` intrinsics so 128-bit Cranelift SIMD kicks in immediately.
         let has_loop = ristretto_jit::fast::FastCompiler::has_loop(method.definition());
         let eager = name == "jdk/internal/vm/vector/VectorSupport"
             || (!is_jdk
@@ -565,6 +613,13 @@ impl Compiler {
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
+        if !self.tier1_in_flight.insert(key) {
+            return self.fast_cache.get(&key)?.function.clone();
+        }
+        let in_flight_guard = InFlightGuard(&self.tier1_in_flight, key);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.function.clone();
+        }
         let class_file = method
             .class_file()
             .cloned()
@@ -678,6 +733,10 @@ impl Compiler {
             })
             .function
             .clone();
+        if let Some(func) = &published {
+            self.register_function_ic_tables(key, func);
+        }
+        drop(in_flight_guard);
         if let Some(func) = &published
             && func.tier() == 1
             && func.ic_table().has_t1_promotion_sites()
@@ -725,7 +784,7 @@ impl Compiler {
             return false;
         }
         let key = cache_key(method);
-        if self.fast_cache.contains_key(&key) {
+        if self.fast_cache.contains_key(&key) || self.tier1_in_flight.contains(&key) {
             return false;
         }
         let hits = if let Some(inv_entry) = self.fast_invocations.get(&key) {
@@ -736,16 +795,23 @@ impl Compiler {
         } else {
             return false;
         };
-        if hits == JIT_SLOW_BG_THRESHOLD && self.batch_compilation_enabled {
-            self.enqueue_tier1_background_prio(vm, class, method, true);
-            return false;
-        }
         let eager_threshold = if is_jdk_class_name(class.name()) {
             512
+        } else if self.batch_compilation_enabled {
+            128
         } else {
             32
         };
-        hits >= eager_threshold
+        if self.batch_compilation_enabled
+            && (hits == JIT_SLOW_BG_THRESHOLD
+                || (hits > JIT_SLOW_BG_THRESHOLD
+                    && hits < eager_threshold
+                    && hits.is_multiple_of(64)))
+        {
+            self.enqueue_tier1_background_prio(vm, class, method, true);
+            return false;
+        }
+        hits >= eager_threshold && !self.tier1_in_flight.contains(&key)
     }
 
     /// Compiles an ephemeral synthetic `MethodHandle`/`LambdaForm` thunk immediately into a
@@ -823,6 +889,7 @@ impl Compiler {
                 .ic_table()
                 .retain_owner(Arc::new((owner.clone(), method.clone())));
             let compiled = Arc::new(function);
+            self.register_function_ic_tables(0, &compiled);
             // Register the compiled thunk so `invalidate_all`, `invalidate_cha_dependents`, and
             // `on_classes_unloaded` sweep its ICs and evict caller `IndyIc`/`CallIc::MH_FAST`
             // entries pointing at it.
@@ -870,6 +937,10 @@ impl Compiler {
     /// Returns `None` if interpreted mode is active, the intrinsic is purely async, the method is
     /// `ACC_SYNCHRONIZED` (requires VM monitor acquisition), the method is stack-sensitive, or a
     /// custom return value requires asynchronous reference type resolution.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "deduplicates, builds sync intrinsic descriptor, detaches around Cranelift compile, and publishes atomically"
+    )]
     pub(crate) fn compile_sync_intrinsic(
         &self,
         thread: &Thread,
@@ -889,6 +960,13 @@ impl Compiler {
         let trampoline_intrinsic = Self::resolve_trampoline_intrinsic(thread, intrinsic)?;
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let key = cache_key(method);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.function.clone();
+        }
+        if !self.tier1_in_flight.insert(key) {
+            return self.fast_cache.get(&key)?.function.clone();
+        }
+        let in_flight_guard = InFlightGuard(&self.tier1_in_flight, key);
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
@@ -968,7 +1046,8 @@ impl Compiler {
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
             return None;
         }
-        self.fast_cache
+        let published = self
+            .fast_cache
             .entry(key)
             .or_insert_with(|| FastCacheEntry {
                 declaring_class_ptr: Arc::as_ptr(class) as usize,
@@ -977,6 +1056,222 @@ impl Compiler {
                 compiled_recv_gen: 0,
             })
             .function
-            .clone()
+            .clone();
+        drop(in_flight_guard);
+        published
+    }
+
+    /// Compiles a Fast-JIT trampoline for a native JNI method:
+    /// - Static primitive-only methods (when `-Xcheck:jni` is disabled) lower to a direct native
+    ///   C-ABI Cranelift stub (`jit_fast_jni_enter` -> direct `call_indirect` to the C function ->
+    ///   `jit_fast_jni_exit`) with zero `Parameters` allocation and zero Tokio `block_on`.
+    /// - All other native JNI methods (instance methods, object/array arguments or returns, or
+    ///   `-Xcheck:jni`) coalesce onto `CALL_SYNC_INTRINSIC` (`SyncTrampolineIntrinsic::JniSync`),
+    ///   invoking `invoke_jni_resolved_sync` synchronously without Tokio `block_on`.
+    #[cfg(not(target_family = "wasm"))]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "mirrors caller-resolved JNI dispatch metadata, lowers direct C-ABI or sync JNI trampoline, and tracks class invalidation keys"
+    )]
+    pub(crate) fn compile_jni_trampoline(
+        &self,
+        vm: &Arc<VM>,
+        thread: &Arc<Thread>,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        native_fn_ptr: usize,
+        static_class_mirror: Option<ristretto_classloader::Value>,
+        jni_epoch: u64,
+    ) -> Option<Arc<ristretto_jit::fast::FastFunction>> {
+        if self.interpreted
+            || method
+                .access_flags()
+                .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+            || is_stack_sensitive_method(class, method)
+            || is_daemon_blocking_method(class, method)
+        {
+            return None;
+        }
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        let key = cache_key(method);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.function.clone();
+        }
+        if !self.tier1_in_flight.insert(key) {
+            return self.fast_cache.get(&key)?.function.clone();
+        }
+        let in_flight_guard = InFlightGuard(&self.tier1_in_flight, key);
+        if let Some(entry) = self.fast_cache.get(&key) {
+            return entry.function.clone();
+        }
+        let method_descriptor = ristretto_classfile::JavaStr::cow_from_str(method.descriptor());
+        let (param_types, ret_type) =
+            ristretto_classfile::FieldType::parse_method_descriptor(&method_descriptor).ok()?;
+
+        let to_jni_prim = |ft: &ristretto_classfile::FieldType| match ft {
+            ristretto_classfile::FieldType::Base(base) => Some(match base {
+                ristretto_classfile::BaseType::Boolean => {
+                    ristretto_jit::fast::JniPrimitiveKind::Boolean
+                }
+                ristretto_classfile::BaseType::Byte => ristretto_jit::fast::JniPrimitiveKind::Byte,
+                ristretto_classfile::BaseType::Char => ristretto_jit::fast::JniPrimitiveKind::Char,
+                ristretto_classfile::BaseType::Short => {
+                    ristretto_jit::fast::JniPrimitiveKind::Short
+                }
+                ristretto_classfile::BaseType::Int => ristretto_jit::fast::JniPrimitiveKind::Int,
+                ristretto_classfile::BaseType::Long => ristretto_jit::fast::JniPrimitiveKind::Long,
+                ristretto_classfile::BaseType::Float => {
+                    ristretto_jit::fast::JniPrimitiveKind::Float
+                }
+                ristretto_classfile::BaseType::Double => {
+                    ristretto_jit::fast::JniPrimitiveKind::Double
+                }
+            }),
+            ristretto_classfile::FieldType::Object(_)
+            | ristretto_classfile::FieldType::Array(_) => None,
+        };
+
+        let direct_prim_params: Option<Vec<ristretto_jit::fast::JniPrimitiveKind>> =
+            if method.is_static() && !vm.jni_runtime().check_jni {
+                param_types.iter().map(to_jni_prim).collect()
+            } else {
+                None
+            };
+        let direct_prim_ret: Option<Option<ristretto_jit::fast::JniPrimitiveKind>> = match &ret_type
+        {
+            None => Some(None),
+            Some(rt) => to_jni_prim(rt).map(Some),
+        };
+
+        let symbols = crate::fast_jit::fast_helper_symbols();
+        let compiled_fn = if let (
+            Some(jni_params),
+            Some(jni_ret),
+            Some(ristretto_classloader::Value::Object(Some(mirror_obj))),
+        ) = (
+            direct_prim_params,
+            direct_prim_ret,
+            static_class_mirror.clone(),
+        ) {
+            let jni_runtime = Arc::clone(vm.jni_runtime());
+            let jclass_handle = jni_runtime.global_refs.add(mirror_obj);
+            if jclass_handle.is_null() {
+                return None;
+            }
+            let pinned_ref =
+                crate::fast_jit::jni_bridge::PinnedJniClassRef::new(jni_runtime, jclass_handle);
+            let jclass_addr = pinned_ref.handle_addr();
+            let meta = Arc::new(crate::fast_jit::jni_bridge::JniDirectMeta {
+                class: Arc::clone(class),
+                method: Arc::clone(method),
+                _jclass_ref: pinned_ref,
+            });
+            let meta_ptr = Arc::as_ptr(&meta) as usize;
+            let class_addr = Arc::as_ptr(class) as usize;
+            let method_addr = Arc::as_ptr(method) as usize;
+            let env_layout = crate::fast_jit::jni_bridge::jni_direct_env_layout();
+            let enter_ptr = crate::fast_jit::jni_bridge::jit_fast_jni_enter as *const () as usize;
+            let exit_ptr = crate::fast_jit::jni_bridge::jit_fast_jni_exit as *const () as usize;
+            let inline_exit_slow_ptr =
+                crate::fast_jit::jni_bridge::jit_fast_jni_inline_exit_slow as *const () as usize;
+            let compile = || {
+                with_compile_stack(|| {
+                    self.fast_compiler.compile_jni_direct_trampoline(
+                        &jni_params,
+                        jni_ret,
+                        native_fn_ptr,
+                        jclass_addr,
+                        class_addr,
+                        method_addr,
+                        meta_ptr,
+                        env_layout,
+                        enter_ptr,
+                        exit_ptr,
+                        inline_exit_slow_ptr,
+                        meta as Arc<dyn std::any::Any + Send + Sync>,
+                        &symbols,
+                    )
+                })
+            };
+            if let Some(gc_ctx) = thread.gc_context() {
+                gc_ctx.detach_while(compile)
+            } else {
+                compile()
+            }
+            .ok()?
+        } else {
+            let mut arg_kinds =
+                Vec::with_capacity(param_types.len() + usize::from(!method.is_static()));
+            if !method.is_static() {
+                arg_kinds.push(ristretto_jit::fast::FastValueKind::Object);
+            }
+            for ft in &param_types {
+                arg_kinds.push(crate::fast_jit::field_type_to_fast_kind(ft));
+            }
+            let return_kind = ret_type.as_ref().map_or(
+                ristretto_jit::fast::FastValueKind::Void,
+                crate::fast_jit::field_type_to_fast_kind,
+            );
+            let trampoline_desc = Arc::new(crate::fast_jit::SyncIntrinsicDesc {
+                intrinsic: crate::fast_jit::SyncTrampolineIntrinsic::JniSync {
+                    class: Arc::clone(class),
+                    method: Arc::clone(method),
+                    native_fn_ptr,
+                    static_class_mirror,
+                },
+                arg_kinds: arg_kinds.clone().into_boxed_slice(),
+                ret_type,
+                may_touch_monitors: true,
+                pure_no_gc: false,
+            });
+            let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
+            let compile = || {
+                with_compile_stack(|| {
+                    self.fast_compiler.compile_sync_intrinsic_trampoline(
+                        arg_kinds,
+                        return_kind,
+                        trampoline_ptr,
+                        trampoline_desc as Arc<dyn std::any::Any + Send + Sync>,
+                        &symbols,
+                    )
+                })
+            };
+            if let Some(gc_ctx) = thread.gc_context() {
+                gc_ctx.detach_while(compile)
+            } else {
+                compile()
+            }
+            .ok()?
+        };
+
+        let compiled = Some(Arc::new(compiled_fn));
+        let class_ptr = Arc::as_ptr(class) as usize;
+        let _publication = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+            || vm.jni_runtime().native_cache_epoch() != jni_epoch
+        {
+            return None;
+        }
+        let result = self
+            .fast_cache
+            .entry(key)
+            .or_insert_with(|| FastCacheEntry {
+                declaring_class_ptr: class_ptr,
+                inlined_class_ptrs: Vec::new(),
+                function: compiled,
+                compiled_recv_gen: 0,
+            })
+            .function
+            .clone();
+        self.jni_trampoline_keys
+            .entry(class_ptr)
+            .or_default()
+            .push(key);
+        drop(in_flight_guard);
+        result
     }
 }

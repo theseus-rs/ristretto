@@ -1,16 +1,21 @@
 //! Zero-refcount borrowed flat-heap object views for synchronous intrinsic fast paths.
 
 use super::{
-    GcObject, flat_arraycopy_prim_raw, flat_arraycopy_ref_raw, flat_header_class_ref,
+    FlatObjectArray, FlatObjectView, FlatReference, FlatReferenceMut, GcObject,
+    flat_arraycopy_prim_raw, flat_arraycopy_ref_raw, flat_header_class_ref,
     primitive_array_element_size,
 };
 use crate::Error::InvalidValueType;
 use crate::{Class, FlatFieldKind, Result, Value};
 use ristretto_gc::{
-    FlatObjectKind, GarbageCollector, HeapRef, ObjectHeader, ObjectId, TYPE_ID_DOUBLE_ARRAY,
+    FlatObjectKind, GarbageCollector, HEADER_SIZE, HeapRef, ObjectHeader, ObjectId,
+    TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY,
+    TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
 };
 use std::fmt::{self, Debug};
+use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// Non-owning, `Copy` view of a live flat Immix object or array already rooted by an active caller
 /// frame (`FastShadowFrame`, interpreter `OperandStack`, or owning `GcObject`).
@@ -369,9 +374,678 @@ impl<'a> BorrowedObject<'a> {
                 .cast::<u8>()
                 .add(byte_offset as usize)
                 .cast::<portable_atomic::AtomicI64>();
-            (*ptr).load(std::sync::atomic::Ordering::Acquire)
+            (*ptr).load(Ordering::Acquire)
         };
         Some(val)
+    }
+
+    /// Returns the total payload byte length if this object is a flat primitive array, or `None`
+    /// for instances and reference arrays.
+    #[inline]
+    #[must_use]
+    pub fn primitive_array_byte_len(self) -> Option<usize> {
+        let elem_size = primitive_array_element_size(self.type_id())?;
+        Some(self.array_length().saturating_mul(elem_size))
+    }
+
+    /// Lock-free hardware atomic byte-range CAS on a flat primitive array (`offset` relative to
+    /// payload start) OR a flat Java class instance (`offset >= HEADER_SIZE`, verified in bounds
+    /// and non-overlapping with GC reference slots). Returns `Ok(None)` only for reference arrays.
+    ///
+    /// # Errors
+    /// Returns an error if `start` is outside bounds or overlaps a GC reference field on an instance.
+    #[inline]
+    pub fn compare_exchange_bytes<const N: usize>(
+        self,
+        start: usize,
+        expected: [u8; N],
+        replacement: [u8; N],
+    ) -> Result<Option<[u8; N]>> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return super::array_ops::compare_exchange_bytes_raw(
+                self.header,
+                start,
+                expected,
+                replacement,
+            );
+        }
+        let Some(inst_size) = self
+            .collector
+            .types()
+            .instance_primitive_payload_size(tid, start, N, true)
+        else {
+            if self.is_reference_array() {
+                return Ok(None);
+            }
+            return Err(InvalidValueType(format!(
+                "Unsafe atomic instance access out of bounds or overlapping reference slot at offset {start}"
+            )));
+        };
+        let payload_len = inst_size - HEADER_SIZE;
+        let payload_off = start - HEADER_SIZE;
+        let base = ObjectHeader::payload_ptr(self.header);
+        // SAFETY: verified `FlatObjectKind::Instance`, in-bounds `[start, start + N) <= inst_size`,
+        // and non-overlapping with any GC reference slot.
+        Ok(Some(unsafe {
+            super::array_ops::compare_exchange_payload_bytes(
+                self.header,
+                base,
+                payload_off,
+                payload_len,
+                expected,
+                replacement,
+            )
+        }))
+    }
+
+    /// Atomically reads `N` bytes starting at flat byte offset `byte_offset` (`>= HEADER_SIZE`)
+    /// inside a flat Java class instance (zero `Class` lookup, zero `GlobalRoots` churn).
+    ///
+    /// # Errors
+    /// Returns an error if `self` is not an instance or `[byte_offset, byte_offset + N)` is out of bounds.
+    #[inline]
+    pub fn read_instance_primitive_bytes_ordered<const N: usize>(
+        self,
+        byte_offset: usize,
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<[u8; N]> {
+        let tid = self.type_id();
+        let inst_size = self
+            .collector
+            .types()
+            .instance_primitive_payload_size(tid, byte_offset, N, false)
+            .ok_or_else(|| {
+                InvalidValueType(format!(
+                    "Unsafe instance read out of bounds at offset {byte_offset}"
+                ))
+            })?;
+        let payload_len = inst_size - HEADER_SIZE;
+        let payload_off = byte_offset - HEADER_SIZE;
+        let base = ObjectHeader::payload_ptr(self.header);
+        // SAFETY: verified `FlatObjectKind::Instance` and `[byte_offset, byte_offset + N) <= inst_size`.
+        Ok(unsafe {
+            super::array_ops::read_payload_bytes_ordered(
+                self.header,
+                base,
+                payload_off,
+                payload_len,
+                ordering,
+                atomic_unaligned,
+            )
+        })
+    }
+
+    /// Atomically writes `N` bytes starting at flat byte offset `byte_offset` (`>= HEADER_SIZE`)
+    /// inside a flat Java class instance (verifying non-overlap with GC reference slots).
+    ///
+    /// # Errors
+    /// Returns an error if `self` is not an instance, out of bounds, or overlaps a GC reference slot.
+    #[inline]
+    pub fn write_instance_primitive_bytes_ordered<const N: usize>(
+        self,
+        byte_offset: usize,
+        bytes: [u8; N],
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<()> {
+        let tid = self.type_id();
+        let inst_size = self
+            .collector
+            .types()
+            .instance_primitive_payload_size(tid, byte_offset, N, true)
+            .ok_or_else(|| {
+                InvalidValueType(format!(
+                    "Unsafe instance write out of bounds or overlapping reference slot at offset {byte_offset}"
+                ))
+            })?;
+        let payload_len = inst_size - HEADER_SIZE;
+        let payload_off = byte_offset - HEADER_SIZE;
+        let base = ObjectHeader::payload_ptr(self.header);
+        // SAFETY: verified `FlatObjectKind::Instance`, in bounds, and non-overlapping with GC refs.
+        unsafe {
+            super::array_ops::write_payload_bytes_ordered(
+                self.header,
+                base,
+                payload_off,
+                payload_len,
+                bytes,
+                ordering,
+                atomic_unaligned,
+            );
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation ordered read of a reference field at flat byte offset `byte_offset`
+    /// (`>= HEADER_SIZE`) inside a flat Java class instance, applying the SATB referent read
+    /// barrier when reading `java.lang.ref.Reference.referent`.
+    ///
+    /// # Errors
+    /// Returns an error if `self` is not an instance or `byte_offset` is not a reference field.
+    #[inline]
+    pub fn read_instance_ref_ordered(
+        self,
+        byte_offset: usize,
+        ordering: Ordering,
+    ) -> Result<BorrowedReturn> {
+        let tid = self.type_id();
+        let is_referent = self
+            .collector
+            .types()
+            .instance_ref_field_check(tid, byte_offset)
+            .ok_or_else(|| {
+                InvalidValueType(format!(
+                    "Expected reference field at byte offset {byte_offset}"
+                ))
+            })?;
+        let ptr = if is_referent {
+            // SAFETY: `byte_offset` is `Reference.referent` inside live `self.header`.
+            let raw = unsafe {
+                self.collector
+                    .read_referent_barrier(self.header, byte_offset)
+            };
+            if matches!(ordering, Ordering::SeqCst) {
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+            raw
+        } else {
+            let load_ord = if matches!(ordering, Ordering::SeqCst) {
+                Ordering::SeqCst
+            } else {
+                Ordering::Acquire
+            };
+            // SAFETY: `byte_offset` is a verified pointer-aligned reference slot inside live `self.header`.
+            unsafe {
+                (&*self
+                    .header
+                    .cast::<u8>()
+                    .add(byte_offset)
+                    .cast::<AtomicPtr<ObjectHeader>>())
+                    .load(load_ord)
+            }
+        };
+        if ptr.is_null() {
+            Ok(BorrowedReturn::Null)
+        } else {
+            Ok(BorrowedReturn::Object(GcObject::from_live_header_rooted(
+                self.collector,
+                ptr,
+            )))
+        }
+    }
+
+    /// Zero-allocation ordered write of a reference field at flat byte offset `byte_offset`
+    /// (`>= HEADER_SIZE`) inside a flat Java class instance with full SATB + card write barriers.
+    ///
+    /// # Errors
+    /// Returns an error if `self` is not an instance or `byte_offset` is not a reference field.
+    #[inline]
+    pub fn write_instance_ref_ordered(
+        self,
+        byte_offset: usize,
+        value: Option<Self>,
+        ordering: Ordering,
+    ) -> Result<()> {
+        let tid = self.type_id();
+        let is_referent = self
+            .collector
+            .types()
+            .instance_ref_field_check(tid, byte_offset)
+            .ok_or_else(|| {
+                InvalidValueType(format!(
+                    "Expected reference field at byte offset {byte_offset}"
+                ))
+            })?;
+        let new_ptr = value.map_or(std::ptr::null_mut(), |v| v.header);
+        if is_referent {
+            // SAFETY: `byte_offset` is `Reference.referent` inside live `self.header`.
+            unsafe {
+                self.collector
+                    .write_referent_barrier(self.header, byte_offset, new_ptr);
+            }
+            if matches!(ordering, Ordering::SeqCst) {
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+            return Ok(());
+        }
+        let store_ord = if matches!(ordering, Ordering::SeqCst) {
+            Ordering::SeqCst
+        } else {
+            Ordering::Release
+        };
+        // SAFETY: `byte_offset` is a verified pointer-aligned reference slot inside live `self.header`.
+        let atom = unsafe {
+            &*self
+                .header
+                .cast::<u8>()
+                .add(byte_offset)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        let old_ptr = if store_ord == Ordering::SeqCst || self.collector.satb_is_active() {
+            let swap_ord = if store_ord == Ordering::SeqCst {
+                Ordering::SeqCst
+            } else {
+                Ordering::AcqRel
+            };
+            atom.swap(new_ptr, swap_ord)
+        } else {
+            let prev = atom.load(Ordering::Relaxed);
+            atom.store(new_ptr, store_ord);
+            prev
+        };
+        if !old_ptr.is_null() || !new_ptr.is_null() {
+            let slot_addr = (self.header as usize).saturating_add(byte_offset);
+            self.collector
+                .write_barrier_ref(HeapRef(self.header), slot_addr, HeapRef(old_ptr));
+        }
+        Ok(())
+    }
+
+    /// Atomically reads `N` bytes starting at byte offset `start` of a flat primitive array.
+    ///
+    /// # Errors
+    /// Returns an error if `start` is outside the primitive array byte bounds.
+    #[inline]
+    pub fn read_primitive_bytes_ordered<const N: usize>(
+        self,
+        start: usize,
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<Option<[u8; N]>> {
+        super::array_ops::read_primitive_bytes_ordered_raw(
+            self.header,
+            start,
+            ordering,
+            atomic_unaligned,
+        )
+    }
+
+    /// Atomically writes `N` bytes starting at byte offset `start` of a flat primitive array.
+    ///
+    /// # Errors
+    /// Returns an error if `[start, start + N)` exceeds the primitive array byte bounds.
+    #[inline]
+    pub fn write_primitive_bytes_ordered<const N: usize>(
+        self,
+        start: usize,
+        bytes: [u8; N],
+        ordering: Ordering,
+        atomic_unaligned: bool,
+    ) -> Result<Option<()>> {
+        super::array_ops::write_primitive_bytes_ordered_raw(
+            self.header,
+            start,
+            bytes,
+            ordering,
+            atomic_unaligned,
+        )
+    }
+
+    /// Lock-free view classifying this borrowed flat object as a [`FlatReference`].
+    ///
+    /// # Errors
+    /// Returns an error if the type ID is unregistered.
+    #[inline]
+    pub fn as_reference(self) -> Result<FlatReference<'a>> {
+        let type_id = self.type_id();
+        let len = self.array_length();
+        let payload = ObjectHeader::payload_ptr(self.header);
+        match type_id {
+            TYPE_ID_BOOLEAN_ARRAY => {
+                // SAFETY: flat boolean array stores `len` inline `i8` values at `payload`.
+                Ok(FlatReference::BooleanArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<i8>(), len)
+                }))
+            }
+            TYPE_ID_BYTE_ARRAY => {
+                // SAFETY: flat byte array stores `len` inline `i8` values at `payload`.
+                Ok(FlatReference::ByteArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<i8>(), len)
+                }))
+            }
+            TYPE_ID_CHAR_ARRAY => {
+                // SAFETY: flat char array stores `len` inline `u16` values at `payload`.
+                Ok(FlatReference::CharArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<u16>(), len)
+                }))
+            }
+            TYPE_ID_SHORT_ARRAY => {
+                // SAFETY: flat short array stores `len` inline `i16` values at `payload`.
+                Ok(FlatReference::ShortArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<i16>(), len)
+                }))
+            }
+            TYPE_ID_INT_ARRAY => {
+                // SAFETY: flat int array stores `len` inline `i32` values at `payload`.
+                Ok(FlatReference::IntArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<i32>(), len)
+                }))
+            }
+            TYPE_ID_LONG_ARRAY => {
+                // SAFETY: flat long array stores `len` inline `i64` values at `payload`.
+                Ok(FlatReference::LongArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<i64>(), len)
+                }))
+            }
+            TYPE_ID_FLOAT_ARRAY => {
+                // SAFETY: flat float array stores `len` inline `f32` values at `payload`.
+                Ok(FlatReference::FloatArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<f32>(), len)
+                }))
+            }
+            TYPE_ID_DOUBLE_ARRAY => {
+                // SAFETY: flat double array stores `len` inline `f64` values at `payload`.
+                Ok(FlatReference::DoubleArray(unsafe {
+                    std::slice::from_raw_parts(payload.cast::<f64>(), len)
+                }))
+            }
+            _ => {
+                let desc =
+                    self.collector.types().get(type_id).ok_or_else(|| {
+                        InvalidValueType(format!("Unknown flat type id {type_id}"))
+                    })?;
+                let class = desc
+                    .klass_owner
+                    .as_ref()
+                    .and_then(|o| o.clone().downcast::<Class>().ok())
+                    .ok_or_else(|| InvalidValueType("Missing class metadata".to_owned()))?;
+                match desc.kind {
+                    FlatObjectKind::Instance => Ok(FlatReference::Object(FlatObjectView {
+                        header: self.header,
+                        gc: Arc::clone(self.collector),
+                        class,
+                        _marker: PhantomData,
+                    })),
+                    FlatObjectKind::ReferenceArray => Ok(FlatReference::Array(FlatObjectArray {
+                        header: self.header,
+                        len,
+                        gc: Arc::clone(self.collector),
+                        class,
+                        _marker: PhantomData,
+                    })),
+                    FlatObjectKind::PrimitiveArray { .. } => Err(InvalidValueType(
+                        "Unexpected dynamic primitive array".to_owned(),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Lock-free mutable view classifying this borrowed flat object as a [`FlatReferenceMut`].
+    ///
+    /// # Errors
+    /// Returns an error if the type ID is unregistered.
+    #[inline]
+    pub fn as_reference_mut(self) -> Result<FlatReferenceMut<'a>> {
+        let type_id = self.type_id();
+        let len = self.array_length();
+        let payload = ObjectHeader::payload_ptr(self.header);
+        match type_id {
+            TYPE_ID_BOOLEAN_ARRAY => {
+                // SAFETY: flat boolean array stores `len` inline `i8` values at `payload`.
+                Ok(FlatReferenceMut::BooleanArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<i8>(), len)
+                }))
+            }
+            TYPE_ID_BYTE_ARRAY => {
+                // SAFETY: flat byte array stores `len` inline `i8` values at `payload`.
+                Ok(FlatReferenceMut::ByteArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<i8>(), len)
+                }))
+            }
+            TYPE_ID_CHAR_ARRAY => {
+                // SAFETY: flat char array stores `len` inline `u16` values at `payload`.
+                Ok(FlatReferenceMut::CharArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<u16>(), len)
+                }))
+            }
+            TYPE_ID_SHORT_ARRAY => {
+                // SAFETY: flat short array stores `len` inline `i16` values at `payload`.
+                Ok(FlatReferenceMut::ShortArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<i16>(), len)
+                }))
+            }
+            TYPE_ID_INT_ARRAY => {
+                // SAFETY: flat int array stores `len` inline `i32` values at `payload`.
+                Ok(FlatReferenceMut::IntArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<i32>(), len)
+                }))
+            }
+            TYPE_ID_LONG_ARRAY => {
+                // SAFETY: flat long array stores `len` inline `i64` values at `payload`.
+                Ok(FlatReferenceMut::LongArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<i64>(), len)
+                }))
+            }
+            TYPE_ID_FLOAT_ARRAY => {
+                // SAFETY: flat float array stores `len` inline `f32` values at `payload`.
+                Ok(FlatReferenceMut::FloatArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<f32>(), len)
+                }))
+            }
+            TYPE_ID_DOUBLE_ARRAY => {
+                // SAFETY: flat double array stores `len` inline `f64` values at `payload`.
+                Ok(FlatReferenceMut::DoubleArray(unsafe {
+                    std::slice::from_raw_parts_mut(payload.cast::<f64>(), len)
+                }))
+            }
+            _ => {
+                let desc =
+                    self.collector.types().get(type_id).ok_or_else(|| {
+                        InvalidValueType(format!("Unknown flat type id {type_id}"))
+                    })?;
+                let class = desc
+                    .klass_owner
+                    .as_ref()
+                    .and_then(|o| o.clone().downcast::<Class>().ok())
+                    .ok_or_else(|| InvalidValueType("Missing class metadata".to_owned()))?;
+                match desc.kind {
+                    FlatObjectKind::Instance => Ok(FlatReferenceMut::Object(FlatObjectView {
+                        header: self.header,
+                        gc: Arc::clone(self.collector),
+                        class,
+                        _marker: PhantomData,
+                    })),
+                    FlatObjectKind::ReferenceArray => {
+                        Ok(FlatReferenceMut::Array(FlatObjectArray {
+                            header: self.header,
+                            len,
+                            gc: Arc::clone(self.collector),
+                            class,
+                            _marker: PhantomData,
+                        }))
+                    }
+                    FlatObjectKind::PrimitiveArray { .. } => Err(InvalidValueType(
+                        "Unexpected dynamic primitive array".to_owned(),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Direct zero-lock view over a borrowed flat Java class instance.
+    ///
+    /// # Errors
+    /// Returns `InvalidValueType` if this is an array.
+    #[inline]
+    pub fn as_object_view(self) -> Result<FlatObjectView<'a>> {
+        match self.as_reference()? {
+            FlatReference::Object(view) => Ok(view),
+            _ => Err(InvalidValueType("Expected object".to_owned())),
+        }
+    }
+
+    /// Zero-rooting hardware atomic CAS on a reference instance field slot or reference array
+    /// element (`slot / ref_size`), avoiding `GlobalRoots` churn for `base`, `expected`,
+    /// `replacement`, and (when `!need_witness`) the previous value.
+    ///
+    /// # Errors
+    /// Returns an error if `self` is a primitive array, the slot/index is invalid, or the slot
+    /// is not a reference field.
+    pub fn compare_exchange_ref_borrowed(
+        self,
+        slot: usize,
+        expected: Option<Self>,
+        replacement: Option<Self>,
+        ref_size: usize,
+        need_witness: bool,
+    ) -> Result<(BorrowedReturn, bool)> {
+        let tid = self.type_id();
+        if tid <= TYPE_ID_DOUBLE_ARRAY {
+            return Err(InvalidValueType("Invalid reference type".to_owned()));
+        }
+        let desc = self
+            .collector
+            .types()
+            .get(tid)
+            .ok_or_else(|| InvalidValueType(format!("Unknown flat type id {tid}")))?;
+        let expected_ptr = expected.map_or(std::ptr::null_mut(), |o| o.header);
+        let new_ptr = replacement.map_or(std::ptr::null_mut(), |o| o.header);
+        let byte_offset = match desc.kind {
+            FlatObjectKind::Instance => {
+                if self
+                    .collector
+                    .types()
+                    .instance_ref_field_check(tid, slot)
+                    .is_none()
+                {
+                    return Err(InvalidValueType(format!(
+                        "Expected reference field at byte offset {slot}"
+                    )));
+                }
+                slot
+            }
+            FlatObjectKind::ReferenceArray => {
+                let index = slot / ref_size;
+                let len = self.array_length();
+                if index >= len {
+                    return Err(InvalidValueType("Invalid reference array index".to_owned()));
+                }
+                HEADER_SIZE + index * size_of::<HeapRef>()
+            }
+            FlatObjectKind::PrimitiveArray { .. } => {
+                return Err(InvalidValueType("Invalid reference type".to_owned()));
+            }
+        };
+        // SAFETY: `byte_offset` is a verified pointer-aligned reference slot inside live `self.header`.
+        let atom = unsafe {
+            &*self
+                .header
+                .cast::<u8>()
+                .add(byte_offset)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        let (witness_ptr, updated) =
+            match atom.compare_exchange(expected_ptr, new_ptr, Ordering::SeqCst, Ordering::Acquire)
+            {
+                Ok(old_ptr) => {
+                    if !old_ptr.is_null() || !new_ptr.is_null() {
+                        let slot_addr = (self.header as usize).saturating_add(byte_offset);
+                        self.collector.write_barrier_ref(
+                            HeapRef(self.header),
+                            slot_addr,
+                            HeapRef(old_ptr),
+                        );
+                    }
+                    (old_ptr, true)
+                }
+                Err(actual_ptr) => (actual_ptr, false),
+            };
+        let witness = if !need_witness || witness_ptr.is_null() {
+            BorrowedReturn::Null
+        } else {
+            BorrowedReturn::Object(GcObject::from_live_header_rooted(
+                self.collector,
+                witness_ptr,
+            ))
+        };
+        Ok((witness, updated))
+    }
+
+    /// Zero-rooting ordered read of a reference array element (`offset / ref_size`) or reference
+    /// instance field slot (`offset`), returning `Ok(None)` when `self` is a non-reference slot so
+    /// callers can handle primitive fields via `as_reference`.
+    ///
+    /// # Errors
+    /// Returns an error if a reference array index is out of bounds (`Err(index)` is not returned
+    /// directly — callers needing exact `ArrayIndexOutOfBoundsException` should check
+    /// `array_length()` or handle the returned error).
+    #[inline]
+    #[must_use]
+    pub fn read_ref_array_elem_ordered(
+        self,
+        index: usize,
+        ordering: Ordering,
+    ) -> Option<BorrowedReturn> {
+        if !self.is_reference_array() || index >= self.array_length() {
+            return None;
+        }
+        let load_ord = match ordering {
+            Ordering::SeqCst => Ordering::SeqCst,
+            Ordering::Acquire | Ordering::AcqRel => Ordering::Acquire,
+            _ => Ordering::Relaxed,
+        };
+        // SAFETY: `index < self.array_length()` inside live rooted reference array payload.
+        let ptr = unsafe {
+            (&*ObjectHeader::payload_ptr(self.header)
+                .cast::<AtomicPtr<ObjectHeader>>()
+                .add(index))
+                .load(load_ord)
+        };
+        if ptr.is_null() {
+            Some(BorrowedReturn::Null)
+        } else {
+            Some(BorrowedReturn::Object(GcObject::from_live_header_rooted(
+                self.collector,
+                ptr,
+            )))
+        }
+    }
+
+    /// Zero-rooting ordered write of a reference array element (`index`) with full SATB + card
+    /// write barriers. Returns `false` if `self` is not a reference array or `index` is out of
+    /// bounds.
+    #[inline]
+    #[must_use]
+    pub fn write_ref_array_elem_ordered(
+        self,
+        index: usize,
+        value: Option<Self>,
+        ordering: Ordering,
+    ) -> bool {
+        if !self.is_reference_array() || index >= self.array_length() {
+            return false;
+        }
+        let store_ord = match ordering {
+            Ordering::SeqCst => Ordering::SeqCst,
+            Ordering::Release | Ordering::AcqRel => Ordering::Release,
+            _ => Ordering::Relaxed,
+        };
+        let new_ptr = value.map_or(std::ptr::null_mut(), |v| v.header);
+        let byte_offset = HEADER_SIZE + index * size_of::<HeapRef>();
+        // SAFETY: `index < self.array_length()` inside live rooted reference array payload.
+        let atom = unsafe {
+            &*self
+                .header
+                .cast::<u8>()
+                .add(byte_offset)
+                .cast::<AtomicPtr<ObjectHeader>>()
+        };
+        let old_ptr = if store_ord == Ordering::SeqCst {
+            atom.swap(new_ptr, Ordering::SeqCst)
+        } else {
+            let prev = atom.load(Ordering::Relaxed);
+            atom.store(new_ptr, store_ord);
+            prev
+        };
+        if !old_ptr.is_null() || !new_ptr.is_null() {
+            let slot_addr = (self.header as usize).saturating_add(byte_offset);
+            self.collector
+                .write_barrier_ref(HeapRef(self.header), slot_addr, HeapRef(old_ptr));
+        }
+        true
     }
 
     /// Promotes this borrowed reference into an owning rooted [`GcObject`].
@@ -379,6 +1053,36 @@ impl<'a> BorrowedObject<'a> {
     #[must_use]
     pub fn to_rooted(self) -> GcObject {
         GcObject::from_live_header_rooted(self.collector, self.header)
+    }
+
+    /// Returns a zero-refcount reference to the [`Class`] of a class instance or reference array,
+    /// or `None` for primitive arrays.
+    #[inline]
+    #[must_use]
+    pub fn object_class_ref(&self) -> Option<&'a Class> {
+        // SAFETY: `self.header` is a live flat heap object rooted by the caller for lifetime `'a`.
+        unsafe { flat_header_class_ref(self.collector, self.header) }
+    }
+
+    /// Lock-free O(1) resolution of the represented [`Class`] from a live `java.lang.Class` mirror
+    /// via its inline `ObjectHeader::aux` back-pointer (`0` for primitives / primitive arrays /
+    /// unlinked classes), bypassing `ResourceManager`, `ClassRegistry`, `ObjectId` hashing, and
+    /// `Arc<Class>` refcount updates completely.
+    #[inline]
+    #[must_use]
+    pub fn mirror_class_ref_fast(self) -> Option<&'a Class> {
+        // SAFETY: caller guarantees `self` is a live `java.lang.Class` mirror (`FlatObjectKind::Instance`).
+        let target_tid = unsafe { ObjectHeader::mirror_target_type_id(self.header) };
+        if target_tid < ristretto_gc::FIRST_DYNAMIC_TYPE_ID {
+            return None;
+        }
+        let desc = self.collector.types().get(target_tid)?;
+        if desc.klass_token == 0 {
+            return None;
+        }
+        // SAFETY: `desc.klass_token` is kept alive by `TypeTable`'s `klass_owner` for at least as
+        // long as this mirror object remains live (JLS §12.7).
+        Some(unsafe { &*(desc.klass_token as *const Class) })
     }
 }
 

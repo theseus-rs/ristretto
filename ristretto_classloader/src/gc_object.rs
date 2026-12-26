@@ -46,11 +46,9 @@ use crate::{Class, Result, Value};
 use ristretto_classfile::BaseType;
 use ristretto_gc::{
     FlatObjectKind, GarbageCollector, GlobalRootSlot, HeapRef, IS_REFERENCE_BIT, ObjectHeader,
-    ObjectId, TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY,
-    TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY,
+    ObjectId, TYPE_ID_DOUBLE_ARRAY,
 };
 use std::fmt::{self, Debug, Display};
-use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Weak};
 use wrappers::write_ref_elem_with_foreign;
@@ -602,6 +600,16 @@ impl GcObject {
         unsafe { (&*self.header).aux as usize }
     }
 
+    /// Publishes the represented class's `TypeTable` ID into `ObjectHeader::aux` on a
+    /// `java.lang.Class` mirror instance for lock-free O(1) mirror -> `&Class` resolution.
+    #[inline]
+    pub fn set_mirror_target_type_id(&self, target_type_id: u32) {
+        // SAFETY: `self` is a live rooted `java.lang.Class` mirror (`FlatObjectKind::Instance`).
+        unsafe {
+            ObjectHeader::set_mirror_target_type_id(self.header, target_type_id);
+        }
+    }
+
     /// Stable identity hash code for `java.lang.Object.hashCode()`.
     #[inline]
     #[must_use]
@@ -882,88 +890,7 @@ impl GcObject {
     /// Returns an error if the type ID is unregistered.
     #[inline]
     pub fn as_reference(&self) -> Result<FlatReference<'_>> {
-        let type_id = self.type_id();
-        let len = self.array_length();
-        let payload = ObjectHeader::payload_ptr(self.header);
-        match type_id {
-            TYPE_ID_BOOLEAN_ARRAY => {
-                // SAFETY: flat boolean array stores `len` inline `i8` values at `payload`.
-                Ok(FlatReference::BooleanArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<i8>(), len)
-                }))
-            }
-            TYPE_ID_BYTE_ARRAY => {
-                // SAFETY: flat byte array stores `len` inline `i8` values at `payload`.
-                Ok(FlatReference::ByteArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<i8>(), len)
-                }))
-            }
-            TYPE_ID_CHAR_ARRAY => {
-                // SAFETY: flat char array stores `len` inline `u16` values at `payload`.
-                Ok(FlatReference::CharArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<u16>(), len)
-                }))
-            }
-            TYPE_ID_SHORT_ARRAY => {
-                // SAFETY: flat short array stores `len` inline `i16` values at `payload`.
-                Ok(FlatReference::ShortArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<i16>(), len)
-                }))
-            }
-            TYPE_ID_INT_ARRAY => {
-                // SAFETY: flat int array stores `len` inline `i32` values at `payload`.
-                Ok(FlatReference::IntArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<i32>(), len)
-                }))
-            }
-            TYPE_ID_LONG_ARRAY => {
-                // SAFETY: flat long array stores `len` inline `i64` values at `payload`.
-                Ok(FlatReference::LongArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<i64>(), len)
-                }))
-            }
-            TYPE_ID_FLOAT_ARRAY => {
-                // SAFETY: flat float array stores `len` inline `f32` values at `payload`.
-                Ok(FlatReference::FloatArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<f32>(), len)
-                }))
-            }
-            TYPE_ID_DOUBLE_ARRAY => {
-                // SAFETY: flat double array stores `len` inline `f64` values at `payload`.
-                Ok(FlatReference::DoubleArray(unsafe {
-                    std::slice::from_raw_parts(payload.cast::<f64>(), len)
-                }))
-            }
-            _ => {
-                let desc =
-                    self.collector.types().get(type_id).ok_or_else(|| {
-                        InvalidValueType(format!("Unknown flat type id {type_id}"))
-                    })?;
-                let class = desc
-                    .klass_owner
-                    .as_ref()
-                    .and_then(|o| o.clone().downcast::<Class>().ok())
-                    .ok_or_else(|| InvalidValueType("Missing class metadata".to_owned()))?;
-                match desc.kind {
-                    FlatObjectKind::Instance => Ok(FlatReference::Object(FlatObjectView {
-                        header: self.header,
-                        gc: Arc::clone(&self.collector),
-                        class,
-                        _marker: PhantomData,
-                    })),
-                    FlatObjectKind::ReferenceArray => Ok(FlatReference::Array(FlatObjectArray {
-                        header: self.header,
-                        len,
-                        gc: Arc::clone(&self.collector),
-                        class,
-                        _marker: PhantomData,
-                    })),
-                    FlatObjectKind::PrimitiveArray { .. } => Err(InvalidValueType(
-                        "Unexpected dynamic primitive array".to_owned(),
-                    )),
-                }
-            }
-        }
+        BorrowedObject::from_gc_object(self).as_reference()
     }
 
     /// Lock-free mutable view classifying this flat object as a [`FlatReferenceMut`].
@@ -972,90 +899,7 @@ impl GcObject {
     /// Returns an error if the type ID is unregistered.
     #[inline]
     pub fn as_reference_mut(&self) -> Result<FlatReferenceMut<'_>> {
-        let type_id = self.type_id();
-        let len = self.array_length();
-        let payload = ObjectHeader::payload_ptr(self.header);
-        match type_id {
-            TYPE_ID_BOOLEAN_ARRAY => {
-                // SAFETY: flat boolean array stores `len` inline `i8` values at `payload`.
-                Ok(FlatReferenceMut::BooleanArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<i8>(), len)
-                }))
-            }
-            TYPE_ID_BYTE_ARRAY => {
-                // SAFETY: flat byte array stores `len` inline `i8` values at `payload`.
-                Ok(FlatReferenceMut::ByteArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<i8>(), len)
-                }))
-            }
-            TYPE_ID_CHAR_ARRAY => {
-                // SAFETY: flat char array stores `len` inline `u16` values at `payload`.
-                Ok(FlatReferenceMut::CharArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<u16>(), len)
-                }))
-            }
-            TYPE_ID_SHORT_ARRAY => {
-                // SAFETY: flat short array stores `len` inline `i16` values at `payload`.
-                Ok(FlatReferenceMut::ShortArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<i16>(), len)
-                }))
-            }
-            TYPE_ID_INT_ARRAY => {
-                // SAFETY: flat int array stores `len` inline `i32` values at `payload`.
-                Ok(FlatReferenceMut::IntArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<i32>(), len)
-                }))
-            }
-            TYPE_ID_LONG_ARRAY => {
-                // SAFETY: flat long array stores `len` inline `i64` values at `payload`.
-                Ok(FlatReferenceMut::LongArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<i64>(), len)
-                }))
-            }
-            TYPE_ID_FLOAT_ARRAY => {
-                // SAFETY: flat float array stores `len` inline `f32` values at `payload`.
-                Ok(FlatReferenceMut::FloatArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<f32>(), len)
-                }))
-            }
-            TYPE_ID_DOUBLE_ARRAY => {
-                // SAFETY: flat double array stores `len` inline `f64` values at `payload`.
-                Ok(FlatReferenceMut::DoubleArray(unsafe {
-                    std::slice::from_raw_parts_mut(payload.cast::<f64>(), len)
-                }))
-            }
-            _ => {
-                let desc =
-                    self.collector.types().get(type_id).ok_or_else(|| {
-                        InvalidValueType(format!("Unknown flat type id {type_id}"))
-                    })?;
-                let class = desc
-                    .klass_owner
-                    .as_ref()
-                    .and_then(|o| o.clone().downcast::<Class>().ok())
-                    .ok_or_else(|| InvalidValueType("Missing class metadata".to_owned()))?;
-                match desc.kind {
-                    FlatObjectKind::Instance => Ok(FlatReferenceMut::Object(FlatObjectView {
-                        header: self.header,
-                        gc: Arc::clone(&self.collector),
-                        class,
-                        _marker: PhantomData,
-                    })),
-                    FlatObjectKind::ReferenceArray => {
-                        Ok(FlatReferenceMut::Array(FlatObjectArray {
-                            header: self.header,
-                            len,
-                            gc: Arc::clone(&self.collector),
-                            class,
-                            _marker: PhantomData,
-                        }))
-                    }
-                    FlatObjectKind::PrimitiveArray { .. } => Err(InvalidValueType(
-                        "Unexpected dynamic primitive array".to_owned(),
-                    )),
-                }
-            }
-        }
+        BorrowedObject::from_gc_object(self).as_reference_mut()
     }
 
     /// Direct zero-lock typed primitive array read slice.
@@ -1207,5 +1051,30 @@ impl GcObject {
                 values,
             },
         ))
+    }
+}
+
+/// Stamps a `java.lang.Class` mirror's inline `ObjectHeader::aux` back-pointer with the GC
+/// `type_id` of the class it represents (`id >= FIRST_DYNAMIC_TYPE_ID`).
+#[inline]
+pub(crate) fn stamp_class_mirror_target_type_id(
+    collector: &GarbageCollector,
+    mirror: *mut ObjectHeader,
+    type_id: u32,
+) {
+    if mirror.is_null() || type_id < ristretto_gc::FIRST_DYNAMIC_TYPE_ID {
+        return;
+    }
+    // SAFETY: `mirror` is a live `java.lang.Class` mirror (`FlatObjectKind::Instance`) registered
+    // on `Class::mirror_header` for `collector`.
+    unsafe {
+        let hdr_tid = (*mirror).type_id;
+        if collector
+            .types()
+            .get(hdr_tid)
+            .is_some_and(|d| d.kind == FlatObjectKind::Instance)
+        {
+            ObjectHeader::set_mirror_target_type_id(mirror, type_id);
+        }
     }
 }

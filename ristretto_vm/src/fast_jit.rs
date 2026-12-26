@@ -21,6 +21,8 @@ mod fields;
 mod indy;
 mod intrinsics;
 mod invoke;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod jni_bridge;
 pub(crate) mod mh_compile;
 mod monitor;
 #[cfg(target_family = "wasm")]
@@ -28,6 +30,8 @@ pub(crate) mod wasm_rt;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use async_bridge::is_in_fast_jit;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use exceptions::expand_lazy_shadow_segment;
 pub(crate) use intrinsics::{SyncIntrinsicDesc, SyncTrampolineIntrinsic};
 #[cfg(target_family = "wasm")]
 pub use wasm_rt::set_coop_turn_deadline;
@@ -59,6 +63,8 @@ use ristretto_jit::fast::{
     FastFieldKind, FastFunction, FastJitContext, FastShadowFrame, FastValueKind, FlatHeapAbi,
     symbols,
 };
+#[cfg(not(target_family = "wasm"))]
+use ristretto_types::VM as _;
 use std::mem::offset_of;
 use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
@@ -74,6 +80,7 @@ const _: () = assert!(FastShadowFrame::COUNT_OFFSET as usize == offset_of!(Shado
 const _: () = assert!(FastShadowFrame::SLOTS_OFFSET as usize == offset_of!(ShadowFrame, slots));
 const _: () = assert!(size_of::<usize>() == size_of::<HeapRef>());
 const _: () = assert!(ristretto_jit::fast::header_bits::OLD_BIT == ristretto_gc::header::OLD_BIT);
+const _: () = assert!(ristretto_jit::fast::header_bits::LOS_BIT == ristretto_gc::header::LOS_BIT);
 const _: () =
     assert!(ristretto_jit::fast::header_bits::LOCK_SHIFT == ristretto_gc::header::LOCK_SHIFT);
 const _: () =
@@ -169,6 +176,26 @@ fn visit_unloadable_frame_class(class: &Class, visitor: &mut dyn FnMut(*mut Obje
 const _: () = assert!(
     ristretto_jit::fast::header_bits::EXTERNAL_LOS_BIT == ristretto_gc::header::EXTERNAL_LOS_BIT
 );
+const _: () = assert!(
+    ristretto_jit::fast::abi::FAST_CLASS_MIRROR_SLOTS == ristretto_gc::FAST_CLASS_MIRROR_SLOTS
+);
+const _: () = assert!(
+    ristretto_jit::fast::abi::FAST_PRIMARY_DISPLAY_DEPTH
+        == ristretto_gc::FAST_PRIMARY_DISPLAY_DEPTH
+);
+const _: () = assert!(size_of::<ristretto_gc::FastInstanceMeta>() == 16);
+const _: () = assert!(
+    ristretto_jit::fast::MANAGED_OCCUPANCY_SHIFT
+        == ristretto_types::native_memory::MANAGED_OCCUPANCY_SHIFT
+);
+const _: () = assert!(
+    ristretto_jit::fast::MANAGED_OCCUPANCY_BUCKET_BYTES
+        == ristretto_types::native_memory::MANAGED_OCCUPANCY_BUCKET_BYTES
+);
+const _: () = assert!(
+    ristretto_jit::fast::MANAGED_OCCUPANCY_BITS
+        == ristretto_types::native_memory::MANAGED_OCCUPANCY_BITS
+);
 
 #[must_use]
 pub(crate) const fn flat_heap_abi(
@@ -182,6 +209,7 @@ pub(crate) const fn flat_heap_abi(
         aux_offset: ristretto_gc::header::AUX_OFFSET as u32,
         block_mask: ristretto_gc::arena::BLOCK_MASK as u64,
         obj_start_bitmap_offset: ristretto_gc::arena::OBJ_START_BITMAP_OFFSET as u32,
+        mark_bitmap_offset: ristretto_gc::arena::MARK_BITMAP_OFFSET as u32,
         inline_cards_offset: if uses_inline_cards {
             ristretto_gc::arena::INLINE_CARDS_OFFSET as u32
         } else {
@@ -515,6 +543,8 @@ struct FastVmContext<'a> {
     entry_shadow_frame_top: *const u8,
     pending_exception_root: Option<GcObject>,
     pending_host_error: Option<crate::Error>,
+    #[cfg(not(target_family = "wasm"))]
+    fast_jni_pin: Option<crate::jni::state::FastJniPin>,
     #[cfg(target_family = "wasm")]
     coop_frames: Vec<crate::thread::DeoptFrameInput>,
     #[cfg(target_family = "wasm")]
@@ -609,6 +639,8 @@ pub(crate) async fn execute_fast(
         entry_shadow_frame_top: prev_shadow_frame_top.cast(),
         pending_exception_root: None,
         pending_host_error: None,
+        #[cfg(not(target_family = "wasm"))]
+        fast_jni_pin: None,
         #[cfg(target_family = "wasm")]
         coop_frames: Vec::new(),
         #[cfg(target_family = "wasm")]
@@ -666,6 +698,26 @@ pub(crate) async fn execute_fast(
         coop_yield_pending: 0,
         bias_mark_pattern,
         class_mirrors: gc.types().fast_class_mirrors_ptr(),
+        #[cfg(not(target_family = "wasm"))]
+        native_mem_occupancy: if vm.native_memory().allows_foreign_host_access() {
+            vm.native_memory().managed_occupancy_ptr()
+        } else {
+            std::ptr::null()
+        },
+        #[cfg(target_family = "wasm")]
+        native_mem_occupancy: std::ptr::null(),
+        #[cfg(not(target_family = "wasm"))]
+        cached_jni_env: vm.jni_runtime().current_os_thread_fast_jni_env(thread),
+        #[cfg(target_family = "wasm")]
+        cached_jni_env: std::ptr::null_mut(),
+        gc_slot_state: gc_ctx.slot_state_ptr().cast::<u32>().cast_mut(),
+        gc_slot_shadow_frame_top: gc_ctx
+            .slot_shadow_frame_top_ptr()
+            .cast::<*mut u8>()
+            .cast_mut(),
+        gc_slot_tlab_epoch: gc_ctx.slot_tlab_epoch_ptr().cast::<u64>(),
+        instance_meta: gc.types().fast_instance_meta_ptr().cast::<u8>(),
+        primary_displays: gc.types().fast_primary_displays_ptr(),
     };
 
     let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
@@ -687,12 +739,27 @@ pub(crate) async fn execute_fast(
                     let vm_ctx = unsafe { &*jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
                     monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
                 }
-                self.gc_ctx.jit_tlab_sync_out(
-                    jit_ctx.tlab_cursor,
-                    jit_ctx.tlab_span_start,
-                    jit_ctx.local_alloc_objects,
-                    self.prev_shadow_frame_top,
-                );
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    jit_ctx.cached_jni_env = std::ptr::null_mut();
+                    // SAFETY: `vm_ctx` lives on `execute_fast`'s stack and no JNI/JIT code is
+                    // active during `SyncOutGuard::drop`; drop `fast_jni_pin` on this exact OS thread.
+                    let vm_ctx = unsafe { &mut *jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
+                    vm_ctx.fast_jni_pin = None;
+                }
+                if jit_ctx.tlab_cursor != jit_ctx.tlab_span_start
+                    || jit_ctx.local_alloc_objects != 0
+                {
+                    self.gc_ctx.jit_tlab_sync_out(
+                        jit_ctx.tlab_cursor,
+                        jit_ctx.tlab_span_start,
+                        jit_ctx.local_alloc_objects,
+                        self.prev_shadow_frame_top,
+                    );
+                } else {
+                    self.gc_ctx
+                        .jit_publish_shadow_frame_top(self.prev_shadow_frame_top);
+                }
             }
         }
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
@@ -856,6 +923,8 @@ pub(crate) async fn execute_fast_osr_outcome(
         entry_shadow_frame_top: prev_shadow_frame_top.cast(),
         pending_exception_root: None,
         pending_host_error: None,
+        #[cfg(not(target_family = "wasm"))]
+        fast_jni_pin: None,
         #[cfg(target_family = "wasm")]
         coop_frames: Vec::new(),
         #[cfg(target_family = "wasm")]
@@ -913,6 +982,26 @@ pub(crate) async fn execute_fast_osr_outcome(
         coop_yield_pending: 0,
         bias_mark_pattern,
         class_mirrors: gc.types().fast_class_mirrors_ptr(),
+        #[cfg(not(target_family = "wasm"))]
+        native_mem_occupancy: if vm.native_memory().allows_foreign_host_access() {
+            vm.native_memory().managed_occupancy_ptr()
+        } else {
+            std::ptr::null()
+        },
+        #[cfg(target_family = "wasm")]
+        native_mem_occupancy: std::ptr::null(),
+        #[cfg(not(target_family = "wasm"))]
+        cached_jni_env: vm.jni_runtime().current_os_thread_fast_jni_env(thread),
+        #[cfg(target_family = "wasm")]
+        cached_jni_env: std::ptr::null_mut(),
+        gc_slot_state: gc_ctx.slot_state_ptr().cast::<u32>().cast_mut(),
+        gc_slot_shadow_frame_top: gc_ctx
+            .slot_shadow_frame_top_ptr()
+            .cast::<*mut u8>()
+            .cast_mut(),
+        gc_slot_tlab_epoch: gc_ctx.slot_tlab_epoch_ptr().cast::<u64>(),
+        instance_meta: gc.types().fast_instance_meta_ptr().cast::<u8>(),
+        primary_displays: gc.types().fast_primary_displays_ptr(),
     };
 
     let entry_monitor_checkpoint = thread.explicit_monitors_checkpoint();
@@ -933,12 +1022,27 @@ pub(crate) async fn execute_fast_osr_outcome(
                     let vm_ctx = unsafe { &*jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
                     monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
                 }
-                self.gc_ctx.jit_tlab_sync_out(
-                    jit_ctx.tlab_cursor,
-                    jit_ctx.tlab_span_start,
-                    jit_ctx.local_alloc_objects,
-                    self.prev_shadow_frame_top,
-                );
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    jit_ctx.cached_jni_env = std::ptr::null_mut();
+                    // SAFETY: `vm_ctx` lives on `execute_fast_osr`'s stack and no JNI/JIT code is
+                    // active during `SyncOutGuard::drop`; drop `fast_jni_pin` on this exact OS thread.
+                    let vm_ctx = unsafe { &mut *jit_ctx.vm_ctx.cast::<FastVmContext<'_>>() };
+                    vm_ctx.fast_jni_pin = None;
+                }
+                if jit_ctx.tlab_cursor != jit_ctx.tlab_span_start
+                    || jit_ctx.local_alloc_objects != 0
+                {
+                    self.gc_ctx.jit_tlab_sync_out(
+                        jit_ctx.tlab_cursor,
+                        jit_ctx.tlab_span_start,
+                        jit_ctx.local_alloc_objects,
+                        self.prev_shadow_frame_top,
+                    );
+                } else {
+                    self.gc_ctx
+                        .jit_publish_shadow_frame_top(self.prev_shadow_frame_top);
+                }
             }
         }
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
@@ -1191,45 +1295,45 @@ fn poll_stack_reopt_triggers(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'_
         // SAFETY: every node between `shadow_frame_top` and `entry_shadow_frame_top`
         // is a live stack-allocated `FastShadowFrame` on this thread's JIT stack.
         let sf = unsafe { &*cur_sf.cast::<FastShadowFrame>() };
-        if sf.class_ptr != 0
-            && sf.method_ptr != 0
-            && sf.ic_table_ptr != 0
-            && compiler.is_method_reopt_eligible(sf.method_ptr)
-        {
+        if sf.class_ptr != 0 && sf.method_ptr != 0 && sf.ic_table_ptr != 0 {
             // SAFETY: `ic_table_ptr` points to the active function's `FastIcTable`.
             let ic_table =
                 unsafe { &*(sf.ic_table_ptr as *const ristretto_jit::fast::FastIcTable) };
-            let mega_ready = ic_table.take_mega_profile_ready();
-            // In interactive cooperative Wasm sessions, route Tier-1 promotions through
-            // `poll_reopt_candidates` so low-frequency loops are rate-gated and pacing cooldown
-            // is respected; native (async background T2) and headless Wasm promote directly.
-            let t1_direct = {
-                #[cfg(target_family = "wasm")]
-                {
-                    !wasm_rt::has_active_coop_deadline()
-                }
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    true
-                }
-            };
-            let t1_ready = t1_direct && ic_table.take_t1_promote_ready();
-            if mega_ready || t1_ready {
-                // SAFETY: `class_ptr` and `method_ptr` are retained in `ic_table.owners`.
-                let owner = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) };
-                // SAFETY: retained in `ic_table.owners`.
-                let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
-                if t1_ready && !mega_ready {
-                    compiler.maybe_enqueue_tier2_t1_hot(vm_ctx.vm, &owner.class, &method);
-                } else {
-                    compiler.maybe_enqueue_tier2_from_ic(vm_ctx.vm, &owner.class, &method);
-                }
-                // On single-threaded wasm32 Tier-2 compiles synchronously; limit to
-                // one promotion per safepoint poll to keep turn latency bounded.
-                if cfg!(target_family = "wasm") {
-                    promoted_on_wasm = true;
-                    wasm_compiled = true;
-                    break;
+            // Check lock-free IC readiness bits BEFORE hitting `tier2_attempts`/`fast_cache`
+            // DashMaps so quiescent safepoints avoid 2×N map lookups per frame.
+            if ic_table.has_any_reopt_ready() && compiler.is_method_reopt_eligible(sf.method_ptr) {
+                let mega_ready = ic_table.take_mega_profile_ready();
+                // In interactive cooperative Wasm sessions, route Tier-1 promotions through
+                // `poll_reopt_candidates` so low-frequency loops are rate-gated and pacing cooldown
+                // is respected; native (async background T2) and headless Wasm promote directly.
+                let t1_direct = {
+                    #[cfg(target_family = "wasm")]
+                    {
+                        !wasm_rt::has_active_coop_deadline()
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        true
+                    }
+                };
+                let t1_ready = t1_direct && ic_table.take_t1_promote_ready();
+                if mega_ready || t1_ready {
+                    // SAFETY: `class_ptr` and `method_ptr` are retained in `ic_table.owners`.
+                    let owner = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) };
+                    // SAFETY: retained in `ic_table.owners`.
+                    let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
+                    if t1_ready && !mega_ready {
+                        compiler.maybe_enqueue_tier2_t1_hot(vm_ctx.vm, &owner.class, &method);
+                    } else {
+                        compiler.maybe_enqueue_tier2_from_ic(vm_ctx.vm, &owner.class, &method);
+                    }
+                    // On single-threaded wasm32 Tier-2 compiles synchronously; limit to
+                    // one promotion per safepoint poll to keep turn latency bounded.
+                    if cfg!(target_family = "wasm") {
+                        promoted_on_wasm = true;
+                        wasm_compiled = true;
+                        break;
+                    }
                 }
             }
         }

@@ -176,6 +176,9 @@ fn implements_interface_direct(target: &Class, src: &Class) -> bool {
 #[inline]
 #[must_use]
 pub(crate) fn is_non_array_assignable_sync(target: &Class, src: &Class) -> bool {
+    if let Some(ok) = target.is_assignable_from_linked_non_array(src) {
+        return ok;
+    }
     if std::ptr::eq(target, src) || target.name() == "java/lang/Object" {
         return true;
     }

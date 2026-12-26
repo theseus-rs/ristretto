@@ -1066,111 +1066,175 @@ impl EmitCtx<'_> {
     /// Emits an inline reference write barrier (SATB pre-write check + relaxed flat card mark
     /// with non-arena / External LOS fallback) surrounding `new_val` into `slot_addr` of
     /// `owner_obj`, applying fresh-young, known-null, and same-slot card-coalescing elision.
-    pub(super) fn emit_ref_store_with_barrier(
-        &mut self,
+    /// Emits the inline SATB barrier for an already-loaded overwritten reference `old_val`
+    /// (used after `atomic_cas` / `atomic_rmw(Xchg)` where the previous value is returned by the
+    /// atomic instruction with zero extra load and zero TOCTOU window).
+    pub(super) fn emit_satb_barrier_for_old_val(
+        &self,
         builder: &mut FunctionBuilder<'_>,
-        _locals: &LocalVariables,
-        _stack_refs: &[Value],
-        _extra_refs: &[Value],
-        owner_obj: Value,
-        slot_addr: Value,
-        const_offset: Option<u32>,
-        new_val: Value,
-        _bci: usize,
-        volatile: bool,
-        slot_in_arena: bool,
+        old_val: Value,
     ) {
+        const _: () = assert!(header_bits::OLD_BIT == (2 << 1));
         let ptr_type = self.ptr_type;
-        let elide_satb =
-            self.barrier_elision
-                .can_elide_satb_and_record_write(owner_obj, const_offset, new_val);
-        let elide_card =
-            self.barrier_elision
-                .can_elide_card_mark_and_record(owner_obj, const_offset, new_val);
-
-        // 1. SATB pre-write check (1-byte Acquire load, predicted-not-taken when marking is inactive).
-        if !elide_satb {
-            const _: () = assert!(header_bits::OLD_BIT == (2 << 1));
-            let satb_active_ptr = self.satb_active_ptr.unwrap_or_else(|| {
-                builder.ins().load(
-                    ptr_type,
-                    MemFlagsData::trusted().with_readonly(true),
-                    self.ctx_ptr,
-                    self.abi.ctx_satb_active,
-                )
-            });
-            let satb_flag =
-                builder
-                    .ins()
-                    .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
-            let satb_cold = builder.create_block();
-            let after_satb = builder.create_block();
-            builder.set_cold_block(satb_cold);
+        let satb_active_ptr = self.satb_active_ptr.unwrap_or_else(|| {
+            builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted().with_readonly(true),
+                self.ctx_ptr,
+                self.abi.ctx_satb_active,
+            )
+        });
+        let satb_flag =
             builder
                 .ins()
-                .brif(satb_flag, satb_cold, &[], after_satb, &[]);
+                .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+        let satb_cold = builder.create_block();
+        let after_satb = builder.create_block();
+        builder.set_cold_block(satb_cold);
+        builder
+            .ins()
+            .brif(satb_flag, satb_cold, &[], after_satb, &[]);
 
-            builder.switch_to_block(satb_cold);
-            let old_val = builder
-                .ins()
-                .load(ptr_type, MemFlagsData::trusted(), slot_addr, 0);
-            let satb_check_old = builder.create_block();
-            builder.set_cold_block(satb_check_old);
+        builder.switch_to_block(satb_cold);
+        self.emit_satb_filter_and_call(builder, satb_flag, old_val, after_satb);
+        builder.switch_to_block(after_satb);
+    }
+
+    /// Emits the inline SATB pre-write check that loads `old_val` from `slot_addr` ONLY on the
+    /// cold path when `*satb_active != 0`.
+    pub(super) fn emit_satb_pre_write_slot(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        slot_addr: Value,
+    ) {
+        const _: () = assert!(header_bits::OLD_BIT == (2 << 1));
+        let ptr_type = self.ptr_type;
+        let satb_active_ptr = self.satb_active_ptr.unwrap_or_else(|| {
+            builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted().with_readonly(true),
+                self.ctx_ptr,
+                self.abi.ctx_satb_active,
+            )
+        });
+        let satb_flag =
             builder
                 .ins()
-                .brif(old_val, satb_check_old, &[], after_satb, &[]);
+                .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+        let satb_cold = builder.create_block();
+        let after_satb = builder.create_block();
+        builder.set_cold_block(satb_cold);
+        builder
+            .ins()
+            .brif(satb_flag, satb_cold, &[], after_satb, &[]);
 
-            builder.switch_to_block(satb_check_old);
-            // `satb_active` encodes `1` (Full GC) and `2` (Young GC). During Young GC, old-gen
-            // objects (`OLD_BIT == 1 << 2`) are implicitly live and never need SATB recording;
-            // filter them inline (`((satb_flag & 2) << 1) & mark_lo != 0`) without crossing FFI.
-            let mark_lo = builder.ins().load(
-                types::I32,
+        builder.switch_to_block(satb_cold);
+        let old_val = builder
+            .ins()
+            .load(ptr_type, MemFlagsData::trusted(), slot_addr, 0);
+        self.emit_satb_filter_and_call(builder, satb_flag, old_val, after_satb);
+        builder.switch_to_block(after_satb);
+    }
+
+    /// Filters null and Young-GC old-gen references inline before calling `jit_fast_satb_barrier`.
+    fn emit_satb_filter_and_call(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        satb_flag: Value,
+        old_val: Value,
+        after_satb: Block,
+    ) {
+        let satb_check_old = builder.create_block();
+        builder.set_cold_block(satb_check_old);
+        builder
+            .ins()
+            .brif(old_val, satb_check_old, &[], after_satb, &[]);
+
+        builder.switch_to_block(satb_check_old);
+        // `satb_active` encodes `1` (Full GC) and `2` (Young GC). During Young GC, old-gen
+        // objects (`OLD_BIT == 1 << 2`) are implicitly live and never need SATB recording;
+        // filter them inline (`((satb_flag & 2) << 1) & mark_lo != 0`) without crossing FFI.
+        let mark_lo = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            old_val,
+            self.heap.mark_word_offset as i32,
+        );
+        let satb_i32 = builder.ins().uextend(types::I32, satb_flag);
+        let young_bit = builder.ins().band_imm_s(satb_i32, 2);
+        let young_old_mask = builder.ins().ishl_imm_s(young_bit, 1);
+        let skip_old = builder.ins().band(mark_lo, young_old_mask);
+        let satb_call_block = builder.create_block();
+        builder.set_cold_block(satb_call_block);
+        if self.heap.mark_bitmap_offset != 0 {
+            let satb_check_los = builder.create_block();
+            let satb_check_mark = builder.create_block();
+            builder.set_cold_block(satb_check_los);
+            builder.set_cold_block(satb_check_mark);
+            builder
+                .ins()
+                .brif(skip_old, after_satb, &[], satb_check_los, &[]);
+
+            // Non-LOS Immix objects live inside 64 KiB-aligned blocks whose `mark_bitmap` was
+            // zeroed before `satb_active` became non-zero; skip already-marked objects inline
+            // without crossing FFI into `jit_fast_satb_barrier`.
+            builder.switch_to_block(satb_check_los);
+            let is_los = builder
+                .ins()
+                .band_imm_s(mark_lo, header_bits::LOS_BIT as i64);
+            builder
+                .ins()
+                .brif(is_los, satb_call_block, &[], satb_check_mark, &[]);
+
+            builder.switch_to_block(satb_check_mark);
+            let blk = builder
+                .ins()
+                .band_imm_s(old_val, !(self.heap.block_mask as i64));
+            let word_bits = builder
+                .ins()
+                .band_imm_s(old_val, (self.heap.block_mask & !0x3FF) as i64);
+            let word_byte_off = builder.ins().ushr_imm_s(word_bits, 7);
+            let word_base = builder.ins().iadd(blk, word_byte_off);
+            let mark_word_bits = builder.ins().load(
+                types::I64,
                 MemFlagsData::trusted(),
-                old_val,
-                self.heap.mark_word_offset as i32,
+                word_base,
+                self.heap.mark_bitmap_offset as i32,
             );
-            let satb_i32 = builder.ins().uextend(types::I32, satb_flag);
-            let young_bit = builder.ins().band_imm_s(satb_i32, 2);
-            let young_old_mask = builder.ins().ishl_imm_s(young_bit, 1);
-            let skip_old = builder.ins().band(mark_lo, young_old_mask);
-            let satb_call_block = builder.create_block();
-            builder.set_cold_block(satb_call_block);
+            let bit_idx_raw = builder.ins().ushr_imm_s(old_val, 4);
+            let bit_idx = ptr_to_i64(builder, self.ptr_type, bit_idx_raw);
+            let shifted = builder.ins().ushr(mark_word_bits, bit_idx);
+            let is_marked = builder.ins().band_imm_u(shifted, 1);
             builder
                 .ins()
-                .brif(skip_old, after_satb, &[], satb_call_block, &[]);
-
-            builder.switch_to_block(satb_call_block);
-            // `jit_fast_satb_barrier` only marks/enqueues `old_val` and never allocates, throws,
-            // or safepoints, so no `FastShadowFrame` spill/link is required around the call.
-            let old_val64 = ptr_to_i64(builder, ptr_type, old_val);
-            builder
-                .ins()
-                .call(self.helpers.satb_barrier, &[self.ctx_ptr, old_val64]);
-            builder.ins().jump(after_satb, &[]);
-
-            builder.switch_to_block(after_satb);
-        }
-
-        // 2. Actual store: on x86-64, Cranelift's `atomic_store` lowers to `mov + mfence` (~45-50
-        //    cycles), whereas `atomic_rmw(Xchg)` lowers to a single `xchg` (~15-18 cycles) with
-        //    identical SeqCst JMM semantics. Keep `atomic_store` on AArch64 (`stlr`) and Wasm32.
-        if volatile {
-            emit_seqcst_store(builder, self.isa, new_val, slot_addr);
+                .brif(is_marked, after_satb, &[], satb_call_block, &[]);
         } else {
             builder
                 .ins()
-                .store(MemFlagsData::trusted(), new_val, slot_addr, 0);
+                .brif(skip_old, after_satb, &[], satb_call_block, &[]);
         }
 
-        // 3. Generational card mark.
-        //    Plain 1-byte store (`mov byte [card_addr], 0` on x86-64, `strb` on AArch64,
-        //    `i32.store8` on wasm32): the collector clears dirty cards *before* initiating the
-        //    SeqCst mutator handshake and scans them *after* the handshake, and no safepoint
-        //    exists between (2) and (3).
-        if elide_card {
-            return;
-        }
+        builder.switch_to_block(satb_call_block);
+        // `jit_fast_satb_barrier` only marks/enqueues `old_val` and never allocates, throws,
+        // or safepoints, so no `FastShadowFrame` spill/link is required around the call.
+        let old_val64 = ptr_to_i64(builder, self.ptr_type, old_val);
+        builder
+            .ins()
+            .call(self.helpers.satb_barrier, &[self.ctx_ptr, old_val64]);
+        builder.ins().jump(after_satb, &[]);
+    }
+
+    /// Emits the generational card-table write barrier for storing `new_val` into `slot_addr`
+    /// within `owner_obj` without mutating `barrier_elision` state (safe inside conditional IR).
+    pub(super) fn emit_card_mark_only(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        owner_obj: Value,
+        slot_addr: Value,
+        new_val: Value,
+        slot_in_arena: bool,
+    ) {
+        let ptr_type = self.ptr_type;
         if self.heap.inline_cards_offset != 0 {
             debug_assert!(!self.heap.arena_always_contiguous);
             // Pure slab target (e.g. wasm32, 32-bit, Windows, Miri): every non-external-LOS
@@ -1327,6 +1391,53 @@ impl EmitCtx<'_> {
             builder.ins().jump(after_card, &[]);
 
             builder.switch_to_block(after_card);
+        }
+    }
+
+    pub(super) fn emit_ref_store_with_barrier(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        _locals: &LocalVariables,
+        _stack_refs: &[Value],
+        _extra_refs: &[Value],
+        owner_obj: Value,
+        slot_addr: Value,
+        const_offset: Option<u32>,
+        new_val: Value,
+        _bci: usize,
+        volatile: bool,
+        slot_in_arena: bool,
+    ) {
+        let elide_satb =
+            self.barrier_elision
+                .can_elide_satb_and_record_write(owner_obj, const_offset, new_val);
+        let elide_card =
+            self.barrier_elision
+                .can_elide_card_mark_and_record(owner_obj, const_offset, new_val);
+
+        // 1. SATB pre-write check (1-byte Acquire load, predicted-not-taken when marking is inactive).
+        if !elide_satb {
+            self.emit_satb_pre_write_slot(builder, slot_addr);
+        }
+
+        // 2. Actual store: on x86-64, Cranelift's `atomic_store` lowers to `mov + mfence` (~45-50
+        //    cycles), whereas `atomic_rmw(Xchg)` lowers to a single `xchg` (~15-18 cycles) with
+        //    identical SeqCst JMM semantics. Keep `atomic_store` on AArch64 (`stlr`) and Wasm32.
+        if volatile {
+            emit_seqcst_store(builder, self.isa, new_val, slot_addr);
+        } else {
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), new_val, slot_addr, 0);
+        }
+
+        // 3. Generational card mark.
+        //    Plain 1-byte store (`mov byte [card_addr], 0` on x86-64, `strb` on AArch64,
+        //    `i32.store8` on wasm32): the collector clears dirty cards *before* initiating the
+        //    SeqCst mutator handshake and scans them *after* the handshake, and no safepoint
+        //    exists between (2) and (3).
+        if !elide_card {
+            self.emit_card_mark_only(builder, owner_obj, slot_addr, new_val, slot_in_arena);
         }
     }
 

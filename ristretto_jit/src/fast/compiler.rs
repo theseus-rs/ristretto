@@ -303,6 +303,10 @@ pub struct ResolvedTypeCheck {
     pub is_exact_iff: bool,
     /// `true` when the target class is `java/lang/Object` (matches every non-null object).
     pub is_any_object: bool,
+    /// Primary superclass depth (`1..FAST_PRIMARY_DISPLAY_DEPTH`) for non-final non-interface
+    /// non-array classes (including `abstract` classes), enabling a 4-instruction O(1) Cohen
+    /// display check via `ctx.primary_displays`.
+    pub primary_depth: Option<u8>,
     pub owner: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -517,6 +521,21 @@ pub trait InlineProvider {
     /// `java/lang/Integer$IntegerCache` (if available).
     fn resolve_integer_layout(&self) -> Option<IntegerLayout> {
         None
+    }
+
+    /// Returns the flat byte offset of `java/lang/ref/Reference.referent` (if linked).
+    fn resolve_reference_referent_offset(&self) -> Option<u32> {
+        None
+    }
+
+    /// Returns `true` if `caller_class_ptr` is `java/lang/ref/Reference` or
+    /// `java/lang/ref/PhantomReference` (the only classes authorized to call private `refersTo0`).
+    fn is_reference_refers_to0_owner(
+        &self,
+        _caller_class_ptr: usize,
+        _target_class_name: &[u8],
+    ) -> bool {
+        false
     }
 
     /// Looks up an already-interned live `java/lang/String` in the VM string pool, returning its
@@ -869,6 +888,9 @@ enum KnownIntrinsic {
     StringLatin1HashCode,
     StringEquals,
     ObjectInit,
+    UnsafeLoadFence,
+    UnsafeStoreFence,
+    UnsafeFullFence,
 }
 
 /// Returns `true` if `target` is an `invokevirtual` targeting `java.lang.Object.getClass()`
@@ -1035,6 +1057,59 @@ pub(super) fn is_integer_value_of_call(pool: &ConstantPool<'_>, target: CallTarg
     )
 }
 
+pub(super) fn is_reference_refers_to_call(
+    pool: &ConstantPool<'_>,
+    target: CallTarget,
+    inliner: &dyn InlineProvider,
+    caller_class_ptr: usize,
+) -> bool {
+    let index = match target {
+        CallTarget::Virtual(i) | CallTarget::Special(i) => i,
+        CallTarget::Static(_) | CallTarget::Interface(_, _) => return false,
+    };
+    let Some(Constant::MethodRef {
+        class_index,
+        name_and_type_index,
+    }) = pool.get(index)
+    else {
+        return false;
+    };
+    let Ok(class_name) = pool.try_get_class(*class_index) else {
+        return false;
+    };
+    let cname = class_name.as_bytes();
+    let Ok((name_idx, desc_idx)) = pool.try_get_name_and_type(*name_and_type_index) else {
+        return false;
+    };
+    let (Ok(mname), Ok(mdesc)) = (pool.try_get_utf8(*name_idx), pool.try_get_utf8(*desc_idx))
+    else {
+        return false;
+    };
+    if mdesc.as_bytes() != b"(Ljava/lang/Object;)Z" {
+        return false;
+    }
+    match mname.as_bytes() {
+        // `public final Reference.refersTo(Object)` is accessible to all callers and cannot be
+        // overridden; both `Reference.refersToImpl` and `PhantomReference.refersToImpl` delegate
+        // identically to `refers_to_barrier`.
+        b"refersTo" => matches!(
+            cname,
+            b"java/lang/ref/Reference"
+                | b"java/lang/ref/WeakReference"
+                | b"java/lang/ref/SoftReference"
+                | b"java/lang/ref/PhantomReference"
+        ),
+        // `private native refersTo0(Object)` is only accessible from its declaring class.
+        b"refersTo0" => {
+            matches!(
+                cname,
+                b"java/lang/ref/Reference" | b"java/lang/ref/PhantomReference"
+            ) && inliner.is_reference_refers_to0_owner(caller_class_ptr, cname)
+        }
+        _ => false,
+    }
+}
+
 fn classify_intrinsic(
     pool: &ConstantPool<'_>,
     target: CallTarget,
@@ -1140,6 +1215,24 @@ fn classify_intrinsic(
         (CallTarget::Special(_), b"java/lang/Object", b"<init>", b"()V") if object_init_noop => {
             Some(KnownIntrinsic::ObjectInit)
         }
+        (
+            CallTarget::Virtual(_),
+            b"jdk/internal/misc/Unsafe" | b"sun/misc/Unsafe",
+            b"loadFence",
+            b"()V",
+        ) => Some(KnownIntrinsic::UnsafeLoadFence),
+        (
+            CallTarget::Virtual(_),
+            b"jdk/internal/misc/Unsafe" | b"sun/misc/Unsafe",
+            b"storeFence",
+            b"()V",
+        ) => Some(KnownIntrinsic::UnsafeStoreFence),
+        (
+            CallTarget::Virtual(_),
+            b"jdk/internal/misc/Unsafe" | b"sun/misc/Unsafe",
+            b"fullFence",
+            b"()V",
+        ) => Some(KnownIntrinsic::UnsafeFullFence),
         _ => None,
     }
 }

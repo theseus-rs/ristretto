@@ -59,14 +59,15 @@ pub use handles::{
     GlobalRootSlot, HandleScope, HandleStorage, RootStatistics, ScopedHandle, ShadowFrame,
 };
 pub use header::{
-    FAST_CLASS_MIRROR_SLOTS, FIRST_DYNAMIC_TYPE_ID, FlatObjectKind, HEADER_SIZE, HeapRef,
-    IS_REFERENCE_BIT, ObjectHeader, TYPE_ID_BOOLEAN_ARRAY, TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY,
-    TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY, TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY,
-    TYPE_ID_SHORT_ARRAY, TypeDescriptor, TypeTable, align_granule,
+    FAST_CLASS_MIRROR_SLOTS, FAST_PRIMARY_DISPLAY_DEPTH, FIRST_DYNAMIC_TYPE_ID, FastInstanceMeta,
+    FlatObjectKind, HEADER_SIZE, HeapRef, IS_REFERENCE_BIT, ObjectHeader, TYPE_ID_BOOLEAN_ARRAY,
+    TYPE_ID_BYTE_ARRAY, TYPE_ID_CHAR_ARRAY, TYPE_ID_DOUBLE_ARRAY, TYPE_ID_FLOAT_ARRAY,
+    TYPE_ID_INT_ARRAY, TYPE_ID_LONG_ARRAY, TYPE_ID_SHORT_ARRAY, TypeDescriptor, TypeTable,
+    align_granule,
 };
 pub use histogram::LatencyHistogramSnapshot;
 pub use identity::ObjectId;
 pub use root_guard::GcRootGuard;
-pub use tlab::{ExecutionContext, Tlab};
+pub use tlab::{ExecutionContext, RawDetachState, Tlab};
 pub use trace_owner::TraceOwner;
 pub use weak::{FlatWeak, GcWeak, ReferenceKind};

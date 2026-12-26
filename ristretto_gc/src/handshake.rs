@@ -211,7 +211,13 @@ pub(crate) fn current_attached_slot() -> Option<*const MutatorSlot> {
     CURRENT_ATTACHED_SLOT
         .try_with(|cell| {
             let ptr = cell.get();
-            (!ptr.is_null()).then_some(ptr)
+            if ptr.is_null() {
+                return None;
+            }
+            // SAFETY: `CURRENT_ATTACHED_SLOT` is only non-null while an active `AttachGuard`
+            // keeps the owning `MutatorSlot` alive higher on this OS thread's stack.
+            let state = unsafe { (&*ptr).state.load(Ordering::Acquire) };
+            (state != MUTATOR_DETACHED && state != MUTATOR_SCANNING).then_some(ptr)
         })
         .ok()
         .flatten()
@@ -394,7 +400,7 @@ impl MutatorSlot {
     }
 
     #[inline]
-    fn suspend_state_only(&self) -> u32 {
+    pub(crate) fn suspend_state_only(&self) -> u32 {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
             if cur == MUTATOR_DETACHED || cur == MUTATOR_SCANNING {
@@ -413,7 +419,7 @@ impl MutatorSlot {
     }
 
     #[inline]
-    fn resume_state_only(&self, saved: u32) {
+    pub(crate) fn resume_state_only(&self, saved: u32) {
         if saved == 0 {
             return;
         }

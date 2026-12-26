@@ -448,7 +448,7 @@ pub async fn object_field_offset_0<T: Thread + 'static>(
         )
         .into());
     }
-    let offset = i64::try_from(class.field_storage_slot(&field)?)?;
+    let offset = i64::try_from(class.field_byte_offset_for(&field)?)?;
     Ok(Some(Value::Long(offset)))
 }
 
@@ -463,7 +463,7 @@ pub async fn object_field_offset_1<T: Thread + 'static>(
     let field_name = parameters.pop()?.as_string()?;
     let class_object = parameters.pop()?;
     let class = get_class_no_init(&*thread, &class_object).await?;
-    let offset = class.object_field_offset(&field_name)?;
+    let offset = class.object_field_byte_offset(&field_name)?;
     let offset = i64::try_from(offset)?;
     Ok(Some(Value::Long(offset)))
 }

@@ -16,6 +16,7 @@ const TEST_HEAP: FlatHeapAbi = FlatHeapAbi {
     aux_offset: 12,
     block_mask: 0x7FFF,
     obj_start_bitmap_offset: 0,
+    mark_bitmap_offset: 0,
     inline_cards_offset: 0,
     max_immix_object_size: 8192,
     card_shift: 9,
@@ -1025,6 +1026,7 @@ fn sync_intrinsic_trampoline_ir_and_inline_card_barriers() -> Result<()> {
         target_type_id: 9,
         is_exact_iff: true,
         is_any_object: false,
+        primary_depth: None,
         owner: None,
     };
     assert!(format!("{alloc_info:?}").contains("ResolvedAllocInfo"));

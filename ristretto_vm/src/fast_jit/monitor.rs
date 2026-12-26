@@ -525,6 +525,10 @@ mod tests {
     use ristretto_classloader::Object;
     use ristretto_types::Thread as _;
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers thin-lock enter/reenter/exit, NPE, and FastJitContext setup in one test"
+    )]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jit_fast_monitor_helpers_cover_thin_lock_npe_and_exit_paths() -> crate::Result<()> {
         let (vm, thread) = crate::test::thread().await?;
@@ -550,6 +554,8 @@ mod tests {
             entry_shadow_frame_top: std::ptr::null(),
             pending_exception_root: None,
             pending_host_error: None,
+            #[cfg(not(target_family = "wasm"))]
+            fast_jni_pin: None,
         };
         let mut jit_ctx = FastJitContext {
             tlab_cursor: std::ptr::null_mut(),
@@ -579,6 +585,13 @@ mod tests {
             coop_yield_pending: 0,
             bias_mark_pattern: 0,
             class_mirrors: std::ptr::null(),
+            native_mem_occupancy: std::ptr::null(),
+            cached_jni_env: std::ptr::null_mut(),
+            gc_slot_state: std::ptr::null_mut(),
+            gc_slot_shadow_frame_top: std::ptr::null_mut(),
+            gc_slot_tlab_epoch: std::ptr::null(),
+            instance_meta: std::ptr::null(),
+            primary_displays: std::ptr::null(),
         };
         let ctx_ptr: *mut FastJitContext = &raw mut jit_ctx;
 
@@ -832,6 +845,8 @@ mod tests {
             entry_shadow_frame_top: std::ptr::null(),
             pending_exception_root: None,
             pending_host_error: None,
+            #[cfg(not(target_family = "wasm"))]
+            fast_jni_pin: None,
         };
         let mut jit_ctx = FastJitContext {
             tlab_cursor: std::ptr::null_mut(),
@@ -861,6 +876,13 @@ mod tests {
             coop_yield_pending: 0,
             bias_mark_pattern: 0,
             class_mirrors: std::ptr::null(),
+            native_mem_occupancy: std::ptr::null(),
+            cached_jni_env: std::ptr::null_mut(),
+            gc_slot_state: std::ptr::null_mut(),
+            gc_slot_shadow_frame_top: std::ptr::null_mut(),
+            gc_slot_tlab_epoch: std::ptr::null(),
+            instance_meta: std::ptr::null(),
+            primary_displays: std::ptr::null(),
         };
         jit_fast_monitorexit(&raw mut jit_ctx, 0, raw_inf);
         assert_eq!(jit_ctx.pending_exception, 0);

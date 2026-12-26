@@ -4,11 +4,88 @@ use super::super::{EmitCtx, call_target_info, i32_to_ptr_unsigned};
 use super::emit_direct_call_indirect;
 use crate::Error::InternalError;
 use crate::Result;
-use crate::fast::abi::{CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, PIC_ENTRIES};
+use crate::fast::abi::{
+    CallIc, CallIcMega, CallIcMegaEntry, CallIcPic, MhDispatchEntry, PIC_ENTRIES,
+};
 use crate::instruction::CallTarget;
 use crate::local_variables::LocalVariables;
 use cranelift::codegen::ir::{BlockArg, BlockCall, JumpTableData, MemFlagsData};
 use cranelift::prelude::*;
+use ristretto_classfile::{Constant, ConstantPool};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PolyHandleKind {
+    /// `java/lang/invoke/VarHandle.<accessMode>`: key is `raw_args[0]`, forward all `raw_args`.
+    VarHandle,
+    /// `java/lang/invoke/MethodHandle.{invokeExact,invokeBasic,invoke}`: key is `raw_args[0]`,
+    /// forward `&raw_args[1..]`.
+    MethodHandle,
+}
+
+fn classify_poly_handle_site(
+    pool: &ConstantPool<'_>,
+    target: CallTarget,
+) -> Option<PolyHandleKind> {
+    let CallTarget::Virtual(index) = target else {
+        return None;
+    };
+    let Some(Constant::MethodRef {
+        class_index,
+        name_and_type_index,
+    }) = pool.get(index)
+    else {
+        return None;
+    };
+    let class_name = pool.try_get_class(*class_index).ok()?.as_bytes();
+    let (name_idx, _) = pool.try_get_name_and_type(*name_and_type_index).ok()?;
+    let method_name = pool.try_get_utf8(*name_idx).ok()?.as_bytes();
+    match class_name {
+        b"java/lang/invoke/MethodHandle"
+            if matches!(method_name, b"invokeExact" | b"invokeBasic" | b"invoke") =>
+        {
+            Some(PolyHandleKind::MethodHandle)
+        }
+        b"java/lang/invoke/VarHandle"
+            if matches!(
+                method_name,
+                b"get"
+                    | b"set"
+                    | b"getVolatile"
+                    | b"setVolatile"
+                    | b"getAcquire"
+                    | b"setRelease"
+                    | b"getOpaque"
+                    | b"setOpaque"
+                    | b"compareAndSet"
+                    | b"compareAndExchange"
+                    | b"compareAndExchangeAcquire"
+                    | b"compareAndExchangeRelease"
+                    | b"weakCompareAndSetPlain"
+                    | b"weakCompareAndSet"
+                    | b"weakCompareAndSetAcquire"
+                    | b"weakCompareAndSetRelease"
+                    | b"getAndSet"
+                    | b"getAndSetAcquire"
+                    | b"getAndSetRelease"
+                    | b"getAndAdd"
+                    | b"getAndAddAcquire"
+                    | b"getAndAddRelease"
+                    | b"getAndBitwiseOr"
+                    | b"getAndBitwiseOrRelease"
+                    | b"getAndBitwiseOrAcquire"
+                    | b"getAndBitwiseAnd"
+                    | b"getAndBitwiseAndRelease"
+                    | b"getAndBitwiseAndAcquire"
+                    | b"getAndBitwiseXor"
+                    | b"getAndBitwiseXorRelease"
+                    | b"getAndBitwiseXorAcquire"
+            ) =>
+        {
+            Some(PolyHandleKind::VarHandle)
+        }
+        _ => None,
+    }
+}
 
 pub(super) fn emit_call_ic_dispatch(
     emit: &mut EmitCtx<'_>,
@@ -43,10 +120,105 @@ pub(super) fn emit_call_ic_dispatch(
         CallTarget::Virtual(_) | CallTarget::Interface(_, _) => {
             let recv = recv_val.ok_or_else(|| InternalError("missing call receiver".to_owned()))?;
             let (cp_idx, _, kind_code) = call_target_info(target);
-            let is_direct_only =
-                emit.inliner
-                    .is_direct_virtual_call(emit.declaring_class_ptr, kind_code, cp_idx);
-            if is_direct_only {
+            if let Some(poly_kind) = classify_poly_handle_site(emit.constant_pool, target) {
+                // Zero-FFI monomorphic inline dispatch for signature-polymorphic `VarHandle` and
+                // `MethodHandle` call sites through `ic.mh_ptr -> MhDispatchTable.entries[0]`.
+                // Polymorphic sites (entries 1..3), mutable CallSites, constants, and null
+                // receivers fall through cleanly to `slow_block` (`jit_fast_invoke_slow`).
+                let ro = MemFlagsData::trusted().with_readonly(true);
+                let mh_ptr_addr = builder
+                    .ins()
+                    .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_mh_ptr));
+                let mh_tbl =
+                    builder
+                        .ins()
+                        .atomic_load(emit.ptr_type, MemFlagsData::trusted(), mh_ptr_addr);
+                let check_entry0 = mk_block(builder);
+                builder
+                    .ins()
+                    .brif(mh_tbl, check_entry0, &[], slow_block, &[]);
+                builder.seal_block(check_entry0);
+
+                builder.switch_to_block(check_entry0);
+                let key0 = builder
+                    .ins()
+                    .load(emit.ptr_type, ro, mh_tbl, emit.abi.mh_entry_key_ptr);
+                // `key0` is always non-zero when populated, so `recv == null` misses cleanly.
+                let key_match = builder.ins().icmp(IntCC::Equal, recv, key0);
+                let check_flags = mk_block(builder);
+                builder
+                    .ins()
+                    .brif(key_match, check_flags, &[], slow_block, &[]);
+                builder.seal_block(check_flags);
+
+                builder.switch_to_block(check_flags);
+                let flags0 = builder
+                    .ins()
+                    .load(types::I32, ro, mh_tbl, emit.abi.mh_entry_flags);
+                let call_blk = mk_block(builder);
+                match poly_kind {
+                    PolyHandleKind::VarHandle => {
+                        let ok = builder.ins().icmp_imm_s(
+                            IntCC::Equal,
+                            flags0,
+                            i64::from(MhDispatchEntry::FLAG_INLINE_DIRECT),
+                        );
+                        builder.ins().brif(ok, call_blk, &[], slow_block, &[]);
+                    }
+                    PolyHandleKind::MethodHandle => {
+                        let base_flags =
+                            MhDispatchEntry::FLAG_INLINE_DIRECT | MhDispatchEntry::FLAG_DROP_FIRST;
+                        let is_direct =
+                            builder
+                                .ins()
+                                .icmp_imm_s(IntCC::Equal, flags0, i64::from(base_flags));
+                        if let Some(&arg0_raw) = raw_args.get(1) {
+                            let check_nc = mk_block(builder);
+                            builder.ins().brif(is_direct, call_blk, &[], check_nc, &[]);
+                            builder.seal_block(check_nc);
+
+                            builder.switch_to_block(check_nc);
+                            let nc_flags = base_flags | MhDispatchEntry::FLAG_NULL_CHECK_ARG0;
+                            let is_nc =
+                                builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, flags0, i64::from(nc_flags));
+                            let verify_arg0 = mk_block(builder);
+                            builder.ins().brif(is_nc, verify_arg0, &[], slow_block, &[]);
+                            builder.seal_block(verify_arg0);
+
+                            builder.switch_to_block(verify_arg0);
+                            builder.ins().brif(arg0_raw, call_blk, &[], slow_block, &[]);
+                        } else {
+                            builder
+                                .ins()
+                                .brif(is_direct, call_blk, &[], slow_block, &[]);
+                        }
+                    }
+                }
+                builder.seal_block(call_blk);
+
+                builder.switch_to_block(call_blk);
+                let fn0 = builder
+                    .ins()
+                    .load(emit.ptr_type, ro, mh_tbl, emit.abi.mh_entry_fn_ptr);
+                let leaf_state = if is_leaf {
+                    emit.spill_and_link_for_call(builder, locals, refs, ref_args, bci)?
+                } else {
+                    None
+                };
+                let forwarded = match poly_kind {
+                    PolyHandleKind::VarHandle => raw_args,
+                    PolyHandleKind::MethodHandle => raw_args.get(1..).unwrap_or(&[]),
+                };
+                let ret = emit_direct_call_indirect(emit, builder, fn0, forwarded)?;
+                emit.shadow.unlink_for_call(builder, leaf_state);
+                builder.ins().jump(post_call_exc, &[BlockArg::Value(ret)]);
+            } else if emit.inliner.is_direct_virtual_call(
+                emit.declaring_class_ptr,
+                kind_code,
+                cp_idx,
+            ) {
                 let fn_addr = builder
                     .ins()
                     .iadd_imm_s(ic_ptr, i64::from(emit.abi.call_ic_fn_ptr));

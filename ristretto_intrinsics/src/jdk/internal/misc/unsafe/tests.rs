@@ -2,6 +2,7 @@ use super::*;
 use crate::java::lang::class::get_class;
 use ristretto_classfile::JavaStr;
 use ristretto_classloader::{FlatReference, Object, Reference, Value};
+use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::OutOfMemoryError;
 use ristretto_types::{JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
@@ -83,7 +84,7 @@ async fn test_compare_and_set_reference_field_uses_identity() -> Result<()> {
     let holder_class = thread
         .class("java/util/concurrent/atomic/AtomicReference")
         .await?;
-    let offset = i64::try_from(holder_class.object_field_offset("value")?)?;
+    let offset = i64::try_from(holder_class.object_field_byte_offset("value")?)?;
     let mut holder = Object::new(holder_class)?;
     holder.set_value("value", current.clone())?;
     let holder = Value::from_object(vm.garbage_collector(), holder);
@@ -642,7 +643,7 @@ async fn test_object_field_offset_0() -> Result<()> {
         .await?
         .expect("offset");
     let offset = value.as_i64()?;
-    assert_eq!(offset, 0);
+    assert_eq!(offset, i64::try_from(ristretto_gc::HEADER_SIZE)?);
     Ok(())
 }
 

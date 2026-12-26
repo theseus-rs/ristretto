@@ -5320,6 +5320,7 @@ dependencies = [
  "cranelift",
  "cranelift-codegen",
  "indexmap",
+ "libc",
  "libm",
  "ristretto_classfile",
  "target-lexicon",

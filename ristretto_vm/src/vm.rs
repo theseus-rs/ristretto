@@ -143,6 +143,8 @@ pub struct VM {
     vector_type_ids_synced_gen: std::sync::atomic::AtomicU64,
     /// Cached `VmExitState` handle avoiding per-slow-path `ResourceManager` `RwLock` lookups.
     exit_state: OnceLock<Arc<ristretto_types::VmExitState>>,
+    /// Cached `ClassRegistry` handle avoiding per-lookup `ResourceManager` `RwLock` + `TypeId` hashing.
+    class_registry: OnceLock<Arc<ristretto_types::ClassRegistry>>,
     /// The monitor registry for object monitors.
     monitor_registry: Arc<MonitorRegistry>,
     /// Per-VM JVMTI / JDWP debugging manager (zero overhead when inactive).
@@ -363,7 +365,12 @@ impl VM {
     /// Registers the VM's [`ClassUnloadingHook`] with its garbage collector using a weak VM
     /// back-reference so the collector never keeps the VM alive past drop.
     pub(crate) fn register_class_unloading_hook(self: &Arc<Self>) {
-        let _ = ristretto_types::ClassRegistry::for_vm(&**self);
+        if let Ok(reg) = self
+            .resource_manager
+            .get_or_init(ristretto_types::ClassRegistry::default)
+        {
+            let _ = self.class_registry.set(reg);
+        }
         self.garbage_collector
             .register_class_unloading_hook(Arc::new(VmClassUnloadingHook(Arc::downgrade(self))));
     }
@@ -391,26 +398,21 @@ impl VM {
     }
 
     fn trace_caches_for_class(&self, class_ptr: usize, visit: &mut dyn FnMut(*mut ObjectHeader)) {
-        self.resolved_constants.for_each_table(|ptr, table| {
-            if ptr != class_ptr {
-                return;
-            }
-            for entry in table.entries() {
-                if let Some(outcome) = entry.get() {
-                    let hdr = match outcome {
-                        Ok(val) | Err(val) => val.raw_header(),
-                    };
-                    if !hdr.is_null() {
-                        visit(hdr);
+        self.resolved_constants
+            .for_class_tables(class_ptr, |table| {
+                for entry in table.entries() {
+                    if let Some(outcome) = entry.get() {
+                        let hdr = match outcome {
+                            Ok(val) | Err(val) => val.raw_header(),
+                        };
+                        if !hdr.is_null() {
+                            visit(hdr);
+                        }
                     }
                 }
-            }
-        });
+            });
         self.call_site_cache.trace_for_class(class_ptr, visit);
-        self.method_ref_cache.for_each_table(|ptr, table| {
-            if ptr != class_ptr {
-                return;
-            }
+        self.method_ref_cache.for_class_tables(class_ptr, |table| {
             for entry in table.entries() {
                 entry.visit_heap_refs(visit);
             }
@@ -1372,6 +1374,10 @@ impl ristretto_types::VM for VM {
 
     fn resource_manager(&self) -> &ResourceManager {
         &self.resource_manager
+    }
+
+    fn class_registry(&self) -> Option<&Arc<ristretto_types::ClassRegistry>> {
+        self.class_registry.get()
     }
 
     fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {

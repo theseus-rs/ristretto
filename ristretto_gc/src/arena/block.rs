@@ -155,6 +155,10 @@ pub const INLINE_CARDS_OFFSET: usize = core::mem::offset_of!(BlockHeader, cards)
 /// (exported for inline Cranelift JIT allocation).
 pub const OBJ_START_BITMAP_OFFSET: usize = core::mem::offset_of!(BlockHeader, obj_start_bitmap);
 
+/// Byte offset of [`BlockHeader::mark_bitmap`] within every 64 KiB Immix block
+/// (exported for inline Cranelift JIT SATB mark-bit filtering).
+pub const MARK_BITMAP_OFFSET: usize = core::mem::offset_of!(BlockHeader, mark_bitmap);
+
 impl std::fmt::Debug for BlockHeader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BlockHeader")

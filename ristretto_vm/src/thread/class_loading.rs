@@ -775,10 +775,9 @@ impl Thread {
         // We must drop the frames lock before invoking any Java methods to avoid
         // deadlocks (execute() modifies frames).
         let java_classloader = java_loader.or_else(|| {
-            let stack = self.stack.read();
+            let frames = self.stack.read().frames_materialized(&self.thread);
             let mut found = None;
-            for entry in stack.entries.iter().rev() {
-                let frame = &entry.frame;
+            for frame in frames.iter().rev() {
                 let class = frame.class();
                 if let Ok(Some(mirror)) = class.object()
                     && let Ok(obj) = mirror.as_object_ref()

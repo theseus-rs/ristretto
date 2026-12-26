@@ -36,6 +36,18 @@ pub(crate) use stack::{
     ClassRefBundle, InlineReturnOutcome, InstructionBudget, JavaStack, MonitorGuard, StackEntry,
     StackOverflowReserve,
 };
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+pub(crate) use stack::{LazyShadowGuardAction, LazyShadowSegment};
 
 use crate::Error::InternalError;
 use crate::JavaError::RuntimeException;
@@ -119,25 +131,81 @@ impl Thread {
         &self.thread
     }
 
+    /// Records an active native Fast-JIT shadow-frame chain lazily on `self.stack` without
+    /// walking the chain or checking out `Frame` objects from the pool.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    pub(crate) fn push_lazy_shadow_segment(
+        &self,
+        shadow_frame_top: usize,
+        entry_shadow_frame_top: usize,
+        exclude_top_frame: bool,
+    ) -> LazyShadowGuardAction {
+        let mut stack = self.stack.write();
+        let base_entry_len = stack.entries.len();
+        let seg = LazyShadowSegment {
+            base_entry_len,
+            shadow_frame_top,
+            entry_shadow_frame_top,
+            exclude_top_frame,
+        };
+        if let Some(last) = stack.lazy_shadows.last_mut()
+            && last.base_entry_len == base_entry_len
+            && last.entry_shadow_frame_top == entry_shadow_frame_top
+        {
+            let prev = *last;
+            *last = seg;
+            return LazyShadowGuardAction::Restore(prev);
+        }
+        stack.lazy_shadows.push(seg);
+        LazyShadowGuardAction::Pop
+    }
+
+    /// Reverts a lazy shadow segment pushed by [`Self::push_lazy_shadow_segment`].
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    #[inline]
+    pub(crate) fn pop_lazy_shadow_segment(&self, action: LazyShadowGuardAction) {
+        let mut stack = self.stack.write();
+        match action {
+            LazyShadowGuardAction::Noop => {}
+            LazyShadowGuardAction::Pop => {
+                let _ = stack.lazy_shadows.pop();
+            }
+            LazyShadowGuardAction::Restore(prev) => {
+                if let Some(last) = stack.lazy_shadows.last_mut() {
+                    *last = prev;
+                }
+            }
+        }
+    }
+
     /// Synchronizes active direct-JIT and inlined `FastShadowFrame`s onto this thread's Java call
     /// stack across a slow-path or exception boundary so `Throwable.fillInStackTrace()`,
     /// `StackWalker`, and `@CallerSensitive` lookups observe exact classes, methods, and BCIs.
     ///
     /// Updates the existing entry frame's PC to `entry_bci` (if provided) and pushes `extra_frames`
     /// in outermost-to-innermost order, returning the number of frames pushed.
-    #[cfg(any(
-        target_family = "wasm",
-        all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
-        )
-    ))]
+    #[cfg(target_family = "wasm")]
     pub(crate) fn sync_fast_shadow_frames(
         &self,
         entry_bci: Option<usize>,
@@ -158,19 +226,7 @@ impl Thread {
     }
 
     /// Pops `pushed` mirrored frames previously added by [`Self::sync_fast_shadow_frames`].
-    #[cfg(any(
-        target_family = "wasm",
-        all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
-        )
-    ))]
+    #[cfg(target_family = "wasm")]
     pub(crate) fn unsync_fast_shadow_frames(&self, pushed: usize) {
         if pushed == 0 {
             return;
@@ -562,7 +618,7 @@ impl Thread {
     ///
     /// if the frames cannot be accessed.
     pub fn frames(&self) -> Result<Vec<Arc<Frame>>> {
-        Ok(self.stack.read().frames())
+        Ok(self.stack.read().frames_materialized(&self.thread))
     }
 
     /// Push a native privileged frame boundary (Java <= 11 `AccessController.doPrivileged` or
@@ -572,7 +628,7 @@ impl Thread {
         caller_class: Option<Arc<Class>>,
         context: Option<Value>,
     ) -> usize {
-        let frame_depth = self.stack.read().entries.len();
+        let frame_depth = self.stack.read().materialized_frame_count();
         let token = self.next_privileged_token.fetch_add(1, Ordering::Relaxed) + 1;
         self.privileged_frames.write().push(PrivilegedFrame {
             token,
@@ -596,7 +652,7 @@ impl Thread {
     pub fn innermost_privileged_frame_depth(&self) -> Option<usize> {
         let start_depth = self.innermost_virtual_thread_entry_depth().unwrap_or(0);
         let stack = self.stack.read();
-        let total = stack.entries.len();
+        let total = stack.materialized_frame_count();
         let native_depth = self
             .privileged_frames
             .read()
@@ -604,16 +660,18 @@ impl Thread {
             .rev()
             .find(|pf| pf.frame_depth >= start_depth && pf.frame_depth <= total)
             .map(|pf| pf.frame_depth);
-        let java_depth = stack
-            .entries
-            .get(start_depth..total)
-            .and_then(|slice| {
-                slice.iter().rposition(|entry| {
-                    entry.frame.class().name() == "java/security/AccessController"
-                        && entry.frame.method().name() == "executePrivileged"
+        let java_depth = {
+            let frames = stack.frames_materialized(&self.thread);
+            frames
+                .get(start_depth..frames.len())
+                .and_then(|slice| {
+                    slice.iter().rposition(|frame| {
+                        frame.class().name() == "java/security/AccessController"
+                            && frame.method().name() == "executePrivileged"
+                    })
                 })
-            })
-            .map(|offset| start_depth + offset);
+                .map(|offset| start_depth + offset)
+        };
         match (native_depth, java_depth) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
@@ -632,7 +690,7 @@ impl Thread {
         let start_depth = self.innermost_virtual_thread_entry_depth().unwrap_or(0);
         let stack = self.stack.read();
         let privileged = self.privileged_frames.read();
-        let total_entries = stack.entries.len();
+        let total_entries = stack.materialized_frame_count();
         let active_pf = privileged
             .iter()
             .rev()
@@ -652,13 +710,48 @@ impl Thread {
         }
 
         let stop_depth = active_pf.map_or(start_depth, |pf| pf.frame_depth);
-        for entry in stack
-            .entries
-            .get(stop_depth..total_entries)
-            .unwrap_or(&[])
-            .iter()
-            .rev()
-        {
+        let mut cur_depth = total_entries;
+        for (i, entry) in stack.entries.iter().enumerate().rev() {
+            #[cfg(all(
+                not(target_family = "wasm"),
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            ))]
+            if !stack.lazy_shadows.is_empty() {
+                let depth_after = i + 1;
+                for seg in stack.lazy_shadows.iter().rev() {
+                    if seg.base_entry_len != depth_after {
+                        continue;
+                    }
+                    let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+                    for (class, _method, _bci) in extra.into_iter().rev() {
+                        if cur_depth <= stop_depth {
+                            break;
+                        }
+                        cur_depth -= 1;
+                        let class_name = class.name();
+                        if class_name == "java/security/AccessController"
+                            || class_name.starts_with("jdk/internal/reflect/")
+                            || class_name.starts_with("sun/reflect/")
+                        {
+                            continue;
+                        }
+                        result.classes.push(class);
+                    }
+                }
+            }
+            let _ = i;
+            if cur_depth <= stop_depth {
+                break;
+            }
+            cur_depth -= 1;
+
             let class = entry.frame.class();
             let class_name = class.name();
             let method_name = entry.frame.method().name();
@@ -704,12 +797,7 @@ impl Thread {
     ///
     /// if the current frame cannot be accessed.
     pub fn current_frame(&self) -> Result<Arc<Frame>> {
-        let stack = self.stack.read();
-        let entry = stack
-            .entries
-            .last()
-            .ok_or_else(|| InternalError("No frame".to_string()))?;
-        Ok(entry.frame.clone())
+        self.stack.read().current_frame_materialized(&self.thread)
     }
 
     pub(crate) fn stack_overflow_reserve(&self) -> StackOverflowReserve<'_> {
@@ -1085,9 +1173,8 @@ impl Thread {
     pub(crate) async fn print_stack_trace(&self) {
         let name = self.name().await;
         eprintln!("Thread: {name}");
-        let stack = self.stack.read();
-        for entry in stack.entries.iter().rev() {
-            let frame = &entry.frame;
+        let frames = self.stack.read().frames_materialized(&self.thread);
+        for frame in frames.iter().rev() {
             let class = frame.class();
             let class_name = class.name();
             let mut source = class.source_file().unwrap_or_default().to_string();
@@ -1465,13 +1552,37 @@ impl ristretto_types::Thread for Thread {
         let mut result = Vec::new();
         {
             let stack = self.stack.read();
-            let total = stack.entries.len();
+            let total = stack.materialized_frame_count();
+            let mut depth_from_bottom = 0usize;
             for (idx, entry) in stack.entries.iter().enumerate() {
                 if let Some((monitor_id, obj)) = entry.monitor.monitor_info() {
                     let depth =
-                        i32::try_from(total.saturating_sub(1).saturating_sub(idx)).unwrap_or(-1);
+                        i32::try_from(total.saturating_sub(1).saturating_sub(depth_from_bottom))
+                            .unwrap_or(-1);
                     result.push((monitor_id, obj, depth));
                 }
+                depth_from_bottom += 1;
+                #[cfg(all(
+                    not(target_family = "wasm"),
+                    target_endian = "little",
+                    target_pointer_width = "64",
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_os = "dragonfly",
+                        target_os = "solaris"
+                    ))
+                ))]
+                if !stack.lazy_shadows.is_empty() {
+                    let depth_after = idx + 1;
+                    for seg in &stack.lazy_shadows {
+                        if seg.base_entry_len == depth_after {
+                            let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+                            depth_from_bottom += extra.len();
+                        }
+                    }
+                }
+                let _ = idx;
             }
         }
         let gc = self.vm().ok().map(|vm| vm.garbage_collector().clone());

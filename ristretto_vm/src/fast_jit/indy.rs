@@ -450,7 +450,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                 .execute_from_fast_jit(
                                     &target_class,
                                     &target_method,
-                                    &parameters,
+                                    parameters,
                                     None,
                                 )
                                 .await
@@ -471,7 +471,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                 .execute_from_fast_jit(
                                     &target_class,
                                     &ctor_method,
-                                    &ctor_params,
+                                    ctor_params,
                                     None,
                                 )
                                 .await?;
@@ -558,6 +558,9 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         alloc_size,
                         &ctor_fn,
                     );
+                    if let Some(compiler) = vm_ctx.vm.compiler() {
+                        compiler.record_ic_callee_edge(ctor_fn_addr, ic_table);
+                    }
                     notify_indy_ic_population(
                         vm_ctx.vm,
                         ic_table,
@@ -598,6 +601,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                             has_receiver_null_check,
                         );
                     }
+                    let callee_fn_addr = callee_fn.entry_point_addr();
                     populate_indy_direct(
                         ic,
                         ic_table,
@@ -605,6 +609,9 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         &callee_fn,
                         has_receiver_null_check,
                     );
+                    if let Some(compiler) = vm_ctx.vm.compiler() {
+                        compiler.record_ic_callee_edge(callee_fn_addr, ic_table);
+                    }
                     notify_indy_ic_population(
                         vm_ctx.vm,
                         ic_table,

@@ -795,7 +795,11 @@ async fn resolve_field<T: Thread + 'static>(
         | (i32::from(kind.kind()) << shift)
         | i32::from(field_access_flags.bits());
     {
-        let field_offset = declaring.field_storage_slot(&field)?;
+        let field_offset = if is_static {
+            declaring.field_storage_slot(&field)?
+        } else {
+            declaring.field_byte_offset_for(&field)?
+        };
         let vmindex = box_long_fast(thread, i64::try_from(field_offset)?).await?;
         let mirror = if Arc::ptr_eq(&declaring, class) {
             None

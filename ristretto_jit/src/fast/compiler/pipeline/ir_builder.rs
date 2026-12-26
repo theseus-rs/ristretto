@@ -244,7 +244,6 @@ pub(crate) fn build_fast_ir(
         precount.indy_count,
         precount.inline_frames,
     ));
-    ic_table.set_used_wide_budget(inliner.use_wide_inline_budget());
     ic_table.set_has_loops(precount.has_loops);
     let needs_t1_promotion = !inliner.is_tier2()
         && if inliner.use_wide_inline_budget() {

@@ -1495,7 +1495,7 @@ impl GarbageCollector {
             }
         } else if let Some(entry) = self.types.get_compiled(hdr.type_id) {
             self.mark_unloadable_type_mirrors(entry, kind, cycle_id);
-            let sz = entry.descriptor.total_alloc_size(hdr.aux);
+            let sz = entry.descriptor.total_alloc_size_from_header(hdr);
             let refs = match entry.descriptor.kind {
                 FlatObjectKind::Instance => !entry.is_leaf,
                 FlatObjectKind::ReferenceArray => hdr.aux > 0,

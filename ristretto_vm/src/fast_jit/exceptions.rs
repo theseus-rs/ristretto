@@ -13,7 +13,7 @@ use ristretto_gc::{HeapRef, ObjectHeader};
 use ristretto_jit::fast::{FastIcTable, FastJitContext, FastShadowFrame};
 use std::sync::Arc;
 
-type SyncedFastFrame = (Arc<Class>, Arc<ristretto_classloader::Method>, usize);
+pub(crate) type SyncedFastFrame = (Arc<Class>, Arc<ristretto_classloader::Method>, usize);
 
 fn expand_inline_frames(sf: &FastShadowFrame) -> (usize, Vec<SyncedFastFrame>) {
     let cur_bci = sf.current_bci as usize;
@@ -59,19 +59,95 @@ fn expand_inline_frames(sf: &FastShadowFrame) -> (usize, Vec<SyncedFastFrame>) {
     (outer_bci, frames)
 }
 
-/// RAII guard mirroring active direct-JIT and inlined `FastShadowFrame`s onto `thread.stack`
-/// for the duration of a VM slow path or custom callback, popping them cleanly on drop.
-pub(super) struct FastStackSyncGuard<'a> {
-    thread: &'a Thread,
-    pushed: usize,
+/// Safe wrapper invoked under `thread.stack.read()` to expand an active [`LazyShadowSegment`].
+///
+/// The `LazyShadowSegment` can only be constructed while a live [`FastStackSyncGuard`] pins the
+/// thread's native stack frames, and `FastStackSyncGuard::drop` acquires `thread.stack.write()`
+/// before returning to JIT code that could pop or mutate any frame in the segment.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn expand_lazy_shadow_segment(
+    seg: &crate::thread::LazyShadowSegment,
+) -> (Option<usize>, Vec<SyncedFastFrame>) {
+    // SAFETY: caller holds `thread.stack.read()`, guaranteeing every `FastShadowFrame` in
+    // `[entry_shadow_frame_top .. shadow_frame_top]` is live and immutable.
+    unsafe {
+        expand_shadow_chain(
+            seg.shadow_frame_top as *const u8,
+            seg.entry_shadow_frame_top as *const u8,
+            seg.exclude_top_frame,
+        )
+    }
 }
 
+/// Walks a live `[entry_shadow_frame_top .. shadow_frame_top]` chain of stack-allocated
+/// [`FastShadowFrame`]s and expands any inlined frames into `(entry_bci, extra_frames)`.
+///
+/// # Safety
+/// Every node between `shadow_frame_top` and `entry_shadow_frame_top` must remain live and
+/// immutable on the owning thread's native call stack for the duration of this call.
+unsafe fn expand_shadow_chain(
+    shadow_frame_top: *const u8,
+    entry_shadow_frame_top: *const u8,
+    exclude_top_frame: bool,
+) -> (Option<usize>, Vec<SyncedFastFrame>) {
+    let mut raw_frames: Vec<&FastShadowFrame> = Vec::new();
+    let mut cur = shadow_frame_top;
+    let cap = (ristretto_jit::fast::MAX_FAST_CALL_DEPTH as usize) + 64;
+    while !cur.is_null() && cur != entry_shadow_frame_top && raw_frames.len() < cap {
+        // SAFETY: caller guarantees every node in the chain is a live `FastShadowFrame`.
+        let sf = unsafe { &*cur.cast::<FastShadowFrame>() };
+        raw_frames.push(sf);
+        cur = sf.prev;
+    }
+    raw_frames.reverse();
+    if exclude_top_frame {
+        raw_frames.pop();
+    }
+
+    let mut entry_bci: Option<usize> = None;
+    let mut extra_frames: Vec<SyncedFastFrame> = Vec::new();
+    for (idx, sf) in raw_frames.into_iter().enumerate() {
+        if sf.class_ptr == 0 || sf.method_ptr == 0 {
+            continue;
+        }
+        let (outer_bci, inlined) = expand_inline_frames(sf);
+        // SAFETY: `class_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
+        let owner = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) };
+        if owner.mh_thunk.is_none() {
+            if idx == 0 {
+                entry_bci = Some(outer_bci);
+            } else {
+                let class = owner.class.clone();
+                // SAFETY: `method_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
+                let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
+                extra_frames.push((class, method, outer_bci));
+            }
+        }
+        extra_frames.extend(inlined);
+    }
+    (entry_bci, extra_frames)
+}
+
+/// RAII guard exposing active direct-JIT and inlined `FastShadowFrame`s to `thread.stack`
+/// readers for the duration of a VM slow path or custom callback.
+///
+/// On native targets this records a zero-allocation lazy shadow segment (`O(1)`, 0 `Arc` clones,
+/// 0 frame-pool checkouts) and materializes `Arc<Frame>`s strictly on demand when stack inspection
+/// (`Thread::frames`, `Throwable.fillInStackTrace`, `StackWalker`, `AccessController`, etc.) runs.
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct FastStackSyncGuard<'a> {
+    thread: &'a Thread,
+    action: crate::thread::LazyShadowGuardAction,
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl<'a> FastStackSyncGuard<'a> {
+    #[inline]
     pub(super) fn enter(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'a>) -> Self {
         Self::enter_inner(jit_ctx, vm_ctx, false)
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[inline]
     pub(super) fn enter_excluding_top(
         jit_ctx: &FastJitContext,
         vm_ctx: &FastVmContext<'a>,
@@ -79,49 +155,66 @@ impl<'a> FastStackSyncGuard<'a> {
         Self::enter_inner(jit_ctx, vm_ctx, true)
     }
 
+    #[inline]
     fn enter_inner(
         jit_ctx: &FastJitContext,
         vm_ctx: &FastVmContext<'a>,
         exclude_top_frame: bool,
     ) -> Self {
-        let mut raw_frames: Vec<&FastShadowFrame> = Vec::new();
-        let mut cur = jit_ctx.shadow_frame_top;
-        let cap = (ristretto_jit::fast::MAX_FAST_CALL_DEPTH as usize) + 64;
-        while !cur.is_null() && cur != vm_ctx.entry_shadow_frame_top && raw_frames.len() < cap {
-            // SAFETY: every node between `shadow_frame_top` and `entry_shadow_frame_top` is a
-            // live stack-allocated `FastShadowFrame` on this thread's native call stack.
-            let sf = unsafe { &*cur.cast::<FastShadowFrame>() };
-            raw_frames.push(sf);
-            cur = sf.prev;
+        let top = jit_ctx.shadow_frame_top;
+        let entry_top = vm_ctx.entry_shadow_frame_top;
+        let action = if top.is_null() || top == entry_top {
+            crate::thread::LazyShadowGuardAction::Noop
+        } else {
+            vm_ctx.thread.push_lazy_shadow_segment(
+                top as usize,
+                entry_top as usize,
+                exclude_top_frame,
+            )
+        };
+        Self {
+            thread: vm_ctx.thread,
+            action,
         }
-        raw_frames.reverse();
-        if exclude_top_frame {
-            raw_frames.pop();
-        }
+    }
+}
 
-        let mut entry_bci: Option<usize> = None;
-        let mut extra_frames: Vec<(Arc<Class>, Arc<ristretto_classloader::Method>, usize)> =
-            Vec::new();
-        for (idx, sf) in raw_frames.into_iter().enumerate() {
-            if sf.class_ptr == 0 || sf.method_ptr == 0 {
-                continue;
-            }
-            let (outer_bci, inlined) = expand_inline_frames(sf);
-            // SAFETY: `class_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
-            let owner = unsafe { arc_owner_from_ptr(sf.class_ptr as *const u8) };
-            if owner.mh_thunk.is_none() {
-                if idx == 0 {
-                    entry_bci = Some(outer_bci);
-                } else {
-                    let class = owner.class.clone();
-                    // SAFETY: `method_ptr` is retained in `FastIcTable` for the lifetime of the active `FastFunction`.
-                    let method = unsafe { arc_method_from_ptr(sf.method_ptr) };
-                    extra_frames.push((class, method, outer_bci));
-                }
-            }
-            extra_frames.extend(inlined);
+#[cfg(not(target_family = "wasm"))]
+impl Drop for FastStackSyncGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !matches!(self.action, crate::thread::LazyShadowGuardAction::Noop) {
+            self.thread.pop_lazy_shadow_segment(self.action);
         }
+    }
+}
 
+/// Eager RAII guard used on `wasm32` where cooperative futures may suspend across `.await` points.
+#[cfg(target_family = "wasm")]
+pub(super) struct FastStackSyncGuard<'a> {
+    thread: &'a Thread,
+    pushed: usize,
+}
+
+#[cfg(target_family = "wasm")]
+impl<'a> FastStackSyncGuard<'a> {
+    pub(super) fn enter(jit_ctx: &FastJitContext, vm_ctx: &FastVmContext<'a>) -> Self {
+        Self::enter_inner(jit_ctx, vm_ctx, false)
+    }
+
+    fn enter_inner(
+        jit_ctx: &FastJitContext,
+        vm_ctx: &FastVmContext<'a>,
+        exclude_top_frame: bool,
+    ) -> Self {
+        // SAFETY: `shadow_frame_top..entry_shadow_frame_top` is live on the current stack.
+        let (entry_bci, extra_frames) = unsafe {
+            expand_shadow_chain(
+                jit_ctx.shadow_frame_top,
+                vm_ctx.entry_shadow_frame_top,
+                exclude_top_frame,
+            )
+        };
         let pushed = vm_ctx
             .thread
             .sync_fast_shadow_frames(entry_bci, &extra_frames);
@@ -132,6 +225,7 @@ impl<'a> FastStackSyncGuard<'a> {
     }
 }
 
+#[cfg(target_family = "wasm")]
 impl Drop for FastStackSyncGuard<'_> {
     fn drop(&mut self) {
         if self.pushed > 0 {

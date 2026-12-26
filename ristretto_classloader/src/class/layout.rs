@@ -775,6 +775,25 @@ impl StaticFieldStorage {
     }
 }
 
+/// Immutable Cohen primary superclass display and flattened transitive superinterface table
+/// frozen once when linking a [`Class`].
+///
+/// Stores raw `*const Class` addresses (`usize`) of superclasses and interfaces that are already
+/// kept strongly alive by `Class::parent` and `Class::interfaces` for the entire lifetime of the
+/// owning `Class`, enabling O(1) lock-free, zero-allocation subtype tests without `RwLock` or
+/// `Arc` refcount churn.
+#[derive(Clone, Debug, Default)]
+pub struct SubtypeDisplay {
+    /// Direct superclass retained by `Class::parent` (frozen on link for zero-lock borrowed access).
+    pub direct_super: Option<Arc<Class>>,
+    /// Primary superclass `*const Class` chain from `java/lang/Object` (index `0`) down to `self`
+    /// (index `primary_supers.len() - 1`). Empty for interfaces.
+    pub primary_supers: Box<[usize]>,
+    /// Deduplicated transitive superinterfaces (`*const Class`) implemented by this class or any
+    /// ancestor/superinterface (includes `self` when `self` is an interface).
+    pub secondary_supers: Box<[usize]>,
+}
+
 /// Packed flat instance layout computed once when linking a class.
 #[derive(Clone, Debug)]
 pub struct InstanceLayout {
@@ -797,6 +816,18 @@ pub struct InstanceLayout {
     pub has_finalizer: bool,
     /// Whether this class (or an ancestor/superinterface) implements `java/lang/Cloneable`.
     pub is_cloneable: bool,
+    /// Frozen O(1) Cohen primary display + flattened transitive superinterface set.
+    pub subtype_display: SubtypeDisplay,
+}
+
+impl InstanceLayout {
+    /// Resolves a flat in-object byte offset (`>= HEADER_SIZE`) back to its logical field slot.
+    #[inline]
+    #[must_use]
+    pub fn slot_for_byte_offset(&self, byte_offset: usize) -> Option<usize> {
+        let target = u32::try_from(byte_offset).ok()?;
+        self.slot_offsets.iter().position(|&off| off == target)
+    }
 }
 
 /// Pack a class's declared fields starting at `start_offset`, preserving inherited offsets verbatim.
@@ -973,6 +1004,8 @@ impl Class {
                     .get()
                     .is_some_and(|layout| layout.is_cloneable)
             });
+        let subtype_display =
+            self.build_subtype_display(parent.as_ref(), parent_layout, &interfaces);
         let _ = self.field_layout.set(InstanceLayout {
             fields: fields.into_boxed_slice(),
             slot_offsets: slot_offsets.into_boxed_slice(),
@@ -985,8 +1018,50 @@ impl Class {
             referent_byte_offset,
             has_finalizer,
             is_cloneable,
+            subtype_display,
         });
         Ok(())
+    }
+
+    fn build_subtype_display(
+        &self,
+        parent: Option<&Arc<Self>>,
+        parent_layout: Option<&InstanceLayout>,
+        interfaces: &[Arc<Self>],
+    ) -> SubtypeDisplay {
+        let self_ptr = std::ptr::from_ref(self) as usize;
+        let primary_supers: Box<[usize]> = if self.is_interface() {
+            Box::new([])
+        } else {
+            let mut primary =
+                parent_layout.map_or_default(|l| l.subtype_display.primary_supers.to_vec());
+            primary.push(self_ptr);
+            primary.into_boxed_slice()
+        };
+        let mut secondary: Vec<usize> =
+            parent_layout.map_or_default(|l| l.subtype_display.secondary_supers.to_vec());
+        if self.is_interface() && !secondary.contains(&self_ptr) {
+            secondary.push(self_ptr);
+        }
+        for iface in interfaces {
+            if let Some(iface_layout) = iface.field_layout.get() {
+                for &ptr in &iface_layout.subtype_display.secondary_supers {
+                    if !secondary.contains(&ptr) {
+                        secondary.push(ptr);
+                    }
+                }
+            } else {
+                let ptr = Arc::as_ptr(iface) as usize;
+                if !secondary.contains(&ptr) {
+                    secondary.push(ptr);
+                }
+            }
+        }
+        SubtypeDisplay {
+            direct_super: parent.cloned(),
+            primary_supers,
+            secondary_supers: secondary.into_boxed_slice(),
+        }
     }
 
     fn implements_cloneable_interface(&self) -> bool {
@@ -1086,6 +1161,7 @@ impl Class {
                 referent_byte_offset,
                 has_finalizer,
                 is_cloneable,
+                subtype_display: SubtypeDisplay::default(),
             });
         }
         if let Some(m) = self
@@ -1125,7 +1201,92 @@ impl Class {
             referent_byte_offset,
             has_finalizer,
             is_cloneable,
+            subtype_display: SubtypeDisplay::default(),
         }))
+    }
+
+    /// Returns this linked non-interface, non-array class's primary superclass depth (`0` =
+    /// `java/lang/Object`, `1` = direct subclass, ...) if `< FAST_PRIMARY_DISPLAY_DEPTH`.
+    #[inline]
+    #[must_use]
+    pub fn primary_depth_fast(&self) -> Option<u8> {
+        if self.is_interface() || self.is_array() || self.is_primitive() {
+            return None;
+        }
+        let len = self
+            .field_layout
+            .get()?
+            .subtype_display
+            .primary_supers
+            .len();
+        let depth = len.checked_sub(1)?;
+        (depth < ristretto_gc::FAST_PRIMARY_DISPLAY_DEPTH)
+            .then(|| u8::try_from(depth).ok())
+            .flatten()
+    }
+
+    /// Lock-free borrowed direct superclass reference for a linked non-interface class
+    /// (`Some(None)` for `java/lang/Object`, `None` if unlinked or an interface).
+    #[inline]
+    #[must_use]
+    pub fn superclass_ref_fast(&self) -> Option<Option<&Self>> {
+        if self.is_interface() || self.is_primitive() {
+            return Some(None);
+        }
+        Some(
+            self.field_layout
+                .get()?
+                .subtype_display
+                .direct_super
+                .as_deref(),
+        )
+    }
+
+    /// Lock-free, zero-allocation O(1)/flat-slice assignability test for two linked, non-array
+    /// classes (`self` = target, `source` = candidate).
+    ///
+    /// Returns `Some(bool)` whenever both classes are linked non-array non-primitive classes (or
+    /// trivial identity/`Object`/primitive cases), and `None` when array logic or unlinked fallback
+    /// is required.
+    #[inline]
+    #[must_use]
+    pub fn is_assignable_from_linked_non_array(&self, source: &Self) -> Option<bool> {
+        if std::ptr::eq(self, source) {
+            return Some(true);
+        }
+        if self.is_primitive() || source.is_primitive() {
+            return Some(false);
+        }
+        if self.name() == "java/lang/Object" {
+            return Some(true);
+        }
+        if self.is_array() || source.is_array() {
+            return None;
+        }
+        let target_layout = self.field_layout.get()?;
+        let source_layout = source.field_layout.get()?;
+        let target_ptr = std::ptr::from_ref(self) as usize;
+        if self.is_interface() {
+            return Some(
+                source_layout
+                    .subtype_display
+                    .secondary_supers
+                    .contains(&target_ptr),
+            );
+        }
+        let depth = target_layout
+            .subtype_display
+            .primary_supers
+            .len()
+            .checked_sub(1)?;
+        Some(
+            source_layout
+                .subtype_display
+                .primary_supers
+                .get(depth)
+                .copied()
+                == Some(target_ptr),
+        )
     }
 
     /// Returns whether this linked class or an ancestor overrides `java/lang/Object.finalize()V`
@@ -1233,6 +1394,21 @@ impl Class {
         collector: &GarbageCollector,
         gc_addr: usize,
     ) -> Result<u32> {
+        // Resolve ancestor `type_id`s BEFORE locking `self.extra_type_ids` so lock order is
+        // acyclic and `fast_primary_displays[id]` is populated before `id` is returned.
+        let mut parent_tids = Vec::new();
+        if !self.is_array() && !self.is_interface() {
+            let mut chain = Vec::new();
+            let mut cur = self.parent()?;
+            while let Some(parent) = cur {
+                chain.push(parent.clone());
+                cur = parent.parent()?;
+            }
+            chain.reverse();
+            for ancestor in chain.iter().take(ristretto_gc::FAST_PRIMARY_DISPLAY_DEPTH) {
+                parent_tids.push(ancestor.gc_type_id(collector)?);
+            }
+        }
         let map = self.extra_type_ids.get_or_init(|| Mutex::new(Vec::new()));
         let mut entries = map
             .lock()
@@ -1267,9 +1443,20 @@ impl Class {
             }
         };
         let id = collector.register_type(descriptor);
+        if !self.is_array() && !self.is_interface() {
+            let mut display = [0u32; ristretto_gc::FAST_PRIMARY_DISPLAY_DEPTH];
+            for (slot, &tid) in display.iter_mut().zip(parent_tids.iter()) {
+                *slot = tid;
+            }
+            if let Some(slot) = display.get_mut(parent_tids.len()) {
+                *slot = id;
+            }
+            collector.types().set_primary_display(id, &display);
+        }
         let cached_mirror = self.mirror_header.load(Ordering::Acquire);
         if !cached_mirror.is_null() {
             collector.types().set_fast_class_mirror(id, cached_mirror);
+            crate::gc_object::stamp_class_mirror_target_type_id(collector, cached_mirror, id);
         }
         if self.unloadable {
             let (mirror, base) = self.type_table_mirrors();
@@ -1362,6 +1549,7 @@ impl Class {
             });
         if let Some(id) = type_id {
             collector.types().set_fast_class_mirror(id, mirror);
+            crate::gc_object::stamp_class_mirror_target_type_id(collector, mirror, id);
             if self.unloadable {
                 let (_, base) = self.type_table_mirrors();
                 collector.set_type_unloadable_mirrors(id, mirror, base);
@@ -1488,6 +1676,17 @@ impl Class {
                 class_name: self.name().to_owned(),
                 field_name: field.name().to_owned(),
             })
+    }
+
+    /// Returns the flat in-object byte offset (`>= HEADER_SIZE`) of an already resolved instance
+    /// field for `Unsafe.objectFieldOffset` and `MethodHandleNatives.objectFieldOffset`.
+    ///
+    /// # Errors
+    /// Returns an error if the field is static or missing from the instance layout.
+    pub fn field_byte_offset_for(&self, field: &Arc<Field>) -> Result<usize> {
+        let slot = self.field_storage_slot(field)?;
+        let (byte_offset, _) = self.field_byte_offset(slot)?;
+        Ok(byte_offset as usize)
     }
 }
 
