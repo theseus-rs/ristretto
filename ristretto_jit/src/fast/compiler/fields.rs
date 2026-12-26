@@ -3,7 +3,56 @@
 use super::dispatch::{pop_field_value, push_field_bits, stack_live_refs};
 use super::{ConstAsciiString, EmitCtx, i32_to_ptr_unsigned, i64_to_ptr, ptr_to_i64};
 use crate::Result;
-use crate::fast::abi::{FastFieldKind, FieldIc, StaticIc, TYPE_CHECK_CACHE_LEN, TypeCheckIc};
+use crate::fast::abi::{
+    FAST_CLASS_MIRROR_SLOTS, FAST_PRIMARY_DISPLAY_DEPTH, FastFieldKind, FieldIc, StaticIc,
+    TYPE_CHECK_CACHE_LEN, TypeCheckIc,
+};
+
+const _: () = assert!(FAST_PRIMARY_DISPLAY_DEPTH == 8);
+
+/// Emits an O(1) Cohen primary-superclass display check: loads
+/// `ctx.primary_displays[actual_tid][depth] == target_type_id` when `displays != 0` and
+/// `actual_tid < FAST_CLASS_MIRROR_SLOTS`, branching to `slow_block` otherwise.
+fn emit_primary_display_probe(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    actual_tid: Value,
+    target_type_id: u32,
+    depth: u8,
+    slow_block: Block,
+) -> Value {
+    let displays = builder.ins().load(
+        emit.ptr_type,
+        MemFlagsData::trusted().with_readonly(true),
+        emit.ctx_ptr,
+        emit.abi.ctx_primary_displays,
+    );
+    let has_displays = builder.ins().icmp_imm_s(IntCC::NotEqual, displays, 0);
+    let in_bounds = builder.ins().icmp_imm_s(
+        IntCC::UnsignedLessThan,
+        actual_tid,
+        FAST_CLASS_MIRROR_SLOTS as i64,
+    );
+    let can_probe = builder.ins().band(has_displays, in_bounds);
+    let probe_block = builder.create_block();
+    builder
+        .ins()
+        .brif(can_probe, probe_block, &[], slow_block, &[]);
+    builder.seal_block(probe_block);
+    builder.switch_to_block(probe_block);
+    let tid_ptr = i32_to_ptr_unsigned(builder, emit.ptr_type, actual_tid);
+    let row_off = builder.ins().ishl_imm_u(tid_ptr, 5);
+    let row_ptr = builder.ins().iadd(displays, row_off);
+    let disp_tid = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        row_ptr,
+        i32::from(depth) * 4,
+    );
+    builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, disp_tid, i64::from(target_type_id))
+}
 use crate::instruction::{FieldKind, resolve_field_descriptor};
 use crate::local_variables::LocalVariables;
 use crate::operand_stack::OperandStack;
@@ -1070,7 +1119,11 @@ pub(super) fn emit_checkcast(
             if let Some(owner) = resolved.owner {
                 emit.ic_table.retain_owner(owner);
             }
-            let ic_ptr = if resolved.is_exact_iff {
+            let primary_depth = (!resolved.is_exact_iff)
+                .then_some(resolved.primary_depth)
+                .flatten()
+                .filter(|&d| usize::from(d) < FAST_PRIMARY_DISPLAY_DEPTH);
+            let ic_ptr = if resolved.is_exact_iff || primary_depth.is_some() {
                 builder.ins().iconst(emit.ptr_type, 0)
             } else {
                 emit.next_type_check_ic(builder)?
@@ -1101,6 +1154,22 @@ pub(super) fn emit_checkcast(
             );
             if resolved.is_exact_iff {
                 builder.ins().brif(eq, done_block, &[], slow_block, &[]);
+            } else if let Some(depth) = primary_depth {
+                let display_check = builder.create_block();
+                builder.ins().brif(eq, done_block, &[], display_check, &[]);
+                builder.seal_block(display_check);
+                builder.switch_to_block(display_check);
+                let disp_eq = emit_primary_display_probe(
+                    emit,
+                    builder,
+                    actual_tid,
+                    resolved.target_type_id,
+                    depth,
+                    slow_block,
+                );
+                builder
+                    .ins()
+                    .brif(disp_eq, done_block, &[], slow_block, &[]);
             } else {
                 let cold_check = builder.create_block();
                 builder.set_cold_block(cold_check);
@@ -1404,7 +1473,10 @@ pub(super) fn emit_instanceof(
             if let Some(owner) = resolved.owner {
                 emit.ic_table.retain_owner(owner);
             }
-            let ic_ptr = if resolved.is_exact_iff {
+            let primary_depth = resolved
+                .primary_depth
+                .filter(|&d| usize::from(d) < FAST_PRIMARY_DISPLAY_DEPTH);
+            let ic_ptr = if primary_depth.is_some() {
                 builder.ins().iconst(emit.ptr_type, 0)
             } else {
                 emit.next_type_check_ic(builder)?
@@ -1439,111 +1511,134 @@ pub(super) fn emit_instanceof(
                 actual_tid,
                 i64::from(resolved.target_type_id),
             );
-            let cold_check = builder.create_block();
-            builder.set_cold_block(cold_check);
-            builder
-                .ins()
-                .brif(eq, done_block, &[BlockArg::Value(one32)], cold_check, &[]);
-            builder.seal_block(cold_check);
-
-            builder.switch_to_block(cold_check);
-            let state = builder
-                .ins()
-                .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
-            let ic_ready = builder.ins().icmp_imm_s(
-                IntCC::NotEqual,
-                state,
-                i64::from(TypeCheckIc::UNRESOLVED),
-            );
-            let probe_entry = builder.create_block();
-            builder.set_cold_block(probe_entry);
-            builder
-                .ins()
-                .brif(ic_ready, probe_entry, &[], slow_block, &[]);
-            builder.seal_block(probe_entry);
-
-            let neg_probe_entry = builder.create_block();
-            builder.set_cold_block(neg_probe_entry);
-            let mut cur_probe = probe_entry;
-            for slot in 0..TYPE_CHECK_CACHE_LEN {
-                builder.switch_to_block(cur_probe);
-                let pos_addr = builder
+            if let Some(depth) = primary_depth {
+                let display_check = builder.create_block();
+                builder.ins().brif(
+                    eq,
+                    done_block,
+                    &[BlockArg::Value(one32)],
+                    display_check,
+                    &[],
+                );
+                builder.seal_block(display_check);
+                builder.switch_to_block(display_check);
+                let disp_eq = emit_primary_display_probe(
+                    emit,
+                    builder,
+                    actual_tid,
+                    resolved.target_type_id,
+                    depth,
+                    slow_block,
+                );
+                let matched = builder.ins().uextend(types::I32, disp_eq);
+                builder.ins().jump(done_block, &[BlockArg::Value(matched)]);
+            } else {
+                let cold_check = builder.create_block();
+                builder.set_cold_block(cold_check);
+                builder
                     .ins()
-                    .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
-                let cached_tid =
-                    builder
+                    .brif(eq, done_block, &[BlockArg::Value(one32)], cold_check, &[]);
+                builder.seal_block(cold_check);
+
+                builder.switch_to_block(cold_check);
+                let state = builder
+                    .ins()
+                    .atomic_load(types::I32, MemFlagsData::trusted(), ic_ptr);
+                let ic_ready = builder.ins().icmp_imm_s(
+                    IntCC::NotEqual,
+                    state,
+                    i64::from(TypeCheckIc::UNRESOLVED),
+                );
+                let probe_entry = builder.create_block();
+                builder.set_cold_block(probe_entry);
+                builder
+                    .ins()
+                    .brif(ic_ready, probe_entry, &[], slow_block, &[]);
+                builder.seal_block(probe_entry);
+
+                let neg_probe_entry = builder.create_block();
+                builder.set_cold_block(neg_probe_entry);
+                let mut cur_probe = probe_entry;
+                for slot in 0..TYPE_CHECK_CACHE_LEN {
+                    builder.switch_to_block(cur_probe);
+                    let pos_addr = builder
                         .ins()
-                        .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
-                let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
-                if slot + 1 < TYPE_CHECK_CACHE_LEN {
-                    let miss_block = builder.create_block();
-                    builder.set_cold_block(miss_block);
-                    builder.ins().brif(
-                        pos_eq,
-                        done_block,
-                        &[BlockArg::Value(one32)],
-                        miss_block,
-                        &[],
-                    );
-                    builder.seal_block(miss_block);
-                    builder.switch_to_block(miss_block);
-                    let next_probe = builder.create_block();
-                    builder.set_cold_block(next_probe);
-                    builder
-                        .ins()
-                        .brif(cached_tid, next_probe, &[], neg_probe_entry, &[]);
-                    builder.seal_block(next_probe);
-                    cur_probe = next_probe;
-                } else {
-                    builder.ins().brif(
-                        pos_eq,
-                        done_block,
-                        &[BlockArg::Value(one32)],
-                        neg_probe_entry,
-                        &[],
-                    );
+                        .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::pos_tid_offset(slot)));
+                    let cached_tid =
+                        builder
+                            .ins()
+                            .atomic_load(types::I32, MemFlagsData::trusted(), pos_addr);
+                    let pos_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+                    if slot + 1 < TYPE_CHECK_CACHE_LEN {
+                        let miss_block = builder.create_block();
+                        builder.set_cold_block(miss_block);
+                        builder.ins().brif(
+                            pos_eq,
+                            done_block,
+                            &[BlockArg::Value(one32)],
+                            miss_block,
+                            &[],
+                        );
+                        builder.seal_block(miss_block);
+                        builder.switch_to_block(miss_block);
+                        let next_probe = builder.create_block();
+                        builder.set_cold_block(next_probe);
+                        builder
+                            .ins()
+                            .brif(cached_tid, next_probe, &[], neg_probe_entry, &[]);
+                        builder.seal_block(next_probe);
+                        cur_probe = next_probe;
+                    } else {
+                        builder.ins().brif(
+                            pos_eq,
+                            done_block,
+                            &[BlockArg::Value(one32)],
+                            neg_probe_entry,
+                            &[],
+                        );
+                    }
                 }
-            }
-            builder.seal_block(neg_probe_entry);
+                builder.seal_block(neg_probe_entry);
 
-            let mut cur_neg = neg_probe_entry;
-            for slot in 0..crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
-                builder.switch_to_block(cur_neg);
-                let neg_addr = builder
-                    .ins()
-                    .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::neg_tid_offset(slot)));
-                let cached_tid =
-                    builder
+                let mut cur_neg = neg_probe_entry;
+                for slot in 0..crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
+                    builder.switch_to_block(cur_neg);
+                    let neg_addr = builder
                         .ins()
-                        .atomic_load(types::I32, MemFlagsData::trusted(), neg_addr);
-                let neg_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
-                if slot + 1 < crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
-                    let miss_block = builder.create_block();
-                    builder.set_cold_block(miss_block);
-                    builder.ins().brif(
-                        neg_eq,
-                        done_block,
-                        &[BlockArg::Value(zero32)],
-                        miss_block,
-                        &[],
-                    );
-                    builder.seal_block(miss_block);
-                    builder.switch_to_block(miss_block);
-                    let next_neg = builder.create_block();
-                    builder.set_cold_block(next_neg);
-                    builder
-                        .ins()
-                        .brif(cached_tid, next_neg, &[], slow_block, &[]);
-                    builder.seal_block(next_neg);
-                    cur_neg = next_neg;
-                } else {
-                    builder.ins().brif(
-                        neg_eq,
-                        done_block,
-                        &[BlockArg::Value(zero32)],
-                        slow_block,
-                        &[],
-                    );
+                        .iadd_imm_s(ic_ptr, i64::from(TypeCheckIc::neg_tid_offset(slot)));
+                    let cached_tid =
+                        builder
+                            .ins()
+                            .atomic_load(types::I32, MemFlagsData::trusted(), neg_addr);
+                    let neg_eq = builder.ins().icmp(IntCC::Equal, actual_tid, cached_tid);
+                    if slot + 1 < crate::fast::abi::TYPE_CHECK_NEG_CACHE_LEN {
+                        let miss_block = builder.create_block();
+                        builder.set_cold_block(miss_block);
+                        builder.ins().brif(
+                            neg_eq,
+                            done_block,
+                            &[BlockArg::Value(zero32)],
+                            miss_block,
+                            &[],
+                        );
+                        builder.seal_block(miss_block);
+                        builder.switch_to_block(miss_block);
+                        let next_neg = builder.create_block();
+                        builder.set_cold_block(next_neg);
+                        builder
+                            .ins()
+                            .brif(cached_tid, next_neg, &[], slow_block, &[]);
+                        builder.seal_block(next_neg);
+                        cur_neg = next_neg;
+                    } else {
+                        builder.ins().brif(
+                            neg_eq,
+                            done_block,
+                            &[BlockArg::Value(zero32)],
+                            slow_block,
+                            &[],
+                        );
+                    }
                 }
             }
 

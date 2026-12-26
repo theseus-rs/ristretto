@@ -403,7 +403,7 @@ impl GarbageCollector {
                     hdr.type_id
                 ))
             })?;
-            Ok(desc.total_alloc_size(hdr.aux))
+            Ok(desc.total_alloc_size_from_header(hdr))
         }
     }
 

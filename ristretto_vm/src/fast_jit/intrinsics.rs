@@ -11,10 +11,17 @@ use ristretto_jit::fast::{FastJitContext, FastShadowFrame, FastValueKind};
 use ristretto_types::Parameters;
 use std::sync::Arc;
 
-/// Resolved intrinsic target pinned inside a compiled Fast-JIT sync-intrinsic trampoline.
+/// Resolved intrinsic or native JNI target pinned inside a compiled Fast-JIT sync trampoline.
 pub(crate) enum SyncTrampolineIntrinsic {
     Builtin(IntrinsicMethod),
     CustomSync(SyncCustomHandler),
+    #[cfg(not(target_family = "wasm"))]
+    JniSync {
+        class: Arc<ristretto_classloader::Class>,
+        method: Arc<ristretto_classloader::Method>,
+        native_fn_ptr: usize,
+        static_class_mirror: Option<Value>,
+    },
 }
 
 /// Pinned descriptor for a Fast-JIT sync-intrinsic trampoline, retained inside the trampoline's
@@ -197,6 +204,39 @@ unsafe fn dispatch_trampoline_intrinsic(
             Some(unsafe {
                 run_with_lazy_tlab_flush_raw(ctx, || {
                     validate_custom_return_kind(desc.ret_type.as_ref(), handler(thread, params)?)
+                })
+            })
+        }
+        #[cfg(not(target_family = "wasm"))]
+        SyncTrampolineIntrinsic::JniSync {
+            class,
+            method,
+            native_fn_ptr,
+            static_class_mirror,
+        } => {
+            // SAFETY: extract shared VM/thread handles before running JNI synchronously.
+            let (vm, thread) = unsafe {
+                let vm_ctx = &*(*ctx).vm_ctx.cast::<FastVmContext<'_>>();
+                (vm_ctx.vm.clone(), vm_ctx.thread.clone())
+            };
+            let param_slice = params.into_vec();
+            let class_or_this = static_class_mirror
+                .as_ref()
+                .or_else(|| param_slice.first())
+                .cloned()
+                .unwrap_or_else(Value::null);
+            // SAFETY: caller guarantees no `&mut FastJitContext`/`&mut FastVmContext` is active.
+            Some(unsafe {
+                run_with_lazy_tlab_flush_raw(ctx, || {
+                    crate::jni::dispatch::invoke_jni_resolved_sync(
+                        &vm,
+                        &thread,
+                        class,
+                        method,
+                        *native_fn_ptr,
+                        &class_or_this,
+                        &param_slice,
+                    )
                 })
             })
         }

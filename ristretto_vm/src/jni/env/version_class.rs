@@ -175,16 +175,21 @@ pub(crate) unsafe extern "system" fn find_class(env: *mut JNIEnv, name: *const c
         };
         let lookup_name = normalized.to_string();
         let thread = Arc::clone(&env.thread);
+        let active_native_class = env.active_native_class_arc();
         let result = run_async(env, async move {
             // Per JNI spec, resolve through the defining class loader of the current native
             // method's class when a Java frame is active (honoring custom `ClassLoader.loadClass`),
             // falling back to the system class loader only when no Java frame is present (e.g.
             // attached foreign thread or `JNI_CreateJavaVM`).
-            let caller_class = thread
-                .frames()
-                .await
-                .ok()
-                .and_then(|frames| find_class_caller(&frames));
+            let caller_class = if let Some(native_cls) = active_native_class {
+                Some(native_cls)
+            } else {
+                thread
+                    .frames()
+                    .await
+                    .ok()
+                    .and_then(|frames| find_class_caller(&frames))
+            };
             let class_res = if let Some(ref_class) = caller_class {
                 let jstr = JavaStr::cow_from_str(&lookup_name);
                 match thread.load_referenced_class(&ref_class, &jstr).await {

@@ -653,7 +653,9 @@ where
     F: Future<Output = Result<T>> + Send,
     T: Send,
 {
-    monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+    if jit_ctx.thin_lock_obj != 0 {
+        monitor::inflate_current_thread_thin_lock(jit_ctx, vm_ctx);
+    }
     let _suspend_hooks = ristretto_gc::handshake::SafepointHookGuard::suspend();
     let exit_state = vm_ctx.vm.cached_exit_state().cloned();
     let thread_id = vm_ctx.thread.id();
@@ -668,27 +670,48 @@ where
         FastStackSyncGuard::enter(jit_ctx, vm_ctx)
     };
     tlab_sync_out_inner(jit_ctx, vm_ctx, exclude_top_frame);
-    let _suspend_jit = NativeFastJitSuspendGuard::enter();
     let gc_ctx = vm_ctx.gc_ctx;
-    let out = gc_ctx.detach_while(|| {
-        tokio::task::block_in_place(|| {
-            with_fast_jit_leaf_stack(|| {
-                Handle::current().block_on(gc_ctx.scope(async move {
-                    if let Some(state) = exit_state {
-                        tokio::select! {
-                            biased;
-                            () = state.notified_shutdown_for(thread_id) => {
-                                Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
-                            }
-                            res = future => res,
-                        }
-                    } else {
-                        future.await
-                    }
-                }))
-            })
+
+    // Fast synchronous first-poll: most VM slow-path futures (cached class/method/field lookups,
+    // non-blocking calls, allocations) complete without suspending. Polling once with
+    // `Waker::noop()` avoids `detach_while`, `tokio::task::block_in_place`, `Handle::block_on`,
+    // and `tokio::select!` (`Notify` + `RngSeedGenerator`). Keep `NATIVE_FAST_JIT_DEPTH` active
+    // during this synchronous poll and only suspend it if we fall through to `block_in_place`.
+    let mut future = std::pin::pin!(future);
+    let sync_poll = with_fast_jit_leaf_stack(|| {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        gc_ctx.with(|| {
+            let mut unconstrained = std::pin::pin!(tokio::task::coop::unconstrained(
+                std::future::poll_fn(|inner_cx| future.as_mut().poll(inner_cx))
+            ));
+            unconstrained.as_mut().poll(&mut cx)
         })
     });
+    let out = match sync_poll {
+        std::task::Poll::Ready(res) => res,
+        std::task::Poll::Pending => {
+            let _suspend_jit = NativeFastJitSuspendGuard::enter();
+            gc_ctx.detach_while(|| {
+                tokio::task::block_in_place(|| {
+                    with_fast_jit_leaf_stack(|| {
+                        Handle::current().block_on(gc_ctx.scope(async move {
+                            if let Some(state) = exit_state {
+                                tokio::select! {
+                                    biased;
+                                    () = state.notified_shutdown_for(thread_id) => {
+                                        Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
+                                    }
+                                    res = future => res,
+                                }
+                            } else {
+                                future.await
+                            }
+                        }))
+                    })
+                })
+            })
+        }
+    };
     tlab_sync_in(jit_ctx, vm_ctx);
     out
 }

@@ -58,12 +58,11 @@ fn is_bootstrap_loader_class(class: &Class) -> bool {
 }
 
 pub(super) fn resolve_bootstrap_string_layout(
-    cha: &std::sync::Mutex<cha::ChaRegistry>,
+    cha: &parking_lot::RwLock<cha::ChaRegistry>,
     gc: &GarbageCollector,
 ) -> Option<ristretto_jit::fast::StringLayout> {
     let cls = cha
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .read()
         .find_linked_class("java/lang/String", is_bootstrap_loader_class)?;
     if !matches!(cls.is_initialized(), Ok(true)) {
         return None;
@@ -102,13 +101,11 @@ pub(super) fn resolve_bootstrap_string_layout(
 }
 
 pub(super) fn resolve_bootstrap_integer_layout(
-    cha: &std::sync::Mutex<cha::ChaRegistry>,
+    cha: &parking_lot::RwLock<cha::ChaRegistry>,
     gc: &GarbageCollector,
 ) -> Option<ristretto_jit::fast::IntegerLayout> {
     let (int_cls, cache_cls) = {
-        let guard = cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = cha.read();
         (
             guard.find_linked_class("java/lang/Integer", is_bootstrap_loader_class)?,
             guard.find_linked_class("java/lang/Integer$IntegerCache", is_bootstrap_loader_class)?,
@@ -160,6 +157,21 @@ pub(super) fn resolve_bootstrap_integer_layout(
         cache_high,
         cache_array_ptr: cache_ptr,
     })
+}
+
+pub(super) fn resolve_bootstrap_reference_referent_offset(
+    cha: &parking_lot::RwLock<cha::ChaRegistry>,
+) -> Option<u32> {
+    let ref_cls = cha
+        .read()
+        .find_linked_class("java/lang/ref/Reference", is_bootstrap_loader_class)?;
+    let layout = ref_cls.instance_layout().ok()?;
+    layout
+        .fields
+        .iter()
+        .zip(layout.slot_offsets.iter())
+        .find(|(f, _)| f.name() == "referent")
+        .map(|(_, &offset)| offset)
 }
 
 struct SpeculativeTarget {
@@ -1686,6 +1698,21 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         compiler.integer_layout.get().copied()
     }
 
+    fn resolve_reference_referent_offset(&self) -> Option<u32> {
+        let compiler = self.ctx.compiler?;
+        compiler.reference_referent_offset.get().copied()
+    }
+
+    fn is_reference_refers_to0_owner(
+        &self,
+        caller_class_ptr: usize,
+        target_class_name: &[u8],
+    ) -> bool {
+        self.by_ptr
+            .get(&caller_class_ptr)
+            .is_some_and(|owner| owner.class.name().as_bytes() == target_class_name)
+    }
+
     fn resolve_interned_string(
         &self,
         text: &str,
@@ -1758,17 +1785,11 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                     target_type_id: 0,
                     is_exact_iff: false,
                     is_any_object: true,
+                    primary_depth: None,
                     owner: None,
                 });
             }
-            if !target.is_linked()
-                || target.is_interface()
-                || target.is_array()
-                || target
-                    .class_file()
-                    .access_flags
-                    .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
-            {
+            if !target.is_linked() || target.is_interface() || target.is_array() {
                 return None;
             }
             let target_type_id = target.gc_type_id(self.ctx.gc).ok()?;
@@ -1776,10 +1797,14 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                 .class_file()
                 .access_flags
                 .contains(ristretto_classfile::ClassAccessFlags::FINAL);
+            let primary_depth = (!is_exact_iff)
+                .then(|| target.primary_depth_fast())
+                .flatten();
             return Some(ristretto_jit::fast::ResolvedTypeCheck {
                 target_type_id,
                 is_exact_iff,
                 is_any_object: false,
+                primary_depth,
                 owner: Some(target.clone()),
             });
         }
@@ -1795,6 +1820,7 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
                 target_type_id: 0,
                 is_exact_iff: false,
                 is_any_object: true,
+                primary_depth: None,
                 owner: None,
             });
         }
@@ -1802,10 +1828,6 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
         if !target.is_linked()
             || target.is_interface()
             || target.is_array()
-            || target
-                .class_file()
-                .access_flags
-                .contains(ristretto_classfile::ClassAccessFlags::ABSTRACT)
             || !compatible_inline_loader(caller_class, target)
         {
             return None;
@@ -1836,10 +1858,14 @@ impl ristretto_jit::fast::InlineProvider for VmInlineProvider<'_> {
             .class_file()
             .access_flags
             .contains(ristretto_classfile::ClassAccessFlags::FINAL);
+        let primary_depth = (!is_exact_iff)
+            .then(|| target.primary_depth_fast())
+            .flatten();
         Some(ristretto_jit::fast::ResolvedTypeCheck {
             target_type_id,
             is_exact_iff,
             is_any_object: false,
+            primary_depth,
             owner: Some(target.clone()),
         })
     }

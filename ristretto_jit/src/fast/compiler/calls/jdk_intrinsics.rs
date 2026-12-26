@@ -845,3 +845,57 @@ pub(super) fn emit_integer_value_of_fast_path(
         .ins()
         .jump(done_block, &[BlockArg::Value(new_int64)]);
 }
+
+/// Emits an inline fast path for `java/lang/ref/Reference.refersTo0(Ljava/lang/Object;)Z` and
+/// `java/lang/ref/PhantomReference.refersTo0(Ljava/lang/Object;)Z`: when concurrent GC marking is
+/// idle (`*satb_active == 0`), performs a direct `Acquire` pointer load of `Reference.referent`
+/// and pointer-equality compare without resurrection, FFI, or `GcObject` rooting; defers to
+/// `call_ic_fallback` (`reference_lock`) only when `recv == null` or `*satb_active != 0`.
+pub(super) fn emit_reference_refers_to0_fast_path(
+    emit: &EmitCtx<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    raw_args: &[Value],
+    referent_offset: u32,
+    call_ic_fallback: Block,
+    done_block: Block,
+) {
+    let &[recv_raw, candidate_raw] = raw_args else {
+        builder.ins().jump(call_ic_fallback, &[]);
+        return;
+    };
+    let ptr_type = emit.ptr_type;
+    let recv = i64_to_ptr(builder, ptr_type, recv_raw);
+    if !emit.barrier_elision.is_known_non_null(recv) {
+        let non_null = builder.create_block();
+        builder
+            .ins()
+            .brif(recv, non_null, &[], call_ic_fallback, &[]);
+        builder.switch_to_block(non_null);
+    }
+
+    let satb_active_ptr = emit.satb_active_ptr.unwrap_or_else(|| {
+        builder.ins().load(
+            ptr_type,
+            MemFlagsData::trusted().with_readonly(true),
+            emit.ctx_ptr,
+            emit.abi.ctx_satb_active,
+        )
+    });
+    let satb_flag = builder
+        .ins()
+        .atomic_load(types::I8, MemFlagsData::trusted(), satb_active_ptr);
+    let fast_load = builder.create_block();
+    builder
+        .ins()
+        .brif(satb_flag, call_ic_fallback, &[], fast_load, &[]);
+
+    builder.switch_to_block(fast_load);
+    let slot_addr = builder.ins().iadd_imm_s(recv, i64::from(referent_offset));
+    let referent = builder
+        .ins()
+        .atomic_load(ptr_type, MemFlagsData::trusted(), slot_addr);
+    let candidate = i64_to_ptr(builder, ptr_type, candidate_raw);
+    let matched = builder.ins().icmp(IntCC::Equal, referent, candidate);
+    let res64 = builder.ins().uextend(types::I64, matched);
+    builder.ins().jump(done_block, &[BlockArg::Value(res64)]);
+}

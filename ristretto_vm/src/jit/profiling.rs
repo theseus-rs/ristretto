@@ -1,10 +1,10 @@
+use super::FastDashMap;
 #[cfg(target_family = "wasm")]
 use super::FastInvocationEntry;
 use super::inliner::VmInlineProvider;
 use super::policy::is_jdk_class_name;
 use super::{Compiler, FastCacheEntry, RetiredFastEntry, cache_key};
 use crate::VM;
-use dashmap::DashMap;
 use ristretto_classloader::{Class, Method};
 use std::sync::Arc;
 
@@ -126,7 +126,7 @@ pub(super) fn collect_inlined_class_ptrs(
 }
 
 pub(super) fn evict_cache_for_unloaded<K: Clone + Eq + std::hash::Hash>(
-    cache: &DashMap<K, FastCacheEntry>,
+    cache: &FastDashMap<K, FastCacheEntry>,
     retired: &mut Vec<RetiredFastEntry>,
     evicted_addrs: &mut Vec<usize>,
     unloaded_class_ptrs: &ahash::AHashSet<usize>,
@@ -399,7 +399,7 @@ impl Compiler {
         if self
             .tier2_attempts
             .get(&method_key)
-            .is_some_and(|a| *a >= 10)
+            .is_some_and(|a| *a >= super::MAX_TIER2_ATTEMPTS)
         {
             return false;
         }
@@ -638,28 +638,47 @@ impl Compiler {
         reason = "scans reopt watchlist, applies Wasm/native promotion gates, and drains stale entries"
     )]
     pub(crate) fn poll_reopt_candidates(&self, vm: &VM) -> bool {
+        struct PollActiveGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for PollActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
         if self.reopt_candidate_methods.is_empty()
             || self.interpreted
             || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
         {
             return false;
         }
-        if cfg!(target_family = "wasm")
-            && (self
-                .reopt_poll_ticks
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                & 15)
-                != 0
+        let poll_mask: u32 = if cfg!(target_family = "wasm") { 15 } else { 63 };
+        if (self
+            .reopt_poll_ticks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            & poll_mask)
+            != 0
         {
             return false;
         }
+        if self
+            .reopt_poll_active
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::Acquire,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let _poll_guard = PollActiveGuard(&self.reopt_poll_active);
         let mut stale_keys: Vec<usize> = Vec::new();
         let mut ready: Vec<ReadyReopt> = Vec::new();
         let mut wasm_fallback: Option<(usize, ReadyReopt)> = None;
         for entry in &self.reopt_candidate_methods {
             let key = *entry.key();
             let attempts = self.tier2_attempts.get(&key).map_or(0, |a| *a);
-            if attempts >= 10 {
+            if attempts >= super::MAX_TIER2_ATTEMPTS {
                 stale_keys.push(key);
                 continue;
             }

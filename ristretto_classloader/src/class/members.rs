@@ -331,6 +331,17 @@ impl Class {
         })
     }
 
+    /// Flat in-object byte offset (`>= HEADER_SIZE`) of a named instance field, used by
+    /// `Unsafe.objectFieldOffset1` and `MethodHandleNatives.objectFieldOffset`.
+    ///
+    /// # Errors
+    /// Returns `FieldNotFound` if the field does not exist in this class hierarchy.
+    pub fn object_field_byte_offset<S: AsRef<str>>(&self, name: S) -> Result<usize> {
+        let slot = self.object_field_offset(name)?;
+        let (byte_offset, _) = self.field_byte_offset(slot)?;
+        Ok(byte_offset as usize)
+    }
+
     /// Get a list of field names in the class hierarchy.
     ///
     /// # Errors

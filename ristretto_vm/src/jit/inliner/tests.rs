@@ -287,10 +287,7 @@ fn jvms_5_4_4_protected_field_and_method_inlining_rules() -> crate::Result<()> {
     let reg_vm_cache = crate::reg_vm::RegVmCache::default();
     let compiler = Compiler::new(false, false);
     if let Some(c) = &compiler {
-        let mut cha = c
-            .cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cha = c.cha.write();
         for cls in [
             &base,
             &sub,
@@ -575,10 +572,7 @@ fn jvms_5_4_4_protected_field_and_method_inlining_rules() -> crate::Result<()> {
         &[("pkgd/AbsBase", "secret", "()I")],
     )?;
     if let Some(c) = &compiler {
-        let mut cha = c
-            .cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cha = c.cha.write();
         cha.record_linked(&abs_base);
         cha.record_linked(&pub_impl);
         cha.record_linked(&cha_unrel);

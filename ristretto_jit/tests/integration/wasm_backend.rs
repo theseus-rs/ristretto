@@ -43,6 +43,7 @@ pub(crate) const TEST_HEAP_ABI: FlatHeapAbi = FlatHeapAbi {
     aux_offset: 12,
     block_mask: 0x7FFF,
     obj_start_bitmap_offset: 0,
+    mark_bitmap_offset: 0,
     inline_cards_offset: 0,
     max_immix_object_size: 8192,
     card_shift: 9,

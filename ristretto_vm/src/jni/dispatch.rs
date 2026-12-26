@@ -170,79 +170,116 @@ fn resolve_jni_symbol_with_handle(
     Some((handle, usize::try_from(address).ok()?))
 }
 
-/// Resolves and invokes a JNI native method for `(class, method)` with Java `parameters`.
+/// Resolves (and caches) the native C function pointer for `(class, method)`.
 ///
 /// # Errors
-/// Returns `UnsatisfiedLinkError` if no native symbol is bound, or propagates any Java exception
-/// left pending on `JNIEnv` when the native function returns.
-pub(crate) async fn invoke_jni_native_method(
+/// Returns `UnsatisfiedLinkError` if no native symbol is bound.
+pub(crate) async fn resolve_jni_target(
     vm: &Arc<VM>,
     thread: &Arc<Thread>,
     class: &Arc<Class>,
     method: &Arc<Method>,
+) -> Result<usize> {
+    let runtime = vm.jni_runtime();
+    if let Some(cached) = runtime.find_cached_native(class, method) {
+        return Ok(cached);
+    }
+    let epoch = runtime.native_cache_epoch();
+    let resolved = if let Some(fn_ptr) =
+        runtime.find_registered_native(class, method.name(), method.descriptor())
+    {
+        Some((0i64, fn_ptr))
+    } else {
+        let loader_id = Some(defining_loader_id(thread, class).await?);
+        let libs = libraries(vm.as_ref()).ok();
+        let candidates = candidate_symbol_names(class.name(), method.name(), method.descriptor());
+        // Detach from GC safepoints around dynamic-linker `dlsym` traversal so cold lookups
+        // across large native library dependency graphs (e.g. macOS dyld / LWJGL / OpenGL)
+        // never stall concurrent GC or bias-revocation handshakes.
+        let mut found = None;
+        thread.detach_gc_scope(&mut || {
+            if let Some(libs) = &libs
+                && let Some((handle, address)) = libs.resolve_for_loader(loader_id, &candidates)
+                && let Ok(addr) = usize::try_from(address)
+            {
+                found = Some((handle, addr));
+            }
+        });
+        found
+    };
+    let Some((lib_handle, addr)) = resolved else {
+        return Err(UnsatisfiedLinkError(
+            [
+                "'",
+                class.name(),
+                ".",
+                method.name(),
+                method.descriptor(),
+                "'",
+            ]
+            .concat(),
+        )
+        .into());
+    };
+    runtime.cache_resolved_native(epoch, class, method, addr, lib_handle);
+    Ok(addr)
+}
+
+struct ActiveNativeRestore<'a> {
+    env: &'a super::state::JniEnvBox,
+    prev_cls: usize,
+    prev_method: usize,
+}
+
+impl Drop for ActiveNativeRestore<'_> {
+    fn drop(&mut self) {
+        self.env
+            .active_native_class
+            .store(self.prev_cls, std::sync::atomic::Ordering::Release);
+        self.env
+            .active_native_method
+            .store(self.prev_method, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Synchronously marshals and invokes an already-resolved JNI native function pointer
+/// (`target_addr`) with `class_or_this` (the class mirror for static methods or receiver for
+/// instance methods) and Java `parameters`.
+///
+/// Shared by both `invoke_jni_native_method` and Fast-JIT `JniSync` trampolines.
+///
+/// # Errors
+/// Propagates any Java exception left pending on `JNIEnv` when the native function returns.
+pub(crate) fn invoke_jni_resolved_sync(
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+    class: &Arc<Class>,
+    method: &Arc<Method>,
+    target_addr: usize,
+    class_or_this: &Value,
     parameters: &[Value],
 ) -> Result<Option<Value>> {
     let runtime = vm.jni_runtime();
-    let target_addr = if let Some(cached) = runtime.find_cached_native(class, method) {
-        cached
-    } else {
-        let epoch = runtime.native_cache_epoch();
-        let resolved = if let Some(fn_ptr) =
-            runtime.find_registered_native(class, method.name(), method.descriptor())
-        {
-            Some((0i64, fn_ptr))
-        } else {
-            let loader_id = Some(defining_loader_id(thread, class).await?);
-            let libs = libraries(vm.as_ref()).ok();
-            let candidates =
-                candidate_symbol_names(class.name(), method.name(), method.descriptor());
-            // Detach from GC safepoints around dynamic-linker `dlsym` traversal so cold lookups
-            // across large native library dependency graphs (e.g. macOS dyld / LWJGL / OpenGL)
-            // never stall concurrent GC or bias-revocation handshakes.
-            let mut found = None;
-            thread.detach_gc_scope(&mut || {
-                if let Some(libs) = &libs
-                    && let Some((handle, address)) = libs.resolve_for_loader(loader_id, &candidates)
-                    && let Ok(addr) = usize::try_from(address)
-                {
-                    found = Some((handle, addr));
-                }
-            });
-            found
-        };
-        let Some((lib_handle, addr)) = resolved else {
-            return Err(UnsatisfiedLinkError(
-                [
-                    "'",
-                    class.name(),
-                    ".",
-                    method.name(),
-                    method.descriptor(),
-                    "'",
-                ]
-                .concat(),
-            )
-            .into());
-        };
-        runtime.cache_resolved_native(epoch, class, method, addr, lib_handle);
-        addr
-    };
-
-    // For static native methods, obtain the class mirror before entering the native frame.
-    let class_or_this = if method.is_static() {
-        match class.object()? {
-            Some(mirror) => mirror,
-            None => class.to_object(thread.as_ref()).await?,
-        }
-    } else {
-        parameters.first().cloned().unwrap_or_else(Value::null)
-    };
-
     let env_guard = runtime.enter_native_call(Arc::clone(thread));
+    let env_box = env_guard.env_box();
+    let prev_cls = env_box.active_native_class.swap(
+        Arc::as_ptr(class) as usize,
+        std::sync::atomic::Ordering::AcqRel,
+    );
+    let prev_method = env_box.active_native_method.swap(
+        Arc::as_ptr(method) as usize,
+        std::sync::atomic::Ordering::AcqRel,
+    );
+    let active_restore = ActiveNativeRestore {
+        env: env_box,
+        prev_cls,
+        prev_method,
+    };
+
     let method_params = method.parameters();
     let total_args = 2 + method_params.len();
     let env_arg = JniArg::Ptr(env_guard.env_ptr().expose_provenance() as u64);
-    let second_ref = env_guard.env_box().new_local_ref(&class_or_this);
+    let second_ref = env_box.new_local_ref(class_or_this);
     let second_arg = JniArg::Ptr(second_ref.addr() as u64);
     let param_offset = usize::from(!method.is_static());
 
@@ -280,15 +317,51 @@ pub(crate) async fn invoke_jni_native_method(
 
     // Check pending exception first: per JNI spec, if a native method returns with a pending
     // exception, the return value is ignored and the exception is thrown to the Java caller.
-    if let Some(throwable) = env_guard.env_box().take_pending_exception() {
+    if let Some(throwable) = env_box.take_pending_exception() {
         return Err(Error::Throwable(throwable));
     }
 
     // Decode return value BEFORE dropping `env_guard` so a returned local reference is converted
     // into a GC-rooted `Value` before the native call's local reference frame is popped.
     let result = decode_return(&env_guard, method.return_type(), &frame);
+    drop(active_restore);
     drop(env_guard);
     Ok(result)
+}
+
+/// Resolves and invokes a JNI native method for `(class, method)` with Java `parameters`.
+///
+/// # Errors
+/// Returns `UnsatisfiedLinkError` if no native symbol is bound, or propagates any Java exception
+/// left pending on `JNIEnv` when the native function returns.
+pub(crate) async fn invoke_jni_native_method(
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+    class: &Arc<Class>,
+    method: &Arc<Method>,
+    parameters: &[Value],
+) -> Result<Option<Value>> {
+    let target_addr = resolve_jni_target(vm, thread, class, method).await?;
+
+    // For static native methods, obtain the class mirror before entering the native frame.
+    let class_or_this = if method.is_static() {
+        match class.object()? {
+            Some(mirror) => mirror,
+            None => class.to_object(thread.as_ref()).await?,
+        }
+    } else {
+        parameters.first().cloned().unwrap_or_else(Value::null)
+    };
+
+    invoke_jni_resolved_sync(
+        vm,
+        thread,
+        class,
+        method,
+        target_addr,
+        &class_or_this,
+        parameters,
+    )
 }
 
 #[expect(

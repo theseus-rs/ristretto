@@ -1,14 +1,9 @@
-use super::{
-    REFERENCE_SIZE, STATIC_FIELD_OFFSET_MASK, checked_field_word, read_field_as,
-    store_instance_field_word_ordered,
-};
+use super::{REFERENCE_SIZE, STATIC_FIELD_OFFSET_MASK, checked_field_word, read_field_as};
 use crate::foreign_memory;
 use crate::java::lang::class::get_class_no_init;
 use ristretto_classfile::VersionSpecification::{Equal, GreaterThan, GreaterThanOrEqual};
 use ristretto_classfile::{BaseType, FieldAccessFlags, JAVA_11};
-use ristretto_classloader::{
-    BorrowedObject, BorrowedReturn, BorrowedValue, FlatReference, FlatReferenceMut, GcObject, Value,
-};
+use ristretto_classloader::{BorrowedObject, BorrowedReturn, BorrowedValue, Value};
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
 use ristretto_types::JavaError::{ArrayIndexOutOfBoundsException, NullPointerException};
@@ -48,19 +43,6 @@ impl MemoryOrder {
     #[inline]
     const fn atomic_unaligned(self) -> bool {
         !matches!(self, Self::Plain)
-    }
-}
-
-#[inline]
-fn value_to_borrowed_return(value: Value) -> BorrowedReturn {
-    match value {
-        Value::Int(v) => BorrowedReturn::Int(v),
-        Value::Long(v) => BorrowedReturn::Long(v),
-        Value::Float(v) => BorrowedReturn::Float(v),
-        Value::Double(v) => BorrowedReturn::Double(v),
-        Value::Object(Some(obj)) => BorrowedReturn::Object(obj),
-        Value::Object(None) => BorrowedReturn::Null,
-        Value::Unused => BorrowedReturn::Void,
     }
 }
 
@@ -113,13 +95,13 @@ fn read_native_memory_borrowed<T: Thread + 'static>(
     })
 }
 
-fn read_primitive_array_sync(
-    reference: &GcObject,
+fn read_primitive_array_borrowed(
+    reference: BorrowedObject<'_>,
     byte_len: usize,
     offset: usize,
     base_type: Option<BaseType>,
     order: MemoryOrder,
-) -> Result<Value> {
+) -> Result<BorrowedReturn> {
     let Some(base_type) = base_type else {
         return Err(InternalError(
             "getReferenceType: Invalid base type".to_string(),
@@ -140,92 +122,156 @@ fn read_primitive_array_sync(
             let bytes = reference
                 .read_primitive_bytes_ordered::<1>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::from(bytes[0] != 0))
+            Ok(BorrowedReturn::Int(i32::from(bytes[0] != 0)))
         }
         BaseType::Byte => {
             let bytes = reference
                 .read_primitive_bytes_ordered::<1>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::Int(i32::from(i8::from_ne_bytes(bytes))))
+            Ok(BorrowedReturn::Int(i32::from(i8::from_ne_bytes(bytes))))
         }
         BaseType::Char => {
             let bytes = reference
                 .read_primitive_bytes_ordered::<2>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::Int(i32::from(u16::from_ne_bytes(bytes))))
+            Ok(BorrowedReturn::Int(i32::from(u16::from_ne_bytes(bytes))))
         }
         BaseType::Short => {
             let bytes = reference
                 .read_primitive_bytes_ordered::<2>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::Int(i32::from(i16::from_ne_bytes(bytes))))
+            Ok(BorrowedReturn::Int(i32::from(i16::from_ne_bytes(bytes))))
         }
         BaseType::Int => {
             let bytes = reference
                 .read_primitive_bytes_ordered::<4>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::Int(i32::from_ne_bytes(bytes)))
+            Ok(BorrowedReturn::Int(i32::from_ne_bytes(bytes)))
         }
         BaseType::Float => {
             let bytes = reference
                 .read_primitive_bytes_ordered::<4>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::Float(f32::from_bits(u32::from_ne_bytes(bytes))))
+            Ok(BorrowedReturn::Float(f32::from_bits(u32::from_ne_bytes(
+                bytes,
+            ))))
         }
         BaseType::Long => {
             let bytes = reference
                 .read_primitive_bytes_ordered::<8>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::Long(i64::from_ne_bytes(bytes)))
+            Ok(BorrowedReturn::Long(i64::from_ne_bytes(bytes)))
         }
         BaseType::Double => {
             let bytes = reference
                 .read_primitive_bytes_ordered::<8>(offset, load_ord, atomic_unaligned)?
                 .ok_or_else(invalid)?;
-            Ok(Value::Double(f64::from_bits(u64::from_ne_bytes(bytes))))
+            Ok(BorrowedReturn::Double(f64::from_bits(u64::from_ne_bytes(
+                bytes,
+            ))))
         }
     }
 }
 
-fn get_non_static_sync(
-    reference: &GcObject,
+fn get_non_static_borrowed(
+    reference: BorrowedObject<'_>,
     offset: usize,
     base_type: Option<BaseType>,
     order: MemoryOrder,
-) -> Result<Value> {
+) -> Result<BorrowedReturn> {
     if let Some(byte_len) = reference.primitive_array_byte_len() {
-        return read_primitive_array_sync(reference, byte_len, offset, base_type, order);
+        return read_primitive_array_borrowed(reference, byte_len, offset, base_type, order);
     }
     let load_ord = order.load_ordering();
-    {
-        let guard = reference.as_reference()?;
-        match &guard {
-            FlatReference::Array(object_array) => {
-                let offset = offset / REFERENCE_SIZE;
-                let Some(value) = object_array.get_ordered(offset, load_ord) else {
-                    return Err(ArrayIndexOutOfBoundsException {
-                        index: i32::try_from(offset)?,
-                        length: object_array.len(),
-                    }
-                    .into());
-                };
-                Ok(value)
+    if reference.is_reference_array() {
+        let index = offset / REFERENCE_SIZE;
+        let Some(ret) = reference.read_ref_array_elem_ordered(index, load_ord) else {
+            return Err(ArrayIndexOutOfBoundsException {
+                index: i32::try_from(index)?,
+                length: reference.array_length(),
             }
-            FlatReference::Object(object) => {
-                let class = object.class();
-                let value = object
-                    .value_at_slot_ordered(offset, load_ord)
-                    .map_err(|error| {
-                        InternalError(format!(
-                            "Unsafe get field failed for {} offset {offset}: {error}",
-                            class.name()
-                        ))
-                    })?;
-                Ok(read_field_as(value, base_type))
-            }
-            _ => Err(InternalError(
-                "getReferenceType: Invalid primitive array type".to_string(),
-            )),
+            .into());
+        };
+        return Ok(ret);
+    }
+    let Some(base_type) = base_type else {
+        return reference
+            .read_instance_ref_ordered(offset, load_ord)
+            .map_err(|error| {
+                InternalError(format!(
+                    "Unsafe get field failed for offset {offset}: {error}"
+                ))
+            });
+    };
+    let atomic_unaligned = order.atomic_unaligned();
+    match base_type {
+        BaseType::Boolean => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<1>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Int(i32::from(bytes[0] != 0)))
+        }
+        BaseType::Byte => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<1>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Int(i32::from(i8::from_ne_bytes(bytes))))
+        }
+        BaseType::Char => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<2>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Int(i32::from(u16::from_ne_bytes(bytes))))
+        }
+        BaseType::Short => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<2>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Int(i32::from(i16::from_ne_bytes(bytes))))
+        }
+        BaseType::Int => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<4>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Int(i32::from_ne_bytes(bytes)))
+        }
+        BaseType::Float => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<4>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Float(f32::from_bits(u32::from_ne_bytes(
+                bytes,
+            ))))
+        }
+        BaseType::Long => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<8>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Long(i64::from_ne_bytes(bytes)))
+        }
+        BaseType::Double => {
+            let bytes = reference.read_instance_primitive_bytes_ordered::<8>(
+                offset,
+                load_ord,
+                atomic_unaligned,
+            )?;
+            Ok(BorrowedReturn::Double(f64::from_bits(u64::from_ne_bytes(
+                bytes,
+            ))))
         }
     }
 }
@@ -257,9 +303,8 @@ fn get_reference_type_fast<T: Thread + 'static>(
         return Ok(None);
     }
     let offset = usize::try_from(offset_long)?;
-    let reference = base_borrowed.to_rooted();
-    let value = get_non_static_sync(&reference, offset, base_type, order)?;
-    Ok(Some(value_to_borrowed_return(value)))
+    let ret = get_non_static_borrowed(base_borrowed, offset, base_type, order)?;
+    Ok(Some(ret))
 }
 
 async fn get_reference_type<T: Thread + 'static>(
@@ -299,18 +344,23 @@ async fn get_reference_type<T: Thread + 'static>(
             base_type,
         )))
     } else {
-        Ok(Some(get_non_static_sync(
-            &reference, offset, base_type, order,
-        )?))
+        let ret = get_non_static_borrowed(
+            BorrowedObject::from_gc_object(&reference),
+            offset,
+            base_type,
+            order,
+        )?;
+        let vm = thread.vm()?;
+        Ok(ret.into_opt_value(vm.garbage_collector()))
     }
 }
 
 #[expect(clippy::too_many_lines)]
-fn put_non_static_sync(
-    reference: &GcObject,
+fn put_non_static_borrowed(
+    reference: BorrowedObject<'_>,
     offset: usize,
     base_type: Option<BaseType>,
-    value: Value,
+    value_cell: BorrowedValue<'_>,
     order: MemoryOrder,
 ) -> Result<()> {
     let store_ord = order.store_ordering();
@@ -326,9 +376,9 @@ fn put_non_static_sync(
             Ok(())
         };
         let atomic_unaligned = order.atomic_unaligned();
-        match (base_type, &value) {
-            (Some(BaseType::Boolean | BaseType::Byte), Value::Int(v)) => {
-                let v = i8::try_from(*v)?;
+        match (base_type, value_cell) {
+            (Some(BaseType::Boolean | BaseType::Byte), BorrowedValue::Int(v)) => {
+                let v = i8::try_from(v)?;
                 check_bounds(1)?;
                 reference.write_primitive_bytes_ordered(
                     offset,
@@ -337,8 +387,8 @@ fn put_non_static_sync(
                     atomic_unaligned,
                 )?;
             }
-            (Some(BaseType::Char), Value::Int(v)) => {
-                let v = u16::try_from(*v)?;
+            (Some(BaseType::Char), BorrowedValue::Int(v)) => {
+                let v = u16::try_from(v)?;
                 check_bounds(2)?;
                 reference.write_primitive_bytes_ordered(
                     offset,
@@ -347,8 +397,8 @@ fn put_non_static_sync(
                     atomic_unaligned,
                 )?;
             }
-            (Some(BaseType::Short), Value::Int(v)) => {
-                let v = i16::try_from(*v)?;
+            (Some(BaseType::Short), BorrowedValue::Int(v)) => {
+                let v = i16::try_from(v)?;
                 check_bounds(2)?;
                 reference.write_primitive_bytes_ordered(
                     offset,
@@ -357,7 +407,7 @@ fn put_non_static_sync(
                     atomic_unaligned,
                 )?;
             }
-            (Some(BaseType::Int), Value::Int(v)) => {
+            (Some(BaseType::Int), BorrowedValue::Int(v)) => {
                 check_bounds(4)?;
                 reference.write_primitive_bytes_ordered(
                     offset,
@@ -366,7 +416,7 @@ fn put_non_static_sync(
                     atomic_unaligned,
                 )?;
             }
-            (Some(BaseType::Float), Value::Float(v)) => {
+            (Some(BaseType::Float), BorrowedValue::Float(v)) => {
                 check_bounds(4)?;
                 reference.write_primitive_bytes_ordered(
                     offset,
@@ -375,7 +425,7 @@ fn put_non_static_sync(
                     atomic_unaligned,
                 )?;
             }
-            (Some(BaseType::Long), Value::Long(v)) => {
+            (Some(BaseType::Long), BorrowedValue::Long(v)) => {
                 check_bounds(8)?;
                 reference.write_primitive_bytes_ordered(
                     offset,
@@ -384,7 +434,7 @@ fn put_non_static_sync(
                     atomic_unaligned,
                 )?;
             }
-            (Some(BaseType::Double), Value::Double(v)) => {
+            (Some(BaseType::Double), BorrowedValue::Double(v)) => {
                 check_bounds(8)?;
                 reference.write_primitive_bytes_ordered(
                     offset,
@@ -399,40 +449,104 @@ fn put_non_static_sync(
                 ));
             }
         }
-    } else {
-        let mut guard = reference.as_reference_mut()?;
-        match &mut guard {
-            FlatReferenceMut::Array(object_array) => {
-                let Value::Object(object_value) = value else {
-                    return Err(InternalError(
-                        "putReferenceType: Invalid value type for object array".to_string(),
-                    ));
-                };
-                let offset = offset / REFERENCE_SIZE;
-                if offset >= object_array.len() {
-                    return Err(ArrayIndexOutOfBoundsException {
-                        index: i32::try_from(offset)?,
-                        length: object_array.len(),
-                    }
-                    .into());
-                }
-                object_array.set_ordered(offset, Value::Object(object_value), store_ord)?;
+        return Ok(());
+    }
+    if reference.is_reference_array() {
+        let BorrowedValue::Object(object_value) = value_cell else {
+            return Err(InternalError(
+                "putReferenceType: Invalid value type for object array".to_string(),
+            ));
+        };
+        let index = offset / REFERENCE_SIZE;
+        if !reference.write_ref_array_elem_ordered(index, object_value, store_ord) {
+            return Err(ArrayIndexOutOfBoundsException {
+                index: i32::try_from(index)?,
+                length: reference.array_length(),
             }
-            FlatReferenceMut::Object(object) => {
-                let class_name = object.class().name().to_string();
-                store_instance_field_word_ordered(object, offset, value, store_ord).map_err(
-                    |error| {
-                        InternalError(format!(
-                            "Unsafe put field failed for {class_name} offset {offset}: {error}"
-                        ))
-                    },
-                )?;
-            }
-            _ => {
-                return Err(InternalError(
-                    "putReferenceType: Invalid primitive array type".to_string(),
-                ));
-            }
+            .into());
+        }
+        return Ok(());
+    }
+    let atomic_unaligned = order.atomic_unaligned();
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    match (base_type, value_cell) {
+        (Some(BaseType::Boolean), BorrowedValue::Int(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                [u8::from(v != 0)],
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (Some(BaseType::Byte), BorrowedValue::Int(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                (v as i8).to_ne_bytes(),
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (Some(BaseType::Char), BorrowedValue::Int(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                (v as u16).to_ne_bytes(),
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (Some(BaseType::Short), BorrowedValue::Int(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                (v as i16).to_ne_bytes(),
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (Some(BaseType::Int), BorrowedValue::Int(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                v.to_ne_bytes(),
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (Some(BaseType::Float), BorrowedValue::Float(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                v.to_ne_bytes(),
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (Some(BaseType::Long), BorrowedValue::Long(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                v.to_ne_bytes(),
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (Some(BaseType::Double), BorrowedValue::Double(v)) => {
+            reference.write_instance_primitive_bytes_ordered(
+                offset,
+                v.to_ne_bytes(),
+                store_ord,
+                atomic_unaligned,
+            )?;
+        }
+        (None, BorrowedValue::Object(obj)) => {
+            reference
+                .write_instance_ref_ordered(offset, obj, store_ord)
+                .map_err(|error| {
+                    InternalError(format!(
+                        "Unsafe put field failed for offset {offset}: {error}"
+                    ))
+                })?;
+        }
+        _ => {
+            return Err(InternalError(
+                "putReferenceType: Invalid value type".to_string(),
+            ));
         }
     }
     Ok(())
@@ -490,30 +604,8 @@ fn put_reference_type_fast<T: Thread + 'static>(
     if offset_long & STATIC_FIELD_OFFSET_MASK != 0 {
         return Ok(None);
     }
-    let value = match (base_type, value_cell) {
-        (
-            Some(
-                BaseType::Boolean
-                | BaseType::Byte
-                | BaseType::Char
-                | BaseType::Int
-                | BaseType::Short,
-            ),
-            BorrowedValue::Int(v),
-        ) => Value::Int(v),
-        (Some(BaseType::Long), BorrowedValue::Long(v)) => Value::Long(v),
-        (Some(BaseType::Float), BorrowedValue::Float(v)) => Value::Float(v),
-        (Some(BaseType::Double), BorrowedValue::Double(v)) => Value::Double(v),
-        (None, BorrowedValue::Object(obj)) => Value::Object(obj.map(BorrowedObject::to_rooted)),
-        _ => {
-            return Err(InternalError(
-                "putReferenceType: Invalid value type".to_string(),
-            ));
-        }
-    };
     let offset = usize::try_from(offset_long)?;
-    let reference = base_borrowed.to_rooted();
-    put_non_static_sync(&reference, offset, base_type, value, order)?;
+    put_non_static_borrowed(base_borrowed, offset, base_type, value_cell, order)?;
     Ok(Some(BorrowedReturn::Void))
 }
 
@@ -590,7 +682,13 @@ async fn put_reference_type<T: Thread + 'static>(
         };
         storage.store_ordered(value, field_ord)?;
     } else {
-        put_non_static_sync(&reference, offset, base_type, value, order)?;
+        put_non_static_borrowed(
+            BorrowedObject::from_gc_object(&reference),
+            offset,
+            base_type,
+            BorrowedValue::from_value(&value),
+            order,
+        )?;
     }
 
     Ok(None)

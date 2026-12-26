@@ -1226,11 +1226,23 @@ impl GarbageCollector {
     ///
     /// Returns `true` when no cycle is currently active (`CycleStage::Idle`) and no pending
     /// request remains.
+    pub fn step(&self) -> bool {
+        match self.step_inner() {
+            StepOutcome::Idle => true,
+            StepOutcome::Progressed => false,
+            StepOutcome::WaitPeers => {
+                #[cfg(not(target_family = "wasm"))]
+                thread::yield_now();
+                false
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "parallel mark/sweep dispatch alongside serialized phase transitions"
     )]
-    pub fn step(&self) -> bool {
+    fn step_inner(&self) -> StepOutcome {
         enum ParallelWork {
             Prepare(CollectionKind, u64, Vec<*mut BlockHeader>),
             Mark(CollectionKind, u64),
@@ -1241,7 +1253,7 @@ impl GarbageCollector {
         }
 
         if self.worker_panicked.load(Ordering::Acquire) {
-            return true;
+            return StepOutcome::Idle;
         }
 
         let _measure = self
@@ -1358,9 +1370,7 @@ impl GarbageCollector {
             }
             ParallelWork::WaitPeers => {
                 self.poll_current_thread_safepoint();
-                #[cfg(not(target_family = "wasm"))]
-                thread::yield_now();
-                return false;
+                return StepOutcome::WaitPeers;
             }
             ParallelWork::Serialized => {
                 let step_guard = self.acquire_step_lock();
@@ -1396,13 +1406,13 @@ impl GarbageCollector {
                                 (None, cycle.pending_trigger)
                             };
                             let Some(kind) = next_kind else {
-                                return true;
+                                return StepOutcome::Idle;
                             };
                             drop(cycle);
                             self.retire_idle_and_self_tlabs();
                             let mut cycle = lock(&self.cycle);
                             if cycle.stage != CycleStage::Idle {
-                                return false;
+                                return StepOutcome::Progressed;
                             }
                             if let Some(batch) = self.begin_cycle_locked(&mut cycle, kind, trigger)
                             {
@@ -1420,7 +1430,7 @@ impl GarbageCollector {
                         | CycleStage::Marking
                         | CycleStage::Sweeping
                         | CycleStage::Finishing => {
-                            return false;
+                            return StepOutcome::Progressed;
                         }
                     }
                 };
@@ -1458,7 +1468,11 @@ impl GarbageCollector {
         if cycle.stage != CycleStage::Idle {
             cycle.cycle_steps = cycle.cycle_steps.saturating_add(1);
         }
-        cycle.stage == CycleStage::Idle && !cycle.pending_full && !cycle.pending_young
+        if cycle.stage == CycleStage::Idle && !cycle.pending_full && !cycle.pending_young {
+            StepOutcome::Idle
+        } else {
+            StepOutcome::Progressed
+        }
     }
 
     /// Retires fallback, old-space, detached, and caller-local TLAB blocks before snapshotting `sweep_blocks`.
@@ -1852,6 +1866,13 @@ impl Drop for GarbageCollector {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum StepOutcome {
+    Idle,
+    Progressed,
+    WaitPeers,
+}
+
 enum StepAction {
     PrepareBatch(CollectionKind, u64, Vec<*mut BlockHeader>),
     RootScan(CollectionKind, u64),
@@ -1897,15 +1918,37 @@ fn worker_loop(weak_gc: &Weak<GarbageCollector>, worker_id: usize) {
             }
             continue;
         }
-        let idle = gc.step();
-        if idle {
-            let guard = lock(&gc.cycle);
-            if gc.shutdown.load(Ordering::Acquire) {
-                return;
+        match gc.step_inner() {
+            StepOutcome::Progressed => {}
+            StepOutcome::Idle => {
+                let guard = lock(&gc.cycle);
+                if gc.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                if guard.stage == CycleStage::Idle && !guard.pending_full && !guard.pending_young {
+                    // Sleep long when genuinely idle; `request_collection` and `stop` notify_all immediately!
+                    let _ = gc.cycle_cv.wait_timeout(guard, Duration::from_millis(50));
+                }
             }
-            if guard.stage == CycleStage::Idle && !guard.pending_full && !guard.pending_young {
-                // Sleep long when genuinely idle; `request_collection` and `stop` notify_all immediately!
-                let _ = gc.cycle_cv.wait_timeout(guard, Duration::from_millis(50));
+            StepOutcome::WaitPeers => {
+                let guard = lock(&gc.cycle);
+                if gc.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let still_waiting = match guard.stage {
+                    CycleStage::Finishing => true,
+                    CycleStage::Preparing => {
+                        guard.prep_cursor >= guard.prep_blocks.len() && guard.active_preppers > 0
+                    }
+                    CycleStage::Marking => !gc.work_pool.has_work() && guard.active_markers > 0,
+                    CycleStage::Sweeping => {
+                        guard.sweep_cursor >= guard.sweep_blocks.len() && guard.active_sweepers > 0
+                    }
+                    _ => false,
+                };
+                if still_waiting {
+                    let _ = gc.cycle_cv.wait_timeout(guard, Duration::from_micros(500));
+                }
             }
         }
     }

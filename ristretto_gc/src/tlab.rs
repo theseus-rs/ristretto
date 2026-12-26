@@ -487,8 +487,6 @@ impl Tlab {
         // Retire active block before a root handshake if collector needs sweepable blocks,
         // and always refresh `alloc_mark_word` so allocate-black matches the new phase!
         self.alloc_mark_word = collector.current_alloc_mark_word();
-        slot.shadow_frame_top
-            .store(self.shadow_frame_top.cast_mut(), Ordering::Release);
         #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
         slot.acknowledge_self_with_epochs_recorded(
             collector.handshake().epoch_atomic(),
@@ -623,7 +621,12 @@ pub(crate) fn current_thread_slot() -> Option<*const MutatorSlot> {
             } else {
                 // SAFETY: `CURRENT_CONTEXT` is maintained by RAII `AttachGuard` while inner is live.
                 let inner = unsafe { &*ptr };
-                Some(Arc::as_ptr(&inner.slot))
+                let state = inner.slot.state.load(Ordering::Acquire);
+                if state == MUTATOR_DETACHED || state == crate::handshake::MUTATOR_SCANNING {
+                    None
+                } else {
+                    Some(Arc::as_ptr(&inner.slot))
+                }
             }
         })
         .ok()
@@ -646,6 +649,10 @@ pub(crate) fn with_current_tlab<R>(
             // SAFETY: `CURRENT_CONTEXT` is only non-null while `AttachGuard` keeps `inner` alive.
             let inner = unsafe { &*ptr };
             if !std::ptr::eq(Arc::as_ptr(&inner.collector), collector) {
+                return None;
+            }
+            let state = inner.slot.state.load(Ordering::Acquire);
+            if state == MUTATOR_DETACHED || state == crate::handshake::MUTATOR_SCANNING {
                 return None;
             }
             let mut guard = inner
@@ -678,6 +685,10 @@ pub(crate) fn try_with_current_tlab<R>(
             // SAFETY: `CURRENT_CONTEXT` is only non-null while `AttachGuard` keeps `inner` alive.
             let inner = unsafe { &*ptr };
             if !std::ptr::eq(Arc::as_ptr(&inner.collector), collector) {
+                return None;
+            }
+            let state = inner.slot.state.load(Ordering::Acquire);
+            if state == MUTATOR_DETACHED || state == crate::handshake::MUTATOR_SCANNING {
                 return None;
             }
             let Ok(mut guard) = inner.slot.tlab.try_lock() else {
@@ -774,13 +785,18 @@ impl Drop for AttachGuard {
         {
             flush_pending_jit_tlab_into(tlab, &inner.slot);
             tlab.flush_counters(&inner.collector, &inner.slot);
-            inner
-                .slot
-                .shadow_frame_top
-                .store(tlab.shadow_frame_top.cast_mut(), Ordering::Release);
         }
         inner.slot.detach(self.prev_slot);
     }
+}
+
+/// Saved mutator attach state across a manual [`ExecutionContext::begin_detach_raw`] /
+/// [`ExecutionContext::end_detach_raw`] pair (used by direct compiled JNI stubs).
+#[derive(Clone, Copy, Debug)]
+pub struct RawDetachState {
+    saved_depth: u32,
+    prev_tls: *const MutatorSlot,
+    prev_ctx: *const ExecutionContextInner,
 }
 
 impl ExecutionContext {
@@ -883,22 +899,11 @@ impl ExecutionContext {
         flushed.saturating_add(pending)
     }
 
-    /// Temporarily detaches this thread's active scope across `operation` (such as a nested
-    /// `block_in_place` waiting on `Thread.sleep` or class loading) so parked threads never
-    /// delay zero-STW GC handshakes.
-    pub fn detach_while<R>(&self, operation: impl FnOnce() -> R) -> R {
-        struct DetachGuard<'a> {
-            slot: &'a MutatorSlot,
-            saved: u32,
-            prev_tls: *const MutatorSlot,
-            prev_ctx: *const ExecutionContextInner,
-        }
-        impl Drop for DetachGuard<'_> {
-            fn drop(&mut self) {
-                self.slot.resume_attach(self.saved, self.prev_tls);
-                let _ = CURRENT_CONTEXT.try_with(|cell| cell.set(self.prev_ctx));
-            }
-        }
+    /// Suspends this thread's active GC attach depth (`state -> MUTATOR_DETACHED`), flushing any
+    /// pending JIT TLAB bump-pointer state and running detach hooks. Must be paired with
+    /// [`Self::end_detach_raw`] on the same OS thread before returning to attached GC execution.
+    #[inline]
+    pub fn begin_detach_raw(&self) -> RawDetachState {
         if has_pending_jit_tlab_for(&self.inner.slot) {
             let mut guard = self
                 .inner
@@ -918,13 +923,45 @@ impl ExecutionContext {
                 old
             })
             .unwrap_or(std::ptr::null());
-        let (saved, prev_tls) = self.inner.slot.suspend_attach();
-        let _guard = DetachGuard {
-            slot: &self.inner.slot,
-            saved,
+        let (saved_depth, prev_tls) = self.inner.slot.suspend_attach();
+        RawDetachState {
+            saved_depth,
             prev_tls,
             prev_ctx,
-        };
+        }
+    }
+
+    /// Restores the GC attach state previously suspended by [`Self::begin_detach_raw`].
+    ///
+    /// # Safety
+    /// `state` must come from a paired [`Self::begin_detach_raw`] call on the same `ExecutionContext`
+    /// and OS thread.
+    #[inline]
+    pub unsafe fn end_detach_raw(&self, state: RawDetachState) {
+        self.inner
+            .slot
+            .resume_attach(state.saved_depth, state.prev_tls);
+        let _ = CURRENT_CONTEXT.try_with(|cell| cell.set(state.prev_ctx));
+    }
+
+    /// Temporarily detaches this thread's active scope across `operation` (such as a nested
+    /// `block_in_place` waiting on `Thread.sleep` or class loading) so parked threads never
+    /// delay zero-STW GC handshakes.
+    pub fn detach_while<R>(&self, operation: impl FnOnce() -> R) -> R {
+        struct DetachGuard<'a> {
+            ctx: &'a ExecutionContext,
+            state: RawDetachState,
+        }
+        impl Drop for DetachGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: `self.state` came from `begin_detach_raw` on `self.ctx` on this OS thread.
+                unsafe {
+                    self.ctx.end_detach_raw(self.state);
+                }
+            }
+        }
+        let state = self.begin_detach_raw();
+        let _guard = DetachGuard { ctx: self, state };
         operation()
     }
 
@@ -934,6 +971,45 @@ impl ExecutionContext {
     #[must_use]
     pub fn safepoint_flag_ptr(&self) -> *const AtomicU8 {
         std::ptr::from_ref(&self.inner.slot.safepoint_flag)
+    }
+
+    /// Returns a pointer to this context's `MutatorSlot::state` atomic (`0` = detached,
+    /// `1..u32::MAX` = attached depth, `u32::MAX` = scanning) for inline direct-JNI detach/reattach.
+    #[inline]
+    #[must_use]
+    pub fn slot_state_ptr(&self) -> *const std::sync::atomic::AtomicU32 {
+        std::ptr::from_ref(&self.inner.slot.state)
+    }
+
+    /// Returns a pointer to this context's `MutatorSlot::shadow_frame_top` atomic pointer for
+    /// lock-free inline publication before native calls.
+    #[inline]
+    #[must_use]
+    pub fn slot_shadow_frame_top_ptr(&self) -> *const std::sync::atomic::AtomicPtr<ShadowFrame> {
+        std::ptr::from_ref(&self.inner.slot.shadow_frame_top)
+    }
+
+    /// Returns a pointer to this context's `MutatorSlot::tlab_epoch` monotonic counter for
+    /// lock-free inline verification that GC/upcalls did not mutate the mutator's TLAB.
+    #[inline]
+    #[must_use]
+    pub fn slot_tlab_epoch_ptr(&self) -> *const portable_atomic::AtomicU64 {
+        std::ptr::from_ref(&self.inner.slot.tlab_epoch)
+    }
+
+    /// Suspends only `MutatorSlot::state` (`attached -> MUTATOR_DETACHED`) without touching TLS,
+    /// returning the saved attach depth for [`Self::resume_attach_state_only`].
+    #[inline]
+    #[must_use]
+    pub fn suspend_attach_state_only(&self) -> u32 {
+        self.inner.slot.suspend_state_only()
+    }
+
+    /// Restores `MutatorSlot::state` previously suspended by [`Self::suspend_attach_state_only`]
+    /// or inline CAS detach, waiting if the collector currently holds `MUTATOR_SCANNING`.
+    #[inline]
+    pub fn resume_attach_state_only(&self, saved: u32) {
+        self.inner.slot.resume_state_only(saved);
     }
 
     /// Returns the currently installed JIT [`ShadowFrame`] chain head for this context

@@ -449,6 +449,78 @@ fn replace_uses_in_dom_subtree(
     }
 }
 
+/// Compact deduplicated set of blocks using a single SSA value, constructed while scanning
+/// blocks strictly once in layout order (zero heap allocation for values used in `<= 2` blocks).
+enum BlockUses {
+    One(Block),
+    Two(Block, Block),
+    Many(Vec<Block>),
+}
+
+impl BlockUses {
+    #[inline]
+    fn record(&mut self, blk: Block) {
+        match self {
+            Self::One(b0) => {
+                if *b0 != blk {
+                    *self = Self::Two(*b0, blk);
+                }
+            }
+            Self::Two(b0, b1) => {
+                if *b0 != blk && *b1 != blk {
+                    *self = Self::Many(vec![*b0, *b1, blk]);
+                }
+            }
+            Self::Many(list) => {
+                if list.last() != Some(&blk) {
+                    list.push(blk);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn all_blocks(&self, mut f: impl FnMut(Block) -> bool) -> bool {
+        match self {
+            Self::One(b0) => f(*b0),
+            Self::Two(b0, b1) => f(*b0) && f(*b1),
+            Self::Many(list) => list.iter().copied().all(f),
+        }
+    }
+
+    #[inline]
+    fn used_outside(&self, blk: Block) -> bool {
+        !self.all_blocks(|u| u == blk)
+    }
+}
+
+fn collect_value_use_blocks(ctx: &codegen::Context) -> AHashMap<Value, BlockUses> {
+    let mut use_blocks: AHashMap<Value, BlockUses> = AHashMap::with_hasher(CLIF_OPT_HASH_STATE);
+    for blk in ctx.func.layout.blocks() {
+        let mut record_use = |v: Value| {
+            use_blocks
+                .entry(v)
+                .and_modify(|u| u.record(blk))
+                .or_insert(BlockUses::One(blk));
+        };
+        for inst in ctx.func.layout.block_insts(blk) {
+            for &v in ctx.func.dfg.inst_args(inst) {
+                record_use(ctx.func.dfg.resolve_aliases(v));
+            }
+            for bc in ctx.func.dfg.insts[inst]
+                .branch_destination(&ctx.func.dfg.jump_tables, &ctx.func.dfg.exception_tables)
+            {
+                for a in bc.args(&ctx.func.dfg.value_lists) {
+                    if let BlockArg::Value(v) = a {
+                        record_use(ctx.func.dfg.resolve_aliases(v));
+                    }
+                }
+            }
+        }
+    }
+    use_blocks
+}
+
 /// Candidate predecessor edge to redirect during [`thread_constant_branches`].
 struct ThreadedEdge {
     pred_blk: Block,
@@ -460,6 +532,15 @@ struct ThreadedEdge {
     const_env: AHashMap<Value, u64>,
 }
 
+/// Deterministic `ahash::RandomState` for internal compiler IR maps (eliminates repeated OS
+/// entropy seeding on hot JIT optimization passes).
+const CLIF_OPT_HASH_STATE: ahash::RandomState = ahash::RandomState::with_seeds(
+    0x517c_c1b7_2722_0a95,
+    0x9e37_79b9_7f4a_7c15,
+    0x243f_6a88_85a3_08d3,
+    0x1319_8a2e_0370_7344,
+);
+
 /// General-purpose constant-parameter jump threading: redirects predecessors passing compile-time
 /// constants (e.g. folded `static final` enum or boolean return values from inlined callees)
 /// straight past pure merge-and-branch blocks to the statically taken successor.
@@ -468,8 +549,21 @@ struct ThreadedEdge {
     reason = "single-pass CFG/SSA jump-threading analysis and dominance-preserving edge rewrite"
 )]
 pub(super) fn thread_constant_branches(ctx: &mut codegen::Context) -> bool {
-    let mut unique_pred: AHashMap<Block, Option<Block>> = AHashMap::default();
-    let mut use_blocks: AHashMap<Value, AHashSet<Block>> = AHashMap::default();
+    let has_candidate = ctx.func.layout.blocks().any(|blk| {
+        !ctx.func.dfg.block_params(blk).is_empty()
+            && ctx
+                .func
+                .layout
+                .last_inst(blk)
+                .is_some_and(|t| matches!(ctx.func.dfg.insts[t], InstructionData::Brif { .. }))
+    });
+    if !has_candidate {
+        return false;
+    }
+
+    let mut unique_pred: AHashMap<Block, Option<Block>> =
+        AHashMap::with_hasher(CLIF_OPT_HASH_STATE);
+    let mut use_blocks: AHashMap<Value, BlockUses> = AHashMap::with_hasher(CLIF_OPT_HASH_STATE);
 
     for blk in ctx.func.layout.blocks() {
         let mut pred_iter = ctx.cfg.pred_iter(blk);
@@ -479,22 +573,22 @@ pub(super) fn thread_constant_branches(ctx: &mut codegen::Context) -> bool {
         });
         unique_pred.insert(blk, single);
 
+        let mut record_use = |v: Value| {
+            use_blocks
+                .entry(v)
+                .and_modify(|u| u.record(blk))
+                .or_insert(BlockUses::One(blk));
+        };
         for inst in ctx.func.layout.block_insts(blk) {
             for &v in ctx.func.dfg.inst_args(inst) {
-                use_blocks
-                    .entry(ctx.func.dfg.resolve_aliases(v))
-                    .or_default()
-                    .insert(blk);
+                record_use(ctx.func.dfg.resolve_aliases(v));
             }
             for bc in ctx.func.dfg.insts[inst]
                 .branch_destination(&ctx.func.dfg.jump_tables, &ctx.func.dfg.exception_tables)
             {
                 for a in bc.args(&ctx.func.dfg.value_lists) {
                     if let BlockArg::Value(v) = a {
-                        use_blocks
-                            .entry(ctx.func.dfg.resolve_aliases(v))
-                            .or_default()
-                            .insert(blk);
+                        record_use(ctx.func.dfg.resolve_aliases(v));
                     }
                 }
             }
@@ -502,7 +596,7 @@ pub(super) fn thread_constant_branches(ctx: &mut codegen::Context) -> bool {
     }
 
     let blocks_snapshot: Vec<Block> = ctx.func.layout.blocks().collect();
-    let mut touched: AHashSet<Block> = AHashSet::default();
+    let mut touched: AHashSet<Block> = AHashSet::with_hasher(CLIF_OPT_HASH_STATE);
     let mut any_changed = false;
 
     for blk in blocks_snapshot {
@@ -558,7 +652,9 @@ pub(super) fn thread_constant_branches(ctx: &mut codegen::Context) -> bool {
                 local_defs.push(r);
             }
         }
-        let local_def_set: AHashSet<Value> = local_defs.iter().copied().collect();
+        let mut local_def_set: AHashSet<Value> =
+            AHashSet::with_capacity_and_hasher(local_defs.len(), CLIF_OPT_HASH_STATE);
+        local_def_set.extend(local_defs.iter().copied());
 
         // Classify any `local_defs` used outside `blk`: every external use must lie strictly
         // inside an exclusively-owned successor (`unique_pred == Some(blk)`).
@@ -573,20 +669,22 @@ pub(super) fn thread_constant_branches(ctx: &mut codegen::Context) -> bool {
             };
             let mut used_t = false;
             let mut used_f = false;
-            for &u in ublks {
+            let ok = ublks.all_blocks(|u| {
                 if u == blk {
-                    continue;
+                    return true;
                 }
                 if t_exclusive && ctx.domtree.dominates(t_blk, u, &ctx.func.layout) {
                     used_t = true;
+                    true
                 } else if f_exclusive && ctx.domtree.dominates(f_blk, u, &ctx.func.layout) {
                     used_f = true;
+                    true
                 } else {
-                    escapes_valid = false;
-                    break;
+                    false
                 }
-            }
-            if !escapes_valid {
+            });
+            if !ok {
+                escapes_valid = false;
                 break;
             }
             if used_t {
@@ -640,8 +738,10 @@ pub(super) fn thread_constant_branches(ctx: &mut codegen::Context) -> bool {
                 if raw_args.len() != params_b.len() {
                     continue;
                 }
-                let mut param_map: AHashMap<Value, Value> = AHashMap::with_capacity(params_b.len());
-                let mut const_env: AHashMap<Value, u64> = AHashMap::default();
+                let mut param_map: AHashMap<Value, Value> =
+                    AHashMap::with_capacity_and_hasher(params_b.len(), CLIF_OPT_HASH_STATE);
+                let mut const_env: AHashMap<Value, u64> =
+                    AHashMap::with_hasher(CLIF_OPT_HASH_STATE);
                 let mut all_values = true;
                 for (&p, &a) in params_b.iter().zip(raw_args.iter()) {
                     if let BlockArg::Value(v) = a {
@@ -832,32 +932,21 @@ pub(super) fn thread_constant_branches(ctx: &mut codegen::Context) -> bool {
     reason = "single-pass constant-forwarding CFG rewrite mirroring thread_constant_branches"
 )]
 pub(super) fn forward_constant_jumps(ctx: &mut codegen::Context) -> bool {
-    let mut use_blocks: AHashMap<Value, AHashSet<Block>> = AHashMap::default();
-    for blk in ctx.func.layout.blocks() {
-        for inst in ctx.func.layout.block_insts(blk) {
-            for &v in ctx.func.dfg.inst_args(inst) {
-                use_blocks
-                    .entry(ctx.func.dfg.resolve_aliases(v))
-                    .or_default()
-                    .insert(blk);
-            }
-            for bc in ctx.func.dfg.insts[inst]
-                .branch_destination(&ctx.func.dfg.jump_tables, &ctx.func.dfg.exception_tables)
-            {
-                for a in bc.args(&ctx.func.dfg.value_lists) {
-                    if let BlockArg::Value(v) = a {
-                        use_blocks
-                            .entry(ctx.func.dfg.resolve_aliases(v))
-                            .or_default()
-                            .insert(blk);
-                    }
-                }
-            }
-        }
+    let has_candidate = ctx.func.layout.blocks().any(|blk| {
+        !ctx.func.dfg.block_params(blk).is_empty()
+            && ctx
+                .func
+                .layout
+                .last_inst(blk)
+                .is_some_and(|t| matches!(ctx.func.dfg.insts[t], InstructionData::Jump { .. }))
+    });
+    if !has_candidate {
+        return false;
     }
 
+    let use_blocks = collect_value_use_blocks(ctx);
     let blocks_snapshot: Vec<Block> = ctx.func.layout.blocks().collect();
-    let mut touched: AHashSet<Block> = AHashSet::default();
+    let mut touched: AHashSet<Block> = AHashSet::with_hasher(CLIF_OPT_HASH_STATE);
     let mut any_changed = false;
 
     for blk in blocks_snapshot {
@@ -900,14 +989,15 @@ pub(super) fn forward_constant_jumps(ctx: &mut codegen::Context) -> bool {
             }
         }
         // Only forward past `blk` when none of its defs are directly referenced outside `blk`.
-        if local_defs.iter().any(|v| {
-            use_blocks
-                .get(v)
-                .is_some_and(|ubs| ubs.iter().any(|&u| u != blk))
-        }) {
+        if local_defs
+            .iter()
+            .any(|v| use_blocks.get(v).is_some_and(|ubs| ubs.used_outside(blk)))
+        {
             continue;
         }
-        let local_def_set: AHashSet<Value> = local_defs.iter().copied().collect();
+        let mut local_def_set: AHashSet<Value> =
+            AHashSet::with_capacity_and_hasher(local_defs.len(), CLIF_OPT_HASH_STATE);
+        local_def_set.extend(local_defs.iter().copied());
         let dest_args: Vec<BlockArg> = destination.args(&ctx.func.dfg.value_lists).collect();
 
         let preds: Vec<(Block, Inst)> = ctx.cfg.pred_iter(blk).map(|p| (p.block, p.inst)).collect();
@@ -937,8 +1027,10 @@ pub(super) fn forward_constant_jumps(ctx: &mut codegen::Context) -> bool {
                 _ => continue,
             };
             for (brif_slot, pred_bc) in edges {
-                let mut param_map: AHashMap<Value, Value> = AHashMap::default();
-                let mut const_env: AHashMap<Value, u64> = AHashMap::default();
+                let mut param_map: AHashMap<Value, Value> =
+                    AHashMap::with_capacity_and_hasher(params_b.len(), CLIF_OPT_HASH_STATE);
+                let mut const_env: AHashMap<Value, u64> =
+                    AHashMap::with_hasher(CLIF_OPT_HASH_STATE);
                 let mut any_const = false;
                 for (&param, arg) in params_b.iter().zip(pred_bc.args(&ctx.func.dfg.value_lists)) {
                     if let BlockArg::Value(v) = arg {
@@ -1057,8 +1149,24 @@ enum DiamondArg {
     reason = "single-pass CFG/SSA diamond matcher and branchless select/setcc rewrite"
 )]
 pub(super) fn collapse_boolean_diamonds(ctx: &mut codegen::Context) -> bool {
-    let mut unique_pred: AHashMap<Block, Option<Block>> = AHashMap::default();
-    let mut use_blocks: AHashMap<Value, AHashSet<Block>> = AHashMap::default();
+    let has_candidate = ctx.func.layout.blocks().any(|blk| {
+        ctx.func.layout.last_inst(blk).is_some_and(|t| {
+            matches!(
+                ctx.func.dfg.insts[t],
+                InstructionData::Brif {
+                    blocks: [b0, b1],
+                    ..
+                } if b0.len(&ctx.func.dfg.value_lists) == 0
+                    && b1.len(&ctx.func.dfg.value_lists) == 0
+            )
+        })
+    });
+    if !has_candidate {
+        return false;
+    }
+
+    let mut unique_pred: AHashMap<Block, Option<Block>> =
+        AHashMap::with_hasher(CLIF_OPT_HASH_STATE);
     for blk in ctx.func.layout.blocks() {
         let mut pred_iter = ctx.cfg.pred_iter(blk);
         let single = pred_iter.next().and_then(|first| {
@@ -1066,30 +1174,11 @@ pub(super) fn collapse_boolean_diamonds(ctx: &mut codegen::Context) -> bool {
             pred_iter.all(|p| p.block == b0).then_some(b0)
         });
         unique_pred.insert(blk, single);
-        for inst in ctx.func.layout.block_insts(blk) {
-            for &v in ctx.func.dfg.inst_args(inst) {
-                use_blocks
-                    .entry(ctx.func.dfg.resolve_aliases(v))
-                    .or_default()
-                    .insert(blk);
-            }
-            for bc in ctx.func.dfg.insts[inst]
-                .branch_destination(&ctx.func.dfg.jump_tables, &ctx.func.dfg.exception_tables)
-            {
-                for a in bc.args(&ctx.func.dfg.value_lists) {
-                    if let BlockArg::Value(v) = a {
-                        use_blocks
-                            .entry(ctx.func.dfg.resolve_aliases(v))
-                            .or_default()
-                            .insert(blk);
-                    }
-                }
-            }
-        }
     }
+    let use_blocks = collect_value_use_blocks(ctx);
 
     let blocks_snapshot: Vec<Block> = ctx.func.layout.blocks().collect();
-    let mut touched: AHashSet<Block> = AHashSet::default();
+    let mut touched: AHashSet<Block> = AHashSet::with_hasher(CLIF_OPT_HASH_STATE);
     let mut any_changed = false;
 
     for pred in blocks_snapshot {
@@ -1154,7 +1243,7 @@ pub(super) fn collapse_boolean_diamonds(ctx: &mut codegen::Context) -> bool {
 
         // Verify both diamond arms contain only pure `Iconst`s not referenced outside their arm.
         let mut arm_ok = true;
-        let mut arm_defs: AHashSet<Value> = AHashSet::default();
+        let mut arm_defs: AHashSet<Value> = AHashSet::with_hasher(CLIF_OPT_HASH_STATE);
         for (arm_blk, arm_term) in [(b_t, term_t), (b_f, term_f)] {
             for inst in ctx.func.layout.block_insts(arm_blk) {
                 if inst == arm_term {
@@ -1174,7 +1263,7 @@ pub(super) fn collapse_boolean_diamonds(ctx: &mut codegen::Context) -> bool {
                     arm_defs.insert(r);
                     if use_blocks
                         .get(&r)
-                        .is_some_and(|ubs| ubs.iter().any(|&u| u != arm_blk))
+                        .is_some_and(|ubs| ubs.used_outside(arm_blk))
                     {
                         arm_ok = false;
                         break;

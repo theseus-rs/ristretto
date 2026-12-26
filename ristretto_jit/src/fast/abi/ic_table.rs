@@ -6,11 +6,14 @@ use super::{
     DeoptSite, DeoptTrapSite, FieldIc, IndyIc, InlineFrameEntry, InvokeSlowSite, LdcIc,
     MH_DISPATCH_ENTRIES, MhDispatchEntry, MhDispatchTable, PIC_ENTRIES, StaticIc, TypeCheckIc,
 };
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use std::any::Any;
 use std::fmt::{Debug, Formatter};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+/// Deduplicated owner retention storage (`raw_data_ptr -> strong Arc`) for [`FastIcTable`].
+type RetainedOwners = (AHashSet<usize>, Vec<Arc<dyn Any + Send + Sync>>);
 
 /// Pinned inline-cache storage owned by a single [`FastFunction`](super::FastFunction).
 pub struct FastIcTable {
@@ -51,9 +54,6 @@ pub struct FastIcTable {
     t1_promote_ready: AtomicU32,
     /// One-shot flag ensuring safepoint-sampled Tier-2 checks fire at most once per IC table.
     safepoint_tier2_checked: AtomicU32,
-    /// `true` when this function was compiled with wide Tier-2 inline budgets (e.g. native
-    /// background Tier-1), so Tier-1->Tier-2 promotion only fires when PIC/indy sites exist.
-    used_wide_budget: AtomicBool,
     /// `true` when this Tier-1 function can benefit from Tier-2 promotion (either narrow Tier-1
     /// inline budgets with calls/indys, or wide-budget Tier-1 with speculatable virtual/interface
     /// or `invokedynamic` sites).
@@ -64,13 +64,10 @@ pub struct FastIcTable {
     /// Monotonically incremented by [`Self::reset_calls`] to fence off stale pre-invalidation
     /// call resolutions from populating [`CallIc`] slots after class redefinition.
     pub(super) call_epoch: AtomicU64,
-    /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping `(ic_addr, recv_tid) -> fn_ptr`.
-    /// Cleared on [`Self::reset_calls`] under `call_epoch` fencing.
-    pub(super) megamorphic: RwLock<AHashMap<(usize, u32), usize>>,
-    /// Lazily allocated lock-free per-`CallIc` slots holding immutable `Arc<MhDispatchTable>`
-    /// pointers for polymorphic `MethodHandle` (`invokeExact`/`invokeBasic`/`invoke`/`linkTo*`)
-    /// call sites. Zero allocation for functions without polymorphic `MethodHandle` sites.
-    mh_slots: OnceLock<Box<[AtomicUsize]>>,
+    /// Synchronous dispatch cache for `CallIc::MEGAMORPHIC` sites mapping
+    /// `ic_addr -> (recv_tid -> fn_ptr)`. Cleared on [`Self::reset_calls`] under `call_epoch`
+    /// fencing.
+    pub(super) megamorphic: RwLock<AHashMap<usize, AHashMap<u32, usize>>>,
     /// Sub-tables for intra-module bundled functions compiled alongside this root function on
     /// `wasm32`, kept pinned and synchronized on invalidation/unloading/target replacement.
     bundled_ic_tables: OnceLock<Box<[Arc<Self>]>>,
@@ -91,7 +88,9 @@ pub struct FastIcTable {
         reason = "each descriptor must stay at a pinned heap address while the Vec grows"
     )]
     deopt_trap_sites: Mutex<Vec<Box<DeoptTrapSite>>>,
-    pub(super) owners: Mutex<Vec<Arc<dyn Any + Send + Sync>>>,
+    /// Strong references retained for raw pointers cached inside this table, deduplicated in O(1)
+    /// by raw data pointer address.
+    pub(super) owners: Mutex<RetainedOwners>,
 }
 
 impl Debug for FastIcTable {
@@ -198,18 +197,16 @@ impl FastIcTable {
             t1_invocations: AtomicU32::new(0),
             t1_promote_ready: AtomicU32::new(0),
             safepoint_tier2_checked: AtomicU32::new(0),
-            used_wide_budget: AtomicBool::new(false),
             needs_t1_promotion: AtomicBool::new(true),
             has_loops: AtomicBool::new(false),
             call_epoch: AtomicU64::new(0),
             megamorphic: RwLock::new(AHashMap::default()),
-            mh_slots: OnceLock::new(),
             bundled_ic_tables: OnceLock::new(),
             bundled_class_ptrs: OnceLock::new(),
             bundled_method_ptrs: OnceLock::new(),
             invoke_slow_sites: Mutex::new(Vec::new()),
             deopt_trap_sites: Mutex::new(Vec::new()),
-            owners: Mutex::new(Vec::new()),
+            owners: Mutex::new((AHashSet::default(), Vec::new())),
         }
     }
 
@@ -607,15 +604,10 @@ impl FastIcTable {
     #[must_use]
     pub fn has_hot_megamorphic_profile_above(&self, threshold: u32) -> bool {
         let check = |table: &Self| {
-            for ic in &table.calls {
-                let (top, total) = ic.hot_megamorphic_targets(1);
-                if total >= u64::from(threshold)
-                    && top.first().is_some_and(|&(_, hits)| hits >= threshold)
-                {
-                    return true;
-                }
-            }
-            false
+            table
+                .calls
+                .iter()
+                .any(|ic| ic.has_hot_megamorphic_target(threshold))
         };
         if check(self) {
             return true;
@@ -636,21 +628,10 @@ impl FastIcTable {
         min_total_per_receiver: u64,
     ) -> bool {
         let check = |table: &Self| {
-            for ic in &table.calls {
-                let (top, total) = ic.hot_megamorphic_targets(256);
-                let Some(&(_, top_hits)) = top.first() else {
-                    continue;
-                };
-                if top_hits < threshold {
-                    continue;
-                }
-                let required_total = u64::from(threshold)
-                    .max((top.len() as u64).saturating_mul(min_total_per_receiver));
-                if total >= required_total {
-                    return true;
-                }
-            }
-            false
+            table
+                .calls
+                .iter()
+                .any(|ic| ic.has_hot_megamorphic_cost_scaled(threshold, min_total_per_receiver))
         };
         if check(self) {
             return true;
@@ -738,19 +719,6 @@ impl FastIcTable {
     #[must_use]
     pub fn t1_promote_ready_ptr(&self) -> *const AtomicU32 {
         &raw const self.t1_promote_ready
-    }
-
-    /// Records whether this function was compiled using wide Tier-2 inline budgets.
-    #[inline]
-    pub fn set_used_wide_budget(&self, wide: bool) {
-        self.used_wide_budget.store(wide, Ordering::Relaxed);
-    }
-
-    /// Returns `true` if this function was already compiled with wide Tier-2 inline budgets.
-    #[inline]
-    #[must_use]
-    pub fn used_wide_budget(&self) -> bool {
-        self.used_wide_budget.load(Ordering::Relaxed)
     }
 
     /// Records whether this function needs Tier-1->Tier-2 promotion tracking.
@@ -1016,13 +984,13 @@ impl FastIcTable {
         (idx < self.calls.len()).then_some(idx)
     }
 
-    /// Lock-free lookup of the polymorphic `MethodHandle` dispatch table attached to `ic`.
+    /// Lock-free lookup of the polymorphic `MethodHandle` / `VarHandle` dispatch table attached
+    /// to `ic`.
     #[inline]
     #[must_use]
     pub fn lookup_mh_dispatch(&self, ic: &CallIc) -> Option<&MhDispatchTable> {
-        let slots = self.mh_slots.get()?;
-        let idx = self.call_ic_index(ic)?;
-        let ptr = slots.get(idx)?.load(Ordering::Acquire);
+        self.call_ic_index(ic)?;
+        let ptr = ic.mh_ptr.load(Ordering::Acquire);
         if ptr == 0 {
             return None;
         }
@@ -1049,8 +1017,8 @@ impl FastIcTable {
         (tbl.updates < MhDispatchTable::MAX_UPDATES_PER_SITE).then_some(tbl)
     }
 
-    /// Atomically inserts or updates a polymorphic `MethodHandle` dispatch entry on `ic` under
-    /// `call_epoch` fencing (up to [`MH_DISPATCH_ENTRIES`] distinct entries and
+    /// Atomically inserts or updates a polymorphic `MethodHandle` / `VarHandle` dispatch entry on
+    /// `ic` under `call_epoch` fencing (up to [`MH_DISPATCH_ENTRIES`] distinct entries and
     /// [`MhDispatchTable::MAX_UPDATES_PER_SITE`] total updates per site so retained owners stay
     /// strictly bounded).
     pub fn upsert_mh_dispatch(
@@ -1060,12 +1028,13 @@ impl FastIcTable {
         entry: MhDispatchEntry,
         owner: Arc<dyn Any + Send + Sync>,
     ) -> bool {
+        let entry = entry.with_inline_flag();
         if entry.key_ptr == 0 {
             return false;
         }
-        let Some(idx) = self.call_ic_index(ic) else {
+        if self.call_ic_index(ic).is_none() {
             return false;
-        };
+        }
         let Some(_lock_guard) = self.begin_populate_call(ic, expected_epoch) else {
             return false;
         };
@@ -1073,17 +1042,8 @@ impl FastIcTable {
         if state != CallIc::UNRESOLVED && state != CallIc::MH_FAST {
             return false;
         }
-        let slots = self.mh_slots.get_or_init(|| {
-            std::iter::repeat_with(|| AtomicUsize::new(0))
-                .take(self.calls.len())
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        });
-        let Some(slot) = slots.get(idx) else {
-            return false;
-        };
         let cur_ptr = if state == CallIc::MH_FAST {
-            slot.load(Ordering::Acquire)
+            ic.mh_ptr.load(Ordering::Acquire)
         } else {
             0
         };
@@ -1123,7 +1083,7 @@ impl FastIcTable {
         let arc_table = Arc::new(next);
         let next_ptr = Arc::as_ptr(&arc_table) as usize;
         self.retain_owner(arc_table);
-        slot.store(next_ptr, Ordering::Release);
+        ic.mh_ptr.store(next_ptr, Ordering::Release);
         ic.state.store(CallIc::MH_FAST, Ordering::Release);
         true
     }
@@ -1136,7 +1096,7 @@ impl FastIcTable {
             .megamorphic
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.get(&(ic_addr, recv_tid)).copied()
+        guard.get(&ic_addr)?.get(&recv_tid).copied()
     }
 
     /// Inserts a compiled target into both the megamorphic dispatch map and `ic`'s inline
@@ -1152,10 +1112,13 @@ impl FastIcTable {
         if recv_tid == 0 || fn_ptr == 0 {
             return false;
         }
+        let ic_addr = std::ptr::from_ref(ic) as usize;
+        if self.lookup_megamorphic(ic_addr, recv_tid) == Some(fn_ptr) {
+            return false;
+        }
         let Some(_lock_guard) = self.begin_populate_call(ic, expected_epoch) else {
             return false;
         };
-        let ic_addr = std::ptr::from_ref(ic) as usize;
         let items: Vec<(u32, usize)> = {
             let mut guard = self
                 .megamorphic
@@ -1164,13 +1127,14 @@ impl FastIcTable {
             if self.call_epoch.load(Ordering::SeqCst) != expected_epoch {
                 return false;
             }
-            self.retain_owner(owner);
-            guard.insert((ic_addr, recv_tid), fn_ptr);
-            guard
-                .iter()
-                .filter_map(|(&(addr, tid), &f)| (addr == ic_addr).then_some((tid, f)))
-                .collect()
+            let site_map = guard.entry(ic_addr).or_default();
+            if site_map.get(&recv_tid) == Some(&fn_ptr) {
+                return false;
+            }
+            site_map.insert(recv_tid, fn_ptr);
+            site_map.iter().map(|(&tid, &f)| (tid, f)).collect()
         };
+        self.retain_owner(owner);
         let prev_mega_addr = ic.mega_ptr.load(Ordering::Acquire);
         // SAFETY: `prev_mega_addr` is either 0 or an `Arc<CallIcMega>` retained in `self.owners`.
         let prev_hits = unsafe { CallIcMega::snapshot_hit_counts(prev_mega_addr) };
@@ -1183,19 +1147,16 @@ impl FastIcTable {
 
     /// Retains a strong reference (`Arc<Class>`, `Arc<StaticFieldStorage>`, `Arc<FastFunction>`,
     /// etc.) so raw pointers cached inside this table stay valid for the table's lifetime.
-    /// Deduplicates by raw allocation address so repeated recompilation/IC updates cannot grow
-    /// `owners` without bound.
+    /// Deduplicates in O(1) by raw allocation address so repeated recompilation/IC updates cannot
+    /// grow `owners` without bound.
     pub fn retain_owner(&self, owner: Arc<dyn Any + Send + Sync>) {
-        let new_ptr = Arc::as_ptr(&owner);
+        let new_addr = Arc::as_ptr(&owner).cast::<()>() as usize;
         let mut guard = self
             .owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard
-            .iter()
-            .any(|existing| std::ptr::addr_eq(Arc::as_ptr(existing), new_ptr))
-        {
-            guard.push(owner);
+        if guard.0.insert(new_addr) {
+            guard.1.push(owner);
         }
     }
 
@@ -1298,11 +1259,15 @@ impl FastIcTable {
                     }
                 }
                 CallIc::MEGAMORPHIC => {
+                    let ic_addr = std::ptr::from_ref(ic) as usize;
                     let guard = self
                         .megamorphic
                         .read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if guard.values().any(|&f| f == target_addr) {
+                    if guard
+                        .get(&ic_addr)
+                        .is_some_and(|site| site.values().any(|&f| f == target_addr))
+                    {
                         return true;
                     }
                 }
@@ -1390,17 +1355,20 @@ impl FastIcTable {
                 .megamorphic
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(site_map) = guard.get_mut(&ic_addr) else {
+                return false;
+            };
             let mut changed = false;
             if let Some((new_fn_ptr, _)) = replacement {
-                for (&(addr, _), fn_ptr) in guard.iter_mut() {
-                    if addr == ic_addr && *fn_ptr == old_fn_ptr {
+                for fn_ptr in site_map.values_mut() {
+                    if *fn_ptr == old_fn_ptr {
                         *fn_ptr = new_fn_ptr;
                         changed = true;
                     }
                 }
             } else {
-                guard.retain(|&(addr, _), &mut fn_ptr| {
-                    if addr == ic_addr && fn_ptr == old_fn_ptr {
+                site_map.retain(|_, &mut fn_ptr| {
+                    if fn_ptr == old_fn_ptr {
                         changed = true;
                         false
                     } else {
@@ -1408,12 +1376,11 @@ impl FastIcTable {
                     }
                 });
             }
-            changed.then(|| {
-                guard
-                    .iter()
-                    .filter_map(|(&(addr, tid), &f)| (addr == ic_addr).then_some((tid, f)))
-                    .collect()
-            })
+            let next_items = changed.then(|| site_map.iter().map(|(&tid, &f)| (tid, f)).collect());
+            if site_map.is_empty() {
+                guard.remove(&ic_addr);
+            }
+            next_items
         };
         let Some(items) = items else {
             return false;
@@ -1501,22 +1468,19 @@ impl FastIcTable {
         old_fn_ptr: usize,
         replacement: Option<(usize, &Arc<dyn Any + Send + Sync>)>,
     ) -> bool {
-        let Some(idx) = self.call_ic_index(ic) else {
+        if self.call_ic_index(ic).is_none() {
             return false;
-        };
-        let Some(slot) = self.mh_slots.get().and_then(|slots| slots.get(idx)) else {
-            return false;
-        };
-        let cur_ptr = slot.load(Ordering::Acquire);
+        }
+        let cur_ptr = ic.mh_ptr.load(Ordering::Acquire);
         if cur_ptr == 0 {
             return false;
         }
         // SAFETY: `cur_ptr` points to an immutable `Arc<MhDispatchTable>` in `self.owners`.
         let cur = unsafe { *(cur_ptr as *const MhDispatchTable) };
         let mut next = MhDispatchTable {
+            entries: [MhDispatchEntry::default(); MH_DISPATCH_ENTRIES],
             len: 0,
             updates: cur.updates,
-            entries: [MhDispatchEntry::default(); MH_DISPATCH_ENTRIES],
         };
         let mut changed = false;
         for mut entry in cur.entries.into_iter().take(cur.len) {
@@ -1528,7 +1492,7 @@ impl FastIcTable {
                 entry.fn_ptr = new_fn_ptr;
             }
             if let Some(dst) = next.entries.get_mut(next.len) {
-                *dst = entry;
+                *dst = entry.with_inline_flag();
                 next.len += 1;
             }
         }
@@ -1536,7 +1500,6 @@ impl FastIcTable {
             return false;
         }
         if next.len == 0 {
-            slot.store(0, Ordering::Release);
             ic.reset_locked();
             return true;
         }
@@ -1546,10 +1509,14 @@ impl FastIcTable {
         let arc_table = Arc::new(next);
         let next_ptr = Arc::as_ptr(&arc_table) as usize;
         self.retain_owner(arc_table);
-        slot.store(next_ptr, Ordering::Release);
+        ic.mh_ptr.store(next_ptr, Ordering::Release);
         true
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches target patching/invalidation across DIRECT, POLYMORPHIC, MEGAMORPHIC, MH_FAST, IndyIc, and bundled sub-tables"
+    )]
     fn replace_or_invalidate_target_addr(
         &self,
         old_fn_ptr: usize,
@@ -1623,8 +1590,19 @@ impl FastIcTable {
                     }
                 }
                 CallIc::MEGAMORPHIC => {
-                    // Acquire `CallIcLockGuard` directly so concurrent `populate_call` promotions
-                    // to megamorphic can never race against a stale pre-loop snapshot.
+                    let ic_addr = std::ptr::from_ref(ic) as usize;
+                    let has_match = {
+                        let guard = self
+                            .megamorphic
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard
+                            .get(&ic_addr)
+                            .is_some_and(|site| site.values().any(|&f| f == old_fn_ptr))
+                    };
+                    if !has_match {
+                        continue;
+                    }
                     let _lock = CallIcLockGuard::acquire(ic);
                     if ic.state.load(Ordering::Acquire) == CallIc::MEGAMORPHIC
                         && self.update_megamorphic_locked(ic, old_fn_ptr, replacement)
@@ -1633,6 +1611,15 @@ impl FastIcTable {
                     }
                 }
                 CallIc::MH_FAST => {
+                    let has_match = self.lookup_mh_dispatch(ic).is_some_and(|tbl| {
+                        tbl.entries
+                            .iter()
+                            .take(tbl.len)
+                            .any(|e| e.fn_ptr == old_fn_ptr)
+                    });
+                    if !has_match {
+                        continue;
+                    }
                     let _lock = CallIcLockGuard::acquire(ic);
                     if ic.state.load(Ordering::Acquire) == CallIc::MH_FAST
                         && self.update_mh_slot_locked(ic, old_fn_ptr, replacement)
@@ -1684,11 +1671,8 @@ impl FastIcTable {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        for (idx, ic) in self.calls.iter().enumerate() {
+        for ic in &self.calls {
             let _lock = CallIcLockGuard::acquire(ic);
-            if let Some(slot) = self.mh_slots.get().and_then(|slots| slots.get(idx)) {
-                slot.store(0, Ordering::Release);
-            }
             ic.reset_locked();
         }
         for ic in &self.indys {
@@ -1744,9 +1728,11 @@ impl FastIcTable {
                 .megamorphic
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for &(_, tid) in mega.keys() {
-                if tid != 0 && contains_type_id(tid) {
-                    return true;
+            for site in mega.values() {
+                for &tid in site.keys() {
+                    if tid != 0 && contains_type_id(tid) {
+                        return true;
+                    }
                 }
             }
         }

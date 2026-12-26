@@ -266,12 +266,17 @@ impl Arena {
             } else {
                 // Coalesce cached single blocks (both dirty and zeroed) back into free_spans and retry!
                 let singles = std::mem::take(&mut state.free_singles);
+                let had_singles = !singles.is_empty();
                 for idx in singles {
                     coalesce_free_span(&mut state.free_spans, idx, 1);
                 }
                 let zeroed = std::mem::take(&mut state.free_singles_zeroed);
+                let had_zeroed = !zeroed.is_empty();
                 for idx in zeroed {
                     coalesce_free_span(&mut state.free_spans, idx, 1);
+                }
+                if had_singles || had_zeroed {
+                    state.free_spans_dirty = true;
                 }
                 state
                     .free_spans
@@ -335,8 +340,10 @@ impl Arena {
         };
         let dirty_end =
             u32::try_from(aligned_obj_bytes.min(USABLE_BLOCK_BYTES)).unwrap_or(u32::MAX);
-        // SAFETY: exclusive ownership of span under mutex.
+        // SAFETY: exclusive ownership of span under mutex; restore `block_index` in case
+        // `madvise(MADV_DONTNEED)` zeroed page 0 while this span was free.
         unsafe {
+            (&mut *head_ptr).block_index = u32::try_from(start).unwrap_or(u32::MAX);
             (&mut *head_ptr).span_blocks = u32::try_from(span_blocks).unwrap_or(u32::MAX);
             (&*head_ptr).reset_for_los_reuse(BLOCK_STATE_LARGE);
             if generation == GEN_OLD {
@@ -451,6 +458,7 @@ impl Arena {
         span: ArenaLosSpan,
         max_cached_singles: usize,
         do_decommit: bool,
+        to_decommit: &mut Vec<(usize, usize)>,
     ) {
         self.clear_span_cards(span.start_block, span.span_blocks);
         // SAFETY: span is dead and owned exclusively by sweep.
@@ -484,18 +492,12 @@ impl Arena {
                 );
             }
         }
-        if do_decommit && span.span_blocks >= 4 {
-            for idx in span.start_block..(span.start_block + span.span_blocks) {
-                // SAFETY: within arena mapping.
-                unsafe {
-                    let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                    libc::madvise(ptr.add(4096).cast(), BLOCK_SIZE - 4096, libc::MADV_DONTNEED);
-                }
-            }
-        }
         if span.span_blocks == 1 && state.free_singles.len() < max_cached_singles && !do_decommit {
             state.free_singles.push(span.start_block);
+        } else if do_decommit || self.should_decommit_excess(state.initialized_blocks) {
+            to_decommit.push((span.start_block, span.span_blocks));
         } else {
+            state.free_spans_dirty = true;
             coalesce_free_span(&mut state.free_spans, span.start_block, span.span_blocks);
         }
     }
@@ -599,6 +601,9 @@ impl Arena {
         let mut reclaimed_blocks = 0usize;
         let mut deferred_destroy: Vec<(ArenaLosSpan, *mut ObjectHeader)> = Vec::new();
         let mut to_prezero: Vec<(usize, *mut BlockHeader, usize, bool)> = Vec::new();
+        let mut to_decommit: Vec<(usize, usize)> = Vec::new();
+        let base = state.base;
+        let init_blocks = state.initialized_blocks;
 
         let mut idx = 0usize;
         while idx < state.active_los_spans.len() {
@@ -704,11 +709,25 @@ impl Arena {
                         removed,
                         max_cached_singles,
                         do_decommit,
+                        &mut to_decommit,
                     );
                 }
             }
         }
         drop(state);
+
+        if !to_decommit.is_empty() {
+            for &(start, len) in &to_decommit {
+                Self::decommit_span_payloads(base, start, len, init_blocks);
+            }
+            let mut state = self
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (start, len) in to_decommit {
+                coalesce_free_span(&mut state.free_spans, start, len);
+            }
+        }
 
         if reclaimed_blocks > 0 {
             self.committed_blocks
@@ -728,18 +747,38 @@ impl Arena {
                         self.prezero_reclaimed_los_block(block_idx, blk, dirty_len, selective);
                     }
                 }
-                let mut state = self
-                    .contiguous
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for &(block_idx, _, _, _) in chunk {
-                    if state.free_singles_zeroed.len() < max_cached_singles {
-                        state.free_singles_zeroed.push(block_idx);
-                    } else {
-                        coalesce_free_span(&mut state.free_spans, block_idx, 1);
+                let mut overflow_decommit = Vec::new();
+                let (chunk_base, chunk_init) = {
+                    let mut state = self
+                        .contiguous
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let above_keep = self.should_decommit_excess(state.initialized_blocks);
+                    for &(block_idx, _, _, _) in chunk {
+                        if state.free_singles_zeroed.len() < max_cached_singles {
+                            state.free_singles_zeroed.push(block_idx);
+                        } else if above_keep {
+                            overflow_decommit.push(block_idx);
+                        } else {
+                            state.free_spans_dirty = true;
+                            coalesce_free_span(&mut state.free_spans, block_idx, 1);
+                        }
+                    }
+                    (state.base, state.initialized_blocks)
+                };
+                if !overflow_decommit.is_empty() {
+                    let runs = Self::coalesce_index_runs(&mut overflow_decommit);
+                    for &(start, len) in &runs {
+                        Self::decommit_span_payloads(chunk_base, start, len, chunk_init);
+                    }
+                    let mut state = self
+                        .contiguous
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (start, len) in runs {
+                        coalesce_free_span(&mut state.free_spans, start, len);
                     }
                 }
-                drop(state);
                 self.committed_blocks
                     .fetch_sub(chunk.len(), Ordering::Relaxed);
             }
@@ -765,16 +804,38 @@ impl Arena {
         if deferred.is_empty() {
             return;
         }
-        let mut state = self
-            .contiguous
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let max_cached_singles = self.max_cached_singles();
-        let do_decommit = is_full && self.should_decommit_excess(state.initialized_blocks);
-        let mut total_blocks = 0usize;
-        for &(span, _) in deferred {
-            total_blocks += span.span_blocks;
-            self.reclaim_one_los_span_locked(&mut state, span, max_cached_singles, do_decommit);
+        let mut to_decommit = Vec::new();
+        let (base, init_blocks, total_blocks) = {
+            let mut state = self
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let max_cached_singles = self.max_cached_singles();
+            let do_decommit = is_full && self.should_decommit_excess(state.initialized_blocks);
+            let mut total_blocks = 0usize;
+            for &(span, _) in deferred {
+                total_blocks += span.span_blocks;
+                self.reclaim_one_los_span_locked(
+                    &mut state,
+                    span,
+                    max_cached_singles,
+                    do_decommit,
+                    &mut to_decommit,
+                );
+            }
+            (state.base, state.initialized_blocks, total_blocks)
+        };
+        if !to_decommit.is_empty() {
+            for &(start, len) in &to_decommit {
+                Self::decommit_span_payloads(base, start, len, init_blocks);
+            }
+            let mut state = self
+                .contiguous
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (start, len) in to_decommit {
+                coalesce_free_span(&mut state.free_spans, start, len);
+            }
         }
         self.committed_blocks
             .fetch_sub(total_blocks, Ordering::Relaxed);
