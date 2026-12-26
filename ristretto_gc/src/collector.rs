@@ -64,7 +64,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll, Waker};
 #[cfg(not(target_family = "wasm"))]
 use std::thread;
@@ -366,7 +366,7 @@ impl OldAlloc {
 
 /// Generational Immix concurrent mark-region garbage collector.
 pub struct GarbageCollector {
-    self_weak: RwLock<Weak<Self>>,
+    self_weak: OnceLock<Weak<Self>>,
     config: Configuration,
     arena: Arena,
     types: TypeTable,
@@ -468,9 +468,12 @@ pub struct GarbageCollector {
     active_worker_target: AtomicUsize,
     /// Automatic maximum worker pool size (`clamp(available_parallelism / 2, 1, 8)`).
     max_auto_workers: usize,
-    /// True after `start()` has enabled background worker spawning (cleared by `stop()`).
+    /// True after `start()` or `start_lazy()` has enabled background worker spawning (cleared by `stop()`).
     #[cfg(all(not(target_family = "wasm"), not(miri)))]
     workers_started: AtomicBool,
+    /// True once at least one native background GC worker thread has actually been spawned.
+    #[cfg(all(not(target_family = "wasm"), not(miri)))]
+    workers_spawned: AtomicBool,
     /// Worker shutdown flag.
     shutdown: AtomicBool,
     /// Set if any background worker unwinds due to a panic so callers never spin forever.
@@ -538,7 +541,7 @@ impl GarbageCollector {
         let initial_promotion_age = pacing.effective_promotion_age();
         let initial_ihop_bytes = pacing.ihop_bytes();
         let gc = Arc::new(Self {
-            self_weak: RwLock::new(Weak::new()),
+            self_weak: OnceLock::new(),
             config: configuration,
             arena,
             types: TypeTable::new(),
@@ -593,6 +596,8 @@ impl GarbageCollector {
             max_auto_workers,
             #[cfg(all(not(target_family = "wasm"), not(miri)))]
             workers_started: AtomicBool::new(false),
+            #[cfg(all(not(target_family = "wasm"), not(miri)))]
+            workers_spawned: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
@@ -600,9 +605,7 @@ impl GarbageCollector {
             #[cfg(all(feature = "pause-recorder", target_has_atomic = "64"))]
             pause_recorder,
         });
-        *gc.self_weak
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&gc);
+        let _ = gc.self_weak.set(Arc::downgrade(&gc));
         // Initialize fallback TLAB for unscoped allocations.
         let slot = gc.handshake.register();
         let tlab = Tlab::new(&gc, &slot);
@@ -611,20 +614,14 @@ impl GarbageCollector {
     }
 
     fn weak_self(&self) -> Weak<Self> {
-        self.self_weak
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.self_weak.get().cloned().unwrap_or_default()
     }
 
     /// Returns a strong `Arc<Self>` handle to this collector.
     #[inline]
     #[must_use]
     pub fn self_arc(&self) -> Option<Arc<Self>> {
-        self.self_weak
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .upgrade()
+        self.self_weak.get()?.upgrade()
     }
 
     /// Returns the underlying Immix [`Arena`].
@@ -717,6 +714,13 @@ impl GarbageCollector {
         snap.handshake_round = round_hist;
         snap.handshake_ttsp = ttsp_hist;
         snap
+    }
+
+    /// Returns the monotonically increasing count of GC cycles started by this collector.
+    #[inline]
+    #[must_use]
+    pub fn cycle_count(&self) -> u64 {
+        self.active_cycle_id.load(Ordering::Relaxed)
     }
 
     /// Returns a snapshot of the most recent completed GC cycle summaries (oldest to newest,
@@ -913,6 +917,7 @@ impl GarbageCollector {
                 let builder = thread::Builder::new().name(format!("ristretto-gc-{idx}"));
                 if let Ok(handle) = builder.spawn(move || worker_loop(&worker_gc, idx)) {
                     workers.push(handle);
+                    self.workers_spawned.store(true, Ordering::Release);
                 } else {
                     break;
                 }
@@ -921,6 +926,45 @@ impl GarbageCollector {
         #[cfg(any(target_family = "wasm", miri))]
         {
             let _ = target;
+        }
+    }
+
+    /// Spawns the initial background worker thread(s) on first GC demand when [`Self::start_lazy`]
+    /// enabled workers without eagerly creating OS threads at VM startup.
+    #[inline]
+    #[cfg_attr(
+        any(target_family = "wasm", miri),
+        expect(
+            clippy::unused_self,
+            reason = "Background worker threads are only spawned on native non-Miri targets"
+        )
+    )]
+    fn ensure_initial_workers(&self) {
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        if self.workers_started.load(Ordering::Acquire)
+            && !self.workers_spawned.load(Ordering::Acquire)
+            && !self.shutdown.load(Ordering::Acquire)
+        {
+            let count = if self.config.threads == 0 {
+                self.active_worker_target
+                    .load(Ordering::Acquire)
+                    .clamp(1, self.max_auto_workers)
+            } else {
+                self.config.threads.min(MAX_WORKERS_CAP)
+            };
+            self.ensure_workers_for_target(count);
+        }
+    }
+
+    /// Enables native background collector workers lazily, deferring OS thread creation until
+    /// the first GC cycle is actually requested. Short-lived programs that never trigger a
+    /// collection pay zero thread-spawn and thread-join overhead.
+    pub fn start_lazy(&self) {
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        {
+            if !self.shutdown.load(Ordering::Acquire) {
+                self.workers_started.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -948,18 +992,23 @@ impl GarbageCollector {
                 let builder = thread::Builder::new().name(format!("ristretto-gc-{idx}"));
                 if let Ok(handle) = builder.spawn(move || worker_loop(&worker_gc, idx)) {
                     workers.push(handle);
+                    self.workers_spawned.store(true, Ordering::Release);
                 }
             }
         }
     }
 
-    /// Stops all native background collector workers cleanly after draining unreachable objects.
+    /// Stops all native background collector worker threads without running final teardown
+    /// collections (intended for VM / collector drop where the arena is about to be reclaimed).
     ///
     /// # Errors
     /// Returns [`crate::Error::SyncError`] if a worker thread panicked.
-    pub fn stop(&self) -> Result<()> {
+    pub fn stop_workers(&self) -> Result<()> {
         #[cfg(all(not(target_family = "wasm"), not(miri)))]
-        self.workers_started.store(false, Ordering::Release);
+        {
+            self.workers_started.store(false, Ordering::Release);
+            self.workers_spawned.store(false, Ordering::Release);
+        }
         self.shutdown.store(true, Ordering::Release);
         {
             let _guard = lock(&self.cycle);
@@ -978,7 +1027,6 @@ impl GarbageCollector {
                     .map_err(|_| Error::SyncError("GC worker thread panicked".to_owned()))?;
             }
         }
-        // Reset shutdown flag and dynamic worker target before final teardown collection.
         let reset_target = if self.config.threads == 0 {
             1
         } else {
@@ -987,6 +1035,15 @@ impl GarbageCollector {
         self.active_worker_target
             .store(reset_target, Ordering::Release);
         self.shutdown.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Stops all native background collector workers cleanly after draining unreachable objects.
+    ///
+    /// # Errors
+    /// Returns [`crate::Error::SyncError`] if a worker thread panicked.
+    pub fn stop(&self) -> Result<()> {
+        self.stop_workers()?;
         let was_mid_cycle = lock(&self.cycle).stage != CycleStage::Idle;
         if was_mid_cycle {
             let _ = self.collect_full();
@@ -1082,6 +1139,7 @@ impl GarbageCollector {
         kind: CollectionKind,
         reason: CycleTriggerReason,
     ) {
+        self.ensure_initial_workers();
         let mut cycle = lock(&self.cycle);
         match kind {
             CollectionKind::Young => cycle.pending_young = true,
@@ -1107,6 +1165,7 @@ impl GarbageCollector {
     /// # Errors
     /// Returns an error if synchronization fails.
     pub async fn collect_full_async(&self) -> Result<()> {
+        self.ensure_initial_workers();
         self.diagnostics
             .async_collection_calls
             .fetch_add(1, Ordering::Relaxed);
@@ -1137,6 +1196,7 @@ impl GarbageCollector {
     }
 
     fn run_collection_to_completion(&self, kind: CollectionKind) -> Result<()> {
+        self.ensure_initial_workers();
         let (target_full, target_total) = {
             let mut cycle = lock(&self.cycle);
             match kind {
@@ -1807,7 +1867,7 @@ impl GarbageCollector {
 
 impl Drop for GarbageCollector {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.stop_workers();
         self.release_vm_roots();
 
         // Drain any pending reference roots and foreign-collector slot owners before final teardown.

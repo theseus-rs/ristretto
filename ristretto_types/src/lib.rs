@@ -47,7 +47,7 @@ pub use agent::{
     NativeAgent,
 };
 pub use assertions::AssertionConfiguration;
-pub use assignable::Assignable;
+pub use assignable::{Assignable, is_assignable_from_sync};
 pub use class_registry::{ClassRegistry, PendingUnload, VmExitState};
 pub use display::{
     AudioBridge, ClipboardData, CursorKind, DEFAULT_SYSTEM_COLORS, DesktopAction, DisplayBackend,
@@ -73,7 +73,7 @@ pub use module_access::{
 #[cfg(not(target_family = "wasm"))]
 pub use native_memory::NativeBacking;
 pub use native_memory::{NativeAccessResult, NativeMemory};
-pub use parameters::Parameters;
+pub use parameters::{CallSiteSignature, Parameters};
 pub use resource_manager::{ResourceEntry, ResourceManager};
 pub use rust_value::{RustValue, ValueConversion};
 pub use sandbox::{SandboxMode, SandboxPolicy};
@@ -89,3 +89,34 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A boxed future type that is `Send` on non-wasm targets and not `Send` on wasm targets.
 #[cfg(target_family = "wasm")]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Spawns a `!Send` cooperative task onto the VM's persistent WASI `LocalSet`, allowing
+/// background Java threads to be started even when invoked outside an active
+/// `LocalSet::run_until` scope.
+#[cfg(target_os = "wasi")]
+pub struct WasiLocalSpawner {
+    spawn_fn: Box<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>,
+}
+
+#[cfg(target_os = "wasi")]
+impl WasiLocalSpawner {
+    /// Creates a new spawner backed by the given VM local scheduler callback.
+    #[must_use]
+    pub fn new(spawn_fn: impl Fn(BoxFuture<'static, ()>) + Send + Sync + 'static) -> Self {
+        Self {
+            spawn_fn: Box::new(spawn_fn),
+        }
+    }
+
+    /// Spawns `future` onto the VM's persistent `LocalSet`.
+    pub fn spawn(&self, future: impl Future<Output = ()> + 'static) {
+        (self.spawn_fn)(Box::pin(future));
+    }
+}
+
+#[cfg(target_os = "wasi")]
+impl std::fmt::Debug for WasiLocalSpawner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasiLocalSpawner").finish_non_exhaustive()
+    }
+}

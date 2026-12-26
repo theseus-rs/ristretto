@@ -14,7 +14,7 @@ use std::net::TcpListener;
 pub fn serve_stdio(server: &mut LspServer) -> Result<i32> {
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
     let mut writer = BufWriter::new(stdout.lock());
     serve_streams(&mut reader, &mut writer, server)
 }

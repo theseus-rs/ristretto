@@ -7,14 +7,81 @@ use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::sync::Arc;
 
-#[expect(clippy::struct_field_names)]
+/// Fields borrow immutable type/attribute metadata from their classfile when shared;
+/// standalone/synthetic fields own theirs.
+#[derive(Clone)]
+enum FieldDefinition {
+    Owned {
+        field_type: FieldType,
+        attributes: Vec<Attribute>,
+    },
+    Shared {
+        class_file: Arc<ClassFile<'static>>,
+        index: usize,
+    },
+}
+
+impl FieldDefinition {
+    #[expect(
+        clippy::expect_used,
+        reason = "from_shared validates the index and retains an immutable classfile"
+    )]
+    #[inline]
+    fn field_type(&self) -> &FieldType {
+        match self {
+            Self::Owned { field_type, .. } => field_type,
+            Self::Shared { class_file, index } => {
+                &class_file
+                    .fields
+                    .get(*index)
+                    .expect("validated field index")
+                    .field_type
+            }
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "from_shared validates the index and retains an immutable classfile"
+    )]
+    #[inline]
+    fn attributes(&self) -> &Vec<Attribute> {
+        match self {
+            Self::Owned { attributes, .. } => attributes,
+            Self::Shared { class_file, index } => {
+                &class_file
+                    .fields
+                    .get(*index)
+                    .expect("validated field index")
+                    .attributes
+            }
+        }
+    }
+}
+
+impl Debug for FieldDefinition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FieldDefinition")
+            .field("field_type", self.field_type())
+            .field("attributes", self.attributes())
+            .finish()
+    }
+}
+
+impl PartialEq for FieldDefinition {
+    fn eq(&self, other: &Self) -> bool {
+        self.field_type() == other.field_type() && self.attributes() == other.attributes()
+    }
+}
+
+impl Eq for FieldDefinition {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Field {
     offset: u16,
     access_flags: FieldAccessFlags,
-    field_type: FieldType,
-    name: String,
-    attributes: Vec<Attribute>,
+    definition: FieldDefinition,
+    name: Box<str>,
 }
 
 impl Field {
@@ -30,9 +97,11 @@ impl Field {
         Self {
             offset,
             access_flags,
-            field_type,
-            name,
-            attributes,
+            definition: FieldDefinition::Owned {
+                field_type,
+                attributes,
+            },
+            name: name.into_boxed_str(),
         }
     }
 
@@ -54,9 +123,34 @@ impl Field {
         Ok(Self {
             offset,
             access_flags,
-            field_type,
-            name: name.to_string(),
-            attributes: definition.attributes.clone(),
+            definition: FieldDefinition::Owned {
+                field_type,
+                attributes: definition.attributes.clone(),
+            },
+            name: name.to_rust_string().into_boxed_str(),
+        })
+    }
+
+    /// Create a new class field borrowing immutable type and attribute metadata from `class_file`.
+    pub(crate) fn from_shared(
+        class_file: &Arc<ClassFile<'static>>,
+        offset: u16,
+        index: usize,
+    ) -> Result<Self> {
+        let definition = class_file.fields.get(index).ok_or_else(|| {
+            crate::Error::InternalError("Invalid field definition index".to_owned())
+        })?;
+        let name = class_file
+            .constant_pool
+            .try_get_utf8(definition.name_index)?;
+        Ok(Self {
+            offset,
+            access_flags: definition.access_flags,
+            definition: FieldDefinition::Shared {
+                class_file: class_file.clone(),
+                index,
+            },
+            name: name.to_rust_string().into_boxed_str(),
         })
     }
 
@@ -75,7 +169,7 @@ impl Field {
     /// Get the field type.
     #[must_use]
     pub fn field_type(&self) -> &FieldType {
-        &self.field_type
+        self.definition.field_type()
     }
 
     /// Get the field name.
@@ -99,7 +193,7 @@ impl Field {
         // }
         // Check that the value permissible for the field type
         // See: https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-6.html#jvms-6.5.putstatic
-        match self.field_type {
+        match self.field_type() {
             FieldType::Base(
                 BaseType::Boolean
                 | BaseType::Byte
@@ -110,7 +204,7 @@ impl Field {
                 if !matches!(value, Value::Int(_)) {
                     return Err(IllegalAccessError(format!(
                         "Invalid value for {} field",
-                        self.field_type
+                        self.field_type()
                     )));
                 }
             }
@@ -176,13 +270,13 @@ impl Field {
     /// Get the attributes.
     #[must_use]
     pub fn attributes(&self) -> &Vec<Attribute> {
-        &self.attributes
+        self.definition.attributes()
     }
 
     /// Get the default value for the field type.
     #[must_use]
     pub fn default_value(&self) -> Value {
-        match self.field_type {
+        match self.field_type() {
             FieldType::Base(
                 BaseType::Boolean
                 | BaseType::Byte
@@ -231,7 +325,7 @@ impl Field {
     /// - if the value cannot be converted to the expected type.
     pub fn default_static_value(&self, constant_pool: &ConstantPool<'_>) -> Result<Value> {
         if self.access_flags.contains(FieldAccessFlags::STATIC) {
-            let constant_value_index = self.attributes.iter().find_map(|attribute| {
+            let constant_value_index = self.attributes().iter().find_map(|attribute| {
                 if let Attribute::ConstantValue {
                     constant_value_index,
                     ..
@@ -244,7 +338,7 @@ impl Field {
             });
 
             if let Some(constant_value_index) = constant_value_index {
-                let value = match &self.field_type {
+                let value = match self.field_type() {
                     FieldType::Base(
                         BaseType::Boolean
                         | BaseType::Byte
@@ -329,7 +423,7 @@ impl FieldKey for &String {
 /// Implementation of `FieldKey` for field name.
 impl FieldKey for &str {
     fn matches_field(&self, field: &Field) -> bool {
-        field.name == *self
+        field.name.as_ref() == *self
     }
 
     fn get_field<'a>(&self, fields: &'a [Arc<Field>]) -> Option<(usize, &'a Arc<Field>)> {
@@ -347,7 +441,7 @@ impl FieldKey for &str {
 /// character comparison.
 impl FieldKey for &JavaStr {
     fn matches_field(&self, field: &Field) -> bool {
-        *self == field.name.as_str()
+        *self == field.name.as_ref()
     }
 
     fn get_field<'a>(&self, fields: &'a [Arc<Field>]) -> Option<(usize, &'a Arc<Field>)> {
@@ -379,7 +473,7 @@ mod tests {
         assert_eq!(field.access_flags(), &FieldAccessFlags::PUBLIC);
         assert_eq!(field.field_type(), &FieldType::Base(BaseType::Int));
         assert_eq!(field.name(), "test");
-        assert_eq!(field.attributes, [] as [Attribute; 0]);
+        assert_eq!(field.attributes().as_slice(), [] as [Attribute; 0]);
     }
 
     #[test]
@@ -573,7 +667,7 @@ mod tests {
         let expected = fields
             .iter()
             .enumerate()
-            .find(|(_, field)| field.name == key.as_str());
+            .find(|(_, field)| field.name() == key.as_str());
         assert!(!key.is_numeric_key());
         assert_eq!(expected, key.get_field(&fields));
 
@@ -581,8 +675,49 @@ mod tests {
         let expected = fields
             .iter()
             .enumerate()
-            .find(|(_, field)| field.name == key);
+            .find(|(_, field)| field.name() == key);
         assert!(!key.is_numeric_key());
         assert_eq!(expected, key.get_field(&fields));
+    }
+
+    #[test]
+    fn test_field_from_shared_debug_eq_and_java_str_key() -> Result<()> {
+        let mut constant_pool = ConstantPool::default();
+        let name_index = constant_pool.add_utf8("count")?;
+        let descriptor_index = constant_pool.add_utf8("I")?;
+        let raw_field = ristretto_classfile::Field {
+            access_flags: FieldAccessFlags::PUBLIC,
+            name_index,
+            descriptor_index,
+            field_type: FieldType::Base(BaseType::Int),
+            attributes: Vec::new(),
+        };
+        let class_file = Arc::new(ClassFile {
+            constant_pool,
+            fields: vec![raw_field.clone()],
+            ..Default::default()
+        });
+
+        let owned = Field::from(&class_file, 3, &raw_field)?;
+        let shared = Field::from_shared(&class_file, 3, 0)?;
+        assert_eq!(owned, shared);
+        assert!(format!("{owned:?}").contains("FieldDefinition"));
+        assert!(format!("{shared:?}").contains("FieldDefinition"));
+        assert!(Field::from_shared(&class_file, 3, 99).is_err());
+
+        let fields = vec![Arc::new(owned)];
+        assert_eq!(99usize.get_field(&fields), None);
+        assert!(3usize.matches_field(fields.first().expect("first field")));
+        let java_name = JavaString::from("count");
+        let java_key = java_name.as_java_str();
+        assert!(!java_key.is_numeric_key());
+        assert!(java_key.matches_field(fields.first().expect("first field")));
+        assert_eq!(
+            java_key.get_field(&fields),
+            fields.first().map(|field| (0, field))
+        );
+        let missing = JavaString::from("absent");
+        assert_eq!(missing.as_java_str().get_field(&fields), None);
+        Ok(())
     }
 }

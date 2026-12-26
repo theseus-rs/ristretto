@@ -147,10 +147,22 @@ impl JavaObject for f64 {
     }
 }
 
+#[inline]
+async fn cached_string_class(thread: &Thread, vm: &crate::VM) -> Result<Arc<Class>> {
+    if let Some(class) = vm.cached_string_class() {
+        return Ok(Arc::clone(class));
+    }
+    let class = thread.class("java.lang.String").await?;
+    if class.is_initialized()? {
+        vm.cache_string_class(Arc::clone(&class));
+    }
+    Ok(class)
+}
+
 impl JavaObject for &str {
     async fn to_object(&self, thread: &Thread) -> Result<Value> {
-        let class = thread.class("java.lang.String").await?;
         let vm = thread.vm()?;
+        let class = cached_string_class(thread, &vm).await?;
         vm.string_factory()
             .create_utf8_async(class, vm.garbage_collector(), self)
             .await
@@ -167,8 +179,8 @@ impl JavaObject for &JavaStr {
         let utf16 = self
             .to_utf16()
             .map_err(|e| InternalError(format!("Failed to decode MUTF-8 to UTF-16: {e}")))?;
-        let class = thread.class("java.lang.String").await?;
         let vm = thread.vm()?;
+        let class = cached_string_class(thread, &vm).await?;
         vm.string_factory()
             .create_utf16_async(class, vm.garbage_collector(), utf16)
             .await
@@ -204,7 +216,7 @@ async fn to_class_loader_object(thread: &Thread, class_loader: &Arc<ClassLoader>
         class_loader.loader_type() == Some(ClassLoaderType::System) || class_loader.name() == "jar";
     if is_system_or_jar {
         let vm = thread.vm()?;
-        let root = vm.class_loader().read().await.clone();
+        let root = vm.root_class_loader();
         if *vm.java_class_file_version() == JAVA_8 {
             if let Some(cl_class) = root
                 .find_loaded(JavaStr::try_from_str("java/lang/ClassLoader")?)
@@ -262,7 +274,6 @@ async fn to_class_loader_object(thread: &Thread, class_loader: &Arc<ClassLoader>
         };
         let class_path = class_loader.class_path().to_string();
         let class_path_object: Value = class_path.to_object(thread).await?;
-
         let url_class_path = thread
             .object(
                 "jdk.internal.loader.URLClassPath",
@@ -270,39 +281,56 @@ async fn to_class_loader_object(thread: &Thread, class_loader: &Arc<ClassLoader>
                 &[class_path_object, Value::from(false)],
             )
             .await?;
-
-        // For the system/app class loader, create a ClassLoaders$AppClassLoader instance
-        // to match the JDK behavior where the app class loader is AppClassLoader
-        let loader_class_name = if class_loader.loader_type() == Some(ClassLoaderType::System) {
-            "jdk.internal.loader.ClassLoaders$AppClassLoader"
-        } else {
-            "jdk.internal.loader.BuiltinClassLoader"
-        };
-        let loader_class = thread.class(loader_class_name).await?;
-        let builtin_class = thread
-            .class("jdk.internal.loader.BuiltinClassLoader")
-            .await?;
-        let init_descriptor = "(Ljava/lang/String;Ljdk/internal/loader/BuiltinClassLoader;Ljdk/internal/loader/URLClassPath;)V";
-        let Some(init_method) = builtin_class.method(CONSTRUCTOR_NAME, init_descriptor) else {
-            return Err(InternalError(
-                [
-                    "No constructor found: BuiltinClassLoader.<init>",
-                    init_descriptor,
-                ]
-                .concat(),
-            ));
-        };
-        let gc = vm.garbage_collector();
-        let instance = Object::new_in_async(gc, loader_class).await?;
-        let object = Value::try_from_object_async(gc, instance).await?;
-        let parameters = [object.clone(), name, parent_class_loader, url_class_path];
-        Box::pin(thread.execute(&builtin_class, &init_method, &parameters)).await?;
+        let object = instantiate_builtin_loader(
+            thread,
+            &vm,
+            class_loader,
+            name,
+            parent_class_loader,
+            url_class_path,
+        )
+        .await?;
 
         class_loader.set_object(Some(object.clone())).await;
         object
     };
 
     Ok(builtin_class_loader)
+}
+
+async fn instantiate_builtin_loader(
+    thread: &Thread,
+    vm: &Arc<crate::VM>,
+    class_loader: &Arc<ClassLoader>,
+    name: Value,
+    parent_class_loader: Value,
+    url_class_path: Value,
+) -> Result<Value> {
+    let loader_class_name = if class_loader.loader_type() == Some(ClassLoaderType::System) {
+        "jdk.internal.loader.ClassLoaders$AppClassLoader"
+    } else {
+        "jdk.internal.loader.BuiltinClassLoader"
+    };
+    let loader_class = thread.class(loader_class_name).await?;
+    let builtin_class = thread
+        .class("jdk.internal.loader.BuiltinClassLoader")
+        .await?;
+    let init_descriptor = "(Ljava/lang/String;Ljdk/internal/loader/BuiltinClassLoader;Ljdk/internal/loader/URLClassPath;)V";
+    let Some(init_method) = builtin_class.method(CONSTRUCTOR_NAME, init_descriptor) else {
+        return Err(InternalError(
+            [
+                "No constructor found: BuiltinClassLoader.<init>",
+                init_descriptor,
+            ]
+            .concat(),
+        ));
+    };
+    let gc = vm.garbage_collector();
+    let instance = Object::new_in_async(gc, loader_class).await?;
+    let object = Value::try_from_object_async(gc, instance).await?;
+    let parameters = [object.clone(), name, parent_class_loader, url_class_path];
+    Box::pin(thread.execute(&builtin_class, &init_method, &parameters)).await?;
+    Ok(object)
 }
 
 impl JavaObject for Arc<ClassLoader> {
@@ -322,9 +350,24 @@ async fn to_class_object(thread: &Thread, class: &Arc<Class>) -> Result<Value> {
 
     // Return cached object if available, updating module if necessary
     if let Some(object) = class.object()? {
-        ristretto_types::ClassRegistry::for_vm(&*vm)?.register_mirror(&object, class.clone());
+        if !class.is_mirror_registered() {
+            vm.class_registry()?.register_mirror(&object, class.clone());
+            class.mark_mirror_registered();
+        }
         if *java_version > JAVA_8 {
-            update_cached_class_module(thread, class, &object).await?;
+            let expected_module = class.canonical_module_header();
+            let already_canonical = if !expected_module.is_null()
+                && let Ok(view) = object.as_object_ref()
+                && let Some(slot) = vm.class_module_slot(view.class())
+                && let Ok(Value::Object(Some(current_mod))) = view.value_at_slot(slot)
+            {
+                current_mod.header_ptr() == expected_module
+            } else {
+                false
+            };
+            if !already_canonical {
+                update_cached_class_module(thread, class, &object).await?;
+            }
         }
         return Ok(object);
     }
@@ -347,8 +390,9 @@ async fn to_class_object(thread: &Thread, class: &Arc<Class>) -> Result<Value> {
     };
     let module = if *java_version > JAVA_8 && !component_type_object.is_null() {
         component_type_object.as_object_ref()?.value("module")?
-    } else if let Some(module) =
-        ristretto_types::ClassRegistry::for_vm(&*vm)?.package_module(class, &class_loader_object)
+    } else if let Some(module) = vm
+        .class_registry()?
+        .package_module(class, &class_loader_object)
     {
         class.set_module_name(Some(module.as_object_ref()?.value("name")?.as_string()?))?;
         module
@@ -392,7 +436,8 @@ async fn to_class_object(thread: &Thread, class: &Arc<Class>) -> Result<Value> {
     }
 
     let result = class.set_object_if_absent(object_value)?;
-    ristretto_types::ClassRegistry::for_vm(&*vm)?.register_mirror(&result, class.clone());
+    vm.class_registry()?.register_mirror(&result, class.clone());
+    class.mark_mirror_registered();
     Ok(result)
 }
 
@@ -412,6 +457,50 @@ fn module_package_for_class(class: &Class) -> (bool, &str) {
         ClassLoader::package_from_class_name(raw_name)
     };
     (is_primitive_or_prim_array, package)
+}
+
+/// Records `module` as the canonical `java.lang.Module` header for `class`, allowing subsequent
+/// `to_class_object` and sync `ldc` fast paths to skip `update_cached_class_module`.
+///
+/// Named modules must already have both `layer` and `descriptor` populated so temporary pre-boot
+/// placeholder `Module` stubs (created by `create_named_boot_module` before `ModuleBootstrap.boot`
+/// or `Module.defineModule0` registers the real `Module`) are never pinned as canonical.
+#[inline]
+fn record_canonical_module(class: &Class, module: &Value) {
+    let Value::Object(Some(m)) = module else {
+        return;
+    };
+    let Ok(obj) = module.as_object_ref() else {
+        return;
+    };
+    let is_named = obj.value("name").is_ok_and(|v| !v.is_null());
+    if is_named {
+        let has_layer = obj.value("layer").is_ok_and(|v| !v.is_null());
+        let has_descriptor = obj.value("descriptor").is_ok_and(|v| !v.is_null());
+        if !has_layer || !has_descriptor {
+            return;
+        }
+    }
+    class.set_canonical_module_header(m.header_ptr());
+}
+
+/// Resolves the canonical boot-layer `java.lang.Module` object for a bootstrap class (or
+/// primitive / primitive array class) using its precomputed module name when available.
+fn canonical_boot_module_for_class(vm: &crate::VM, class: &Arc<Class>) -> Option<Value> {
+    let (is_primitive_or_prim_array, package) = module_package_for_class(class);
+    if package.is_empty() && is_primitive_or_prim_array {
+        vm.module_system()
+            .get_module("java.base")
+            .and_then(|m| m.module_object)
+            .or_else(|| vm.module_system().get_module_for_package("java/lang"))
+    } else if let Ok(Some(module_name)) = class.module_name() {
+        vm.module_system()
+            .get_module(&module_name)
+            .and_then(|m| m.module_object)
+            .or_else(|| vm.module_system().get_module_for_package(package))
+    } else {
+        vm.module_system().get_module_for_package(package)
+    }
 }
 
 /// Update the module field on a cached Class object for Java 9+.
@@ -445,23 +534,20 @@ async fn update_cached_class_module(
             if let Some(loader) = class.class_loader()?
                 && loader.loader_type() != Some(ClassLoaderType::Bootstrap)
             {
+                record_canonical_module(class, &current_module);
                 return Ok(());
             }
-            let (is_primitive_or_prim_array, package) = module_package_for_class(class);
-            let canonical = if package.is_empty() && is_primitive_or_prim_array {
-                vm.module_system().get_module_for_package("java/lang")
-            } else {
-                vm.module_system().get_module_for_package(package)
-            };
-            if let Some(canonical) = canonical {
+            if let Some(canonical) = canonical_boot_module_for_class(&vm, class) {
+                record_canonical_module(class, &canonical);
                 let same_identity = match (&canonical, &current_module) {
                     (Value::Object(Some(a)), Value::Object(Some(b))) => a.ptr_eq(b),
                     (Value::Object(None), Value::Object(None)) => true,
                     _ => false,
                 };
                 if !same_identity {
-                    let mut object_mut = object.as_object_mut()?;
-                    object_mut.set_value_unchecked("module", canonical)?;
+                    object
+                        .as_object_mut()?
+                        .set_value_unchecked("module", canonical)?;
                 }
             }
             return Ok(());
@@ -472,6 +558,7 @@ async fn update_cached_class_module(
             .as_object_ref()
             .is_ok_and(|obj| obj.value("loader").is_ok_and(|v| !v.is_null()));
         if has_real_loader {
+            record_canonical_module(class, &current_module);
             return Ok(());
         }
         // Fall through to check if a named module is now available
@@ -479,21 +566,11 @@ async fn update_cached_class_module(
 
     // Try to upgrade to a named module first (bootstrap classes loaded from system modules).
     // Array classes inherit the module of their element type (primitive arrays belong to java.base).
-    let (is_primitive_or_prim_array, package) = module_package_for_class(class);
-
-    // Primitive types (int, boolean, etc.) and primitive arrays ([I, [B, etc.) belong to java.base
-    if package.is_empty()
-        && is_primitive_or_prim_array
-        && let Some(module) = vm.module_system().get_module_for_package("java/lang")
-    {
-        let mut object_mut = object.as_object_mut()?;
-        object_mut.set_value_unchecked("module", module)?;
-        return Ok(());
-    }
-
-    if let Some(module) = vm.module_system().get_module_for_package(package) {
-        let mut object_mut = object.as_object_mut()?;
-        object_mut.set_value_unchecked("module", module)?;
+    if let Some(module) = canonical_boot_module_for_class(&vm, class) {
+        record_canonical_module(class, &module);
+        object
+            .as_object_mut()?
+            .set_value_unchecked("module", module)?;
         return Ok(());
     }
 
@@ -507,36 +584,35 @@ async fn update_cached_class_module(
                     std::slice::from_ref(&class_loader_object),
                 )
                 .await?;
-
-            // If the unnamed module is null, create one
             if module.is_null() {
                 module = create_unnamed_module(thread, &class_loader_object).await?;
-                // Store it in the class loader's unnamedModule field
                 if !module.is_null() {
-                    let mut loader_obj = class_loader_object.as_object_mut()?;
-                    let _ = loader_obj.set_value_unchecked("unnamedModule", module.clone());
+                    let _ = class_loader_object
+                        .as_object_mut()?
+                        .set_value_unchecked("unnamedModule", module.clone());
                 }
             }
-
             if !module.is_null() {
-                let mut object_mut = object.as_object_mut()?;
-                object_mut.set_value_unchecked("module", module)?;
+                record_canonical_module(class, &module);
+                object
+                    .as_object_mut()?
+                    .set_value_unchecked("module", module)?;
             }
         }
     } else {
-        // Fall back to the boot loader's unnamed module
-        if let Some(module) = vm.module_system().boot_unnamed_module() {
-            let mut object_mut = object.as_object_mut()?;
-            object_mut.set_value_unchecked("module", module)?;
-            return Ok(());
-        }
-
-        // If no boot unnamed module exists yet, create one
-        let module = create_boot_unnamed_module(thread).await?;
+        let module = if let Some(module) = vm.module_system().boot_unnamed_module() {
+            module
+        } else {
+            let module = create_boot_unnamed_module(thread).await?;
+            if !module.is_null() {
+                vm.module_system().set_boot_unnamed_module(module.clone());
+            }
+            module
+        };
         if !module.is_null() {
-            vm.module_system().set_boot_unnamed_module(module.clone());
-            let mut object_mut = object.as_object_mut()?;
-            object_mut.set_value_unchecked("module", module)?;
+            object
+                .as_object_mut()?
+                .set_value_unchecked("module", module)?;
         }
     }
 
@@ -585,16 +661,20 @@ async fn create_named_boot_module(
     let module = Value::try_from_object_async(vm.garbage_collector(), module_object).await?;
 
     let mut defined_module = DefinedModule::new(module_name.to_string(), false);
-    let packages = vm
-        .module_system()
-        .resolved_configuration()
-        .packages_for_module(module_name);
-    if packages.is_empty() {
-        defined_module.packages.insert(package.replace('/', "."));
-    } else {
-        for package in packages {
+    if vm.module_system().is_resolved_materialized() {
+        let packages = vm
+            .module_system()
+            .resolved_configuration()
+            .packages_for_module(module_name);
+        if packages.is_empty() {
             defined_module.packages.insert(package.replace('/', "."));
+        } else {
+            for package in packages {
+                defined_module.packages.insert(package.replace('/', "."));
+            }
         }
+    } else if !package.is_empty() {
+        defined_module.packages.insert(package.replace('/', "."));
     }
     defined_module.module_object = Some(module.clone());
     vm.module_system().define_module(defined_module);
@@ -624,12 +704,32 @@ async fn get_class_module(
         // for java.lang.String). If not found, fall back to the boot loader's unnamed module.
         let package = ClassLoader::package_from_class_name(class.name());
 
+        if let Ok(Some(module_name)) = class.module_name() {
+            if let Some(module) = vm
+                .module_system()
+                .get_module(&module_name)
+                .and_then(|m| m.module_object)
+            {
+                return Ok(module);
+            }
+            return create_named_boot_module(thread, &module_name, package).await;
+        }
+
         // Primitive types (int, boolean, etc.) have no package but belong to java.base
-        if package.is_empty()
-            && class.is_primitive()
-            && let Some(module) = vm.module_system().get_module_for_package("java/lang")
-        {
-            return Ok(module);
+        if package.is_empty() && class.is_primitive() {
+            if let Some(module) = vm
+                .module_system()
+                .get_module("java.base")
+                .and_then(|m| m.module_object)
+            {
+                return Ok(module);
+            }
+            if vm.module_system().is_standard_system_only() {
+                return create_named_boot_module(thread, "java.base", "java/lang").await;
+            }
+            if let Some(module) = vm.module_system().get_module_for_package("java/lang") {
+                return Ok(module);
+            }
         }
 
         // First, try to get the module from the defined modules (from defineModule0)
@@ -797,7 +897,7 @@ async fn get_component_type_object(thread: &Thread, class: &Arc<Class>) -> Resul
         return Ok(Value::Object(None));
     }
     let vm = thread.vm()?;
-    let loader = vm.class_loader().read().await.clone();
+    let loader = vm.root_class_loader();
     if let Some(component) = loader.array_component_class(class).await? {
         let component = ristretto_types::Thread::resolve_class(thread, &component, false).await?;
         Box::pin(to_class_object(thread, &component)).await
@@ -1224,6 +1324,87 @@ mod tests {
 
         let cached = create_named_boot_module(&thread, "test.module", "ignored/package").await?;
         assert_eq!(module, cached);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stub_named_boot_module_is_not_pinned_and_upgrades_to_real_module() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let mut cp = ristretto_classfile::ConstantPool::default();
+        let this_class = cp.add_class("test/stub/Sample")?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let class = Class::from(
+            None,
+            ristretto_classfile::ClassFile {
+                this_class,
+                super_class,
+                constant_pool: cp,
+                ..Default::default()
+            },
+        )?;
+        class.set_module_name(Some("test.stub.mod".to_string()))?;
+
+        // 1. Register a pre-boot placeholder stub (`layer == null`, `descriptor == null`).
+        let stub = create_named_boot_module(&thread, "test.stub.mod", "test/stub").await?;
+        assert!(stub.as_object_ref()?.value("layer")?.is_null());
+        assert!(stub.as_object_ref()?.value("descriptor")?.is_null());
+
+        // Create and re-read the mirror while only the stub exists.
+        let mirror = class.to_object(&thread).await?;
+        let mirror_again = class.to_object(&thread).await?;
+        assert!(same_reference(&mirror, &mirror_again));
+        assert!(same_reference(
+            &mirror_again.as_object_ref()?.value("module")?,
+            &stub
+        ));
+        assert!(
+            class.canonical_module_header().is_null(),
+            "pre-boot stub Module without layer/descriptor must not be stamped as canonical"
+        );
+
+        // 2. Replace the stub in ModuleSystem with a fully initialized Module (non-null layer & descriptor).
+        let boot_layer = thread
+            .try_invoke(
+                "java.lang.ModuleLayer",
+                "boot()Ljava/lang/ModuleLayer;",
+                &[] as &[Value],
+            )
+            .await?;
+        let base_mod = vm
+            .module_system()
+            .get_module("java.base")
+            .and_then(|m| m.module_object)
+            .expect("java.base module");
+        let base_desc = base_mod.as_object_ref()?.value("descriptor")?;
+        assert!(!boot_layer.is_null());
+        assert!(!base_desc.is_null());
+
+        let module_class = thread.class("java/lang/Module").await?;
+        let mut real_obj = Object::new_in_async(gc, module_class).await?;
+        real_obj.set_value_unchecked("name", "test.stub.mod".to_object(&thread).await?)?;
+        real_obj.set_value_unchecked("layer", boot_layer)?;
+        real_obj.set_value_unchecked("descriptor", base_desc)?;
+        let real_module = Value::try_from_object_async(gc, real_obj).await?;
+        assert!(!same_reference(&stub, &real_module));
+
+        let mut defined = DefinedModule::new("test.stub.mod".to_string(), false);
+        defined.packages.insert("test.stub".to_string());
+        defined.module_object = Some(real_module.clone());
+        vm.module_system().define_module(defined);
+
+        // 3. Subsequent to_object() must upgrade the cached mirror to the real Module and stamp it.
+        let upgraded = class.to_object(&thread).await?;
+        assert!(same_reference(&mirror, &upgraded));
+        assert!(
+            same_reference(&upgraded.as_object_ref()?.value("module")?, &real_module),
+            "cached mirror must upgrade from pre-boot stub to the real Module"
+        );
+        let Value::Object(Some(real_gc)) = &real_module else {
+            panic!("real_module should be an object");
+        };
+        assert_eq!(class.canonical_module_header(), real_gc.header_ptr());
         Ok(())
     }
 }

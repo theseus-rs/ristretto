@@ -1,8 +1,8 @@
 use crate::bounds;
-use crate::java::lang::class::get_class_name;
+use crate::java::lang::class::{get_class_name, get_class_no_init};
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
 use ristretto_classfile::{FieldAccessFlags, JAVA_11};
-use ristretto_classloader::{FlatReference, Value};
+use ristretto_classloader::{Class, FlatReference, Reference, Value};
 use ristretto_macros::async_method;
 use ristretto_macros::intrinsic_method;
 use ristretto_types::Error::InternalError;
@@ -12,7 +12,7 @@ use ristretto_types::JavaError::{
     WrongMethodTypeException,
 };
 use ristretto_types::method_resolution::receiver_class;
-use ristretto_types::{Assignable, JavaObject, Parameters, Result, Thread, VM};
+use ristretto_types::{Assignable, CallSiteSignature, JavaObject, Parameters, Result, Thread, VM};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -363,6 +363,317 @@ impl AccessMode {
         array_element_if_non_null(&values, self as usize)?
             .ok_or_else(|| InternalError(format!("VarHandle access mode {self:?} out of bounds")))
     }
+
+    const fn method_name(self) -> &'static str {
+        match self {
+            Self::Get => "get",
+            Self::Set => "set",
+            Self::GetVolatile => "getVolatile",
+            Self::SetVolatile => "setVolatile",
+            Self::GetAcquire => "getAcquire",
+            Self::SetRelease => "setRelease",
+            Self::GetOpaque => "getOpaque",
+            Self::SetOpaque => "setOpaque",
+            Self::CompareAndSet => "compareAndSet",
+            Self::CompareAndExchange => "compareAndExchange",
+            Self::CompareAndExchangeAcquire => "compareAndExchangeAcquire",
+            Self::CompareAndExchangeRelease => "compareAndExchangeRelease",
+            Self::WeakCompareAndSetPlain => "weakCompareAndSetPlain",
+            Self::WeakCompareAndSet => "weakCompareAndSet",
+            Self::WeakCompareAndSetAcquire => "weakCompareAndSetAcquire",
+            Self::WeakCompareAndSetRelease => "weakCompareAndSetRelease",
+            Self::GetAndSet => "getAndSet",
+            Self::GetAndSetAcquire => "getAndSetAcquire",
+            Self::GetAndSetRelease => "getAndSetRelease",
+            Self::GetAndAdd => "getAndAdd",
+            Self::GetAndAddAcquire => "getAndAddAcquire",
+            Self::GetAndAddRelease => "getAndAddRelease",
+            Self::GetAndBitwiseOr => "getAndBitwiseOr",
+            Self::GetAndBitwiseOrRelease => "getAndBitwiseOrRelease",
+            Self::GetAndBitwiseOrAcquire => "getAndBitwiseOrAcquire",
+            Self::GetAndBitwiseAnd => "getAndBitwiseAnd",
+            Self::GetAndBitwiseAndRelease => "getAndBitwiseAndRelease",
+            Self::GetAndBitwiseAndAcquire => "getAndBitwiseAndAcquire",
+            Self::GetAndBitwiseXor => "getAndBitwiseXor",
+            Self::GetAndBitwiseXorRelease => "getAndBitwiseXorRelease",
+            Self::GetAndBitwiseXorAcquire => "getAndBitwiseXorAcquire",
+        }
+    }
+}
+
+enum ExpectedType {
+    Named(&'static str),
+    Class(Arc<Class>),
+}
+
+impl ExpectedType {
+    fn matches_return(&self, site: &Arc<Class>) -> bool {
+        match self {
+            Self::Named(name) => site.name() == *name,
+            Self::Class(cls) => Arc::ptr_eq(site, cls),
+        }
+    }
+
+    fn matches_param(&self, site: &Arc<Class>, exact: bool, arg: &Value) -> bool {
+        match self {
+            Self::Named(name) => site.name() == *name,
+            Self::Class(cls) => {
+                Arc::ptr_eq(site, cls)
+                    || (!exact
+                        && !cls.is_primitive()
+                        && !site.is_primitive()
+                        && (arg.is_null()
+                            || ristretto_types::is_assignable_from_sync(cls, site)
+                                .unwrap_or(false)))
+            }
+        }
+    }
+
+    fn is_subword(&self) -> bool {
+        matches!(self, Self::Named("boolean" | "byte" | "short" | "char"))
+    }
+}
+
+fn primitive_var_handle_value_type(class_name: &str) -> Option<(&'static str, &'static str)> {
+    if class_name.starts_with("java/lang/invoke/VarHandleBooleans$") {
+        Some(("boolean", "[Z"))
+    } else if class_name.starts_with("java/lang/invoke/VarHandleBytes$") {
+        Some(("byte", "[B"))
+    } else if class_name.starts_with("java/lang/invoke/VarHandleShorts$") {
+        Some(("short", "[S"))
+    } else if class_name.starts_with("java/lang/invoke/VarHandleChars$") {
+        Some(("char", "[C"))
+    } else if class_name.starts_with("java/lang/invoke/VarHandleInts$") {
+        Some(("int", "[I"))
+    } else if class_name.starts_with("java/lang/invoke/VarHandleLongs$") {
+        Some(("long", "[J"))
+    } else if class_name.starts_with("java/lang/invoke/VarHandleFloats$") {
+        Some(("float", "[F"))
+    } else if class_name.starts_with("java/lang/invoke/VarHandleDoubles$") {
+        Some(("double", "[D"))
+    } else {
+        None
+    }
+}
+
+fn byte_array_view_value_name(kind: ByteArrayViewKind) -> &'static str {
+    match kind {
+        ByteArrayViewKind::Short => "short",
+        ByteArrayViewKind::Char => "char",
+        ByteArrayViewKind::Int => "int",
+        ByteArrayViewKind::Long => "long",
+        ByteArrayViewKind::Float => "float",
+        ByteArrayViewKind::Double => "double",
+    }
+}
+
+/// Checks whether a direct `VarHandle` call matches its expected signature exactly (or passes a
+/// `null` literal `java.lang.Void` for a non-exact reference parameter) and supports `mode`
+/// without materializing `java.lang.invoke.MethodType` or calling `VarForm.getMemberName`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles FieldInstance, FieldStatic, Array, and ByteArrayView signature and mode validation"
+)]
+async fn direct_fast_signature_and_mode_ok<T: Thread + 'static>(
+    thread: &T,
+    handle: &Value,
+    storage: &VarHandleStorage,
+    mode: AccessMode,
+    sig: &CallSiteSignature,
+    exact: bool,
+    operands: &[Value],
+) -> Result<bool> {
+    let class_name = {
+        let obj = handle.as_object_ref()?;
+        obj.class().name().to_owned()
+    };
+
+    let mut coords: [Option<ExpectedType>; 2] = [None, None];
+    let mut coord_count = 0usize;
+    let value_type = match storage {
+        VarHandleStorage::FieldInstance { .. } => {
+            let receiver_val = handle.as_object_ref()?.value("receiverType")?;
+            if receiver_val.is_null() {
+                return Ok(false);
+            }
+            coords[0] = Some(ExpectedType::Class(
+                get_class_no_init(thread, &receiver_val).await?,
+            ));
+            coord_count = 1;
+            if class_name.starts_with("java/lang/invoke/VarHandleReferences$") {
+                let field_val = handle.as_object_ref()?.value("fieldType")?;
+                if field_val.is_null() {
+                    return Ok(false);
+                }
+                ExpectedType::Class(get_class_no_init(thread, &field_val).await?)
+            } else if let Some((prim, _)) = primitive_var_handle_value_type(&class_name) {
+                ExpectedType::Named(prim)
+            } else {
+                return Ok(false);
+            }
+        }
+        VarHandleStorage::FieldStatic { .. } => {
+            if class_name.starts_with("java/lang/invoke/VarHandleReferences$") {
+                let field_val = handle.as_object_ref()?.value("fieldType")?;
+                if field_val.is_null() {
+                    return Ok(false);
+                }
+                ExpectedType::Class(get_class_no_init(thread, &field_val).await?)
+            } else if let Some((prim, _)) = primitive_var_handle_value_type(&class_name) {
+                ExpectedType::Named(prim)
+            } else {
+                return Ok(false);
+            }
+        }
+        VarHandleStorage::Array => {
+            if class_name.starts_with("java/lang/invoke/VarHandleReferences$") {
+                let arr_val = handle.as_object_ref()?.value("arrayType")?;
+                let comp_val = handle.as_object_ref()?.value("componentType")?;
+                if arr_val.is_null() || comp_val.is_null() {
+                    return Ok(false);
+                }
+                coords[0] = Some(ExpectedType::Class(
+                    get_class_no_init(thread, &arr_val).await?,
+                ));
+                coords[1] = Some(ExpectedType::Named("int"));
+                coord_count = 2;
+                ExpectedType::Class(get_class_no_init(thread, &comp_val).await?)
+            } else if let Some((prim, arr_name)) = primitive_var_handle_value_type(&class_name) {
+                coords[0] = Some(ExpectedType::Named(arr_name));
+                coords[1] = Some(ExpectedType::Named("int"));
+                coord_count = 2;
+                ExpectedType::Named(prim)
+            } else {
+                return Ok(false);
+            }
+        }
+        VarHandleStorage::ByteArrayView { kind, .. } => {
+            coords[0] = Some(ExpectedType::Named("[B"));
+            coords[1] = Some(ExpectedType::Named("int"));
+            coord_count = 2;
+            ExpectedType::Named(byte_array_view_value_name(*kind))
+        }
+    };
+
+    // Delegate subword CAS / atomic updates to the JDK member path for exact semantics.
+    if mode as i32 >= AccessMode::CompareAndSet as i32 && value_type.is_subword() {
+        return Ok(false);
+    }
+
+    let (expected_value_args, ret_ok) = if mode.load_ordering().is_some() {
+        (0usize, value_type.matches_return(&sig.return_type))
+    } else if mode.store_ordering().is_some() {
+        (1usize, sig.return_type.name() == "void")
+    } else if mode.is_cas() {
+        let ret = if mode.returns_witness() {
+            value_type.matches_return(&sig.return_type)
+        } else {
+            sig.return_type.name() == "boolean"
+        };
+        (2usize, ret)
+    } else {
+        (1usize, value_type.matches_return(&sig.return_type))
+    };
+
+    let expected_total = coord_count + expected_value_args;
+    if !ret_ok || sig.parameter_types.len() != expected_total || operands.len() != expected_total {
+        return Ok(false);
+    }
+
+    for (idx, coord_opt) in coords.iter().take(coord_count).enumerate() {
+        let (Some(coord), Some(site_p), Some(arg_v)) = (
+            coord_opt.as_ref(),
+            sig.parameter_types.get(idx),
+            operands.get(idx),
+        ) else {
+            return Ok(false);
+        };
+        if !coord.matches_param(site_p, exact, arg_v) {
+            return Ok(false);
+        }
+    }
+    for offset in 0..expected_value_args {
+        let idx = coord_count + offset;
+        let (Some(site_p), Some(arg_v)) = (sig.parameter_types.get(idx), operands.get(idx)) else {
+            return Ok(false);
+        };
+        if !value_type.matches_param(site_p, exact, arg_v) {
+            return Ok(false);
+        }
+    }
+
+    // Verify mode support directly on `vform.implClass` (JDK 17+) without invoking
+    // `VarForm.getMemberName` or `MethodHandles$Lookup.resolveOrNull`. On JDK 11 (no
+    // `implClass` field) or unsupported modes, fall back to the slow path for exact JDK
+    // `UnsupportedOperationException` diagnostics.
+    if !mode.read_only() {
+        let form = handle.as_object_ref()?.value("vform")?;
+        let Ok(impl_class_val) = form.as_object_ref().and_then(|o| o.value("implClass")) else {
+            return Ok(false);
+        };
+        if impl_class_val.is_null() {
+            return Ok(false);
+        }
+        let impl_cls = get_class_no_init(thread, &impl_class_val).await?;
+        let method_name = mode.method_name();
+        let mut cur = Some(impl_cls);
+        let mut supported = false;
+        while let Some(cls) = cur {
+            if cls
+                .methods()
+                .iter()
+                .any(|m| m.is_static() && m.name() == method_name)
+            {
+                supported = true;
+                break;
+            }
+            cur = cls.parent()?;
+        }
+        if !supported {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+/// Materializes a `java.lang.invoke.MethodType` from a pre-resolved [`CallSiteSignature`] on
+/// the slow adapting / mismatch path.
+async fn materialize_method_type<T: Thread + 'static>(
+    thread: &T,
+    sig: &CallSiteSignature,
+) -> Result<Value> {
+    let return_mirror = sig.return_type.to_object(thread).await?;
+    let method_type_class = thread.class("java/lang/invoke/MethodType").await?;
+    let Some((first_param, rest_params)) = sig.parameter_types.split_first() else {
+        let method = method_type_class.try_get_method(
+            "methodType",
+            "(Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+        )?;
+        return thread
+            .try_execute(&method_type_class, &method, &[return_mirror])
+            .await;
+    };
+    let first_mirror = first_param.to_object(thread).await?;
+    let mut rest_mirrors = Vec::with_capacity(rest_params.len());
+    for param in rest_params {
+        rest_mirrors.push(param.to_object(thread).await?);
+    }
+    let class_array = thread.class("[Ljava/lang/Class;").await?;
+    let reference = Reference::try_from((class_array, rest_mirrors))?;
+    let rest_array =
+        Value::try_new_object_async(thread.vm()?.garbage_collector(), reference).await?;
+    let method = method_type_class.try_get_method(
+        "methodType",
+        "(Ljava/lang/Class;Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
+    )?;
+    thread
+        .try_execute(
+            &method_type_class,
+            &method,
+            &[return_mirror, first_mirror, rest_array],
+        )
+        .await
 }
 
 fn wrapper(primitive: &str) -> Option<(&'static str, char)> {
@@ -446,7 +757,7 @@ async fn adapt_value<T: Thread + 'static>(
     }
     if !value.is_null() {
         let source = receiver_class(thread, &value).await?;
-        let target = crate::java::lang::class::get_class_no_init(thread, target).await?;
+        let target = get_class_no_init(thread, target).await?;
         if !target.is_assignable_from(thread, &source).await? {
             return Err(ClassCastException {
                 source_class_name: source.name().replace('/', "."),
@@ -592,17 +903,75 @@ async fn resolve_access_mode_type<T: Thread + 'static>(
     Ok((resolved, Some(value)))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles direct zero-MethodType fast path plus full signature-polymorphic adaptation and dispatch"
+)]
 #[async_method]
 async fn invoke_var_handle_access_mode<T: Thread + 'static>(
     thread: &Arc<T>,
     mut parameters: Parameters,
     mode: AccessMode,
 ) -> Result<Option<Value>> {
-    let call_site = parameters.call_site_type.take();
+    let mut call_site = parameters.call_site_type.take();
+    let call_site_sig = parameters.call_site_signature.take();
     let mut args = parameters.into_vec();
     let original = bounds::index(&args, 0, "VarHandle receiver")?.clone();
     let handle = lazy_initializing_target(&original)?.unwrap_or_else(|| original.clone());
     let storage = classify_var_handle(&handle, mode);
+
+    // Zero-MethodType fast path for direct field/array/byte-array-view VarHandles whose call-site
+    // signature matches directly (avoiding `MethodType`, `VarHandle.accessModeType`, and
+    // `VarForm.getMemberName` overhead during cold startup).
+    if call_site.is_none()
+        && let Some(sig) = &call_site_sig
+        && let Some(direct_storage) = &storage
+    {
+        let exact = original
+            .as_object_ref()?
+            .value("exact")
+            .is_ok_and(|v| v.as_bool().unwrap_or(false));
+        let operands = bounds::range_from(&args, 1.., "VarHandle operands")?;
+        if direct_fast_signature_and_mode_ok(
+            &**thread,
+            &handle,
+            direct_storage,
+            mode,
+            sig,
+            exact,
+            operands,
+        )
+        .await?
+        {
+            return match direct_storage {
+                VarHandleStorage::FieldInstance { field_offset } => {
+                    dispatch_field_instance(mode, *field_offset, operands)
+                }
+                VarHandleStorage::FieldStatic { field_offset } => {
+                    dispatch_field_static(
+                        &**thread,
+                        mode,
+                        &handle,
+                        *field_offset,
+                        operands,
+                        !values_equal(&original, &handle),
+                    )
+                    .await
+                }
+                VarHandleStorage::Array => dispatch_array(&**thread, mode, operands).await,
+                VarHandleStorage::ByteArrayView { kind, big_endian } => {
+                    dispatch_byte_array_view(thread, mode, *kind, *big_endian, operands).await
+                }
+            };
+        }
+    }
+
+    if call_site.is_none()
+        && let Some(sig) = &call_site_sig
+    {
+        call_site = Some(materialize_method_type(&**thread, sig).await?);
+    }
+
     let mut return_types = None;
 
     let (target_type, mode_value) = resolve_access_mode_type(&**thread, &original, mode).await?;
@@ -716,7 +1085,7 @@ async fn dispatch_field_static<T: Thread + 'static>(
     let class = if initialize {
         crate::java::lang::class::get_class(thread, &base).await?
     } else {
-        crate::java::lang::class::get_class_no_init(thread, &base).await?
+        get_class_no_init(thread, &base).await?
     };
     let (field, storage) = class.static_field_value(field_offset)?;
     let is_volatile = field.access_flags().contains(FieldAccessFlags::VOLATILE);

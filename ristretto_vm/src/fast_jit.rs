@@ -350,7 +350,7 @@ async fn refresh_vector_type_ids(vm: &VM, gc: &GarbageCollector) {
     }
     let tids = vm.vector_type_ids();
     // Fast skip when `VectorSupport` has not been loaded yet (most non-vector programs).
-    let loader = vm.class_loader().read().await.clone();
+    let loader = vm.root_class_loader();
     let Some(vs_class) = loader
         .find_loaded(JavaStr::cow_from_str("jdk/internal/vm/vector/VectorSupport").as_ref())
         .await

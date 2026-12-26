@@ -68,8 +68,20 @@ pub async fn get_caller_class<T: Thread + 'static>(
     for frame in frames.iter().rev().skip(1) {
         let class = frame.class();
         let class_name = class.name();
-        // Skip only reflection implementation frames
-        if class_name.starts_with("jdk/internal/reflect/") || class_name.starts_with("sun/reflect/")
+        let method_name = frame.method().name();
+        // Skip only reflection invocation trampoline frames (not static initializers or helpers
+        // such as `DirectMethodHandleAccessor$NativeAccessor$ReflectiveInvoker.<clinit>`).
+        if (class_name.starts_with("jdk/internal/reflect/")
+            || class_name.starts_with("sun/reflect/"))
+            && matches!(
+                method_name,
+                "invoke"
+                    | "invoke0"
+                    | "invokeImpl"
+                    | "newInstance"
+                    | "newInstance0"
+                    | "newInstanceImpl"
+            )
         {
             continue;
         }

@@ -102,9 +102,37 @@ impl LinkageFailure {
     }
 }
 
-type SiteEntry = OnceLock<Result<ClassHeapValue, LinkageFailure>>;
+/// Resolved payload stored inside a [`CallSiteCache`] entry.
+#[derive(Debug)]
+enum LinkedCallSite {
+    /// Standard Java `java.lang.invoke.CallSite` object.
+    JavaCallSite(ClassHeapValue),
+    /// Non-capturing `LambdaMetafactory.metafactory` singleton lambda instance.
+    LambdaConstant(ClassHeapValue),
+    /// Capturing `LambdaMetafactory.metafactory` hidden lambda class + `<init>(caps...)V`.
+    LambdaConstruct {
+        lambda_class: Arc<Class>,
+        constructor: Arc<Method>,
+    },
+}
 
-#[derive(Debug, Default)]
+/// Resolved result returned to `invokedynamic` callers (interpreter and Fast-JIT).
+#[derive(Clone, Debug)]
+pub(crate) enum ResolvedCallSite {
+    /// Standard Java `java.lang.invoke.CallSite` object.
+    JavaCallSite(Value),
+    /// Non-capturing lambda singleton ready to push / cache as a constant.
+    LambdaConstant(Value),
+    /// Capturing lambda hidden class + `<init>(caps...)V` ready to instantiate directly.
+    LambdaConstruct {
+        lambda_class: Arc<Class>,
+        constructor: Arc<Method>,
+    },
+}
+
+type SiteEntry = OnceLock<Result<LinkedCallSite, LinkageFailure>>;
+
+#[derive(Debug)]
 pub struct CallSiteCache {
     states: DashMap<CallSiteKey, Arc<SiteEntry>>,
     /// Per-class cached `MethodHandles.Lookup` (`IMPL_LOOKUP.in(cls)`) keyed by `Arc::as_ptr(cls)`.
@@ -116,13 +144,27 @@ pub struct CallSiteCache {
     unloadable_count: AtomicUsize,
 }
 
+impl Default for CallSiteCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CallSiteCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            states: DashMap::with_shard_amount(16),
+            lookups: DashMap::with_shard_amount(16),
+            bootstrap_method_types: DashMap::with_shard_amount(16),
+            unloadable_count: AtomicUsize::new(0),
+        }
     }
 
-    /// Publish a single outcome. Bootstrap code can re-enter the same instruction or
-    /// synchronize with a concurrent bootstrap, so execute it outside the cache lock.
+    /// Publish a single `CallSite` object outcome.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by CallSiteCache unit tests")
+    )]
     pub async fn resolve_with_cache<F, Fut>(
         &self,
         thread: &Thread,
@@ -132,6 +174,33 @@ impl CallSiteCache {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Value>>,
+    {
+        match self
+            .resolve_site_with_cache(thread, key, || async {
+                Ok(ResolvedCallSite::JavaCallSite(resolver().await?))
+            })
+            .await?
+        {
+            ResolvedCallSite::JavaCallSite(site) | ResolvedCallSite::LambdaConstant(site) => {
+                Ok(site)
+            }
+            ResolvedCallSite::LambdaConstruct { .. } => Err(Error::InternalError(
+                "Unexpected lambda constructor entry".into(),
+            )),
+        }
+    }
+
+    /// Publish a single outcome. Bootstrap code can re-enter the same instruction or
+    /// synchronize with a concurrent bootstrap, so execute it outside the cache lock.
+    pub(crate) async fn resolve_site_with_cache<F, Fut>(
+        &self,
+        thread: &Thread,
+        key: CallSiteKey,
+        resolver: F,
+    ) -> Result<ResolvedCallSite>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<ResolvedCallSite>>,
     {
         let unrooted = key.class.is_unloadable();
         let entry = match self.states.entry(key) {
@@ -145,8 +214,24 @@ impl CallSiteCache {
         };
         if entry.get().is_none() {
             match resolver().await {
-                Ok(site) => {
-                    let stored = ClassHeapValue::from_value(unrooted, site);
+                Ok(outcome) => {
+                    let stored = match outcome {
+                        ResolvedCallSite::JavaCallSite(site) => {
+                            LinkedCallSite::JavaCallSite(ClassHeapValue::from_value(unrooted, site))
+                        }
+                        ResolvedCallSite::LambdaConstant(singleton) => {
+                            LinkedCallSite::LambdaConstant(ClassHeapValue::from_value(
+                                unrooted, singleton,
+                            ))
+                        }
+                        ResolvedCallSite::LambdaConstruct {
+                            lambda_class,
+                            constructor,
+                        } => LinkedCallSite::LambdaConstruct {
+                            lambda_class,
+                            constructor,
+                        },
+                    };
                     let _ = entry.set(Ok(stored));
                 }
                 Err(error) => {
@@ -178,22 +263,40 @@ impl CallSiteCache {
         Self::published(&entry, thread).await
     }
 
-    async fn published(entry: &SiteEntry, thread: &Thread) -> Result<Value> {
+    async fn published(entry: &SiteEntry, thread: &Thread) -> Result<ResolvedCallSite> {
         match entry
             .get()
             .ok_or_else(|| Error::InternalError("Missing invokedynamic linkage result".into()))?
         {
-            Ok(site) => site
+            Ok(LinkedCallSite::JavaCallSite(site)) => site
                 .to_value()
+                .map(ResolvedCallSite::JavaCallSite)
                 .ok_or_else(|| Error::InternalError("Collected invokedynamic call site".into())),
-            Err(error) => error.replay(thread).await,
+            Ok(LinkedCallSite::LambdaConstant(singleton)) => singleton
+                .to_value()
+                .map(ResolvedCallSite::LambdaConstant)
+                .ok_or_else(|| Error::InternalError("Collected lambda singleton".into())),
+            Ok(LinkedCallSite::LambdaConstruct {
+                lambda_class,
+                constructor,
+            }) => Ok(ResolvedCallSite::LambdaConstruct {
+                lambda_class: lambda_class.clone(),
+                constructor: constructor.clone(),
+            }),
+            Err(error) => error
+                .replay(thread)
+                .await
+                .map(ResolvedCallSite::JavaCallSite),
         }
     }
 
     fn visit_entry(entry: &SiteEntry, visit: &mut dyn FnMut(*mut ObjectHeader)) {
         if let Some(outcome) = entry.get() {
             let hdr = match outcome {
-                Ok(site) => site.raw_header(),
+                Ok(LinkedCallSite::JavaCallSite(site) | LinkedCallSite::LambdaConstant(site)) => {
+                    site.raw_header()
+                }
+                Ok(LinkedCallSite::LambdaConstruct { .. }) => std::ptr::null_mut(),
                 Err(failure) => failure.message.raw_header(),
             };
             if !hdr.is_null() {

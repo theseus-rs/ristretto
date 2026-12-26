@@ -1,5 +1,5 @@
 use crate::java::lang::class;
-use crate::jdk::internal::reflect::nativeconstructoraccessorimpl::unbox_primitive;
+use crate::jdk::internal::reflect::nativeconstructoraccessorimpl::validate_and_encode_arguments;
 use ristretto_classfile::MethodAccessFlags;
 use ristretto_classfile::VersionSpecification::Between;
 use ristretto_classfile::{JAVA_11, JAVA_21, JAVA_24};
@@ -39,20 +39,36 @@ pub async fn invoke_0<T: Thread + 'static>(
             method.value("modifiers")?.as_i32()?,
         )
     };
-    let class = class::get_class(&thread, &class_object).await?;
     let access_flags = MethodAccessFlags::from_bits_truncate(u16::try_from(modifiers)?);
+    let is_static = access_flags.contains(MethodAccessFlags::STATIC);
 
-    let mut method_parameters = String::new();
-    for (index, parameter_type) in parameter_types.iter().enumerate() {
-        let parameter_type_class = class::get_class(&thread, parameter_type).await?;
-        let descriptor = Class::convert_to_descriptor(parameter_type_class.name());
-        method_parameters.push_str(&descriptor);
-        if parameter_type_class.is_primitive() && index < arguments.len() {
-            unbox_primitive(&mut arguments, index)?;
+    // Per JDK conformance (HotSpot `Reflection::invoke`), non-static receiver nullness and
+    // declaring-class assignability must be validated BEFORE argument validation and `<clinit>`.
+    let receiver_class = if is_static {
+        None
+    } else {
+        if object.is_null() {
+            return Err(JavaError::NullPointerException(None).into());
         }
-    }
+        let declaring_class = class::get_class_no_init(&thread, &class_object).await?;
+        let receiver_class = method_resolution::receiver_class(thread.as_ref(), &object).await?;
+        if !declaring_class
+            .is_assignable_from(thread.as_ref(), &receiver_class)
+            .await?
+        {
+            return Err(JavaError::IllegalArgumentException(
+                "object is not an instance of declaring class".to_string(),
+            )
+            .into());
+        }
+        Some(receiver_class)
+    };
 
-    let return_type_class = class::get_class(&thread, &return_type).await?;
+    let method_parameters =
+        validate_and_encode_arguments(&thread, &parameter_types, &mut arguments).await?;
+
+    let class = class::get_class(&thread, &class_object).await?;
+    let return_type_class = class::get_class_no_init(&thread, &return_type).await?;
     let is_void = return_type_class.name() == "void";
     let return_type_descriptor = Class::convert_to_descriptor(return_type_class.name());
     let descriptor = ["(", &method_parameters, ")", &return_type_descriptor].concat();
@@ -62,23 +78,7 @@ pub async fn invoke_0<T: Thread + 'static>(
         declaring_class: class,
         method,
     };
-    let target = if access_flags.contains(MethodAccessFlags::STATIC) {
-        resolved
-    } else {
-        if object.is_null() {
-            return Err(JavaError::NullPointerException(None).into());
-        }
-        let receiver_class = method_resolution::receiver_class(thread.as_ref(), &object).await?;
-        if !resolved
-            .declaring_class
-            .is_assignable_from(thread.as_ref(), &receiver_class)
-            .await?
-        {
-            return Err(JavaError::IllegalArgumentException(
-                "object is not an instance of declaring class".to_string(),
-            )
-            .into());
-        }
+    let target = if let Some(receiver_class) = receiver_class {
         let owner = resolved.declaring_class.name();
         if (owner == "java/lang/invoke/VarHandle"
             || matches!(name.as_str(), "invoke" | "invokeExact"))
@@ -95,6 +95,8 @@ pub async fn invoke_0<T: Thread + 'static>(
         }
         arguments.insert(0, object);
         receiver_class.select_concrete_method(&resolved)?
+    } else {
+        resolved
     };
     let result = execute_and_wrap(thread.as_ref(), &target, &arguments).await?;
 
@@ -246,7 +248,8 @@ pub(crate) mod tests {
         let class_array = thread.class("[Ljava/lang/Class;").await?;
         let string_class = thread.class("java/lang/String").await?;
         let string_class_object = string_class.to_object(&thread).await?;
-        let reference = Reference::try_from((class_array, vec![string_class_object]))?;
+        let reference =
+            Reference::try_from((class_array.clone(), vec![string_class_object.clone()]))?;
         let arguments = Value::new_object(vm.garbage_collector(), reference);
 
         let method = vm
@@ -260,10 +263,10 @@ pub(crate) mod tests {
 
         let object_array = thread.class("[Ljava/lang/Object;").await?;
         let string_parameter = "42".to_object(&thread).await?;
-        let reference = Reference::try_from((object_array, vec![string_parameter]))?;
+        let reference = Reference::try_from((object_array.clone(), vec![string_parameter]))?;
         let parameters = Value::new_object(vm.garbage_collector(), reference);
         // Method.invoke ignores its receiver for static methods, even when non-null.
-        for receiver in [Value::Object(None), integer_class_object] {
+        for receiver in [Value::Object(None), integer_class_object.clone()] {
             let parameters = Parameters::new(vec![method.clone(), receiver, parameters.clone()]);
             let value = invoke(thread.clone(), parameters)
                 .await?
@@ -271,6 +274,63 @@ pub(crate) mod tests {
                 .as_i32()?;
             assert_eq!(42, value);
         }
+
+        // For instance methods, receiver nullness and declaring-class assignability MUST be
+        // checked BEFORE argument count/type validation (JDK conformance).
+        let int_class = thread.class("int").await?;
+        let int_class_object = int_class.to_object(&thread).await?;
+        let char_at_name = "charAt".to_object(&thread).await?;
+        let char_at_param_types = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((class_array, vec![int_class_object]))?,
+        );
+        let char_at_method = vm
+            .invoke(
+                "java.lang.Class",
+                "getDeclaredMethod(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+                &[string_class_object, char_at_name, char_at_param_types],
+            )
+            .await?
+            .expect("charAt method");
+        let empty_args = Value::new_object(
+            vm.garbage_collector(),
+            Reference::try_from((object_array, vec![]))?,
+        );
+
+        // Null receiver with wrong argument count must throw NullPointerException.
+        let npe_err = invoke(
+            thread.clone(),
+            Parameters::new(vec![
+                char_at_method.clone(),
+                Value::Object(None),
+                empty_args.clone(),
+            ]),
+        )
+        .await
+        .expect_err("null receiver must fail with NPE before arg validation");
+        assert!(
+            matches!(
+                npe_err,
+                Error::JavaError(JavaError::NullPointerException(_))
+            ),
+            "expected NullPointerException, got {npe_err:?}"
+        );
+
+        // Wrong receiver type with wrong argument count must report receiver mismatch, not arg count.
+        let iae_err = invoke(
+            thread.clone(),
+            Parameters::new(vec![char_at_method, integer_class_object, empty_args]),
+        )
+        .await
+        .expect_err("wrong receiver type must fail before arg validation");
+        assert!(
+            matches!(
+                &iae_err,
+                Error::JavaError(JavaError::IllegalArgumentException(msg))
+                    if msg.contains("not an instance of declaring class")
+            ),
+            "expected receiver assignability IllegalArgumentException, got {iae_err:?}"
+        );
         Ok(())
     }
 

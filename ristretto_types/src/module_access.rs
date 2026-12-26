@@ -129,6 +129,11 @@ pub trait ModuleAccess: Send + Sync {
         Arc::new(self.resolved_configuration().clone())
     }
 
+    /// Returns `true` if the static [`ResolvedConfiguration`] has already been materialized.
+    fn is_resolved_configuration_materialized(&self) -> bool {
+        true
+    }
+
     /// Get all packages from all defined modules.
     fn all_defined_packages(&self) -> Vec<String>;
 }

@@ -1,8 +1,7 @@
 //! Instrumentation class redefinition, retransformation, and JFR metadata.
 
-use super::Class;
+use super::{Class, MethodEntry, MethodSet};
 use crate::{Method, Result};
-use indexmap::IndexMap;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::{ClassAccessFlags, ClassFile, JavaStr, MethodAccessFlags};
 use std::cmp::Ordering as CmpOrdering;
@@ -16,7 +15,7 @@ use std::sync::atomic::Ordering;
 pub(super) struct RedefinedClassPayload {
     version: u64,
     class_file: Arc<ClassFile<'static>>,
-    pub(super) methods: IndexMap<String, Arc<Method>>,
+    pub(super) methods: MethodSet,
     source_file: Option<String>,
 }
 
@@ -383,11 +382,18 @@ impl Class {
             }
         });
         let class_file = Arc::new(new_class_file);
-        let mut methods = IndexMap::with_capacity(class_file.methods.len());
+        let is_scoped_memory_access_class = self.name_str == "jdk/internal/misc/ScopedMemoryAccess";
+        let mut methods = MethodSet::with_capacity_and_hasher(
+            class_file.methods.len(),
+            super::method_set_hasher(),
+        );
         for index in 0..class_file.methods.len() {
-            let method = Arc::new(Method::from_shared(&class_file, index)?);
-            let signature = [method.name(), method.descriptor()].concat();
-            methods.insert(signature, method);
+            let method = Arc::new(Method::from_shared(
+                &class_file,
+                index,
+                is_scoped_memory_access_class,
+            )?);
+            methods.replace(MethodEntry(method));
         }
         let mut payload_guard = self.redefined_payload.write();
         let next_version = self.redefinition_version.load(Ordering::Acquire) + 1;

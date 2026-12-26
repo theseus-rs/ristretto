@@ -29,6 +29,11 @@ struct ChaDependency {
 /// actually overridden by a newly linked concrete class.
 #[derive(Default)]
 pub(super) struct ChaRegistry {
+    /// Lazily flipped to `true` on the first CHA query so cold startup without JIT compilation
+    /// never pays hash-table or string-clone overhead when linking classes.
+    materialized: bool,
+    /// Classes linked before the first CHA query; drained into the hierarchy maps on first query.
+    pending: Vec<Arc<Class>>,
     /// Superclass `Arc::as_ptr` -> direct linked subclasses.
     subclasses: AHashMap<usize, Vec<Arc<Class>>>,
     /// Interface `Arc::as_ptr` -> direct linked implementing classes and sub-interfaces.
@@ -49,22 +54,31 @@ pub(super) struct ChaRegistry {
 }
 
 impl ChaRegistry {
-    /// Registers a newly linked (or manually registered) class in the hierarchy tables and returns
-    /// the exact set of compiled method keys (`cache_key(method)`) whose CHA assumptions were
-    /// invalidated by `class`.
-    pub(super) fn record_linked(&mut self, class: &Arc<Class>) -> Vec<usize> {
-        if class.is_primitive() {
-            return Vec::new();
+    /// Materializes deferred linked classes into the hierarchy maps on the first CHA query.
+    fn materialize(&mut self) {
+        if self.materialized {
+            return;
         }
-        let by_name = self
-            .classes_by_name
-            .entry(class.name().to_owned())
-            .or_default();
-        if !by_name.iter().any(|c| Arc::ptr_eq(c, class)) {
-            by_name.push(class.clone());
+        self.materialized = true;
+        let pending = std::mem::take(&mut self.pending);
+        for class in &pending {
+            self.index_linked_class(class);
+        }
+    }
+
+    /// Inserts a non-primitive class into `classes_by_name`, and non-array classes into
+    /// `subclasses` and `interface_impls`.
+    fn index_linked_class(&mut self, class: &Arc<Class>) {
+        if let Some(by_name) = self.classes_by_name.get_mut(class.name()) {
+            if !by_name.iter().any(|c| Arc::ptr_eq(c, class)) {
+                by_name.push(class.clone());
+            }
+        } else {
+            self.classes_by_name
+                .insert(class.name().to_owned(), vec![class.clone()]);
         }
         if class.is_array() {
-            return Vec::new();
+            return;
         }
 
         if let Ok(Some(parent)) = class.parent() {
@@ -76,7 +90,9 @@ impl ChaRegistry {
                 entry.push(class.clone());
             }
         }
-        if let Ok(ifaces) = class.interfaces() {
+        if class.has_interfaces_fast()
+            && let Ok(ifaces) = class.interfaces()
+        {
             for iface in ifaces {
                 let entry = self
                     .interface_impls
@@ -86,6 +102,23 @@ impl ChaRegistry {
                     entry.push(class.clone());
                 }
             }
+        }
+    }
+
+    /// Registers a newly linked (or manually registered) class in the hierarchy tables and returns
+    /// the exact set of compiled method keys (`cache_key(method)`) whose CHA assumptions were
+    /// invalidated by `class`.
+    pub(super) fn record_linked(&mut self, class: &Arc<Class>) -> Vec<usize> {
+        if class.is_primitive() {
+            return Vec::new();
+        }
+        if !self.materialized {
+            self.pending.push(Arc::clone(class));
+            return Vec::new();
+        }
+        self.index_linked_class(class);
+        if class.is_array() {
+            return Vec::new();
         }
 
         // Interfaces and abstract classes cannot be instantiated and cannot be supertypes of any
@@ -195,6 +228,11 @@ impl ChaRegistry {
         unloaded_class_ptrs: &AHashSet<usize>,
         dropped_methods: &AHashSet<usize>,
     ) {
+        if !self.materialized {
+            self.pending
+                .retain(|c| !unloaded_class_ptrs.contains(&(Arc::as_ptr(c) as usize)));
+            return;
+        }
         self.subclasses.retain(|ptr, subs| {
             if unloaded_class_ptrs.contains(ptr) {
                 return false;
@@ -253,10 +291,11 @@ impl ChaRegistry {
 
     /// Looks up a linked class by internal JVM name compatible with `caller_class`'s loader.
     pub(super) fn find_linked_class(
-        &self,
+        &mut self,
         name: &str,
         matches_loader: impl Fn(&Class) -> bool,
     ) -> Option<Arc<Class>> {
+        self.materialize();
         let list = self.classes_by_name.get(name)?;
         list.iter().find(|c| matches_loader(c)).cloned()
     }
@@ -314,6 +353,7 @@ impl ChaRegistry {
         {
             return None;
         }
+        self.materialize();
         let mut worklist = vec![base.clone()];
         let mut visited = AHashSet::default();
         let mut unique_target: Option<ResolvedMethod> = None;
@@ -377,6 +417,7 @@ impl ChaRegistry {
         {
             return None;
         }
+        self.materialize();
         let mut worklist = vec![iface.clone()];
         let mut visited = AHashSet::default();
         let mut unique_target: Option<ResolvedMethod> = None;
@@ -456,6 +497,7 @@ impl ChaRegistry {
         {
             return None;
         }
+        self.materialize();
         let mut worklist = vec![base.clone()];
         let mut visited = AHashSet::default();
         let mut groups: Vec<(ResolvedMethod, Vec<Arc<Class>>)> = Vec::new();
@@ -545,6 +587,7 @@ impl ChaRegistry {
         {
             return None;
         }
+        self.materialize();
         let mut worklist = vec![iface.clone()];
         let mut visited = AHashSet::default();
         let mut groups: Vec<(ResolvedMethod, Vec<Arc<Class>>)> = Vec::new();

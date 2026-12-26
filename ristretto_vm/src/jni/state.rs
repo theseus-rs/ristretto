@@ -309,7 +309,6 @@ impl Debug for ActiveStringBuffer {
 pub(crate) struct JavaVmBox {
     pub(crate) functions: *const JniInvokeInterface,
     pub(crate) vm: Weak<VM>,
-    pub(crate) runtime: Weak<JniRuntime>,
     /// Strong VM reference owned ONLY when created via `create_java_vm` / `JNI_CreateJavaVM`.
     pub(crate) owned_vm: Mutex<Option<Arc<VM>>>,
     /// Multi-thread Tokio runtime owned ONLY when created via `create_java_vm` without an ambient
@@ -453,6 +452,17 @@ struct EnvState {
     /// Active `JniEnvBox` pointer indexed by logical Java thread ID (preserves `JNIEnv*` identity
     /// when a `current_thread` Tokio upcall resumes on a helper OS thread).
     env_by_logical_thread: HashMap<u64, usize>,
+    /// Set once `DestroyJavaVM` has passed thread draining or `JniRuntime::shutdown` has begun,
+    /// rejecting any new foreign env attachments before `VM::drop` reclaims envs.
+    closing: bool,
+    shut_down: bool,
+}
+
+/// Mutex-protected registry of native JVMTI environments allocated via unified `JavaVM::GetEnv`
+/// synchronized with teardown closing and shutdown so post-teardown envs are never published.
+struct JvmtiEnvState {
+    envs: Vec<usize>,
+    closing: bool,
     shut_down: bool,
 }
 
@@ -480,11 +490,14 @@ pub(crate) struct JniRuntime {
     /// a live `JNIEnv*` via `(*JavaVM)->GetEnv`.
     primordial_thread: Mutex<Option<Weak<Thread>>>,
     /// Native JVMTI environment boxes allocated via unified `JavaVM::GetEnv` (freed on shutdown).
-    jvmti_envs: Mutex<Vec<usize>>,
+    jvmti_envs: Mutex<JvmtiEnvState>,
     /// True while primordial thread `1` is actively attached as a foreign `JNI_CreateJavaVM` thread.
     pub(crate) primordial_foreign_attached: AtomicBool,
     /// Single-shot guard ensuring `DestroyJavaVM` runs teardown at most once.
     pub(crate) destroying: AtomicBool,
+    /// Fast-path mirror of the teardown-closing gate set before `unregister_active_vm` and on
+    /// `shutdown()`.
+    closing: AtomicBool,
     shut_down: AtomicBool,
 }
 
@@ -512,47 +525,50 @@ impl JniRuntime {
     #[must_use]
     pub(crate) fn new(vm: Weak<VM>, java_major_version: u16, check_jni: bool) -> Arc<Self> {
         let tokio_handle = tokio::runtime::Handle::try_current().ok();
-        let runtime = Arc::new_cyclic(|weak_self| {
-            let java_vm_box = Box::into_raw(Box::new(JavaVmBox {
-                functions: &raw const JNI_INVOKE_INTERFACE,
-                vm: vm.clone(),
-                runtime: weak_self.clone(),
-                owned_vm: Mutex::new(None),
-                owned_tokio: Mutex::new(None),
-            }));
-            let native_interface = Box::into_raw(Box::new(if check_jni {
-                CHECKED_JNI_NATIVE_INTERFACE
-            } else {
-                JNI_NATIVE_INTERFACE
-            }));
-            Self {
-                vm,
-                java_vm_box: java_vm_box.expose_provenance(),
-                native_interface: native_interface.expose_provenance(),
-                java_major_version,
-                tokio_handle,
-                check_jni,
-                global_refs: GlobalRefTable::default(),
-                weak_global_refs: WeakGlobalRefTable::default(),
-                ids: IdRegistry::default(),
-                registered_natives: RwLock::new(HashMap::new()),
-                resolved_natives: RwLock::new(HashMap::new()),
-                native_cache_epoch: AtomicU64::new(0),
-                active_arrays: Mutex::new(HashMap::new()),
-                active_strings: Mutex::new(HashMap::new()),
-                env_state: Mutex::new(EnvState {
-                    env_stacks: HashMap::new(),
-                    env_by_logical_thread: HashMap::new(),
-                    shut_down: false,
-                }),
-                primordial_thread: Mutex::new(None),
-                jvmti_envs: Mutex::new(Vec::new()),
-                primordial_foreign_attached: AtomicBool::new(false),
-                destroying: AtomicBool::new(false),
-                shut_down: AtomicBool::new(false),
-            }
+        let java_vm_box = Box::into_raw(Box::new(JavaVmBox {
+            functions: &raw const JNI_INVOKE_INTERFACE,
+            vm: vm.clone(),
+            owned_vm: Mutex::new(None),
+            owned_tokio: Mutex::new(None),
+        }));
+        let native_interface = Box::into_raw(Box::new(if check_jni {
+            CHECKED_JNI_NATIVE_INTERFACE
+        } else {
+            JNI_NATIVE_INTERFACE
+        }));
+        let runtime = Arc::new(Self {
+            vm,
+            java_vm_box: java_vm_box.expose_provenance(),
+            native_interface: native_interface.expose_provenance(),
+            java_major_version,
+            tokio_handle,
+            check_jni,
+            global_refs: GlobalRefTable::default(),
+            weak_global_refs: WeakGlobalRefTable::default(),
+            ids: IdRegistry::default(),
+            registered_natives: RwLock::new(HashMap::new()),
+            resolved_natives: RwLock::new(HashMap::new()),
+            native_cache_epoch: AtomicU64::new(0),
+            active_arrays: Mutex::new(HashMap::new()),
+            active_strings: Mutex::new(HashMap::new()),
+            env_state: Mutex::new(EnvState {
+                env_stacks: HashMap::new(),
+                env_by_logical_thread: HashMap::new(),
+                closing: false,
+                shut_down: false,
+            }),
+            primordial_thread: Mutex::new(None),
+            jvmti_envs: Mutex::new(JvmtiEnvState {
+                envs: Vec::new(),
+                closing: false,
+                shut_down: false,
+            }),
+            primordial_foreign_attached: AtomicBool::new(false),
+            destroying: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            shut_down: AtomicBool::new(false),
         });
-        register_active_vm(runtime.java_vm_box);
+        register_active_vm(runtime.java_vm_box, Arc::downgrade(&runtime));
         runtime
     }
 
@@ -597,15 +613,42 @@ impl JniRuntime {
         self.shut_down.load(Ordering::Acquire)
     }
 
+    /// Returns `true` if teardown has entered the closing phase or [`Self::shutdown`] has begun.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_closing_or_shut_down(&self) -> bool {
+        self.closing.load(Ordering::Acquire) || self.shut_down.load(Ordering::Acquire)
+    }
+
+    /// Transitions the runtime into the teardown-closing phase so subsequent `AttachCurrentThread`
+    /// and JVMTI `GetEnv` calls atomically reject new environment publication under lock before
+    /// `unregister_active_vm` and `VM::drop` run.
+    pub(crate) fn begin_teardown_close(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.env_state.lock().closing = true;
+        self.jvmti_envs.lock().closing = true;
+    }
+
     /// Registers a native JVMTI environment pointer allocated through `JavaVM::GetEnv` so it is
     /// disposed on VM shutdown (or on failed `Agent_OnLoad` rollback).
-    pub(crate) fn record_jvmti_env(&self, env_addr: usize) {
-        self.jvmti_envs.lock().push(env_addr);
+    ///
+    /// Returns `false` (without registering) if teardown is closing or shut down; the caller must
+    /// immediately dispose `env_addr`.
+    #[must_use]
+    pub(crate) fn record_jvmti_env(&self, env_addr: usize) -> bool {
+        {
+            let mut state = self.jvmti_envs.lock();
+            if state.closing || state.shut_down {
+                return false;
+            }
+            state.envs.push(env_addr);
+        }
         AGENT_LOAD_JVMTI_ENVS.with(|stack| {
             if let Some(current) = stack.borrow_mut().last_mut() {
                 current.push(env_addr);
             }
         });
+        true
     }
 
     /// Begins a concurrency-safe rollback scope for `jvmtiEnv*` allocations made during an
@@ -617,15 +660,15 @@ impl JniRuntime {
     }
 
     /// Disposes and frees only the specific native JVMTI environments listed in `recorded`.
-    fn dispose_recorded_jvmti_envs(&self, recorded: &[usize]) {
+    pub(crate) fn dispose_recorded_jvmti_envs(&self, recorded: &[usize]) {
         if recorded.is_empty() {
             return;
         }
         let recorded_set: std::collections::HashSet<usize> = recorded.iter().copied().collect();
         let to_dispose: Vec<usize> = {
-            let mut envs = self.jvmti_envs.lock();
+            let mut state = self.jvmti_envs.lock();
             let mut removed = Vec::new();
-            envs.retain(|addr| {
+            state.envs.retain(|addr| {
                 if recorded_set.contains(addr) {
                     removed.push(*addr);
                     false
@@ -850,6 +893,24 @@ impl JniRuntime {
         Some(std::ptr::with_exposed_provenance_mut::<JniEnvBox>(addr))
     }
 
+    /// Returns the active `JniEnvBox` pointer for the current OS thread if teardown has not entered
+    /// closing/shutdown; returns `Err(())` once teardown is closing or shut down.
+    pub(crate) fn current_env_ptr_if_open(
+        &self,
+    ) -> std::result::Result<Option<*mut JniEnvBox>, ()> {
+        let tid = std::thread::current().id();
+        let state = self.env_state.lock();
+        if state.closing || state.shut_down {
+            return Err(());
+        }
+        let ptr = state
+            .env_stacks
+            .get(&tid)
+            .and_then(|stack| stack.last().copied())
+            .map(std::ptr::with_exposed_provenance_mut::<JniEnvBox>);
+        Ok(ptr)
+    }
+
     /// Safely clones the `Arc<Thread>` for the current OS thread's active `JniEnvBox` while
     /// holding `env_state.lock()` (avoiding unlocked dereference races).
     #[must_use]
@@ -895,30 +956,29 @@ impl JniRuntime {
 
     /// Allocates a fresh `JniEnvBox` bound to `thread` and pushes it on the current OS thread's
     /// env stack (used by `AttachCurrentThread` / `JNI_CreateJavaVM`).
+    ///
+    /// Returns `None` without publishing or leaking if teardown is closing or has shut down.
+    #[must_use]
     pub(crate) fn push_env(
         self: &Arc<Self>,
         thread: Arc<Thread>,
         is_attached_foreign: bool,
         is_daemon: bool,
-    ) -> *mut JniEnvBox {
+    ) -> Option<*mut JniEnvBox> {
         self.push_env_with_depth(thread, is_attached_foreign, is_daemon, 0)
-            .0
+            .map(|(ptr, _)| ptr)
     }
 
-    fn push_env_with_depth(
+    fn allocate_env_box(
         self: &Arc<Self>,
         thread: Arc<Thread>,
+        os_tid: ThreadId,
         is_attached_foreign: bool,
         is_daemon: bool,
         initial_depth: u32,
-    ) -> (*mut JniEnvBox, bool) {
-        if thread.id() == 1 {
-            self.set_primordial_thread(&thread);
-        }
-        let logical_tid = thread.id();
+    ) -> *mut JniEnvBox {
         let functions = self.native_interface_ptr();
-        let os_tid = std::thread::current().id();
-        let env_box = Box::into_raw(Box::new(JniEnvBox {
+        Box::into_raw(Box::new(JniEnvBox {
             functions,
             java_vm: self.java_vm_box_ptr(),
             vm: self.vm.clone(),
@@ -933,20 +993,80 @@ impl JniRuntime {
             is_attached_foreign,
             is_daemon,
             check_jni: self.check_jni,
-        }));
-        let addr = env_box.expose_provenance();
-        let mut state = self.env_state.lock();
+        }))
+    }
+
+    fn publish_env_box(
+        state: &mut EnvState,
+        os_tid: ThreadId,
+        logical_tid: u64,
+        addr: usize,
+    ) -> bool {
         state.env_stacks.entry(os_tid).or_default().push(addr);
         // Preserve any pre-existing logical-thread entry if another OS thread already holds one;
         // if an entry already existed, this newly allocated box is transient and must be freed
         // when its guard drops rather than kept persistently.
-        let is_transient = match state.env_by_logical_thread.entry(logical_tid) {
+        match state.env_by_logical_thread.entry(logical_tid) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(addr);
                 false
             }
             std::collections::hash_map::Entry::Occupied(_) => true,
+        }
+    }
+
+    fn push_env_with_depth(
+        self: &Arc<Self>,
+        thread: Arc<Thread>,
+        is_attached_foreign: bool,
+        is_daemon: bool,
+        initial_depth: u32,
+    ) -> Option<(*mut JniEnvBox, bool)> {
+        if initial_depth == 0 && self.is_closing_or_shut_down() {
+            return None;
+        }
+        let logical_tid = thread.id();
+        let primordial = (logical_tid == 1).then(|| Arc::clone(&thread));
+        let os_tid = std::thread::current().id();
+        let env_box = self.allocate_env_box(
+            thread,
+            os_tid,
+            is_attached_foreign,
+            is_daemon,
+            initial_depth,
+        );
+        let addr = env_box.expose_provenance();
+        let is_transient = {
+            let mut state = self.env_state.lock();
+            if initial_depth == 0 && (state.closing || state.shut_down) {
+                drop(state);
+                // SAFETY: `env_box` was allocated above and never published into `env_state`.
+                unsafe {
+                    drop(Box::from_raw(env_box));
+                }
+                return None;
+            }
+            Self::publish_env_box(&mut state, os_tid, logical_tid, addr)
         };
+        if let Some(primordial_thread) = primordial {
+            self.set_primordial_thread(&primordial_thread);
+        }
+        Some((env_box, is_transient))
+    }
+
+    fn push_native_call_env(self: &Arc<Self>, thread: Arc<Thread>) -> (*mut JniEnvBox, bool) {
+        let logical_tid = thread.id();
+        let primordial = (logical_tid == 1).then(|| Arc::clone(&thread));
+        let os_tid = std::thread::current().id();
+        let env_box = self.allocate_env_box(thread, os_tid, false, false, 1);
+        let addr = env_box.expose_provenance();
+        let is_transient = {
+            let mut state = self.env_state.lock();
+            Self::publish_env_box(&mut state, os_tid, logical_tid, addr)
+        };
+        if let Some(primordial_thread) = primordial {
+            self.set_primordial_thread(&primordial_thread);
+        }
         (env_box, is_transient)
     }
 
@@ -1120,7 +1240,7 @@ impl JniRuntime {
 
         // Publish with `native_call_depth == 1` BEFORE inserting into `env_stacks` so concurrent
         // `shutdown()` cannot observe `depth == 0` and free the box.
-        let (env_ptr, is_transient) = self.push_env_with_depth(thread, false, false, 1);
+        let (env_ptr, is_transient) = self.push_native_call_env(thread);
         NativeCallEnvGuard {
             runtime: Arc::clone(self),
             env_ptr,
@@ -1144,7 +1264,9 @@ impl JniRuntime {
             if state.shut_down {
                 return;
             }
+            state.closing = true;
             state.shut_down = true;
+            self.closing.store(true, Ordering::Release);
             self.shut_down.store(true, Ordering::Release);
 
             // Inspect every registered `JniEnvBox` (both active OS-thread stacks and idle persistent
@@ -1189,8 +1311,14 @@ impl JniRuntime {
 
         unregister_active_vm(self.java_vm_box);
 
-        // Dispose any JVMTI environments allocated via unified `JavaVM::GetEnv`.
-        let jvmti_envs: Vec<usize> = self.jvmti_envs.lock().drain(..).collect();
+        // Dispose any JVMTI environments allocated via unified `JavaVM::GetEnv` and mark JVMTI
+        // state shut down atomically under lock so no post-shutdown env can ever be published.
+        let jvmti_envs: Vec<usize> = {
+            let mut state = self.jvmti_envs.lock();
+            state.closing = true;
+            state.shut_down = true;
+            std::mem::take(&mut state.envs)
+        };
         for env_addr in jvmti_envs {
             crate::jvmti::native_abi::dispose_native_jvmti_env(env_addr);
         }
@@ -1318,7 +1446,11 @@ impl Drop for NativeCallEnvGuard {
                 }
                 let unlinked = !env.is_attached_foreign
                     && state.env_by_logical_thread.get(&env.thread.id()).copied() != Some(env_addr);
-                if state.shut_down || self.is_transient || unlinked {
+                if state.shut_down
+                    || (state.closing && !env.is_attached_foreign)
+                    || self.is_transient
+                    || unlinked
+                {
                     JniRuntime::unlink_env_addr(&mut state, env_addr);
                     true
                 } else {
@@ -1729,9 +1861,9 @@ mod tests {
                 Arc::downgrade(&vm),
                 Arc::clone(vm.jvmti_manager()),
             );
-            runtime.record_jvmti_env(env_ptr.expose_provenance());
+            assert!(runtime.record_jvmti_env(env_ptr.expose_provenance()));
             scope.rollback(&runtime);
-            assert!(runtime.jvmti_envs.lock().is_empty());
+            assert_eq!(runtime.jvmti_envs.lock().envs, Vec::<usize>::new());
         }
 
         // `OnLoadRegisterNativesScope`: empty rollback, commit, drop, insert + overwrite rollback,
@@ -1790,11 +1922,33 @@ mod tests {
         }
 
         // Foreign-attached env (`native_call_depth == 0`) is freed cleanly by `shutdown()`,
-        // and `VmJniLibraryHook::on_load` rejects loads after shutdown.
-        let _foreign_env = runtime.push_env(Arc::clone(&thread), true, false);
+        // post-shutdown env/JVMTI publications are rejected without leaking, and
+        // `VmJniLibraryHook::on_load` rejects loads after shutdown.
+        let _foreign_env = runtime
+            .push_env(Arc::clone(&thread), true, false)
+            .expect("push_env must succeed before shutdown");
         runtime.shutdown();
         assert!(runtime.env_state.lock().env_stacks.is_empty());
         assert!(runtime.env_state.lock().env_by_logical_thread.is_empty());
+        assert!(
+            runtime.push_env(Arc::clone(&thread), true, false).is_none(),
+            "push_env after shutdown must be rejected without publishing or leaking"
+        );
+        assert!(runtime.env_state.lock().env_stacks.is_empty());
+        assert!(runtime.env_state.lock().env_by_logical_thread.is_empty());
+        {
+            let post_jvmti = crate::jvmti::native_abi::create_native_jvmti_env(
+                Arc::downgrade(&vm),
+                Arc::clone(vm.jvmti_manager()),
+            );
+            let post_addr = post_jvmti.expose_provenance();
+            assert!(
+                !runtime.record_jvmti_env(post_addr),
+                "record_jvmti_env after shutdown must be rejected"
+            );
+            crate::jvmti::native_abi::dispose_native_jvmti_env(post_addr);
+            assert_eq!(runtime.jvmti_envs.lock().envs, Vec::<usize>::new());
+        }
 
         let hook = VmJniLibraryHook {
             runtime: Arc::downgrade(&runtime),
@@ -2008,6 +2162,67 @@ mod tests {
             scope.rollback(&runtime);
         }
         assert_eq!(runtime.find_cached_native(&str_cls, &intern), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn teardown_closing_gate_rejects_attach_and_jvmti_get_env() -> Result<()> {
+        let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+        let vm_ptr = runtime.java_vm_ptr();
+
+        // Enter teardown-closing phase while `Arc<VM>` is still alive (exact window between
+        // `DestroyJavaVM`'s closing gate and `VM::drop` -> `JniRuntime::shutdown()`).
+        runtime.begin_teardown_close();
+        assert!(runtime.is_closing_or_shut_down());
+        assert!(!runtime.is_shut_down());
+        assert!(runtime.current_env_ptr_if_open().is_err());
+
+        // Low-level `push_env` and `record_jvmti_env` must reject atomically under lock.
+        assert!(runtime.push_env(Arc::clone(&thread), true, false).is_none());
+        assert!(runtime.env_state.lock().env_stacks.is_empty());
+        assert!(runtime.env_state.lock().env_by_logical_thread.is_empty());
+
+        let jvmti_raw = crate::jvmti::native_abi::create_native_jvmti_env(
+            Arc::downgrade(&vm),
+            Arc::clone(vm.jvmti_manager()),
+        );
+        let jvmti_addr = jvmti_raw.expose_provenance();
+        assert!(!runtime.record_jvmti_env(jvmti_addr));
+        crate::jvmti::native_abi::dispose_native_jvmti_env(jvmti_addr);
+        assert_eq!(runtime.jvmti_envs.lock().envs, Vec::<usize>::new());
+
+        // Invocation API `AttachCurrentThread`, `AttachCurrentThreadAsDaemon`, and JVMTI `GetEnv`
+        // must all return `JNI_ERR` AND zero `*penv = null_mut()`.
+        // SAFETY: `vm_ptr` is alive for the duration of `runtime`.
+        unsafe {
+            let invoke = &*(*vm_ptr);
+            let mut out: *mut c_void = std::ptr::dangling_mut();
+            assert_eq!(
+                (invoke.attach_current_thread)(vm_ptr, &raw mut out, null_mut()),
+                crate::jni::types::JNI_ERR
+            );
+            assert!(out.is_null());
+
+            out = std::ptr::dangling_mut();
+            assert_eq!(
+                (invoke.attach_current_thread_as_daemon)(vm_ptr, &raw mut out, null_mut()),
+                crate::jni::types::JNI_ERR
+            );
+            assert!(out.is_null());
+
+            out = std::ptr::dangling_mut();
+            #[expect(clippy::cast_possible_wrap)]
+            let jvmti_ver = crate::jvmti::JVMTI_VERSION_1_2 as jint;
+            assert_eq!(
+                (invoke.get_env)(vm_ptr, &raw mut out, jvmti_ver),
+                crate::jni::types::JNI_ERR
+            );
+            assert!(out.is_null());
+        }
+        assert!(runtime.env_state.lock().env_stacks.is_empty());
+        assert_eq!(runtime.jvmti_envs.lock().envs, Vec::<usize>::new());
         Ok(())
     }
 }

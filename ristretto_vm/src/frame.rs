@@ -255,11 +255,20 @@ impl FrameState {
     }
 }
 
+/// Caller signature metadata attached to a signature-polymorphic invocation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PolymorphicSite {
+    /// Materialized `java.lang.invoke.MethodType` (used by `MethodHandle.invoke*`).
+    MethodType(Value),
+    /// Pre-resolved call-site classes (used by `VarHandle.*` to avoid loading `MethodType`).
+    Signature(Arc<ristretto_types::CallSiteSignature>),
+}
+
 /// Cached calls leave arguments on the caller's stack until the dispatch boundary.
 #[derive(Debug, PartialEq)]
 pub(crate) enum CallParameters {
     Owned(Vec<Value>),
-    Polymorphic(Vec<Value>, Value),
+    Polymorphic(Vec<Value>, PolymorphicSite),
     Stack(usize),
 }
 
@@ -291,9 +300,16 @@ impl CallParameters {
     ) -> Result<crate::Parameters> {
         match self {
             Self::Owned(values) => Ok(crate::Parameters::new(values)),
-            Self::Polymorphic(values, method_type) => {
+            Self::Polymorphic(values, site) => {
                 let mut parameters = crate::Parameters::new(values);
-                parameters.call_site_type = Some(method_type);
+                match site {
+                    PolymorphicSite::MethodType(method_type) => {
+                        parameters.call_site_type = Some(method_type);
+                    }
+                    PolymorphicSite::Signature(signature) => {
+                        parameters.call_site_signature = Some(signature);
+                    }
+                }
                 Ok(parameters)
             }
             Self::Stack(count) => {
@@ -451,6 +467,21 @@ impl Frame {
             .is_some_and(|refs| refs.is_invalidated())
         {
             self.method_refs.take();
+        }
+        if self
+            .field_refs
+            .get()
+            .is_some_and(|refs| refs.is_invalidated())
+        {
+            self.field_refs.take();
+        }
+        if self
+            .alloc_refs
+            .get()
+            .is_some_and(|refs| refs.is_invalidated())
+        {
+            self.alloc_refs.take();
+            self.allocation_class.take();
         }
         self.instruction_index.store(0, Ordering::Relaxed);
     }

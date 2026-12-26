@@ -91,10 +91,7 @@ runs passed, `0` failures).
 
 See [benchmarks/standard/PERFORMANCE.md](benchmarks/standard/PERFORMANCE.md) for the complete data
 tables across all 19 benchmarks, warmup curves, peak RSS, JIT execution telemetry, and WASI
-comparisons, and
-[benchmarks/standard/OPTIMIZATION_ROADMAP.md](benchmarks/standard/OPTIMIZATION_ROADMAP.md) for the
-pure-Rust Cranelift roadmap and multi-stage measured results toward **≥ 50% geomean of OpenJDK 25
-C2** (`≥ 35%` floor).
+comparisons.
 
 ## Getting Started
 

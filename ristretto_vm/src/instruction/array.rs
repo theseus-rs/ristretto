@@ -69,11 +69,12 @@ pub(crate) async fn anewarray(
     let vm = thread.vm()?;
     let gc = vm.garbage_collector();
     if let Ok(entries) = frame.alloc_refs()
+        && !entries.is_invalidated()
         && let Some(entry) = entries.get(index)
-        && entry.ref_array.get().is_none()
+        && entry.ref_array().is_none()
         && let Ok(type_id) = class.gc_type_id(gc)
     {
-        let _ = entry.ref_array.set((type_id, class.clone()));
+        entry.set_ref_array((type_id, class.clone()));
     }
     let reference = allocate_null_reference_array_in_async(gc, class, count).await?;
     let array = Value::try_new_object_async(gc, reference).await?;

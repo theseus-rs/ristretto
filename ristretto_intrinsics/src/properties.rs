@@ -11,6 +11,8 @@ use std::env;
 use std::env::consts::{ARCH, OS};
 use std::path::MAIN_SEPARATOR_STR;
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::OnceLock;
 
 /// Uses the JDK's properties serializer so diagnostic and attach clients see
 /// Java-side changes and the escaping expected by `Properties.load`.
@@ -47,7 +49,7 @@ pub async fn system<T: Thread + 'static>(thread: &Arc<T>) -> Result<AHashMap<&'s
         all(target_family = "wasm", not(target_os = "wasi")),
         expect(unused_mut)
     )]
-    let mut system_properties = system_properties(&vm)?;
+    let mut system_properties = system_properties(&*vm)?;
     #[cfg(any(not(target_family = "wasm"), target_os = "wasi"))]
     if vm.java_class_file_version() == &JAVA_8 {
         let mut loader = vm.class_loader().read().await.clone();
@@ -319,6 +321,140 @@ pub(crate) fn default_java_library_path<V: VM>(vm: &V) -> String {
     }
 }
 
+/// Returns the host OS version string without triggering Windows registry (`advapi32.dll`) or
+/// Win32 GUI (`user32.dll`) DLL loads on cold startup.
+#[cfg(target_os = "windows")]
+#[expect(unsafe_code)]
+pub(crate) fn host_os_version() -> &'static str {
+    static OS_VERSION: OnceLock<String> = OnceLock::new();
+    OS_VERSION
+        .get_or_init(|| {
+            #[repr(C)]
+            struct OsVersionInfoW {
+                dw_os_version_info_size: u32,
+                dw_major_version: u32,
+                dw_minor_version: u32,
+                dw_build_number: u32,
+                dw_platform_id: u32,
+                sz_csd_version: [u16; 128],
+            }
+            #[link(name = "ntdll")]
+            unsafe extern "system" {
+                fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+            }
+            let mut info = OsVersionInfoW {
+                dw_os_version_info_size: u32::try_from(size_of::<OsVersionInfoW>()).unwrap_or(276),
+                dw_major_version: 0,
+                dw_minor_version: 0,
+                dw_build_number: 0,
+                dw_platform_id: 0,
+                sz_csd_version: [0; 128],
+            };
+            // SAFETY: `info` is properly initialized with its exact byte size and valid for writes.
+            if unsafe { RtlGetVersion(&raw mut info) } == 0 {
+                format!(
+                    "{}.{}.{}",
+                    info.dw_major_version, info.dw_minor_version, info.dw_build_number
+                )
+            } else {
+                os_info::get().version().to_string()
+            }
+        })
+        .as_str()
+}
+
+/// Returns the cached host OS version string on non-Windows native targets.
+#[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+pub(crate) fn host_os_version() -> &'static str {
+    static OS_VERSION: OnceLock<String> = OnceLock::new();
+    OS_VERSION
+        .get_or_init(|| os_info::get().version().to_string())
+        .as_str()
+}
+
+/// Returns an empty OS version string on WASM targets.
+#[cfg(target_family = "wasm")]
+pub(crate) fn host_os_version() -> &'static str {
+    ""
+}
+
+/// Returns the host OS name in Java `os.name` format.
+pub(crate) fn host_os_name() -> &'static str {
+    match OS {
+        "linux" => "Linux",
+        "macos" => "Mac OS X",
+        "windows" => "Windows",
+        _ => OS,
+    }
+}
+
+/// Returns the host architecture in Java `os.arch` format.
+pub(crate) fn host_os_arch() -> &'static str {
+    java_os_arch(ARCH, OS)
+}
+
+/// Returns the host user home directory string (avoiding `shell32.dll` on Windows).
+pub(crate) fn host_user_home() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+    {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        "/tmp".to_owned()
+    }
+}
+
+/// Returns the host username string (avoiding `advapi32.dll` `GetUserNameW` on Windows).
+///
+/// Containers may run with a UID that has no `/etc/passwd` entry; matching `OpenJDK`, fall back
+/// to `"?"` rather than aborting JVM startup.
+pub(crate) fn host_user_name() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        match env::var("USERNAME") {
+            Ok(name) if !name.is_empty() => name,
+            _ => whoami::username().unwrap_or_else(|_| "?".to_owned()),
+        }
+    }
+    #[cfg(all(not(target_family = "wasm"), not(target_os = "windows")))]
+    {
+        whoami::username().unwrap_or_else(|_| "?".to_owned())
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        String::new()
+    }
+}
+
+/// Returns the host temporary directory string.
+pub(crate) fn host_temp_dir() -> String {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        env::temp_dir().to_string_lossy().into_owned()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_owned())
+    }
+}
+
 /// `OpenJDK` uses platform-specific spellings for the x86 architectures in `os.arch`.
 fn java_os_arch<'a>(arch: &'a str, os: &str) -> &'a str {
     match (arch, os) {
@@ -410,7 +546,7 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
         properties.insert("sun.java2d.xrender", Cow::Borrowed("false"));
         properties.insert("sun.java2d.d3d", Cow::Borrowed("false"));
         properties.insert("sun.java2d.metal", Cow::Borrowed("false"));
-    } else if vm.display_backend().is_some() {
+    } else if vm.has_display_backend() {
         properties.insert("java.awt.headless", Cow::Borrowed("true"));
     }
 
@@ -555,23 +691,9 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
 
     properties.insert("native.encoding", native_encoding());
 
-    properties.insert("os.arch", java_os_arch(ARCH, OS).into());
-    let os = match OS {
-        "linux" => "Linux",
-        "macos" => "Mac OS X",
-        "windows" => "Windows",
-        _ => OS,
-    };
-    properties.insert("os.name", os.into());
-
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let os_information = os_info::get();
-        let os_version = os_information.version().to_string();
-        properties.insert("os.version", os_version.into());
-    }
-    #[cfg(target_family = "wasm")]
-    properties.insert("os.version", String::new().into());
+    properties.insert("os.arch", host_os_arch().into());
+    properties.insert("os.name", host_os_name().into());
+    properties.insert("os.version", Cow::Borrowed(host_os_version()));
 
     #[cfg(not(target_os = "windows"))]
     properties.insert("path.separator", ":".into());
@@ -619,7 +741,27 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     );
     #[cfg(not(target_family = "wasm"))]
     {
-        let home_dir = dirs::home_dir().unwrap_or_default();
+        // Check standard home environment variables first so Windows CLI processes do not
+        // trigger delay-loaded `shell32.dll` (+ `user32`/`gdi32`/`imm32`/`SHCore`) via
+        // `SHGetKnownFolderPath` just to populate `user.home`.
+        let home_dir = {
+            #[cfg(target_os = "windows")]
+            {
+                env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_default()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_default()
+            }
+        };
         properties.insert("user.home", home_dir.to_string_lossy().into_owned().into());
     }
     #[cfg(target_family = "wasm")]
@@ -627,11 +769,7 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
     properties.insert("user.language", Cow::Owned(language_owned));
     // Containers may run with a UID that has no passwd entry. Like OpenJDK,
     // report an unknown user rather than failing system property initialization.
-    #[cfg(not(target_family = "wasm"))]
-    let username = whoami::username().unwrap_or_else(|_| "?".to_owned());
-    #[cfg(target_family = "wasm")]
-    let username = String::new();
-    properties.insert("user.name", username.into());
+    properties.insert("user.name", host_user_name().into());
     // TODO: implement user.script
     properties.insert("user.script", Cow::Borrowed(""));
     // TODO: implement user.variant
@@ -641,7 +779,7 @@ fn system_properties<V: VM>(vm: &V) -> Result<AHashMap<&'static str, Cow<'static
 
 /// Returns the Java charset name for the native (ANSI) code page.
 #[cfg_attr(target_os = "windows", expect(unsafe_code))]
-fn native_encoding() -> Cow<'static, str> {
+pub(crate) fn native_encoding() -> Cow<'static, str> {
     #[cfg(target_os = "windows")]
     {
         unsafe extern "system" {
@@ -677,7 +815,7 @@ fn console_output_encoding() -> Cow<'static, str> {
 
 /// Returns the Java charset name for the console input code page.
 #[cfg_attr(target_os = "windows", expect(unsafe_code))]
-fn console_input_encoding() -> Cow<'static, str> {
+pub(crate) fn console_input_encoding() -> Cow<'static, str> {
     #[cfg(target_os = "windows")]
     {
         unsafe extern "system" {
@@ -846,6 +984,20 @@ mod tests {
             "interpreted mode"
         };
         assert_eq!(props.get("java.vm.info").map(AsRef::as_ref), Some(expected));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_host_user_name_matches_system_properties() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let props = system_properties(vm.as_ref())?;
+        let name = host_user_name();
+        assert_eq!(
+            props.get("user.name").map(AsRef::as_ref),
+            Some(name.as_str())
+        );
+        #[cfg(not(target_family = "wasm"))]
+        assert_ne!(name, "");
         Ok(())
     }
 }

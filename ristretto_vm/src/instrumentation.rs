@@ -205,7 +205,7 @@ impl Thread {
             } else {
                 ("jdk/internal/loader/ClassLoaders", "APP_LOADER")
             };
-            let root = vm.class_loader().read().await.clone();
+            let root = vm.root_class_loader();
             if let Ok(bootstrap) = root.bootstrap().await
                 && let Some(holder_class) =
                     bootstrap.find_loaded(&JavaStr::cow_from_str(holder)).await
@@ -722,8 +722,8 @@ impl Thread {
 
         if is_dynamic {
             let jar_path_buf = PathBuf::from(effective_jar);
-            let root_loader = vm.class_loader().read().await.clone();
-            let system_loader = find_system_loader(&root_loader).await;
+            let root_loader = vm.root_class_loader();
+            let system_loader = find_system_loader(root_loader).await;
             let bootstrap_loader = root_loader.bootstrap().await?;
 
             // Append Boot-Class-Path entries to bootstrap loader.

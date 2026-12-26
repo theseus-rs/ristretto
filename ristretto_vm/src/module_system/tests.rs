@@ -1079,3 +1079,74 @@ fn test_unnamed_and_dynamic_package_notation_lookup() {
     assert!(system.is_opened("mod.a", "com.example.slashed", "mod.b"));
     assert!(!system.is_opened("mod.a", "single", "mod.b"));
 }
+
+#[test]
+fn test_java_base_unqualified_exports_table_sorted_and_sound() {
+    use super::{JAVA_BASE_UNQUALIFIED_EXPORTS, is_java_base_unqualified_export};
+
+    assert!(
+        JAVA_BASE_UNQUALIFIED_EXPORTS
+            .windows(2)
+            .all(|pair| matches!(pair, [a, b] if a < b)),
+        "JAVA_BASE_UNQUALIFIED_EXPORTS must be strictly sorted for binary_search"
+    );
+    assert!(is_java_base_unqualified_export("java/lang"));
+    assert!(is_java_base_unqualified_export("java.util"));
+    assert!(!is_java_base_unqualified_export(
+        "java/lang/foreign/snippets"
+    ));
+    assert!(!is_java_base_unqualified_export("jdk/internal/misc"));
+    assert!(!is_java_base_unqualified_export("sun/misc"));
+}
+
+#[tokio::test]
+async fn test_lazy_system_module_resolution_access_and_parity() -> Result<()> {
+    use super::JAVA_BASE_UNQUALIFIED_EXPORTS;
+
+    let (java_home, java_version, _) =
+        ristretto_classloader::runtime::default_class_loader().await?;
+    let major: u16 = java_version
+        .split('.')
+        .next()
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    if major <= 8 {
+        return Ok(());
+    }
+    let config = ConfigurationBuilder::new().build()?;
+    let system = ModuleSystem::new(&config, &java_home, major).await?;
+    assert!(system.is_standard_system_only());
+    assert_eq!(
+        system.check_access(None, Some("java.base"), "java/lang/String"),
+        AccessCheckResult::Allowed
+    );
+    // Internal package access must still be denied (materializing configuration on demand).
+    assert_eq!(
+        system.check_access(None, Some("java.base"), "jdk/internal/misc/Unsafe"),
+        AccessCheckResult::NotExported
+    );
+    assert!(system.is_resolved_materialized());
+    // Deep reflection on non-open java.base package must be denied.
+    assert_eq!(
+        system.check_reflection_access(None, Some("java.base"), "java/lang/String"),
+        AccessCheckResult::NotOpened
+    );
+
+    // Every java.base package listed in JAVA_BASE_UNQUALIFIED_EXPORTS that exists in this JDK
+    // must indeed be unconditionally exported by java.base.
+    let resolved = system.resolved_configuration();
+    if let Some(java_base) = resolved.get("java.base") {
+        let desc = java_base.descriptor();
+        for &pkg in JAVA_BASE_UNQUALIFIED_EXPORTS {
+            let dot_pkg = pkg.replace('/', ".");
+            if desc.packages.contains(pkg) || desc.packages.contains(&dot_pkg) {
+                assert!(
+                    resolved.exports("java.base", pkg, ALL_UNNAMED),
+                    "expected java.base to unqualified-export {pkg}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

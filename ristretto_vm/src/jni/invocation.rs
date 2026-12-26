@@ -7,7 +7,7 @@
 )]
 
 use super::env::{cstr_to_string, ffi_guard};
-use super::state::{JavaVmBox, JniEnvBox};
+use super::state::{JniEnvBox, JniRuntime};
 use super::types::{
     JNI_EDETACHED, JNI_EINVAL, JNI_ERR, JNI_EVERSION, JNI_OK, JNI_TRUE, JNI_VERSION_1_2,
     JNI_VERSION_1_8, JavaVM, JavaVmAttachArgs, JavaVmInitArgs, JniInvokeInterface, jint, jsize,
@@ -18,22 +18,30 @@ use ristretto_intrinsics::native_library::{JniVersion, block_on_upcall, librarie
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 const JVMTI_VERSION_MASK_MAJOR: u32 = 0x3000_0000;
 
-/// Process-wide registry of live `JavaVmBox` addresses for `JNI_GetCreatedJavaVMs`.
-static ACTIVE_JAVA_VMS: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+type ActiveJavaVmEntry = (usize, Weak<JniRuntime>);
 
-pub(crate) fn register_active_vm(vm_box_addr: usize) {
+/// Process-wide registry of live `(JavaVmBox addr, Weak<JniRuntime>)` entries for
+/// `JNI_GetCreatedJavaVMs` and UAF-safe Invocation API lookup across concurrent `DestroyJavaVM`.
+static ACTIVE_JAVA_VMS: LazyLock<Mutex<Vec<ActiveJavaVmEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub(crate) fn register_active_vm(vm_box_addr: usize, runtime: Weak<JniRuntime>) {
     let mut vms = ACTIVE_JAVA_VMS.lock();
-    if !vms.contains(&vm_box_addr) {
-        vms.push(vm_box_addr);
+    if let Some((_, existing)) = vms.iter_mut().find(|(addr, _)| *addr == vm_box_addr) {
+        *existing = runtime;
+    } else {
+        vms.push((vm_box_addr, runtime));
     }
 }
 
 pub(crate) fn unregister_active_vm(vm_box_addr: usize) {
-    ACTIVE_JAVA_VMS.lock().retain(|&addr| addr != vm_box_addr);
+    ACTIVE_JAVA_VMS
+        .lock()
+        .retain(|&(addr, _)| addr != vm_box_addr);
 }
 
 /// Static C-ABI `JNIInvokeInterface_` shared by all `JavaVM` instances (JNI and JVMTI).
@@ -48,12 +56,20 @@ pub(crate) static JNI_INVOKE_INTERFACE: JniInvokeInterface = JniInvokeInterface 
     attach_current_thread_as_daemon,
 };
 
-unsafe fn vm_box_ref<'a>(vm_ptr: *mut JavaVM) -> Option<&'a JavaVmBox> {
+/// Upgrades the live [`JniRuntime`] owning `vm_ptr` without dereferencing `vm_ptr`.
+///
+/// Holding the returned `Arc<JniRuntime>` keeps `JavaVmBox` alive (preventing `JniRuntime::drop`
+/// from freeing it) for the entire duration of the Invocation API call, eliminating races with
+/// concurrent `DestroyJavaVM`.
+fn lookup_active_runtime(vm_ptr: *mut JavaVM) -> Option<Arc<JniRuntime>> {
     if vm_ptr.is_null() {
         return None;
     }
-    // SAFETY: Caller provides a live `JavaVM*` backed by `JavaVmBox`.
-    Some(unsafe { &*vm_ptr.cast::<JavaVmBox>() })
+    let target = vm_ptr.addr();
+    let vms = ACTIVE_JAVA_VMS.lock();
+    vms.iter()
+        .find(|&&(addr, _)| addr == target)
+        .and_then(|(_, weak)| weak.upgrade())
 }
 
 /// `(*vm)->DestroyJavaVM(vm)`.
@@ -64,11 +80,7 @@ unsafe fn vm_box_ref<'a>(vm_ptr: *mut JavaVM) -> Option<&'a JavaVmBox> {
 /// `create_java_vm`).
 unsafe extern "system" fn destroy_java_vm(vm_ptr: *mut JavaVM) -> jint {
     ffi_guard(JNI_ERR, || {
-        // SAFETY: `vm_ptr` is a `JavaVM*` issued by Ristretto.
-        let Some(vm_box) = (unsafe { vm_box_ref(vm_ptr) }) else {
-            return JNI_ERR;
-        };
-        let Some(runtime) = vm_box.runtime.upgrade() else {
+        let Some(runtime) = lookup_active_runtime(vm_ptr) else {
             return JNI_ERR;
         };
         // Reject `DestroyJavaVM` from inside an active JNI native method frame (`native_call_depth > 0`)
@@ -87,7 +99,9 @@ unsafe extern "system" fn destroy_java_vm(vm_ptr: *mut JavaVM) -> jint {
             return JNI_ERR;
         }
 
-        if let Some(vm) = vm_box.vm.upgrade() {
+        // SAFETY: `runtime` owns `java_vm_box` and keeps it alive until `drop(runtime)` below.
+        let vm_weak = unsafe { (*runtime.java_vm_box_ptr()).vm.clone() };
+        if let Some(vm) = vm_weak.upgrade() {
             // Determine the calling thread's Java thread ID so `wait_for_non_daemon_threads`
             // excludes the caller itself (preventing permanent deadlock when called from a
             // non-daemon native thread attached via `AttachCurrentThread`).
@@ -98,6 +112,10 @@ unsafe extern "system" fn destroy_java_vm(vm_ptr: *mut JavaVM) -> jint {
                     .wait_for_non_daemon_threads_excluding(caller_tid)
                     .await;
             });
+
+            // Reject new `AttachCurrentThread` and JVMTI `GetEnv` publications once all other
+            // non-daemon threads have drained and VM teardown is finalizing.
+            runtime.begin_teardown_close();
 
             // Unload native libraries (`JNI_OnUnload`) while `Arc<VM>` and the caller's `JNIEnv`
             // are still live so `(*vm)->GetEnv(...)` inside `JNI_OnUnload` succeeds cleanly.
@@ -121,12 +139,20 @@ unsafe extern "system" fn destroy_java_vm(vm_ptr: *mut JavaVM) -> jint {
             }
         }
 
+        // Ensure teardown closing is latched before unregistering and dropping `owned_vm` even
+        // when `vm_weak.upgrade()` returned `None`.
+        runtime.begin_teardown_close();
+        unregister_active_vm(vm_ptr.addr());
         // Extract owned resources WHILE `runtime: Arc<JniRuntime>` keeps `vm_box` alive so
         // concurrent drops cannot free `vm_box` before `owned_vm` / `owned_tokio` are extracted.
-        let (owned_vm, owned_tokio) = (
-            vm_box.owned_vm.lock().take(),
-            vm_box.owned_tokio.lock().take(),
-        );
+        let (owned_vm, owned_tokio) = {
+            // SAFETY: `runtime` owns `java_vm_box` and keeps it alive here.
+            let vm_box = unsafe { &*runtime.java_vm_box_ptr() };
+            (
+                vm_box.owned_vm.lock().take(),
+                vm_box.owned_tokio.lock().take(),
+            )
+        };
         // End all borrows of `vm_box` before dropping `owned_vm` and `runtime` (the final
         // `Arc<JniRuntime>` drop frees `vm_box`).
         drop(owned_vm);
@@ -151,11 +177,20 @@ fn attach_current_thread_impl(
     if vm_ptr.is_null() || penv.is_null() {
         return JNI_EINVAL;
     }
-    // SAFETY: `vm_ptr` is a `JavaVM*` issued by Ristretto.
-    let Some(vm_box) = (unsafe { vm_box_ref(vm_ptr) }) else {
+    // SAFETY: `penv` was checked non-null above; zeroing eagerly ensures every error path leaves
+    // `*penv == null_mut()` and only a validated `JNI_OK` return publishes a live pointer.
+    unsafe {
+        *penv = null_mut();
+    }
+    let Some(runtime) = lookup_active_runtime(vm_ptr) else {
         return JNI_ERR;
     };
-    let (Some(vm), Some(runtime)) = (vm_box.vm.upgrade(), vm_box.runtime.upgrade()) else {
+    if runtime.is_closing_or_shut_down() {
+        return JNI_ERR;
+    }
+    // SAFETY: `runtime` owns `java_vm_box` and keeps it alive for this borrow.
+    let vm_box = unsafe { &*runtime.java_vm_box_ptr() };
+    let Some(vm) = vm_box.vm.upgrade() else {
         return JNI_ERR;
     };
 
@@ -171,20 +206,26 @@ fn attach_current_thread_impl(
 
     // Per JNI spec, `JavaVMAttachArgs.version` must be at least `JNI_VERSION_1_2`.
     if !JniVersion::is_supported(requested_version, vm.java_major_version(), false) {
-        // SAFETY: `penv` was checked non-null above.
-        unsafe {
-            *penv = null_mut();
-        }
         return JNI_EVERSION;
     }
 
     // Per JNI spec, attaching an already-attached thread is a no-op returning the existing env.
-    if let Some(existing) = runtime.current_env_ptr() {
-        // SAFETY: `penv` was checked non-null above.
-        unsafe {
-            *penv = existing.cast::<c_void>();
+    match runtime.current_env_ptr_if_open() {
+        Err(()) => return JNI_ERR,
+        Ok(Some(existing)) => {
+            // Release our local `Arc<VM>` before returning `JNI_OK` so a concurrent `DestroyJavaVM`
+            // cannot trigger `VM::drop` -> `shutdown()` on scope exit and invalidate `existing`.
+            drop(vm);
+            if runtime.is_closing_or_shut_down() {
+                return JNI_ERR;
+            }
+            // SAFETY: `penv` was checked non-null above.
+            unsafe {
+                *penv = existing.cast::<c_void>();
+            }
+            return JNI_OK;
         }
-        return JNI_OK;
+        Ok(None) => {}
     }
 
     let group_val = if group_handle.is_null() {
@@ -195,10 +236,6 @@ fn attach_current_thread_impl(
             .get(group_handle)
             .or_else(|| runtime.weak_global_refs.upgrade(group_handle))
         else {
-            // SAFETY: `penv` was checked non-null above.
-            unsafe {
-                *penv = null_mut();
-            }
             return JNI_EINVAL;
         };
         // Validate that `JavaVMAttachArgs.group` is a `java.lang.ThreadGroup` instance.
@@ -213,10 +250,6 @@ fn attach_current_thread_impl(
             false
         });
         if !is_thread_group {
-            // SAFETY: `penv` was checked non-null above.
-            unsafe {
-                *penv = null_mut();
-            }
             return JNI_EINVAL;
         }
         Some(ristretto_classloader::Value::Object(Some(gc_obj)))
@@ -229,14 +262,26 @@ fn attach_current_thread_impl(
             .await
     });
     let Ok(thread) = thread_res else {
-        // SAFETY: `penv` was checked non-null above.
-        unsafe {
-            *penv = null_mut();
-        }
         return JNI_ERR;
     };
 
-    let env_ptr = runtime.push_env(thread, true, daemon);
+    let tid = thread.id();
+    let Some(env_ptr) = runtime.push_env(thread, true, daemon) else {
+        let vm_detach = Arc::clone(&vm);
+        block_on_upcall(runtime.tokio_handle.as_ref(), async move {
+            vm_detach.detach_native_thread(tid).await;
+        });
+        return JNI_ERR;
+    };
+
+    // Drop our local `Arc<VM>` BEFORE exposing `*penv` and returning `JNI_OK` so a concurrent
+    // `DestroyJavaVM` (or final external `Arc<VM>` drop) triggers `VM::drop` -> `shutdown()` here
+    // rather than on scope exit after we have already decided to return `JNI_OK`.
+    drop(vm);
+    if runtime.is_closing_or_shut_down() {
+        let _ = runtime.detach_foreign_env();
+        return JNI_ERR;
+    }
     // SAFETY: `penv` was checked non-null above.
     unsafe {
         *penv = env_ptr.cast::<c_void>();
@@ -269,13 +314,11 @@ unsafe extern "system" fn attach_current_thread_as_daemon(
 /// `(*vm)->DetachCurrentThread(vm)`.
 unsafe extern "system" fn detach_current_thread(vm_ptr: *mut JavaVM) -> jint {
     ffi_guard(JNI_ERR, || {
-        // SAFETY: `vm_ptr` is a `JavaVM*` issued by Ristretto.
-        let Some(vm_box) = (unsafe { vm_box_ref(vm_ptr) }) else {
+        let Some(runtime) = lookup_active_runtime(vm_ptr) else {
             return JNI_ERR;
         };
-        let Some(runtime) = vm_box.runtime.upgrade() else {
-            return JNI_ERR;
-        };
+        // SAFETY: `runtime` owns `java_vm_box` and keeps it alive for this borrow.
+        let vm_box = unsafe { &*runtime.java_vm_box_ptr() };
         match runtime.detach_foreign_env() {
             Ok(None) => {
                 // Per JNI spec, detaching a thread that is not attached is a no-op returning `JNI_OK`.
@@ -319,47 +362,46 @@ unsafe extern "system" fn get_env(
         if vm_ptr.is_null() || penv.is_null() {
             return JNI_ERR;
         }
-        // SAFETY: `vm_ptr` is a `JavaVM*` issued by Ristretto.
-        let Some(vm_box) = (unsafe { vm_box_ref(vm_ptr) }) else {
+        // SAFETY: `penv` was checked non-null above; zeroing eagerly ensures every error path
+        // leaves `*penv == null_mut()` and only a validated `JNI_OK` return publishes a pointer.
+        unsafe {
+            *penv = null_mut();
+        }
+        let Some(runtime) = lookup_active_runtime(vm_ptr) else {
             return JNI_ERR;
         };
-        let Some(runtime) = vm_box.runtime.upgrade() else {
-            // SAFETY: `penv` checked non-null above.
-            unsafe {
-                *penv = null_mut();
-            }
-            return JNI_ERR;
-        };
+        // SAFETY: `runtime` owns `java_vm_box` and keeps it alive for this borrow.
+        let vm_box = unsafe { &*runtime.java_vm_box_ptr() };
 
         // Check for JVMTI interface request (`0x3001_0000..=0x3019_FFFF`).
         let version_u32 = version as u32;
         if (version_u32 & 0xF000_0000) == JVMTI_VERSION_MASK_MAJOR {
-            if runtime.is_shut_down() {
-                // SAFETY: `penv` checked non-null above.
-                unsafe {
-                    *penv = null_mut();
-                }
+            if runtime.is_closing_or_shut_down() {
                 return JNI_ERR;
             }
             let Some(vm) = vm_box.vm.upgrade() else {
-                // SAFETY: `penv` checked non-null above.
-                unsafe {
-                    *penv = null_mut();
-                }
                 return JNI_ERR;
             };
             if !(0x3001_0000..=0x3019_FFFF).contains(&version_u32) {
-                // SAFETY: `penv` checked non-null above.
-                unsafe {
-                    *penv = null_mut();
-                }
                 return JNI_EVERSION;
             }
             let jvmti_ptr = crate::jvmti::native_abi::create_native_jvmti_env(
                 Arc::downgrade(&vm),
                 vm.jvmti_manager().clone(),
             );
-            runtime.record_jvmti_env(jvmti_ptr.expose_provenance());
+            let jvmti_addr = jvmti_ptr.expose_provenance();
+            if !runtime.record_jvmti_env(jvmti_addr) {
+                crate::jvmti::native_abi::dispose_native_jvmti_env(jvmti_addr);
+                return JNI_ERR;
+            }
+            // Drop our local `Arc<VM>` BEFORE exposing `*penv` and returning `JNI_OK` so a
+            // concurrent `DestroyJavaVM` (or final external `Arc<VM>` drop) triggers
+            // `VM::drop` -> `shutdown()` here instead of freeing `jvmti_ptr` on scope exit.
+            drop(vm);
+            if runtime.is_closing_or_shut_down() {
+                runtime.dispose_recorded_jvmti_envs(&[jvmti_addr]);
+                return JNI_ERR;
+            }
             // SAFETY: `penv` checked non-null above.
             unsafe {
                 *penv = jvmti_ptr;
@@ -371,18 +413,10 @@ unsafe extern "system" fn get_env(
         // version validation (`JNI_EVERSION`). Using `runtime.java_major_version` also allows
         // `(*vm)->GetEnv` inside `JNI_OnUnload` during `VM::drop`.
         let Some(env_ptr) = runtime.current_env_ptr() else {
-            // SAFETY: `penv` checked non-null above.
-            unsafe {
-                *penv = null_mut();
-            }
             return JNI_EDETACHED;
         };
 
         if !JniVersion::is_supported(version, runtime.java_major_version, true) {
-            // SAFETY: `penv` checked non-null above.
-            unsafe {
-                *penv = null_mut();
-            }
             return JNI_EVERSION;
         }
 
@@ -595,7 +629,11 @@ unsafe fn create_java_vm_inner(
     runtime
         .primordial_foreign_attached
         .store(true, std::sync::atomic::Ordering::Release);
-    let env_ptr: *mut JniEnvBox = runtime.push_env(primordial, true, false);
+    let Some(env_ptr): Option<*mut JniEnvBox> = runtime.push_env(primordial, true, false) else {
+        drop(vm);
+        drop(owned_tokio);
+        return JNI_ERR;
+    };
     let vm_box_ptr = runtime.java_vm_box_ptr();
     // SAFETY: `vm_box_ptr` is owned by `runtime` which is kept alive by `vm`.
     unsafe {
@@ -618,7 +656,12 @@ pub unsafe extern "system" fn get_created_java_vms(
     n_vms: *mut jsize,
 ) -> jint {
     ffi_guard(JNI_ERR, || {
-        let active: Vec<usize> = ACTIVE_JAVA_VMS.lock().clone();
+        let active: Vec<usize> = ACTIVE_JAVA_VMS
+            .lock()
+            .iter()
+            .filter(|(_, weak)| weak.strong_count() > 0)
+            .map(|&(addr, _)| addr)
+            .collect();
         let cap = usize::try_from(buf_len).unwrap_or(0);
         let count = active.len().min(cap);
         if !vm_buf.is_null() {

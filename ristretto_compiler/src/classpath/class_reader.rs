@@ -1237,7 +1237,7 @@ fn resolve_inner_nest_host(inner_classes_bytes: &[u8], cp: &RawCp<'_>, start_nam
     let Some(cnt) = r.u16() else {
         return Symbol::intern(start_name);
     };
-    let mut pairs: smallvec::SmallVec<[(u16, u16); 16]> =
+    let mut pairs: smallvec::SmallVec<(u16, u16), 16> =
         smallvec::SmallVec::with_capacity(usize::from(cnt));
     for _ in 0..cnt {
         let (Some(ic), Some(oc), Some(_sn), Some(_fl)) = (r.u16(), r.u16(), r.u16(), r.u16())
@@ -1297,7 +1297,7 @@ pub(crate) fn parse_class_symbol(bytes: &[u8], module_name: Option<String>) -> O
     };
 
     let iface_count = usize::from(r.u16()?);
-    let mut iface_indices: smallvec::SmallVec<[u16; 4]> =
+    let mut iface_indices: smallvec::SmallVec<u16, 4> =
         smallvec::SmallVec::with_capacity(iface_count);
     for _ in 0..iface_count {
         iface_indices.push(r.u16()?);

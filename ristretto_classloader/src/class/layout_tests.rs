@@ -296,3 +296,100 @@ fn linked_reference_classes_keep_the_nearest_kind_and_its_classfile_version() ->
     }
     Ok(())
 }
+
+fn class_with_finalize(
+    name: &str,
+    parent: Option<&Arc<Class>>,
+    flags: MethodAccessFlags,
+    code: Vec<ristretto_classfile::attributes::Instruction>,
+) -> Result<Arc<Class>> {
+    let mut pool = ConstantPool::default();
+    let this_class = pool.add_class(name)?;
+    let super_class = parent.map_or(Ok(0), |parent| pool.add_class(parent.name()))?;
+    let name_index = pool.add_utf8("finalize")?;
+    let descriptor_index = pool.add_utf8("()V")?;
+    let code_name_index = pool.add_utf8("Code")?;
+    let method = ristretto_classfile::Method {
+        access_flags: flags,
+        name_index,
+        descriptor_index,
+        attributes: vec![Attribute::Code {
+            name_index: code_name_index,
+            max_stack: 1,
+            max_locals: 1,
+            code,
+            exception_table: vec![],
+            attributes: vec![],
+        }],
+    };
+    Class::from(
+        None,
+        ClassFile {
+            constant_pool: pool,
+            access_flags: ClassAccessFlags::PUBLIC,
+            this_class,
+            super_class,
+            methods: vec![method],
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn empty_finalize_methods_are_not_treated_as_finalizers() -> Result<()> {
+    use ristretto_classfile::attributes::Instruction;
+
+    let object = class("java/lang/Object", None, "dummy")?;
+    object.finalize_field_layout()?;
+
+    // Enum-style empty `protected final void finalize() {}`
+    let empty_enum = class_with_finalize(
+        "java/lang/Enum",
+        Some(&object),
+        MethodAccessFlags::PROTECTED | MethodAccessFlags::FINAL,
+        vec![Instruction::Return],
+    )?;
+    assert!(!empty_enum.declares_finalizer());
+    empty_enum.set_parent(Some(object.clone()))?;
+    assert!(!empty_enum.instance_layout()?.has_finalizer);
+    empty_enum.finalize_field_layout()?;
+    assert_eq!(empty_enum.has_finalizer_fast(), Some(false));
+
+    // Synchronized empty finalize() is conservatively treated as non-empty.
+    let sync_fin = class_with_finalize(
+        "SyncFinalizer",
+        Some(&object),
+        MethodAccessFlags::PROTECTED | MethodAccessFlags::SYNCHRONIZED,
+        vec![Instruction::Return],
+    )?;
+    assert!(sync_fin.declares_finalizer());
+    sync_fin.set_parent(Some(object.clone()))?;
+    sync_fin.finalize_field_layout()?;
+    assert_eq!(sync_fin.has_finalizer_fast(), Some(true));
+
+    // Real non-empty finalize() sets has_finalizer = true, and an empty subclass override clears it.
+    let real_fin = class_with_finalize(
+        "RealFinalizer",
+        Some(&object),
+        MethodAccessFlags::PROTECTED,
+        vec![Instruction::Nop, Instruction::Return],
+    )?;
+    assert!(real_fin.declares_finalizer());
+    real_fin.set_parent(Some(object))?;
+    assert!(real_fin.instance_layout()?.has_finalizer);
+    real_fin.finalize_field_layout()?;
+    assert_eq!(real_fin.has_finalizer_fast(), Some(true));
+
+    let suppressed = class_with_finalize(
+        "SuppressedFinalizer",
+        Some(&real_fin),
+        MethodAccessFlags::PROTECTED,
+        vec![Instruction::Return],
+    )?;
+    assert!(!suppressed.declares_finalizer());
+    suppressed.set_parent(Some(real_fin))?;
+    assert!(!suppressed.instance_layout()?.has_finalizer);
+    suppressed.finalize_field_layout()?;
+    assert_eq!(suppressed.has_finalizer_fast(), Some(false));
+    Ok(())
+}

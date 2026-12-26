@@ -65,3 +65,4 @@ pub mod sun;
 // Re-export specific functions needed by the VM
 pub use java::lang::invoke::methodhandle::call_method_handle_target;
 pub use java::lang::object::get_monitor_id;
+pub use sun::tools::attach::has_active_attach_listener;

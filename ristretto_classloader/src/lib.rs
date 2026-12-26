@@ -80,14 +80,17 @@ pub use class::{
 pub use class_loader::ClassLoader;
 pub use class_loader_type::ClassLoaderType;
 pub use class_path::ClassPath;
-pub use class_path_entry::{CdsPackageIndex, ClassPathEntry, Image, Manifest, Memory, manifest};
+pub use class_path_entry::{
+    CdsPackageIndex, CdsPrebuildSeed, ClassPathEntry, Image, Manifest, Memory, manifest,
+};
 pub use error::{Error, Result};
 pub use field::Field;
 pub use gc_object::{
     AtomicPrimitiveElement, BorrowedObject, BorrowedReturn, BorrowedValue, ClassHeapValue,
-    FastArrayAccess, FastRefStore, FlatGuard, FlatObjectArray, FlatObjectView,
+    FastArrayAccess, FastRefStore, FieldLayoutToken, FlatGuard, FlatObjectArray, FlatObjectView,
     FlatRefArrayWriteGuard, FlatReference, FlatReferenceMut, FlatSliceMut, FlatSliceRef, GcObject,
-    GcObjectWeak, PinnedGcObject, RawFieldValue,
+    GcObjectWeak, InstanceLayoutToken, PinnedGcObject, RawFieldValue, RefArrayLayoutToken,
+    StringArrayElement, StringLayoutSpec, TlabHashMapSpec,
 };
 pub use method::Method;
 #[doc(hidden)]

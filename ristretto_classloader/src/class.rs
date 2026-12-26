@@ -1,7 +1,7 @@
 use crate::Error::{InternalError, PoisonedLock};
 use crate::{ClassHeapValue, ClassLoader, Field, GcObjectWeak, Method, Result};
-use ahash::AHashMap;
-use indexmap::IndexMap;
+use ahash::{AHashMap, RandomState};
+use indexmap::{Equivalent, IndexSet};
 use portable_atomic::AtomicU64;
 use ristretto_classfile::attributes::Attribute;
 use ristretto_classfile::verifiers::bytecode::ErrorClass;
@@ -11,10 +11,56 @@ use ristretto_classfile::{
 };
 use ristretto_gc::ObjectHeader;
 use std::fmt::Display;
-use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use tokio::sync::Notify;
+
+/// Wrapper storing an `Arc<Method>` keyed by `(name, descriptor)` inside an `IndexSet`,
+/// eliminating per-method signature `String` allocations on both class construction and lookup.
+#[derive(Clone, Debug)]
+pub(super) struct MethodEntry(pub(super) Arc<Method>);
+
+impl PartialEq for MethodEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.name() == other.0.name() && self.0.descriptor() == other.0.descriptor()
+    }
+}
+
+impl Eq for MethodEntry {}
+
+impl Hash for MethodEntry {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.name().hash(state);
+        self.0.descriptor().hash(state);
+    }
+}
+
+/// Borrowed `(name, descriptor)` lookup key matching [`MethodEntry`]'s `Hash`/`Eq` without
+/// allocating a concatenated signature string.
+pub(super) struct MethodLookup<'a>(pub(super) &'a str, pub(super) &'a str);
+
+impl Hash for MethodLookup<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl Equivalent<MethodEntry> for MethodLookup<'_> {
+    fn equivalent(&self, key: &MethodEntry) -> bool {
+        self.0 == key.0.name() && self.1 == key.0.descriptor()
+    }
+}
+
+pub(super) type MethodSet = IndexSet<MethodEntry, RandomState>;
+
+/// Shared `AHash` seed reused across class `MethodSet` tables to avoid re-seeding
+/// `RandomState::new()` on every loaded class.
+pub(super) fn method_set_hasher() -> RandomState {
+    static HASHER: OnceLock<RandomState> = OnceLock::new();
+    HASHER.get_or_init(RandomState::new).clone()
+}
 
 mod layout;
 mod members;
@@ -182,6 +228,10 @@ pub struct Class {
     unloadable: bool,
     /// Set only by an explicit VM-anonymous class definition (`Unsafe.defineAnonymousClass`).
     anonymous: bool,
+    /// Precomputed classification: `true` for standard JDK/platform packages (`java/`, `jdk/`, etc.).
+    jdk_class: bool,
+    /// Precomputed classification: `true` for `jdk/internal/vm/vector/VectorSupport`.
+    vector_support: bool,
     dynamic_nest_host: OnceLock<Arc<Self>>,
     /// The base element class of an object array, including hidden-definition metadata.
     array_base_class: Option<Arc<Self>>,
@@ -195,12 +245,17 @@ pub struct Class {
     retransform_base_bytes: ristretto_gc::sync::RwLock<Option<Arc<[u8]>>>,
     parent: RwLock<Option<Arc<Self>>>,
     /// Published after linking; ancestor slots are a stable prefix of descendant layouts.
-    field_layout: OnceLock<InstanceLayout>,
+    field_layout: OnceLock<Arc<InstanceLayout>>,
     /// Fast-path single-VM cache mapping collector address -> registered Immix `TypeTable` ID.
     cached_collector: AtomicUsize,
     cached_type_id: AtomicU32,
+    /// Monotonic 1-based load sequence assigned by the defining `ClassLoader` for CDS ordering.
+    load_sequence: AtomicU32,
     /// Cold fallback for classes shared across multiple collectors in tests.
     extra_type_ids: OnceLock<Mutex<Vec<(usize, u32)>>>,
+    /// Set to `true` once this class or any subclass registers a GC `TypeDescriptor` while
+    /// unlinked, freezing the ancestor superclass chain so registered flat layouts never drift.
+    layout_frozen: AtomicBool,
     /// Verification is independent of linking and initialization.
     verification: OnceLock<std::result::Result<(), VerificationFailure>>,
     interfaces: RwLock<Vec<Arc<Self>>>,
@@ -219,10 +274,29 @@ pub struct Class {
     /// True if this class declares at least one non-static `final` field (requires a JLS §17.5
     /// freeze fence on normal return from `<init>`).
     has_final_instance_fields: bool,
+    /// True if this class declares at least one non-static, non-private `final` method.
+    has_final_instance_methods: bool,
+    /// True if this class (excluding `java/lang/Object`) declares a non-empty instance
+    /// `finalize()V` override.
+    declares_finalizer: bool,
+    /// True if this class/interface declares at least one non-abstract, non-static method.
+    has_default_methods: bool,
+    /// True if this class file carries a `PermittedSubclasses` attribute (sealed type).
+    is_sealed: bool,
+    /// 64-bit 2-hash Bloom filter of non-static, non-private `final` method names declared here.
+    final_methods_bloom: u64,
+    /// Cumulative Bloom filter of `final_methods_bloom` across this class and all superclasses
+    /// (populated once linked in `finalize_field_layout`).
+    inherited_final_methods_bloom: AtomicU64,
+    /// Estimated method bytecode + header metadata footprint for VM metaspace accounting.
+    estimated_method_bytes: u64,
+    /// True once verified that this class and every transitive superclass/superinterface share
+    /// the exact same defining class loader (enabling O(1) `enforce_overriding_loading_constraints`).
+    homogeneous_loader_hierarchy: AtomicBool,
     /// Methods declared in this class, stored in class file order to match JVM behavior.
-    /// Using `IndexMap` to preserve insertion order, which is required for reflection APIs
+    /// Using `IndexSet` to preserve insertion order, which is required for reflection APIs
     /// like `getDeclaredMethods()` to return methods in a consistent order.
-    methods: IndexMap<String, Arc<Method>>,
+    methods: MethodSet,
     /// Raw [`ObjectHeader`] pointer of the `java.lang.Class` mirror for lock-free GC tracing.
     mirror_header: AtomicPtr<ObjectHeader>,
     object: RwLock<Option<ClassHeapValue>>,
@@ -242,7 +316,12 @@ pub struct Class {
     /// The module this class belongs to.
     /// None means the class is in the unnamed module (classpath).
     /// This is set during class loading based on the class loader and module path.
-    module_name: RwLock<Option<String>>,
+    module_name: RwLock<Option<Arc<str>>>,
+    /// Fast-path flag indicating this class belongs to `"java.base"`, enabling lock-free
+    /// same-module JPMS checks during bootstrap and steady-state resolution.
+    is_java_base_module: AtomicBool,
+    /// Cached `MagicAccessorImpl` ancestry (`0` = unknown, `1` = false, `2` = true).
+    magic_accessor: AtomicU8,
     /// True if this class is `jdk/jfr/Event`, `jdk/internal/event/Event`, or any subclass thereof.
     jfr_event_hierarchy: AtomicBool,
     /// True if this class is a concrete (non-abstract, non-interface) JFR event subclass.
@@ -257,6 +336,11 @@ pub struct Class {
     signed_jar_verified: AtomicBool,
     /// True if any linked subclass overrides `java/lang/Object.finalize()V`.
     has_finalizable_subclass: AtomicBool,
+    /// True once this class's `java.lang.Class` mirror has been registered in `ClassRegistry`.
+    mirror_registered: AtomicBool,
+    /// Raw [`ObjectHeader`] pointer of the canonical `java.lang.Module` bound to this class's
+    /// mirror (non-moving Immix heap address), enabling lock-free cached `to_object` verification.
+    canonical_module_header: AtomicPtr<ObjectHeader>,
 }
 
 impl Class {
@@ -327,15 +411,21 @@ impl Class {
         let unloadable = weak_hidden || base_unloadable || loader_unloadable;
 
         let mut source_file = None;
+        let mut is_sealed = false;
 
         for attribute in &class_file.attributes {
-            if let Attribute::SourceFile {
-                source_file_index, ..
-            } = attribute
-            {
-                let source_file_name = class_file.constant_pool.try_get_utf8(*source_file_index)?;
-                source_file = Some(source_file_name.to_rust_string());
-                break;
+            match attribute {
+                Attribute::SourceFile {
+                    source_file_index, ..
+                } if source_file.is_none() => {
+                    let source_file_name =
+                        class_file.constant_pool.try_get_utf8(*source_file_index)?;
+                    source_file = Some(source_file_name.to_rust_string());
+                }
+                Attribute::PermittedSubclasses { .. } => {
+                    is_sealed = true;
+                }
+                _ => {}
             }
         }
 
@@ -343,6 +433,16 @@ impl Class {
         // definitions that do not need any synthetic members.
         let name = JavaString::from(class_file.class_name()?);
         let name_str = name.to_str_lossy().into_owned();
+        let jdk_class = name_str.starts_with("java/")
+            || name_str.starts_with("javax/")
+            || name_str.starts_with("jdk/")
+            || name_str.starts_with("sun/")
+            || name_str.starts_with("com/sun/")
+            || name_str.starts_with("org/w3c/")
+            || name_str.starts_with("org/xml/")
+            || name_str.starts_with("org/ietf/")
+            || name_str.starts_with("org/jcp/");
+        let vector_support = name_str == "jdk/internal/vm/vector/VectorSupport";
         let jfr_base_hierarchy = crate::jfr::is_jfr_event_base(&name_str);
         match name_str.as_str() {
             "java/lang/invoke/MemberName" => {
@@ -361,9 +461,9 @@ impl Class {
         let mut static_values = Vec::new();
         let mut object_fields = Vec::new();
         let constant_pool = &class_file.constant_pool;
-        for (index, class_field) in class_file.fields.iter().enumerate() {
-            let index = u16::try_from(index)?;
-            let field = Arc::new(Field::from(&class_file, index, class_field)?);
+        for index in 0..class_file.fields.len() {
+            let field_offset = u16::try_from(index)?;
+            let field = Arc::new(Field::from_shared(&class_file, field_offset, index)?);
             if field.access_flags().contains(FieldAccessFlags::STATIC) {
                 static_fields.push(field.clone());
                 let value = field.default_static_value(constant_pool)?;
@@ -379,13 +479,41 @@ impl Class {
             }
         }
 
-        let mut methods = IndexMap::with_capacity(class_file.methods.len());
+        let is_scoped_memory_access_class = name_str == "jdk/internal/misc/ScopedMemoryAccess";
+        let is_not_object = name_str != "java/lang/Object";
+        let mut methods =
+            MethodSet::with_capacity_and_hasher(class_file.methods.len(), method_set_hasher());
+        let mut has_final_instance_methods = false;
+        let mut final_methods_bloom = 0u64;
+        let mut declares_finalizer = false;
+        let mut has_default_methods = false;
+        let mut estimated_method_bytes = 0u64;
         for index in 0..class_file.methods.len() {
-            let method = Method::from_shared(&class_file, index)?;
-            let signature = method.signature();
-            methods.insert(signature, Arc::new(method));
+            let method = Method::from_shared(&class_file, index, is_scoped_memory_access_class)?;
+            estimated_method_bytes =
+                estimated_method_bytes.saturating_add(method.code().len() as u64 + 64);
+            if !method.is_static() {
+                if !method.is_abstract() {
+                    has_default_methods = true;
+                }
+                if is_not_object
+                    && !method.is_private()
+                    && method.name() == "finalize"
+                    && method.descriptor() == "()V"
+                    && !method.is_empty_void_return()
+                {
+                    declares_finalizer = true;
+                }
+                if !method.is_private() && method.access_flags().contains(MethodAccessFlags::FINAL)
+                {
+                    has_final_instance_methods = true;
+                    final_methods_bloom |= Self::final_method_name_bloom(method.name());
+                }
+            }
+            methods.replace(MethodEntry(Arc::new(method)));
         }
 
+        let initial_method_count = methods.len();
         match name_str.as_str() {
             "java/lang/invoke/DelegatingMethodHandle$Holder" => {
                 Self::add_synthetic_methods(
@@ -419,6 +547,9 @@ impl Class {
             }
             _ => {}
         }
+        let added_synthetic = methods.len().saturating_sub(initial_method_count) as u64;
+        estimated_method_bytes =
+            estimated_method_bytes.saturating_add(added_synthetic.saturating_mul(64));
 
         let has_final_instance_fields = object_fields
             .iter()
@@ -433,6 +564,8 @@ impl Class {
             weak_hidden,
             unloadable,
             anonymous,
+            jdk_class,
+            vector_support,
             array_base_class,
             source_file,
             class_file,
@@ -444,13 +577,23 @@ impl Class {
             field_layout: OnceLock::new(),
             cached_collector: AtomicUsize::new(0),
             cached_type_id: AtomicU32::new(0),
+            load_sequence: AtomicU32::new(0),
             extra_type_ids: OnceLock::new(),
+            layout_frozen: AtomicBool::new(false),
             verification: OnceLock::new(),
             interfaces: RwLock::new(Vec::new()),
             static_fields,
             static_values,
             object_fields,
             has_final_instance_fields,
+            has_final_instance_methods,
+            declares_finalizer,
+            has_default_methods,
+            is_sealed,
+            final_methods_bloom,
+            inherited_final_methods_bloom: AtomicU64::new(final_methods_bloom),
+            estimated_method_bytes,
+            homogeneous_loader_hierarchy: AtomicBool::new(false),
             methods,
             mirror_header: AtomicPtr::new(std::ptr::null_mut()),
             object: RwLock::new(None),
@@ -462,6 +605,8 @@ impl Class {
             initialized: AtomicBool::new(false),
             initialization_notify: Notify::new(),
             module_name: RwLock::new(None),
+            is_java_base_module: AtomicBool::new(false),
+            magic_accessor: AtomicU8::new(0),
             jfr_event_hierarchy: AtomicBool::new(jfr_base_hierarchy),
             jfr_event_class: AtomicBool::new(false),
             jfr_excluded: AtomicBool::new(false),
@@ -469,6 +614,8 @@ impl Class {
             metaspace_charged: AtomicBool::new(false),
             signed_jar_verified: AtomicBool::new(false),
             has_finalizable_subclass: AtomicBool::new(false),
+            mirror_registered: AtomicBool::new(false),
+            canonical_module_header: AtomicPtr::new(std::ptr::null_mut()),
         }))
     }
 
@@ -578,7 +725,7 @@ impl Class {
     /// the class file, but are required for the class to function correctly.
     fn add_synthetic_methods(
         class_file: &mut ClassFile<'static>,
-        methods: &mut IndexMap<String, Arc<Method>>,
+        methods: &mut MethodSet,
         method_signatures: &[(&str, &str)],
     ) -> Result<()> {
         for (name, descriptor) in method_signatures {
@@ -600,9 +747,24 @@ impl Class {
                 attributes: vec![],
             };
             let method = Method::from(class_file, &method)?;
-            methods.insert(method.signature(), Arc::new(method));
+            methods.replace(MethodEntry(Arc::new(method)));
         }
         Ok(())
+    }
+
+    /// Returns the 1-based load sequence assigned by this class's defining loader (`0` if unset).
+    #[inline]
+    #[must_use]
+    pub fn load_sequence(&self) -> u32 {
+        self.load_sequence.load(Ordering::Relaxed)
+    }
+
+    /// Records the 1-based load sequence assigned by the defining loader when first cached.
+    #[inline]
+    pub(crate) fn set_load_sequence(&self, seq: u32) {
+        let _ = self
+            .load_sequence
+            .compare_exchange(0, seq, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     /// Get the class loader.
@@ -697,7 +859,84 @@ impl Class {
             .module_name
             .read()
             .map_err(|error| PoisonedLock(error.to_string()))?;
+        Ok(module_name.as_deref().map(str::to_owned))
+    }
+
+    /// Borrow-friendly module name returning a shared `Arc<str>` without allocating a `String`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock is poisoned.
+    pub fn module_name_arc(&self) -> Result<Option<Arc<str>>> {
+        if let Some(base) = &self.array_base_class {
+            return base.module_name_arc();
+        }
+        let module_name = self
+            .module_name
+            .read()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
         Ok(module_name.clone())
+    }
+
+    /// Returns `true` if `self` and `other` belong to the same module (or both unnamed),
+    /// using a lock-free fast path for `"java.base"` classes and avoiding `String` allocations.
+    #[inline]
+    #[must_use]
+    pub fn same_module(&self, other: &Self) -> bool {
+        let a = self.array_base_class.as_deref().unwrap_or(self);
+        let b = other.array_base_class.as_deref().unwrap_or(other);
+        if std::ptr::eq(a, b) {
+            return true;
+        }
+        if a.is_java_base_module.load(Ordering::Acquire)
+            && b.is_java_base_module.load(Ordering::Acquire)
+        {
+            return true;
+        }
+        let a_mod = a.module_name.read().ok().and_then(|g| g.clone());
+        let b_mod = b.module_name.read().ok().and_then(|g| g.clone());
+        match (a_mod, b_mod) {
+            (None, None) => true,
+            (Some(x), Some(y)) => Arc::ptr_eq(&x, &y) || *x == *y,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if any superclass of this class is `MagicAccessorImpl`.
+    /// Cached in an `AtomicU8` once the class is linked so repeated access checks are O(1).
+    #[inline]
+    #[must_use]
+    pub fn is_magic_accessor(&self) -> bool {
+        match self.magic_accessor.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        let mut current = self.parent().ok().flatten();
+        let mut result = false;
+        while let Some(parent) = current {
+            if matches!(
+                parent.name(),
+                "sun/reflect/MagicAccessorImpl" | "jdk/internal/reflect/MagicAccessorImpl"
+            ) {
+                result = true;
+                break;
+            }
+            match parent.magic_accessor.load(Ordering::Acquire) {
+                1 => break,
+                2 => {
+                    result = true;
+                    break;
+                }
+                _ => {}
+            }
+            current = parent.parent().ok().flatten();
+        }
+        if self.is_linked() {
+            self.magic_accessor
+                .store(if result { 2 } else { 1 }, Ordering::Release);
+        }
+        result
     }
 
     /// Set the module name for this class.
@@ -713,11 +952,48 @@ impl Class {
     ///
     /// Returns an error if the lock is poisoned.
     pub fn set_module_name(&self, module: Option<String>) -> Result<()> {
+        static JAVA_BASE: OnceLock<Arc<str>> = OnceLock::new();
+        let is_java_base = module.as_deref() == Some("java.base");
+        let shared = module.map(|m| {
+            if m == "java.base" {
+                Arc::clone(JAVA_BASE.get_or_init(|| Arc::from("java.base")))
+            } else {
+                Arc::from(m)
+            }
+        });
         let mut module_name = self
             .module_name
             .write()
             .map_err(|error| PoisonedLock(error.to_string()))?;
-        *module_name = module;
+        *module_name = shared;
+        self.is_java_base_module
+            .store(is_java_base, Ordering::Release);
+        Ok(())
+    }
+
+    /// Borrowed variant of [`Self::set_module_name`] that avoids allocating a `String` for
+    /// `"java.base"` classes during parallel CDS pre-construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock is poisoned.
+    pub fn set_module_name_str(&self, module: Option<&str>) -> Result<()> {
+        static JAVA_BASE: OnceLock<Arc<str>> = OnceLock::new();
+        let is_java_base = module == Some("java.base");
+        let shared = module.map(|m| {
+            if m == "java.base" {
+                Arc::clone(JAVA_BASE.get_or_init(|| Arc::from("java.base")))
+            } else {
+                Arc::from(m)
+            }
+        });
+        let mut module_name = self
+            .module_name
+            .write()
+            .map_err(|error| PoisonedLock(error.to_string()))?;
+        *module_name = shared;
+        self.is_java_base_module
+            .store(is_java_base, Ordering::Release);
         Ok(())
     }
 
@@ -807,32 +1083,91 @@ impl Class {
         self.metaspace_charged.store(false, Ordering::Release);
     }
 
-    /// Returns `true` if `method` is an empty, non-native, non-abstract, non-synchronized
-    /// `finalize()V` override (`return;` only). Matching `HotSpot`'s `ClassFileParser`
-    /// optimization, classes whose resolved `finalize()V` is empty (e.g. `sun.java2d.SunGraphics2D`
-    /// overriding `java.awt.Graphics.finalize()`) do not require `java.lang.ref.Finalizer`
-    /// registration.
-    #[inline]
-    pub(crate) fn is_empty_finalize(method: &Method) -> bool {
-        !method.is_native()
-            && !method.is_abstract()
-            && !method
-                .access_flags()
-                .contains(MethodAccessFlags::SYNCHRONIZED)
-            && matches!(
-                method.code().as_slice(),
-                [ristretto_classfile::attributes::Instruction::Return]
-            )
-    }
-
     /// Returns `true` if this class (excluding `java/lang/Object`) declares a non-empty instance
     /// `finalize()V` override.
+    #[inline]
     #[must_use]
-    pub fn declares_finalizer(&self) -> bool {
-        self.name() != "java/lang/Object"
-            && self
-                .method("finalize", "()V")
-                .is_some_and(|m| !m.is_static() && !m.is_private() && !Self::is_empty_finalize(&m))
+    pub const fn declares_finalizer(&self) -> bool {
+        self.declares_finalizer
+    }
+
+    /// Returns `true` if this class/interface declares at least one non-abstract, non-static method.
+    #[inline]
+    #[must_use]
+    pub const fn has_default_methods(&self) -> bool {
+        self.has_default_methods
+    }
+
+    /// Returns `true` if this class file carries a `PermittedSubclasses` attribute (sealed type).
+    #[inline]
+    #[must_use]
+    pub const fn is_sealed(&self) -> bool {
+        self.is_sealed
+    }
+
+    /// Computes a 2-bit 64-bit Bloom mask for a method name.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only low 6 bits of FNV-1a hash are used for Bloom bit positions"
+    )]
+    pub(crate) fn final_method_name_bloom(name: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let b1 = (h as u32) & 63;
+        let b2 = ((h >> 16) as u32) & 63;
+        (1u64 << b1) | (1u64 << b2)
+    }
+
+    /// Returns the 64-bit Bloom filter of non-static, non-private `final` method names declared
+    /// directly by this class.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn final_methods_bloom(&self) -> u64 {
+        self.final_methods_bloom
+    }
+
+    /// Returns the cumulative 64-bit Bloom filter of `final` instance method names across this
+    /// class and all of its superclasses (valid once linked).
+    #[inline]
+    #[must_use]
+    pub(crate) fn inherited_final_methods_bloom(&self) -> u64 {
+        self.inherited_final_methods_bloom.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if this class has at least one direct linked interface without cloning.
+    #[inline]
+    #[must_use]
+    pub fn has_interfaces_fast(&self) -> bool {
+        self.interfaces
+            .read()
+            .is_ok_and(|ifaces| !ifaces.is_empty())
+    }
+
+    /// Returns `true` once verified that this class and every transitive supertype share the same
+    /// defining class loader.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_homogeneous_loader_hierarchy(&self) -> bool {
+        self.homogeneous_loader_hierarchy.load(Ordering::Acquire)
+    }
+
+    /// Marks this class's entire supertype hierarchy as sharing a single defining class loader.
+    #[inline]
+    pub(crate) fn mark_homogeneous_loader_hierarchy(&self) {
+        self.homogeneous_loader_hierarchy
+            .store(true, Ordering::Release);
+    }
+
+    /// Returns the precomputed method metadata byte estimate used for VM metaspace accounting.
+    #[inline]
+    #[must_use]
+    pub const fn estimated_method_bytes(&self) -> u64 {
+        self.estimated_method_bytes
     }
 
     /// Returns `true` if any linked subclass of this class overrides `java/lang/Object.finalize()V`.
@@ -846,6 +1181,36 @@ impl Class {
     #[inline]
     pub fn mark_finalizable_subclass(&self) {
         self.has_finalizable_subclass.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if this class's `java.lang.Class` mirror has been registered in
+    /// `ClassRegistry`.
+    #[inline]
+    #[must_use]
+    pub fn is_mirror_registered(&self) -> bool {
+        self.mirror_registered.load(Ordering::Acquire)
+    }
+
+    /// Marks this class's `java.lang.Class` mirror as registered in `ClassRegistry`.
+    #[inline]
+    pub fn mark_mirror_registered(&self) {
+        self.mirror_registered.store(true, Ordering::Release);
+    }
+
+    /// Returns the raw [`ObjectHeader`] pointer of the canonical `java.lang.Module` last verified
+    /// on this class's mirror (or null if not yet bound to a canonical module).
+    #[inline]
+    #[must_use]
+    pub fn canonical_module_header(&self) -> *mut ObjectHeader {
+        self.canonical_module_header.load(Ordering::Acquire)
+    }
+
+    /// Records the raw [`ObjectHeader`] pointer of the canonical `java.lang.Module` bound to this
+    /// class's mirror.
+    #[inline]
+    pub fn set_canonical_module_header(&self, header: *mut ObjectHeader) {
+        self.canonical_module_header
+            .store(header, Ordering::Release);
     }
 
     /// Get the resolved base element definition of an object array.
@@ -1097,6 +1462,21 @@ impl Class {
         self.unloadable
     }
 
+    /// Returns `true` if this class lives in a standard JDK/platform package (`java/`, `jdk/`,
+    /// `sun/`, etc.).
+    #[inline]
+    #[must_use]
+    pub const fn is_jdk_class(&self) -> bool {
+        self.jdk_class
+    }
+
+    /// Returns `true` if this class is `jdk/internal/vm/vector/VectorSupport`.
+    #[inline]
+    #[must_use]
+    pub const fn is_vector_support(&self) -> bool {
+        self.vector_support
+    }
+
     /// Returns the raw [`ObjectHeader`] pointer of this class's `java.lang.Class` mirror, or null
     /// if no mirror has been attached or the class has been cleared for unloading.
     #[inline]
@@ -1121,15 +1501,10 @@ impl Class {
     /// Estimates this class's metaspace footprint in bytes (matching VM metaspace accounting).
     #[must_use]
     pub fn estimated_metaspace_bytes(&self) -> u64 {
-        let method_bytes: u64 = self
-            .methods()
-            .iter()
-            .map(|m| m.code().len() as u64 + 64)
-            .sum();
         256u64
             .saturating_add((self.class_file.constant_pool.len() as u64).saturating_mul(24))
             .saturating_add((self.class_file.fields.len() as u64).saturating_mul(48))
-            .saturating_add(method_bytes)
+            .saturating_add(self.estimated_method_bytes)
     }
 
     /// Visits all off-heap managed references owned by this unloadable class during GC marking.
@@ -1255,22 +1630,31 @@ impl Class {
     ///
     /// # Errors
     ///
-    /// if the parent class cannot be set due to a poisoned lock.
+    /// Returns an error if the parent lock is poisoned, or if attempting to change the superclass
+    /// of a class whose layout has already been finalized or whose GC type descriptor has already
+    /// been registered.
     pub fn set_parent(&self, parent: Option<Arc<Self>>) -> Result<()> {
         let mut parent_guard = self
             .parent
             .write()
             .map_err(|error| PoisonedLock(error.to_string()))?;
-        if self.is_linked() {
+        let is_linked = self.is_linked();
+        let has_gc_type_id = self.cached_collector.load(Ordering::Acquire) != 0
+            || self.extra_type_ids.get().is_some()
+            || self.layout_frozen.load(Ordering::Acquire);
+        if is_linked || has_gc_type_id {
             let same = match (&*parent_guard, &parent) {
                 (Some(old), Some(new)) => Arc::ptr_eq(old, new),
                 (None, None) => true,
                 _ => false,
             };
             if !same {
-                return Err(InternalError(
-                    ["Cannot change superclass of linked ", self.name()].concat(),
-                ));
+                let reason = if is_linked {
+                    "Cannot change superclass of linked "
+                } else {
+                    "Cannot change superclass after GC type registration for "
+                };
+                return Err(InternalError([reason, self.name()].concat()));
             }
         }
         *parent_guard = parent;
@@ -1362,6 +1746,12 @@ impl Class {
         self.verification.get().is_some()
     }
 
+    /// Whether bytecode verification has completed successfully (`Ok(())`) for this class.
+    #[must_use]
+    pub fn is_verified_ok(&self) -> bool {
+        matches!(self.verification.get(), Some(Ok(())))
+    }
+
     /// Whether the superclass, interfaces and field layout have been finalized.
     #[must_use]
     pub fn is_linked(&self) -> bool {
@@ -1378,7 +1768,7 @@ impl Display for Class {
 impl Eq for Class {}
 
 impl Hash for Class {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+    fn hash<H: Hasher>(&self, state: &mut H) {
         self.name().hash(state);
     }
 }
@@ -1410,7 +1800,13 @@ impl PartialEq for Class {
             && *self_interfaces == *other_interfaces
             && self.static_fields == other.static_fields
             && self.object_fields == other.object_fields
-            && self.methods == other.methods
+            && self.methods.len() == other.methods.len()
+            && self.methods.iter().all(|entry| {
+                other
+                    .methods
+                    .get(entry)
+                    .is_some_and(|other_entry| entry.0 == other_entry.0)
+            })
             && self_object == other_object
     }
 }

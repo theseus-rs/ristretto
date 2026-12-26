@@ -7,12 +7,11 @@ use super::{
     with_fast_jit_stack,
 };
 use crate::JavaError::NullPointerException;
-#[cfg(all(test, not(target_family = "wasm")))]
-use crate::Thread;
-use crate::VM;
+use crate::call_site_cache::ResolvedCallSite;
 #[cfg(all(test, not(target_family = "wasm")))]
 use crate::instruction::check_new_target;
 use crate::instruction::{invoke_method_handle_for_indy, resolve_call_site_for_class_file};
+use crate::{Thread, VM};
 use ristretto_classfile::{BaseType, FieldType};
 #[cfg(all(test, not(target_family = "wasm")))]
 use ristretto_classfile::{ClassAccessFlags, JavaStr, MethodAccessFlags, ReferenceKind};
@@ -159,7 +158,7 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                     let indy_desc_str = desc.to_str_lossy().into_owned();
                     let (param_types, ret_type) = FieldType::parse_method_descriptor(desc)?;
 
-                    let call_site = resolve_call_site_for_class_file(
+                    let resolved_site = resolve_call_site_for_class_file(
                         &thread,
                         &caller_class,
                         &caller_method,
@@ -168,6 +167,67 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                         cp_index,
                     )
                     .await?;
+
+                    let parameters = if let Some(pre) = pre_rooted_params {
+                        pre
+                    } else {
+                        let mut p = Vec::with_capacity(param_types.len());
+                        for (ft, raw) in param_types.iter().zip(raw_args_for_async.iter().copied())
+                        {
+                            p.push(decode_field_bits(&gc, ft, raw as i64));
+                        }
+                        p
+                    };
+
+                    let call_site = match resolved_site {
+                        ResolvedCallSite::LambdaConstant(value) => {
+                            return Ok::<_, crate::Error>(IndySlowOutcome::Constant {
+                                value,
+                                ret_type,
+                            });
+                        }
+                        ResolvedCallSite::LambdaConstruct {
+                            lambda_class,
+                            constructor,
+                        } => {
+                            if let Some((type_id, alloc_size, ctor_fn)) =
+                                try_compile_lambda_constructor_fast(
+                                    &vm,
+                                    &thread,
+                                    &gc,
+                                    &lambda_class,
+                                    &constructor,
+                                    &param_types,
+                                    ret_type.as_ref(),
+                                    caller_unloadable,
+                                )
+                                .await?
+                            {
+                                return Ok(IndySlowOutcome::ConstructFast {
+                                    target_class: lambda_class,
+                                    ctor_method: constructor,
+                                    type_id,
+                                    alloc_size,
+                                    ctor_fn,
+                                    parameters,
+                                });
+                            }
+                            let obj = GcObject::try_new_instance_async(&gc, &lambda_class).await?;
+                            let new_val = Value::Object(Some(obj));
+                            let mut ctor_params = Vec::with_capacity(parameters.len() + 1);
+                            ctor_params.push(new_val.clone());
+                            ctor_params.extend(parameters);
+                            let _ = thread
+                                .execute(&lambda_class, &constructor, &ctor_params)
+                                .await?;
+                            return Ok(IndySlowOutcome::Executed {
+                                result: new_val,
+                                ret_type,
+                                mark_slow_only: false,
+                            });
+                        }
+                        ResolvedCallSite::JavaCallSite(call_site) => call_site,
+                    };
 
                     let is_frozen_constant_call_site = is_frozen_constant_call_site(&call_site);
 
@@ -183,17 +243,6 @@ pub(super) extern "C" fn jit_fast_invokedynamic_slow(
                                 )
                                 .await?
                         };
-
-                    let parameters = if let Some(pre) = pre_rooted_params {
-                        pre
-                    } else {
-                        let mut p = Vec::with_capacity(param_types.len());
-                        for (ft, raw) in param_types.iter().zip(raw_args_for_async.iter().copied())
-                        {
-                            p.push(decode_field_bits(&gc, ft, raw as i64));
-                        }
-                        p
-                    };
 
                     if ic_state == IndyIc::UNRESOLVED && is_frozen_constant_call_site {
                         if let Some(const_val) = try_extract_constant_value(
@@ -969,6 +1018,56 @@ async fn resolve_member_descriptor(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compiles a native-linked capturing lambda constructor for IndyIc::CONSTRUCT_FAST"
+)]
+async fn try_compile_lambda_constructor_fast(
+    vm: &Arc<VM>,
+    thread: &Arc<Thread>,
+    gc: &Arc<ristretto_gc::GarbageCollector>,
+    lambda_class: &Arc<Class>,
+    constructor: &Arc<Method>,
+    param_types: &[FieldType],
+    ret_type: Option<&FieldType>,
+    caller_unloadable: bool,
+) -> crate::Result<Option<(u32, u32, Arc<FastFunction>)>> {
+    if !matches!(ret_type, Some(FieldType::Object(_)))
+        || (!caller_unloadable && lambda_class.is_unloadable())
+    {
+        return Ok(None);
+    }
+    let layout = lambda_class.instance_layout()?;
+    let instance_size = layout.instance_size;
+    if layout.reference_kind.is_some()
+        || (instance_size as usize) > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE
+    {
+        return Ok(None);
+    }
+    let Some(compiler) = vm.compiler() else {
+        return Ok(None);
+    };
+    let Some(ctor_fn) = compiler
+        .compile_fast_eager(vm, thread, lambda_class, constructor)
+        .await
+    else {
+        return Ok(None);
+    };
+    if ctor_fn.return_kind() != FastValueKind::Void
+        || ctor_fn.arg_kinds().len() != param_types.len() + 1
+        || ctor_fn.arg_kinds().first() != Some(&FastValueKind::Object)
+    {
+        return Ok(None);
+    }
+    for (&actual_kind, ft) in ctor_fn.arg_kinds().iter().skip(1).zip(param_types.iter()) {
+        if actual_kind != field_type_to_fast_kind(ft) {
+            return Ok(None);
+        }
+    }
+    let type_id = lambda_class.gc_type_id(gc)?;
+    Ok(Some((type_id, instance_size, ctor_fn)))
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 #[expect(
     clippy::too_many_lines,
@@ -1026,7 +1125,8 @@ async fn try_resolve_constructor_fast(
     else {
         return Ok(None);
     };
-    if is_holder_class(target_class.name()) || check_new_target(&target_class).is_err() {
+    if mh_compile::is_holder_class(target_class.name()) || check_new_target(&target_class).is_err()
+    {
         return Ok(None);
     }
     if !target_class.is_initialized()? {

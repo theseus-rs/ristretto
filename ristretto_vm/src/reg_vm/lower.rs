@@ -12,8 +12,8 @@ use super::ir::{
     RegTableSwitch, ReturnNarrow, SyncEntry, SyncSlot,
 };
 use cfg::{
-    PendingLookupSwitch, PendingPatch, PendingTableSwitch, SlotCat, VReg, VSlot, analyze_cfg,
-    branch_target_for_offset, compute_param_local_slots, iload_local, local_load_info,
+    PendingLookupSwitch, PendingPatch, PendingTableSwitch, SlotCat, StackCats, VReg, VSlot,
+    analyze_cfg, branch_target_for_offset, compute_param_local_slots, iload_local, local_load_info,
     local_store_index, lookup_method_return_kind, lookup_method_sig, return_narrow_for,
 };
 use ristretto_classfile::ClassFile;
@@ -945,13 +945,12 @@ pub(crate) fn lower_method(
     method: &Method,
 ) -> Option<Arc<RegProgram>> {
     let code = method.code();
-    let cfg = analyze_cfg(class_file, method)?;
-
     // Reserve +1 scratch register at the top of the register window for rare dup/swap cycles.
     let total_regs = method.max_locals() + method.max_stack() + 1;
     if total_regs > MAX_REGISTERS || method.max_locals() > 240 {
         return None;
     }
+    let cfg = analyze_cfg(class_file, method)?;
     let max_locals = u8::try_from(method.max_locals()).ok()?;
     let num_regs = u8::try_from(total_regs).ok()?;
     let param_local_slots = compute_param_local_slots(method)?;
@@ -982,12 +981,16 @@ pub(crate) fn lower_method(
     let mut need_canonical_reset = true;
 
     while idx < n {
-        let entry_cats_opt = cfg.entry_cats.get(idx).and_then(Option::as_ref);
-        let Some(entry_cats) = entry_cats_opt else {
+        let entry_cats = cfg
+            .entry_cats
+            .get(idx)
+            .copied()
+            .unwrap_or(StackCats::UNVISITED);
+        if !entry_cats.is_visited() {
             idx += 1;
             need_canonical_reset = true;
             continue;
-        };
+        }
 
         let is_leader = *cfg.is_leader.get(idx).unwrap_or(&false);
         if is_leader && !need_canonical_reset {
@@ -996,11 +999,11 @@ pub(crate) fn lower_method(
         }
         if is_leader || need_canonical_reset {
             l.vstack.clear();
-            for (depth, &cat) in entry_cats.iter().enumerate() {
+            for depth in 0..entry_cats.len() {
                 let r = l.stack_reg(depth)?;
                 l.vstack.push(VSlot {
                     vreg: VReg::Reg(r),
-                    cat,
+                    cat: entry_cats.get(depth),
                 });
             }
             need_canonical_reset = false;
@@ -1091,8 +1094,7 @@ pub(crate) fn lower_method(
             && cfg
                 .entry_cats
                 .get(patch.target_jvm_idx)
-                .and_then(Option::as_ref)
-                .is_some_and(Vec::is_empty)
+                .is_some_and(|st| st.is_visited() && st.is_empty())
             && jvm_to_reg_pc.get(patch.target_jvm_idx).copied() == Some(target_pc)
             && let Ok(target_jvm_u32) = u32::try_from(patch.target_jvm_idx)
         {

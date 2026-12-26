@@ -266,7 +266,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             declaring_class.clone(),
                             method.clone(),
                             invoke_kind,
-                            method.descriptor().to_owned(),
+                            method.descriptor(),
                             intrinsic,
                         ))
                     } else {
@@ -282,7 +282,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     let (parameters, ret_tag, recv_tid) = if let Some(pre) = pre_rooted {
                         pre
                     } else {
-                        let desc = JavaStr::cow_from_str(&resolved.method_descriptor);
+                        let desc = JavaStr::cow_from_str(resolved.method_descriptor());
                         if let Some(parsed) = decode_raw_args_and_ret_tag(
                             &gc,
                             desc.as_bytes(),
@@ -504,7 +504,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                         && !thread.has_mounted_continuation()
                         && intrinsic.is_none()
                         && !resolved.is_polymorphic
-                        && resolved.call_site_type.is_none()
+                        && !resolved.has_call_site_type()
                         && !target_method.is_native();
 
                     // Reuse an already-compiled fast callee immediately without re-entering the
@@ -535,6 +535,11 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                     // unified Fast-JIT lowering and lock-free `CallIc::MH_FAST` dispatch.
                     let is_poly_mh = resolved.is_polymorphic
                         && target_class.name() == "java/lang/invoke/MethodHandle";
+                    let call_site = resolved.call_site_info();
+                    let call_site_mt = match &call_site {
+                        Some(crate::frame::PolymorphicSite::MethodType(v)) => Some(v),
+                        _ => None,
+                    };
                     if is_poly_mh
                         && let Some(mh_dispatch_tbl) = mh_dispatch_snapshot
                         && !vm.is_debug_active()
@@ -547,8 +552,8 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             compiler,
                             &caller_class,
                             target_method.name(),
-                            &resolved.method_descriptor,
-                            resolved.call_site_type_value().as_ref(),
+                            resolved.method_descriptor(),
+                            call_site_mt,
                             &parameters,
                             &mh_dispatch_tbl,
                         )
@@ -561,7 +566,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             target_class,
                             target_method,
                             parameters,
-                            call_site_type: resolved.call_site_type_value(),
+                            call_site,
                         });
                     }
 
@@ -597,13 +602,12 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             devirtualizable,
                         });
                     }
-                    let call_site_type = resolved.call_site_type_value();
                     let result = thread
                         .execute_from_fast_jit(
                             &target_class,
                             &target_method,
                             &parameters,
-                            call_site_type.as_ref(),
+                            call_site,
                         )
                         .await?;
                     if target_class.name().starts_with("jdk/incubator/vector/")
@@ -656,7 +660,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                             target_class,
                             target_method,
                             parameters,
-                            call_site_type,
+                            call_site,
                             ..
                         } => {
                             thread_fin
@@ -664,7 +668,7 @@ pub(super) extern "C" fn jit_fast_invoke_slow(
                                     &target_class,
                                     &target_method,
                                     &parameters,
-                                    call_site_type.as_ref(),
+                                    call_site,
                                 )
                                 .await
                         }
@@ -969,7 +973,7 @@ enum InvokeSlowOutcome {
         target_class: Arc<Class>,
         target_method: Arc<Method>,
         parameters: Vec<Value>,
-        call_site_type: Option<Value>,
+        call_site: Option<crate::frame::PolymorphicSite>,
     },
     Executed {
         result: Option<Value>,

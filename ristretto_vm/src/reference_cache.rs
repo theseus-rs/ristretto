@@ -1,9 +1,10 @@
 //! VM-owned reference tables, indexed by constant pool index within each caller class/version.
 
-use dashmap::DashMap;
+use ahash::AHashMap;
 use portable_atomic::{AtomicU64, Ordering as PortableOrdering};
 use ristretto_classfile::ClassFile;
 use ristretto_classloader::Class;
+use ristretto_gc::sync::RwLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -40,21 +41,32 @@ impl<T> ClassReferences<T> {
     }
 }
 
+type ReferenceMap<T> = AHashMap<(usize, usize), Arc<ClassReferences<T>>>;
+
+#[derive(Debug)]
+struct ReferenceCacheInner<T> {
+    classes: ReferenceMap<T>,
+    /// Secondary index containing only tables whose declaring class is unloadable so Young GC root
+    /// tracing runs in O(unloadable) instead of scanning all boot/app class tables.
+    unloadable: ReferenceMap<T>,
+}
+
 /// The map is consulted once per frame; hits use the frame's indexed table directly.
 #[derive(Debug)]
 pub(crate) struct ReferenceCache<T> {
-    classes: DashMap<(usize, usize), Arc<ClassReferences<T>>>,
-    /// Secondary index containing only tables whose declaring class is unloadable so Young GC root
-    /// tracing runs in O(unloadable) instead of scanning all boot/app class tables.
-    unloadable: DashMap<(usize, usize), Arc<ClassReferences<T>>>,
+    inner: RwLock<ReferenceCacheInner<T>>,
+    has_unloadable: AtomicBool,
     epoch: AtomicU64,
 }
 
 impl<T: Default> ReferenceCache<T> {
     pub(crate) fn new() -> Self {
         Self {
-            classes: DashMap::new(),
-            unloadable: DashMap::new(),
+            inner: RwLock::new(ReferenceCacheInner {
+                classes: AHashMap::default(),
+                unloadable: AHashMap::default(),
+            }),
+            has_unloadable: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
         }
     }
@@ -62,6 +74,21 @@ impl<T: Default> ReferenceCache<T> {
     #[inline]
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(PortableOrdering::Acquire)
+    }
+
+    /// Returns an existing reference table for `(class, class_file)` without allocating one.
+    #[inline]
+    pub(crate) fn try_for_class_file(
+        &self,
+        class: &Arc<Class>,
+        class_file: Option<&Arc<ClassFile<'static>>>,
+    ) -> Option<Arc<ClassReferences<T>>> {
+        let class_ptr = Arc::as_ptr(class) as usize;
+        let cf_ptr = match class_file {
+            Some(cf) => Arc::as_ptr(cf) as usize,
+            None => std::ptr::from_ref(class.class_file()) as usize,
+        };
+        self.inner.read().classes.get(&(class_ptr, cf_ptr)).cloned()
     }
 
     pub(crate) fn for_class(&self, class: &Arc<Class>) -> Arc<ClassReferences<T>> {
@@ -87,56 +114,59 @@ impl<T: Default> ReferenceCache<T> {
             ),
         };
         let identity = (class_ptr, cf_ptr);
-        if let Some(entries) = self.classes.get(&identity) {
-            return entries.clone();
+        if let Some(entries) = self.inner.read().classes.get(&identity) {
+            return Arc::clone(entries);
         }
-        let table = self
-            .classes
-            .entry(identity)
-            .or_insert_with(|| {
-                Arc::new(ClassReferences {
-                    class: class.clone(),
-                    _class_file: class_file.cloned(),
-                    invalidated: AtomicBool::new(false),
-                    // CP indices start at one; the length includes wide constant placeholders.
-                    entries: std::iter::repeat_with(|| T::default())
-                        .take(cp_len + 1)
-                        .collect(),
-                })
+        let mut inner = self.inner.write();
+        let table = Arc::clone(inner.classes.entry(identity).or_insert_with(|| {
+            Arc::new(ClassReferences {
+                class: class.clone(),
+                _class_file: class_file.cloned(),
+                invalidated: AtomicBool::new(false),
+                // CP indices start at one; the length includes wide constant placeholders.
+                entries: std::iter::repeat_with(|| T::default())
+                    .take(cp_len + 1)
+                    .collect(),
             })
-            .clone();
+        }));
         if class.is_unloadable() {
-            self.unloadable
+            inner
+                .unloadable
                 .entry(identity)
-                .or_insert_with(|| table.clone());
+                .or_insert_with(|| Arc::clone(&table));
+            self.has_unloadable.store(true, Ordering::Release);
         }
         table
     }
 
     /// Invalidate all existing tables and remove them so subsequent lookups re-resolve cleanly.
     pub(crate) fn clear(&self) {
-        self.epoch.fetch_add(1, PortableOrdering::AcqRel);
-        for entry in &self.classes {
-            entry.value().invalidate();
+        let mut inner = self.inner.write();
+        for table in inner.classes.values() {
+            table.invalidate();
         }
-        self.classes.clear();
-        self.unloadable.clear();
+        inner.classes.clear();
+        inner.unloadable.clear();
+        self.has_unloadable.store(false, Ordering::Release);
+        self.epoch.fetch_add(1, PortableOrdering::AcqRel);
     }
 
     /// Visits every cached table whose caller class satisfies `filter`.
     pub(crate) fn for_each_table(&self, mut f: impl FnMut(usize, &ClassReferences<T>)) {
-        for entry in &self.classes {
-            f(entry.key().0, entry.value());
+        let inner = self.inner.read();
+        for (&(class_ptr, _), table) in &inner.classes {
+            f(class_ptr, table);
         }
     }
 
     /// Visits only cached tables owned by unloadable classes (O(unloadable) Young GC fast path).
     pub(crate) fn for_each_unloadable_table(&self, mut f: impl FnMut(usize, &ClassReferences<T>)) {
-        if self.unloadable.is_empty() {
+        if !self.has_unloadable.load(Ordering::Acquire) {
             return;
         }
-        for entry in &self.unloadable {
-            f(entry.key().0, entry.value());
+        let inner = self.inner.read();
+        for (&(class_ptr, _), table) in &inner.unloadable {
+            f(class_ptr, table);
         }
     }
 
@@ -146,19 +176,99 @@ impl<T: Default> ReferenceCache<T> {
         &self,
         mut keep: impl FnMut(usize, &ClassReferences<T>) -> bool,
     ) {
-        self.classes.retain(|&identity @ (class_ptr, _), table| {
+        let mut inner = self.inner.write();
+        let mut removed = Vec::new();
+        inner.classes.retain(|&identity @ (class_ptr, _), table| {
             if keep(class_ptr, table) {
                 true
             } else {
                 table.invalidate();
-                self.unloadable.remove(&identity);
+                removed.push(identity);
                 false
             }
         });
+        if !removed.is_empty() {
+            if !inner.unloadable.is_empty() {
+                for identity in removed {
+                    inner.unloadable.remove(&identity);
+                }
+                if inner.unloadable.is_empty() {
+                    self.has_unloadable.store(false, Ordering::Release);
+                }
+            }
+            self.epoch.fetch_add(1, PortableOrdering::AcqRel);
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.classes.len()
+        self.inner.read().classes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::{ClassAccessFlags, ClassFile, ConstantPool, JAVA_21};
+
+    fn make_class(name: &str, unloadable: bool) -> crate::Result<Arc<Class>> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(name)?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let cf = ClassFile {
+            version: JAVA_21,
+            constant_pool: cp,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            this_class,
+            super_class,
+            ..Default::default()
+        };
+        if unloadable {
+            Ok(Class::from_hidden_with_options(None, cf, 1, false)?)
+        } else {
+            Ok(Class::from(None, cf)?)
+        }
+    }
+
+    #[test]
+    fn retain_with_invalidation_bumps_epoch_and_clears_unloadable() -> crate::Result<()> {
+        let cache: ReferenceCache<u32> = ReferenceCache::new();
+        let perm = make_class("PermCacheClass", false)?;
+        let unload = make_class("UnloadCacheClass", true)?;
+        assert!(!perm.is_unloadable());
+        assert!(unload.is_unloadable());
+
+        let perm_table = cache.for_class(&perm);
+        let unload_table = cache.for_class(&unload);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.epoch(), 0);
+
+        let mut unload_count = 0usize;
+        cache.for_each_unloadable_table(|_, _| unload_count += 1);
+        assert_eq!(unload_count, 1);
+
+        // Retaining everything must NOT bump epoch.
+        cache.retain_with_invalidation(|_, _| true);
+        assert_eq!(cache.epoch(), 0);
+        assert!(!perm_table.is_invalidated());
+        assert!(!unload_table.is_invalidated());
+
+        // Evicting only `unload` must invalidate it, bump epoch, and empty the unloadable index.
+        let unload_ptr = Arc::as_ptr(&unload) as usize;
+        cache.retain_with_invalidation(|ptr, _| ptr != unload_ptr);
+        assert_eq!(cache.epoch(), 1);
+        assert!(!perm_table.is_invalidated());
+        assert!(unload_table.is_invalidated());
+        assert_eq!(cache.len(), 1);
+        let mut remaining_unloadable = 0usize;
+        cache.for_each_unloadable_table(|_, _| remaining_unloadable += 1);
+        assert_eq!(remaining_unloadable, 0);
+
+        // `clear()` must invalidate remaining tables, bump epoch, and empty both indices.
+        cache.clear();
+        assert_eq!(cache.epoch(), 2);
+        assert!(perm_table.is_invalidated());
+        assert_eq!(cache.len(), 0);
+        Ok(())
     }
 }

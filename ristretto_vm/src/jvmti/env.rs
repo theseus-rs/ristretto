@@ -864,7 +864,7 @@ impl JvmtiEnv {
             return JVMTI_CLASS_STATUS_ARRAY;
         }
         let mut status = 0;
-        if class.is_verified() {
+        if class.is_verified_ok() {
             status |= JVMTI_CLASS_STATUS_VERIFIED;
         }
         if class.is_linked() {
@@ -1269,7 +1269,7 @@ pub(crate) async fn collect_loaded_classes(vm: &VM) -> Vec<Arc<Class>> {
     };
 
     // Walk built-in loader chain (jar / app -> platform -> bootstrap).
-    let mut current = Some(vm.class_loader().read().await.clone());
+    let mut current = Some(vm.root_class_loader().clone());
     while let Some(loader) = current {
         for class in loader.loaded_classes().await {
             push_unique(class);

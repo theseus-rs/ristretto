@@ -1,3 +1,4 @@
+use crate::locale::detect_default_locale;
 use crate::properties;
 use ahash::AHashMap;
 use ristretto_classfile::VersionSpecification::GreaterThanOrEqual;
@@ -9,8 +10,13 @@ use ristretto_types::JavaObject;
 use ristretto_types::Thread;
 use ristretto_types::VM;
 use ristretto_types::{Parameters, Result};
+use std::path::MAIN_SEPARATOR_STR;
 use std::sync::Arc;
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "populates indexed JDK 17/21/25 platform properties directly without intermediate map"
+)]
 #[intrinsic_method(
     "jdk/internal/util/SystemProps$Raw.platformProperties()[Ljava/lang/String;",
     GreaterThanOrEqual(JAVA_17)
@@ -21,97 +27,137 @@ pub async fn platform_properties<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
     let string_array_class = thread.class("[Ljava/lang/String;").await?;
-    let system_properties = &mut properties::system(&thread).await?;
     let java_version = vm.java_major_version();
 
-    // VM properties must be returned in a specific order as they are accessed by array index.
-    let mut properties: Vec<Value> = Vec::new();
-    push_property(system_properties, &mut properties, "user.country")?;
-    push_property(system_properties, &mut properties, "user.language")?;
-    push_property(system_properties, &mut properties, "user.script")?;
-    push_property(system_properties, &mut properties, "user.variant")?;
+    // Reuse shared Java String instances for repeated values (17 empty strings, UTF-8, locale,
+    // native encoding) and avoid computing/allocating VM-only properties discarded by this call.
+    let empty = "".to_object(&thread).await?;
+    let utf8 = "UTF-8".to_object(&thread).await?;
+    let (language_str, country_opt) = detect_default_locale();
+    let language = language_str.to_object(&thread).await?;
+    let country = match country_opt {
+        Some(c) if !c.is_empty() => c.to_object(&thread).await?,
+        _ => empty.clone(),
+    };
+    let native_enc_cow = properties::native_encoding();
+    let native_enc = if native_enc_cow.as_ref() == "UTF-8" {
+        utf8.clone()
+    } else {
+        native_enc_cow.as_ref().to_object(&thread).await?
+    };
+    let file_sep = MAIN_SEPARATOR_STR.to_object(&thread).await?;
+    let tmp_dir = properties::host_temp_dir().to_object(&thread).await?;
+    #[cfg(target_os = "windows")]
+    let line_sep = "\r\n".to_object(&thread).await?;
+    #[cfg(not(target_os = "windows"))]
+    let line_sep = "\n".to_object(&thread).await?;
+    let os_arch = properties::host_os_arch().to_object(&thread).await?;
+    let os_name = properties::host_os_name().to_object(&thread).await?;
+    let os_ver_str = properties::host_os_version();
+    let os_version = if os_ver_str.is_empty() {
+        empty.clone()
+    } else {
+        os_ver_str.to_object(&thread).await?
+    };
+    #[cfg(target_os = "windows")]
+    let path_sep = ";".to_object(&thread).await?;
+    #[cfg(not(target_os = "windows"))]
+    let path_sep = ":".to_object(&thread).await?;
+    let data_model = usize::BITS.to_string().to_object(&thread).await?;
+    #[cfg(target_endian = "little")]
+    let cpu_endian = "little".to_object(&thread).await?;
+    #[cfg(target_endian = "big")]
+    let cpu_endian = "big".to_object(&thread).await?;
+    #[cfg(target_endian = "little")]
+    let unicode_enc = "UnicodeLittle".to_object(&thread).await?;
+    #[cfg(target_endian = "big")]
+    let unicode_enc = "UnicodeBig".to_object(&thread).await?;
+    let current_dir = std::env::current_dir()
+        .map_err(|error| InternalError(error.to_string()))?
+        .to_string_lossy()
+        .into_owned()
+        .to_object(&thread)
+        .await?;
+    let user_home = properties::host_user_home().to_object(&thread).await?;
+    let user_name_str = properties::host_user_name();
+    let user_name = if user_name_str.is_empty() {
+        empty.clone()
+    } else {
+        user_name_str.to_object(&thread).await?
+    };
+
+    // Platform properties must be returned in exact index order expected by `SystemProps$Raw`.
+    let mut properties: Vec<Value> = Vec::with_capacity(42);
+    properties.push(country.clone()); // user.country
+    properties.push(language.clone()); // user.language
+    properties.push(empty.clone()); // user.script
+    properties.push(empty.clone()); // user.variant
     if java_version < JAVA_25.java() {
-        push_property(system_properties, &mut properties, "native.encoding")?;
+        properties.push(native_enc.clone()); // native.encoding
     }
-    push_property(system_properties, &mut properties, "file.separator")?;
-    push_property(system_properties, &mut properties, "format.country")?;
-    push_property(system_properties, &mut properties, "format.language")?;
-    push_property(system_properties, &mut properties, "format.script")?;
-    push_property(system_properties, &mut properties, "format.variant")?;
-    push_property(system_properties, &mut properties, "ftp.nonProxyHosts")?;
-    push_property(system_properties, &mut properties, "ftp.proxyHost")?;
-    push_property(system_properties, &mut properties, "ftp.proxyPort")?;
-    push_property(system_properties, &mut properties, "http.nonProxyHosts")?;
-    push_property(system_properties, &mut properties, "http.proxyHost")?;
-    push_property(system_properties, &mut properties, "http.proxyPort")?;
-    push_property(system_properties, &mut properties, "https.proxyHost")?;
-    push_property(system_properties, &mut properties, "https.proxyPort")?;
-    push_property(system_properties, &mut properties, "java.io.tmpdir")?;
-    push_property(system_properties, &mut properties, "line.separator")?;
+    properties.push(file_sep); // file.separator
+    properties.push(country); // format.country
+    properties.push(language); // format.language
+    properties.push(empty.clone()); // format.script
+    properties.push(empty.clone()); // format.variant
+    properties.push(empty.clone()); // ftp.nonProxyHosts
+    properties.push(empty.clone()); // ftp.proxyHost
+    properties.push(empty.clone()); // ftp.proxyPort
+    properties.push(empty.clone()); // http.nonProxyHosts
+    properties.push(empty.clone()); // http.proxyHost
+    properties.push(empty.clone()); // http.proxyPort
+    properties.push(empty.clone()); // https.proxyHost
+    properties.push(empty.clone()); // https.proxyPort
+    properties.push(tmp_dir); // java.io.tmpdir
+    properties.push(line_sep); // line.separator
     if java_version >= JAVA_25.java() {
-        push_property(system_properties, &mut properties, "native.encoding")?;
+        properties.push(native_enc.clone()); // native.encoding
     }
-    push_property(system_properties, &mut properties, "os.arch")?;
-    push_property(system_properties, &mut properties, "os.name")?;
-    push_property(system_properties, &mut properties, "os.version")?;
-    push_property(system_properties, &mut properties, "path.separator")?;
-    push_property(system_properties, &mut properties, "socksNonProxyHosts")?;
-    push_property(system_properties, &mut properties, "socksProxyHost")?;
-    push_property(system_properties, &mut properties, "socksProxyPort")?;
+    properties.push(os_arch); // os.arch
+    properties.push(os_name); // os.name
+    properties.push(os_version); // os.version
+    properties.push(path_sep); // path.separator
+    properties.push(empty.clone()); // socksNonProxyHosts
+    properties.push(empty.clone()); // socksProxyHost
+    properties.push(empty.clone()); // socksProxyPort
     if java_version >= JAVA_21.java() {
-        push_property(system_properties, &mut properties, "stderr.encoding")?;
+        properties.push(utf8.clone()); // stderr.encoding
         if java_version >= JAVA_25.java() {
-            push_property(system_properties, &mut properties, "stdin.encoding")?;
+            let stdin_cow = properties::console_input_encoding();
+            let stdin_enc = if stdin_cow.as_ref() == "UTF-8" {
+                utf8.clone()
+            } else if stdin_cow.as_ref() == native_enc_cow.as_ref() {
+                native_enc.clone()
+            } else {
+                stdin_cow.as_ref().to_object(&thread).await?
+            };
+            properties.push(stdin_enc); // stdin.encoding
         }
-        push_property(system_properties, &mut properties, "stdout.encoding")?;
+        properties.push(utf8.clone()); // stdout.encoding
     }
-    push_property(system_properties, &mut properties, "sun.arch.abi")?;
-    push_property(system_properties, &mut properties, "sun.arch.data.model")?;
-    push_property(system_properties, &mut properties, "sun.cpu.endian")?;
-    push_property(system_properties, &mut properties, "sun.cpu.isalist")?;
-    push_property(
-        system_properties,
-        &mut properties,
-        "sun.io.unicode.encoding",
-    )?;
-    push_property(system_properties, &mut properties, "sun.jnu.encoding")?;
-    push_property(system_properties, &mut properties, "sun.os.patch.level")?;
+    properties.push(empty.clone()); // sun.arch.abi
+    properties.push(data_model); // sun.arch.data.model
+    properties.push(cpu_endian); // sun.cpu.endian
+    properties.push(empty.clone()); // sun.cpu.isalist
+    properties.push(unicode_enc); // sun.io.unicode.encoding
+    properties.push(native_enc); // sun.jnu.encoding
+    properties.push(empty); // sun.os.patch.level
     if java_version <= JAVA_17.java() {
-        push_property(system_properties, &mut properties, "sun.stderr.encoding")?;
-        push_property(system_properties, &mut properties, "sun.stdout.encoding")?;
+        properties.push(utf8.clone()); // sun.stderr.encoding
+        properties.push(utf8); // sun.stdout.encoding
     }
-    push_property(system_properties, &mut properties, "user.dir")?;
-    push_property(system_properties, &mut properties, "user.home")?;
-    push_property(system_properties, &mut properties, "user.name")?;
+    properties.push(current_dir); // user.dir
+    properties.push(user_home); // user.home
+    properties.push(user_name); // user.name
 
     let reference = Reference::try_from((string_array_class, properties))?;
     let result = Value::try_new_object_async(vm.garbage_collector(), reference).await?;
     Ok(Some(result))
 }
 
-fn push_property(
-    system_properties: &mut AHashMap<&str, Value>,
-    properties: &mut Vec<Value>,
-    property_name: &str,
-) -> Result<()> {
-    let Some(value) = system_properties.remove(property_name) else {
-        return Err(InternalError(
-            ["Property not found: ", property_name].concat(),
-        ));
-    };
-    properties.push(value);
-    Ok(())
-}
-
-#[intrinsic_method(
-    "jdk/internal/util/SystemProps$Raw.vmProperties()[Ljava/lang/String;",
-    GreaterThanOrEqual(JAVA_17)
-)]
-pub async fn vm_properties<T: Thread + 'static>(
-    thread: Arc<T>,
-    _parameters: Parameters,
-) -> Result<Option<Value>> {
-    let vm = thread.vm()?;
+/// Collects the VM-supplied system properties (`java.home`, `java.class.path`, `java.vm.*`,
+/// `java.library.path`, AWT/font flags, and command-line `-D` properties).
+pub(crate) fn collect_vm_properties<V: VM>(vm: &V) -> AHashMap<String, String> {
     let java_home = vm.java_home();
     let class_path = vm.class_path().to_string();
     let vm_version = env!("CARGO_PKG_VERSION");
@@ -153,11 +199,11 @@ pub async fn vm_properties<T: Thread + 'static>(
     }
     system_properties
         .entry("java.library.path".to_string())
-        .or_insert_with(|| properties::default_java_library_path(&*vm));
+        .or_insert_with(|| properties::default_java_library_path(vm));
     // Propagate `--illegal-native-access` and `--enable-native-access` runtime arguments into
     // `jdk.module.*` system properties so `ModuleBootstrap` observes them directly.
-    properties::apply_native_access_properties(&*vm, &mut system_properties);
-    if crate::sun::awt::display_state::AwtDisplayState::is_headful(&*vm) {
+    properties::apply_native_access_properties(vm, &mut system_properties);
+    if crate::sun::awt::display_state::AwtDisplayState::is_headful(vm) {
         system_properties
             .entry("java.awt.headless".to_string())
             .or_insert_with(|| "false".to_string());
@@ -173,7 +219,7 @@ pub async fn vm_properties<T: Thread + 'static>(
         system_properties
             .entry("sun.java2d.metal".to_string())
             .or_insert_with(|| "false".to_string());
-    } else if vm.display_backend().is_some() {
+    } else if vm.has_display_backend() {
         system_properties
             .entry("java.awt.headless".to_string())
             .or_insert_with(|| "true".to_string());
@@ -190,8 +236,21 @@ pub async fn vm_properties<T: Thread + 'static>(
     system_properties
         .entry("sun.font.layout.ffm".to_string())
         .or_insert_with(|| "false".to_string());
+    system_properties
+}
 
-    let mut properties: Vec<Value> = Vec::with_capacity(system_properties.len());
+#[intrinsic_method(
+    "jdk/internal/util/SystemProps$Raw.vmProperties()[Ljava/lang/String;",
+    GreaterThanOrEqual(JAVA_17)
+)]
+pub async fn vm_properties<T: Thread + 'static>(
+    thread: Arc<T>,
+    _parameters: Parameters,
+) -> Result<Option<Value>> {
+    let vm = thread.vm()?;
+    let system_properties = collect_vm_properties(&*vm);
+
+    let mut properties: Vec<Value> = Vec::with_capacity(system_properties.len() * 2);
     for (key, value) in system_properties {
         let key = key.to_object(&thread).await?;
         let value = value.to_object(&thread).await?;
@@ -203,4 +262,32 @@ pub async fn vm_properties<T: Thread + 'static>(
     let reference = Reference::try_from((string_array_class, properties))?;
     let result = Value::try_new_object_async(vm.garbage_collector(), reference).await?;
     Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_platform_and_vm_properties_across_jdk_versions() -> Result<()> {
+        for thread in [
+            crate::test::java17_thread().await?.1,
+            crate::test::java21_thread().await?.1,
+            crate::test::java25_thread().await?.1,
+        ] {
+            let platform = platform_properties(Arc::clone(&thread), Parameters::default())
+                .await?
+                .expect("platform properties");
+            let platform_vals: Vec<Value> = platform.try_into()?;
+            assert!(platform_vals.len() >= 38);
+
+            let vm_props = vm_properties(thread, Parameters::default())
+                .await?
+                .expect("vm properties");
+            let vm_vals: Vec<Value> = vm_props.try_into()?;
+            assert!(vm_vals.len() >= 10);
+            assert_eq!(vm_vals.len() % 2, 0);
+        }
+        Ok(())
+    }
 }

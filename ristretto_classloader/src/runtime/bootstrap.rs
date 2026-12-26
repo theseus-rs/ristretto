@@ -112,6 +112,30 @@ pub async fn version_class_loader(version: &str) -> Result<(PathBuf, String, Arc
     .into())
 }
 
+/// Parses the `JAVA_VERSION` property value from a JDK `release` file.
+fn parse_release_java_version(release: &str) -> Option<String> {
+    let (_, value) = release.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "JAVA_VERSION").then_some((key, value))
+    })?;
+    Some(value.replace('"', "").trim().to_owned())
+}
+
+/// Synchronously reads the JDK version string from `java_home` (`version.txt` or `release`),
+/// matching [`home_class_loader`].
+#[must_use]
+pub fn read_java_home_version(java_home: &Path) -> Option<String> {
+    let version_file = java_home.join("version.txt");
+    if version_file.exists() {
+        return std::fs::read_to_string(version_file)
+            .ok()
+            .map(|s| s.trim().to_owned());
+    }
+    let release_file = java_home.join("release");
+    let release = std::fs::read_to_string(release_file).ok()?;
+    parse_release_java_version(&release)
+}
+
 /// Get a class loader for the given Java home.
 ///
 /// # Errors
@@ -125,31 +149,23 @@ pub async fn home_class_loader(java_home: &Path) -> Result<(PathBuf, String, Arc
     // number (e.g. 21.0.5.11.1) instead of a partial version in the release file JAVA_VERSION
     // property (e.g. 21.0.5).
     let java_version = if version_file.exists() {
-        let version_file = java_home.join("version.txt");
         #[cfg(target_family = "wasm")]
-        let java_version = std::fs::read_to_string(version_file)?;
+        let java_version = std::fs::read_to_string(&version_file)?;
         #[cfg(not(target_family = "wasm"))]
-        let java_version = tokio::fs::read_to_string(version_file).await?;
+        let java_version = tokio::fs::read_to_string(&version_file).await?;
         java_version.trim().to_string()
     } else {
         let release_file = java_home.join("release");
 
         #[cfg(target_family = "wasm")]
-        let release = std::fs::read_to_string(release_file)?;
+        let release = std::fs::read_to_string(&release_file)?;
         #[cfg(not(target_family = "wasm"))]
-        let release = tokio::fs::read_to_string(release_file).await?;
+        let release = tokio::fs::read_to_string(&release_file).await?;
 
-        let Some(java_version_line) = release
-            .lines()
-            .find(|line| line.starts_with("JAVA_VERSION"))
-        else {
+        let Some(java_version) = parse_release_java_version(&release) else {
             return Err(IoError("JAVA_VERSION not found in release file".to_string()).into());
         };
-        java_version_line
-            .split('=')
-            .next_back()
-            .unwrap_or_default()
-            .replace('"', "")
+        java_version
     };
 
     let class_path = get_class_path(&java_version, java_home)?;
@@ -202,12 +218,75 @@ pub async fn version_class_loader(version: &str) -> Result<(PathBuf, String, Arc
     version_class_loader_for_os(version, os, arch).await
 }
 
+/// Synchronously locates a cached local JDK home and version string for `version` without network
+/// I/O.
+///
+/// Checks environment overrides (`RISTRETTO_JDK_<MAJOR>_HOME`, `RISTRETTO_JDKS_DIR`,
+/// `RISTRETTO_JDK_HOME`) and the `~/.ristretto/<os>-<arch>/<version>` cache. The returned version
+/// string matches what [`version_class_loader`] produces for the same `version`, so Class Data
+/// Sharing archives can validate the JDK fingerprint and pre-seed the `jimage` cache before
+/// `lib/modules` is scanned.
+#[must_use]
+pub fn resolve_cached_java_home(version: &str) -> Option<(PathBuf, String)> {
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    use std::env;
+
+    let major = version.split('.').next().unwrap_or(version);
+    let env_key = format!("RISTRETTO_JDK_{major}_HOME");
+    if let Ok(path) = env::var(&env_key)
+        && !path.is_empty()
+    {
+        let home = PathBuf::from(path);
+        return read_java_home_version(&home).map(|resolved| (home, resolved));
+    }
+    if let Ok(dir) = env::var("RISTRETTO_JDKS_DIR")
+        && !dir.is_empty()
+    {
+        let home = Path::new(&dir).join(version);
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        return read_java_home_version(&home).map(|resolved| (home, resolved));
+        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        if home.exists() {
+            return read_java_home_version(&home).map(|resolved| (home, resolved));
+        }
+    }
+    if let Ok(path) = env::var("RISTRETTO_JDK_HOME")
+        && !path.is_empty()
+    {
+        let home = PathBuf::from(path);
+        return read_java_home_version(&home).map(|resolved| (home, resolved));
+    }
+
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        let (os, arch) = util::host_os_arch();
+        let installation_dir = cache_home_dir()
+            .join(".ristretto")
+            .join([os, "-", arch].concat())
+            .join(version);
+        if is_complete_installation(version, os, &installation_dir).unwrap_or(false) {
+            let java_home = java_home_for_os(os, installation_dir);
+            let resolved_version =
+                read_java_home_version(&java_home).unwrap_or_else(|| version.to_owned());
+            return Some((java_home, resolved_version));
+        }
+    }
+
+    None
+}
+
 /// Resolve the home directory used to cache JDK downloads. On native targets this is the user's
 /// home directory (`$HOME` on Unix, `%USERPROFILE%` on Windows). On wasi we fall back to the
 /// current directory because wasi does not expose a real home directory.
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 fn cache_home_dir() -> PathBuf {
     if let Ok(value) = env::var("HOME")
+        && !value.is_empty()
+    {
+        return PathBuf::from(value);
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(value) = env::var("USERPROFILE")
         && !value.is_empty()
     {
         return PathBuf::from(value);
@@ -258,6 +337,7 @@ pub async fn version_class_loader_for_os(
     }
 
     let installation_dir = java_home_for_os(os, installation_dir);
+    let version = read_java_home_version(&installation_dir).unwrap_or(version);
     let class_path = get_class_path(&version, &installation_dir)?;
     let class_loader = ClassLoader::new_builtin(ClassLoaderType::Bootstrap, class_path);
     register_primitives(&class_loader).await?;
@@ -635,9 +715,43 @@ mod tests {
     #[tokio::test]
     async fn test_class_loader_v21() -> Result<()> {
         let version = JAVA_21_VERSION;
-        let (_java_home, java_version, class_loader) = version_class_loader(version).await?;
+        let (java_home, java_version, class_loader) = version_class_loader(version).await?;
         assert_eq!(version, java_version);
         assert_eq!("bootstrap", class_loader.name());
+        assert_eq!(
+            resolve_cached_java_home(version),
+            Some((java_home, java_version))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_java_home_version_prefers_version_txt_and_exact_release_key() -> Result<()> {
+        let dir = TempDir::new()?;
+        assert_eq!(read_java_home_version(dir.path()), None);
+
+        // `JAVA_VERSION_DATE` alone must not be mistaken for `JAVA_VERSION`.
+        std::fs::write(
+            dir.path().join("release"),
+            "JAVA_VERSION_DATE=\"2026-10-20\"\n",
+        )?;
+        assert_eq!(read_java_home_version(dir.path()), None);
+
+        // `JAVA_VERSION_DATE` before `JAVA_VERSION` must still pick `JAVA_VERSION`.
+        std::fs::write(
+            dir.path().join("release"),
+            "JAVA_VERSION_DATE=\"2026-10-20\"\nJAVA_VERSION=\"25.0.5\"\n",
+        )?;
+        assert_eq!(
+            read_java_home_version(dir.path()).as_deref(),
+            Some("25.0.5")
+        );
+
+        std::fs::write(dir.path().join("version.txt"), "25.0.5.1.2\n")?;
+        assert_eq!(
+            read_java_home_version(dir.path()).as_deref(),
+            Some("25.0.5.1.2")
+        );
         Ok(())
     }
 

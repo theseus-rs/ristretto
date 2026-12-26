@@ -15,7 +15,9 @@ use crate::string_pool::StringPool;
 use crate::thread::Thread;
 use crate::{Configuration, Result, startup_trace};
 use portable_atomic::AtomicU64;
-use ristretto_classfile::{JAVA_8, JAVA_9, JAVA_17, JAVA_21, JAVA_PREVIEW_MINOR_VERSION, Version};
+use ristretto_classfile::{
+    JAVA_8, JAVA_9, JAVA_17, JAVA_21, JAVA_25, JAVA_PREVIEW_MINOR_VERSION, Version,
+};
 use ristretto_classloader::manifest::{
     ADD_EXPORTS, ADD_OPENS, BOOT_CLASS_PATH, CLASS_PATH, LAUNCHER_AGENT_CLASS, MAIN_CLASS,
 };
@@ -30,6 +32,12 @@ use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
+
+type CdsPreload = (
+    crate::cds::PendingResolvedConfig,
+    PathBuf,
+    ristretto_classloader::CdsPrebuildSeed,
+);
 
 impl VM {
     /// Create a new VM
@@ -47,14 +55,28 @@ impl VM {
         let result = local_scheduler
             // Keep the bootstrap state off callers' future stacks on every target.
             .run(Box::pin(async move {
-                let mut cds_resolved = Self::try_preload_cds_before_bootstrap(&configuration)?;
+                let mut cds_preload = Self::try_preload_cds_before_bootstrap(&configuration)?;
                 let (java_home, java_version, bootstrap_class_loader) =
                     Self::create_bootstrap_loader(&configuration).await?;
                 startup_trace!("[vm] bootstrap class loader");
-                if cds_resolved.is_none() {
-                    cds_resolved =
+                if cds_preload.is_none() {
+                    cds_preload =
                         Self::try_preload_cds_for_home(&configuration, &java_home, &java_version)?;
                 }
+                let cds_pending_resolved = if let Some((pending, jimage_path, seed)) = cds_preload {
+                    let standard_boot_modules =
+                        ModuleSystem::is_cacheable_classpath_app(&configuration)
+                            && configuration.bootstrap_class_path().iter().next().is_none()
+                            && configuration.java_agents().is_empty();
+                    if standard_boot_modules {
+                        bootstrap_class_loader.start_cds_prebuild(seed);
+                    } else {
+                        seed.spawn_classfile_workers();
+                    }
+                    standard_boot_modules.then_some((pending, jimage_path))
+                } else {
+                    None
+                };
 
                 debug!(
                     "Java home: {java_home}; version: {java_version}",
@@ -87,24 +109,6 @@ impl VM {
                 );
                 startup_trace!("[vm] jit compiler");
 
-                let module_system = ModuleSystem::new_with_cds(
-                    &configuration,
-                    &java_home,
-                    java_major_version,
-                    cds_resolved,
-                )
-                .await?;
-                startup_trace!("[vm] module system");
-
-                let module_config = module_system.resolved_configuration_arc();
-                let mut current_class_loader = Some(class_loader.clone());
-                while let Some(current) = current_class_loader {
-                    current.set_module_configuration(Some(module_config.clone()));
-                    current.set_java_class_file_major(java_class_file_version.major());
-                    current_class_loader = current.parent().await;
-                }
-                startup_trace!("[vm] class loader module config");
-
                 let garbage_collector =
                     configuration
                         .garbage_collector()
@@ -117,6 +121,32 @@ impl VM {
                             GarbageCollector::with_config(gc_config)
                         });
 
+                let module_system = ModuleSystem::new_with_cds(
+                    &configuration,
+                    &java_home,
+                    java_major_version,
+                    cds_pending_resolved,
+                )
+                .await?;
+                startup_trace!("[vm] module system");
+
+                let eager_module_config = if module_system.is_standard_system_only()
+                    && !module_system.is_resolved_materialized()
+                {
+                    None
+                } else {
+                    Some(module_system.resolved_configuration_arc())
+                };
+                let mut current_class_loader = Some(class_loader.clone());
+                while let Some(current) = current_class_loader {
+                    if let Some(module_config) = &eager_module_config {
+                        current.set_module_configuration(Some(module_config.clone()));
+                    }
+                    current.set_java_class_file_major(java_class_file_version.major());
+                    current_class_loader = current.parent().await;
+                }
+                startup_trace!("[vm] class loader module config");
+
                 let monitor_registry = Arc::new(MonitorRegistry::new());
                 let weak_monitors = Arc::downgrade(&monitor_registry);
                 garbage_collector.register_handle_reclaim_hook(Arc::new(move |object_id| {
@@ -126,6 +156,17 @@ impl VM {
                 }));
 
                 let resource_manager = ResourceManager::new();
+                #[cfg(not(target_family = "wasm"))]
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let _ = resource_manager.insert(handle);
+                }
+                #[cfg(target_os = "wasi")]
+                {
+                    let spawner_scheduler = local_scheduler;
+                    let _ = resource_manager.insert(ristretto_types::WasiLocalSpawner::new(
+                        move |future| spawner_scheduler.spawn_local(future),
+                    ));
+                }
                 for entry in configuration.take_resources() {
                     resource_manager.insert_entry(entry);
                 }
@@ -134,21 +175,21 @@ impl VM {
                     .system_properties()
                     .get("java.awt.headless")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-                let display_backend = configuration.display_backend().or_else(|| {
-                    if explicit_headless {
-                        return None;
-                    }
+                let display_backend = OnceLock::new();
+                let auto_headful_display = if let Some(backend) = configuration.display_backend() {
+                    let _ = display_backend.set(Some(backend));
+                    false
+                } else {
                     #[cfg(feature = "gui")]
                     {
-                        if ristretto_gui::detect_headful_environment() {
-                            let backend = ristretto_gui::default_display_backend();
-                            if backend.is_headful() {
-                                return Some(backend);
-                            }
-                        }
+                        !explicit_headless && ristretto_gui::has_default_headful_backend()
                     }
-                    None
-                });
+                    #[cfg(not(feature = "gui"))]
+                    {
+                        let _ = explicit_headless;
+                        false
+                    }
+                };
                 let sandbox_policy = configuration.sandbox_policy().clone();
                 if sandbox_policy.is_sandboxed() {
                     sandbox_policy.allow_read_path(&java_home);
@@ -171,6 +212,7 @@ impl VM {
                     vm: vm.clone(),
                     local_scheduler,
                     configuration,
+                    root_class_loader: class_loader.clone(),
                     class_loader: Arc::new(RwLock::new(class_loader)),
                     garbage_collector,
                     main_class,
@@ -192,6 +234,7 @@ impl VM {
                     ),
                     resource_manager,
                     display_backend,
+                    auto_headful_display,
                     sandbox_policy,
                     metrics,
                     thread_handles: HandleManager::new(),
@@ -229,11 +272,19 @@ impl VM {
                     vector_type_ids_gen: std::sync::atomic::AtomicU64::new(0),
                     vector_type_ids_synced_gen: std::sync::atomic::AtomicU64::new(0),
                     exit_state: OnceLock::new(),
+                    class_registry: OnceLock::new(),
+                    system_class: OnceLock::new(),
+                    string_class: OnceLock::new(),
+                    class_module_slot: OnceLock::new(),
+                    array_supertypes: OnceLock::new(),
+                    initializing: std::sync::atomic::AtomicBool::new(false),
                     monitor_registry,
                     jvmti: Arc::new(crate::jvmti::JvmtiManager::new()),
                     #[cfg(not(target_family = "wasm"))]
                     jni: crate::jni::JniRuntime::new(vm.clone(), java_major_version, check_jni),
                     module_system,
+                    #[cfg(target_family = "wasm")]
+                    _wasm_rt_guard: crate::fast_jit::wasm_rt::VmLifetimeGuard::enter(),
                 });
                 startup_trace!("[vm] vm allocation");
                 vm.register_class_unloading_hook();
@@ -259,44 +310,35 @@ impl VM {
         result
     }
 
-    /// Reads the JDK version string from `java_home` (`version.txt` or `release`) for early CDS
-    /// archive fingerprint validation before opening `lib/modules`.
-    fn read_java_home_version(java_home: &std::path::Path) -> Option<String> {
-        let version_file = java_home.join("version.txt");
-        if version_file.exists() {
-            return std::fs::read_to_string(version_file)
-                .ok()
-                .map(|s| s.trim().to_owned());
-        }
-        let release_file = java_home.join("release");
-        let release = std::fs::read_to_string(release_file).ok()?;
-        let line = release.lines().find(|l| l.starts_with("JAVA_VERSION"))?;
-        Some(line.split('=').next_back()?.replace('"', ""))
-    }
-
     /// Preloads a validated CDS archive before `Image::new` runs when `java_home` is known up front,
-    /// avoiding `jimage::Image::package_modules()` scanning and starting parallel bootstrap class
-    /// pre-parsing immediately.
+    /// avoiding `jimage::Image::package_modules()` scanning and launching parallel Section-2 module
+    /// graph decoding immediately.
     fn try_preload_cds_before_bootstrap(
         configuration: &Configuration,
-    ) -> Result<Option<Arc<ristretto_classloader::module::ResolvedConfiguration>>> {
+    ) -> Result<Option<CdsPreload>> {
         if !matches!(configuration.share_mode(), ShareMode::Auto | ShareMode::On) {
             return Ok(None);
         }
-        let Some(java_home) = configuration.java_home() else {
+        let (java_home, java_version) = if let Some(home) = configuration.java_home() {
+            let Some(version) = runtime::read_java_home_version(home) else {
+                return Ok(None);
+            };
+            (home.clone(), version)
+        } else if let Some(version) = configuration.java_version()
+            && let Some(resolved) = runtime::resolve_cached_java_home(version)
+        {
+            resolved
+        } else {
             return Ok(None);
         };
-        let Some(java_version) = Self::read_java_home_version(java_home) else {
-            return Ok(None);
-        };
-        Self::try_preload_cds_for_home(configuration, java_home, &java_version)
+        Self::try_preload_cds_for_home(configuration, &java_home, &java_version)
     }
 
     fn try_preload_cds_for_home(
         configuration: &Configuration,
         java_home: &std::path::Path,
         java_version: &str,
-    ) -> Result<Option<Arc<ristretto_classloader::module::ResolvedConfiguration>>> {
+    ) -> Result<Option<CdsPreload>> {
         let mode = configuration.share_mode();
         if !matches!(mode, ShareMode::Auto | ShareMode::On) {
             return Ok(None);
@@ -327,34 +369,35 @@ impl VM {
             return Ok(None);
         }
         match crate::cds::load_archive_file(archive_path, &jimage_path, java_version) {
-            Ok(loaded) => {
-                let descriptors: Vec<_> = loaded
-                    .resolved_config
-                    .modules()
-                    .map(|m| m.descriptor().clone())
-                    .collect();
-                ristretto_classloader::module::seed_shared_descriptor_cache(
-                    &jimage_path,
-                    descriptors,
-                );
-                if let Err(error) = ristretto_classloader::Image::preload_cds_archive(
+            Ok(mut loaded) => {
+                // Under `-Xshare:on`, eagerly validate Section 2 (`ResolvedConfiguration`) before
+                // seeding `IMAGE_CACHE` so a corrupt Section 2 fails VM startup immediately rather
+                // than silently falling back on later lazy JPMS materialization.
+                if mode == ShareMode::On {
+                    let resolved = loaded.resolved_config.resolve()?;
+                    loaded.resolved_config = crate::cds::PendingResolvedConfig::Ready(resolved);
+                }
+                match ristretto_classloader::Image::seed_cds_archive_v5(
                     &jimage_path,
                     loaded.modules,
-                    loaded.packages,
                     loaded.class_blob,
                     loaded.class_entries,
                 ) {
-                    if mode == ShareMode::On {
-                        return Err(error.into());
+                    Ok(seed) => {
+                        debug!(
+                            "Loaded Class Data Sharing archive from {}",
+                            archive_path.display()
+                        );
+                        Ok(Some((loaded.resolved_config, jimage_path, seed)))
                     }
-                    debug!("Failed to seed jimage cache from CDS archive: {error}");
-                    return Ok(None);
+                    Err(error) => {
+                        if mode == ShareMode::On {
+                            return Err(error.into());
+                        }
+                        debug!("Failed to seed jimage cache from CDS archive: {error}");
+                        Ok(None)
+                    }
                 }
-                debug!(
-                    "Loaded Class Data Sharing archive from {}",
-                    archive_path.display()
-                );
-                Ok(Some(loaded.resolved_config))
             }
             Err(error) => {
                 if mode == ShareMode::On {
@@ -579,6 +622,9 @@ impl VM {
         configuration: &Configuration,
         metrics: Arc<ristretto_types::VmMetrics>,
     ) -> Option<Compiler> {
+        if configuration.interpreted() {
+            return None;
+        }
         #[cfg(target_family = "wasm")]
         {
             Compiler::with_metrics_and_wasm_host(
@@ -619,20 +665,22 @@ impl VM {
     ///
     /// if the VM cannot be initialized
     async fn initialize(&self) -> Result<()> {
-        struct BootstrapJitGuard<'a>(Option<&'a Compiler>);
+        struct BootstrapJitGuard<'a>(&'a VM, Option<&'a Compiler>);
         impl Drop for BootstrapJitGuard<'_> {
             fn drop(&mut self) {
-                if let Some(compiler) = self.0 {
+                self.0.set_initializing(false);
+                if let Some(compiler) = self.1 {
                     compiler.set_bootstrapping(false);
                 }
             }
         }
+        self.set_initializing(true);
         if let Some(compiler) = &self.compiler {
             compiler.set_bootstrapping(true);
         }
-        let bootstrap_jit_guard = BootstrapJitGuard(self.compiler.as_deref());
+        let bootstrap_jit_guard = BootstrapJitGuard(self, self.compiler.as_deref());
 
-        self.garbage_collector.start();
+        self.garbage_collector.start_lazy();
         startup_trace!("[vm] garbage collector started");
 
         self.initialize_primordial_thread().await?;
@@ -642,11 +690,6 @@ impl VM {
 
         let _ = self.class("java.lang.reflect.AccessibleObject").await?;
         startup_trace!("[vm] accessible object initialized");
-
-        if self.java_class_file_version >= JAVA_21 {
-            let _ = self.class("java.lang.invoke.MethodHandleNatives").await?;
-            startup_trace!("[vm] method handle natives initialized");
-        }
 
         if self.java_class_file_version <= JAVA_8 {
             self.invoke(
@@ -700,12 +743,73 @@ impl VM {
                 startup_trace!("[vm] bind module path modules");
             }
 
-            if !self.module_system.resolved_configuration().is_empty() {
+            if self.module_system.is_standard_system_only()
+                || !self.module_system.resolved_configuration().is_empty()
+            {
                 self.register_boot_layer_with_loaders().await;
                 startup_trace!("[vm] boot layer registered with loaders");
             }
         }
 
+        // Only pre-allocate the emergency OutOfMemoryError when a finite heap or metaspace
+        // ceiling is configured (via `-Xmx`, `-XX:MaxMetaspaceSize`, or a custom
+        // `GarbageCollector` with `max_heap_bytes`). On unbounded heaps/metaspace, deferring OOM
+        // instantiation avoids eagerly loading Throwable, Error, OutOfMemoryError, and
+        // java.util.Collections (~62 KiB) on every cold startup; `exception.rs` allocates
+        // OutOfMemoryError on demand if an OOM ever occurs.
+        if self.configuration.max_heap_size() != usize::MAX
+            || self.garbage_collector.max_heap_bytes() != usize::MAX
+            || self.configuration.max_metaspace_size() != usize::MAX
+        {
+            self.initialize_finite_heap_oom_reserve().await?;
+        }
+        drop(bootstrap_jit_guard);
+
+        self.initialize_java_agents().await?;
+        self.initialize_jvmti_and_jdwp().await?;
+
+        Ok(())
+    }
+
+    /// Pre-initializes reflection, stack-trace, security, and emergency `OutOfMemoryError` state
+    /// on VMs with a finite heap or metaspace ceiling so OOM handlers cannot poison `<clinit>`
+    /// mid-exhaustion.
+    async fn initialize_finite_heap_oom_reserve(&self) -> Result<()> {
+        for class_name in [
+            "java.lang.ref.ReferenceQueue",
+            "java.lang.ref.SoftReference",
+            "java.lang.reflect.AccessibleObject",
+            "java.lang.reflect.Method",
+            "java.lang.Class$ReflectionData",
+            "java.lang.Class$Atomic",
+            "java.lang.StackTraceElement",
+            "java.lang.StringBuilder",
+            "java.lang.Runtime",
+            "java.util.Collections$UnmodifiableSet",
+            "java.security.CodeSource",
+            "java.security.Permissions",
+            "java.security.ProtectionDomain",
+            "sun.net.util.URLUtil",
+            "java.util.concurrent.ConcurrentHashMap$ReservationNode",
+        ] {
+            let _ = self.class(class_name).await?;
+        }
+        if self.java_class_file_version >= JAVA_9 {
+            for class_name in [
+                "java.lang.StackTraceElement$HashedModules",
+                "java.security.SecureClassLoader$CodeSourceKey",
+                "java.security.SecureClassLoader$1",
+                "jdk.internal.reflect.Reflection",
+                "jdk.internal.reflect.ReflectionFactory",
+                "java.lang.StringLatin1",
+                "jdk.internal.util.ArraysSupport",
+            ] {
+                let _ = self.class(class_name).await?;
+            }
+        }
+        if self.java_class_file_version >= JAVA_25 {
+            let _ = self.class("jdk.internal.util.DecimalDigits").await?;
+        }
         let emergency = self
             .object(
                 "java.lang.OutOfMemoryError",
@@ -714,11 +818,6 @@ impl VM {
             )
             .await?;
         let _ = self.emergency_oom.set(emergency);
-        drop(bootstrap_jit_guard);
-
-        self.initialize_java_agents().await?;
-        self.initialize_jvmti_and_jdwp().await?;
-
         Ok(())
     }
 
@@ -888,14 +987,25 @@ impl VM {
         platform_loader: &Value,
         app_loader: &Value,
     ) {
+        let Ok(thread) = self.primordial_thread().await else {
+            return;
+        };
+        let Ok(layer_class) = thread.class("java.lang.ModuleLayer").await else {
+            return;
+        };
+        let Ok(bind_method) =
+            layer_class.try_get_method("bindToLoader", "(Ljava/lang/ClassLoader;)V")
+        else {
+            return;
+        };
         // Note: bindToLoader is package-private in java.lang.ModuleLayer, but
-        // VM.invoke() bypasses Java access checks (intentional for bootstrap).
+        // direct execute bypasses Java access checks (intentional for bootstrap).
         for loader in [boot_loader, platform_loader, app_loader] {
             if !loader.is_null()
-                && let Err(e) = self
-                    .invoke(
-                        "java.lang.ModuleLayer",
-                        "bindToLoader(Ljava/lang/ClassLoader;)V",
+                && let Err(e) = thread
+                    .execute(
+                        &layer_class,
+                        &bind_method,
                         &[boot_layer.clone(), loader.clone()],
                     )
                     .await
@@ -903,6 +1013,69 @@ impl VM {
                 warn!("Failed to bind boot layer to loader: {e}");
             }
         }
+    }
+
+    /// Fast path: when no `--module-path` / automatic modules are in the boot layer,
+    /// `ModuleBootstrap.boot()` already built the exact boot `ServicesCatalog` on
+    /// `boot_layer.servicesCatalog`. Publishes it directly into `BootLoader`'s catalog slot
+    /// instead of executing ~45 Java `ServicesCatalog.register(Module)` invocations.
+    async fn try_publish_boot_layer_services_catalog(
+        thread: &Arc<Thread>,
+        boot_layer: &Value,
+        boot_loader: &Value,
+    ) -> Result<bool> {
+        let Ok(layer_catalog) = boot_layer
+            .as_object_ref()
+            .and_then(|obj| obj.value("servicesCatalog"))
+        else {
+            return Ok(false);
+        };
+        if layer_catalog.is_null() {
+            return Ok(false);
+        }
+        let Ok(catalog_class) = thread.class("jdk.internal.module.ServicesCatalog").await else {
+            return Ok(false);
+        };
+        let Ok(get_or_null) = catalog_class.try_get_method(
+            "getServicesCatalogOrNull",
+            "(Ljava/lang/ClassLoader;)Ljdk/internal/module/ServicesCatalog;",
+        ) else {
+            return Ok(false);
+        };
+        let existing = thread
+            .execute(
+                &catalog_class,
+                &get_or_null,
+                std::slice::from_ref(boot_loader),
+            )
+            .await?
+            .unwrap_or_else(Value::null);
+        if existing.is_null() {
+            if let Ok(put_catalog) = catalog_class.try_get_method(
+                "putServicesCatalog",
+                "(Ljava/lang/ClassLoader;Ljdk/internal/module/ServicesCatalog;)V",
+            ) {
+                thread
+                    .execute(
+                        &catalog_class,
+                        &put_catalog,
+                        &[boot_loader.clone(), layer_catalog],
+                    )
+                    .await?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if let Ok(layer_map) = layer_catalog
+            .as_object_ref()
+            .and_then(|obj| obj.value("map"))
+            && !layer_map.is_null()
+            && let Ok(mut existing_obj) = existing.as_object_mut()
+            && existing_obj.set_value_unchecked("map", layer_map).is_ok()
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Register modules with the boot loader's `ServicesCatalog` so
@@ -916,12 +1089,29 @@ impl VM {
             return Ok(());
         }
 
-        let boot_catalog = self
-            .invoke(
-                "jdk.internal.loader.BootLoader",
-                "getServicesCatalog()Ljdk/internal/module/ServicesCatalog;",
-                &[] as &[Value],
+        let thread = self.primordial_thread().await?;
+        let resolved_config = self.module_system.resolved_configuration();
+        let has_module_path = resolved_config.modules().any(|rm| {
+            matches!(
+                rm.reference().source(),
+                ristretto_classloader::module::ModuleSource::ModulePath
+                    | ristretto_classloader::module::ModuleSource::Automatic
             )
+        });
+        if !has_module_path
+            && Self::try_publish_boot_layer_services_catalog(&thread, boot_layer, boot_loader)
+                .await?
+        {
+            return Ok(());
+        }
+
+        let boot_loader_class = thread.class("jdk.internal.loader.BootLoader").await?;
+        let get_catalog = boot_loader_class.try_get_method(
+            "getServicesCatalog",
+            "()Ljdk/internal/module/ServicesCatalog;",
+        )?;
+        let boot_catalog = thread
+            .execute(&boot_loader_class, &get_catalog, &[] as &[Value])
             .await?
             .unwrap_or_else(Value::null);
 
@@ -929,7 +1119,9 @@ impl VM {
             return Ok(());
         }
 
-        let resolved_config = self.module_system.resolved_configuration();
+        let catalog_class = thread.class("jdk.internal.module.ServicesCatalog").await?;
+        let register_method = catalog_class.try_get_method("register", "(Ljava/lang/Module;)V")?;
+
         let modules_with_provides: Vec<String> = resolved_config
             .modules()
             .filter(|rm| {
@@ -944,38 +1136,44 @@ impl VM {
             .collect();
 
         for module_name in &modules_with_provides {
-            let thread = self.primordial_thread().await?;
-            let name_str: Value = module_name.as_str().to_object(&thread).await?;
-            let module_opt = self
-                .invoke(
-                    "java.lang.ModuleLayer",
-                    "findModule(Ljava/lang/String;)Ljava/util/Optional;",
-                    &[boot_layer.clone(), name_str],
-                )
-                .await?
-                .unwrap_or_else(Value::null);
-
-            if !module_opt.is_null() {
-                let module_val = self
+            let module_val = if let Some(defined) = self.module_system.get_module(module_name)
+                && let Some(obj) = defined.module_object
+            {
+                obj
+            } else {
+                let name_str: Value = module_name.as_str().to_object(&thread).await?;
+                let module_opt = thread
                     .invoke(
-                        "java.util.Optional",
-                        "orElse(Ljava/lang/Object;)Ljava/lang/Object;",
-                        &[module_opt, Value::Object(None)],
+                        "java.lang.ModuleLayer",
+                        "findModule(Ljava/lang/String;)Ljava/util/Optional;",
+                        &[boot_layer.clone(), name_str],
                     )
                     .await?
                     .unwrap_or_else(Value::null);
-
-                if !module_val.is_null()
-                    && let Err(error) = self
+                if module_opt.is_null() {
+                    Value::null()
+                } else {
+                    thread
                         .invoke(
-                            "jdk.internal.module.ServicesCatalog",
-                            "register(Ljava/lang/Module;)V",
-                            &[boot_catalog.clone(), module_val],
+                            "java.util.Optional",
+                            "orElse(Ljava/lang/Object;)Ljava/lang/Object;",
+                            &[module_opt, Value::Object(None)],
                         )
-                        .await
-                {
-                    warn!("Failed to register services for module {module_name}: {error}");
+                        .await?
+                        .unwrap_or_else(Value::null)
                 }
+            };
+
+            if !module_val.is_null()
+                && let Err(error) = thread
+                    .execute(
+                        &catalog_class,
+                        &register_method,
+                        &[boot_catalog.clone(), module_val],
+                    )
+                    .await
+            {
+                warn!("Failed to register services for module {module_name}: {error}");
             }
         }
 
@@ -1102,6 +1300,69 @@ impl VM {
         Ok(())
     }
 
+    /// Creates the primordial `system` and `main` `ThreadGroup` hierarchy.
+    async fn create_primordial_thread_group(
+        &self,
+        thread: &Arc<Thread>,
+        main_name: &Value,
+    ) -> Result<Value> {
+        if self.java_class_file_version() >= &JAVA_21 {
+            // Directly populate JDK 21+ `system` and `main` ThreadGroup instances without
+            // running 5 Java constructor / synchronizedAddStrong bytecode methods on every start.
+            let tg_class = thread.class("java.lang.ThreadGroup").await?;
+            let tg_arr_class = thread.class("[Ljava/lang/ThreadGroup;").await?;
+            let sys_name: Value = "system".to_object(thread).await?;
+
+            let mut sys_obj =
+                Object::new_in_async(&self.garbage_collector, Arc::clone(&tg_class)).await?;
+            sys_obj.set_value_unchecked("parent", Value::Object(None))?;
+            sys_obj.set_value_unchecked("name", sys_name)?;
+            sys_obj.set_value_unchecked("maxPriority", Value::Int(10))?;
+            let system_group =
+                Value::try_from_object_async(&self.garbage_collector, sys_obj).await?;
+
+            let mut main_obj = Object::new_in_async(&self.garbage_collector, tg_class).await?;
+            main_obj.set_value_unchecked("parent", system_group.clone())?;
+            main_obj.set_value_unchecked("name", main_name.clone())?;
+            main_obj.set_value_unchecked("maxPriority", Value::Int(10))?;
+            let main_group =
+                Value::try_from_object_async(&self.garbage_collector, main_obj).await?;
+
+            let groups_arr = Value::try_new_object_async(
+                &self.garbage_collector,
+                ristretto_classloader::Reference::try_from((
+                    tg_arr_class,
+                    vec![
+                        main_group.clone(),
+                        Value::Object(None),
+                        Value::Object(None),
+                        Value::Object(None),
+                    ],
+                ))?,
+            )
+            .await?;
+            {
+                let mut sys_mut = system_group.as_object_mut()?;
+                sys_mut.set_value_unchecked("groups", groups_arr)?;
+                sys_mut.set_value_unchecked("ngroups", Value::Int(1))?;
+            }
+            return Ok(main_group);
+        }
+
+        // Create the system thread group (no-arg constructor creates system group)
+        let system_group = thread
+            .object("java.lang.ThreadGroup", "", &[] as &[Value])
+            .await?;
+        // Create the main thread group with system as parent, matching JVM behavior
+        thread
+            .object(
+                "java.lang.ThreadGroup",
+                "Ljava/lang/ThreadGroup;Ljava/lang/String;",
+                &[system_group, main_name.clone()],
+            )
+            .await
+    }
+
     /// Initialize the primordial thread.
     ///
     /// # Errors
@@ -1111,20 +1372,11 @@ impl VM {
         let thread_id = self.next_thread_id()?;
         let thread = Thread::new(&self.vm, thread_id);
         let thread_id = i64::try_from(thread.id())?;
-        // Create the system thread group (no-arg constructor creates system group)
-        let system_group = thread
-            .object("java.lang.ThreadGroup", "", &[] as &[Value])
-            .await?;
-        // Create the main thread group with system as parent, matching JVM behavior
-        let main_name: Value = "main".to_object(&thread).await?;
-        let thread_group = thread
-            .object(
-                "java.lang.ThreadGroup",
-                "Ljava/lang/ThreadGroup;Ljava/lang/String;",
-                &[system_group, main_name],
-            )
-            .await?;
         let java_version = self.java_class_file_version();
+        let main_name: Value = "main".to_object(&thread).await?;
+        let thread_group = self
+            .create_primordial_thread_group(&thread, &main_name)
+            .await?;
 
         let thread_class = thread.class("java.lang.Thread").await?;
         if java_version <= &JAVA_17 {
@@ -1134,8 +1386,7 @@ impl VM {
         new_thread.set_value("eetop", Value::Long(thread_id))?;
         new_thread.set_value("tid", Value::Long(thread_id))?;
         thread.set_name("main").await;
-        let thread_name: Value = "main".to_object(&thread).await?;
-        new_thread.set_value("name", thread_name)?;
+        new_thread.set_value("name", main_name)?;
 
         // The internal structure of Thread changed in Java 19
         if java_version <= &JAVA_17 {
@@ -1198,19 +1449,19 @@ mod cds_bootstrap_tests {
     #[test]
     fn read_java_home_version_from_version_txt_and_release() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        assert_eq!(VM::read_java_home_version(dir.path()), None);
+        assert_eq!(runtime::read_java_home_version(dir.path()), None);
 
         let release = dir.path().join("release");
         std::fs::write(&release, "IMPLEMENTOR=\"Test\"\nJAVA_VERSION=\"25.0.5\"\n")?;
         assert_eq!(
-            VM::read_java_home_version(dir.path()).as_deref(),
+            runtime::read_java_home_version(dir.path()).as_deref(),
             Some("25.0.5")
         );
 
         let version_txt = dir.path().join("version.txt");
         std::fs::write(&version_txt, "25.0.5.1.2\n")?;
         assert_eq!(
-            VM::read_java_home_version(dir.path()).as_deref(),
+            runtime::read_java_home_version(dir.path()).as_deref(),
             Some("25.0.5.1.2")
         );
         Ok(())

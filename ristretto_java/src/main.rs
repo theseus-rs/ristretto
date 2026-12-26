@@ -22,6 +22,19 @@ mod module;
 mod source;
 mod version;
 
+#[cfg(all(
+    feature = "mimalloc",
+    not(miri),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(
+        all(target_os = "windows", target_env = "msvc"),
+        target_os = "macos",
+        all(target_os = "linux", any(target_env = "gnu", target_env = "musl"))
+    )
+))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use argument::Arguments;
 use clap::CommandFactory;
 use ristretto_gc::GarbageCollector;
@@ -42,19 +55,22 @@ fn main() -> Result<()> {
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
     startup_trace!("[cli] argument parse");
-    #[cfg(all(not(target_family = "wasm"), feature = "gui"))]
+    // Handle quick informational flags synchronously without creating a Tokio runtime or GUI host.
+    if handle_info_flags(&cli)? {
+        return Ok(());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "gui"))]
     {
         if cli.x_options.start_on_first_thread {
             // Run `main()` directly on OS thread 0 so native frameworks such as GLFW/AppKit can
             // own the first thread without `winit` event-loop contention.
             return launch(cli, None);
         }
-        // Lazily runs the OS native event loop on the main thread if (and only if) the JVM opens
-        // a headful AWT/Swing window; CLI programs incur zero GUI initialization overhead.
-        // Also gives Linux musl a worker thread with well-defined stack bounds.
+        // macOS AppKit requires `winit::EventLoop` on the main thread if a headful window opens.
         ristretto_vm::run_with_gui(move |backend| launch(cli, Some(backend)))
     }
-    #[cfg(not(all(not(target_family = "wasm"), feature = "gui")))]
+    #[cfg(not(all(target_os = "macos", feature = "gui")))]
     {
         #[cfg(all(target_os = "linux", target_env = "musl"))]
         {
@@ -75,44 +91,31 @@ fn main() -> Result<()> {
     }
 }
 
-#[cfg(any(
-    target_family = "wasm",
-    target_endian = "big",
-    target_os = "dragonfly",
-    target_arch = "mips",
-    target_arch = "mips64"
-))]
-#[tokio::main(flavor = "current_thread")]
-#[expect(
-    clippy::exit,
-    reason = "CLI launcher terminates with the JVM exit code"
-)]
-async fn launch(
-    cli: Arguments,
-    display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>,
-) -> Result<()> {
-    logging::initialize()?;
-    startup_trace!("[cli] initialization");
-    let mut vm_holder = None;
-    match common_main_with_display(cli, &mut vm_holder, display_backend).await {
-        Ok(()) => {}
-        Err(Error::Exit(code)) => {
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
-            std::process::exit(code);
-        }
-        Err(_) => std::process::exit(1),
+fn handle_info_flags(cli: &Arguments) -> Result<bool> {
+    if cli.help {
+        Arguments::command().print_help()?;
+        return Ok(true);
     }
-    startup_trace!("[cli] main executed");
-    Ok(())
+
+    if cli.x_options.x_help {
+        argument::print_x_help(std::io::stderr().lock())?;
+        return Ok(true);
+    }
+
+    if cli.x_options.help_extra {
+        argument::print_x_help(std::io::stdout().lock())?;
+        return Ok(true);
+    }
+
+    if cli.version {
+        let version = version::full();
+        println!("{version}");
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
-#[cfg(all(
-    not(target_family = "wasm"),
-    target_endian = "little",
-    not(target_os = "dragonfly"),
-    not(any(target_arch = "mips", target_arch = "mips64"))
-))]
 #[expect(
     clippy::exit,
     reason = "CLI launcher terminates with the JVM exit code"
@@ -121,27 +124,80 @@ fn launch(
     cli: Arguments,
     display_backend: Option<Arc<dyn ristretto_vm::DisplayBackend>>,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .thread_stack_size(8 * 1024 * 1024)
+    logging::initialize()?;
+    startup_trace!("[cli] logging initialize");
+
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        not(target_os = "dragonfly"),
+        not(any(target_arch = "mips", target_arch = "mips64"))
+    ))]
+    let runtime = {
+        // Multi-threaded Tokio scheduling with an 8 MiB worker stack is required for both JIT
+        // (`block_in_place` / non-yielding JIT loops) and `-Xint` (blocking JNI/FFM calls,
+        // upcalls, and parallel interpreted Java threads), with at least 2 workers on
+        // single-core hosts unless overridden via `TOKIO_WORKER_THREADS`.
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        if env::var_os("TOKIO_WORKER_THREADS").is_none()
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() < 2)
+        {
+            builder.worker_threads(2);
+        }
+        builder
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()?
+    };
+    #[cfg(any(
+        target_family = "wasm",
+        target_endian = "big",
+        target_os = "dragonfly",
+        target_arch = "mips",
+        target_arch = "mips64"
+    ))]
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-        .map_err(|err| InternalError(format!("failed to initialize Tokio runtime: {err}")))?;
-    runtime.block_on(async move {
-        logging::initialize()?;
-        startup_trace!("[cli] logging initialize");
-        let mut vm_holder = None;
-        match common_main_with_display(cli, &mut vm_holder, display_backend).await {
-            Ok(()) => {}
-            Err(Error::Exit(code)) => {
+        .build()?;
+
+    let mut vm_holder = None;
+    let outcome = runtime.block_on(common_main_with_display(
+        cli,
+        &mut vm_holder,
+        display_backend,
+    ));
+    match outcome {
+        Ok(()) => {
+            startup_trace!("[cli] main executed");
+            // When all Java shutdown hooks and non-daemon threads have completed and no native
+            // agents, debuggers, dynamic JNI libraries, active GUI event loops, or Attach API
+            // listeners need teardown callbacks, flush standard streams and exit directly
+            // (matching HotSpot's `os::exit(0)`) instead of walking hundreds of loaded classes
+            // and heap structures just before the OS reclaims memory.
+            #[cfg(not(target_family = "wasm"))]
+            if vm_holder
+                .as_ref()
+                .is_some_and(|vm| !vm.needs_graceful_drop())
+            {
                 let _ = std::io::stdout().flush();
                 let _ = std::io::stderr().flush();
-                std::process::exit(code);
+                std::process::exit(0);
             }
-            Err(_) => std::process::exit(1),
+            drop(vm_holder);
+            drop(runtime);
         }
-        startup_trace!("[cli] main executed");
-        Ok(())
-    })
+        Err(Error::Exit(code)) => {
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(code);
+        }
+        Err(_) => {
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            std::process::exit(1);
+        }
+    }
+    Ok(())
 }
 
 fn launcher_class_path(value: &std::ffi::OsStr) -> ClassPath {

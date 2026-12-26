@@ -200,14 +200,14 @@ impl Compiler {
                 old_fn: Some(old_fn.clone()),
                 generation,
             };
-            self.enqueue_bg_compile_job(job, key);
+            let _ = self.enqueue_bg_compile_job(job, key);
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn enqueue_bg_compile_job(&self, job: Tier2Job, key: usize) {
+    fn enqueue_bg_compile_job(&self, job: Tier2Job, key: usize) -> bool {
         let is_high_prio = job.old_fn.is_some() || !is_jdk_class_name(job.class.name());
-        self.enqueue_bg_compile_job_with_prio(job, key, is_high_prio);
+        self.enqueue_bg_compile_job_with_prio(job, key, is_high_prio)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -235,14 +235,26 @@ impl Compiler {
         clippy::too_many_lines,
         reason = "manages lazy background JIT worker thread spawn and priority queue enqueue"
     )]
-    fn enqueue_bg_compile_job_with_prio(&self, job: Tier2Job, key: usize, is_high_prio: bool) {
+    fn enqueue_bg_compile_job_with_prio(
+        &self,
+        job: Tier2Job,
+        key: usize,
+        is_high_prio: bool,
+    ) -> bool {
         const MAX_HIGH_QUEUE: usize = 512;
         const MAX_LOW_QUEUE: usize = 256;
         let is_tier2 = job.old_fn.is_some();
-        let in_flight = if is_tier2 {
-            &self.tier2_in_flight
-        } else {
-            &self.tier1_in_flight
+        let method_for_fail = (!is_tier2).then(|| Arc::clone(&job.method));
+        let clear_in_flight = |method_for_fail: Option<Arc<Method>>| {
+            if is_tier2 {
+                self.tier2_in_flight.remove(&key);
+            } else {
+                self.tier1_in_flight.remove(&key);
+                if let Some(m) = method_for_fail {
+                    m.clear_jit_gate_flag(Method::JIT_GATE_TIER1_IN_FLIGHT);
+                }
+                self.bump_fast_cache_epoch();
+            }
         };
         let channel = {
             let mut slot = self
@@ -250,8 +262,8 @@ impl Compiler {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.shut_down.load(std::sync::atomic::Ordering::Acquire) {
-                in_flight.remove(&key);
-                return;
+                clear_in_flight(method_for_fail);
+                return false;
             }
             if slot.is_none() {
                 let channel = Arc::new(super::BgCompileChannel {
@@ -264,7 +276,7 @@ impl Compiler {
                 });
                 let worker_channel = Arc::clone(&channel);
                 if let Ok(handle) = std::thread::Builder::new()
-                    .name("ristretto-jit-t2".to_owned())
+                    .name("ristretto-jit-bg".to_owned())
                     .stack_size(8 * 1024 * 1024)
                     .spawn(move || {
                         while let Some(job) = Self::bg_worker_next_job(&worker_channel) {
@@ -275,6 +287,7 @@ impl Compiler {
                             ) else {
                                 continue;
                             };
+                            let key = cache_key(&job.method);
                             let can_redefine = jvmti.is_active()
                                 || job
                                     .instrumentation
@@ -293,9 +306,12 @@ impl Compiler {
                                 || can_redefine
                             {
                                 if job.old_fn.is_some() {
-                                    compiler.tier2_in_flight.remove(&cache_key(&job.method));
+                                    compiler.tier2_in_flight.remove(&key);
                                 } else {
-                                    compiler.tier1_in_flight.remove(&cache_key(&job.method));
+                                    compiler.tier1_in_flight.remove(&key);
+                                    job.method
+                                        .clear_jit_gate_flag(Method::JIT_GATE_TIER1_IN_FLIGHT);
+                                    compiler.bump_fast_cache_epoch();
                                 }
                                 continue;
                             }
@@ -336,8 +352,8 @@ impl Compiler {
             slot.as_ref().map(|(ch, _)| Arc::clone(ch))
         };
         let Some(channel) = channel else {
-            in_flight.remove(&key);
-            return;
+            clear_in_flight(method_for_fail);
+            return false;
         };
         let pushed = {
             let mut q = channel
@@ -362,14 +378,21 @@ impl Compiler {
         };
         if pushed {
             channel.cvar.notify_one();
+            true
         } else {
-            in_flight.remove(&key);
+            clear_in_flight(method_for_fail);
+            false
         }
     }
 
     /// Enqueues a warm non-eager Tier-1 method onto the native background JIT compiler thread so
-    /// interactive threads (such as UI event queues and timer threads) never stall on synchronous
-    /// Cranelift compilation when a method crosses its tiered invocation threshold.
+    /// cold startup and interactive threads never stall on synchronous Cranelift compilation when
+    /// a method crosses its tiered invocation threshold.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn enqueue_tier1(&self, vm: &VM, class: &Arc<Class>, method: &Arc<Method>) -> bool {
+        self.enqueue_tier1_background_prio(vm, class, method, !is_jdk_class_name(class.name()))
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn enqueue_tier1_background(
         &self,
@@ -377,7 +400,7 @@ impl Compiler {
         class: &Arc<Class>,
         method: &Arc<Method>,
     ) {
-        self.enqueue_tier1_background_prio(vm, class, method, !is_jdk_class_name(class.name()));
+        let _ = self.enqueue_tier1(vm, class, method);
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -387,21 +410,28 @@ impl Compiler {
         class: &Arc<Class>,
         method: &Arc<Method>,
         high_prio: bool,
-    ) {
+    ) -> bool {
         if self.interpreted
             || self.shut_down.load(std::sync::atomic::Ordering::Acquire)
             || !class.is_linked()
             || can_redefine_classes(vm)
         {
-            return;
+            return false;
+        }
+        if !class.is_verified_ok() && crate::thread::Thread::should_verify_class(vm, class) {
+            return false;
         }
         let Some(compiler_arc) = vm.compiler_arc() else {
-            return;
+            return false;
         };
         let key = cache_key(method);
-        if self.fast_cache.contains_key(&key) || !self.tier1_in_flight.insert(key) {
-            return;
+        if self.has_fast_cache_entries() && self.fast_cache.contains_key(&key) {
+            return false;
         }
+        if !self.tier1_in_flight.insert(key) {
+            return true;
+        }
+        method.set_jit_gate_flag(Method::JIT_GATE_TIER1_IN_FLIGHT);
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let job = Tier2Job {
             compiler: Arc::downgrade(compiler_arc),
@@ -420,7 +450,7 @@ impl Compiler {
             old_fn: None,
             generation,
         };
-        self.enqueue_bg_compile_job_with_prio(job, key, high_prio);
+        self.enqueue_bg_compile_job_with_prio(job, key, high_prio)
     }
 
     /// Compiles a Tier-1 method on the native background compiler thread and publishes it into
@@ -437,14 +467,16 @@ impl Compiler {
         method: &Arc<Method>,
         generation: usize,
     ) {
-        struct InFlightGuard<'a>(&'a dashmap::DashSet<usize>, usize);
+        struct InFlightGuard<'a>(&'a Compiler, usize, &'a Method);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
-                self.0.remove(&self.1);
+                self.0.tier1_in_flight.remove(&self.1);
+                self.2.clear_jit_gate_flag(Method::JIT_GATE_TIER1_IN_FLIGHT);
+                self.0.bump_fast_cache_epoch();
             }
         }
         let key = cache_key(method);
-        let guard = InFlightGuard(&self.tier1_in_flight, key);
+        let guard = InFlightGuard(self, key, method);
         if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
             || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
             || self.fast_cache.contains_key(&key)
@@ -461,17 +493,12 @@ impl Compiler {
         {
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
-            self.fast_cache.insert(
-                key,
-                FastCacheEntry {
-                    declaring_class_ptr,
-                    inlined_class_ptrs: Vec::new(),
-                    function: None,
-                    compiled_recv_gen: 0,
-                },
-            );
+            self.publish_fast_rejection(key, declaring_class_ptr, method, generation, false);
             return;
         }
+        let Some(fast_compiler) = self.fast_compiler() else {
+            return;
+        };
         let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
             class: class.clone(),
             class_file: class_file.clone(),
@@ -500,7 +527,7 @@ impl Compiler {
         #[cfg(feature = "execution-profile")]
         let started = std::time::Instant::now();
         let (compiled, inlined_class_ptrs) = match with_compile_stack(|| {
-            self.fast_compiler.compile_with_inliner(
+            fast_compiler.compile_with_inliner(
                 &class_file,
                 method.definition(),
                 class_ptr,
@@ -528,7 +555,7 @@ impl Compiler {
                     started.elapsed(),
                 );
                 log_fast_jit_symbol(
-                    "T1",
+                    "T1-bg",
                     class,
                     method,
                     function.entry_point_addr(),
@@ -557,11 +584,14 @@ impl Compiler {
             .retired_fast_functions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+        if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+            || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
             || cha_guard.finish_is_stale()
         {
             return;
         }
+        self.fast_cache_has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         let published = self
             .fast_cache
             .entry(key)
@@ -573,6 +603,13 @@ impl Compiler {
             })
             .function
             .clone();
+        if published.is_some() {
+            method.clear_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+        } else {
+            method.clear_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+        }
         drop(guard);
         if let Some(func) = &published
             && func.tier() == 1
@@ -667,7 +704,7 @@ impl Compiler {
     ) {
         const MAX_TIER2_ATTEMPTS: u8 = 10;
         const MAX_MEGA_REPROFILES: u8 = 1;
-        struct InFlightGuard<'a>(&'a dashmap::DashSet<usize>, usize);
+        struct InFlightGuard<'a>(&'a super::CompactUsizeSet, usize);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
                 self.0.remove(&self.1);
@@ -837,8 +874,11 @@ impl Compiler {
         let heap =
             crate::fast_jit::flat_heap_abi(arena.is_always_contiguous(), arena.uses_inline_cards());
         let compile_started = ristretto_types::metrics::monotonic_now();
+        let Some(fast_compiler) = self.fast_compiler() else {
+            return;
+        };
         let compiled = with_compile_stack(|| {
-            self.fast_compiler.compile_with_inliner(
+            fast_compiler.compile_with_inliner(
                 &class_file,
                 method.definition(),
                 class_ptr,
@@ -922,6 +962,8 @@ impl Compiler {
         {
             return;
         }
+        self.fast_cache_has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         let prev = self.fast_cache.insert(
             key,
             FastCacheEntry {
@@ -931,6 +973,9 @@ impl Compiler {
                 compiled_recv_gen: pre_compile_recv_gen,
             },
         );
+        method.clear_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+        method.set_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+        self.bump_fast_cache_epoch();
         drop(guard);
         let patched_callers = if let Some(prev_entry) = prev {
             self.retire_replaced_entry(&mut retired, key, prev_entry, false, Some(&tier2_fn))

@@ -130,7 +130,7 @@
 //! - [JVMS §4.7.23](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.23)
 
 use crate::JavaError::BootstrapMethodError;
-use crate::call_site_cache::CallSiteKey;
+use crate::call_site_cache::{CallSiteKey, ResolvedCallSite};
 use crate::frame::{ExecutionResult, Frame};
 use crate::operand_stack::OperandStack;
 use crate::thread::Thread;
@@ -216,7 +216,7 @@ fn get_bootstrap_method_attribute(
 
 // A loader's ClassNotFoundException is the cause of NoClassDefFoundError
 // when a symbolic class reference is resolved for a bootstrap.
-async fn resolve_bootstrap_class(
+pub(super) async fn resolve_bootstrap_class(
     thread: &Thread,
     caller: &Arc<Class>,
     name: &JavaStr,
@@ -279,26 +279,51 @@ async fn resolve_bootstrap_class(
 /// # Errors
 ///
 /// Returns an error if the class cannot be resolved or if the field type is invalid.
+async fn get_field_type_class_arc(
+    thread: &Thread,
+    caller: &Arc<Class>,
+    field_type: Option<FieldType>,
+) -> Result<Arc<Class>> {
+    if let Some(FieldType::Base(base)) = field_type {
+        return thread.class(base.class_name()).await;
+    }
+    let Some(field_type) = field_type else {
+        return thread.class("void").await;
+    };
+    let class_name = field_type.class_name();
+    // Per JVM spec §5.4.3.5, resolving field/method types for method handles and
+    // method types should NOT trigger class initialization.
+    let class_name_java = JavaStr::cow_from_str(&class_name);
+    resolve_bootstrap_class(thread, caller, &class_name_java).await
+}
+
 async fn get_field_type_class(
     thread: &Thread,
     caller: &Arc<Class>,
     field_type: Option<FieldType>,
 ) -> Result<Value> {
-    if let Some(FieldType::Base(base)) = field_type {
-        let prim_name = base.class_name();
-        let class = thread.class(prim_name).await?;
-        return class.to_object(thread).await;
-    }
-    if field_type.is_none() {
-        let class = thread.class("void").await?;
-        return class.to_object(thread).await;
-    }
-    let class_name = field_type.map_or_else(|| "void".to_string(), |ft| ft.class_name());
-    // Per JVM spec §5.4.3.5, resolving field/method types for method handles and
-    // method types should NOT trigger class initialization.
-    let class_name_java = JavaStr::cow_from_str(&class_name);
-    let class = resolve_bootstrap_class(thread, caller, &class_name_java).await?;
+    let class = get_field_type_class_arc(thread, caller, field_type).await?;
     class.to_object(thread).await
+}
+
+/// Resolves all parameter and return types of a signature-polymorphic descriptor into
+/// [`ristretto_types::CallSiteSignature`] without loading `java.lang.invoke.MethodType`.
+pub(super) async fn resolve_call_site_signature(
+    thread: &Thread,
+    caller: &Arc<Class>,
+    method_descriptor: &str,
+) -> Result<Arc<ristretto_types::CallSiteSignature>> {
+    let method_descriptor = JavaStr::cow_from_str(method_descriptor);
+    let (argument_types, return_type) = FieldType::parse_method_descriptor(&method_descriptor)?;
+    let return_class = get_field_type_class_arc(thread, caller, return_type).await?;
+    let mut param_classes = Vec::with_capacity(argument_types.len());
+    for arg_type in argument_types {
+        param_classes.push(get_field_type_class_arc(thread, caller, Some(arg_type)).await?);
+    }
+    Ok(Arc::new(ristretto_types::CallSiteSignature {
+        return_type: return_class,
+        parameter_types: param_classes.into_boxed_slice(),
+    }))
 }
 
 /// **Step 3.2** Create `MethodType` from method descriptor:
@@ -655,7 +680,7 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
         return Err(crate::Error::InvalidConstantIndex(index));
     };
     if let Some(cached) = entry.get() {
-        return match cached {
+        return match cached.as_ref() {
             Ok(value) => value
                 .to_value()
                 .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
@@ -684,7 +709,7 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
             ))
         }
     };
-    match entry.get_or_init(|| resolved) {
+    match entry.get_or_init(|| Box::new(resolved)).as_ref() {
         Ok(value) => value
             .to_value()
             .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
@@ -768,7 +793,7 @@ async fn resolve_dynamic_constant_uncached(
 ///
 /// - [JVMS §4.7.23](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.23)
 /// - [JVMS §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6)
-async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<Value> {
+async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<ResolvedCallSite> {
     let thread = frame.thread()?;
     let class_file = frame.class_file_arc();
     resolve_call_site_for_class_file(
@@ -791,12 +816,12 @@ pub(crate) async fn resolve_call_site_for_class_file(
     class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     bci: usize,
     method_index: u16,
-) -> Result<Value> {
+) -> Result<ResolvedCallSite> {
     let key = CallSiteKey::new(current_class.clone(), current_method.clone(), bci);
     thread
         .vm()?
         .call_site_cache()
-        .resolve_with_cache(thread, key, || {
+        .resolve_site_with_cache(thread, key, || {
             resolve_call_site_uncached_for_class_file(
                 thread,
                 current_class,
@@ -808,12 +833,16 @@ pub(crate) async fn resolve_call_site_for_class_file(
 }
 
 /// Internal function that performs the actual call site resolution without caching.
+#[expect(
+    clippy::too_many_lines,
+    reason = "tries native LambdaMetafactory fast path before full JVMS invokedynamic bootstrap resolution"
+)]
 async fn resolve_call_site_uncached_for_class_file(
     thread: &Arc<Thread>,
     current_class: &Arc<Class>,
     class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     method_index: u16,
-) -> Result<Value> {
+) -> Result<ResolvedCallSite> {
     let constant_pool = &class_file.constant_pool;
 
     // Get the bootstrap method attribute name and type
@@ -832,6 +861,23 @@ async fn resolve_call_site_uncached_for_class_file(
     // Get the bootstrap method
     let bootstrap_method_attribute =
         get_bootstrap_method_attribute(current_class, class_file, bootstrap_method_attr_index)?;
+
+    // Fast path for standard `LambdaMetafactory.metafactory` call sites: emits the hidden
+    // nestmate lambda proxy directly in Rust without loading `java.lang.classfile` or
+    // spinning `BoundMethodHandle` / `LambdaForm` adapters.
+    let sam_name = bootstrap_method_attr_name.to_str_lossy();
+    if let Some(fast_site) = super::lambda_fast::try_link_lambda_metafactory(
+        thread,
+        current_class,
+        class_file,
+        &bootstrap_method_attribute,
+        &sam_name,
+        &bootstrap_method_attr_descriptor,
+    )
+    .await?
+    {
+        return Ok(fast_site);
+    }
 
     // 2.2 The bootstrap method entry contains:
     //     - bootstrap_method_ref (CONSTANT_MethodHandle_info index)
@@ -892,7 +938,7 @@ async fn resolve_call_site_uncached_for_class_file(
     raw_arguments.extend(static_arguments);
 
     match invoke_call_site_bootstrap(thread, handle, raw_arguments, method_type).await {
-        Ok(site) => Ok(site),
+        Ok(site) => Ok(ResolvedCallSite::JavaCallSite(site)),
         Err(error) => {
             let cause = super::convert_error_to_throwable(thread, error).await?;
             let class = cause.as_object_ref()?.class().clone();
@@ -950,6 +996,21 @@ fn read_standard_call_site_target(site: &Value) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// Reads `CallSite.target` directly for standard JDK `CallSite` implementations, falling back to
+/// `CallSite.getTarget()` for custom `CallSite` subclasses or unfrozen `ConstantCallSite`.
+async fn get_call_site_target(thread: &Arc<Thread>, call_site: &Value) -> Result<Value> {
+    if let Some(target) = read_standard_call_site_target(call_site) {
+        return Ok(target);
+    }
+    thread
+        .try_invoke(
+            "java/lang/invoke/CallSite",
+            "getTarget()Ljava/lang/invoke/MethodHandle;",
+            std::slice::from_ref(call_site),
+        )
+        .await
 }
 
 fn bsm_member_descriptor_sync(
@@ -1088,7 +1149,10 @@ async fn try_invoke_direct_static_bsm(
         return Ok(None);
     };
     if !resolved.method.is_static()
-        || !matches!(resolved.method.return_type(), Some(FieldType::Object(_)))
+        || !matches!(
+            resolved.method.return_type(),
+            Some(FieldType::Object(_) | FieldType::Array(_))
+        )
     {
         return Ok(None);
     }
@@ -1289,48 +1353,33 @@ async fn invoke_call_site_bootstrap(
             .await?;
         return Err(crate::Error::Throwable(cause));
     }
-    let target = if let Some(direct_target) = read_standard_call_site_target(&site) {
-        direct_target
-    } else {
-        thread
-            .try_invoke(
-                "java/lang/invoke/CallSite",
-                "getTarget()Ljava/lang/invoke/MethodHandle;",
-                std::slice::from_ref(&site),
-            )
-            .await?
-    };
-    let actual_type = target
+    let target = get_call_site_target(thread, &site).await?;
+    let direct_type = target
         .as_object_ref()
         .ok()
-        .and_then(|o| o.value("type").ok())
-        .filter(|v| !v.is_null());
-    let actual_type = if let Some(t) = actual_type {
-        t
+        .and_then(|obj| obj.value("type").ok())
+        .filter(|ty| !ty.is_null());
+    let actual_type = if let Some(ty) = direct_type {
+        ty
     } else {
         thread
             .try_invoke(
                 "java/lang/invoke/MethodHandle",
                 "type()Ljava/lang/invoke/MethodType;",
-                &[target],
+                std::slice::from_ref(&target),
             )
             .await?
     };
-    let same_ptr = matches!(
-        (&actual_type, &expected_type),
-        (Value::Object(Some(a)), Value::Object(Some(b))) if a.header_ptr() == b.header_ptr()
-    );
-    let matches = if same_ptr {
-        true
-    } else {
-        thread
+    let matches = match (&actual_type, &expected_type) {
+        (Value::Object(Some(a)), Value::Object(Some(b))) if a.ptr_eq(b) => true,
+        _ => thread
             .try_invoke(
                 "java/lang/invoke/MethodType",
                 "equals(Ljava/lang/Object;)Z",
                 &[actual_type, expected_type],
             )
             .await?
-            .as_bool()?
+            .as_bool()?,
     };
     if !matches {
         return Err(crate::JavaError::WrongMethodTypeException(
@@ -1382,18 +1431,34 @@ pub(crate) async fn invokedynamic(
     );
 
     // Step 1: Resolve the call site (this may be cached on subsequent calls)
-    let call_site = resolve_call_site(frame, method_index).await?;
-    let target_method_handle = if let Some(direct) = read_standard_call_site_target(&call_site) {
-        direct
-    } else {
-        thread
-            .try_invoke(
-                "java/lang/invoke/CallSite",
-                "getTarget()Ljava/lang/invoke/MethodHandle;",
-                &[call_site],
-            )
-            .await?
+    let call_site = match resolve_call_site(frame, method_index).await? {
+        ResolvedCallSite::LambdaConstant(singleton) => {
+            stack.push(singleton)?;
+            return Ok(ExecutionResult::Continue);
+        }
+        ResolvedCallSite::LambdaConstruct {
+            lambda_class,
+            constructor,
+        } => {
+            let cap_count = constructor.parameters().len();
+            let captured = stack.drain_last(cap_count);
+            let vm = thread.vm()?;
+            let gc = vm.garbage_collector();
+            let obj =
+                ristretto_classloader::GcObject::try_new_instance_async(gc, &lambda_class).await?;
+            let new_val = Value::Object(Some(obj));
+            let mut ctor_params = Vec::with_capacity(cap_count + 1);
+            ctor_params.push(new_val.clone());
+            ctor_params.extend(captured);
+            let _ = thread
+                .execute(&lambda_class, &constructor, &ctor_params)
+                .await?;
+            stack.push(new_val)?;
+            return Ok(ExecutionResult::Continue);
+        }
+        ResolvedCallSite::JavaCallSite(call_site) => call_site,
     };
+    let target_method_handle = get_call_site_target(&thread, &call_site).await?;
 
     // Step 3: Get the method type to determine argument count and types
     let constant_pool = frame.constant_pool();
@@ -1530,14 +1595,22 @@ mod tests {
                 "java/lang/NoSuchMethodError"
             );
             assert!(matches!(
-                entries.get(index).and_then(|entry| entry.get()),
+                entries
+                    .get(index)
+                    .and_then(|entry| entry.get())
+                    .map(Box::as_ref),
                 Some(Err(_))
             ));
         }
         Ok(())
     }
 
-    async fn call_site_target(thread: &Arc<Thread>, call_site: &Value) -> Result<Value> {
+    async fn call_site_target(thread: &Arc<Thread>, call_site: &ResolvedCallSite) -> Result<Value> {
+        let ResolvedCallSite::JavaCallSite(call_site) = call_site else {
+            return Err(crate::Error::InternalError(
+                "expected JavaCallSite in test helper".to_owned(),
+            ));
+        };
         thread
             .try_invoke(
                 "java/lang/invoke/CallSite",
@@ -2720,7 +2793,7 @@ mod tests {
         let fast_site = try_invoke_direct_static_bsm(&thread, &mh_varargs, &fast_args)
             .await?
             .expect("3 separate varargs should take direct-static fast path");
-        let fast_target = call_site_target(&thread, &fast_site).await?;
+        let fast_target = get_call_site_target(&thread, &fast_site).await?;
         assert_eq!(
             invoke_method_handle_for_indy(&thread, &fast_target, Vec::new())
                 .await?
@@ -2757,7 +2830,7 @@ mod tests {
         );
         let site = invoke_call_site_bootstrap(&thread, mh_varargs, single_array_args, mt_i.clone())
             .await?;
-        let target = call_site_target(&thread, &site).await?;
+        let target = get_call_site_target(&thread, &site).await?;
         let observed_len = invoke_method_handle_for_indy(&thread, &target, Vec::new())
             .await?
             .as_i32()?;

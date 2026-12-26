@@ -350,7 +350,7 @@ pub(super) fn can_inline_target_method(
     if method.is_native()
         || method.is_abstract()
         || declaring.is_jfr_event_hierarchy()
-        || (!declaring.is_verified()
+        || (!declaring.is_verified_ok()
             && Thread::should_verify_class_with_mode(ctx.verify_mode, declaring))
         || is_stack_sensitive_method(declaring, method)
         || is_daemon_blocking_method(declaring, method)
@@ -392,7 +392,7 @@ pub(super) fn can_inline_mh_thunk_target(
     if method.is_native()
         || method.is_abstract()
         || declaring.is_jfr_event_hierarchy()
-        || (!declaring.is_verified()
+        || (!declaring.is_verified_ok()
             && Thread::should_verify_class_with_mode(ctx.verify_mode, declaring))
         || is_stack_sensitive_method(declaring, method)
         || is_daemon_blocking_method(declaring, method)
@@ -1156,7 +1156,7 @@ fn preload_sync_class_if_linked(
         return;
     }
     let loaded = {
-        let cha = compiler
+        let mut cha = compiler
             .cha
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1832,7 +1832,7 @@ pub(in crate::jit) async fn preload_mh_thunk_provider<'a>(
                 existing.class.clone()
             } else {
                 let loaded_opt = {
-                    let cha = compiler
+                    let mut cha = compiler
                         .cha
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1925,12 +1925,16 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
     root_compile_id: u64,
     mega_mode: MegaReoptMode,
 ) -> VmInlineProvider<'a> {
-    const PRELOAD_MAX_DEPTH: usize = 12;
     let is_tier2 = old_fn.is_some();
     let root_has_loop = root_method
         .code()
         .iter()
         .any(|ins| ins.branch_offsets().any(|off| off <= 0));
+    let preload_max_depth: usize = if is_tier2 || root_has_loop || cfg!(target_family = "wasm") {
+        12
+    } else {
+        3
+    };
     let preload_max_methods: usize = if root_has_loop {
         if cfg!(target_family = "wasm") {
             4096
@@ -1939,8 +1943,10 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
         }
     } else if cfg!(target_family = "wasm") {
         192
-    } else {
+    } else if is_tier2 {
         96
+    } else {
+        64
     };
 
     let mut by_ptr = ahash::AHashMap::default();
@@ -1965,7 +1971,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
             methods_by_ptr
                 .entry(Arc::as_ptr(&cur_method) as usize)
                 .or_insert_with(|| cur_method.clone());
-            if depth > PRELOAD_MAX_DEPTH {
+            if depth > preload_max_depth {
                 continue;
             }
             let Some(instructions) = cur_method.definition().attributes.iter().find_map(|attr| {
@@ -2077,7 +2083,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                             &cur_method,
                             bci,
                             depth,
-                            PRELOAD_MAX_DEPTH,
+                            preload_max_depth,
                             preload_max_methods,
                             &mut by_ptr,
                             &mut by_name,
@@ -2106,7 +2112,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                     existing.class.clone()
                 } else {
                     let loaded_opt = {
-                        let cha = compiler
+                        let mut cha = compiler
                             .cha
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2148,7 +2154,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                             mega_mode != MegaReoptMode::Reprofile,
                             root_has_loop,
                             depth,
-                            PRELOAD_MAX_DEPTH,
+                            preload_max_depth,
                             preload_max_methods,
                             bci,
                             invoke_cp,
@@ -2168,7 +2174,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                         );
                     }
                     if !is_interface
-                        && depth < PRELOAD_MAX_DEPTH
+                        && depth < preload_max_depth
                         && visited_methods.len() < preload_max_methods
                         && compatible_inline_loader(&cur_owner.class, &resolved.declaring_class)
                         && visited_methods.insert(cache_key(&resolved.method))
@@ -2202,7 +2208,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
             by_ptr.values().cloned().collect();
         let mut extra_classes: Vec<Arc<Class>> = Vec::new();
         {
-            let cha = compiler
+            let mut cha = compiler
                 .cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2265,7 +2271,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
     };
     let object_array_type_id = {
         let obj_arr = {
-            let cha = compiler
+            let mut cha = compiler
                 .cha
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

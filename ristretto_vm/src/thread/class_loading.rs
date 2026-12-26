@@ -186,8 +186,7 @@ impl Thread {
     pub(crate) async fn load_and_link_class(&self, class_name: &JavaStr) -> Result<Arc<Class>> {
         let vm = self.vm()?;
         let class = {
-            let class_loader_lock = vm.class_loader();
-            let class_loader = class_loader_lock.read().await.clone();
+            let class_loader = vm.read_class_loader().await;
             match self
                 .load_class_with_instrumentation(&class_loader, class_name)
                 .await
@@ -234,7 +233,7 @@ impl Thread {
                 let loader = if let Some(loader) = caller.class_loader()? {
                     loader
                 } else {
-                    self.vm()?.class_loader().read().await.clone()
+                    self.vm()?.root_class_loader().clone()
                 };
                 let array = loader.array_class(caller, dimensions).await?;
                 return self.link_class(array).await;
@@ -317,9 +316,15 @@ impl Thread {
     /// Java methods.
     pub(crate) async fn active_security_manager(&self) -> Option<Value> {
         let vm = self.vm().ok()?;
-        let root = vm.class_loader().read().await.clone();
-        let system_name = JavaStr::try_from_str("java/lang/System").ok()?;
-        let system_class = root.find_loaded(system_name).await?;
+        let system_class = if let Some(cached) = vm.cached_system_class() {
+            cached.clone()
+        } else {
+            let root = vm.root_class_loader();
+            let system_name = JavaStr::try_from_str("java/lang/System").ok()?;
+            let loaded = root.find_loaded(system_name).await?;
+            vm.cache_system_class(loaded.clone());
+            loaded
+        };
         let sm = system_class.static_value("security").ok()?;
         (!sm.is_null()).then_some(sm)
     }
@@ -375,15 +380,15 @@ impl Thread {
             class.set_signed_jar_verified();
             return Ok(());
         }
-        if class.protection_domain()?.is_some() {
-            class.set_signed_jar_verified();
-            return Ok(());
-        }
-        let Some(url_str) = class.class_file().code_source_url.clone() else {
+        let Some(url_str) = class.class_file().code_source_url.as_deref() else {
             class.set_signed_jar_verified();
             return Ok(());
         };
         if url_str.ends_with('/') {
+            class.set_signed_jar_verified();
+            return Ok(());
+        }
+        if class.protection_domain()?.is_some() {
             class.set_signed_jar_verified();
             return Ok(());
         }
@@ -395,7 +400,7 @@ impl Thread {
             class.set_signed_jar_verified();
             return Ok(());
         }
-        let Some(jar_path) = loader.signed_jar_path_for_code_source(&url_str).await else {
+        let Some(jar_path) = loader.signed_jar_path_for_code_source(url_str).await else {
             class.set_signed_jar_verified();
             return Ok(());
         };
@@ -585,7 +590,7 @@ impl Thread {
         dimensions: usize,
     ) -> Result<Arc<Class>> {
         let vm = self.vm()?;
-        let loader = vm.class_loader().read().await.clone();
+        let loader = vm.read_class_loader().await;
         let class = loader.array_class(component, dimensions).await?;
         self.link_class(class).await
     }
@@ -593,7 +598,7 @@ impl Thread {
     /// Resolve and link an array's component without losing its defining loader.
     pub(crate) async fn array_component_class(&self, array: &Arc<Class>) -> Result<Arc<Class>> {
         let vm = self.vm()?;
-        let loader = vm.class_loader().read().await.clone();
+        let loader = vm.read_class_loader().await;
         let component = loader
             .array_component_class(array)
             .await?
@@ -604,6 +609,9 @@ impl Thread {
     #[expect(clippy::too_many_lines)]
     #[async_method]
     pub(super) async fn link_class(&self, class: Arc<Class>) -> Result<Arc<Class>> {
+        if class.is_linked() {
+            return Ok(class);
+        }
         let vm = self.vm()?;
         let class_name = class.name();
         // Check class version and preview compatibility
@@ -622,9 +630,6 @@ impl Thread {
             .into());
         }
 
-        if class.is_linked() {
-            return Ok(class);
-        }
         self.verify_signed_jar_if_needed(&class).await?;
         let link_start = ristretto_types::metrics::monotonic_now();
 
@@ -635,67 +640,88 @@ impl Thread {
                 .class_loader()?
                 .as_ref()
                 .map_or(0, |loader| Arc::as_ptr(loader) as usize);
-            let registry = ristretto_types::ClassRegistry::for_vm(&*vm)?;
+            let registry = vm.class_registry()?;
             Some(registry.begin_derivation(self.logical_thread_id(), loader_id, class_name)?)
         };
 
+        let mut supertypes_already_linked = true;
         if class.is_array() {
             // The VM synthesizes array hierarchies. Their supertypes always come from the
             // bootstrap loader, regardless of the component's defining loader or its policy.
-            let loader = vm.class_loader().read().await.clone();
-            let bootstrap = loader.bootstrap().await?;
-            let parent = bootstrap
-                .load(JavaStr::try_from_str("java/lang/Object")?)
-                .await?;
-            let mut interfaces = Vec::with_capacity(2);
-            for name in ["java/lang/Cloneable", "java/io/Serializable"] {
-                interfaces.push(bootstrap.load(JavaStr::try_from_str(name)?).await?);
-            }
+            let (parent, interfaces) = if let Some((p, ifaces)) = vm.cached_array_supertypes() {
+                (Arc::clone(p), ifaces.clone())
+            } else {
+                let bootstrap = vm.root_class_loader().bootstrap().await?;
+                let parent = bootstrap
+                    .load(JavaStr::try_from_str("java/lang/Object")?)
+                    .await?;
+                let parent = self.link_class(parent).await?;
+                let mut interfaces = Vec::with_capacity(2);
+                for name in ["java/lang/Cloneable", "java/io/Serializable"] {
+                    let iface = bootstrap.load(JavaStr::try_from_str(name)?).await?;
+                    interfaces.push(self.link_class(iface).await?);
+                }
+                vm.cache_array_supertypes(Arc::clone(&parent), interfaces.clone());
+                (parent, interfaces)
+            };
             class.set_parent(Some(parent))?;
             class.set_interfaces(interfaces)?;
         }
 
         // Link: resolve interfaces and recursively link them
-        if !class.class_file().interfaces.is_empty() && class.interfaces()?.is_empty() {
-            let interface_indices: Vec<u16> = class.class_file().interfaces.clone();
-            let mut interfaces = Vec::with_capacity(interface_indices.len());
-            for interface_index in interface_indices {
-                let interface_name = class.constant_pool().try_get_class(interface_index)?;
-                if interface_name == class.java_name() {
+        if !class.class_file().interfaces.is_empty() {
+            if class.has_interfaces_fast() {
+                supertypes_already_linked = false;
+            } else {
+                let interface_indices: Vec<u16> = class.class_file().interfaces.clone();
+                let mut interfaces = Vec::with_capacity(interface_indices.len());
+                for interface_index in interface_indices {
+                    let interface_name = class.constant_pool().try_get_class(interface_index)?;
+                    if interface_name == class.java_name() {
+                        return Err(
+                            crate::JavaError::ClassCircularityError(class_name.to_owned()).into(),
+                        );
+                    }
+                    let interface_class =
+                        self.load_referenced_class(&class, interface_name).await?;
+                    interfaces.push(interface_class);
+                }
+                class.set_interfaces(interfaces)?;
+            }
+        }
+
+        // Link: resolve superclass and recursively link the entire superclass chain
+        if class.name() != "java/lang/Object" && !class.is_array() {
+            if class.parent()?.is_none() {
+                let super_class_index = class.class_file().super_class;
+                let super_class_name = if super_class_index == 0 {
+                    JavaStr::try_from_str("java/lang/Object")?
+                } else {
+                    class.constant_pool().try_get_class(super_class_index)?
+                };
+                if super_class_name == class.java_name() {
                     return Err(
                         crate::JavaError::ClassCircularityError(class_name.to_owned()).into(),
                     );
                 }
-                let interface_class = self.load_referenced_class(&class, interface_name).await?;
-                interfaces.push(interface_class);
-            }
-            class.set_interfaces(interfaces)?;
-        }
-
-        // Link: resolve superclass and recursively link the entire superclass chain
-        if class.parent()?.is_none() && class.name() != "java/lang/Object" {
-            let super_class_index = class.class_file().super_class;
-            let super_class_name = if super_class_index == 0 {
-                JavaStr::try_from_str("java/lang/Object")?
+                let super_class = self.load_referenced_class(&class, super_class_name).await?;
+                class.set_parent(Some(super_class))?;
             } else {
-                class.constant_pool().try_get_class(super_class_index)?
-            };
-            if super_class_name == class.java_name() {
-                return Err(crate::JavaError::ClassCircularityError(class_name.to_owned()).into());
+                supertypes_already_linked = false;
             }
-            let super_class = self.load_referenced_class(&class, super_class_name).await?;
-            class.set_parent(Some(super_class))?;
         }
 
         // Native definition paths can install links before the interpreter sees the class.
-        if let Some(parent) = class.parent()?
-            && !parent.is_linked()
-        {
-            self.link_class(parent).await?;
-        }
-        for interface in class.interfaces()? {
-            if !interface.is_linked() {
-                self.link_class(interface).await?;
+        if !supertypes_already_linked {
+            if let Some(parent) = class.parent()?
+                && !parent.is_linked()
+            {
+                self.link_class(parent).await?;
+            }
+            for interface in class.interfaces()? {
+                if !interface.is_linked() {
+                    self.link_class(interface).await?;
+                }
             }
         }
 
@@ -711,7 +737,8 @@ impl Thread {
             vm.mark_vector_type_ids_dirty();
         }
         if class.is_unloadable() {
-            ristretto_types::ClassRegistry::for_vm(&*vm)?.register_unloadable_class(class.clone());
+            vm.class_registry()?
+                .register_unloadable_class(class.clone());
         }
         if let Some(compiler) = vm.compiler()
             && compiler.on_class_linked(&class)
@@ -731,7 +758,9 @@ impl Thread {
         let elapsed_ns = link_start.map_or(0, |s| {
             u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX)
         });
-        vm.charge_metaspace_for_class(&class, elapsed_ns).await?;
+        if !vm.try_charge_metaspace_fast(&class, elapsed_ns) {
+            vm.charge_metaspace_for_class(&class, elapsed_ns).await?;
+        }
         if !self.debug_exempt
             && vm.jvmti_manager().has_class_events()
             && !class.is_array()
@@ -935,6 +964,9 @@ impl Thread {
     /// if the class initialization fails
     #[async_method]
     pub(crate) async fn initialize_class(&self, class: &Arc<Class>) -> Result<()> {
+        if class.is_initialized()? {
+            return Ok(());
+        }
         if !class.is_linked() {
             self.link_class(class.clone()).await?;
         }
@@ -946,6 +978,38 @@ impl Thread {
             // JVMS §5.4 / §5.5: verify bytecode before initialization rather than eagerly during
             // passive class loading (e.g. reflection signature resolution or `Class.forName(..., false)`).
             self.verify_class_if_needed(&vm, class).await?;
+        }
+        // Enforce canonical prerequisite initialization ordering for lazy bootstrap classes so
+        // cyclic `<clinit>` chains match HotSpot's eager-bootstrap order and cannot AB-BA deadlock:
+        // - `MethodHandleAccessorFactory` (JDK 21+) requires `MethodHandleNatives`
+        //   (`VM.setJavaLangInvokeInited()`)
+        // - `PrimitiveClassDescImpl` (JDK 25+) requires `ConstantDescs`
+        let prerequisite = match class.name() {
+            "jdk/internal/reflect/MethodHandleAccessorFactory" => {
+                Some("java/lang/invoke/MethodHandleNatives")
+            }
+            "jdk/internal/constant/PrimitiveClassDescImpl" => {
+                Some("java/lang/constant/ConstantDescs")
+            }
+            _ => None,
+        };
+        if let Some(prereq_name) = prerequisite {
+            let prereq_java = JavaStr::cow_from_str(prereq_name);
+            let prereq = Box::pin(self.load_and_link_class(&prereq_java)).await?;
+            let current_tid = self.logical_thread_id();
+            let needs_prereq = match prereq.initialization_state()? {
+                ristretto_classloader::InitializationState::NotInitialized => true,
+                ristretto_classloader::InitializationState::BeingInitialized { thread_id } => {
+                    thread_id != current_tid
+                }
+                _ => false,
+            };
+            if needs_prereq {
+                Box::pin(self.initialize_class(&prereq)).await?;
+                if class.is_initialized()? {
+                    return Ok(());
+                }
+            }
         }
         if !self.claim_class_initialization(class).await? {
             return Ok(());
@@ -1014,20 +1078,19 @@ impl Thread {
     /// in JVMS §5.5 step 7 recursive depth-first, left-to-right order.
     fn collect_default_superinterfaces(
         class: &Arc<Class>,
-        visited: &mut HashSet<usize>,
+        visited: &mut ahash::AHashSet<usize>,
         result: &mut Vec<Arc<Class>>,
     ) -> Result<()> {
+        if !class.has_interfaces_fast() {
+            return Ok(());
+        }
         for interface in class.interfaces()? {
             let ptr = Arc::as_ptr(&interface) as usize;
             if !visited.insert(ptr) {
                 continue;
             }
             Self::collect_default_superinterfaces(&interface, visited, result)?;
-            if interface
-                .methods()
-                .iter()
-                .any(|method| !method.is_abstract() && !method.is_static())
-            {
+            if interface.has_default_methods() {
                 result.push(interface);
             }
         }
@@ -1047,18 +1110,22 @@ impl Thread {
                 return Err(error);
             }
 
-            let mut visited = HashSet::new();
-            let mut default_interfaces = Vec::new();
-            if let Err(error) =
-                Self::collect_default_superinterfaces(class, &mut visited, &mut default_interfaces)
-            {
-                class.fail_initialization(error.to_string())?;
-                return Err(error);
-            }
-            for interface in default_interfaces {
-                if let Err(error) = self.initialize_class(&interface).await {
+            if class.has_interfaces_fast() {
+                let mut visited = ahash::AHashSet::new();
+                let mut default_interfaces = Vec::new();
+                if let Err(error) = Self::collect_default_superinterfaces(
+                    class,
+                    &mut visited,
+                    &mut default_interfaces,
+                ) {
                     class.fail_initialization(error.to_string())?;
                     return Err(error);
+                }
+                for interface in default_interfaces {
+                    if let Err(error) = self.initialize_class(&interface).await {
+                        class.fail_initialization(error.to_string())?;
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1233,14 +1300,13 @@ impl Thread {
             return Ok(());
         }
         if class.is_unloadable() {
-            ristretto_types::ClassRegistry::for_vm(&*vm)?.register_unloadable_class(class.clone());
+            vm.class_registry()?
+                .register_unloadable_class(class.clone());
         }
         if let Some(loader) = class.class_loader()? {
             loader.register(class).await?;
         } else {
-            let class_loader_lock = vm.class_loader();
-            let class_loader = class_loader_lock.read().await;
-            class_loader.register(class).await?;
+            vm.root_class_loader().register(class).await?;
         }
         // Mark vector type IDs dirty strictly AFTER `loader.register(class)` publishes the class
         // so concurrent `refresh_vector_type_ids` scans never miss the newly registered class.

@@ -30,7 +30,8 @@ use ristretto_classloader::{ClassHeapValue, GcObjectWeak, Value};
 use ristretto_gc::ObjectHeader;
 use ristretto_gc::sync::RwLock;
 use ristretto_types::ModuleAccess;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 // Re-export AccessCheckResult from classloader; this is the canonical location
 pub use ristretto_classloader::module::AccessCheckResult;
@@ -114,18 +115,169 @@ fn is_builtin_loader_class(name: &str) -> bool {
     )
 }
 
+/// Standard `java.base` packages unconditionally exported to all modules across JDK 11–25.
+///
+/// Explicitly excludes concealed packages such as JDK 21's `java/lang/foreign/snippets` and all
+/// internal/qualified packages (`jdk/internal/*`, `sun/*`, `com/sun/*`).
+pub(crate) const JAVA_BASE_UNQUALIFIED_EXPORTS: &[&str] = &[
+    "java/io",
+    "java/lang",
+    "java/lang/annotation",
+    "java/lang/classfile",
+    "java/lang/classfile/attribute",
+    "java/lang/classfile/constantpool",
+    "java/lang/classfile/instruction",
+    "java/lang/constant",
+    "java/lang/foreign",
+    "java/lang/invoke",
+    "java/lang/module",
+    "java/lang/ref",
+    "java/lang/reflect",
+    "java/lang/runtime",
+    "java/math",
+    "java/net",
+    "java/net/spi",
+    "java/nio",
+    "java/nio/channels",
+    "java/nio/channels/spi",
+    "java/nio/charset",
+    "java/nio/charset/spi",
+    "java/nio/file",
+    "java/nio/file/attribute",
+    "java/nio/file/spi",
+    "java/security",
+    "java/security/cert",
+    "java/security/interfaces",
+    "java/security/spec",
+    "java/text",
+    "java/text/spi",
+    "java/time",
+    "java/time/chrono",
+    "java/time/format",
+    "java/time/temporal",
+    "java/time/zone",
+    "java/util",
+    "java/util/concurrent",
+    "java/util/concurrent/atomic",
+    "java/util/concurrent/locks",
+    "java/util/function",
+    "java/util/jar",
+    "java/util/random",
+    "java/util/regex",
+    "java/util/spi",
+    "java/util/stream",
+    "java/util/zip",
+    "javax/crypto",
+    "javax/crypto/interfaces",
+    "javax/crypto/spec",
+    "javax/net",
+    "javax/net/ssl",
+    "javax/security/auth",
+    "javax/security/auth/callback",
+    "javax/security/auth/login",
+    "javax/security/auth/spi",
+    "javax/security/auth/x500",
+    "javax/security/cert",
+];
+
+/// Returns `true` when `package` (internal `/` or dotted `.`) is a standard unqualified export of
+/// `java.base` across JDK 11–25.
+#[inline]
+pub(crate) fn is_java_base_unqualified_export(package: &str) -> bool {
+    if package.contains('.') {
+        let normalized = package.replace('.', "/");
+        return JAVA_BASE_UNQUALIFIED_EXPORTS
+            .binary_search(&normalized.as_str())
+            .is_ok();
+    }
+    JAVA_BASE_UNQUALIFIED_EXPORTS
+        .binary_search(&package)
+        .is_ok()
+}
+
+/// Deferred source for materializing a standard classpath VM's static [`ResolvedConfiguration`]
+/// on first access.
+#[derive(Debug)]
+pub(crate) enum LazyResolvedSource {
+    /// Decode Section 2 from a validated CDS archive (falling back to `jimage` on error).
+    Cds {
+        jimage_path: PathBuf,
+        pending: crate::cds::PendingResolvedConfig,
+        include_instrument: bool,
+    },
+    /// Resolve system modules synchronously from `lib/modules` (`jimage`).
+    JImage {
+        jimage_path: PathBuf,
+        include_instrument: bool,
+    },
+}
+
+/// Static JPMS [`ResolvedConfiguration`] holder supporting lazy on-demand materialization for
+/// standard system-only classpath startups.
+#[derive(Debug)]
+pub(crate) struct LazyResolvedConfig {
+    cell: OnceLock<Arc<ResolvedConfiguration>>,
+    source: Option<LazyResolvedSource>,
+    standard_system_only: bool,
+}
+
+impl LazyResolvedConfig {
+    pub(crate) fn eager(config: Arc<ResolvedConfiguration>, standard_system_only: bool) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(config);
+        Self {
+            cell,
+            source: None,
+            standard_system_only,
+        }
+    }
+
+    pub(crate) fn lazy(source: LazyResolvedSource) -> Self {
+        Self {
+            cell: OnceLock::new(),
+            source: Some(source),
+            standard_system_only: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_materialized(&self) -> bool {
+        self.cell.get().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_standard_system_only(&self) -> bool {
+        self.standard_system_only
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> &Arc<ResolvedConfiguration> {
+        if let Some(config) = self.cell.get() {
+            return config;
+        }
+        self.cell.get_or_init(|| {
+            if let Some(source) = &self.source {
+                resolution::materialize_lazy_configuration(source)
+            } else {
+                Arc::new(ResolvedConfiguration::empty())
+            }
+        })
+    }
+}
+
 /// Complete module system combining static configuration and dynamic runtime state.
 ///
 /// This structure provides:
-/// - **Static configuration** (`ResolvedConfiguration`): Module graph resolved at startup
+/// - **Static configuration** (`ResolvedConfiguration`): Module graph resolved at startup (or
+///   materialized lazily on first access for standard classpath launches)
 /// - **Dynamic state**: Runtime modifications via `Module.addExports0()`, etc.
 ///
 /// Access checking combines both sources; static configuration is checked first,
 /// then dynamic modifications are checked if the static check fails.
 #[derive(Debug)]
 pub struct ModuleSystem {
-    /// Static module configuration from resolution at startup.
-    resolved_configuration: Arc<ResolvedConfiguration>,
+    /// Static module configuration from resolution at startup (or deferred on-demand source).
+    resolved_configuration: LazyResolvedConfig,
 
     /// Dynamic exports: `source_module` -> (package -> set of target modules).
     /// An entry means the package is exported from `source_module` to the targets.
@@ -159,7 +311,10 @@ impl ModuleSystem {
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            resolved_configuration: Arc::new(ResolvedConfiguration::empty()),
+            resolved_configuration: LazyResolvedConfig::eager(
+                Arc::new(ResolvedConfiguration::empty()),
+                false,
+            ),
             exports: RwLock::new(AHashMap::default()),
             opens: RwLock::new(AHashMap::default()),
             reads: RwLock::new(AHashMap::default()),
@@ -168,16 +323,31 @@ impl ModuleSystem {
         }
     }
 
+    /// Returns `true` if this module system represents an unmodified standard system-only
+    /// classpath configuration (no module path, limit/add/patch/override flags).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_standard_system_only(&self) -> bool {
+        self.resolved_configuration.is_standard_system_only()
+    }
+
+    /// Returns `true` if the static [`ResolvedConfiguration`] has already been materialized.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_resolved_materialized(&self) -> bool {
+        self.resolved_configuration.is_materialized()
+    }
+
     /// Returns the resolved configuration.
     #[must_use]
     pub fn resolved_configuration(&self) -> &ResolvedConfiguration {
-        self.resolved_configuration.as_ref()
+        self.resolved_configuration.get().as_ref()
     }
 
     /// Returns a shared reference to the resolved configuration.
     #[must_use]
     pub fn resolved_configuration_arc(&self) -> Arc<ResolvedConfiguration> {
-        Arc::clone(&self.resolved_configuration)
+        Arc::clone(self.resolved_configuration.get())
     }
 
     /// Adds an export from `source_module` of `package` to `target_module`.
@@ -226,9 +396,16 @@ impl ModuleSystem {
             return true;
         }
 
+        if self.is_standard_system_only()
+            && source_module == JAVA_BASE_MODULE
+            && is_java_base_unqualified_export(package)
+        {
+            return true;
+        }
+
         // Check static configuration
         if self
-            .resolved_configuration
+            .resolved_configuration()
             .exports(source_module, package, target_module)
         {
             return true;
@@ -295,7 +472,7 @@ impl ModuleSystem {
 
         // Check static configuration
         if self
-            .resolved_configuration
+            .resolved_configuration()
             .opens(source_module, package, target_module)
         {
             return true;
@@ -344,7 +521,7 @@ impl ModuleSystem {
 
         // Check static configuration
         if self
-            .resolved_configuration
+            .resolved_configuration()
             .reads(source_module, target_module)
         {
             return true;
@@ -529,6 +706,9 @@ impl ModuleSystem {
     /// - The module was defined but no Module object was stored
     #[must_use]
     pub fn get_module_for_package(&self, package: &str) -> Option<Value> {
+        if package.is_empty() {
+            return None;
+        }
         // Normalize to dotted format since DefinedModule.packages stores dotted names
         let dot_package = package.replace('/', ".");
 
@@ -559,20 +739,29 @@ impl ModuleSystem {
                 }
                 candidates.push((module.loader.clone(), slot.clone()));
             }
-            if builtin_slot.is_none()
-                && let Some(module_name) =
-                    self.resolved_configuration.find_module_for_package(package)
-                && let Some(module) = modules.get(module_name)
-                && !module
-                    .loader
-                    .as_ref()
-                    .is_some_and(|weak| weak.target_header_raw().is_null())
-                && let Some(slot) = &module.module_object
-            {
-                if module.loader.is_none() && candidates.is_empty() {
-                    builtin_slot = Some(slot.clone());
-                } else {
-                    candidates.push((module.loader.clone(), slot.clone()));
+            if builtin_slot.is_none() && !modules.is_empty() {
+                let target_module_name =
+                    if self.is_resolved_materialized() || !self.is_standard_system_only() {
+                        self.resolved_configuration()
+                            .find_module_for_package(package)
+                    } else if is_java_base_unqualified_export(package) {
+                        Some(JAVA_BASE_MODULE)
+                    } else {
+                        None
+                    };
+                if let Some(module_name) = target_module_name
+                    && let Some(module) = modules.get(module_name)
+                    && !module
+                        .loader
+                        .as_ref()
+                        .is_some_and(|weak| weak.target_header_raw().is_null())
+                    && let Some(slot) = &module.module_object
+                {
+                    if module.loader.is_none() && candidates.is_empty() {
+                        builtin_slot = Some(slot.clone());
+                    } else {
+                        candidates.push((module.loader.clone(), slot.clone()));
+                    }
                 }
             }
         }
@@ -705,6 +894,10 @@ impl ModuleAccess for ModuleSystem {
 
     fn resolved_configuration_arc(&self) -> Arc<ResolvedConfiguration> {
         Self::resolved_configuration_arc(self)
+    }
+
+    fn is_resolved_configuration_materialized(&self) -> bool {
+        Self::is_resolved_materialized(self)
     }
 
     fn all_defined_packages(&self) -> Vec<String> {

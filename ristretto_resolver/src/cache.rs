@@ -213,6 +213,129 @@ fn snapshot_resource_url(value: &str) -> bool {
     })
 }
 
+async fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let path = crate::destination::contained_path(root, path).await?;
+    let (temporary, mut file) = loop {
+        let nonce = CACHE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = path.with_extension(format!("part-{}-{nonce}", std::process::id()));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .await
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let temporary_guard = TemporaryPath(temporary.clone());
+    let write_result = async {
+        file.write_all(bytes).await?;
+        file.flush().await?;
+        file.sync_all().await
+    }
+    .await;
+    drop(file);
+    write_result?;
+    let existing = optional_metadata(&path).await?;
+    let outcome = if let Some(metadata) = existing {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(Error::InvalidConfiguration(format!(
+                "cache target is not a file: {}",
+                path.display()
+            )));
+        }
+        let backup = loop {
+            let nonce = CACHE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = path.with_extension(format!("backup-{}-{nonce}", std::process::id()));
+            if optional_metadata(&candidate).await?.is_none() {
+                break candidate;
+            }
+        };
+        replace_with_backup(&path, &temporary, &backup).await
+    } else {
+        tokio::fs::rename(&temporary, &path)
+            .await
+            .map_err(Into::into)
+    };
+    drop(temporary_guard);
+    outcome
+}
+
+async fn optional_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn replace_with_backup(path: &Path, temporary: &Path, backup: &Path) -> Result<()> {
+    tokio::fs::rename(path, backup).await?;
+    if let Err(error) = tokio::fs::rename(temporary, path).await {
+        drop(tokio::fs::rename(backup, path).await);
+        return Err(error.into());
+    }
+    drop(tokio::fs::remove_file(backup).await);
+    Ok(())
+}
+
+#[derive(Debug)]
+pub(crate) enum CacheTransaction {
+    Active(Box<CacheState>),
+    Disabled,
+}
+
+#[derive(Debug)]
+pub(crate) struct CacheState {
+    transaction: crate::FileTransaction,
+    cache: FileCache,
+    repository: RemoteRepository,
+}
+
+impl CacheTransaction {
+    pub(crate) fn active(
+        transaction: crate::FileTransaction,
+        cache: FileCache,
+        repository: RemoteRepository,
+    ) -> Self {
+        Self::Active(Box::new(CacheState {
+            transaction,
+            cache,
+            repository,
+        }))
+    }
+
+    pub(crate) fn write(&mut self, bytes: bytes::Bytes) -> BoxFuture<'_, Result<()>> {
+        match self {
+            Self::Active(state) => state.transaction.write(bytes),
+            Self::Disabled => Box::pin(async { Ok(()) }),
+        }
+    }
+
+    pub(crate) async fn commit(self) -> Result<()> {
+        if let Self::Active(state) = self {
+            let CacheState {
+                transaction,
+                cache,
+                repository,
+            } = *state;
+            let path = transaction.commit().await?;
+            cache.track_origin(&repository, &path).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn abort(self) {
+        if let Self::Active(state) = self {
+            drop(state.transaction.abort().await);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,128 +627,5 @@ mod tests {
             std::fs::read(original).expect("restored original"),
             b"original"
         );
-    }
-}
-
-async fn atomic_write(root: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    use tokio::io::AsyncWriteExt;
-
-    let path = crate::destination::contained_path(root, path).await?;
-    let (temporary, mut file) = loop {
-        let nonce = CACHE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temporary = path.with_extension(format!("part-{}-{nonce}", std::process::id()));
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-            .await
-        {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let temporary_guard = TemporaryPath(temporary.clone());
-    let write_result = async {
-        file.write_all(bytes).await?;
-        file.flush().await?;
-        file.sync_all().await
-    }
-    .await;
-    drop(file);
-    write_result?;
-    let existing = optional_metadata(&path).await?;
-    let outcome = if let Some(metadata) = existing {
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(Error::InvalidConfiguration(format!(
-                "cache target is not a file: {}",
-                path.display()
-            )));
-        }
-        let backup = loop {
-            let nonce = CACHE_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = path.with_extension(format!("backup-{}-{nonce}", std::process::id()));
-            if optional_metadata(&candidate).await?.is_none() {
-                break candidate;
-            }
-        };
-        replace_with_backup(&path, &temporary, &backup).await
-    } else {
-        tokio::fs::rename(&temporary, &path)
-            .await
-            .map_err(Into::into)
-    };
-    drop(temporary_guard);
-    outcome
-}
-
-async fn optional_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => Ok(Some(metadata)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-async fn replace_with_backup(path: &Path, temporary: &Path, backup: &Path) -> Result<()> {
-    tokio::fs::rename(path, backup).await?;
-    if let Err(error) = tokio::fs::rename(temporary, path).await {
-        drop(tokio::fs::rename(backup, path).await);
-        return Err(error.into());
-    }
-    drop(tokio::fs::remove_file(backup).await);
-    Ok(())
-}
-
-#[derive(Debug)]
-pub(crate) enum CacheTransaction {
-    Active(Box<CacheState>),
-    Disabled,
-}
-
-#[derive(Debug)]
-pub(crate) struct CacheState {
-    transaction: crate::FileTransaction,
-    cache: FileCache,
-    repository: RemoteRepository,
-}
-
-impl CacheTransaction {
-    pub(crate) fn active(
-        transaction: crate::FileTransaction,
-        cache: FileCache,
-        repository: RemoteRepository,
-    ) -> Self {
-        Self::Active(Box::new(CacheState {
-            transaction,
-            cache,
-            repository,
-        }))
-    }
-
-    pub(crate) fn write(&mut self, bytes: bytes::Bytes) -> BoxFuture<'_, Result<()>> {
-        match self {
-            Self::Active(state) => state.transaction.write(bytes),
-            Self::Disabled => Box::pin(async { Ok(()) }),
-        }
-    }
-
-    pub(crate) async fn commit(self) -> Result<()> {
-        if let Self::Active(state) = self {
-            let CacheState {
-                transaction,
-                cache,
-                repository,
-            } = *state;
-            let path = transaction.commit().await?;
-            cache.track_origin(&repository, &path).await?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn abort(self) {
-        if let Self::Active(state) = self {
-            drop(state.transaction.abort().await);
-        }
     }
 }

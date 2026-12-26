@@ -11,8 +11,8 @@
 //!    hashing or decompression.
 //!
 //! Every archive is fingerprinted against the target JDK (`lib/modules` size + modification time +
-//! Java version string) and verified with a 64-bit FNV-1a payload checksum so stale, mismatched,
-//! or corrupted archives are safely rejected without crashing.
+//! Java version string) and verified with a 64-bit 4-lane word-parallel payload checksum so stale,
+//! mismatched, or corrupted archives are safely rejected without crashing.
 
 use crate::Error::InternalError;
 use crate::Result;
@@ -23,15 +23,17 @@ use ristretto_classloader::module::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 /// Magic header identifying a Ristretto Class Data Sharing archive.
 const CDS_MAGIC: &[u8; 8] = b"RCDS0001";
 
 /// Binary format version for `RCDS` archives.
-const CDS_FORMAT_VERSION: u32 = 1;
+const CDS_FORMAT_VERSION: u32 = 5;
 
 /// Class Data Sharing mode (matching `OpenJDK` `-Xshare:{off,auto,on,dump}`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -95,25 +97,110 @@ impl JdkFingerprint {
     }
 }
 
+/// Pre-resolved boot JPMS configuration decoded lazily on first access.
+#[derive(Debug)]
+pub(crate) enum PendingResolvedConfig {
+    /// Already decoded configuration.
+    Ready(Arc<ResolvedConfiguration>),
+    /// Validated CDS archive backing buffer and byte range of Section 2, decoded on demand.
+    Deferred {
+        #[expect(
+            clippy::rc_buffer,
+            reason = "shares owned std::fs::read Vec with CdsClassBlob without copying"
+        )]
+        blob: Arc<Vec<u8>>,
+        sec2_abs: usize,
+        sec3_abs: usize,
+    },
+}
+
+impl PendingResolvedConfig {
+    /// Decodes (if deferred) and returns the [`ResolvedConfiguration`].
+    pub(crate) fn resolve(&self) -> Result<Arc<ResolvedConfiguration>> {
+        match self {
+            Self::Ready(config) => Ok(Arc::clone(config)),
+            Self::Deferred {
+                blob,
+                sec2_abs,
+                sec3_abs,
+            } => {
+                let slice = blob
+                    .get(*sec2_abs..*sec3_abs)
+                    .ok_or_else(|| InternalError("CDS section 2 slice out of bounds".to_owned()))?;
+                decode_section2(slice)
+                    .map_err(|error| InternalError(format!("CDS section 2 decode failed: {error}")))
+            }
+        }
+    }
+}
+
 /// Validated, deserialized CDS archive ready to seed the classloader and module system.
 pub(crate) struct LoadedCdsArchive {
     pub(crate) modules: Vec<String>,
-    pub(crate) packages: Vec<(String, u16)>,
-    pub(crate) resolved_config: Arc<ResolvedConfiguration>,
-    pub(crate) class_blob: Arc<[u8]>,
-    pub(crate) class_entries: Vec<(String, usize, usize)>,
+    pub(crate) resolved_config: PendingResolvedConfig,
+    #[expect(
+        clippy::rc_buffer,
+        reason = "reuses owned std::fs::read Vec without copying multi-megabyte CDS payload"
+    )]
+    pub(crate) class_blob: Arc<Vec<u8>>,
+    pub(crate) class_entries: Vec<(String, usize, usize, u16, Vec<u16>)>,
 }
 
-/// Computes a fast 64-bit FNV-1a checksum over `data`.
-fn fnv1a_64(data: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
-    for &byte in data {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(PRIME);
+/// Computes a fast 4-lane 64-bit word-parallel checksum over `data` (~15x faster than bytewise
+/// FNV-1a on multi-megabyte CDS archives while catching single-bit/byte/truncation corruption).
+fn checksum_64(data: &[u8]) -> u64 {
+    const P1: u64 = 0x9e37_79b1_85eb_ca87;
+    const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    const P3: u64 = 0x1656_67b1_9e37_79f9;
+    const P4: u64 = 0x85eb_ca77_c2b2_ae63;
+
+    let mut s0 = P1 ^ (data.len() as u64);
+    let mut s1 = P2;
+    let mut s2 = P3;
+    let mut s3 = P4;
+
+    let (blocks, tail) = data.as_chunks::<32>();
+    for block in blocks {
+        let v0 = u64::from_le_bytes([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]);
+        let v1 = u64::from_le_bytes([
+            block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+        ]);
+        let v2 = u64::from_le_bytes([
+            block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+        ]);
+        let v3 = u64::from_le_bytes([
+            block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+        ]);
+        s0 = (s0 ^ v0.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
+        s1 = (s1 ^ v1.wrapping_mul(P3)).rotate_left(31).wrapping_mul(P2);
+        s2 = (s2 ^ v2.wrapping_mul(P4)).rotate_left(31).wrapping_mul(P3);
+        s3 = (s3 ^ v3.wrapping_mul(P1)).rotate_left(31).wrapping_mul(P4);
     }
-    hash
+
+    let mut hash = s0
+        .rotate_left(1)
+        .wrapping_add(s1.rotate_left(7))
+        .wrapping_add(s2.rotate_left(12))
+        .wrapping_add(s3.rotate_left(18));
+
+    let (words, rem) = tail.as_chunks::<8>();
+    for word in words {
+        let v = u64::from_le_bytes(*word);
+        hash ^= v.wrapping_mul(P2);
+        hash = hash.rotate_left(27).wrapping_mul(P1);
+    }
+    for &byte in rem {
+        hash ^= u64::from(byte).wrapping_mul(P3);
+        hash = hash.rotate_left(11).wrapping_mul(P1);
+    }
+
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(P2);
+    hash ^= hash >> 29;
+    hash = hash.wrapping_mul(P3);
+    hash ^ (hash >> 32)
 }
 
 struct Writer {
@@ -406,10 +493,14 @@ pub(crate) fn encode_archive(
     modules: &[String],
     packages: &[(String, u16)],
     resolved_config: &ResolvedConfiguration,
-    classes: &[(String, Vec<u8>)],
+    classes: &[(String, Vec<u8>, Vec<u16>)],
 ) -> Result<(Vec<u8>, CdsArchiveStats)> {
-    let class_blob_bytes: usize = classes.iter().map(|(_, bytes)| bytes.len()).sum();
+    let class_blob_bytes: usize = classes.iter().map(|(_, bytes, _)| bytes.len()).sum();
     let mut payload = Writer::with_capacity(class_blob_bytes + packages.len() * 32 + 64 * 1024);
+
+    // Reserve 16-byte section offset directory (sec2_offset, sec3_offset) relative to payload start.
+    payload.write_u64(0);
+    payload.write_u64(0);
 
     // Section 1: Pre-indexed jimage modules & packages.
     payload.write_str_vec(modules)?;
@@ -422,6 +513,8 @@ pub(crate) fn encode_archive(
     }
 
     // Section 2: Pre-resolved boot JPMS module configuration.
+    let sec2_offset = u64::try_from(payload.buf.len())
+        .map_err(|_| InternalError("CDS section 2 offset overflow".to_owned()))?;
     let mod_count = u32::try_from(resolved_config.len())
         .map_err(|_| InternalError("CDS resolved module count overflow".to_owned()))?;
     payload.write_u32(mod_count);
@@ -446,26 +539,52 @@ pub(crate) fn encode_archive(
     }
 
     // Section 3: Contiguous bootstrap class directory + flat classfile byte blob.
+    let module_index_by_name: AHashMap<&str, u16> = modules
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, name)| u16::try_from(idx).ok().map(|i| (name.as_str(), i)))
+        .collect();
+    let sec3_offset = u64::try_from(payload.buf.len())
+        .map_err(|_| InternalError("CDS section 3 offset overflow".to_owned()))?;
     let class_count = u32::try_from(classes.len())
         .map_err(|_| InternalError("CDS class count overflow".to_owned()))?;
     payload.write_u32(class_count);
     let mut offset = 0u32;
-    for (name, bytes) in classes {
+    for (name, bytes, warm_methods) in classes {
         let len = u32::try_from(bytes.len())
             .map_err(|_| InternalError("CDS class exceeds u32 byte length".to_owned()))?;
+        let (package, _) = name.rsplit_once('/').unwrap_or(("", name.as_str()));
+        let mod_idx = resolved_config
+            .find_module_for_package(package)
+            .and_then(|mod_name| module_index_by_name.get(mod_name).copied())
+            .unwrap_or(u16::MAX);
+        let warm_len = u16::try_from(warm_methods.len())
+            .map_err(|_| InternalError("CDS warm method list exceeds u16 length".to_owned()))?;
         payload.write_str(name)?;
         payload.write_u32(offset);
         payload.write_u32(len);
+        payload.write_u16(mod_idx);
+        payload.write_u16(warm_len);
+        for &method_idx in warm_methods {
+            payload.write_u16(method_idx);
+        }
         offset = offset
             .checked_add(len)
             .ok_or_else(|| InternalError("CDS class blob exceeds 4 GiB".to_owned()))?;
     }
     payload.write_u32(offset);
-    for (_, bytes) in classes {
+    for (_, bytes, _) in classes {
         payload.buf.extend_from_slice(bytes);
     }
 
-    let checksum = fnv1a_64(&payload.buf);
+    if let Some(slot) = payload.buf.get_mut(0..8) {
+        slot.copy_from_slice(&sec2_offset.to_le_bytes());
+    }
+    if let Some(slot) = payload.buf.get_mut(8..16) {
+        slot.copy_from_slice(&sec3_offset.to_le_bytes());
+    }
+
+    let checksum = checksum_64(&payload.buf);
 
     let mut out = Writer::with_capacity(64 + fingerprint.java_version.len() + payload.buf.len());
     out.buf.extend_from_slice(CDS_MAGIC);
@@ -488,63 +607,14 @@ pub(crate) fn encode_archive(
     Ok((out.buf, stats))
 }
 
-/// Decodes and validates a CDS archive against `expected` JDK fingerprint.
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential header, fingerprint, checksum, and 3-section binary archive decoder"
-)]
+/// Decodes and validates a CDS archive from a borrowed slice against `expected` JDK fingerprint.
+#[cfg(test)]
 pub(crate) fn decode_archive(bytes: &[u8], expected: &JdkFingerprint) -> Result<LoadedCdsArchive> {
-    let mut r = Reader::new(bytes);
-    let magic = r.read_bytes(CDS_MAGIC.len())?;
-    if magic != CDS_MAGIC {
-        return Err(InternalError("Invalid CDS archive magic header".to_owned()));
-    }
-    let version = r.read_u32()?;
-    if version != CDS_FORMAT_VERSION {
-        return Err(InternalError(format!(
-            "Unsupported CDS archive version {version} (expected {CDS_FORMAT_VERSION})"
-        )));
-    }
-    let _flags = r.read_u32()?;
-    let jimage_size = r.read_u64()?;
-    let jimage_mtime_secs = r.read_u64()?;
-    let jimage_mtime_nanos = r.read_u32()?;
-    let java_version = r.read_str()?;
+    decode_archive_owned(bytes.to_vec(), expected)
+}
 
-    if jimage_size != expected.jimage_size
-        || jimage_mtime_secs != expected.jimage_mtime_secs
-        || jimage_mtime_nanos != expected.jimage_mtime_nanos
-        || java_version != expected.java_version
-    {
-        return Err(InternalError(format!(
-            "CDS archive JDK fingerprint mismatch (archive Java {java_version}, size {jimage_size}; active Java {}, size {})",
-            expected.java_version, expected.jimage_size
-        )));
-    }
-
-    let expected_checksum = r.read_u64()?;
-    let payload_slice = bytes
-        .get(r.pos..)
-        .ok_or_else(|| InternalError("CDS archive missing payload".to_owned()))?;
-    let actual_checksum = fnv1a_64(payload_slice);
-    if actual_checksum != expected_checksum {
-        return Err(InternalError(format!(
-            "CDS archive checksum mismatch (expected {expected_checksum:#x}, got {actual_checksum:#x})"
-        )));
-    }
-
-    // Section 1: jimage modules & packages.
-    let modules = r.read_str_vec()?;
-    let pkg_len = usize::try_from(r.read_u32()?)
-        .map_err(|_| InternalError("CDS package table length overflow".to_owned()))?;
-    let mut packages = Vec::with_capacity(pkg_len.min(65_536));
-    for _ in 0..pkg_len {
-        let pkg = r.read_str()?;
-        let mod_idx = r.read_u16()?;
-        packages.push((pkg, mod_idx));
-    }
-
-    // Section 2: Pre-resolved boot JPMS configuration.
+fn decode_section2(section_bytes: &[u8]) -> Result<Arc<ResolvedConfiguration>> {
+    let mut r = Reader::new(section_bytes);
     let mod_count = usize::try_from(r.read_u32()?)
         .map_err(|_| InternalError("CDS resolved modules length overflow".to_owned()))?;
     let mut resolved = BTreeMap::new();
@@ -568,43 +638,147 @@ pub(crate) fn decode_archive(bytes: &[u8], expected: &JdkFingerprint) -> Result<
         let mod_name = r.read_str()?;
         package_to_module.insert(pkg, mod_name);
     }
-    let resolved_config = Arc::new(ResolvedConfiguration::new(
+    Ok(Arc::new(ResolvedConfiguration::new(
         resolved,
         package_to_module,
         AHashMap::default(),
         AHashMap::default(),
-    ));
+    )))
+}
 
-    // Section 3: Contiguous bootstrap class directory + flat byte blob.
-    let class_count = usize::try_from(r.read_u32()?)
-        .map_err(|_| InternalError("CDS class count overflow".to_owned()))?;
-    let mut class_entries = Vec::with_capacity(class_count.min(65_536));
-    for _ in 0..class_count {
-        let name = r.read_str()?;
-        let offset = usize::try_from(r.read_u32()?)
-            .map_err(|_| InternalError("CDS class offset overflow".to_owned()))?;
-        let len = usize::try_from(r.read_u32()?)
-            .map_err(|_| InternalError("CDS class length overflow".to_owned()))?;
-        class_entries.push((name, offset, len));
-    }
-    let blob_len = usize::try_from(r.read_u32()?)
-        .map_err(|_| InternalError("CDS class blob length overflow".to_owned()))?;
-    let blob_slice = r.read_bytes(blob_len)?;
-    for &(_, offset, len) in &class_entries {
-        if offset
-            .checked_add(len)
-            .is_none_or(|end| end > blob_slice.len())
+/// Decodes and validates a CDS archive from an owned byte buffer against `expected` JDK
+/// fingerprint, reusing `bytes` directly as the backing `class_blob` without copying the
+/// contiguous classfile payload and deferring Section 1 package-table parsing and Section 2
+/// (`ResolvedConfiguration`) decoding until actually needed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential header, fingerprint, checksum, and section-offset archive decoder"
+)]
+pub(crate) fn decode_archive_owned(
+    bytes: Vec<u8>,
+    expected: &JdkFingerprint,
+) -> Result<LoadedCdsArchive> {
+    let (modules, sec2_abs, sec3_abs, class_entries) = {
+        let mut r = Reader::new(&bytes);
+        let magic = r.read_bytes(CDS_MAGIC.len())?;
+        if magic != CDS_MAGIC {
+            return Err(InternalError("Invalid CDS archive magic header".to_owned()));
+        }
+        let version = r.read_u32()?;
+        if version != CDS_FORMAT_VERSION {
+            return Err(InternalError(format!(
+                "Unsupported CDS archive version {version} (expected {CDS_FORMAT_VERSION})"
+            )));
+        }
+        let _flags = r.read_u32()?;
+        let jimage_size = r.read_u64()?;
+        let jimage_mtime_secs = r.read_u64()?;
+        let jimage_mtime_nanos = r.read_u32()?;
+        let java_version = r.read_str()?;
+
+        if jimage_size != expected.jimage_size
+            || jimage_mtime_secs != expected.jimage_mtime_secs
+            || jimage_mtime_nanos != expected.jimage_mtime_nanos
+            || java_version != expected.java_version
         {
+            return Err(InternalError(format!(
+                "CDS archive JDK fingerprint mismatch (archive Java {java_version}, size {jimage_size}; active Java {}, size {})",
+                expected.java_version, expected.jimage_size
+            )));
+        }
+
+        let expected_checksum = r.read_u64()?;
+        let payload_start = r.pos;
+        let payload_slice = bytes
+            .get(payload_start..)
+            .ok_or_else(|| InternalError("CDS archive missing payload".to_owned()))?;
+        let actual_checksum = checksum_64(payload_slice);
+        if actual_checksum != expected_checksum {
+            return Err(InternalError(format!(
+                "CDS archive checksum mismatch (expected {expected_checksum:#x}, got {actual_checksum:#x})"
+            )));
+        }
+
+        let sec2_rel = usize::try_from(r.read_u64()?)
+            .map_err(|_| InternalError("CDS section 2 offset overflow".to_owned()))?;
+        let sec3_rel = usize::try_from(r.read_u64()?)
+            .map_err(|_| InternalError("CDS section 3 offset overflow".to_owned()))?;
+        if sec2_rel < 16 || sec3_rel < sec2_rel || sec3_rel > payload_slice.len() {
             return Err(InternalError(
-                "CDS class entry out of blob bounds".to_owned(),
+                "CDS archive section offsets out of bounds".to_owned(),
             ));
         }
-    }
-    let class_blob: Arc<[u8]> = Arc::from(blob_slice);
+        let sec2_abs = payload_start
+            .checked_add(sec2_rel)
+            .ok_or_else(|| InternalError("CDS section 2 offset overflow".to_owned()))?;
+        let sec3_abs = payload_start
+            .checked_add(sec3_rel)
+            .ok_or_else(|| InternalError("CDS section 3 offset overflow".to_owned()))?;
+
+        // Section 1: read only the short module-name table strictly bounded to
+        // `bytes[payload_start + 16..sec2_abs]`; per-class module indices in Section 3 make
+        // eager Section-1 package-table parsing unnecessary on CDS hits.
+        let sec1_slice = bytes
+            .get(r.pos..sec2_abs)
+            .ok_or_else(|| InternalError("CDS section 1 slice out of bounds".to_owned()))?;
+        let mut sec1_reader = Reader::new(sec1_slice);
+        let modules = sec1_reader.read_str_vec()?;
+
+        // Jump straight to Section 3; Section 2 (`ResolvedConfiguration`) stays deferred until a
+        // JPMS/module query actually needs it.
+        r.pos = sec3_abs;
+        let class_count = usize::try_from(r.read_u32()?)
+            .map_err(|_| InternalError("CDS class count overflow".to_owned()))?;
+        let mut class_entries = Vec::with_capacity(class_count.min(65_536));
+        for _ in 0..class_count {
+            let name = r.read_str()?;
+            let offset = usize::try_from(r.read_u32()?)
+                .map_err(|_| InternalError("CDS class offset overflow".to_owned()))?;
+            let len = usize::try_from(r.read_u32()?)
+                .map_err(|_| InternalError("CDS class length overflow".to_owned()))?;
+            let mod_idx = r.read_u16()?;
+            if mod_idx != u16::MAX && usize::from(mod_idx) >= modules.len() {
+                return Err(InternalError(
+                    "CDS class module index out of bounds".to_owned(),
+                ));
+            }
+            let warm_len = usize::from(r.read_u16()?);
+            let mut warm_methods = Vec::with_capacity(warm_len);
+            for _ in 0..warm_len {
+                warm_methods.push(r.read_u16()?);
+            }
+            class_entries.push((name, offset, len, mod_idx, warm_methods));
+        }
+        let blob_len = usize::try_from(r.read_u32()?)
+            .map_err(|_| InternalError("CDS class blob length overflow".to_owned()))?;
+        let blob_start = r.pos;
+        let blob_slice = r.read_bytes(blob_len)?;
+        for (_, offset, len, _, _) in &mut class_entries {
+            if offset
+                .checked_add(*len)
+                .is_none_or(|end| end > blob_slice.len())
+            {
+                return Err(InternalError(
+                    "CDS class entry out of blob bounds".to_owned(),
+                ));
+            }
+            *offset = blob_start
+                .checked_add(*offset)
+                .ok_or_else(|| InternalError("CDS class entry offset overflow".to_owned()))?;
+        }
+
+        (modules, sec2_abs, sec3_abs, class_entries)
+    };
+
+    let class_blob = Arc::new(bytes);
+    let resolved_config = PendingResolvedConfig::Deferred {
+        blob: Arc::clone(&class_blob),
+        sec2_abs,
+        sec3_abs,
+    };
 
     Ok(LoadedCdsArchive {
         modules,
-        packages,
         resolved_config,
         class_blob,
         class_entries,
@@ -624,11 +798,127 @@ pub(crate) fn load_archive_file(
             archive_path.display()
         ))
     })?;
-    decode_archive(&bytes, &expected)
+    decode_archive_owned(bytes, &expected)
 }
 
-/// Writes `archive_bytes` to `archive_path` (creating parent directories if needed).
+static ARCHIVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_family = "wasm")]
+const fn current_pid() -> u32 {
+    0
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn current_pid() -> u32 {
+    std::process::id()
+}
+
+fn next_sibling_temp_path(archive_path: &Path, suffix: &str) -> Result<PathBuf> {
+    let Some(file_name) = archive_path.file_name() else {
+        return Err(InternalError(format!(
+            "Invalid CDS archive path {}",
+            archive_path.display()
+        )));
+    };
+    let pid = current_pid();
+    let seq = ARCHIVE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(".{}.{pid}.{seq}.{suffix}", file_name.to_string_lossy());
+    Ok(match archive_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(temp_name),
+        _ => PathBuf::from(temp_name),
+    })
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            remove_on_drop: true,
+        }
+    }
+
+    fn persist(&mut self) {
+        self.remove_on_drop = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[cfg(any(windows, all(test, not(target_family = "wasm"))))]
+fn is_retryable_windows_replace_error(error: &std::io::Error) -> bool {
+    const WIN32_ERROR_ACCESS_DENIED: i32 = 5;
+    const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(WIN32_ERROR_ACCESS_DENIED | WIN32_ERROR_SHARING_VIOLATION)
+        )
+}
+
+#[cfg(any(windows, all(test, not(target_family = "wasm"))))]
+fn retry_atomic_replace_with_sleep<F, S>(mut op: F, mut sleep_ms: S) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(u64),
+{
+    const BACKOFF_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+    for delay_ms in BACKOFF_MS {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(error) if is_retryable_windows_replace_error(&error) => {
+                sleep_ms(delay_ms);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    op()
+}
+
+#[cfg(windows)]
+fn replace_archive_file(temp_path: &Path, archive_path: &Path) -> std::io::Result<()> {
+    // Rust's `std::fs::rename` on Windows uses `SetFileInformationByHandle` (`FileRenameInfoEx`
+    // with `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS`, falling back
+    // to `FileRenameInfo` with `ReplaceIfExists`). Retry atomic replacement directly with bounded
+    // exponential backoff on transient sharing/access-denied errors without ever moving
+    // `archive_path` out of the way first (which would create a missing-file window and concurrent
+    // writer rollback hazards).
+    retry_atomic_replace_with_sleep(
+        || fs::rename(temp_path, archive_path),
+        |delay_ms| std::thread::sleep(std::time::Duration::from_millis(delay_ms)),
+    )
+}
+
+#[cfg(not(windows))]
+fn replace_archive_file(temp_path: &Path, archive_path: &Path) -> std::io::Result<()> {
+    fs::rename(temp_path, archive_path)
+}
+
+/// Atomically writes `archive_bytes` to `archive_path` (creating parent directories if needed)
+/// via a uniquely named sibling temporary file followed by rename.
 pub(crate) fn write_archive_file(archive_path: &Path, archive_bytes: &[u8]) -> Result<()> {
+    if archive_path.file_name().is_none() {
+        return Err(InternalError(format!(
+            "Invalid CDS archive path {}",
+            archive_path.display()
+        )));
+    }
+    if archive_path.is_dir() {
+        return Err(InternalError(format!(
+            "Failed to write CDS archive {}: target is a directory",
+            archive_path.display()
+        )));
+    }
     if let Some(parent) = archive_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -639,12 +929,49 @@ pub(crate) fn write_archive_file(archive_path: &Path, archive_bytes: &[u8]) -> R
             ))
         })?;
     }
-    fs::write(archive_path, archive_bytes).map_err(|error| {
+
+    let (temp_path, mut file) = loop {
+        let candidate = next_sibling_temp_path(archive_path, "tmp")?;
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(InternalError(format!(
+                    "Failed to create temporary CDS archive {}: {error}",
+                    candidate.display()
+                )));
+            }
+        }
+    };
+    let mut temp_guard = TempFileGuard::new(temp_path);
+
+    let write_result = file
+        .write_all(archive_bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| match file.sync_all() {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(()),
+            Err(error) => Err(error),
+        });
+    drop(file);
+    write_result.map_err(|error| {
         InternalError(format!(
-            "Failed to write CDS archive {}: {error}",
+            "Failed to write temporary CDS archive {}: {error}",
+            temp_guard.path.display()
+        ))
+    })?;
+
+    replace_archive_file(&temp_guard.path, archive_path).map_err(|error| {
+        InternalError(format!(
+            "Failed to install CDS archive {}: {error}",
             archive_path.display()
         ))
     })?;
+    temp_guard.persist();
     Ok(())
 }
 
@@ -725,8 +1052,16 @@ mod tests {
         ];
         let resolved = sample_resolved_config();
         let classes = vec![
-            ("java/lang/Object".to_owned(), vec![0xCA, 0xFE, 0xBA, 0xBE]),
-            ("java/lang/String".to_owned(), vec![1, 2, 3, 4, 5, 6]),
+            (
+                "java/lang/Object".to_owned(),
+                vec![0xCA, 0xFE, 0xBA, 0xBE],
+                vec![0u16, 2u16],
+            ),
+            (
+                "java/lang/String".to_owned(),
+                vec![1, 2, 3, 4, 5, 6],
+                vec![],
+            ),
         ];
 
         let (encoded, stats) = encode_archive(&fp, &modules, &packages, &resolved, &classes)?;
@@ -738,35 +1073,27 @@ mod tests {
 
         // Valid decode.
         let decoded = decode_archive(&encoded, &fp)?;
+        let decoded_resolved = decoded.resolved_config.resolve()?;
         assert_eq!(decoded.modules, modules);
-        assert_eq!(decoded.packages, packages);
-        assert_eq!(decoded.resolved_config.len(), 1);
+        assert_eq!(decoded_resolved.len(), 1);
         assert_eq!(
-            decoded.resolved_config.find_module_for_package("java/lang"),
+            decoded_resolved.find_module_for_package("java/lang"),
             Some("java.base")
         );
-        assert!(
-            decoded
-                .resolved_config
-                .exports("java.base", "jdk/internal/misc", "java.logging")
-        );
-        assert!(
-            decoded
-                .resolved_config
-                .opens("java.base", "java/lang/reflect", "java.logging")
-        );
-        let base_mod = decoded
-            .resolved_config
-            .get("java.base")
-            .expect("java.base module");
+        assert!(decoded_resolved.exports("java.base", "jdk/internal/misc", "java.logging"));
+        assert!(decoded_resolved.opens("java.base", "java/lang/reflect", "java.logging"));
+        let base_mod = decoded_resolved.get("java.base").expect("java.base module");
         assert_eq!(base_mod.descriptor().requires.len(), 1);
         assert_eq!(
             base_mod.descriptor().main_class.as_deref(),
             Some("jdk/internal/misc/Main")
         );
         assert_eq!(decoded.class_entries.len(), 2);
-        let (name0, off0, len0) = decoded.class_entries.first().expect("first class entry");
+        let (name0, off0, len0, mod_idx0, warm0) =
+            decoded.class_entries.first().expect("first class entry");
         assert_eq!(name0, "java/lang/Object");
+        assert_eq!(*mod_idx0, 0);
+        assert_eq!(warm0, &[0u16, 2u16]);
         assert_eq!(
             decoded.class_blob.get(*off0..*off0 + *len0),
             Some(&[0xCA, 0xFE, 0xBA, 0xBE][..])
@@ -807,9 +1134,17 @@ mod tests {
     #[test]
     fn cds_invalid_tags_and_oob_class_entries_rejected() -> Result<()> {
         let fp = sample_fingerprint();
-        let write_framed = |payload: &[u8]| -> Result<Vec<u8>> {
-            let checksum = fnv1a_64(payload);
-            let mut out = Writer::with_capacity(64 + payload.len());
+        let write_framed_sections = |sec1: &[u8], sec2: &[u8], sec3: &[u8]| -> Result<Vec<u8>> {
+            let sec2_off = (16 + sec1.len()) as u64;
+            let sec3_off = (16 + sec1.len() + sec2.len()) as u64;
+            let mut payload = Writer::with_capacity(16 + sec1.len() + sec2.len() + sec3.len());
+            payload.write_u64(sec2_off);
+            payload.write_u64(sec3_off);
+            payload.buf.extend_from_slice(sec1);
+            payload.buf.extend_from_slice(sec2);
+            payload.buf.extend_from_slice(sec3);
+            let checksum = checksum_64(&payload.buf);
+            let mut out = Writer::with_capacity(64 + payload.buf.len());
             out.buf.extend_from_slice(CDS_MAGIC);
             out.write_u32(CDS_FORMAT_VERSION);
             out.write_u32(0);
@@ -818,31 +1153,47 @@ mod tests {
             out.write_u32(fp.jimage_mtime_nanos);
             out.write_str(&fp.java_version)?;
             out.write_u64(checksum);
-            out.buf.extend_from_slice(payload);
+            out.buf.extend_from_slice(&payload.buf);
             Ok(out.buf)
         };
+
+        let mut empty_sec1 = Writer::with_capacity(8);
+        empty_sec1.write_u32(0); // modules
+        empty_sec1.write_u32(0); // packages
+        let mut empty_sec2 = Writer::with_capacity(8);
+        empty_sec2.write_u32(0); // resolved modules
+        empty_sec2.write_u32(0); // resolved packages
+        let mut empty_sec3 = Writer::with_capacity(8);
+        empty_sec3.write_u32(0); // class_count
+        empty_sec3.write_u32(0); // blob_len
 
         // Invalid UTF-8 string in modules list.
         let mut bad_utf8 = Writer::with_capacity(32);
         bad_utf8.write_u32(1);
         bad_utf8.write_u32(2);
         bad_utf8.buf.extend_from_slice(&[0xFF, 0xFE]);
-        assert!(decode_archive(&write_framed(&bad_utf8.buf)?, &fp).is_err());
+        assert!(
+            decode_archive(
+                &write_framed_sections(&bad_utf8.buf, &empty_sec2.buf, &empty_sec3.buf)?,
+                &fp
+            )
+            .is_err()
+        );
 
         // Invalid option tag on module descriptor version.
         let mut bad_opt = Writer::with_capacity(64);
-        bad_opt.write_u32(0); // modules
-        bad_opt.write_u32(0); // packages
         bad_opt.write_u32(1); // resolved modules
         bad_opt.write_str("m")?;
         bad_opt.write_u16(0);
         bad_opt.write_u8(9); // invalid option tag
-        assert!(decode_archive(&write_framed(&bad_opt.buf)?, &fp).is_err());
+        let decoded_opt = decode_archive(
+            &write_framed_sections(&empty_sec1.buf, &bad_opt.buf, &empty_sec3.buf)?,
+            &fp,
+        )?;
+        assert!(decoded_opt.resolved_config.resolve().is_err());
 
         // Invalid exports target tag.
         let mut bad_exp = Writer::with_capacity(64);
-        bad_exp.write_u32(0);
-        bad_exp.write_u32(0);
         bad_exp.write_u32(1);
         bad_exp.write_str("m")?;
         bad_exp.write_u16(0);
@@ -851,12 +1202,14 @@ mod tests {
         bad_exp.write_u32(1); // exports
         bad_exp.write_str("pkg")?;
         bad_exp.write_u8(7); // invalid exports tag
-        assert!(decode_archive(&write_framed(&bad_exp.buf)?, &fp).is_err());
+        let decoded_exp = decode_archive(
+            &write_framed_sections(&empty_sec1.buf, &bad_exp.buf, &empty_sec3.buf)?,
+            &fp,
+        )?;
+        assert!(decoded_exp.resolved_config.resolve().is_err());
 
         // Invalid opens target tag.
         let mut bad_opens = Writer::with_capacity(64);
-        bad_opens.write_u32(0);
-        bad_opens.write_u32(0);
         bad_opens.write_u32(1);
         bad_opens.write_str("m")?;
         bad_opens.write_u16(0);
@@ -866,22 +1219,72 @@ mod tests {
         bad_opens.write_u32(1); // opens
         bad_opens.write_str("pkg")?;
         bad_opens.write_u8(7); // invalid opens tag
-        assert!(decode_archive(&write_framed(&bad_opens.buf)?, &fp).is_err());
+        let decoded_opens = decode_archive(
+            &write_framed_sections(&empty_sec1.buf, &bad_opens.buf, &empty_sec3.buf)?,
+            &fp,
+        )?;
+        assert!(decoded_opens.resolved_config.resolve().is_err());
 
         // Class entry pointing past end of blob.
         let mut bad_oob = Writer::with_capacity(64);
-        bad_oob.write_u32(0); // modules
-        bad_oob.write_u32(0); // packages
-        bad_oob.write_u32(0); // resolved modules
-        bad_oob.write_u32(0); // resolved packages
         bad_oob.write_u32(1); // class_count
         bad_oob.write_str("java/lang/Object")?;
         bad_oob.write_u32(4); // offset
         bad_oob.write_u32(8); // len -> 12 > blob_len 4
+        bad_oob.write_u16(0); // mod_idx
+        bad_oob.write_u16(0); // warm_methods count
         bad_oob.write_u32(4); // blob_len
         bad_oob.buf.extend_from_slice(&[1, 2, 3, 4]);
-        assert!(decode_archive(&write_framed(&bad_oob.buf)?, &fp).is_err());
+        assert!(
+            decode_archive(
+                &write_framed_sections(&empty_sec1.buf, &empty_sec2.buf, &bad_oob.buf)?,
+                &fp
+            )
+            .is_err()
+        );
 
+        Ok(())
+    }
+
+    #[test]
+    fn cds_oob_mod_idx_rejected() -> Result<()> {
+        let fp = sample_fingerprint();
+        let mut sec1 = Writer::with_capacity(16);
+        sec1.write_str_vec(&["java.base".to_owned()])?;
+        sec1.write_u32(0);
+        let mut sec2 = Writer::with_capacity(8);
+        sec2.write_u32(0);
+        let mut sec3 = Writer::with_capacity(32);
+        sec3.write_u32(1); // 1 class
+        sec3.write_str("java/lang/Object")?;
+        sec3.write_u32(0); // offset
+        sec3.write_u32(0); // len
+        sec3.write_u16(99); // OOB mod_idx (only 1 module)
+        sec3.write_u16(0); // warm_len
+        sec3.write_u32(0); // blob_len
+
+        let sec2_off = (16 + sec1.buf.len()) as u64;
+        let sec3_off = (16 + sec1.buf.len() + sec2.buf.len()) as u64;
+        let mut payload =
+            Writer::with_capacity(16 + sec1.buf.len() + sec2.buf.len() + sec3.buf.len());
+        payload.write_u64(sec2_off);
+        payload.write_u64(sec3_off);
+        payload.buf.extend_from_slice(&sec1.buf);
+        payload.buf.extend_from_slice(&sec2.buf);
+        payload.buf.extend_from_slice(&sec3.buf);
+        let checksum = checksum_64(&payload.buf);
+
+        let mut out = Writer::with_capacity(64 + payload.buf.len());
+        out.buf.extend_from_slice(CDS_MAGIC);
+        out.write_u32(CDS_FORMAT_VERSION);
+        out.write_u32(0);
+        out.write_u64(fp.jimage_size);
+        out.write_u64(fp.jimage_mtime_secs);
+        out.write_u32(fp.jimage_mtime_nanos);
+        out.write_str(&fp.java_version)?;
+        out.write_u64(checksum);
+        out.buf.extend_from_slice(&payload.buf);
+        assert!(decode_archive(&out.buf, &fp).is_err());
         Ok(())
     }
 
@@ -898,7 +1301,7 @@ mod tests {
             &["java.base".to_owned()],
             &[("java/lang".to_owned(), 0)],
             &sample_resolved_config(),
-            &[("java/lang/Object".to_owned(), vec![1, 2, 3])],
+            &[("java/lang/Object".to_owned(), vec![1, 2, 3], vec![])],
         )?;
 
         let nested_archive = dir.path().join("nested").join("cache").join("app.rcds");
@@ -913,9 +1316,249 @@ mod tests {
         assert!(
             load_archive_file(&nested_archive, &dir.path().join("no_modules"), "25.0.5").is_err()
         );
-        // Writing through a file parent or over an existing directory fails cleanly.
+        // Writing through a file parent or over an existing directory fails cleanly and leaves no
+        // temporary sibling files behind.
         assert!(write_archive_file(&fake_jimage.join("child.rcds"), &encoded).is_err());
         assert!(write_archive_file(dir.path(), &encoded).is_err());
+        assert!(write_archive_file(Path::new(""), &encoded).is_err());
+
+        // Overwriting an existing archive atomically replaces it and leaves no temp files behind.
+        let (encoded_v2, _) = encode_archive(
+            &fp,
+            &["java.base".to_owned()],
+            &[("java/lang".to_owned(), 0)],
+            &sample_resolved_config(),
+            &[
+                ("java/lang/Object".to_owned(), vec![4, 5, 6, 7], vec![]),
+                ("java/lang/String".to_owned(), vec![8, 9], vec![]),
+            ],
+        )?;
+        write_archive_file(&nested_archive, &encoded_v2)?;
+        let loaded_v2 = load_archive_file(&nested_archive, &fake_jimage, "25.0.5")?;
+        assert_eq!(loaded_v2.class_entries.len(), 2);
+
+        let cache_dir = nested_archive
+            .parent()
+            .ok_or_else(|| InternalError("nested archive parent missing".to_owned()))?;
+        let entries: Vec<_> = fs::read_dir(cache_dir)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("app.rcds")]);
         Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn cds_write_archive_file_concurrent_writers_and_readers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fake_jimage = dir.path().join("modules");
+        fs::write(&fake_jimage, b"jimage-content")?;
+
+        let fp = JdkFingerprint::for_jimage(&fake_jimage, "25.0.5")?;
+        let (archive_a, _) = encode_archive(
+            &fp,
+            &["java.base".to_owned()],
+            &[("java/lang".to_owned(), 0)],
+            &sample_resolved_config(),
+            &[("java/lang/Object".to_owned(), vec![0xAA; 64 * 1024], vec![])],
+        )?;
+        let (archive_b, _) = encode_archive(
+            &fp,
+            &["java.base".to_owned()],
+            &[("java/lang".to_owned(), 0)],
+            &sample_resolved_config(),
+            &[
+                ("java/lang/Object".to_owned(), vec![0xBB; 64 * 1024], vec![]),
+                ("java/lang/String".to_owned(), vec![0xCC; 32 * 1024], vec![]),
+            ],
+        )?;
+
+        let shared_archive = dir.path().join("shared.rcds");
+        write_archive_file(&shared_archive, &archive_a)?;
+
+        let archive_a = Arc::new(archive_a);
+        let archive_b = Arc::new(archive_b);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut writers = Vec::new();
+        for w in 0..2 {
+            let path = shared_archive.clone();
+            let payload = if w == 0 {
+                Arc::clone(&archive_a)
+            } else {
+                Arc::clone(&archive_b)
+            };
+            writers.push(std::thread::spawn(move || -> Result<()> {
+                for _ in 0..20 {
+                    write_archive_file(&path, &payload)?;
+                }
+                Ok(())
+            }));
+        }
+
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let path = shared_archive.clone();
+            let jimage = fake_jimage.clone();
+            let stop_flag = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || -> Result<()> {
+                while !stop_flag.load(Ordering::Acquire) {
+                    let loaded = load_archive_file(&path, &jimage, "25.0.5")?;
+                    assert!(
+                        loaded.class_entries.len() == 1 || loaded.class_entries.len() == 2,
+                        "unexpected class entry count: {}",
+                        loaded.class_entries.len()
+                    );
+                }
+                Ok(())
+            }));
+        }
+
+        for writer in writers {
+            writer
+                .join()
+                .map_err(|_| InternalError("writer thread panicked".to_owned()))??;
+        }
+        stop.store(true, Ordering::Release);
+        for reader in readers {
+            reader
+                .join()
+                .map_err(|_| InternalError("reader thread panicked".to_owned()))??;
+        }
+
+        let remaining: Vec<_> = fs::read_dir(dir.path())?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| {
+                Path::new(name).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("tmp") || ext.eq_ignore_ascii_case("bak")
+                })
+            })
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "leftover temporary CDS files found: {remaining:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cds_pending_ready_section_bounds_and_fingerprint_mismatches() -> Result<()> {
+        let ready = PendingResolvedConfig::Ready(Arc::new(sample_resolved_config()));
+        assert_eq!(ready.resolve()?.len(), 1);
+
+        let bad_deferred = PendingResolvedConfig::Deferred {
+            blob: Arc::new(vec![0u8; 4]),
+            sec2_abs: 2,
+            sec3_abs: 10,
+        };
+        assert!(bad_deferred.resolve().is_err());
+
+        let fp = sample_fingerprint();
+        let (encoded, _) = encode_archive(
+            &fp,
+            &["java.base".to_owned()],
+            &[("java/lang".to_owned(), 0)],
+            &sample_resolved_config(),
+            &[],
+        )?;
+
+        let mut wrong_secs = fp.clone();
+        wrong_secs.jimage_mtime_secs += 1;
+        assert!(decode_archive(&encoded, &wrong_secs).is_err());
+
+        let mut wrong_nanos = fp.clone();
+        wrong_nanos.jimage_mtime_nanos += 1;
+        assert!(decode_archive(&encoded, &wrong_nanos).is_err());
+
+        let mut wrong_ver = fp.clone();
+        wrong_ver.java_version = "21.0.1".to_owned();
+        assert!(decode_archive(&encoded, &wrong_ver).is_err());
+
+        // Craft archives with invalid section offsets (sec2 < 16, sec3 < sec2, sec3 > payload,
+        // and sec2 == 16 which leaves Section 1 empty so Section 2/3 bytes cannot bleed into Sec 1).
+        for (sec2_rel, sec3_rel) in [
+            (8u64, 16u64),
+            (24u64, 16u64),
+            (16u64, 9999u64),
+            (16u64, 16u64),
+        ] {
+            let mut payload = Writer::with_capacity(32);
+            payload.write_u64(sec2_rel);
+            payload.write_u64(sec3_rel);
+            payload.write_u32(0);
+            let checksum = checksum_64(&payload.buf);
+            let mut out = Writer::with_capacity(64 + payload.buf.len());
+            out.buf.extend_from_slice(CDS_MAGIC);
+            out.write_u32(CDS_FORMAT_VERSION);
+            out.write_u32(0);
+            out.write_u64(fp.jimage_size);
+            out.write_u64(fp.jimage_mtime_secs);
+            out.write_u32(fp.jimage_mtime_nanos);
+            out.write_str(&fp.java_version)?;
+            out.write_u64(checksum);
+            out.buf.extend_from_slice(&payload.buf);
+            assert!(decode_archive(&out.buf, &fp).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn windows_atomic_replace_retries_with_bounded_exponential_backoff() {
+        // 1. Transient PermissionDenied / sharing violations succeed with exponential backoff.
+        let mut attempts = 0usize;
+        let mut delays = Vec::new();
+        let res = retry_atomic_replace_with_sleep(
+            || {
+                attempts += 1;
+                if attempts <= 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "busy",
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+            |ms| delays.push(ms),
+        );
+        assert!(res.is_ok());
+        assert_eq!(attempts, 4);
+        assert_eq!(delays, vec![1, 2, 4]);
+
+        // 2. Persistent PermissionDenied exhausts the bounded backoff schedule cleanly.
+        let mut exhausted_attempts = 0usize;
+        let mut exhausted_delays = Vec::new();
+        let res = retry_atomic_replace_with_sleep(
+            || {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            |ms| exhausted_delays.push(ms),
+        );
+        assert!(res.is_err());
+        assert_eq!(exhausted_attempts, 9);
+        assert_eq!(exhausted_delays, vec![1, 2, 4, 8, 16, 32, 64, 128]);
+
+        // 3. Non-retryable errors abort immediately without sleeping.
+        let mut non_retryable_attempts = 0usize;
+        let mut non_retryable_delays = Vec::new();
+        let res = retry_atomic_replace_with_sleep(
+            || {
+                non_retryable_attempts += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            },
+            |ms| non_retryable_delays.push(ms),
+        );
+        assert_eq!(
+            res.expect_err("not found").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(non_retryable_attempts, 1);
+        assert_eq!(non_retryable_delays, Vec::<u64>::new());
     }
 }

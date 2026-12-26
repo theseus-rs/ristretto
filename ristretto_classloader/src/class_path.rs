@@ -53,6 +53,32 @@ impl ClassPath {
         self.class_path.iter()
     }
 
+    /// Resolves the runtime `jimage` path and owning system module for `class_name` without
+    /// forcing full JPMS graph resolution.
+    pub(crate) fn image_module_info_for_class(
+        &self,
+        class_name: &str,
+    ) -> Option<(&std::path::Path, Arc<str>)> {
+        for entry in &self.class_path {
+            if let ClassPathEntry::Image(image) = entry
+                && let Some(module_name) = image.module_name_for_class(class_name)
+            {
+                return Some((std::path::Path::new(image.name()), module_name));
+            }
+        }
+        None
+    }
+
+    /// Returns the path of the first runtime `jimage` entry on this class path, if any.
+    pub(crate) fn first_image_path(&self) -> Option<&std::path::Path> {
+        for entry in &self.class_path {
+            if let ClassPathEntry::Image(image) = entry {
+                return Some(std::path::Path::new(image.name()));
+            }
+        }
+        None
+    }
+
     /// Read a class from the class path.
     ///
     /// # Errors

@@ -33,6 +33,12 @@ rfd = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
+# Enable OpenGL/GLES fallback on Linux/BSD where Vulkan may be absent, without statically linking
+# opengl32.dll into Windows binaries (which adds ~65ms ICD attach/detach overhead to every cold start)
+# or pulling GLES onto macOS (which uses Metal).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["gles"] }
+
 [features]
 default = ["native"]
 native = [

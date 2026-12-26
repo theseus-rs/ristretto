@@ -283,6 +283,12 @@ pub enum JavaError {
     /// - [StackOverflowError](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/StackOverflowError.html)
     #[error("{0}")]
     StackOverflowError(String),
+    /// `StringIndexOutOfBoundsException`
+    ///
+    /// # References
+    /// - [StringIndexOutOfBoundsException](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/lang/StringIndexOutOfBoundsException.html)
+    #[error("{0}")]
+    StringIndexOutOfBoundsException(String),
     /// `SyncFailedException`
     ///
     /// # References
@@ -380,6 +386,7 @@ impl JavaError {
             Self::SocketException(_) => "java.net.SocketException",
             Self::SocketTimeoutException(_) => "java.net.SocketTimeoutException",
             Self::StackOverflowError(_) => "java.lang.StackOverflowError",
+            Self::StringIndexOutOfBoundsException(_) => "java.lang.StringIndexOutOfBoundsException",
             Self::SyncFailedException(_) => "java.io.SyncFailedException",
             Self::UnmodifiableClassException(_) => {
                 "java.lang.instrument.UnmodifiableClassException"

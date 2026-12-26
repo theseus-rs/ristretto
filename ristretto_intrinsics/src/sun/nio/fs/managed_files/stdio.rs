@@ -351,11 +351,7 @@ fn run_writer_op(
                 transition(WritePhase::Writing(total))?;
             }
             let result = writer.write(&data);
-            let detached = if total > 0 {
-                transition(WritePhase::FinishWrite)?
-            } else {
-                false
-            };
+            let detached = total > 0 && transition(WritePhase::FinishWrite)?;
             if detached {
                 // The channel already returned `total` so close wouldn't hang
                 // on an uncooperative writer. Deliver any remaining suffix and

@@ -204,63 +204,59 @@ impl Class {
         if resolved.method.is_private() {
             return Ok(resolved.clone());
         }
-        let mut hierarchy = Vec::new();
-        let mut current = Some(self.clone());
-        while let Some(class) = current {
-            current = class.parent()?;
-            hierarchy.push(class);
-        }
-        // Keep all eligible declarations: an intervening package-private method must not
-        // hide an earlier public override when checking transitive overriding.
-        let mut overrides: Vec<ResolvedMethod> = Vec::new();
-        for class in hierarchy.into_iter().rev() {
-            let Some(method) = class.method(resolved.method.name(), resolved.method.descriptor())
-            else {
-                continue;
-            };
-            if method.is_static() || method.is_private() {
-                continue;
-            }
-            let mut eligible = can_override(&class, &resolved.declaring_class, &resolved.method)?;
-            if !eligible {
-                for ancestor in &overrides {
-                    if can_override(&class, &ancestor.declaring_class, &ancestor.method)? {
-                        eligible = true;
-                        break;
-                    }
-                }
-            }
-            if eligible {
-                overrides.push(ResolvedMethod {
-                    declaring_class: class,
-                    method,
-                });
-            }
-        }
-        if let Some(target) = overrides.pop() {
-            resolved
-                .declaring_class
-                .constrain_method_signature(&target.declaring_class, &target.method)?;
-            return Ok(target);
-        }
-        if let Some(target) =
-            interface_method(self, resolved.method.name(), resolved.method.descriptor())?
+        if !self.is_interface()
+            && self.redefinition_version() == 0
+            && Arc::ptr_eq(self, &resolved.declaring_class)
         {
-            resolved
-                .declaring_class
-                .constrain_method_signature(&target.declaring_class, &target.method)?;
-            return Ok(target);
+            return Ok(resolved.clone());
         }
-        Err(MethodResolutionError::AbstractMethod(
-            [
-                "Method ",
-                resolved.method.name(),
-                resolved.method.descriptor(),
-                " has no implementation in ",
-                self.name(),
-            ]
-            .concat(),
-        ))
+        let name = resolved.method.name();
+        let descriptor = resolved.method.descriptor();
+        // Public and protected declarations are overridable by every subclass in the hierarchy,
+        // so the most-derived matching non-static, non-private class method wins without building
+        // an ancestor hierarchy or tracking transitive package-private overrides.
+        if resolved.method.is_public()
+            || resolved
+                .method
+                .access_flags()
+                .contains(MethodAccessFlags::PROTECTED)
+        {
+            let mut current = Some(self.clone());
+            while let Some(class) = current {
+                if let Some(method) = class.method(name, descriptor)
+                    && !method.is_static()
+                    && !method.is_private()
+                {
+                    if !Arc::ptr_eq(&resolved.declaring_class, &class) {
+                        resolved
+                            .declaring_class
+                            .constrain_method_signature(&class, &method)?;
+                    }
+                    return Ok(ResolvedMethod {
+                        declaring_class: class,
+                        method,
+                    });
+                }
+                current = class.parent()?;
+            }
+            if let Some(target) = interface_method(self, name, descriptor)? {
+                resolved
+                    .declaring_class
+                    .constrain_method_signature(&target.declaring_class, &target.method)?;
+                return Ok(target);
+            }
+            return Err(MethodResolutionError::AbstractMethod(
+                [
+                    "Method ",
+                    name,
+                    descriptor,
+                    " has no implementation in ",
+                    self.name(),
+                ]
+                .concat(),
+            ));
+        }
+        select_package_private_method(self, resolved, name, descriptor)
     }
 
     /// Select a concrete instance method for a caller with no further access checks.
@@ -502,6 +498,10 @@ impl Class {
     /// Returns [`MethodResolutionError::ClassLoaderError`] wrapping
     /// [`crate::Error::LoadingConstraint`] if any parameter or return type in an overridden or
     /// implemented method resolves to distinct definitions across the involved defining loaders.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "enforces both JVMS §5.4.2 overriding and inherited interface loading constraints"
+    )]
     pub fn enforce_overriding_loading_constraints(
         self: &Arc<Self>,
     ) -> Result<(), MethodResolutionError> {
@@ -512,55 +512,79 @@ impl Class {
             return Ok(());
         };
 
+        // O(direct supertypes) fast path: if every direct parent and interface already shares
+        // `self_loader` and has a verified homogeneous loader hierarchy, no foreign defining
+        // loader can exist anywhere in the transitive supertype graph.
+        if direct_supertypes_homogeneous_loader(self, &self_loader)? {
+            self.mark_homogeneous_loader_hierarchy();
+            return Ok(());
+        }
+
         let mut superclasses = Vec::new();
+        let mut any_interfaces = self.has_interfaces_fast();
         let mut current = self.parent()?;
         while let Some(ancestor) = current {
+            if !any_interfaces && ancestor.has_interfaces_fast() {
+                any_interfaces = true;
+            }
             current = ancestor.parent()?;
             superclasses.push(ancestor);
         }
         superclasses.reverse();
 
         let mut superinterfaces = Vec::new();
-        let mut visited_interfaces = HashSet::new();
-        collect_all_superinterfaces(self, &mut visited_interfaces, &mut superinterfaces)?;
-        for ancestor in &superclasses {
-            collect_all_superinterfaces(ancestor, &mut visited_interfaces, &mut superinterfaces)?;
+        if any_interfaces {
+            let mut visited_interfaces = ahash::AHashSet::new();
+            collect_all_superinterfaces(self, &mut visited_interfaces, &mut superinterfaces)?;
+            for ancestor in &superclasses {
+                collect_all_superinterfaces(
+                    ancestor,
+                    &mut visited_interfaces,
+                    &mut superinterfaces,
+                )?;
+            }
+        }
+
+        if !hierarchy_has_foreign_loader(&self_loader, &superclasses, &superinterfaces)? {
+            self.mark_homogeneous_loader_hierarchy();
+            return Ok(());
         }
 
         // JVMS §5.4.2 part 1: methods declared by `self` overriding superclass/superinterface methods.
-        for method in self.methods() {
+        let parent_for_iface = if self.is_interface() {
+            self.parent()?
+        } else {
+            None
+        };
+        self.try_for_each_method(|method| -> Result<(), MethodResolutionError> {
             if method.is_static()
                 || method.is_private()
                 || method.name() == CONSTRUCTOR_NAME
                 || method.name() == CLASS_INITIALIZER_NAME
             {
-                continue;
+                return Ok(());
             }
             if self.is_interface() {
-                if let Some(object) = self.parent()?
+                if let Some(object) = &parent_for_iface
                     && let Some(obj_method) = object.method(method.name(), method.descriptor())
                     && obj_method.is_public()
                     && !obj_method.is_static()
                 {
-                    constrain_method_loaders(&self_loader, &object, &method)?;
+                    constrain_method_loaders(&self_loader, object, method)?;
                 }
             } else {
-                constrain_overridden_superclass_methods(
-                    self,
-                    &self_loader,
-                    &superclasses,
-                    &method,
-                )?;
+                constrain_overridden_superclass_methods(self, &self_loader, &superclasses, method)?;
             }
             for interface in &superinterfaces {
                 if let Some(iface_method) = interface.method(method.name(), method.descriptor())
                     && !iface_method.is_static()
                     && !iface_method.is_private()
                 {
-                    constrain_method_loaders(&self_loader, interface, &method)?;
+                    constrain_method_loaders(&self_loader, interface, method)?;
                 }
             }
-        }
+            Ok(())
+        })?;
 
         // JVMS §5.4.2 part 2: superclass or default implementation inherited for a superinterface method.
         if !self.is_interface() && !superinterfaces.is_empty() {
@@ -568,37 +592,40 @@ impl Class {
                 let Some(iface_loader) = interface.class_loader()? else {
                     continue;
                 };
-                for iface_method in interface.methods() {
-                    if iface_method.is_static()
-                        || iface_method.is_private()
-                        || iface_method.name() == CONSTRUCTOR_NAME
-                        || iface_method.name() == CLASS_INITIALIZER_NAME
-                    {
-                        continue;
-                    }
-                    if self
-                        .method(iface_method.name(), iface_method.descriptor())
-                        .is_some_and(|m| !m.is_static() && !m.is_private())
-                    {
-                        continue;
-                    }
-                    let inherited_super = superclasses.iter().rev().find(|ancestor| {
-                        ancestor
+                interface.try_for_each_method(
+                    |iface_method| -> Result<(), MethodResolutionError> {
+                        if iface_method.is_static()
+                            || iface_method.is_private()
+                            || iface_method.name() == CONSTRUCTOR_NAME
+                            || iface_method.name() == CLASS_INITIALIZER_NAME
+                        {
+                            return Ok(());
+                        }
+                        if self
                             .method(iface_method.name(), iface_method.descriptor())
-                            .is_some_and(|m| m.is_public() && !m.is_static())
-                    });
-                    if let Some(declaring_super) = inherited_super {
-                        constrain_method_loaders(&iface_loader, declaring_super, &iface_method)?;
-                    } else if let Ok(Some(default_target)) =
-                        interface_method(self, iface_method.name(), iface_method.descriptor())
-                    {
-                        constrain_method_loaders(
-                            &iface_loader,
-                            &default_target.declaring_class,
-                            &iface_method,
-                        )?;
-                    }
-                }
+                            .is_some_and(|m| !m.is_static() && !m.is_private())
+                        {
+                            return Ok(());
+                        }
+                        let inherited_super = superclasses.iter().rev().find(|ancestor| {
+                            ancestor
+                                .method(iface_method.name(), iface_method.descriptor())
+                                .is_some_and(|m| m.is_public() && !m.is_static())
+                        });
+                        if let Some(declaring_super) = inherited_super {
+                            constrain_method_loaders(&iface_loader, declaring_super, iface_method)?;
+                        } else if let Ok(Some(default_target)) =
+                            interface_method(self, iface_method.name(), iface_method.descriptor())
+                        {
+                            constrain_method_loaders(
+                                &iface_loader,
+                                &default_target.declaring_class,
+                                iface_method,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         }
 
@@ -658,9 +685,65 @@ fn is_transitively_overridden(
     Ok(false)
 }
 
+fn direct_supertypes_homogeneous_loader(
+    class: &Class,
+    self_loader: &Arc<crate::ClassLoader>,
+) -> Result<bool, MethodResolutionError> {
+    let parent_ok = match class.parent.read() {
+        Ok(guard) => match guard.as_ref() {
+            None => true,
+            Some(p) => {
+                p.is_homogeneous_loader_hierarchy()
+                    && p.class_loader()?
+                        .is_some_and(|l| Arc::ptr_eq(self_loader, &l))
+            }
+        },
+        Err(error) => {
+            return Err(MethodResolutionError::ClassLoaderError(
+                crate::Error::PoisonedLock(error.to_string()),
+            ));
+        }
+    };
+    if !parent_ok {
+        return Ok(false);
+    }
+    match class.interfaces.read() {
+        Ok(guard) => {
+            for iface in guard.iter() {
+                if !iface.is_homogeneous_loader_hierarchy()
+                    || !iface
+                        .class_loader()?
+                        .is_some_and(|l| Arc::ptr_eq(self_loader, &l))
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Err(error) => Err(MethodResolutionError::ClassLoaderError(
+            crate::Error::PoisonedLock(error.to_string()),
+        )),
+    }
+}
+
+fn hierarchy_has_foreign_loader(
+    self_loader: &Arc<crate::ClassLoader>,
+    superclasses: &[Arc<Class>],
+    superinterfaces: &[Arc<Class>],
+) -> Result<bool, MethodResolutionError> {
+    for ancestor in superclasses.iter().chain(superinterfaces) {
+        if let Some(loader) = ancestor.class_loader()?
+            && !Arc::ptr_eq(self_loader, &loader)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn collect_all_superinterfaces(
     class: &Arc<Class>,
-    visited: &mut HashSet<usize>,
+    visited: &mut ahash::AHashSet<usize>,
     result: &mut Vec<Arc<Class>>,
 ) -> Result<(), MethodResolutionError> {
     for interface in class.interfaces()? {
@@ -697,21 +780,53 @@ fn constrain_method_loaders(
 }
 
 fn validate_final_method_overrides(class: &Arc<Class>) -> Result<(), MethodResolutionError> {
-    let mut ancestors = Vec::new();
-    let mut current = class.parent()?;
-    while let Some(ancestor) = current {
-        current = ancestor.parent()?;
-        ancestors.push(ancestor);
+    let Some(parent) = class.parent()? else {
+        return Ok(());
+    };
+    let ancestor_bloom = if parent.is_linked() {
+        parent.inherited_final_methods_bloom()
+    } else {
+        let mut bloom = 0u64;
+        let mut cur = Some(Arc::clone(&parent));
+        while let Some(anc) = cur {
+            bloom |= anc.final_methods_bloom();
+            cur = anc.parent()?;
+        }
+        bloom
+    };
+    if ancestor_bloom == 0 {
+        return Ok(());
     }
-    for method in class.methods() {
+    let mut ancestors: Option<Vec<Arc<Class>>> = None;
+    class.try_for_each_method(|method| {
         if method.is_static()
             || method.is_private()
             || method.name() == CONSTRUCTOR_NAME
             || method.name() == CLASS_INITIALIZER_NAME
         {
-            continue;
+            return Ok(());
         }
-        for ancestor in &ancestors {
+        let mask = Class::final_method_name_bloom(method.name());
+        if (ancestor_bloom & mask) != mask {
+            return Ok(());
+        }
+        let list = if let Some(list) = ancestors.as_ref() {
+            list
+        } else {
+            let mut collected = Vec::new();
+            let mut current = Some(Arc::clone(&parent));
+            while let Some(ancestor) = current {
+                current = ancestor.parent()?;
+                if ancestor.has_final_instance_methods() {
+                    collected.push(ancestor);
+                }
+            }
+            ancestors.insert(collected)
+        };
+        for ancestor in list {
+            if (ancestor.final_methods_bloom() & mask) != mask {
+                continue;
+            }
             if let Some(ancestor_method) = ancestor.method(method.name(), method.descriptor())
                 && !ancestor_method.is_static()
                 && !ancestor_method.is_private()
@@ -734,14 +849,17 @@ fn validate_final_method_overrides(class: &Arc<Class>) -> Result<(), MethodResol
                 ));
             }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn validate_sealed_supertype(
     subclass: &Class,
     supertype: &Class,
 ) -> Result<(), MethodResolutionError> {
+    if !supertype.is_sealed() {
+        return Ok(());
+    }
     let super_cf = supertype.class_file();
     let Some(permitted_indexes) = super_cf.attributes.iter().find_map(|attr| match attr {
         ristretto_classfile::attributes::Attribute::PermittedSubclasses {
@@ -823,6 +941,70 @@ fn package_name(name: &str) -> &str {
         name
     };
     name.rsplit_once('/').map_or("", |(package, _)| package)
+}
+
+fn select_package_private_method(
+    receiver: &Arc<Class>,
+    resolved: &ResolvedMethod,
+    name: &str,
+    descriptor: &str,
+) -> Result<ResolvedMethod, MethodResolutionError> {
+    let mut hierarchy = Vec::new();
+    let mut current = Some(receiver.clone());
+    while let Some(class) = current {
+        current = class.parent()?;
+        hierarchy.push(class);
+    }
+    // Keep all eligible declarations: an intervening package-private method must not
+    // hide an earlier public override when checking transitive overriding.
+    let mut overrides: Vec<ResolvedMethod> = Vec::new();
+    for class in hierarchy.into_iter().rev() {
+        let Some(method) = class.method(name, descriptor) else {
+            continue;
+        };
+        if method.is_static() || method.is_private() {
+            continue;
+        }
+        let mut eligible = can_override(&class, &resolved.declaring_class, &resolved.method)?;
+        if !eligible {
+            for ancestor in &overrides {
+                if can_override(&class, &ancestor.declaring_class, &ancestor.method)? {
+                    eligible = true;
+                    break;
+                }
+            }
+        }
+        if eligible {
+            overrides.push(ResolvedMethod {
+                declaring_class: class,
+                method,
+            });
+        }
+    }
+    if let Some(target) = overrides.pop() {
+        if !Arc::ptr_eq(&resolved.declaring_class, &target.declaring_class) {
+            resolved
+                .declaring_class
+                .constrain_method_signature(&target.declaring_class, &target.method)?;
+        }
+        return Ok(target);
+    }
+    if let Some(target) = interface_method(receiver, name, descriptor)? {
+        resolved
+            .declaring_class
+            .constrain_method_signature(&target.declaring_class, &target.method)?;
+        return Ok(target);
+    }
+    Err(MethodResolutionError::AbstractMethod(
+        [
+            "Method ",
+            name,
+            descriptor,
+            " has no implementation in ",
+            receiver.name(),
+        ]
+        .concat(),
+    ))
 }
 
 fn can_override(
@@ -1762,6 +1944,141 @@ mod tests {
         good_sub.enforce_overriding_loading_constraints()?;
         let selected = good_sub.select_method(&resolved_base)?;
         assert!(Arc::ptr_eq(&selected.declaring_class, &good_sub));
+        Ok(())
+    }
+
+    #[test]
+    fn test_selection_and_hierarchy_error_paths() -> Result<(), MethodResolutionError> {
+        let object = class_with_descriptors("java/lang/Object", None, None, false, &[])?;
+        let base_other = class_with_descriptors("pkg/Base", Some(&object), None, false, &[])?;
+
+        // 1. validate_hierarchy: interface with non-Object superclass & class extending interface.
+        let bad_iface = class_with_descriptors("pkg/BadIface", Some(&base_other), None, true, &[])?;
+        assert!(matches!(
+            bad_iface.validate_hierarchy(),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+        let real_iface = class_with_descriptors("pkg/Iface", Some(&object), None, true, &[])?;
+        let bad_class =
+            class_with_descriptors("pkg/BadClass", Some(&real_iface), None, false, &[])?;
+        assert!(matches!(
+            bad_class.validate_hierarchy(),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+
+        // 2. select_special_method rejects static methods.
+        let with_static = class_with_descriptors(
+            "pkg/WithStatic",
+            Some(&object),
+            None,
+            false,
+            &[(
+                "s",
+                "()V",
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            )],
+        )?;
+        let resolved_static = with_static.resolve_method("s", "()V")?;
+        assert!(matches!(
+            with_static.select_special_method(&with_static, &resolved_static),
+            Err(MethodResolutionError::IncompatibleClassChange(_))
+        ));
+
+        // 3. select_method returns AbstractMethod when no implementation exists on receiver.
+        let abs_iface = class_with_descriptors(
+            "pkg/AbsIface",
+            Some(&object),
+            None,
+            true,
+            &[(
+                "m",
+                "()V",
+                MethodAccessFlags::PUBLIC | MethodAccessFlags::ABSTRACT,
+            )],
+        )?;
+        let resolved_abs = abs_iface.resolve_method("m", "()V")?;
+        assert!(matches!(
+            base_other.select_method(&resolved_abs),
+            Err(MethodResolutionError::AbstractMethod(_))
+        ));
+
+        // 4. select_package_private_method falls back to interface default and returns AbstractMethod.
+        let pp_base = class_with_descriptors(
+            "pkg/PpBase",
+            Some(&object),
+            None,
+            false,
+            &[("p", "()V", MethodAccessFlags::ABSTRACT)],
+        )?;
+        let resolved_pp = pp_base.resolve_method("p", "()V")?;
+        let pp_sub = class_with_descriptors("other/PpSub", Some(&object), None, false, &[])?;
+        assert!(matches!(
+            pp_sub.select_method(&resolved_pp),
+            Err(MethodResolutionError::AbstractMethod(_))
+        ));
+        let default_iface = class_with_descriptors(
+            "other/DefaultIface",
+            Some(&object),
+            None,
+            true,
+            &[("p", "()V", MethodAccessFlags::PUBLIC)],
+        )?;
+        let pp_with_default =
+            class_with_descriptors("other/PpWithDefault", Some(&object), None, false, &[])?;
+        pp_with_default.set_interfaces(vec![default_iface.clone()])?;
+        let selected_default = pp_with_default.select_method(&resolved_pp)?;
+        assert!(Arc::ptr_eq(
+            &selected_default.declaring_class,
+            &default_iface
+        ));
+
+        // 5. package_name handles array descriptors.
+        assert_eq!(package_name("[Ljava/lang/String;"), "java/lang");
+        assert_eq!(package_name("[[I"), "");
+        Ok(())
+    }
+
+    #[test]
+    fn test_select_method_returns_redefined_method_after_apply_redefinition()
+    -> Result<(), MethodResolutionError> {
+        let object = class_with_descriptors("java/lang/Object", None, None, false, &[])?;
+        let class = class_with_descriptors(
+            "pkg/RedefTarget",
+            Some(&object),
+            None,
+            false,
+            &[
+                ("pubMethod", "()V", MethodAccessFlags::PUBLIC),
+                ("pkgMethod", "()V", MethodAccessFlags::empty()),
+            ],
+        )?;
+        let pre_pub = class.resolve_method("pubMethod", "()V")?;
+        let pre_pkg = class.resolve_method("pkgMethod", "()V")?;
+        assert!(Arc::ptr_eq(&pre_pub.declaring_class, &class));
+        assert!(Arc::ptr_eq(&pre_pkg.declaring_class, &class));
+
+        // Redefine `pkg/RedefTarget` with a new ClassFile preserving the same methods.
+        let replacement = class.current_class_file().as_ref().clone();
+        assert_eq!(class.apply_redefinition(replacement, None)?, 1);
+
+        let live_pub = class
+            .method("pubMethod", "()V")
+            .expect("redefined pubMethod");
+        let live_pkg = class
+            .method("pkgMethod", "()V")
+            .expect("redefined pkgMethod");
+        assert!(!Arc::ptr_eq(&pre_pub.method, &live_pub));
+        assert!(!Arc::ptr_eq(&pre_pkg.method, &live_pkg));
+
+        // Calling select_method with a stale pre-redefinition ResolvedMethod on the redefined
+        // class itself must return the live redefined Method, not short-circuit to the stale one.
+        let selected_pub = class.select_method(&pre_pub)?;
+        assert!(Arc::ptr_eq(&selected_pub.declaring_class, &class));
+        assert!(Arc::ptr_eq(&selected_pub.method, &live_pub));
+
+        let selected_pkg = class.select_method(&pre_pkg)?;
+        assert!(Arc::ptr_eq(&selected_pkg.declaring_class, &class));
+        assert!(Arc::ptr_eq(&selected_pkg.method, &live_pkg));
         Ok(())
     }
 }

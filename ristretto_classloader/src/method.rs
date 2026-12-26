@@ -6,6 +6,7 @@ use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry, Instructio
 use ristretto_classfile::{ClassFile, FieldType, JavaStr, MethodAccessFlags};
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 /// Lazily populated pre-decoded interpreter bytecode cache attached to a [`Method`].
 #[derive(Default)]
@@ -82,7 +83,7 @@ struct MethodCodeTables {
 impl MethodCodeTables {
     fn build(code: &[Instruction]) -> Self {
         let mut instruction_offsets = Vec::with_capacity(code.len() + 1);
-        let mut instruction_indices = Vec::new();
+        let mut instruction_indices = Vec::with_capacity(code.len().saturating_mul(2));
         for (index, (offset, instruction)) in Instruction::with_offsets(code).enumerate() {
             let offset_u16 = u16::try_from(offset).unwrap_or(u16::MAX);
             let index_u16 = u16::try_from(index).unwrap_or(u16::MAX);
@@ -121,14 +122,19 @@ pub struct Method {
     definition: MethodDefinition,
     access_flags: MethodAccessFlags,
     scoped_memory_access: bool,
-    name: String,
-    descriptor: String,
+    name: Box<str>,
+    descriptor: Box<str>,
     parsed_descriptor: OnceLock<(Vec<FieldType>, Option<FieldType>)>,
     max_stack: usize,
     max_locals: usize,
     code_attribute: Option<usize>,
     code_tables: OnceLock<MethodCodeTables>,
     fast_code: FastCodeCache,
+    /// Conservative per-method bitmask hinting whether this method has entered `RegVmCache`,
+    /// `tier1_in_flight`, or `fast_cache` (avoids per-call hash probes in cold-method gating).
+    jit_gate_flags: AtomicU8,
+    /// Per-method cold Tier-1 invocation counter (avoids global map write locks on cold calls).
+    jit_invocations: AtomicU32,
 }
 
 impl Clone for Method {
@@ -153,6 +159,8 @@ impl Clone for Method {
             code_attribute: self.code_attribute,
             code_tables,
             fast_code: FastCodeCache::default(),
+            jit_gate_flags: AtomicU8::new(0),
+            jit_invocations: AtomicU32::new(0),
         }
     }
 }
@@ -180,14 +188,22 @@ impl Method {
         class_file: &ClassFile<'static>,
         definition: &ristretto_classfile::Method,
     ) -> Result<Self> {
+        let is_scoped_memory_access_class = class_file
+            .class_name()
+            .is_ok_and(|name| name == "jdk/internal/misc/ScopedMemoryAccess");
         Self::from_definition(
             class_file,
             definition,
             MethodDefinition::Owned(Box::new(definition.clone())),
+            is_scoped_memory_access_class,
         )
     }
 
-    pub(crate) fn from_shared(class_file: &Arc<ClassFile<'static>>, index: usize) -> Result<Self> {
+    pub(crate) fn from_shared(
+        class_file: &Arc<ClassFile<'static>>,
+        index: usize,
+        is_scoped_memory_access_class: bool,
+    ) -> Result<Self> {
         let definition = class_file.methods.get(index).ok_or_else(|| {
             crate::Error::InternalError("Invalid method definition index".to_owned())
         })?;
@@ -198,6 +214,7 @@ impl Method {
                 class_file: class_file.clone(),
                 index,
             },
+            is_scoped_memory_access_class,
         )
     }
 
@@ -205,6 +222,7 @@ impl Method {
         class_file: &ClassFile<'static>,
         definition: &ristretto_classfile::Method,
         owner: MethodDefinition,
+        is_scoped_memory_access_class: bool,
     ) -> Result<Self> {
         let constant_pool = &class_file.constant_pool;
         let name = constant_pool.try_get_utf8(definition.name_index)?;
@@ -226,9 +244,7 @@ impl Method {
         // Validate method descriptor grammar without allocating parameter vectors/strings;
         // `parameters()` / `return_type()` materialize the parsed representation lazily on demand.
         FieldType::validate_method_descriptor(descriptor)?;
-        let scoped_memory_access = class_file
-            .class_name()
-            .is_ok_and(|name| name == "jdk/internal/misc/ScopedMemoryAccess")
+        let scoped_memory_access = is_scoped_memory_access_class
             && definition.attributes.iter().any(|attribute| {
                 let Attribute::RuntimeVisibleAnnotations { annotations, .. } = attribute else {
                     return false;
@@ -243,14 +259,16 @@ impl Method {
             definition: owner,
             access_flags: definition.access_flags,
             scoped_memory_access,
-            name: name.to_rust_string(),
-            descriptor: descriptor.to_rust_string(),
+            name: name.to_rust_string().into_boxed_str(),
+            descriptor: descriptor.to_rust_string().into_boxed_str(),
             parsed_descriptor: OnceLock::new(),
             max_stack,
             max_locals,
             code_attribute,
             code_tables: OnceLock::new(),
             fast_code: FastCodeCache::default(),
+            jit_gate_flags: AtomicU8::new(0),
+            jit_invocations: AtomicU32::new(0),
         })
     }
 
@@ -271,15 +289,54 @@ impl Method {
             definition: MethodDefinition::Owned(Box::new(definition)),
             access_flags,
             scoped_memory_access: false,
-            name,
-            descriptor,
+            name: name.into_boxed_str(),
+            descriptor: descriptor.into_boxed_str(),
             parsed_descriptor,
             max_stack: 0,
             max_locals: 0,
             code_attribute: None,
             code_tables: OnceLock::new(),
             fast_code: FastCodeCache::default(),
+            jit_gate_flags: AtomicU8::new(0),
+            jit_invocations: AtomicU32::new(0),
         }
+    }
+
+    /// Conservative `jit_gate_flags` bit set when this method is cached in `RegVmCache`.
+    pub const JIT_GATE_REG_VM: u8 = 1 << 0;
+    /// Conservative `jit_gate_flags` bit set while this method is queued/compiling for Tier-1 JIT.
+    pub const JIT_GATE_TIER1_IN_FLIGHT: u8 = 1 << 1;
+    /// Conservative `jit_gate_flags` bit set when this method has a compiled `FastFunction`.
+    pub const JIT_GATE_FAST_COMPILED: u8 = 1 << 2;
+    /// Conservative `jit_gate_flags` bit set when this method has a negative/rejected fast-cache
+    /// entry (`function: None`), avoiding repeated threshold/bytecode rescans on rejected methods.
+    pub const JIT_GATE_FAST_REJECTED: u8 = 1 << 3;
+
+    /// Returns the conservative per-method JIT cold-gate hint flags (`0` for cold methods).
+    #[inline]
+    #[must_use]
+    pub fn jit_gate_flags(&self) -> u8 {
+        self.jit_gate_flags.load(Ordering::Acquire)
+    }
+
+    /// Sets one or more conservative `JIT_GATE_*` hint bits on this method.
+    #[inline]
+    pub fn set_jit_gate_flag(&self, flag: u8) {
+        self.jit_gate_flags.fetch_or(flag, Ordering::Release);
+    }
+
+    /// Clears one or more conservative `JIT_GATE_*` hint bits on this method.
+    #[inline]
+    pub fn clear_jit_gate_flag(&self, flag: u8) {
+        self.jit_gate_flags.fetch_and(!flag, Ordering::Release);
+    }
+
+    /// Increments and returns the new per-method cold Tier-1 invocation count (1-based).
+    #[inline]
+    pub fn increment_jit_invocations(&self) -> u32 {
+        self.jit_invocations
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
     }
 
     /// Get the method definition.
@@ -379,7 +436,7 @@ impl Method {
     /// Get the method signature.
     #[must_use]
     pub fn signature(&self) -> String {
-        [self.name.as_str(), self.descriptor.as_str()].concat()
+        [self.name.as_ref(), self.descriptor.as_ref()].concat()
     }
 
     /// Get the maximum stack size.
@@ -392,6 +449,13 @@ impl Method {
     #[must_use]
     pub fn max_locals(&self) -> usize {
         self.max_locals
+    }
+
+    /// Returns `true` if this method's compact [`FastCode`] stream has already been built.
+    #[inline]
+    #[must_use]
+    pub fn has_fast_code(&self) -> bool {
+        self.fast_code.0.get().is_some()
     }
 
     /// Get the compact pre-decoded interpreter bytecode stream, building it lazily on first use.
@@ -408,19 +472,54 @@ impl Method {
     #[inline(never)]
     fn init_fast_code(&self) -> &FastCode {
         self.fast_code.0.get_or_init(|| {
-            let tables = self.code_tables();
-            let (parameters, return_type) = self.parsed_descriptor();
+            let code = self.code();
+            let needs_tables = code.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::Ifeq(_)
+                        | Instruction::Ifne(_)
+                        | Instruction::Iflt(_)
+                        | Instruction::Ifge(_)
+                        | Instruction::Ifgt(_)
+                        | Instruction::Ifle(_)
+                        | Instruction::If_icmpeq(_)
+                        | Instruction::If_icmpne(_)
+                        | Instruction::If_icmplt(_)
+                        | Instruction::If_icmpge(_)
+                        | Instruction::If_icmpgt(_)
+                        | Instruction::If_icmple(_)
+                        | Instruction::If_acmpeq(_)
+                        | Instruction::If_acmpne(_)
+                        | Instruction::Goto(_)
+                        | Instruction::Goto_w(_)
+                        | Instruction::Ifnull(_)
+                        | Instruction::Ifnonnull(_)
+                        | Instruction::Tableswitch(_)
+                        | Instruction::Lookupswitch(_)
+                )
+            });
+            let (offsets, indices, targets): (&[u16], &[u16], &[u16]) = if needs_tables {
+                let tables = self.code_tables();
+                (
+                    &tables.instruction_offsets,
+                    &tables.instruction_indices,
+                    &tables.branch_targets,
+                )
+            } else {
+                (&[], &[], &[])
+            };
+            let (is_boolean_return, has_wide_params) = FastCode::descriptor_flags(&self.descriptor);
             let cp = self.class_file().map(|cf| &cf.constant_pool);
-            FastCode::build(
-                self.code(),
-                &tables.instruction_offsets,
-                &tables.instruction_indices,
-                &tables.branch_targets,
+            FastCode::build_with_flags(
+                code,
+                offsets,
+                indices,
+                targets,
                 cp,
                 self.max_stack,
                 self.max_locals,
-                parameters,
-                return_type.as_ref(),
+                is_boolean_return,
+                has_wide_params,
             )
         })
     }
@@ -530,6 +629,18 @@ impl Method {
             }) => exception_table,
             _ => &EMPTY,
         }
+    }
+
+    /// Returns `true` if this method is a non-native, non-abstract, non-synchronized bytecode
+    /// method whose entire body is a single `return` instruction with no exception handlers
+    /// (e.g., `java.lang.Object.finalize()` or `java.lang.Enum.finalize()`).
+    #[must_use]
+    pub fn is_empty_void_return(&self) -> bool {
+        !self.is_native()
+            && !self.is_abstract()
+            && !self.access_flags.contains(MethodAccessFlags::SYNCHRONIZED)
+            && matches!(self.code().as_slice(), [Instruction::Return])
+            && self.exception_table().is_empty()
     }
 
     /// Get the attributes.
@@ -659,14 +770,16 @@ mod tests {
             definition: MethodDefinition::Owned(Box::default()),
             access_flags: MethodAccessFlags::empty(),
             scoped_memory_access: false,
-            name: "test".to_string(),
-            descriptor: "()V".to_string(),
+            name: "test".into(),
+            descriptor: "()V".into(),
             parsed_descriptor: OnceLock::new(),
             max_stack: 1,
             max_locals: 2,
             code_attribute: None,
             code_tables: OnceLock::new(),
             fast_code: FastCodeCache::default(),
+            jit_gate_flags: AtomicU8::new(0),
+            jit_invocations: AtomicU32::new(0),
         };
         assert_eq!("test() -> void", method.to_string());
     }

@@ -106,7 +106,7 @@ pub(super) fn resolve_bootstrap_integer_layout(
     gc: &GarbageCollector,
 ) -> Option<ristretto_jit::fast::IntegerLayout> {
     let (int_cls, cache_cls) = {
-        let guard = cha
+        let mut guard = cha
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (

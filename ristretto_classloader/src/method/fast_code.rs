@@ -259,13 +259,59 @@ pub struct FastCode {
 }
 
 impl FastCode {
+    /// Extracts `(is_boolean_return, has_wide_params)` directly from a JVM method descriptor
+    /// without allocating parsed [`FieldType`] trees.
+    #[must_use]
+    pub(crate) fn descriptor_flags(descriptor: &str) -> (bool, bool) {
+        let bytes = descriptor.as_bytes();
+        let is_boolean_return = bytes.ends_with(b")Z");
+        let mut has_wide_params = false;
+        let mut i = 1usize;
+        while let Some(&b) = bytes.get(i) {
+            match b {
+                b')' => break,
+                b'J' | b'D' => {
+                    has_wide_params = true;
+                    break;
+                }
+                b'L' => {
+                    i += 1;
+                    while let Some(&ch) = bytes.get(i) {
+                        i += 1;
+                        if ch == b';' {
+                            break;
+                        }
+                    }
+                }
+                b'[' => {
+                    while matches!(bytes.get(i), Some(b'[')) {
+                        i += 1;
+                    }
+                    if matches!(bytes.get(i), Some(b'L')) {
+                        i += 1;
+                        while let Some(&ch) = bytes.get(i) {
+                            i += 1;
+                            if ch == b';' {
+                                break;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        (is_boolean_return, has_wide_params)
+    }
+
     /// Decodes `code` into a 1-to-1 stream of 8-byte [`FastOp`]s with pre-resolved branch/switch
     /// targets and (when `constant_pool` is immutable/shared) inlined numeric literals.
     #[expect(
-        clippy::too_many_lines,
         clippy::too_many_arguments,
-        clippy::cast_possible_wrap,
-        reason = "Exhaustive 1-to-1 JVM bytecode lowering into compact FastOp stream"
+        reason = "Public FastCode builder accepts precomputed instruction tables and parsed types"
     )]
     #[must_use]
     pub fn build(
@@ -278,6 +324,43 @@ impl FastCode {
         max_locals: usize,
         parameters: &[FieldType],
         return_type: Option<&FieldType>,
+    ) -> Self {
+        let is_boolean_return = matches!(return_type, Some(FieldType::Base(BaseType::Boolean)));
+        let has_wide_params = parameters
+            .iter()
+            .any(|p| matches!(p, FieldType::Base(BaseType::Long | BaseType::Double)));
+        Self::build_with_flags(
+            code,
+            instruction_offsets,
+            instruction_indices,
+            branch_targets,
+            constant_pool,
+            max_stack,
+            max_locals,
+            is_boolean_return,
+            has_wide_params,
+        )
+    }
+
+    /// Internal fast-path builder accepting precomputed descriptor flags to avoid parsing
+    /// `FieldType` trees on first interpreter dispatch.
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        clippy::cast_possible_wrap,
+        reason = "Exhaustive 1-to-1 JVM bytecode lowering into compact FastOp stream"
+    )]
+    #[must_use]
+    pub(crate) fn build_with_flags(
+        code: &[Instruction],
+        instruction_offsets: &[u16],
+        instruction_indices: &[u16],
+        branch_targets: &[u16],
+        constant_pool: Option<&ConstantPool<'_>>,
+        max_stack: usize,
+        max_locals: usize,
+        is_boolean_return: bool,
+        has_wide_params: bool,
     ) -> Self {
         let mut ops = Vec::with_capacity(code.len());
         let mut consts64: Vec<u64> = Vec::new();
@@ -356,6 +439,9 @@ impl FastCode {
                         Some(Constant::Float(v)) => {
                             FastOp::with_imm(FastOpcode::PushFloat, v.to_bits() as i32)
                         }
+                        Some(Constant::String(_) | Constant::Class(_)) => {
+                            FastOp::with_aux_u16(FastOpcode::LdcSlow, 1, cp_idx)
+                        }
                         _ => FastOp::with_u16(FastOpcode::LdcSlow, cp_idx),
                     }
                 }
@@ -363,6 +449,9 @@ impl FastCode {
                     Some(Constant::Integer(v)) => FastOp::with_imm(FastOpcode::PushInt, *v),
                     Some(Constant::Float(v)) => {
                         FastOp::with_imm(FastOpcode::PushFloat, v.to_bits() as i32)
+                    }
+                    Some(Constant::String(_) | Constant::Class(_)) => {
+                        FastOp::with_aux_u16(FastOpcode::LdcSlow, 1, *cp_idx)
                     }
                     _ => FastOp::with_u16(FastOpcode::LdcSlow, *cp_idx),
                 },
@@ -685,11 +774,6 @@ impl FastCode {
             ops.push(fast);
         }
 
-        let is_boolean_return = matches!(return_type, Some(FieldType::Base(BaseType::Boolean)));
-        let has_wide_params = parameters
-            .iter()
-            .any(|p| matches!(p, FieldType::Base(BaseType::Long | BaseType::Double)));
-
         Self {
             ops: ops.into_boxed_slice(),
             consts64: consts64.into_boxed_slice(),
@@ -699,6 +783,43 @@ impl FastCode {
             max_locals,
             is_boolean_return,
             has_wide_params,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::JavaStr;
+
+    #[test]
+    fn descriptor_flags_matches_full_parser() {
+        for desc in [
+            "()V",
+            "()Z",
+            "()[Z",
+            "(I)Z",
+            "(J)V",
+            "(D)Z",
+            "([J)V",
+            "([[D)Z",
+            "(Ljava/lang/Double;)V",
+            "(Ljava/lang/Long;Ljava/lang/String;)Z",
+            "([Ljava/lang/String;J)V",
+            "([[Ljava/lang/Object;ID)Z",
+            "(BZCSIFLjava/lang/Object;[I)Ljava/lang/Boolean;",
+        ] {
+            let java_str = JavaStr::cow_from_str(desc);
+            let (params, ret) = FieldType::parse_method_descriptor(&java_str).expect("valid");
+            let expected_bool = matches!(ret, Some(FieldType::Base(BaseType::Boolean)));
+            let expected_wide = params
+                .iter()
+                .any(|p| matches!(p, FieldType::Base(BaseType::Long | BaseType::Double)));
+            assert_eq!(
+                FastCode::descriptor_flags(desc),
+                (expected_bool, expected_wide),
+                "mismatch for {desc}"
+            );
         }
     }
 }
