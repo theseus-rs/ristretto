@@ -37,9 +37,14 @@ url = { workspace = true }
 zip = { workspace = true, features = ["deflate"] }
 
 [dev-dependencies]
+criterion = { workspace = true }
 indoc = { workspace = true }
 ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
+
+[[bench]]
+harness = false
+name = "jar"
 
 [features]
 default = ["cli"]

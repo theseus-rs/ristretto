@@ -58,8 +58,10 @@ def compile_startup_benchmarks(jdk: Path) -> Path:
     javac = jdk / "bin" / exe_name("javac")
     STARTUP_CLASSES.mkdir(parents=True, exist_ok=True)
     sources = [str(STARTUP_SRC / f"{name}.java") for name, _, _ in BENCHMARKS]
+    is_jdk8 = not (jdk / "lib" / "modules").is_file()
+    release_flags = ["-source", "8", "-target", "8"] if is_jdk8 else ["--release", "8"]
     subprocess.run(
-        [str(javac), "--release", "8", "-d", str(STARTUP_CLASSES), *sources],
+        [str(javac), *release_flags, "-d", str(STARTUP_CLASSES), *sources],
         check=True,
     )
     return STARTUP_CLASSES
@@ -258,14 +260,15 @@ def main() -> int:
     cds_dir = HERE / "build" / "startup_cds"
     cds_dir.mkdir(parents=True, exist_ok=True)
 
+    has_jimage_cds = (jdk / "lib" / "modules").is_file()
     runtimes = [
         "openjdk-c2",
         "openjdk-c1",
         "openjdk-int",
         "ristretto-jit",
-        "ristretto-jit-cds",
+        *(["ristretto-jit-cds"] if has_jimage_cds else []),
         "ristretto-int",
-        "ristretto-int-cds",
+        *(["ristretto-int-cds"] if has_jimage_cds else []),
     ]
     cwasm_path: Path | None = None
     wasm_jdk_resolved = args.wasm_jdk.resolve() if args.wasm_jdk else None
@@ -290,21 +293,24 @@ def main() -> int:
 
     groups: dict[str, dict[str, dict[str, object]]] = {b: {} for b, _, _ in BENCHMARKS}
     for bench_name, expected, _ in BENCHMARKS:
-        # Dump a fresh native CDS archive for this workload before measuring *-cds runtimes.
-        cds_archive = cds_dir / f"{bench_name}_native.rcds"
-        dump_env = dict(os.environ)
-        dump_env["RISTRETTO_CDS_DUMP"] = "1"
-        dump_env["RISTRETTO_CDS_ARCHIVE"] = str(cds_archive)
-        dump_cmd = [
-            str(args.ristretto),
-            str(jdk),
-            str(classes),
-            str(args.heap_mib),
-            str(args.workers),
-            "int",
-            bench_name,
-        ]
-        _ = measure_one(dump_cmd, expected, args.timeout, env=dump_env)
+        # Dump a fresh native CDS archive for this workload before measuring *-cds runtimes
+        # (jimage-backed CDS applies to modular JDKs 11, 17, 21, and 25).
+        cds_archive: Path | None = None
+        if has_jimage_cds:
+            cds_archive = cds_dir / f"{bench_name}_native.rcds"
+            dump_env = dict(os.environ)
+            dump_env["RISTRETTO_CDS_DUMP"] = "1"
+            dump_env["RISTRETTO_CDS_ARCHIVE"] = str(cds_archive)
+            dump_cmd = [
+                str(args.ristretto),
+                str(jdk),
+                str(classes),
+                str(args.heap_mib),
+                str(args.workers),
+                "int",
+                bench_name,
+            ]
+            _ = measure_one(dump_cmd, expected, args.timeout, env=dump_env)
 
         wasi_cds_archive: Path | None = None
         if cwasm_path is not None and args.wasmtime is not None:

@@ -12,11 +12,34 @@ arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 lsp-types = "0.97"
 
+[dependencies.ristretto_appletviewer]
+default-features = false
+path = "../ristretto_appletviewer"
+
 [dependencies.ristretto_classfile]
 path = "../ristretto_classfile"
 
 [dependencies.ristretto_compiler]
 path = "../ristretto_compiler"
+
+[dependencies.ristretto_javadoc]
+default-features = false
+path = "../ristretto_javadoc"
+
+[dependencies.ristretto_jarsigner]
+default-features = false
+path = "../ristretto_jarsigner"
+
+[dependencies.ristretto_javaws]
+default-features = false
+path = "../ristretto_javaws"
+
+[dependencies.ristretto_jit]
+path = "../ristretto_jit"
+
+[dependencies.ristretto_keytool]
+default-features = false
+path = "../ristretto_keytool"
 
 [dependencies.ristretto_lsp]
 default-features = false
@@ -329,3 +352,42 @@ path = "fuzz_targets/compiler/options_argfile.rs"
 [[bin]]
 name = "lsp_jsonrpc_and_formatter"
 path = "fuzz_targets/lsp/jsonrpc_and_formatter.rs"
+
+# jit & verifier structured differential fuzz targets
+[[bin]]
+name = "jit_regvm_differential"
+path = "fuzz_targets/jit/jit_regvm_differential.rs"
+
+[[bin]]
+name = "classfile_verifier_structured"
+path = "fuzz_targets/classfile/classfile_verifier_structured.rs"
+
+# vm binary protocol & archive fuzz targets
+[[bin]]
+name = "cds_archive_from_bytes"
+path = "fuzz_targets/vm/cds_archive_from_bytes.rs"
+
+[[bin]]
+name = "vm_jdwp_packet_from_bytes"
+path = "fuzz_targets/vm/jdwp_packet_from_bytes.rs"
+
+# jdk tool parser fuzz targets
+[[bin]]
+name = "appletviewer_html_from_str"
+path = "fuzz_targets/tools/appletviewer_html_from_str.rs"
+
+[[bin]]
+name = "javaws_jnlp_from_str"
+path = "fuzz_targets/tools/javaws_jnlp_from_str.rs"
+
+[[bin]]
+name = "keytool_vm_options"
+path = "fuzz_targets/tools/keytool_vm_options.rs"
+
+[[bin]]
+name = "jarsigner_vm_options"
+path = "fuzz_targets/tools/jarsigner_vm_options.rs"
+
+[[bin]]
+name = "javadoc_vm_options_and_comments"
+path = "fuzz_targets/tools/javadoc_vm_options_and_comments.rs"

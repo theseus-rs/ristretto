@@ -174,10 +174,11 @@ def build_classes(
     )
 
     javac = find_javac(jdk_home)
+    is_jdk8 = not (jdk_home / "lib" / "modules").is_file()
+    release_flags = ["-source", "8", "-target", "8"] if is_jdk8 else ["--release", "8"]
     cmd = [
         str(javac),
-        "--release",
-        "8",
+        *release_flags,
         "-Xlint:none",
         "-d",
         str(classes_dir),

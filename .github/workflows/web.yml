@@ -79,18 +79,21 @@ jobs:
           echo "run_web=${run_web}" >> "$GITHUB_OUTPUT"
           echo "languages=$(jq -c 'keys' web/languages.json)" >> "$GITHUB_OUTPUT"
 
-          core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/lsp.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
+          core_specs="tests/browser/appearance.spec.ts tests/browser/controls.spec.ts tests/browser/jshell.spec.ts tests/browser/lsp.spec.ts tests/browser/perf-budgets.spec.ts tests/browser/playground.spec.ts tests/browser/resilience.spec.ts tests/browser/versions.spec.ts"
+          desktop_args="tests/browser/desktop.spec.ts"
           kotlin_args="tests/browser/languages.spec.ts --grep 'language controls|Kotlin'"
           groovy_args="tests/browser/languages.spec.ts --grep 'Groovy'"
           clojure_args="tests/browser/languages.spec.ts --grep 'Clojure'"
           scala_args="tests/browser/languages.spec.ts --grep 'Scala'"
           chromium=$(jq -nc \
             --arg core "$core_specs" \
+            --arg desktop "$desktop_args" \
             --arg kotlin "$kotlin_args" \
             --arg groovy "$groovy_args" \
             --arg clojure "$clojure_args" \
             --arg scala "$scala_args" '[
               {"browser":"chromium","bucket":"core","workers":"1","args":$core},
+              {"browser":"chromium","bucket":"desktop","workers":"1","args":$desktop},
               {"browser":"chromium","bucket":"kotlin","workers":"1","args":$kotlin},
               {"browser":"chromium","bucket":"groovy","workers":"1","args":$groovy},
               {"browser":"chromium","bucket":"clojure","workers":"1","args":$clojure},
@@ -98,17 +101,20 @@ jobs:
             ]')
           all=$(jq -nc \
             --arg core "$core_specs" \
+            --arg desktop "$desktop_args" \
             --arg kotlin "$kotlin_args" \
             --arg groovy "$groovy_args" \
             --arg clojure "$clojure_args" \
             --arg scala "$scala_args" '[
               {"browser":"chromium","bucket":"core","workers":"1","args":$core},
+              {"browser":"chromium","bucket":"desktop","workers":"1","args":$desktop},
               {"browser":"chromium","bucket":"kotlin","workers":"1","args":$kotlin},
               {"browser":"chromium","bucket":"groovy","workers":"1","args":$groovy},
               {"browser":"chromium","bucket":"clojure","workers":"1","args":$clojure},
               {"browser":"chromium","bucket":"scala","workers":"1","args":$scala},
               {"browser":"firefox","bucket":"all","workers":"2","args":""},
               {"browser":"webkit","bucket":"core","workers":"1","args":$core},
+              {"browser":"webkit","bucket":"desktop","workers":"1","args":$desktop},
               {"browser":"webkit","bucket":"kotlin","workers":"1","args":$kotlin},
               {"browser":"webkit","bucket":"groovy","workers":"1","args":$groovy},
               {"browser":"webkit","bucket":"clojure","workers":"1","args":$clojure},
@@ -189,6 +195,7 @@ jobs:
           npm run test:unit
           npm run build:runtime
           npm run build
+          npm run check:budgets -- --json ../target/web-budgets.json
 
       - name: Build documentation
         env:

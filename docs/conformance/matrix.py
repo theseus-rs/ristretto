@@ -24,9 +24,9 @@ VALID_ORACLES = {"differential", "spec", "exit_code"}
 VALID_ENGINES = {"int", "jit", "cli", "all"}
 VALID_OS = {"linux", "macos", "windows"}
 VALID_TOOLS = {
-    "jar", "jarsigner", "java", "javac", "javadoc", "javap", "jdb", "jdeprscan",
-    "jdeps", "jfr", "jimage", "jlink", "jmod", "jnativescan", "jshell",
-    "keytool", "serialver",
+    "appletviewer", "jar", "jarsigner", "java", "javac", "javadoc", "javap",
+    "javaws", "jdb", "jdeprscan", "jdeps", "jfr", "jimage", "jlink", "jmod",
+    "jnativescan", "jshell", "keytool", "serialver",
 }
 
 

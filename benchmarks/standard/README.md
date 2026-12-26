@@ -39,6 +39,14 @@ python3 benchmarks/standard/run_openjdk_comparison.py \
   --out-json benchmarks/standard/results/wasi_results.json \
   --graphs-dir benchmarks/standard/results/graphs
 
+# 4b. Run live Cranelift-to-Wasm JIT (wasm32-wasip3 via Node.js/jco) vs OpenJDK 25 C2 & C1
+python3 benchmarks/standard/run_openjdk_comparison.py \
+  --mode wasi-jit --jdk /path/to/jdk-25 --wasmtime /path/to/wasmtime \
+  --wasi-jit-wasm target/wasm32-wasip3/release/examples/wasm_jit_guest.wasm \
+  --heap-mib 256 --workers 0 --warmup 5 --measured 5 --repeats 3 --seed 42 \
+  --out-json benchmarks/standard/results/wasi_jit_results.json \
+  --graphs-dir benchmarks/standard/results/graphs
+
 # 5. Capture diagnostic JIT execution profile
 python3 benchmarks/standard/run_openjdk_comparison.py \
   --mode profile --jdk /path/to/jdk-25 \

@@ -1,5 +1,6 @@
-//! End-to-end integration tests for Stage-5 Class Data Sharing (CDS) archives:
-//! - Dumping a versioned, JDK-fingerprinted archive from a booted Java 25 VM
+//! End-to-end integration tests for Stage-5 Class Data Sharing (CDS) archives across all modular
+//! Java LTS releases (11, 17, 21, 25):
+//! - Dumping a versioned, JDK-fingerprinted archive from a booted VM
 //! - Cold-loading from the archive under `ShareMode::On` (after clearing `Image` cache)
 //! - Safe rejection of corrupted archives under `ShareMode::On`
 //! - Safe transparent fallback to cold startup under `ShareMode::Auto`
@@ -10,7 +11,9 @@
 
 use super::common;
 
-use ristretto_classloader::{JAVA_25_VERSION, Value};
+use ristretto_classloader::{
+    JAVA_11_VERSION, JAVA_17_VERSION, JAVA_21_VERSION, JAVA_25_VERSION, Value,
+};
 use ristretto_gc::{Configuration, GarbageCollector};
 use ristretto_vm::{ConfigurationBuilder, Result, ShareMode, VM};
 
@@ -18,9 +21,8 @@ use ristretto_vm::{ConfigurationBuilder, Result, ShareMode, VM};
     clippy::too_many_lines,
     reason = "end-to-end CDS test covering dump, strict cold reload, corruption rejection, and Auto fallback"
 )]
-#[test]
-fn cds_archive_dump_reload_and_fallback() -> Result<()> {
-    let java_home = common::java::home(JAVA_25_VERSION)?;
+fn run_cds_archive_dump_reload_and_fallback(java_version: &str) -> Result<()> {
+    let java_home = common::java::home(java_version)?;
     let jimage_path = java_home.join("lib").join("modules");
     let temp = tempfile::tempdir()?;
     let archive_path = temp.path().join("ristretto_test.rcds");
@@ -146,4 +148,24 @@ fn cds_archive_dump_reload_and_fallback() -> Result<()> {
 
         Ok(())
     })
+}
+
+#[test]
+fn cds_archive_dump_reload_and_fallback_java11() -> Result<()> {
+    run_cds_archive_dump_reload_and_fallback(JAVA_11_VERSION)
+}
+
+#[test]
+fn cds_archive_dump_reload_and_fallback_java17() -> Result<()> {
+    run_cds_archive_dump_reload_and_fallback(JAVA_17_VERSION)
+}
+
+#[test]
+fn cds_archive_dump_reload_and_fallback_java21() -> Result<()> {
+    run_cds_archive_dump_reload_and_fallback(JAVA_21_VERSION)
+}
+
+#[test]
+fn cds_archive_dump_reload_and_fallback() -> Result<()> {
+    run_cds_archive_dump_reload_and_fallback(JAVA_25_VERSION)
 }

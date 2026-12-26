@@ -8,6 +8,7 @@
     "install:jdks": "node scripts/install-jdks.mjs",
     "build:runtime": "node scripts/build-runtime.mjs",
     "build": "tsc --noEmit && vite build",
+    "check:budgets": "node scripts/check-budgets.mjs",
     "preview": "vite preview --host 127.0.0.1",
     "test": "playwright test",
     "test:unit": "node --import tsx --test tests/*.test.ts",

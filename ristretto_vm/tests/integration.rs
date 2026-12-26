@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 #[cfg(not(target_family = "wasm"))]
 mod common;
 
@@ -58,6 +60,17 @@ mod jdwp_jvmti;
 #[cfg(not(target_family = "wasm"))]
 #[path = "integration/jfr.rs"]
 mod jfr;
+#[cfg(all(
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64"
+    ),
+    target_endian = "little",
+    not(any(target_os = "dragonfly", target_os = "solaris"))
+))]
+#[path = "integration/jit_gc_stress.rs"]
+mod jit_gc_stress;
 #[path = "integration/monitors.rs"]
 mod monitors;
 #[cfg(not(target_family = "wasm"))]

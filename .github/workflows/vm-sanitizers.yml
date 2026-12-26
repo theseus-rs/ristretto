@@ -1,0 +1,191 @@
+name: VM sanitizers
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'ristretto_vm/src/**'
+      - 'ristretto_jit/src/**'
+      - 'ristretto_vm/tests/integration/fast_jit.rs'
+      - 'ristretto_vm/tests/integration/tier2_jit.rs'
+      - 'ristretto_vm/tests/integration/jit_gc_stress.rs'
+      - 'ristretto_vm/tests/integration/cds_archive.rs'
+      - 'ristretto_vm/tests/integration/jdwp_jvmti.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/vm-sanitizers.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'ristretto_vm/src/fast_jit/**'
+      - 'ristretto_vm/src/reg_vm/**'
+      - 'ristretto_vm/src/cds.rs'
+      - 'ristretto_vm/src/jdwp/**'
+      - 'ristretto_vm/src/jvmti/**'
+      - 'ristretto_jit/src/**'
+      - '.github/workflows/vm-sanitizers.yml'
+  schedule:
+    # Weekly sanitizer sweep (Monday 05:00 UTC)
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  asan-vm-integration:
+    name: ASan (VM JIT, multi-LTS stress/CDS, JDWP/JVMTI)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      RUSTFLAGS: "-Z sanitizer=address"
+      # LeakSanitizer cannot scan pointers stored inside mmap-allocated Immix arenas or JIT IC
+      # cycles; heap/stack/global OOB and use-after-free checks remain active.
+      ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: vm-asan
+          shared-key: vm-asan
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: vm-san-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            vm-san-jdks-linux-x64-
+
+      - name: Run ASan on VM integration suites (fast_jit, tier2_jit, jit_gc_stress 8-25, cds_archive 11-25, jdwp_jvmti)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test integration -- \
+            fast_jit:: tier2_jit:: jit_gc_stress:: cds_archive:: jdwp_jvmti::
+
+  asan-conformance:
+    name: ASan (jvms/jit_runtime conformance Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      RUSTFLAGS: "-Z sanitizer=address"
+      ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: vm-asan-conf
+          shared-key: vm-asan
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: vm-san-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            vm-san-jdks-linux-x64-
+
+      - name: Run ASan on jvms/jit_runtime conformance suite (Java ${{ matrix.java }})
+        env:
+          CONFORMANCE_SUITE: "jvms/jit_runtime"
+          CONFORMANCE_JAVA: ${{ matrix.java }}
+          CONFORMANCE_THREADS: "4"
+          CONFORMANCE_TIMEOUT_SCALE: "4"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture
+
+  tsan-concurrency:
+    name: TSan (JMM & java.util.concurrent Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      RUSTFLAGS: "-Z sanitizer=thread"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust nightly with rust-src
+        run: rustup toolchain install nightly --component rust-src --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: vm-tsan
+          shared-key: vm-tsan
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: vm-san-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            vm-san-jdks-linux-x64-
+
+      - name: Configure ThreadSanitizer suppressions
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/tsan.supp"
+          # Tokio's epoll reactor synchronizes ScheduledIo publication across threads via
+          # epoll_ctl -> epoll_wait, which ThreadSanitizer does not model as happens-before.
+          race:tokio::runtime::io::registration_set::RegistrationSet
+          race:tokio::runtime::io::scheduled_io::ScheduledIo
+          EOF
+          echo "TSAN_OPTIONS=halt_on_error=1:suppressions=$RUNNER_TEMP/tsan.supp" >> "$GITHUB_ENV"
+
+      - name: Run TSan on jls/jmm and api/concurrent conformance suites (Java ${{ matrix.java }})
+        env:
+          CONFORMANCE_ENGINE: "int"
+          CONFORMANCE_JAVA: ${{ matrix.java }}
+          CONFORMANCE_THREADS: "4"
+          CONFORMANCE_TIMEOUT_SCALE: "4"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CONFORMANCE_SUITE="jls/jmm" \
+            setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture
+          CONFORMANCE_SUITE="api/concurrent" \
+            setarch x86_64 -R cargo +nightly test -Z build-std \
+            --target x86_64-unknown-linux-gnu \
+            --profile release-tests \
+            -p ristretto_vm --test conformance -- --exact conformance_tests --nocapture

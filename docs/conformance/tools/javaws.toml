@@ -1,0 +1,48 @@
+version = 2
+suite = "tools/javaws"
+id_prefix = "TOOL.JAVAWS."
+
+[spec]
+javaws = "https://jcp.org/en/jsr/detail?id=56"
+
+[[case]]
+id = "TOOL.JAVAWS.VERSION_OUTPUT"
+spec = ["javaws"]
+java = "$all"
+tool = "javaws"
+oracle = "spec"
+tool_args = ["-version"]
+expect_exit_code = 0
+stdout_contains = ["javaws ", "(Ristretto JVM)"]
+expect = "Reports the Ristretto javaws version banner and exits with status 0."
+
+[[case]]
+id = "TOOL.JAVAWS.HELP_USAGE"
+spec = ["javaws"]
+java = "$all"
+tool = "javaws"
+oracle = "spec"
+tool_args = ["-help"]
+expect_exit_code = 0
+stdout_contains = ["Usage: javaws", "-offline", "-Xclearcache", "-Xtrustall"]
+expect = "Prints CLI usage documentation for javaws and exits with status 0."
+
+[[case]]
+id = "TOOL.JAVAWS.MISSING_JNLP_ERROR"
+spec = ["javaws"]
+java = "$all"
+tool = "javaws"
+oracle = "spec"
+tool_args = ["-offline", "{work_dir}/missing.jnlp"]
+expect_exit_code = 1
+expect = "Exits with a non-zero status when given a nonexistent JNLP descriptor."
+
+[[case]]
+id = "TOOL.JAVAWS.MALFORMED_JNLP_ERROR"
+spec = ["javaws"]
+java = "$all"
+tool = "javaws"
+oracle = "spec"
+tool_args = ["-offline", "{source_dir}/broken.jnlp"]
+expect_exit_code = 1
+expect = "Exits with a non-zero status when given a malformed JNLP XML descriptor."

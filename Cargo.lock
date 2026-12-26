@@ -5017,6 +5017,7 @@ dependencies = [
 name = "ristretto_gc"
 version = "0.37.0"
 dependencies = [
+ "criterion",
  "libc",
  "loom",
  "parking_lot 0.13.0",
@@ -5032,6 +5033,7 @@ version = "0.37.0"
 dependencies = [
  "ahash",
  "arboard",
+ "criterion",
  "open",
  "parking_lot 0.13.0",
  "pollster",
@@ -5121,6 +5123,7 @@ dependencies = [
 name = "ristretto_jar"
 version = "0.37.0"
 dependencies = [
+ "criterion",
  "indexmap",
  "indoc",
  "jiff",
@@ -5288,6 +5291,7 @@ dependencies = [
 name = "ristretto_jfr"
 version = "0.37.0"
 dependencies = [
+ "criterion",
  "indexmap",
  "jiff",
  "quick-xml 0.43.0",
@@ -5302,6 +5306,7 @@ name = "ristretto_jimage"
 version = "0.37.0"
 dependencies = [
  "byteorder",
+ "criterion",
  "flate2",
  "memchr",
  "memmap2",
@@ -5319,6 +5324,7 @@ dependencies = [
  "ahash",
  "cranelift",
  "cranelift-codegen",
+ "criterion",
  "indexmap",
  "libm",
  "ristretto_classfile",
@@ -5414,6 +5420,7 @@ version = "0.37.0"
 dependencies = [
  "ahash",
  "clap",
+ "criterion",
  "dirs 7.0.0",
  "lsp-types",
  "ristretto_classfile",
@@ -5471,6 +5478,7 @@ dependencies = [
 name = "ristretto_pom"
 version = "0.37.0"
 dependencies = [
+ "criterion",
  "quick-xml 0.43.0",
  "serde",
  "tempfile",
@@ -5482,6 +5490,7 @@ name = "ristretto_resolver"
 version = "0.37.0"
 dependencies = [
  "bytes",
+ "criterion",
  "fancy-regex",
  "futures-util",
  "glob",

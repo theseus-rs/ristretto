@@ -102,6 +102,10 @@ fn load_jdk_runtime_sources(jdk_home: &Path, virtual_root: &Path) -> Vec<SourceU
     sources
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "benchmark driver registers HelloWorld, single/multi-file LSP, and JDK 25 corpus groups"
+)]
 fn bench_compiler(criterion: &mut Criterion) {
     let Some(jdk_home) =
         ristretto_test_util::jdk::find_openjdk_25_home(&["javac"], &["lib/modules"])
@@ -150,7 +154,7 @@ fn bench_compiler(criterion: &mut Criterion) {
     let mut lsp_group = criterion.benchmark_group("ristretto_compiler/workspace_lsp");
     let edit_a = "public class Main { void f() { String s = \"a\"; s. } }";
     let edit_b = "public class Main { void f() { String s = \"ab\"; s. } }";
-    let mut ws = Workspace::with_classpath(opts.clone(), shared_cp);
+    let mut ws = Workspace::with_classpath(opts.clone(), Arc::clone(&shared_cp));
     ws.set_file("Main.java", edit_a);
     let mut toggle = false;
     lsp_group.bench_function("edit_and_complete", |b| {
@@ -160,6 +164,41 @@ fn bench_compiler(criterion: &mut Criterion) {
             ws.set_file("Main.java", src);
             let snap = ws.analysis();
             let fid = snap.file_id(Path::new("Main.java")).expect("file_id");
+            let dot = TextSize::try_from(src.find("s.").expect("dot") + 2).expect("offset");
+            let items = snap.completions_at(fid, dot);
+            assert_ne!(items, [] as [ristretto_compiler::CompletionItem; 0]);
+        });
+    });
+
+    // 2b. Realistic 100-file multi-package incremental workspace edit + diagnostics + completion
+    let mut large_ws = Workspace::with_classpath(opts.clone(), Arc::clone(&shared_cp));
+    for i in 0..100usize {
+        let pkg = i / 10;
+        let dep = if i > 0 {
+            format!("import p{}.Node{};\n", (i - 1) / 10, i - 1)
+        } else {
+            String::new()
+        };
+        let src = format!(
+            "package p{pkg};\n{dep}public class Node{i} {{\n\
+             \x20   public String describe(int x) {{ return String.valueOf(x + {i}); }}\n\
+             }}\n"
+        );
+        large_ws.set_file(format!("p{pkg}/Node{i}.java"), src);
+    }
+    let mut large_toggle = false;
+    lsp_group.bench_function("workspace_100_files_edit_and_complete", |b| {
+        b.iter(|| {
+            large_toggle = !large_toggle;
+            let suffix = if large_toggle { "a" } else { "ab" };
+            let src = format!(
+                "package p9;\nimport p9.Node98;\npublic class Node99 {{\n\
+                 \x20   public void run() {{ String s = \"{suffix}\"; s. }}\n\
+                 }}\n"
+            );
+            large_ws.set_file("p9/Node99.java", &src);
+            let snap = large_ws.analysis();
+            let fid = snap.file_id(Path::new("p9/Node99.java")).expect("file_id");
             let dot = TextSize::try_from(src.find("s.").expect("dot") + 2).expect("offset");
             let items = snap.completions_at(fid, dot);
             assert_ne!(items, [] as [ristretto_compiler::CompletionItem; 0]);
