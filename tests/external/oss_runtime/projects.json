@@ -1,0 +1,86 @@
+{
+  "schema_version": 2,
+  "projects": [
+    {
+      "name": "slf4j-api",
+      "repo": "https://github.com/qos-ch/slf4j.git",
+      "ref": "v_2.0.17",
+      "build": "maven",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "args": ["-pl", "slf4j-api", "test"],
+      "category": "logging"
+    },
+    {
+      "name": "gson",
+      "repo": "https://github.com/google/gson.git",
+      "ref": "gson-parent-2.12.1",
+      "build": "maven",
+      "java_versions": ["17", "21", "25"],
+      "args": ["-pl", "gson", "-Pdisable-error-prone", "test"],
+      "category": "serialization"
+    },
+    {
+      "name": "commons-lang",
+      "repo": "https://github.com/apache/commons-lang.git",
+      "ref": "rel/commons-lang-3.17.0",
+      "build": "maven",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "args": ["test"],
+      "category": "stdlib"
+    },
+    {
+      "name": "jackson-core",
+      "repo": "https://github.com/FasterXML/jackson-core.git",
+      "ref": "jackson-core-2.18.2",
+      "build": "maven",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "args": ["test"],
+      "category": "parsing"
+    },
+    {
+      "name": "jackson-databind",
+      "repo": "https://github.com/FasterXML/jackson-databind.git",
+      "ref": "jackson-databind-2.18.2",
+      "build": "maven",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "args": ["test"],
+      "category": "reflection-serialization"
+    },
+    {
+      "name": "byte-buddy-dep",
+      "repo": "https://github.com/raphw/byte-buddy.git",
+      "ref": "byte-buddy-1.15.11",
+      "build": "maven",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "args": ["-pl", "byte-buddy-dep", "-Dtest=ByteBuddyTest,MethodDelegationTest", "test"],
+      "category": "bytecode-generation"
+    },
+    {
+      "name": "guava-base",
+      "repo": "https://github.com/google/guava.git",
+      "ref": "v33.4.0",
+      "build": "maven",
+      "java_versions": ["11", "17", "21", "25"],
+      "args": ["-pl", "guava-tests", "-Dtest=JoinerTest,SplitterTest,CacheBuilderTest", "test"],
+      "category": "collections"
+    },
+    {
+      "name": "netty-buffer",
+      "repo": "https://github.com/netty/netty.git",
+      "ref": "netty-4.1.116.Final",
+      "build": "maven",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "args": ["-pl", "buffer", "-Dtest=ByteBufUtilTest,PooledByteBufAllocatorTest", "test"],
+      "category": "nio-direct-buffers"
+    },
+    {
+      "name": "clojure-core",
+      "repo": "https://github.com/clojure/clojure.git",
+      "ref": "clojure-1.12.0",
+      "build": "maven",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "args": ["-Dtest=clojure.test_clojure.data_structures", "test"],
+      "category": "jvm-languages"
+    }
+  ]
+}

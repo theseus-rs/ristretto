@@ -233,6 +233,16 @@ struct IsolatedRequest {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn conformance_gc_stress_enabled() -> bool {
+    std::env::var("CONFORMANCE_GC_STRESS").is_ok_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn build_conformance_gc(jvm_args: &[String]) -> Arc<GarbageCollector> {
     let mut max_heap_bytes = usize::MAX;
     let mut initial_heap_bytes = 0usize;
@@ -247,12 +257,18 @@ fn build_conformance_gc(jvm_args: &[String]) -> Arc<GarbageCollector> {
             initial_heap_bytes = bytes;
         }
     }
-    let gc_config = ristretto_gc::ConfigurationBuilder::new()
+    let mut builder = ristretto_gc::ConfigurationBuilder::new()
         .threads(1)
         .max_heap_bytes(max_heap_bytes)
-        .initial_heap_bytes(initial_heap_bytes)
-        .build();
-    GarbageCollector::with_config(gc_config)
+        .initial_heap_bytes(initial_heap_bytes);
+    if conformance_gc_stress_enabled() {
+        builder = builder
+            .verify_heap(true)
+            .allocation_threshold(64 * 1024)
+            .promotion_age(1)
+            .full_collection_interval(1);
+    }
+    GarbageCollector::with_config(builder.build())
 }
 
 #[cfg(not(target_family = "wasm"))]

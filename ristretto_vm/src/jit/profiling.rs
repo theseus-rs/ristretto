@@ -64,6 +64,9 @@ pub(super) fn poll_reopt_activity(
 }
 
 pub(super) fn tier2_call_threshold(class_name: &str, batch_enabled: bool, tier: u8) -> u32 {
+    if super::policy::jit_stress_xcomp_enabled() {
+        return 1;
+    }
     if is_jdk_class_name(class_name) {
         if cfg!(target_family = "wasm") {
             65_536

@@ -1,0 +1,99 @@
+{
+  "schema_version": 2,
+  "openjdk_repos": {
+    "8": "https://github.com/openjdk/jdk8u.git",
+    "11": "https://github.com/openjdk/jdk11u.git",
+    "17": "https://github.com/openjdk/jdk17u.git",
+    "21": "https://github.com/openjdk/jdk21u.git",
+    "25": "https://github.com/openjdk/jdk25u.git"
+  },
+  "subsets": {
+    "javac-core": {
+      "description": "High-signal langtools/javac inference, generics, lambdas, varargs, and modern language regression tests",
+      "mode": "javac",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "paths_by_java": {
+        "8": [
+          "langtools/test/tools/javac/generics/inference",
+          "langtools/test/tools/javac/lambda",
+          "langtools/test/tools/javac/varargs"
+        ],
+        "11": [
+          "test/langtools/tools/javac/generics/inference",
+          "test/langtools/tools/javac/lambda",
+          "test/langtools/tools/javac/varargs"
+        ],
+        "17": [
+          "test/langtools/tools/javac/generics/inference",
+          "test/langtools/tools/javac/patterns",
+          "test/langtools/tools/javac/records",
+          "test/langtools/tools/javac/sealed",
+          "test/langtools/tools/javac/lambda",
+          "test/langtools/tools/javac/varargs"
+        ]
+      }
+    },
+    "hotspot-runtime": {
+      "description": "HotSpot runtime verifier, classloading, link/init, Nestmates (11+), and HiddenClasses (17+) tests",
+      "mode": "java",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "paths_by_java": {
+        "8": [
+          "hotspot/test/runtime/verifier",
+          "hotspot/test/runtime/ClassInitErrors"
+        ],
+        "11": [
+          "test/hotspot/jtreg/runtime/verifier",
+          "test/hotspot/jtreg/runtime/ClassInitErrors",
+          "test/hotspot/jtreg/runtime/Nestmates"
+        ],
+        "17": [
+          "test/hotspot/jtreg/runtime/verifier",
+          "test/hotspot/jtreg/runtime/ClassInitErrors",
+          "test/hotspot/jtreg/runtime/Nestmates",
+          "test/hotspot/jtreg/runtime/HiddenClasses"
+        ]
+      }
+    },
+    "hotspot-compiler": {
+      "description": "HotSpot JIT loop optimization, escape analysis, range check, and OSR regression tests",
+      "mode": "java",
+      "java_versions": ["8", "11", "17", "21", "25"],
+      "paths_by_java": {
+        "8": [
+          "hotspot/test/compiler/loopopts",
+          "hotspot/test/compiler/escapeAnalysis",
+          "hotspot/test/compiler/rangechecks",
+          "hotspot/test/compiler/osr"
+        ],
+        "11": [
+          "test/hotspot/jtreg/compiler/loopopts",
+          "test/hotspot/jtreg/compiler/escapeAnalysis",
+          "test/hotspot/jtreg/compiler/rangechecks",
+          "test/hotspot/jtreg/compiler/osr"
+        ]
+      }
+    },
+    "virtual-threads": {
+      "description": "Java 21/25 virtual threads, JEP 491 synchronized unpinning, ScopedValue, and structured concurrency",
+      "mode": "java",
+      "java_versions": ["21", "25"],
+      "paths_by_java": {
+        "21": [
+          "test/jdk/java/lang/Thread/virtual",
+          "test/jdk/java/lang/ScopedValue"
+        ]
+      }
+    },
+    "ffm-foreign": {
+      "description": "Foreign Function & Memory API linker, upcall, downcall, and MemorySegment tests",
+      "mode": "java",
+      "java_versions": ["21", "25"],
+      "paths_by_java": {
+        "21": [
+          "test/jdk/java/foreign"
+        ]
+      }
+    }
+  }
+}

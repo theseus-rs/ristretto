@@ -9,6 +9,22 @@ pub(super) fn fast_jit_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("RISTRETTO_FAST_JIT_TRACE").is_ok())
 }
 
+#[inline]
+pub(super) fn jit_stress_xcomp_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let is_truthy = |key: &str| {
+            std::env::var(key).is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+        };
+        is_truthy("RISTRETTO_JIT_STRESS_XCOMP") || is_truthy("CONFORMANCE_JIT_STRESS")
+    })
+}
+
 pub(super) fn log_fast_jit_symbol(
     tag: &str,
     class: &Class,

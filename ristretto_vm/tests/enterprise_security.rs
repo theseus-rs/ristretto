@@ -4,7 +4,8 @@
 #![cfg(not(target_family = "wasm"))]
 
 use ristretto_classloader::{
-    ClassPath, JAVA_11_VERSION, JAVA_17_VERSION, JAVA_21_VERSION, JAVA_25_VERSION, runtime,
+    ClassPath, JAVA_8_VERSION, JAVA_11_VERSION, JAVA_17_VERSION, JAVA_21_VERSION, JAVA_25_VERSION,
+    runtime,
 };
 use ristretto_vm::{
     ConfigurationBuilder, Error::InternalError, ModuleExport, ModuleOpens, Result, VM,
@@ -638,16 +639,15 @@ public class NssSecmodEndToEndTest {
 }
 "#;
 
-#[tokio::test]
-async fn test_nss_secmod_end_to_end_java25() -> Result<()> {
+async fn run_nss_secmod_end_to_end(java_version: &str, tag: &str) -> Result<()> {
     let mocks = compiled_mocks()?;
     let work_dir = TempDir::new()?;
-    let nss_copy = isolated_lib_copy(&mocks.nss_lib, work_dir.path(), "mock_nss_j25")?;
+    let nss_copy = isolated_lib_copy(&mocks.nss_lib, work_dir.path(), &format!("mock_nss_{tag}"))?;
     let nss_str = nss_copy.to_string_lossy().into_owned();
     let lib_dir_str = work_dir.path().to_string_lossy().into_owned();
 
     compile_java_program(
-        JAVA_25_VERSION,
+        java_version,
         work_dir.path(),
         "NssSecmodEndToEndTest",
         NSS_SECMOD_JAVA_TEST,
@@ -656,7 +656,7 @@ async fn test_nss_secmod_end_to_end_java25() -> Result<()> {
     .await?;
 
     let (stdout, _stderr) = run_java_program(
-        JAVA_25_VERSION,
+        java_version,
         work_dir.path(),
         "NssSecmodEndToEndTest",
         &[nss_str.as_str(), lib_dir_str.as_str()],
@@ -667,11 +667,31 @@ async fn test_nss_secmod_end_to_end_java25() -> Result<()> {
     .await?;
     if stdout.trim() != "NSS_SECMOD_OK" {
         return Err(InternalError(format!(
-            "expected NSS_SECMOD_OK, got: {}",
+            "expected NSS_SECMOD_OK for Java {java_version}, got: {}",
             stdout.trim()
         )));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn test_nss_secmod_end_to_end_java11() -> Result<()> {
+    run_nss_secmod_end_to_end(JAVA_11_VERSION, "j11").await
+}
+
+#[tokio::test]
+async fn test_nss_secmod_end_to_end_java17() -> Result<()> {
+    run_nss_secmod_end_to_end(JAVA_17_VERSION, "j17").await
+}
+
+#[tokio::test]
+async fn test_nss_secmod_end_to_end_java21() -> Result<()> {
+    run_nss_secmod_end_to_end(JAVA_21_VERSION, "j21").await
+}
+
+#[tokio::test]
+async fn test_nss_secmod_end_to_end_java25() -> Result<()> {
+    run_nss_secmod_end_to_end(JAVA_25_VERSION, "j25").await
 }
 
 const LIVE_OS_PROVIDERS_JAVA_TEST: &str = r#"
@@ -703,33 +723,48 @@ public class LiveOsSecurityTest {
 
     private static void runAll() throws Exception {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String specVer = System.getProperty("java.specification.version", "8");
+        int major = specVer.startsWith("1.")
+            ? Integer.parseInt(specVer.substring(2).split("\\.")[0])
+            : Integer.parseInt(specVer.split("\\.")[0]);
 
-        // 1. JAAS OS Authentication
+        // 1. JAAS OS Authentication (loaded reflectively because JDK 8 only ships the current OS module)
         if (os.contains("win")) {
-            com.sun.security.auth.module.NTSystem nt = new com.sun.security.auth.module.NTSystem();
-            check(nt.getName() != null && !nt.getName().isEmpty(), "NTSystem name empty");
-            check(nt.getUserSID() != null && nt.getUserSID().startsWith("S-1-"), "NTSystem user SID invalid");
-            check(nt.getImpersonationToken() != 0L, "NTSystem impersonation token was 0");
+            Class<?> ntClass = Class.forName("com.sun.security.auth.module.NTSystem");
+            Object nt = ntClass.getDeclaredConstructor().newInstance();
+            String name = (String) ntClass.getMethod("getName").invoke(nt);
+            String sid = (String) ntClass.getMethod("getUserSID").invoke(nt);
+            long token = (Long) ntClass.getMethod("getImpersonationToken").invoke(nt);
+            check(name != null && !name.isEmpty(), "NTSystem name empty");
+            check(sid != null && sid.startsWith("S-1-"), "NTSystem user SID invalid");
+            check(token != 0L, "NTSystem impersonation token was 0");
         } else {
-            com.sun.security.auth.module.UnixSystem unix = new com.sun.security.auth.module.UnixSystem();
-            check(unix.getUsername() != null && !unix.getUsername().isEmpty(), "UnixSystem username empty");
-            check(unix.getUid() >= 0L && unix.getGid() >= 0L, "UnixSystem uid/gid negative");
-            check(unix.getGroups() != null && unix.getGroups().length > 0, "UnixSystem groups empty");
+            Class<?> unixClass = Class.forName("com.sun.security.auth.module.UnixSystem");
+            Object unix = unixClass.getDeclaredConstructor().newInstance();
+            String username = (String) unixClass.getMethod("getUsername").invoke(unix);
+            long uid = (Long) unixClass.getMethod("getUid").invoke(unix);
+            long gid = (Long) unixClass.getMethod("getGid").invoke(unix);
+            long[] groups = (long[]) unixClass.getMethod("getGroups").invoke(unix);
+            check(username != null && !username.isEmpty(), "UnixSystem username empty");
+            check(uid >= 0L && gid >= 0L, "UnixSystem uid/gid negative");
+            check(groups != null && groups.length > 0, "UnixSystem groups empty");
 
             Subject subject = new Subject();
-            com.sun.security.auth.module.UnixLoginModule mod = new com.sun.security.auth.module.UnixLoginModule();
+            Class<?> modClass = Class.forName("com.sun.security.auth.module.UnixLoginModule");
+            javax.security.auth.spi.LoginModule mod =
+                (javax.security.auth.spi.LoginModule) modClass.getDeclaredConstructor().newInstance();
             mod.initialize(subject, null, Collections.emptyMap(), Collections.emptyMap());
             check(mod.login(), "UnixLoginModule.login failed");
             check(mod.commit(), "UnixLoginModule.commit failed");
             check(!subject.getPrincipals().isEmpty(), "UnixLoginModule committed no principals");
         }
 
-        // 2. OS Keystore (read-only)
+        // 2. OS Keystore (read-only; SunMSCAPI intrinsics target modular JDK 11+)
         if (os.contains("mac")) {
             KeyStore ks = KeyStore.getInstance("KeychainStore");
             ks.load(null, null);
             check(ks.size() >= 0, "KeychainStore size negative");
-        } else if (os.contains("win")) {
+        } else if (os.contains("win") && major >= 11) {
             KeyStore rootKs = KeyStore.getInstance("Windows-ROOT");
             rootKs.load(null, null);
             check(rootKs.size() > 0, "Windows-ROOT should contain system roots");
@@ -767,11 +802,10 @@ public class LiveOsSecurityTest {
 }
 "#;
 
-#[tokio::test]
-async fn test_live_os_security_providers_java25() -> Result<()> {
+async fn run_live_os_security_providers(java_version: &str) -> Result<()> {
     let work_dir = TempDir::new()?;
     compile_java_program(
-        JAVA_25_VERSION,
+        java_version,
         work_dir.path(),
         "LiveOsSecurityTest",
         LIVE_OS_PROVIDERS_JAVA_TEST,
@@ -780,7 +814,7 @@ async fn test_live_os_security_providers_java25() -> Result<()> {
     .await?;
 
     let (stdout, _stderr) = run_java_program(
-        JAVA_25_VERSION,
+        java_version,
         work_dir.path(),
         "LiveOsSecurityTest",
         &[],
@@ -791,11 +825,36 @@ async fn test_live_os_security_providers_java25() -> Result<()> {
     .await?;
     if stdout.trim() != "LIVE_OS_SECURITY_OK" {
         return Err(InternalError(format!(
-            "expected LIVE_OS_SECURITY_OK, got: {}",
+            "expected LIVE_OS_SECURITY_OK for Java {java_version}, got: {}",
             stdout.trim()
         )));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn test_live_os_security_providers_java8() -> Result<()> {
+    run_live_os_security_providers(JAVA_8_VERSION).await
+}
+
+#[tokio::test]
+async fn test_live_os_security_providers_java11() -> Result<()> {
+    run_live_os_security_providers(JAVA_11_VERSION).await
+}
+
+#[tokio::test]
+async fn test_live_os_security_providers_java17() -> Result<()> {
+    run_live_os_security_providers(JAVA_17_VERSION).await
+}
+
+#[tokio::test]
+async fn test_live_os_security_providers_java21() -> Result<()> {
+    run_live_os_security_providers(JAVA_21_VERSION).await
+}
+
+#[tokio::test]
+async fn test_live_os_security_providers_java25() -> Result<()> {
+    run_live_os_security_providers(JAVA_25_VERSION).await
 }
 
 #[cfg(target_os = "macos")]
@@ -968,6 +1027,72 @@ async fn test_pkcs11_native_key_round_trips() -> Result<()> {
     .await
 }
 
+#[cfg(target_os = "windows")]
+async fn run_windows_mscapi_keystores(java_version: &str) -> Result<()> {
+    let work = TempDir::new()?;
+    let class = "WindowsMscapiCheck";
+    let source = r#"
+import java.security.KeyStore;
+import java.security.Provider;
+import java.security.Security;
+
+public class WindowsMscapiCheck {
+    public static void main(String[] args) throws Exception {
+        Provider provider = Security.getProvider("SunMSCAPI");
+        if (provider == null) {
+            throw new AssertionError("SunMSCAPI provider missing");
+        }
+        KeyStore my = KeyStore.getInstance("Windows-MY");
+        my.load(null, null);
+        if (my.size() < 0) {
+            throw new AssertionError("invalid Windows-MY size");
+        }
+        KeyStore root = KeyStore.getInstance("Windows-ROOT");
+        root.load(null, null);
+        if (root.size() <= 0) {
+            throw new AssertionError("expected root CAs in Windows-ROOT");
+        }
+        System.out.println("windows mscapi passed");
+    }
+}
+"#;
+    compile_java_program(java_version, work.path(), class, source, &[]).await?;
+    compare_provider_with_openjdk_version(
+        java_version,
+        work.path(),
+        class,
+        &[],
+        &[],
+        &[],
+        "windows mscapi passed",
+    )
+    .await
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn test_windows_mscapi_keystores_java11() -> Result<()> {
+    run_windows_mscapi_keystores(JAVA_11_VERSION).await
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn test_windows_mscapi_keystores_java17() -> Result<()> {
+    run_windows_mscapi_keystores(JAVA_17_VERSION).await
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn test_windows_mscapi_keystores_java21() -> Result<()> {
+    run_windows_mscapi_keystores(JAVA_21_VERSION).await
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn test_windows_mscapi_keystores_java25() -> Result<()> {
+    run_windows_mscapi_keystores(JAVA_25_VERSION).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an initialized SoftHSM token from tests/fixtures/security/with-softhsm.sh"]
 async fn test_external_pkcs11_token() -> Result<()> {
@@ -1021,7 +1146,28 @@ async fn compare_provider_with_openjdk(
     opens: &[(&str, &str, &str)],
     expected: &str,
 ) -> Result<()> {
-    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    compare_provider_with_openjdk_version(
+        JAVA_25_VERSION,
+        work_dir,
+        class,
+        properties,
+        exports,
+        opens,
+        expected,
+    )
+    .await
+}
+
+async fn compare_provider_with_openjdk_version(
+    java_version: &str,
+    work_dir: &Path,
+    class: &str,
+    properties: &[(&str, String)],
+    exports: &[(&str, &str, &str)],
+    opens: &[(&str, &str, &str)],
+    expected: &str,
+) -> Result<()> {
+    let (jdk, _, _) = runtime::version_class_loader(java_version).await?;
     let mut java = Command::new(
         jdk.join("bin")
             .join(format!("java{}", std::env::consts::EXE_SUFFIX)),
@@ -1040,13 +1186,13 @@ async fn compare_provider_with_openjdk(
     let reference = java.arg("-cp").arg(work_dir).arg(class).output()?;
     if !reference.status.success() {
         return Err(InternalError(format!(
-            "OpenJDK {class} failed: {}",
+            "OpenJDK {java_version} {class} failed: {}",
             String::from_utf8_lossy(&reference.stderr)
         )));
     }
     let reference = String::from_utf8_lossy(&reference.stdout);
     let (actual, _) = run_java_program(
-        JAVA_25_VERSION,
+        java_version,
         work_dir,
         class,
         &[],
@@ -1057,7 +1203,7 @@ async fn compare_provider_with_openjdk(
     .await?;
     if reference.trim() != expected || actual.trim() != reference.trim() {
         return Err(InternalError(format!(
-            "{class} output differed: expected {expected:?}, OpenJDK {reference:?}, Ristretto {actual:?}"
+            "{class} (Java {java_version}) output differed: expected {expected:?}, OpenJDK {reference:?}, Ristretto {actual:?}"
         )));
     }
     Ok(())

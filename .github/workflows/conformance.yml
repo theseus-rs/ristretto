@@ -76,13 +76,13 @@ jobs:
           set -euo pipefail
           mkdir -p target/conformance-bin
           cargo build --profile release-tests \
-            -p ristretto_jar -p ristretto_jarsigner -p ristretto_java -p ristretto_javac \
-            -p ristretto_javadoc -p ristretto_javap -p ristretto_jdb -p ristretto_jdeprscan \
+            -p ristretto_appletviewer -p ristretto_jar -p ristretto_jarsigner -p ristretto_java -p ristretto_javac \
+            -p ristretto_javadoc -p ristretto_javap -p ristretto_javaws -p ristretto_jdb -p ristretto_jdeprscan \
             -p ristretto_jdeps -p ristretto_jfr -p ristretto_jimage -p ristretto_jlink \
             -p ristretto_jmod -p ristretto_jnativescan -p ristretto_jshell -p ristretto_keytool \
             -p ristretto_serialver --bins \
             --message-format=json > target/tools-build.json
-          for tool in jar jarsigner java javac javadoc javap jdb jdeprscan jdeps jfr jimage jlink jmod jnativescan jshell keytool serialver; do
+          for tool in appletviewer jar jarsigner java javac javadoc javap javaws jdb jdeprscan jdeps jfr jimage jlink jmod jnativescan jshell keytool serialver; do
             TOOL_BIN=$(jq -r --arg t "$tool" 'select(.reason == "compiler-artifact" and .target.name == $t and .executable != null) | .executable' target/tools-build.json | tail -n 1)
             test -n "$TOOL_BIN"
             cp "$TOOL_BIN" "target/conformance-bin/$tool"
@@ -232,13 +232,13 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then ext=".exe"; fi
           cp "$binary" "target/native-bin/conformance${ext}"
           cargo build --profile release-tests \
-            -p ristretto_jar -p ristretto_jarsigner -p ristretto_java -p ristretto_javac \
-            -p ristretto_javadoc -p ristretto_javap -p ristretto_jdb -p ristretto_jdeprscan \
+            -p ristretto_appletviewer -p ristretto_jar -p ristretto_jarsigner -p ristretto_java -p ristretto_javac \
+            -p ristretto_javadoc -p ristretto_javap -p ristretto_javaws -p ristretto_jdb -p ristretto_jdeprscan \
             -p ristretto_jdeps -p ristretto_jfr -p ristretto_jimage -p ristretto_jlink \
             -p ristretto_jmod -p ristretto_jnativescan -p ristretto_jshell -p ristretto_keytool \
             -p ristretto_serialver --bins \
             --message-format=json > tools-build.json
-          for tool in jar jarsigner java javac javadoc javap jdb jdeprscan jdeps jfr jimage jlink jmod jnativescan jshell keytool serialver; do
+          for tool in appletviewer jar jarsigner java javac javadoc javap javaws jdb jdeprscan jdeps jfr jimage jlink jmod jnativescan jshell keytool serialver; do
             tool_bin=$(jq -r --arg t "$tool" 'select(.reason == "compiler-artifact" and .target.name == $t and .executable != null) | .executable' tools-build.json | tail -n 1)
             test -n "$tool_bin"
             cp "$tool_bin" "target/native-bin/${tool}${ext}"
@@ -407,6 +407,57 @@ jobs:
         run: |
           cargo test --profile release-tests -p ristretto_vm --test integration \
             wasm_jit::wasmtime_conformance_jit_and_protected_suite -- --exact --nocapture
+
+  conformance-stress:
+    name: Adversarial JIT (-Xcomp) & GC stress (Java ${{ matrix.java }})
+    if: ${{ github.event_name != 'pull_request' }}
+    needs: [ build ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+
+      - name: Install Linux runtime dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - name: Download conformance test binary
+        uses: actions/download-artifact@v4
+        with:
+          name: conformance-bin
+          path: target/conformance-bin
+
+      - name: Cache pinned JDK runtimes
+        uses: actions/cache@v4
+        with:
+          path: ~/.ristretto/linux-x64
+          key: conformance-jdks-linux-x64-${{ hashFiles('ristretto_classloader/src/runtime/bootstrap.rs') }}
+          restore-keys: |
+            conformance-jdks-linux-x64-
+
+      - name: Run adversarial JIT + GC stress suites (Java ${{ matrix.java }})
+        shell: bash
+        env:
+          CONFORMANCE_ENGINE: "jit"
+          CONFORMANCE_GC_STRESS: "1"
+          CONFORMANCE_JIT_STRESS: "1"
+          CONFORMANCE_JAVA: ${{ matrix.java }}
+          CONFORMANCE_THREADS: "4"
+          CONFORMANCE_TIMEOUT_SCALE: "4"
+          CONFORMANCE_TOOLS_DIR: target/conformance-bin
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_BACKTRACE: 1
+        run: |
+          set -euo pipefail
+          chmod +x target/conformance-bin/*
+          for suite in jvms/jit_runtime jls/jmm jni/ api/foreign/ffm; do
+            CONFORMANCE_SUITE="$suite" \
+              ./target/conformance-bin/conformance --exact conformance_tests --nocapture
+          done
   scorecard:
     name: Publish conformance scorecard, caches, and coverage
     if: always()
@@ -602,7 +653,7 @@ jobs:
   conformance-gate:
     name: Conformance
     if: always()
-    needs: [ build, conformance-pr, conformance-multi-os, conformance-self-hosting, conformance-wasm-jit, scorecard ]
+    needs: [ build, conformance-pr, conformance-multi-os, conformance-self-hosting, conformance-wasm-jit, conformance-stress, scorecard ]
     runs-on: ubuntu-latest
     steps:
       - name: Verify conformance jobs succeeded
@@ -614,6 +665,7 @@ jobs:
           RES_MULTI: ${{ needs.conformance-multi-os.result }}
           RES_SELF_HOST: ${{ needs.conformance-self-hosting.result }}
           RES_WASM_JIT: ${{ needs.conformance-wasm-jit.result }}
+          RES_STRESS: ${{ needs.conformance-stress.result }}
           RES_SCORECARD: ${{ needs.scorecard.result }}
         run: |
           set -euo pipefail
@@ -635,6 +687,10 @@ jobs:
           fi
           if [[ "$EVENT_NAME" != "pull_request" && "$RES_SELF_HOST" != "success" ]]; then
             echo "Self-hosting ristretto_javac conformance ended with status: $RES_SELF_HOST" >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" != "pull_request" && "$RES_STRESS" != "success" ]]; then
+            echo "Adversarial JIT/GC stress conformance ended with status: $RES_STRESS" >&2
             exit 1
           fi
           echo "All required conformance jobs passed."

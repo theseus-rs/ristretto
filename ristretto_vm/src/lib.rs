@@ -164,7 +164,7 @@ pub(crate) mod test;
 mod thread;
 mod vm;
 
-pub use cds::{CdsArchiveStats, ShareMode};
+pub use cds::{CdsArchiveStats, ShareMode, validate_cds_archive_bytes};
 pub use configuration::{
     AssertionConfiguration, Configuration, ConfigurationBuilder, JavaAgent, JdwpOptions,
     JdwpTransport, JvmtiAgentKind, JvmtiAgentSpec, MainModule, ModuleExport, ModuleOpens,

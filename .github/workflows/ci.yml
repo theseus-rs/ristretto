@@ -397,6 +397,38 @@ jobs:
           cargo test --profile release-tests -p ristretto_javac --no-default-features --features ristretto,tls-rustls-ring
           cargo test --profile release-tests -p ristretto_lsp --no-default-features
 
+      - name: Enterprise security verification on Linux (Kerberos, SoftHSM2, NSS)
+        if: ${{ matrix.platform == 'linux-x64' && github.event_name != 'pull_request' }}
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: always
+          DEBIAN_FRONTEND: noninteractive
+          RUST_BACKTRACE: 1
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq krb5-kdc krb5-admin-server krb5-user softhsm2 libnss3
+          ENTERPRISE_BIN=$(cargo test --no-run --profile release-tests -p ristretto_vm --test enterprise_security --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "enterprise_security" and .executable != null) | .executable' \
+            | tail -n 1)
+          test -n "$ENTERPRISE_BIN"
+          export RISTRETTO_TEST_GSS_LIBRARY="$(ldconfig -p | awk '/libgssapi_krb5\.so\.2/{print $NF; exit}')"
+          ristretto_vm/tests/fixtures/security/with-kerberos-realm.sh \
+            "$ENTERPRISE_BIN" --ignored --exact test_authenticated_kerberos_exchange
+          export RISTRETTO_TEST_PKCS11_LIBRARY="$(find /usr/lib -name 'libsofthsm2.so' 2>/dev/null | head -1)"
+          ristretto_vm/tests/fixtures/security/with-softhsm.sh \
+            "$ENTERPRISE_BIN" --ignored --exact test_external_pkcs11_token
+          export RISTRETTO_TEST_SOFTOKEN="$(find /usr/lib -name 'libsoftokn3.so' 2>/dev/null | head -1)"
+          test -f "$RISTRETTO_TEST_SOFTOKEN"
+          "$ENTERPRISE_BIN" --ignored --exact test_nss_message_recovery
+
+      - name: Enterprise security verification on Windows (SunMSCAPI keystores Java 11-25)
+        if: ${{ matrix.platform == 'windows-x64' }}
+        env:
+          CARGO_TERM_COLOR: always
+          RUST_BACKTRACE: 1
+        run: cargo test --profile release-tests -p ristretto_vm --test enterprise_security -- test_windows_mscapi_keystores_java
+
       - name: Doctests
         if: ${{ matrix.platform == 'linux-arm' || matrix.platform == 'macos-arm' || matrix.platform == 'windows-x64' }}
         env:

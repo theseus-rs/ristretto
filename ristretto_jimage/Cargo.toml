@@ -38,8 +38,13 @@ thiserror = { workspace = true }
 memmap2 = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
+
+[[bench]]
+harness = false
+name = "jimage"
 
 [features]
 default = ["cli"]
