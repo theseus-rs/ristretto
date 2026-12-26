@@ -26,7 +26,7 @@ async fn test_dispatch_field_instance_updates_by_offset() -> Result<()> {
         .object("java/lang/Integer", "I", &[Value::Int(10)])
         .await?;
     let class = thread.class("java/lang/Integer").await?;
-    let offset = class.object_field_offset("value")?;
+    let offset = class.object_field_byte_offset("value")?;
 
     let result = dispatch_field_instance(
         AccessMode::GetAndSet,
@@ -52,7 +52,7 @@ async fn test_dispatch_field_instance_updates_by_offset() -> Result<()> {
         &[target.clone(), Value::Int(2)],
     )?;
     assert_eq!(Some(Value::Int(7)), result);
-    assert_eq!(Value::Int(5), target.as_object_ref()?.value(offset)?);
+    assert_eq!(Value::Int(5), target.as_object_ref()?.value("value")?);
     Ok(())
 }
 

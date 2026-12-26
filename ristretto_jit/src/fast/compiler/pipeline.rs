@@ -32,6 +32,8 @@ use crate::fast::abi::{
     FastFunction, FastIcTable, FastJitContext, FastShadowFrame, FastValueKind, FlatHeapAbi,
     MAX_FAST_CALL_DEPTH, MAX_REG_ARGS,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::fast::abi::{JNI_DIRECT_STATE_SIZE, JniDirectEnvLayout, JniPrimitiveKind};
 use crate::fast::arena::HelperDecls;
 #[cfg(not(target_family = "wasm"))]
 use crate::fast::arena::{ArenaStats, SharedJitArena};
@@ -40,6 +42,8 @@ use crate::fast::wasm_backend::{
 };
 use crate::local_variables::LocalVariables;
 use ahash::AHashMap;
+#[cfg(not(target_family = "wasm"))]
+use cranelift::codegen::ir::{ArgumentExtension, ArgumentPurpose};
 use cranelift::codegen::ir::{BlockArg, MemFlagsData, StackSlotData, StackSlotKind, UserFuncName};
 #[cfg(not(target_family = "wasm"))]
 use cranelift::codegen::isa::TargetIsa;
@@ -830,6 +834,597 @@ impl FastCompiler {
             code_bytes,
             arg_kinds,
             return_kind,
+            ic_table,
+            arena,
+        ))
+    }
+
+    /// Compiles a direct native C-ABI JNI stub for a primitive-only static JNI method
+    /// (`JNIEnv*`, `jclass`, primitive parameters -> void or primitive return).
+    ///
+    /// On the common uncontended fast path (cached per-thread `JNIEnv*`, no pending TLAB bumps, no
+    /// held thin locks, no active safepoint, top-level native depth `0`), detaches/re-attaches
+    /// `MutatorSlot::state` inline via `atomic_cas`, invokes `native_fn_ptr` directly with the
+    /// platform C calling convention, and returns with zero FFI helper calls and zero mutex locks.
+    /// Falls back cleanly to `jni_enter_ptr` / `jni_exit_ptr` / `jni_inline_exit_slow_ptr` for
+    /// first-call pinning, TLAB flushes, thin locks, GC scans, local refs, or pending exceptions.
+    ///
+    /// # Errors
+    /// Returns an error if Cranelift IR verification, compilation, or arena publishing fails.
+    #[cfg(not(target_family = "wasm"))]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_possible_wrap,
+        reason = "emits inline lock-free fast path + cold slow path for direct C-ABI JNI stubs"
+    )]
+    pub fn compile_jni_direct_trampoline(
+        &self,
+        param_kinds: &[JniPrimitiveKind],
+        return_kind: Option<JniPrimitiveKind>,
+        native_fn_ptr: usize,
+        jclass_handle: usize,
+        class_ptr: usize,
+        method_ptr: usize,
+        meta_ptr: usize,
+        env_layout: JniDirectEnvLayout,
+        jni_enter_ptr: usize,
+        jni_exit_ptr: usize,
+        jni_inline_exit_slow_ptr: usize,
+        owner: Arc<dyn Any + Send + Sync>,
+        helper_symbols: &[(&str, *const u8)],
+    ) -> Result<FastFunction> {
+        let arena = self.get_or_init_arena(helper_symbols)?;
+        let target_isa = self.target_isa.as_ref();
+        let target = CompileTarget::Native(target_isa);
+        let ptr_type = target.pointer_type();
+        let call_conv = target.default_call_conv();
+        let arity = param_kinds.len();
+
+        let mut signature = Signature::new(call_conv);
+        signature.params.push(AbiParam::new(ptr_type));
+        if arity <= MAX_REG_ARGS {
+            for _ in 0..arity {
+                signature.params.push(AbiParam::new(types::I64));
+            }
+        } else {
+            signature.params.push(AbiParam::new(ptr_type));
+        }
+        signature.returns.push(AbiParam::new(types::I64));
+
+        let mut module_ctx = codegen::Context::new();
+        module_ctx.func.signature = signature.clone();
+        module_ctx.func.name = UserFuncName::default();
+
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let mut builder = FunctionBuilder::new(&mut module_ctx.func, &mut fb_ctx);
+
+            // Build native C-ABI signature `(JNIEnv*, jclass, primitive_args...) -> ret`.
+            let jni_abi_param = |kind: JniPrimitiveKind| match kind {
+                JniPrimitiveKind::Boolean => AbiParam {
+                    value_type: types::I8,
+                    purpose: ArgumentPurpose::Normal,
+                    extension: ArgumentExtension::Uext,
+                },
+                JniPrimitiveKind::Byte => AbiParam {
+                    value_type: types::I8,
+                    purpose: ArgumentPurpose::Normal,
+                    extension: ArgumentExtension::Sext,
+                },
+                JniPrimitiveKind::Char => AbiParam {
+                    value_type: types::I16,
+                    purpose: ArgumentPurpose::Normal,
+                    extension: ArgumentExtension::Uext,
+                },
+                JniPrimitiveKind::Short => AbiParam {
+                    value_type: types::I16,
+                    purpose: ArgumentPurpose::Normal,
+                    extension: ArgumentExtension::Sext,
+                },
+                JniPrimitiveKind::Int => AbiParam {
+                    value_type: types::I32,
+                    purpose: ArgumentPurpose::Normal,
+                    extension: ArgumentExtension::Sext,
+                },
+                JniPrimitiveKind::Long => AbiParam::new(types::I64),
+                JniPrimitiveKind::Float => AbiParam::new(types::F32),
+                JniPrimitiveKind::Double => AbiParam::new(types::F64),
+            };
+
+            let mut c_sig = Signature::new(call_conv);
+            c_sig.params.push(AbiParam::new(ptr_type));
+            c_sig.params.push(AbiParam::new(ptr_type));
+            for &pk in param_kinds {
+                c_sig.params.push(jni_abi_param(pk));
+            }
+            if let Some(rk) = return_kind {
+                c_sig.returns.push(jni_abi_param(rk));
+            }
+            let c_sig_ref = builder.import_signature(c_sig);
+
+            let build_c_args =
+                |builder: &mut FunctionBuilder<'_>, params: &[Value], jni_env: Value| {
+                    let jclass_val = builder.ins().iconst(ptr_type, jclass_handle as i64);
+                    let mut c_args = Vec::with_capacity(2 + arity);
+                    c_args.push(jni_env);
+                    c_args.push(jclass_val);
+                    for (idx, &pk) in param_kinds.iter().enumerate() {
+                        let raw = if arity <= MAX_REG_ARGS {
+                            params[idx + 1]
+                        } else {
+                            builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                params[1],
+                                (idx * 8) as i32,
+                            )
+                        };
+                        let c_val = match pk {
+                            JniPrimitiveKind::Boolean => {
+                                let i32_v = builder.ins().ireduce(types::I32, raw);
+                                let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, i32_v, 0);
+                                builder.ins().uextend(types::I8, nz)
+                            }
+                            JniPrimitiveKind::Byte => builder.ins().ireduce(types::I8, raw),
+                            JniPrimitiveKind::Char | JniPrimitiveKind::Short => {
+                                builder.ins().ireduce(types::I16, raw)
+                            }
+                            JniPrimitiveKind::Int => builder.ins().ireduce(types::I32, raw),
+                            JniPrimitiveKind::Long => raw,
+                            JniPrimitiveKind::Float => {
+                                let bits = builder.ins().ireduce(types::I32, raw);
+                                builder.ins().bitcast(types::F32, MemFlagsData::new(), bits)
+                            }
+                            JniPrimitiveKind::Double => {
+                                builder.ins().bitcast(types::F64, MemFlagsData::new(), raw)
+                            }
+                        };
+                        c_args.push(c_val);
+                    }
+                    c_args
+                };
+
+            let encode_c_ret = |builder: &mut FunctionBuilder<'_>, c_ret: Option<Value>| match (
+                return_kind,
+                c_ret,
+            ) {
+                (Some(JniPrimitiveKind::Boolean), Some(v)) => {
+                    let nz = builder.ins().icmp_imm_s(IntCC::NotEqual, v, 0);
+                    builder.ins().uextend(types::I64, nz)
+                }
+                (
+                    Some(JniPrimitiveKind::Byte | JniPrimitiveKind::Short | JniPrimitiveKind::Int),
+                    Some(v),
+                ) => builder.ins().sextend(types::I64, v),
+                (Some(JniPrimitiveKind::Char), Some(v)) => builder.ins().uextend(types::I64, v),
+                (Some(JniPrimitiveKind::Long), Some(v)) => v,
+                (Some(JniPrimitiveKind::Float), Some(v)) => {
+                    let bits = builder.ins().bitcast(types::I32, MemFlagsData::new(), v);
+                    builder.ins().uextend(types::I64, bits)
+                }
+                (Some(JniPrimitiveKind::Double), Some(v)) => {
+                    builder.ins().bitcast(types::I64, MemFlagsData::new(), v)
+                }
+                (None, _) | (Some(_), None) => builder.ins().iconst(types::I64, 0),
+            };
+
+            let entry = builder.create_block();
+            let chk_tlab = builder.create_block();
+            let chk_state_ptr = builder.create_block();
+            let chk_sp = builder.create_block();
+            let chk_depth = builder.create_block();
+            let chk_state = builder.create_block();
+            let fast_detach = builder.create_block();
+            let fast_rollback = builder.create_block();
+            let fast_call = builder.create_block();
+            let fast_post_reatt = builder.create_block();
+            let fast_exit_ok = builder.create_block();
+            let fast_exit_slow = builder.create_block();
+            builder.append_block_param(fast_exit_slow, types::I32);
+            let slow_enter = builder.create_block();
+
+            builder.append_block_params_for_function_params(entry);
+            builder.switch_to_block(entry);
+            builder.seal_block(entry);
+
+            let params: Vec<Value> = builder.block_params(entry).to_vec();
+            let ctx_ptr = params[0];
+
+            // Guard 1: `thin_lock_obj == 0` AND `cached_jni_env != 0`.
+            let thin_lock_obj = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::THIN_LOCK_OBJ_OFFSET,
+            );
+            let env_ptr = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::CACHED_JNI_ENV_OFFSET,
+            );
+            let no_thin = builder.ins().icmp_imm_s(IntCC::Equal, thin_lock_obj, 0);
+            let has_env = builder.ins().icmp_imm_s(IntCC::NotEqual, env_ptr, 0);
+            let g1 = builder.ins().band(no_thin, has_env);
+            builder.ins().brif(g1, chk_tlab, &[], slow_enter, &[]);
+
+            // Guard 2: `tlab_cursor == tlab_span_start` AND `local_alloc_objects == 0`.
+            builder.switch_to_block(chk_tlab);
+            builder.seal_block(chk_tlab);
+            let tlab_cursor = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::TLAB_CURSOR_OFFSET,
+            );
+            let tlab_span_start = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::TLAB_SPAN_START_OFFSET,
+            );
+            let alloc_objs = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET,
+            );
+            let cursor_clean = builder
+                .ins()
+                .icmp(IntCC::Equal, tlab_cursor, tlab_span_start);
+            let objs_clean = builder.ins().icmp_imm_s(IntCC::Equal, alloc_objs, 0);
+            let g2 = builder.ins().band(cursor_clean, objs_clean);
+            builder.ins().brif(g2, chk_state_ptr, &[], slow_enter, &[]);
+
+            // Guard 3: `gc_slot_state != 0` AND `safepoint_flag != 0`.
+            builder.switch_to_block(chk_state_ptr);
+            builder.seal_block(chk_state_ptr);
+            let state_ptr = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::GC_SLOT_STATE_OFFSET,
+            );
+            let sp_flag_ptr = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::SAFEPOINT_FLAG_OFFSET,
+            );
+            let has_state = builder.ins().icmp_imm_s(IntCC::NotEqual, state_ptr, 0);
+            let has_sp = builder.ins().icmp_imm_s(IntCC::NotEqual, sp_flag_ptr, 0);
+            let g3 = builder.ins().band(has_state, has_sp);
+            builder.ins().brif(g3, chk_sp, &[], slow_enter, &[]);
+
+            // Guard 4: `*safepoint_flag == 0`.
+            builder.switch_to_block(chk_sp);
+            builder.seal_block(chk_sp);
+            let sp_val = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), sp_flag_ptr, 0);
+            let sp_clear = builder.ins().icmp_imm_s(IntCC::Equal, sp_val, 0);
+            builder
+                .ins()
+                .brif(sp_clear, chk_depth, &[], slow_enter, &[]);
+
+            // Guard 5: `env.native_call_depth == 0`.
+            builder.switch_to_block(chk_depth);
+            builder.seal_block(chk_depth);
+            let depth = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                env_ptr,
+                env_layout.native_call_depth_offset,
+            );
+            let depth_zero = builder.ins().icmp_imm_s(IntCC::Equal, depth, 0);
+            builder
+                .ins()
+                .brif(depth_zero, chk_state, &[], slow_enter, &[]);
+
+            // Guard 6: `*gc_slot_state` in `1..=(u32::MAX - 1)` (attached, not detached/scanning).
+            builder.switch_to_block(chk_state);
+            builder.seal_block(chk_state);
+            let cur_state = builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), state_ptr, 0);
+            let one32 = builder.ins().iconst(types::I32, 1);
+            let max_minus_one = builder.ins().iconst(types::I32, i64::from(u32::MAX - 1));
+            let cur_minus_one = builder.ins().isub(cur_state, one32);
+            let state_ok =
+                builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, cur_minus_one, max_minus_one);
+            builder
+                .ins()
+                .brif(state_ok, fast_detach, &[], slow_enter, &[]);
+
+            // Fast inline detach: publish active native metadata + `shadow_frame_top`, snapshot
+            // `tlab_epoch`, and CAS `gc_slot_state: cur_state -> 0` (full barrier).
+            builder.switch_to_block(fast_detach);
+            builder.seal_block(fast_detach);
+            let cls_val = builder.ins().iconst(ptr_type, class_ptr as i64);
+            let meth_val = builder.ins().iconst(ptr_type, method_ptr as i64);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                cls_val,
+                env_ptr,
+                env_layout.active_native_class_offset,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                meth_val,
+                env_ptr,
+                env_layout.active_native_method_offset,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                one32,
+                env_ptr,
+                env_layout.native_call_depth_offset,
+            );
+            let sf_top = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::SHADOW_FRAME_TOP_OFFSET,
+            );
+            let slot_sf_ptr = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::GC_SLOT_SHADOW_FRAME_TOP_OFFSET,
+            );
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), sf_top, slot_sf_ptr, 0);
+            let epoch_ptr = builder.ins().load(
+                ptr_type,
+                MemFlagsData::trusted(),
+                ctx_ptr,
+                FastJitContext::GC_SLOT_TLAB_EPOCH_OFFSET,
+            );
+            let ep_before = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+            let zero32 = builder.ins().iconst(types::I32, 0);
+            let prev_state =
+                builder
+                    .ins()
+                    .atomic_cas(MemFlagsData::trusted(), state_ptr, cur_state, zero32);
+            let detached_ok = builder.ins().icmp(IntCC::Equal, prev_state, cur_state);
+            builder
+                .ins()
+                .brif(detached_ok, fast_call, &[], fast_rollback, &[]);
+
+            // Rollback if detach CAS raced unexpectedly (cannot normally happen on owning thread).
+            builder.switch_to_block(fast_rollback);
+            builder.seal_block(fast_rollback);
+            let zero_ptr_rb = builder.ins().iconst(ptr_type, 0);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                zero_ptr_rb,
+                env_ptr,
+                env_layout.active_native_class_offset,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                zero_ptr_rb,
+                env_ptr,
+                env_layout.active_native_method_offset,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                zero32,
+                env_ptr,
+                env_layout.native_call_depth_offset,
+            );
+            builder.ins().jump(slow_enter, &[]);
+
+            // Direct native C-ABI call on the lock-free fast path!
+            builder.switch_to_block(fast_call);
+            builder.seal_block(fast_call);
+            let c_args_fast = build_c_args(&mut builder, &params, env_ptr);
+            let fn_val_fast = builder.ins().iconst(ptr_type, native_fn_ptr as i64);
+            let c_call_fast = builder
+                .ins()
+                .call_indirect(c_sig_ref, fn_val_fast, &c_args_fast);
+            let c_ret_fast = return_kind.map(|_| builder.inst_results(c_call_fast)[0]);
+
+            // Re-attach inline via CAS `0 -> cur_state` (full barrier).
+            let reatt =
+                builder
+                    .ins()
+                    .atomic_cas(MemFlagsData::trusted(), state_ptr, zero32, cur_state);
+            let reatt_ok = builder.ins().icmp_imm_s(IntCC::Equal, reatt, 0);
+            builder.ins().brif(
+                reatt_ok,
+                fast_post_reatt,
+                &[],
+                fast_exit_slow,
+                &[BlockArg::Value(zero32)],
+            );
+
+            // Check that no GC scan/upcall touched `tlab_epoch` and neither exception nor local
+            // refs were created during the native call.
+            builder.switch_to_block(fast_post_reatt);
+            builder.seal_block(fast_post_reatt);
+            let ep_after = builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), epoch_ptr, 0);
+            let has_exc = builder.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                env_ptr,
+                env_layout.has_pending_exception_offset,
+            );
+            let has_loc = builder.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                env_ptr,
+                env_layout.has_local_refs_offset,
+            );
+            let dirty_flags = builder.ins().bor(has_exc, has_loc);
+            let ep_changed = builder.ins().icmp(IntCC::NotEqual, ep_after, ep_before);
+            let flags_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, dirty_flags, 0);
+            let need_slow_exit = builder.ins().bor(ep_changed, flags_nz);
+            builder.ins().brif(
+                need_slow_exit,
+                fast_exit_slow,
+                &[BlockArg::Value(one32)],
+                fast_exit_ok,
+                &[],
+            );
+
+            // Clean fast exit: clear active native metadata and `native_call_depth`, return!
+            builder.switch_to_block(fast_exit_ok);
+            builder.seal_block(fast_exit_ok);
+            let zero_ptr = builder.ins().iconst(ptr_type, 0);
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                zero_ptr,
+                env_ptr,
+                env_layout.active_native_class_offset,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                zero_ptr,
+                env_ptr,
+                env_layout.active_native_method_offset,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                zero32,
+                env_ptr,
+                env_layout.native_call_depth_offset,
+            );
+            let encoded_fast = encode_c_ret(&mut builder, c_ret_fast);
+            builder.ins().return_(&[encoded_fast]);
+
+            // Cold inline exit slow path: finishes re-attach if collector was scanning, clears
+            // local refs / pending exceptions, and reloads TLAB if `tlab_epoch` changed.
+            builder.switch_to_block(fast_exit_slow);
+            builder.seal_block(fast_exit_slow);
+            let already_reattached = builder.block_params(fast_exit_slow)[0];
+            let mut inline_exit_sig = Signature::new(call_conv);
+            inline_exit_sig.params.push(AbiParam::new(ptr_type));
+            inline_exit_sig.params.push(AbiParam::new(ptr_type));
+            inline_exit_sig.params.push(AbiParam::new(types::I32));
+            inline_exit_sig.params.push(AbiParam::new(types::I64));
+            inline_exit_sig.params.push(AbiParam::new(types::I32));
+            let inline_exit_sig_ref = builder.import_signature(inline_exit_sig);
+            let inline_exit_fn = builder
+                .ins()
+                .iconst(ptr_type, jni_inline_exit_slow_ptr as i64);
+            builder.ins().call_indirect(
+                inline_exit_sig_ref,
+                inline_exit_fn,
+                &[ctx_ptr, env_ptr, cur_state, ep_before, already_reattached],
+            );
+            let encoded_fast_slow = encode_c_ret(&mut builder, c_ret_fast);
+            builder.ins().return_(&[encoded_fast_slow]);
+
+            // Cold slow enter/exit path: pins `FastJniPin` on first call, flushes TLAB / inflates
+            // thin locks / handles nested or foreign `JNIEnv` scopes.
+            builder.switch_to_block(slow_enter);
+            builder.seal_block(slow_enter);
+            let state_slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                JNI_DIRECT_STATE_SIZE,
+                3,
+            ));
+            let jni_state_ptr = builder.ins().stack_addr(ptr_type, state_slot, 0);
+
+            let mut enter_sig = Signature::new(call_conv);
+            enter_sig.params.push(AbiParam::new(ptr_type));
+            enter_sig.params.push(AbiParam::new(ptr_type));
+            enter_sig.params.push(AbiParam::new(ptr_type));
+            enter_sig.returns.push(AbiParam::new(ptr_type));
+            let enter_sig_ref = builder.import_signature(enter_sig);
+            let enter_fn = builder.ins().iconst(ptr_type, jni_enter_ptr as i64);
+            let stub_meta_val = builder.ins().iconst(ptr_type, meta_ptr as i64);
+            let enter_call = builder.ins().call_indirect(
+                enter_sig_ref,
+                enter_fn,
+                &[ctx_ptr, jni_state_ptr, stub_meta_val],
+            );
+            let jni_env_slow = builder.inst_results(enter_call)[0];
+
+            let c_args_slow = build_c_args(&mut builder, &params, jni_env_slow);
+            let fn_val_slow = builder.ins().iconst(ptr_type, native_fn_ptr as i64);
+            let c_call_slow = builder
+                .ins()
+                .call_indirect(c_sig_ref, fn_val_slow, &c_args_slow);
+            let c_ret_slow = return_kind.map(|_| builder.inst_results(c_call_slow)[0]);
+
+            let mut exit_sig = Signature::new(call_conv);
+            exit_sig.params.push(AbiParam::new(ptr_type));
+            exit_sig.params.push(AbiParam::new(ptr_type));
+            let exit_sig_ref = builder.import_signature(exit_sig);
+            let exit_fn = builder.ins().iconst(ptr_type, jni_exit_ptr as i64);
+            builder
+                .ins()
+                .call_indirect(exit_sig_ref, exit_fn, &[ctx_ptr, jni_state_ptr]);
+
+            let encoded_slow = encode_c_ret(&mut builder, c_ret_slow);
+            builder.ins().return_(&[encoded_slow]);
+            builder.finalize(target.frontend_config());
+        }
+
+        if cfg!(debug_assertions)
+            && let Err(errors) = codegen::verify_function(&module_ctx.func, target.flags_or_isa())
+        {
+            return Err(InternalError(format!(
+                "fast JIT direct JNI trampoline IR verification failed: {errors}"
+            )));
+        }
+
+        let mut ctrl_plane = codegen::control::ControlPlane::default();
+        let (alignment, code_bytes) = {
+            let compiled = module_ctx
+                .compile(target_isa, &mut ctrl_plane)
+                .map_err(|error| {
+                    InternalError(format!(
+                        "fast JIT direct JNI trampoline compilation failed: {error:?}"
+                    ))
+                })?;
+            (
+                u64::from(compiled.buffer.min_alignment),
+                compiled.code_buffer().len(),
+            )
+        };
+        let compiled_code = module_ctx
+            .compiled_code()
+            .ok_or_else(|| InternalError("missing compiled direct JNI stub buffer".to_owned()))?;
+        let code = arena.publish_compiled_function(
+            &signature,
+            &module_ctx.func,
+            alignment,
+            compiled_code.code_buffer(),
+            compiled_code.buffer.relocs(),
+        )?;
+
+        let arg_kinds: Vec<FastValueKind> =
+            param_kinds.iter().map(|k| k.fast_value_kind()).collect();
+        let fast_ret_kind =
+            return_kind.map_or(FastValueKind::Void, JniPrimitiveKind::fast_value_kind);
+        let ic_table = Arc::new(FastIcTable::with_extended(
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Vec::new(),
+        ));
+        ic_table.retain_owner(owner);
+        Ok(FastFunction::new(
+            code,
+            code_bytes,
+            arg_kinds,
+            fast_ret_kind,
             ic_table,
             arena,
         ))

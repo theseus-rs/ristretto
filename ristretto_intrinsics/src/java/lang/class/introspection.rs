@@ -180,10 +180,10 @@ pub fn get_modifiers_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(mirror))] = args else {
         return Ok(None);
     };
-    let Some(class) = resolve_mirror_class_fast(thread, *mirror) else {
+    let Some(mods) = with_mirror_class_fast(thread, *mirror, class_modifiers) else {
         return Ok(None);
     };
-    Ok(Some(BorrowedReturn::Int(class_modifiers(&class))))
+    Ok(Some(BorrowedReturn::Int(mods)))
 }
 
 #[intrinsic_method(
@@ -318,32 +318,23 @@ pub fn get_superclass_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(mirror))] = args else {
         return Ok(None);
     };
-    let Some(class) = resolve_mirror_class_fast(thread, *mirror) else {
-        return Ok(None);
-    };
-    if class.is_primitive() || class.is_interface() {
-        return Ok(Some(BorrowedReturn::Null));
-    }
-    if !class.is_linked() {
-        return Ok(None);
-    }
-    let Ok(parent_opt) = class.parent() else {
-        return Ok(None);
-    };
-    let Some(parent) = parent_opt else {
-        if class.name() == "java/lang/Object" {
-            return Ok(Some(BorrowedReturn::Null));
+    let Some(result) = with_mirror_class_fast(thread, *mirror, |class| {
+        if class.is_primitive() || class.is_interface() {
+            return Some(BorrowedReturn::Null);
         }
+        let parent_opt = class.superclass_ref_fast()?;
+        let Some(parent) = parent_opt else {
+            return (class.name() == "java/lang/Object").then_some(BorrowedReturn::Null);
+        };
+        if parent.is_unloadable() {
+            return None;
+        }
+        let mirror_hdr = parent.cached_object_header();
+        (!mirror_hdr.is_null()).then_some(BorrowedReturn::PinnedHeader(mirror_hdr))
+    }) else {
         return Ok(None);
     };
-    if parent.is_unloadable() {
-        return Ok(None);
-    }
-    let mirror_hdr = parent.cached_object_header();
-    if mirror_hdr.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(BorrowedReturn::PinnedHeader(mirror_hdr)))
+    Ok(result)
 }
 
 #[intrinsic_method(
@@ -385,51 +376,19 @@ pub async fn init_class_name<T: Thread + 'static>(
     Ok(Some(value))
 }
 
-fn resolve_mirror_class_fast<T: Thread + 'static>(
+#[inline]
+fn with_mirror_class_fast<T: Thread + 'static, R>(
     thread: &Arc<T>,
     mirror: BorrowedObject<'_>,
-) -> Option<Arc<Class>> {
+    f: impl FnOnce(&Class) -> R,
+) -> Option<R> {
+    if let Some(cls) = mirror.mirror_class_ref_fast() {
+        return Some(f(cls));
+    }
     let vm = thread.vm().ok()?;
-    ClassRegistry::for_vm(&*vm)
-        .ok()?
-        .class_by_identity(mirror.identity())
-}
-
-fn is_assignable_from_sync(target: &Class, source: &Class) -> Option<bool> {
-    if std::ptr::eq(target, source) {
-        return Some(true);
-    }
-    if target.is_primitive() || source.is_primitive() {
-        return None;
-    }
-    if target.name() == "java/lang/Object" {
-        return Some(true);
-    }
-    if target.is_array() || source.is_array() || !target.is_linked() || !source.is_linked() {
-        return None;
-    }
-    let is_iface = target.is_interface();
-    let mut iface_stack: Vec<Arc<Class>> = Vec::new();
-    if is_iface {
-        iface_stack.extend(source.interfaces().ok()?);
-    }
-    let mut cur = source.parent().ok()?;
-    while let Some(cls) = cur {
-        if std::ptr::eq(target, Arc::as_ptr(&cls)) {
-            return Some(true);
-        }
-        if is_iface {
-            iface_stack.extend(cls.interfaces().ok()?);
-        }
-        cur = cls.parent().ok()?;
-    }
-    while let Some(iface) = iface_stack.pop() {
-        if std::ptr::eq(target, Arc::as_ptr(&iface)) {
-            return Some(true);
-        }
-        iface_stack.extend(iface.interfaces().ok()?);
-    }
-    Some(false)
+    let cls =
+        ClassRegistry::with_for_vm(&*vm, |reg| reg.class_by_identity(mirror.identity())).ok()??;
+    Some(f(&cls))
 }
 
 /// Zero-refcount fast path for `java/lang/Class.isArray()Z`.
@@ -443,10 +402,10 @@ pub fn is_array_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(mirror))] = args else {
         return Ok(None);
     };
-    let Some(class) = resolve_mirror_class_fast(thread, *mirror) else {
+    let Some(is_arr) = with_mirror_class_fast(thread, *mirror, Class::is_array) else {
         return Ok(None);
     };
-    Ok(Some(BorrowedReturn::Int(i32::from(class.is_array()))))
+    Ok(Some(BorrowedReturn::Int(i32::from(is_arr))))
 }
 
 #[intrinsic_method(
@@ -485,13 +444,18 @@ pub fn is_assignable_from_fast<T: Thread + 'static>(
     let Some(other_mirror) = other_mirror else {
         return Err(NullPointerException(Some("object cannot be null".to_string())).into());
     };
-    let Some(this_class) = resolve_mirror_class_fast(thread, *this_mirror) else {
-        return Ok(None);
-    };
-    let Some(other_class) = resolve_mirror_class_fast(thread, *other_mirror) else {
-        return Ok(None);
-    };
-    let Some(assignable) = is_assignable_from_sync(&this_class, &other_class) else {
+    let Some(assignable) = with_mirror_class_fast(thread, *this_mirror, |this_class| {
+        with_mirror_class_fast(thread, *other_mirror, |other_class| {
+            if this_class.is_primitive() || other_class.is_primitive() {
+                return Some(std::ptr::eq(this_class, other_class));
+            }
+            ristretto_types::is_assignable_from_sync(this_class, other_class)
+                .ok()
+                .flatten()
+        })
+        .flatten()
+    })
+    .flatten() else {
         return Ok(None);
     };
     Ok(Some(BorrowedReturn::Int(i32::from(assignable))))
@@ -531,10 +495,10 @@ pub fn is_hidden_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(mirror))] = args else {
         return Ok(None);
     };
-    let Some(class) = resolve_mirror_class_fast(thread, *mirror) else {
+    let Some(hidden) = with_mirror_class_fast(thread, *mirror, Class::is_hidden) else {
         return Ok(None);
     };
-    Ok(Some(BorrowedReturn::Int(i32::from(class.is_hidden()))))
+    Ok(Some(BorrowedReturn::Int(i32::from(hidden))))
 }
 
 #[intrinsic_method(
@@ -566,16 +530,21 @@ pub fn is_instance_fast<T: Thread + 'static>(
     else {
         return Ok(None);
     };
-    let Some(self_class) = resolve_mirror_class_fast(thread, *self_mirror) else {
-        return Ok(None);
-    };
     let Some(compare) = compare else {
         return Ok(Some(BorrowedReturn::Int(0)));
     };
     let Some(compare_class) = compare.class_ref_fast() else {
         return Ok(None);
     };
-    let Some(assignable) = is_assignable_from_sync(&self_class, compare_class) else {
+    let Some(assignable) = with_mirror_class_fast(thread, *self_mirror, |self_class| {
+        if self_class.is_primitive() {
+            return Some(false);
+        }
+        ristretto_types::is_assignable_from_sync(self_class, compare_class)
+            .ok()
+            .flatten()
+    })
+    .flatten() else {
         return Ok(None);
     };
     Ok(Some(BorrowedReturn::Int(i32::from(assignable))))
@@ -620,10 +589,10 @@ pub fn is_interface_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(mirror))] = args else {
         return Ok(None);
     };
-    let Some(class) = resolve_mirror_class_fast(thread, *mirror) else {
+    let Some(is_iface) = with_mirror_class_fast(thread, *mirror, Class::is_interface) else {
         return Ok(None);
     };
-    Ok(Some(BorrowedReturn::Int(i32::from(class.is_interface()))))
+    Ok(Some(BorrowedReturn::Int(i32::from(is_iface))))
 }
 
 #[intrinsic_method(
@@ -655,10 +624,10 @@ pub fn is_primitive_fast<T: Thread + 'static>(
     let [BorrowedValue::Object(Some(mirror))] = args else {
         return Ok(None);
     };
-    let Some(class) = resolve_mirror_class_fast(thread, *mirror) else {
+    let Some(is_prim) = with_mirror_class_fast(thread, *mirror, Class::is_primitive) else {
         return Ok(None);
     };
-    Ok(Some(BorrowedReturn::Int(i32::from(class.is_primitive()))))
+    Ok(Some(BorrowedReturn::Int(i32::from(is_prim))))
 }
 
 #[intrinsic_method(

@@ -2,9 +2,20 @@
 //! Stage-4 devirtualization, CHA-speculative inlining, and zero-collateral invalidation.
 
 use ahash::{AHashMap, AHashSet};
+use parking_lot::RwLock;
 use ristretto_classfile::ClassAccessFlags;
 use ristretto_classloader::{Class, ResolvedMethod};
 use std::sync::Arc;
+
+/// Cache key for single/dominant CHA query results:
+/// `(base_class_ptr, resolved_declaring_class_ptr, resolved_method_ptr, is_interface)`.
+type ChaQueryKey = (usize, usize, usize, bool);
+
+/// Result of a dominant CHA query: `(dominant_target, excluded_concrete_subclasses)`.
+type DominantResult = (ResolvedMethod, Vec<Arc<Class>>);
+
+/// Maximum cached entries per CHA query map before clearing on insert (bounded memory).
+const MAX_CHA_QUERY_CACHE_ENTRIES: usize = 16_384;
 
 /// Recorded method-precise CHA assumption tying a compiled method (and optional in-flight
 /// compilation token) to a single concrete target for `resolved` under a base class or interface.
@@ -24,9 +35,10 @@ struct ChaDependency {
     is_interface: bool,
 }
 
-/// Per-VM linked class hierarchy tracked under a single mutex for strictly ordered CHA queries
-/// and method-precise invalidation of ONLY the compiled methods whose assumed unique target is
-/// actually overridden by a newly linked concrete class.
+/// Per-VM linked class hierarchy protected by an `RwLock` for concurrent read-only queries,
+/// unlocked method-selection walks, cached single/dominant CHA results, and method-precise
+/// invalidation of ONLY the compiled methods whose assumed unique target is actually overridden
+/// by a newly linked concrete class.
 #[derive(Default)]
 pub(super) struct ChaRegistry {
     /// Superclass `Arc::as_ptr` -> direct linked subclasses.
@@ -46,22 +58,41 @@ pub(super) struct ChaRegistry {
     /// Active in-flight compilation tokens -> `true` if any CHA assumption recorded for that
     /// compilation was invalidated before publication.
     active_compiles: AHashMap<u64, bool>,
+    /// Monotonic version incremented whenever the linked class hierarchy mutates or assumptions
+    /// are cleared; validates unlocked CHA computations before publishing dependencies/caches.
+    hierarchy_version: u64,
+    /// Cached `single_virtual_target` / `single_interface_target` results for `hierarchy_version`.
+    single_cache: AHashMap<ChaQueryKey, Option<ResolvedMethod>>,
+    /// Cached `dominant_virtual_target` / `dominant_interface_target` results for `hierarchy_version`.
+    dominant_cache: AHashMap<ChaQueryKey, Option<DominantResult>>,
 }
 
 impl ChaRegistry {
+    fn bump_hierarchy_version(&mut self) {
+        self.hierarchy_version = self.hierarchy_version.wrapping_add(1);
+        self.single_cache.clear();
+        self.dominant_cache.clear();
+    }
+
     /// Registers a newly linked (or manually registered) class in the hierarchy tables and returns
     /// the exact set of compiled method keys (`cache_key(method)`) whose CHA assumptions were
     /// invalidated by `class`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "updates subclass/interface tables, bumps hierarchy version, and walks ancestor CHA dependents"
+    )]
     pub(super) fn record_linked(&mut self, class: &Arc<Class>) -> Vec<usize> {
         if class.is_primitive() {
             return Vec::new();
         }
+        let mut hierarchy_changed = false;
         let by_name = self
             .classes_by_name
             .entry(class.name().to_owned())
             .or_default();
         if !by_name.iter().any(|c| Arc::ptr_eq(c, class)) {
             by_name.push(class.clone());
+            hierarchy_changed = true;
         }
         if class.is_array() {
             return Vec::new();
@@ -74,6 +105,7 @@ impl ChaRegistry {
                 .or_default();
             if !entry.iter().any(|c| Arc::ptr_eq(c, class)) {
                 entry.push(class.clone());
+                hierarchy_changed = true;
             }
         }
         if let Ok(ifaces) = class.interfaces() {
@@ -84,8 +116,12 @@ impl ChaRegistry {
                     .or_default();
                 if !entry.iter().any(|c| Arc::ptr_eq(c, class)) {
                     entry.push(class.clone());
+                    hierarchy_changed = true;
                 }
             }
+        }
+        if hierarchy_changed {
+            self.bump_hierarchy_version();
         }
 
         // Interfaces and abstract classes cannot be instantiated and cannot be supertypes of any
@@ -183,6 +219,7 @@ impl ChaRegistry {
     pub(super) fn clear_assumptions(&mut self) {
         self.dependents.clear();
         self.dep_keys.clear();
+        self.bump_hierarchy_version();
         for stale in self.active_compiles.values_mut() {
             *stale = true;
         }
@@ -195,6 +232,7 @@ impl ChaRegistry {
         unloaded_class_ptrs: &AHashSet<usize>,
         dropped_methods: &AHashSet<usize>,
     ) {
+        self.bump_hierarchy_version();
         self.subclasses.retain(|ptr, subs| {
             if unloaded_class_ptrs.contains(ptr) {
                 return false;
@@ -261,6 +299,45 @@ impl ChaRegistry {
         list.iter().find(|c| matches_loader(c)).cloned()
     }
 
+    fn dep_key_for(
+        base_ptr: usize,
+        dependent_method_key: usize,
+        compile_id: u64,
+        target: &ResolvedMethod,
+        resolved: &ResolvedMethod,
+        is_interface: bool,
+    ) -> (usize, usize, u64, usize, bool, usize, usize) {
+        (
+            base_ptr,
+            dependent_method_key,
+            compile_id,
+            Arc::as_ptr(&target.method) as usize,
+            is_interface,
+            Arc::as_ptr(&resolved.declaring_class) as usize,
+            Arc::as_ptr(&resolved.method) as usize,
+        )
+    }
+
+    fn has_dependency(
+        &self,
+        base_ptr: usize,
+        dependent_method_key: usize,
+        compile_id: u64,
+        target: &ResolvedMethod,
+        resolved: &ResolvedMethod,
+        is_interface: bool,
+    ) -> bool {
+        let dep_key = Self::dep_key_for(
+            base_ptr,
+            dependent_method_key,
+            compile_id,
+            target,
+            resolved,
+            is_interface,
+        );
+        self.dep_keys.contains(&dep_key)
+    }
+
     fn record_dependency(
         &mut self,
         base_ptr: usize,
@@ -270,34 +347,79 @@ impl ChaRegistry {
         resolved: &ResolvedMethod,
         is_interface: bool,
     ) {
-        let target_method_ptr = Arc::as_ptr(&target.method) as usize;
-        let target_class_ptr = Arc::as_ptr(&target.declaring_class) as usize;
-        let dep_key = (
+        let dep_key = Self::dep_key_for(
             base_ptr,
             dependent_method_key,
             compile_id,
-            target_method_ptr,
+            target,
+            resolved,
             is_interface,
-            Arc::as_ptr(&resolved.declaring_class) as usize,
-            Arc::as_ptr(&resolved.method) as usize,
         );
         if self.dep_keys.insert(dep_key) {
             let deps = self.dependents.entry(base_ptr).or_default();
             deps.push(ChaDependency {
                 dependent_method_key,
                 compile_id,
-                target_method_ptr,
-                target_class_ptr,
+                target_method_ptr: Arc::as_ptr(&target.method) as usize,
+                target_class_ptr: Arc::as_ptr(&target.declaring_class) as usize,
                 resolved: resolved.clone(),
                 is_interface,
             });
         }
     }
 
-    /// Queries CHA for a unique concrete `invokevirtual` implementation of `resolved` across
-    /// `base` and all currently linked subclasses. Records a method-precise dependency on `base`
-    /// before returning `Some` so any future concrete subclass overriding `resolved` invalidates
-    /// `dependent_method_key` (and `compile_id` if still in flight).
+    fn insert_single_cache(&mut self, key: ChaQueryKey, val: Option<ResolvedMethod>) {
+        if self.single_cache.len() >= MAX_CHA_QUERY_CACHE_ENTRIES {
+            self.single_cache.clear();
+        }
+        self.single_cache.insert(key, val);
+    }
+
+    fn insert_dominant_cache(&mut self, key: ChaQueryKey, val: Option<DominantResult>) {
+        if self.dominant_cache.len() >= MAX_CHA_QUERY_CACHE_ENTRIES {
+            self.dominant_cache.clear();
+        }
+        self.dominant_cache.insert(key, val);
+    }
+
+    /// Snapshots all concrete linked classes in the hierarchy rooted at `base` (for `invokevirtual`
+    /// when `is_interface == false`, or `invokeinterface` when `is_interface == true`) using pure
+    /// pointer/Vec traversal so expensive `select_concrete_method` walks run outside any CHA lock.
+    fn collect_concrete_candidates(
+        &self,
+        base: &Arc<Class>,
+        is_interface: bool,
+    ) -> Vec<Arc<Class>> {
+        let mut worklist = vec![base.clone()];
+        let mut visited = AHashSet::default();
+        let mut candidates = Vec::new();
+        while let Some(cls) = worklist.pop() {
+            let ptr = Arc::as_ptr(&cls) as usize;
+            if !visited.insert(ptr) {
+                continue;
+            }
+            if is_interface && cls.is_interface() {
+                if let Some(impls) = self.interface_impls.get(&ptr) {
+                    worklist.extend(impls.iter().cloned());
+                }
+                continue;
+            }
+            if let Some(subs) = self.subclasses.get(&ptr) {
+                worklist.extend(subs.iter().cloned());
+            }
+            let is_abstract = cls
+                .class_file()
+                .access_flags
+                .contains(ClassAccessFlags::ABSTRACT);
+            if cls.is_interface() || is_abstract {
+                continue;
+            }
+            candidates.push(cls);
+        }
+        candidates
+    }
+
+    #[cfg(test)]
     pub(super) fn single_virtual_target(
         &mut self,
         base: &Arc<Class>,
@@ -305,48 +427,11 @@ impl ChaRegistry {
         dependent_method_key: usize,
         compile_id: u64,
     ) -> Option<ResolvedMethod> {
-        if dependent_method_key == 0
-            || !base.is_linked()
-            || base.is_interface()
-            || base.is_array()
-            || base.name() == "java/lang/Object"
-            || resolved.method.is_static()
-        {
+        if !can_query_cha_target(base, resolved, dependent_method_key, false) {
             return None;
         }
-        let mut worklist = vec![base.clone()];
-        let mut visited = AHashSet::default();
-        let mut unique_target: Option<ResolvedMethod> = None;
-
-        while let Some(cls) = worklist.pop() {
-            let ptr = Arc::as_ptr(&cls) as usize;
-            if !visited.insert(ptr) {
-                continue;
-            }
-            if let Some(subs) = self.subclasses.get(&ptr) {
-                worklist.extend(subs.iter().cloned());
-            }
-            let is_abstract = cls
-                .class_file()
-                .access_flags
-                .contains(ClassAccessFlags::ABSTRACT);
-            if cls.is_interface() || is_abstract {
-                continue;
-            }
-            let selected = cls.select_concrete_method(resolved).ok()?;
-            match &unique_target {
-                None => unique_target = Some(selected),
-                Some(prev) => {
-                    if !Arc::ptr_eq(&prev.declaring_class, &selected.declaring_class)
-                        || !Arc::ptr_eq(&prev.method, &selected.method)
-                    {
-                        return None;
-                    }
-                }
-            }
-        }
-
-        let target = unique_target?;
+        let candidates = self.collect_concrete_candidates(base, false);
+        let target = evaluate_single_target(&candidates, resolved, false)?;
         self.record_dependency(
             Arc::as_ptr(base) as usize,
             dependent_method_key,
@@ -358,11 +443,7 @@ impl ChaRegistry {
         Some(target)
     }
 
-    /// Queries CHA for a unique concrete public `invokeinterface` implementation of `resolved`
-    /// across all currently linked classes implementing `iface` (directly or via sub-interfaces).
-    /// Records a method-precise dependency on `iface` before returning `Some` so any future
-    /// concrete implementor overriding `resolved` invalidates `dependent_method_key` (and
-    /// `compile_id` if still in flight).
+    #[cfg(test)]
     pub(super) fn single_interface_target(
         &mut self,
         iface: &Arc<Class>,
@@ -370,55 +451,11 @@ impl ChaRegistry {
         dependent_method_key: usize,
         compile_id: u64,
     ) -> Option<ResolvedMethod> {
-        if dependent_method_key == 0
-            || !iface.is_linked()
-            || !iface.is_interface()
-            || resolved.method.is_static()
-        {
+        if !can_query_cha_target(iface, resolved, dependent_method_key, true) {
             return None;
         }
-        let mut worklist = vec![iface.clone()];
-        let mut visited = AHashSet::default();
-        let mut unique_target: Option<ResolvedMethod> = None;
-
-        while let Some(cls) = worklist.pop() {
-            let ptr = Arc::as_ptr(&cls) as usize;
-            if !visited.insert(ptr) {
-                continue;
-            }
-            if cls.is_interface() {
-                if let Some(impls) = self.interface_impls.get(&ptr) {
-                    worklist.extend(impls.iter().cloned());
-                }
-                continue;
-            }
-            if let Some(subs) = self.subclasses.get(&ptr) {
-                worklist.extend(subs.iter().cloned());
-            }
-            let is_abstract = cls
-                .class_file()
-                .access_flags
-                .contains(ClassAccessFlags::ABSTRACT);
-            if is_abstract {
-                continue;
-            }
-            let selected = cls.select_concrete_method(resolved).ok()?;
-            if !selected.method.is_public() {
-                return None;
-            }
-            match &unique_target {
-                None => unique_target = Some(selected),
-                Some(prev) => {
-                    if !Arc::ptr_eq(&prev.declaring_class, &selected.declaring_class)
-                        || !Arc::ptr_eq(&prev.method, &selected.method)
-                    {
-                        return None;
-                    }
-                }
-            }
-        }
-
-        let target = unique_target?;
+        let candidates = self.collect_concrete_candidates(iface, true);
+        let target = evaluate_single_target(&candidates, resolved, true)?;
         self.record_dependency(
             Arc::as_ptr(iface) as usize,
             dependent_method_key,
@@ -429,199 +466,268 @@ impl ChaRegistry {
         );
         Some(target)
     }
+}
 
-    /// Queries CHA for a dominant concrete `invokevirtual` implementation `D` across `base` and
-    /// all currently linked subclasses when `D` is inherited by the strict majority of concrete
-    /// subclasses (`dom_count >= 2`, `1 <= excluded.len() <= 4`, `dom_count > excluded.len()`) and
-    /// `accept(&D, excluded.len())` returns `true`.
-    ///
-    /// Records a standard method-precise CHA dependency on `base` expecting `D` before returning
-    /// `Some((D, excluded))`, so any future concrete subclass selecting a method other than `D`
-    /// (including subclasses of previously excluded classes) automatically invalidates
-    /// `dependent_method_key` (and `compile_id` if still in flight).
-    pub(super) fn dominant_virtual_target(
-        &mut self,
-        base: &Arc<Class>,
-        resolved: &ResolvedMethod,
-        dependent_method_key: usize,
-        compile_id: u64,
-        accept: impl Fn(&ResolvedMethod, usize) -> bool,
-    ) -> Option<(ResolvedMethod, Vec<Arc<Class>>)> {
-        if dependent_method_key == 0
-            || !base.is_linked()
-            || base.is_interface()
-            || base.is_array()
-            || base.name() == "java/lang/Object"
-            || resolved.method.is_static()
-        {
+fn can_query_cha_target(
+    base: &Arc<Class>,
+    resolved: &ResolvedMethod,
+    dependent_method_key: usize,
+    is_interface: bool,
+) -> bool {
+    if dependent_method_key == 0 || !base.is_linked() || resolved.method.is_static() {
+        return false;
+    }
+    if is_interface {
+        base.is_interface()
+    } else {
+        !base.is_interface() && !base.is_array() && base.name() != "java/lang/Object"
+    }
+}
+
+fn evaluate_single_target(
+    candidates: &[Arc<Class>],
+    resolved: &ResolvedMethod,
+    is_interface: bool,
+) -> Option<ResolvedMethod> {
+    let mut unique_target: Option<ResolvedMethod> = None;
+    for cls in candidates {
+        let selected = cls.select_concrete_method(resolved).ok()?;
+        if is_interface && !selected.method.is_public() {
             return None;
         }
-        let mut worklist = vec![base.clone()];
-        let mut visited = AHashSet::default();
-        let mut groups: Vec<(ResolvedMethod, Vec<Arc<Class>>)> = Vec::new();
-
-        while let Some(cls) = worklist.pop() {
-            let ptr = Arc::as_ptr(&cls) as usize;
-            if !visited.insert(ptr) {
-                continue;
-            }
-            if let Some(subs) = self.subclasses.get(&ptr) {
-                worklist.extend(subs.iter().cloned());
-            }
-            let is_abstract = cls
-                .class_file()
-                .access_flags
-                .contains(ClassAccessFlags::ABSTRACT);
-            if cls.is_interface() || is_abstract {
-                continue;
-            }
-            let selected = cls.select_concrete_method(resolved).ok()?;
-            if let Some((_, list)) = groups.iter_mut().find(|(rm, _)| {
-                Arc::ptr_eq(&rm.declaring_class, &selected.declaring_class)
-                    && Arc::ptr_eq(&rm.method, &selected.method)
-            }) {
-                list.push(cls);
-            } else {
-                groups.push((selected, vec![cls]));
+        match &unique_target {
+            None => unique_target = Some(selected),
+            Some(prev) => {
+                if !Arc::ptr_eq(&prev.declaring_class, &selected.declaring_class)
+                    || !Arc::ptr_eq(&prev.method, &selected.method)
+                {
+                    return None;
+                }
             }
         }
+    }
+    unique_target
+}
 
-        if groups.len() < 2 {
+fn evaluate_dominant_target(
+    candidates: &[Arc<Class>],
+    resolved: &ResolvedMethod,
+    is_interface: bool,
+) -> Option<DominantResult> {
+    let mut groups: Vec<(ResolvedMethod, Vec<Arc<Class>>)> = Vec::new();
+    let mut total_concrete = 0usize;
+    let mut max_group_len = 0usize;
+
+    for cls in candidates {
+        let selected = cls.select_concrete_method(resolved).ok()?;
+        if is_interface && !selected.method.is_public() {
             return None;
         }
-        let (dom_idx, (dom_method, dom_list)) = groups
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, list))| list.len())?;
-        let dom_count = dom_list.len();
-        let excluded_len: usize = groups
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != dom_idx)
-            .map(|(_, (_, list))| list.len())
-            .sum();
-        if dom_count < 2
-            || excluded_len == 0
-            || excluded_len > 4
-            || dom_count <= excluded_len
-            || !accept(dom_method, excluded_len)
-        {
+        total_concrete += 1;
+        let new_len = if let Some((_, list)) = groups.iter_mut().find(|(rm, _)| {
+            Arc::ptr_eq(&rm.declaring_class, &selected.declaring_class)
+                && Arc::ptr_eq(&rm.method, &selected.method)
+        }) {
+            list.push(cls.clone());
+            list.len()
+        } else {
+            groups.push((selected, vec![cls.clone()]));
+            1
+        };
+        if new_len > max_group_len {
+            max_group_len = new_len;
+        }
+        // `total_concrete - max_group_len` is monotonically non-decreasing as additional concrete
+        // classes are visited; once it exceeds 4, `excluded_len <= 4` can never be satisfied.
+        if total_concrete - max_group_len > 4 {
             return None;
         }
-        let dominant = dom_method.clone();
-        let mut excluded = Vec::with_capacity(excluded_len);
-        for (i, (_, list)) in groups.into_iter().enumerate() {
-            if i != dom_idx {
-                excluded.extend(list);
-            }
-        }
-        self.record_dependency(
-            Arc::as_ptr(base) as usize,
-            dependent_method_key,
-            compile_id,
-            &dominant,
-            resolved,
-            false,
-        );
-        Some((dominant, excluded))
     }
 
-    /// Queries CHA for a dominant concrete public `invokeinterface` implementation `D` across all
-    /// currently linked classes implementing `iface` (directly or via sub-interfaces), recording a
-    /// method-precise CHA dependency on `iface` expecting `D` whenever `accept(&D, excluded.len())`
-    /// returns `true`.
-    pub(super) fn dominant_interface_target(
-        &mut self,
-        iface: &Arc<Class>,
-        resolved: &ResolvedMethod,
-        dependent_method_key: usize,
-        compile_id: u64,
-        accept: impl Fn(&ResolvedMethod, usize) -> bool,
-    ) -> Option<(ResolvedMethod, Vec<Arc<Class>>)> {
-        if dependent_method_key == 0
-            || !iface.is_linked()
-            || !iface.is_interface()
-            || resolved.method.is_static()
-        {
-            return None;
+    if groups.len() < 2 {
+        return None;
+    }
+    let (dom_idx, (dom_method, dom_list)) = groups
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (_, list))| list.len())?;
+    let dom_count = dom_list.len();
+    let excluded_len: usize = groups
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != dom_idx)
+        .map(|(_, (_, list))| list.len())
+        .sum();
+    if dom_count < 2 || excluded_len == 0 || excluded_len > 4 || dom_count <= excluded_len {
+        return None;
+    }
+    let dominant = dom_method.clone();
+    let mut excluded = Vec::with_capacity(excluded_len);
+    for (i, (_, list)) in groups.into_iter().enumerate() {
+        if i != dom_idx {
+            excluded.extend(list);
         }
-        let mut worklist = vec![iface.clone()];
-        let mut visited = AHashSet::default();
-        let mut groups: Vec<(ResolvedMethod, Vec<Arc<Class>>)> = Vec::new();
+    }
+    Some((dominant, excluded))
+}
 
-        while let Some(cls) = worklist.pop() {
-            let ptr = Arc::as_ptr(&cls) as usize;
-            if !visited.insert(ptr) {
-                continue;
-            }
-            if cls.is_interface() {
-                if let Some(impls) = self.interface_impls.get(&ptr) {
-                    worklist.extend(impls.iter().cloned());
+/// Concurrent read-snapshot -> unlocked method-selection -> version-validated dependency query
+/// for a unique concrete `invokevirtual` (`is_interface == false`) or public `invokeinterface`
+/// (`is_interface == true`) implementation of `resolved` under `base`.
+pub(super) fn query_single_target(
+    lock: &RwLock<ChaRegistry>,
+    base: &Arc<Class>,
+    resolved: &ResolvedMethod,
+    dependent_method_key: usize,
+    compile_id: u64,
+    is_interface: bool,
+) -> Option<ResolvedMethod> {
+    if !can_query_cha_target(base, resolved, dependent_method_key, is_interface) {
+        return None;
+    }
+    let base_ptr = Arc::as_ptr(base) as usize;
+    let cache_key: ChaQueryKey = (
+        base_ptr,
+        Arc::as_ptr(&resolved.declaring_class) as usize,
+        Arc::as_ptr(&resolved.method) as usize,
+        is_interface,
+    );
+
+    loop {
+        let (version, candidates) = {
+            let cha = lock.read();
+            let ver = cha.hierarchy_version;
+            if let Some(cached) = cha.single_cache.get(&cache_key) {
+                let target = cached.as_ref()?.clone();
+                if cha.has_dependency(
+                    base_ptr,
+                    dependent_method_key,
+                    compile_id,
+                    &target,
+                    resolved,
+                    is_interface,
+                ) {
+                    return Some(target);
                 }
-                continue;
+                drop(cha);
+                let mut cha = lock.write();
+                if cha.hierarchy_version != ver {
+                    continue;
+                }
+                cha.record_dependency(
+                    base_ptr,
+                    dependent_method_key,
+                    compile_id,
+                    &target,
+                    resolved,
+                    is_interface,
+                );
+                return Some(target);
             }
-            if let Some(subs) = self.subclasses.get(&ptr) {
-                worklist.extend(subs.iter().cloned());
-            }
-            let is_abstract = cls
-                .class_file()
-                .access_flags
-                .contains(ClassAccessFlags::ABSTRACT);
-            if is_abstract {
-                continue;
-            }
-            let selected = cls.select_concrete_method(resolved).ok()?;
-            if !selected.method.is_public() {
-                return None;
-            }
-            if let Some((_, list)) = groups.iter_mut().find(|(rm, _)| {
-                Arc::ptr_eq(&rm.declaring_class, &selected.declaring_class)
-                    && Arc::ptr_eq(&rm.method, &selected.method)
-            }) {
-                list.push(cls);
-            } else {
-                groups.push((selected, vec![cls]));
-            }
-        }
+            (ver, cha.collect_concrete_candidates(base, is_interface))
+        };
 
-        if groups.len() < 2 {
-            return None;
+        let computed = evaluate_single_target(&candidates, resolved, is_interface);
+
+        let mut cha = lock.write();
+        if cha.hierarchy_version != version {
+            continue;
         }
-        let (dom_idx, (dom_method, dom_list)) = groups
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, list))| list.len())?;
-        let dom_count = dom_list.len();
-        let excluded_len: usize = groups
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != dom_idx)
-            .map(|(_, (_, list))| list.len())
-            .sum();
-        if dom_count < 2
-            || excluded_len == 0
-            || excluded_len > 4
-            || dom_count <= excluded_len
-            || !accept(dom_method, excluded_len)
-        {
-            return None;
-        }
-        let dominant = dom_method.clone();
-        let mut excluded = Vec::with_capacity(excluded_len);
-        for (i, (_, list)) in groups.into_iter().enumerate() {
-            if i != dom_idx {
-                excluded.extend(list);
+        cha.insert_single_cache(cache_key, computed.clone());
+        let target = computed?;
+        cha.record_dependency(
+            base_ptr,
+            dependent_method_key,
+            compile_id,
+            &target,
+            resolved,
+            is_interface,
+        );
+        return Some(target);
+    }
+}
+
+/// Concurrent read-snapshot -> unlocked method-selection -> version-validated dependency query
+/// for a dominant concrete `invokevirtual` (`is_interface == false`) or public `invokeinterface`
+/// (`is_interface == true`) implementation of `resolved` under `base`.
+pub(super) fn query_dominant_target(
+    lock: &RwLock<ChaRegistry>,
+    base: &Arc<Class>,
+    resolved: &ResolvedMethod,
+    dependent_method_key: usize,
+    compile_id: u64,
+    is_interface: bool,
+    accept: impl Fn(&ResolvedMethod, usize) -> bool,
+) -> Option<DominantResult> {
+    if !can_query_cha_target(base, resolved, dependent_method_key, is_interface) {
+        return None;
+    }
+    let base_ptr = Arc::as_ptr(base) as usize;
+    let cache_key: ChaQueryKey = (
+        base_ptr,
+        Arc::as_ptr(&resolved.declaring_class) as usize,
+        Arc::as_ptr(&resolved.method) as usize,
+        is_interface,
+    );
+
+    loop {
+        let (version, candidates) = {
+            let cha = lock.read();
+            let ver = cha.hierarchy_version;
+            if let Some(cached) = cha.dominant_cache.get(&cache_key) {
+                let (dom, excl) = cached.as_ref()?;
+                if !accept(dom, excl.len()) {
+                    return None;
+                }
+                let result = (dom.clone(), excl.clone());
+                if cha.has_dependency(
+                    base_ptr,
+                    dependent_method_key,
+                    compile_id,
+                    &result.0,
+                    resolved,
+                    is_interface,
+                ) {
+                    return Some(result);
+                }
+                drop(cha);
+                let mut cha = lock.write();
+                if cha.hierarchy_version != ver {
+                    continue;
+                }
+                cha.record_dependency(
+                    base_ptr,
+                    dependent_method_key,
+                    compile_id,
+                    &result.0,
+                    resolved,
+                    is_interface,
+                );
+                return Some(result);
             }
+            (ver, cha.collect_concrete_candidates(base, is_interface))
+        };
+
+        let computed = evaluate_dominant_target(&candidates, resolved, is_interface);
+
+        let mut cha = lock.write();
+        if cha.hierarchy_version != version {
+            continue;
         }
-        self.record_dependency(
-            Arc::as_ptr(iface) as usize,
+        cha.insert_dominant_cache(cache_key, computed.clone());
+        let (dominant, excluded) = computed?;
+        if !accept(&dominant, excluded.len()) {
+            return None;
+        }
+        cha.record_dependency(
+            base_ptr,
             dependent_method_key,
             compile_id,
             &dominant,
             resolved,
-            true,
+            is_interface,
         );
-        Some((dominant, excluded))
+        return Some((dominant, excluded));
     }
 }
 
@@ -867,6 +973,90 @@ mod tests {
         let unloaded = AHashSet::from([Arc::as_ptr(&tag_impl) as usize]);
         cha.on_classes_unloaded(&unloaded, &AHashSet::new());
         assert!(!cha.finish_compile(unload_id));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_cha_caches_dominant_queries_and_invalidates_on_link() -> crate::Result<()> {
+        let cha = RwLock::new(ChaRegistry::default());
+        let object = make_class(
+            "java/lang/Object",
+            None,
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[],
+        )?;
+        let base = make_class(
+            "test/BaseOp",
+            Some(object.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[("eval", "()I")],
+        )?;
+        let inh1 = make_class(
+            "test/Inh1",
+            Some(base.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[],
+        )?;
+        let inh2 = make_class(
+            "test/Inh2",
+            Some(base.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[],
+        )?;
+        let ov1 = make_class(
+            "test/Ov1",
+            Some(base.clone()),
+            vec![],
+            ClassAccessFlags::PUBLIC,
+            &[("eval", "()I")],
+        )?;
+        {
+            let mut reg = cha.write();
+            for c in [&object, &base, &inh1, &inh2, &ov1] {
+                reg.record_linked(c);
+            }
+        }
+        let eval_resolved = base.resolve_method("eval", "()I")?;
+        let cid = cha.write().begin_compile();
+        // 3 classes inherit `BaseOp.eval`, 1 (`Ov1`) overrides -> dominant target = `BaseOp.eval`.
+        let (dom, excl) =
+            query_dominant_target(&cha, &base, &eval_resolved, 0x99, cid, false, |_, _| true)
+                .expect("dominant target should be found");
+        assert!(Arc::ptr_eq(&dom.declaring_class, &base));
+        assert_eq!(excl.len(), 1);
+        assert!(excl.first().is_some_and(|c| Arc::ptr_eq(c, &ov1)));
+        assert_eq!(cha.read().dominant_cache.len(), 1);
+
+        // Second query hits cache and reuses existing dependency without write lock.
+        let (dom2, excl2) =
+            query_dominant_target(&cha, &base, &eval_resolved, 0x99, cid, false, |_, _| true)
+                .expect("cached dominant target");
+        assert!(Arc::ptr_eq(&dom2.declaring_class, &base));
+        assert_eq!(excl2.len(), 1);
+
+        // Linking 4 more overriding subclasses pushes `excluded_len` to 5 (> 4): cache clears,
+        // dependency invalidates, and dominant query returns `None` via early exit.
+        for i in 2..=5 {
+            let ov = make_class(
+                &format!("test/Ov{i}"),
+                Some(base.clone()),
+                vec![],
+                ClassAccessFlags::PUBLIC,
+                &[("eval", "()I")],
+            )?;
+            cha.write().record_linked(&ov);
+        }
+        assert!(cha.write().finish_compile(cid));
+        let cid2 = cha.write().begin_compile();
+        assert!(
+            query_dominant_target(&cha, &base, &eval_resolved, 0x99, cid2, false, |_, _| true)
+                .is_none()
+        );
+        assert!(!cha.write().finish_compile(cid2));
         Ok(())
     }
 }

@@ -286,9 +286,61 @@ struct InterpretedTarget {
     method: Arc<Method>,
 }
 
+/// Recorded active native Fast-JIT shadow-frame segment materialized on demand when stack
+/// inspection (`Thread::frames`, `current_frame`, `AccessController`, etc.) occurs.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LazyShadowSegment {
+    pub(crate) base_entry_len: usize,
+    pub(crate) shadow_frame_top: usize,
+    pub(crate) entry_shadow_frame_top: usize,
+    pub(crate) exclude_top_frame: bool,
+}
+
+/// Undo action returned by `Thread::push_lazy_shadow_segment` and consumed on `Drop`.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LazyShadowGuardAction {
+    Noop,
+    Pop,
+    Restore(LazyShadowSegment),
+}
+
 #[derive(Debug)]
 pub(crate) struct JavaStack {
     pub(crate) entries: Vec<StackEntry>,
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    pub(crate) lazy_shadows: Vec<LazyShadowSegment>,
     pub(super) free_frames: Vec<Arc<Frame>>,
     cached_frames: [Option<Arc<Frame>>; CACHED_FRAME_SLOTS],
     cached_frame_count: usize,
@@ -308,6 +360,18 @@ impl JavaStack {
         let entry_capacity = max_slots.saturating_add(STACK_OVERFLOW_RESERVE_SLOTS);
         Self {
             entries: Vec::with_capacity(entry_capacity),
+            #[cfg(all(
+                not(target_family = "wasm"),
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            ))]
+            lazy_shadows: Vec::new(),
             free_frames: Vec::new(),
             cached_frames: std::array::from_fn(|_| None),
             cached_frame_count: 0,
@@ -644,6 +708,106 @@ impl JavaStack {
             .collect()
     }
 
+    /// Materializes the complete Java call stack, interleaving any active native lazy Fast-JIT
+    /// shadow segments in exact outermost-to-innermost order.
+    pub(super) fn frames_materialized(&self, thread: &Weak<Thread>) -> Vec<Arc<Frame>> {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        if !self.lazy_shadows.is_empty() {
+            let mut out = Vec::with_capacity(self.entries.len() + self.lazy_shadows.len() * 4);
+            for (i, entry) in self.entries.iter().enumerate() {
+                out.push(entry.frame.clone());
+                let depth_after = i + 1;
+                for seg in &self.lazy_shadows {
+                    if seg.base_entry_len != depth_after {
+                        continue;
+                    }
+                    let (entry_bci, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+                    if let Some(bci) = entry_bci {
+                        entry.frame.set_program_counter(bci);
+                    }
+                    for (class, method, bci) in extra {
+                        let frame = Arc::new(Frame::new(thread, &class, &method));
+                        frame.set_program_counter(bci);
+                        out.push(frame);
+                    }
+                }
+            }
+            return out;
+        }
+        let _ = thread;
+        self.frames()
+    }
+
+    /// Returns the logical innermost frame, materializing the top lazy shadow frame if active.
+    pub(super) fn current_frame_materialized(&self, thread: &Weak<Thread>) -> Result<Arc<Frame>> {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        if let Some(seg) = self.lazy_shadows.last()
+            && seg.base_entry_len == self.entries.len()
+        {
+            let (entry_bci, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+            if let Some(bci) = entry_bci
+                && let Some(entry) = self.entries.last()
+            {
+                entry.frame.set_program_counter(bci);
+            }
+            if let Some((class, method, bci)) = extra.into_iter().last() {
+                let frame = Arc::new(Frame::new(thread, &class, &method));
+                frame.set_program_counter(bci);
+                return Ok(frame);
+            }
+        }
+        let _ = thread;
+        let entry = self
+            .entries
+            .last()
+            .ok_or_else(|| InternalError("No frame".to_string()))?;
+        Ok(entry.frame.clone())
+    }
+
+    /// Returns the logical frame count including any active lazy Fast-JIT shadow frames.
+    pub(super) fn materialized_frame_count(&self) -> usize {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        if !self.lazy_shadows.is_empty() {
+            let mut extra_total = 0usize;
+            for seg in &self.lazy_shadows {
+                let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+                extra_total += extra.len();
+            }
+            return self.entries.len() + extra_total;
+        }
+        self.entries.len()
+    }
+
     pub(super) fn push(
         &mut self,
         frame: Arc<Frame>,
@@ -756,19 +920,7 @@ impl JavaStack {
         Ok(())
     }
 
-    #[cfg(any(
-        target_family = "wasm",
-        all(
-            target_endian = "little",
-            target_pointer_width = "64",
-            not(any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_os = "dragonfly",
-                target_os = "solaris"
-            ))
-        )
-    ))]
+    #[cfg(target_family = "wasm")]
     pub(super) fn push_fast_shadow_frame(&mut self, frame: Arc<Frame>) {
         // Mirror an already-active native Fast-JIT shadow frame without charging Java stack slots,
         // so stack-trace synchronization still succeeds during StackOverflowError construction.

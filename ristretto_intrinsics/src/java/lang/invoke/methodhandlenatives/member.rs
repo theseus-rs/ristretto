@@ -452,6 +452,7 @@ pub(super) fn member_field_type(mirror: &Value) -> Result<Option<FieldType>> {
 pub(crate) async fn member_field_offset<T: Thread + 'static>(
     thread: &T,
     member: &Value,
+    is_static: bool,
 ) -> Result<i64> {
     let (owner, name, ty) = {
         let member = member.as_object_ref()?;
@@ -471,7 +472,12 @@ pub(crate) async fn member_field_offset<T: Thread + 'static>(
     else {
         return Err(NoSuchFieldError(name).into());
     };
-    Ok(i64::try_from(declaring.field_storage_slot(&field)?)?)
+    let offset = if is_static {
+        declaring.field_storage_slot(&field)?
+    } else {
+        declaring.field_byte_offset_for(&field)?
+    };
+    Ok(i64::try_from(offset)?)
 }
 
 #[intrinsic_method(
@@ -483,7 +489,7 @@ pub async fn object_field_offset<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let member_name = parameters.pop()?;
-    let offset = member_field_offset(&*thread, &member_name).await?;
+    let offset = member_field_offset(&*thread, &member_name, false).await?;
     Ok(Some(Value::Long(offset)))
 }
 
@@ -510,7 +516,7 @@ pub async fn static_field_offset<T: Thread + 'static>(
     mut parameters: Parameters,
 ) -> Result<Option<Value>> {
     let member_name = parameters.pop()?;
-    let offset = member_field_offset(&*thread, &member_name).await?;
+    let offset = member_field_offset(&*thread, &member_name, true).await?;
     // Mark this as a static field offset by setting the high bit
     let offset = offset | STATIC_FIELD_OFFSET_MASK;
     Ok(Some(Value::Long(offset)))

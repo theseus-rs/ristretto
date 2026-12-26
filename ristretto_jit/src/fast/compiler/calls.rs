@@ -5,6 +5,7 @@ mod inlining;
 mod intrinsics;
 mod jdk_intrinsics;
 mod speculative;
+mod unsafe_intrinsics;
 
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(super) use ic_dispatch::build_tid_hash_table;
@@ -14,8 +15,8 @@ use intrinsics::{
     emit_string_latin1_equals, emit_string_latin1_hash_code, emit_system_arraycopy_fast_path,
 };
 use jdk_intrinsics::{
-    emit_integer_value_of_fast_path, emit_string_equals, emit_string_hash_code_fast_path,
-    emit_string_substring_fast_path,
+    emit_integer_value_of_fast_path, emit_reference_refers_to0_fast_path, emit_string_equals,
+    emit_string_hash_code_fast_path, emit_string_substring_fast_path,
 };
 use speculative::try_emit_planned_invoke;
 
@@ -201,6 +202,24 @@ pub(super) fn emit_invoke(
                 emit.barrier_elision.record_non_null(recv);
                 return Ok(());
             }
+            KnownIntrinsic::UnsafeLoadFence | KnownIntrinsic::UnsafeStoreFence => {
+                let recv = stack.pop_object(builder)?;
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                emit.barrier_elision.record_non_null(recv);
+                if emit.isa.name() != "x64" {
+                    builder.ins().fence();
+                }
+                return Ok(());
+            }
+            KnownIntrinsic::UnsafeFullFence => {
+                let recv = stack.pop_object(builder)?;
+                let refs = stack_live_refs(stack);
+                emit.emit_null_check(builder, locals, &refs, recv, bci)?;
+                emit.barrier_elision.record_non_null(recv);
+                builder.ins().fence();
+                return Ok(());
+            }
         }
     }
 
@@ -337,19 +356,22 @@ pub(super) fn emit_invoke(
         }
     }
 
-    if try_emit_planned_invoke(
-        emit,
-        builder,
-        locals,
-        stack,
-        bci,
-        target,
-        cp_idx,
-        has_recv,
-        kind_code,
-        &param_types,
-        ret_type.as_ref(),
-    )? {
+    let unsafe_op = unsafe_intrinsics::classify_unsafe_op(emit.constant_pool, target);
+    if unsafe_op.is_none()
+        && try_emit_planned_invoke(
+            emit,
+            builder,
+            locals,
+            stack,
+            bci,
+            target,
+            cp_idx,
+            has_recv,
+            kind_code,
+            &param_types,
+            ret_type.as_ref(),
+        )?
+    {
         return Ok(());
     }
 
@@ -632,6 +654,43 @@ pub(super) fn emit_invoke(
         let call_ic_fallback = builder.create_block();
         builder.set_cold_block(call_ic_fallback);
         emit_integer_value_of_fast_path(emit, builder, &raw_args, il, call_ic_fallback, done_block);
+        builder.seal_block(call_ic_fallback);
+        builder.switch_to_block(call_ic_fallback);
+    } else if super::is_reference_refers_to_call(
+        emit.constant_pool,
+        target,
+        emit.inliner,
+        emit.declaring_class_ptr,
+    ) && raw_args.len() == 2
+        && let Some(referent_off) = emit.inliner.resolve_reference_referent_offset()
+    {
+        has_jdk_fast_path = true;
+        let call_ic_fallback = builder.create_block();
+        builder.set_cold_block(call_ic_fallback);
+        emit_reference_refers_to0_fast_path(
+            emit,
+            builder,
+            &raw_args,
+            referent_off,
+            call_ic_fallback,
+            done_block,
+        );
+        builder.seal_block(call_ic_fallback);
+        builder.switch_to_block(call_ic_fallback);
+    } else if let Some(op) = unsafe_op
+        && raw_args.len() == op.expected_raw_args()
+    {
+        has_jdk_fast_path = true;
+        let call_ic_fallback = builder.create_block();
+        builder.set_cold_block(call_ic_fallback);
+        unsafe_intrinsics::emit_unsafe_inline_fast_path(
+            emit,
+            builder,
+            op,
+            &raw_args,
+            call_ic_fallback,
+            done_block,
+        );
         builder.seal_block(call_ic_fallback);
         builder.switch_to_block(call_ic_fallback);
     }

@@ -1297,8 +1297,18 @@ pub(super) fn precount_method(
                         && super::super::is_string_substring_call(constant_pool, target);
                     let is_integer_value_of = inliner.resolve_integer_layout().is_some()
                         && super::super::is_integer_value_of_call(constant_pool, target);
-                    let is_fast_jdk_intrinsic =
-                        is_string_hash_code || is_string_substring || is_integer_value_of;
+                    let is_reference_refers_to =
+                        inliner.resolve_reference_referent_offset().is_some()
+                            && super::super::is_reference_refers_to_call(
+                                constant_pool,
+                                target,
+                                inliner,
+                                declaring_class_ptr,
+                            );
+                    let is_fast_jdk_intrinsic = is_string_hash_code
+                        || is_string_substring
+                        || is_integer_value_of
+                        || is_reference_refers_to;
                     if is_string_substring || is_integer_value_of {
                         state.has_allocs = true;
                         if is_hot {

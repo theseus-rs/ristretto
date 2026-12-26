@@ -200,3 +200,27 @@ pub use ristretto_types::{
 };
 pub use thread::Thread;
 pub use vm::VM;
+
+/// Bounds glibc per-thread malloc arenas on Linux GNU targets when `MALLOC_ARENA_MAX` is unset.
+///
+/// Prevents multi-threaded JVM workloads (Tokio, JIT, GC, and native libraries) from retaining
+/// dozens of 64 MiB per-thread native heap arenas.
+#[cfg_attr(
+    all(target_os = "linux", target_env = "gnu", not(miri)),
+    expect(
+        unsafe_code,
+        reason = "calls glibc mallopt(M_ARENA_MAX, 4) during startup before spawning worker threads"
+    )
+)]
+pub fn tune_native_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            // SAFETY: `mallopt(M_ARENA_MAX, 4)` is a standard glibc process-wide tuning call safe
+            // to invoke during startup before spawning worker threads.
+            unsafe {
+                let _ = libc::mallopt(libc::M_ARENA_MAX, 4);
+            }
+        }
+    }
+}

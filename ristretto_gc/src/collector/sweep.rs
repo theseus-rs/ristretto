@@ -20,6 +20,8 @@ impl GarbageCollector {
         cycle_id: u64,
     ) {
         let mut local_empty = Vec::new();
+        let mut local_recyclable = Vec::new();
+        let mut local_old_recyclable = Vec::new();
         let mut swept_objects = 0usize;
         let mut swept_bytes = 0usize;
         let mut promoted_objects = 0usize;
@@ -61,7 +63,7 @@ impl GarbageCollector {
                         local_empty.push(blk);
                     } else if hdr.count_old_lines() <= RECYCLE_LINE_LIMIT {
                         hdr.publish_swept_lines_with_old();
-                        self.arena.push_recyclable_block(blk);
+                        local_recyclable.push(blk);
                     } else {
                         hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                     }
@@ -124,13 +126,13 @@ impl GarbageCollector {
                     if combined_live_lines <= OLD_RECYCLE_LINE_LIMIT {
                         hdr.merge_curr_into_old_lines(new_total_objs, new_total_bytes);
                         hdr.publish_swept_lines_with_old();
-                        self.arena.push_recyclable_block(blk);
+                        local_recyclable.push(blk);
                     } else {
                         hdr.publish_swept_lines_with_old();
                         hdr.clear_old_lines();
                         hdr.generation.store(GEN_OLD, Ordering::Release);
                         if combined_live_lines <= RECYCLE_LINE_LIMIT {
-                            self.arena.push_old_recyclable_block(blk);
+                            local_old_recyclable.push(blk);
                         } else {
                             hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                         }
@@ -138,7 +140,7 @@ impl GarbageCollector {
                 } else {
                     hdr.publish_swept_lines_with_old();
                     if combined_live_lines <= RECYCLE_LINE_LIMIT {
-                        self.arena.push_recyclable_block(blk);
+                        local_recyclable.push(blk);
                     } else {
                         hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                     }
@@ -223,7 +225,7 @@ impl GarbageCollector {
                 if current_gen == GEN_YOUNG {
                     hdr.publish_swept_lines();
                     if live_lines <= RECYCLE_LINE_LIMIT {
-                        self.arena.push_recyclable_block(blk);
+                        local_recyclable.push(blk);
                     } else {
                         hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                     }
@@ -235,7 +237,7 @@ impl GarbageCollector {
                     hdr.generation.store(GEN_MIXED, Ordering::Release);
                     hdr.age.store(0, Ordering::Relaxed);
                     hdr.publish_swept_lines();
-                    self.arena.push_recyclable_block(blk);
+                    local_recyclable.push(blk);
                 } else {
                     old_live_bytes = old_live_bytes.saturating_add(live_bytes);
                     hdr.clear_old_lines();
@@ -243,13 +245,18 @@ impl GarbageCollector {
                     hdr.age.store(0, Ordering::Relaxed);
                     hdr.publish_swept_lines();
                     if live_lines <= RECYCLE_LINE_LIMIT {
-                        self.arena.push_old_recyclable_block(blk);
+                        local_old_recyclable.push(blk);
                     } else {
                         hdr.state.store(BLOCK_STATE_FULL, Ordering::Release);
                     }
                 }
             }
         }
+
+        // Publish batch recyclable pools under one lock acquisition per sweep batch instead of
+        // per block, eliminating sweep-worker mutex contention.
+        self.arena.push_recyclable_blocks(&local_recyclable);
+        self.arena.push_old_recyclable_blocks(&local_old_recyclable);
 
         // Apply batch sweep stats immediately.
         if swept_objects > 0 {
@@ -351,7 +358,10 @@ impl GarbageCollector {
             self.types
                 .get_compiled(hdr.type_id)
                 .map_or(HEADER_SIZE, |entry| {
-                    entry.descriptor.total_alloc_size(hdr.aux).max(HEADER_SIZE)
+                    entry
+                        .descriptor
+                        .total_alloc_size_from_header(hdr)
+                        .max(HEADER_SIZE)
                 })
         }
     }
@@ -399,7 +409,7 @@ impl GarbageCollector {
                                         hdr.has_ref_objects.store(true, Ordering::Release);
                                         let size = entry
                                             .descriptor
-                                            .total_alloc_size(obj.aux)
+                                            .total_alloc_size_from_header(obj)
                                             .max(HEADER_SIZE);
                                         self.arena.mark_card_range_for_addr(obj_hdr, 0, size);
                                     }
@@ -434,7 +444,7 @@ impl GarbageCollector {
             let mut cycle = lock(&self.cycle);
             std::mem::take(&mut cycle.empty_blocks)
         };
-        let decommit = kind == CollectionKind::Full && empty.len() > 32;
+        let decommit = kind == CollectionKind::Full;
         self.arena.reclaim_empty_blocks(&empty, decommit);
 
         // 2. Single-pass O(N) Arena LOS sweep (Native Unix), honoring G1-TAMS (`born_cycle_id < cur_cycle`).
@@ -830,6 +840,8 @@ impl GarbageCollector {
             let _ = self
                 .arena
                 .trim_idle_blocks_to_target(pacing_out.trim_keep_bytes);
+        } else if kind == CollectionKind::Full {
+            self.arena.decommit_dirty_free_spans();
         }
 
         // Publish `CycleStage::Idle` and advance cycle generation ONLY AFTER all statistics,

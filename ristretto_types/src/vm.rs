@@ -142,6 +142,12 @@ pub trait VM: Send + Sync {
     /// Get the resource manager for type-erased per-VM resource storage.
     fn resource_manager(&self) -> &ResourceManager;
 
+    /// Optional fast cached accessor for this VM's [`crate::ClassRegistry`], bypassing
+    /// `ResourceManager` `RwLock` + `TypeId` lookup on hot reflection/mirror paths.
+    fn class_registry(&self) -> Option<&Arc<crate::ClassRegistry>> {
+        None
+    }
+
     /// Returns the attached headful or virtual display backend, if configured.
     fn display_backend(&self) -> Option<Arc<dyn DisplayBackend>> {
         None

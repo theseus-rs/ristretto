@@ -40,6 +40,8 @@ use crate::fast::compiler::{jit_cos, jit_drem, jit_frem, jit_sin};
 use crate::fast::wasm_backend::CompileTarget;
 #[cfg(not(target_family = "wasm"))]
 use cranelift::codegen::MachReloc;
+#[cfg(target_os = "linux")]
+use cranelift::codegen::binemit::Reloc;
 use cranelift::codegen::ir::{ExtFuncData, ExternalName, Function, UserExternalName};
 #[cfg(not(target_family = "wasm"))]
 use cranelift::codegen::isa::OwnedTargetIsa;
@@ -487,12 +489,241 @@ impl HelperDecls {
 }
 
 /// Shared [`JITModule`] arena owned jointly by [`FastCompiler`](super::FastCompiler) and all
+/// Dense W^X dual-mapped executable code chunk on Linux (`memfd_create` mapped once `RW` and once
+/// `RX`). Eliminates per-function 4 KiB page rounding waste and per-function `mprotect` TLB
+/// shootdowns while preserving strict W^X (no virtual page is ever simultaneously writable and
+/// executable).
+#[cfg(target_os = "linux")]
+struct DualMapChunk {
+    rw_base: *mut u8,
+    rx_base: *const u8,
+    capacity: usize,
+    cursor: usize,
+}
+
+// SAFETY: `DualMapChunk` owns exclusive `mmap` regions synchronized by `SharedJitArena::module`.
+#[cfg(target_os = "linux")]
+unsafe impl Send for DualMapChunk {}
+
+#[cfg(target_os = "linux")]
+impl DualMapChunk {
+    fn new(capacity: usize, helper_slots: &[usize]) -> io::Result<Self> {
+        let cap = (capacity.max(4096) + 4095) & !4095;
+        // SAFETY: valid NUL-terminated name and flags for `memfd_create`.
+        let fd = unsafe { libc::memfd_create(c"ristretto-jit".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let cap_off =
+            libc::off_t::try_from(cap).map_err(|_| io::Error::other("chunk size overflow"))?;
+        // SAFETY: `fd` is a valid anonymous memfd owned by this scope.
+        let trunc_rc = unsafe { libc::ftruncate(fd, cap_off) };
+        if trunc_rc != 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: closing owned `fd`.
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+        // SAFETY: creating disjoint `RW` and `RX` aliases backed by `fd` (strict W^X).
+        let rw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                cap,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if rw == libc::MAP_FAILED || rw.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: closing owned `fd`.
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(err);
+        }
+        // SAFETY: creating read+execute alias backed by `fd`.
+        let rx = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                cap,
+                libc::PROT_READ | libc::PROT_EXEC,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        // SAFETY: kernel retains the shmem object via the active mappings; close `fd` immediately.
+        unsafe {
+            libc::close(fd);
+        }
+        if rx == libc::MAP_FAILED || rx.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: `rw` was successfully mapped with size `cap`.
+            unsafe {
+                libc::munmap(rw, cap);
+            }
+            return Err(err);
+        }
+        let mut chunk = Self {
+            rw_base: rw.cast::<u8>(),
+            rx_base: rx.cast::<u8>(),
+            capacity: cap,
+            cursor: 0,
+        };
+        #[cfg(target_arch = "x86_64")]
+        chunk.init_x86_64_trampoline_table(helper_slots);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = helper_slots;
+        Ok(chunk)
+    }
+
+    /// Writes a 16-byte shared PLT+GOT slot per runtime helper at the start of this chunk:
+    /// `[0xff, 0x25, 0x02, 0x00, 0x00, 0x00, 0x90, 0x90, <u64 helper_addr>]`
+    /// (`jmp qword ptr [rip + 2]; nop; nop; dq helper_addr`).
+    /// Every function in this chunk shares these entries for `X86CallPLTRel4`, external
+    /// `X86CallPCRel4`, and `X86GOTPCRel4` relocations.
+    #[cfg(target_arch = "x86_64")]
+    fn init_x86_64_trampoline_table(&mut self, helper_slots: &[usize]) {
+        const ENTRY_BYTES: usize = 16;
+        let table_bytes = helper_slots.len().saturating_mul(ENTRY_BYTES);
+        if table_bytes > self.capacity {
+            return;
+        }
+        for (slot, &addr) in helper_slots.iter().enumerate() {
+            let base = slot * ENTRY_BYTES;
+            // SAFETY: `base + 16 <= table_bytes <= self.capacity` inside `rw_base`.
+            unsafe {
+                let dst = self.rw_base.add(base);
+                std::ptr::copy_nonoverlapping(
+                    [0xffu8, 0x25, 0x02, 0x00, 0x00, 0x00, 0x90, 0x90].as_ptr(),
+                    dst,
+                    8,
+                );
+                std::ptr::write_unaligned(dst.add(8).cast::<u64>(), addr as u64);
+            }
+        }
+        self.cursor = table_bytes;
+    }
+
+    fn try_alloc(&mut self, len: usize, align: usize) -> Option<(usize, *mut u8, *const u8)> {
+        let align = align.max(16).next_power_of_two();
+        let mask = align - 1;
+        let aligned = self.cursor.checked_add(mask)? & !mask;
+        let end = aligned.checked_add(len)?;
+        if end > self.capacity {
+            return None;
+        }
+        self.cursor = end;
+        // SAFETY: `aligned..end` lies strictly inside `[0, self.capacity)` of both mappings.
+        unsafe {
+            Some((
+                aligned,
+                self.rw_base.add(aligned),
+                self.rx_base.add(aligned),
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DualMapChunk {
+    fn drop(&mut self) {
+        // SAFETY: `SharedJitArena::drop` guarantees no executing code references these mappings.
+        unsafe {
+            libc::munmap(self.rx_base.cast_mut().cast(), self.capacity);
+            libc::munmap(self.rw_base.cast(), self.capacity);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct DualMapArena {
+    chunks: Vec<DualMapChunk>,
+    next_chunk_size: usize,
+    disabled: bool,
+    live_chunks: Arc<AtomicUsize>,
+    allocated_chunks: Arc<AtomicUsize>,
+}
+
+#[cfg(target_os = "linux")]
+impl DualMapArena {
+    fn new(live_chunks: Arc<AtomicUsize>, allocated_chunks: Arc<AtomicUsize>) -> Self {
+        Self {
+            chunks: Vec::new(),
+            next_chunk_size: INITIAL_CHUNK_BYTES,
+            disabled: false,
+            live_chunks,
+            allocated_chunks,
+        }
+    }
+
+    fn alloc(
+        &mut self,
+        len: usize,
+        align: usize,
+        helper_slots: &[usize],
+    ) -> Option<(usize, *mut u8, *const u8)> {
+        if self.disabled {
+            return None;
+        }
+        if let Some(last) = self.chunks.last_mut()
+            && let Some(ptrs) = last.try_alloc(len, align)
+        {
+            return Some(ptrs);
+        }
+        let header_bytes = helper_slots.len().saturating_mul(16);
+        let reserve = self.next_chunk_size.max(
+            header_bytes
+                .saturating_add(len)
+                .saturating_add(align.max(16)),
+        );
+        if let Ok(mut chunk) = DualMapChunk::new(reserve, helper_slots) {
+            self.next_chunk_size = self.next_chunk_size.saturating_mul(2).min(MAX_CHUNK_BYTES);
+            self.live_chunks.fetch_add(1, Ordering::Relaxed);
+            self.allocated_chunks.fetch_add(1, Ordering::Relaxed);
+            let ptrs = chunk.try_alloc(len, align);
+            self.chunks.push(chunk);
+            ptrs
+        } else {
+            self.disabled = true;
+            None
+        }
+    }
+
+    fn free_all(&mut self) {
+        let count = self.chunks.len();
+        self.chunks.clear();
+        if count > 0 {
+            self.live_chunks.fetch_sub(count, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ArenaPublishState {
+    module: Option<JITModule>,
+    dual_map: DualMapArena,
+}
+
+#[cfg(all(not(target_family = "wasm"), not(target_os = "linux")))]
+struct ArenaPublishState {
+    module: Option<JITModule>,
+}
+
 /// [`FastFunction`](super::abi::FastFunction)s published into it.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct SharedJitArena {
     helper_symbols: Vec<(String, usize)>,
+    #[cfg(target_os = "linux")]
+    helper_addrs: ahash::AHashMap<u32, (usize, usize)>,
+    #[cfg(target_os = "linux")]
+    helper_slot_addrs: Vec<usize>,
     helper_decls: HelperDecls,
-    module: Mutex<Option<JITModule>>,
+    state: Mutex<ArenaPublishState>,
     stats: Arc<ArenaStats>,
 }
 
@@ -518,27 +749,60 @@ impl SharedJitArena {
         jit_builder.symbol(symbols::SIN, jit_sin as *const u8);
         jit_builder.symbol(symbols::COS, jit_cos as *const u8);
         let mut snapshot = Vec::with_capacity(helper_symbols.len());
+        #[cfg(target_os = "linux")]
+        let mut name_to_addr: ahash::AHashMap<&str, usize> = ahash::AHashMap::from([
+            (symbols::FREM, jit_frem as *const () as usize),
+            (symbols::DREM, jit_drem as *const () as usize),
+            (symbols::SIN, jit_sin as *const () as usize),
+            (symbols::COS, jit_cos as *const () as usize),
+        ]);
         for &(name, ptr) in helper_symbols {
             jit_builder.symbol(name, ptr);
             snapshot.push((name.to_owned(), ptr as usize));
+            #[cfg(target_os = "linux")]
+            {
+                name_to_addr.insert(name, ptr as usize);
+            }
         }
         jit_builder.memory_provider(Box::new(ChunkedArenaProvider::new(
             Arc::clone(&stats.live_chunks),
             Arc::clone(&stats.allocated_chunks),
         )));
         let mut jit_module = JITModule::new(jit_builder);
+        #[cfg(target_os = "linux")]
+        let mut helper_addrs: ahash::AHashMap<u32, (usize, usize)> = ahash::AHashMap::new();
+        #[cfg(target_os = "linux")]
+        let mut helper_slot_addrs: Vec<usize> = Vec::new();
         let helper_decls =
             HelperDecls::build(CompileTarget::Native(target_isa.as_ref()), |name, sig| {
-                jit_module
+                let id = jit_module
                     .declare_function(name, Linkage::Import, &sig)
                     .map(cranelift::module::FuncId::as_u32)
-                    .map_err(|e| InternalError(format!("Failed to declare {name}: {e}")))
+                    .map_err(|e| InternalError(format!("Failed to declare {name}: {e}")))?;
+                #[cfg(target_os = "linux")]
+                if let Some(&addr) = name_to_addr.get(name) {
+                    let slot = helper_slot_addrs.len();
+                    helper_slot_addrs.push(addr);
+                    helper_addrs.insert(id, (slot, addr));
+                }
+                Ok(id)
             })?;
         stats.module_count.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             helper_symbols: snapshot,
+            #[cfg(target_os = "linux")]
+            helper_addrs,
+            #[cfg(target_os = "linux")]
+            helper_slot_addrs,
             helper_decls,
-            module: Mutex::new(Some(jit_module)),
+            state: Mutex::new(ArenaPublishState {
+                module: Some(jit_module),
+                #[cfg(target_os = "linux")]
+                dual_map: DualMapArena::new(
+                    Arc::clone(&stats.live_chunks),
+                    Arc::clone(&stats.allocated_chunks),
+                ),
+            }),
             stats,
         })
     }
@@ -558,6 +822,159 @@ impl SharedJitArena {
         &self.helper_decls
     }
 
+    /// Attempts to publish `code_bytes` densely into the Linux dual-mapped `RW`/`RX` arena with
+    /// zero `mprotect` syscalls and 16-byte packing. Returns `None` (falling back cleanly to
+    /// `JITModule`) if any relocation uses an unsupported target or kind, or if `memfd_create`
+    /// is unavailable in the host environment.
+    #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "pre-validates and patches all supported x86_64/aarch64 relocations into dual-mapped RW/RX chunks atomically"
+    )]
+    fn try_publish_dual_map(
+        &self,
+        dual_map: &mut DualMapArena,
+        func: &Function,
+        alignment: u64,
+        code_bytes: &[u8],
+        mach_relocs: &[MachReloc],
+    ) -> Option<*const u8> {
+        // Pre-validate every relocation before reserving space in the chunk so a fallback leaves
+        // zero wasted bytes behind.
+        enum ResolvedReloc {
+            Abs8 {
+                offset: usize,
+                value: u64,
+            },
+            PcRel4Self {
+                offset: usize,
+                delta: i32,
+            },
+            #[cfg(target_arch = "x86_64")]
+            ChunkPcRel4 {
+                offset: usize,
+                target_chunk_offset: i64,
+                addend: i64,
+            },
+        }
+        let mut resolved = Vec::with_capacity(mach_relocs.len());
+        for reloc in mach_relocs {
+            let offset = usize::try_from(reloc.offset).ok()?;
+            let codegen::RelocTarget::ExternalName(ExternalName::User(user_ref)) = reloc.target
+            else {
+                return None;
+            };
+            let ext = &func.params.user_named_funcs()[user_ref];
+            let is_self = ext.namespace == SELF_CALL_NAMESPACE && ext.index == 0;
+            match reloc.kind {
+                Reloc::Abs8 => {
+                    if is_self || ext.namespace != 0 || offset.checked_add(8)? > code_bytes.len() {
+                        return None;
+                    }
+                    let &(_, target) = self.helper_addrs.get(&ext.index)?;
+                    let value = (target as u64).wrapping_add_signed(reloc.addend);
+                    resolved.push(ResolvedReloc::Abs8 { offset, value });
+                }
+                Reloc::X86PCRel4 => {
+                    if !is_self || offset.checked_add(4)? > code_bytes.len() {
+                        return None;
+                    }
+                    let delta = reloc.addend.checked_sub(i64::from(reloc.offset))?;
+                    let delta = i32::try_from(delta).ok()?;
+                    resolved.push(ResolvedReloc::PcRel4Self { offset, delta });
+                }
+                Reloc::X86CallPCRel4 | Reloc::X86CallPLTRel4 => {
+                    if offset.checked_add(4)? > code_bytes.len() {
+                        return None;
+                    }
+                    if is_self {
+                        let delta = reloc.addend.checked_sub(i64::from(reloc.offset))?;
+                        let delta = i32::try_from(delta).ok()?;
+                        resolved.push(ResolvedReloc::PcRel4Self { offset, delta });
+                    } else {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            if ext.namespace != 0 {
+                                return None;
+                            }
+                            let &(slot, _) = self.helper_addrs.get(&ext.index)?;
+                            let target_chunk_offset = i64::try_from(slot.checked_mul(16)?).ok()?;
+                            resolved.push(ResolvedReloc::ChunkPcRel4 {
+                                offset,
+                                target_chunk_offset,
+                                addend: reloc.addend,
+                            });
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        return None;
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                Reloc::X86GOTPCRel4 => {
+                    if is_self || ext.namespace != 0 || offset.checked_add(4)? > code_bytes.len() {
+                        return None;
+                    }
+                    let &(slot, _) = self.helper_addrs.get(&ext.index)?;
+                    let target_chunk_offset =
+                        i64::try_from(slot.checked_mul(16)?.checked_add(8)?).ok()?;
+                    resolved.push(ResolvedReloc::ChunkPcRel4 {
+                        offset,
+                        target_chunk_offset,
+                        addend: reloc.addend,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        let align = usize::try_from(alignment).unwrap_or(16).max(16);
+        let (chunk_offset, write_ptr, exec_ptr) =
+            dual_map.alloc(code_bytes.len(), align, &self.helper_slot_addrs)?;
+        #[cfg(target_arch = "x86_64")]
+        let chunk_offset_i64 = i64::try_from(chunk_offset).ok()?;
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = chunk_offset;
+        // SAFETY: `write_ptr` points to a fresh exclusively-owned writable region of `code_bytes.len()`
+        // bytes inside our `memfd_create` RW alias.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code_bytes.as_ptr(), write_ptr, code_bytes.len());
+            for item in resolved {
+                match item {
+                    ResolvedReloc::Abs8 { offset, value } => {
+                        std::ptr::write_unaligned(write_ptr.add(offset).cast::<u64>(), value);
+                    }
+                    ResolvedReloc::PcRel4Self { offset, delta } => {
+                        std::ptr::write_unaligned(write_ptr.add(offset).cast::<i32>(), delta);
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    ResolvedReloc::ChunkPcRel4 {
+                        offset,
+                        target_chunk_offset,
+                        addend,
+                    } => {
+                        let at_chunk_offset = chunk_offset_i64 + i64::try_from(offset).ok()?;
+                        let delta =
+                            i32::try_from(target_chunk_offset - at_chunk_offset + addend).ok()?;
+                        std::ptr::write_unaligned(write_ptr.add(offset).cast::<i32>(), delta);
+                    }
+                }
+            }
+        }
+        // Ensure all instruction bytes and patched relocations are visible before publishing `exec_ptr`.
+        std::sync::atomic::fence(Ordering::Release);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: flush data cache and invalidate instruction cache for `exec_ptr..exec_ptr + len` on ARM64.
+        unsafe {
+            unsafe extern "C" {
+                fn __clear_cache(start: *mut u8, end: *mut u8);
+            }
+            __clear_cache(
+                exec_ptr.cast_mut(),
+                exec_ptr.cast_mut().add(code_bytes.len()),
+            );
+        }
+        Some(exec_ptr)
+    }
+
     /// Publishes already-compiled machine code bytes into the shared [`JITModule`], applies
     /// relocations, flips only the newly allocated pages to `RX`, and returns the callable
     /// function entry pointer.
@@ -570,10 +987,23 @@ impl SharedJitArena {
         mach_relocs: &[MachReloc],
     ) -> Result<*const u8> {
         let mut guard = self
-            .module
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(jit_module) = guard.as_mut() else {
+        #[cfg(target_os = "linux")]
+        if let Some(code) = self.try_publish_dual_map(
+            &mut guard.dual_map,
+            func,
+            alignment,
+            code_bytes,
+            mach_relocs,
+        ) {
+            self.stats
+                .compiled_functions
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(code);
+        }
+        let Some(jit_module) = guard.module.as_mut() else {
             return Err(InternalError("shared JIT arena already freed".to_owned()));
         };
         let func_id = jit_module.declare_anonymous_function(signature)?;
@@ -606,11 +1036,13 @@ impl SharedJitArena {
 #[cfg(not(target_family = "wasm"))]
 impl Drop for SharedJitArena {
     fn drop(&mut self) {
-        let module = match self.module.get_mut() {
-            Ok(m) => m,
+        let state = match self.state.get_mut() {
+            Ok(s) => s,
             Err(e) => e.into_inner(),
         };
-        if let Some(module) = module.take() {
+        #[cfg(target_os = "linux")]
+        state.dual_map.free_all();
+        if let Some(module) = state.module.take() {
             // SAFETY: this `Arc<SharedJitArena>` is the final owner of every `FastFunction` and
             // `FastCompiler` referencing this module's executable memory.
             unsafe {
@@ -636,6 +1068,7 @@ mod tests {
         aux_offset: 12,
         block_mask: 0x7FFF,
         obj_start_bitmap_offset: 0,
+        mark_bitmap_offset: 0,
         inline_cards_offset: 0,
         max_immix_object_size: 8192,
         card_shift: 9,
@@ -739,6 +1172,12 @@ mod tests {
 
         assert_eq!(compiler.arena_module_count(), 1);
         assert!(live_chunks.load(Ordering::Relaxed) >= 1);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(
+            live_chunks.load(Ordering::Relaxed),
+            1,
+            "64 small methods must pack densely into a single 512 KiB DualMapChunk on Linux x86_64"
+        );
 
         // Dropping the compiler while compiled functions remain live must keep executable pages mapped.
         drop(compiler);
@@ -773,6 +1212,13 @@ mod tests {
             coop_yield_pending: 0,
             bias_mark_pattern: 0,
             class_mirrors: std::ptr::null(),
+            native_mem_occupancy: std::ptr::null(),
+            cached_jni_env: std::ptr::null_mut(),
+            gc_slot_state: std::ptr::null_mut(),
+            gc_slot_shadow_frame_top: std::ptr::null_mut(),
+            gc_slot_tlab_epoch: std::ptr::null(),
+            instance_meta: std::ptr::null(),
+            primary_displays: std::ptr::null(),
         };
         for (func, offset) in &functions {
             // SAFETY: `func` still retains `Arc<SharedJitArena>` keeping code pages RX.
@@ -918,6 +1364,13 @@ mod tests {
             coop_yield_pending: 0,
             bias_mark_pattern: 0,
             class_mirrors: std::ptr::null(),
+            native_mem_occupancy: std::ptr::null(),
+            cached_jni_env: std::ptr::null_mut(),
+            gc_slot_state: std::ptr::null_mut(),
+            gc_slot_shadow_frame_top: std::ptr::null_mut(),
+            gc_slot_tlab_epoch: std::ptr::null(),
+            instance_meta: std::ptr::null(),
+            primary_displays: std::ptr::null(),
         };
         // SAFETY: `func` is a finalized native JIT function compiled in `compiler`'s arena.
         let out = unsafe { func.call_raw(&raw mut ctx, &[10]) };

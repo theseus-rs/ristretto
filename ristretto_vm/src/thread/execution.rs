@@ -455,14 +455,32 @@ impl Thread {
         &self,
         class: &Arc<Class>,
         method: &Arc<Method>,
-        parameters: &[impl RustValue],
+        parameters: Vec<Value>,
         call_site_type: Option<&Value>,
     ) -> Result<Option<Value>> {
         // Ordinary Java calls routed through Fast-JIT slow paths are bounded by Java stack
         // capacity (`max_java_stack_size`) and `InterpreterFuture` stack growth rather than
         // reflective `MAX_NATIVE_REENTRY_DEPTH`, matching interpreted bytecode dispatch.
-        self.execute_inner(class, method, parameters, call_site_type, false)
+        // Passing owned `Vec<Value>` directly avoids redundant `process_values` cloning + GC root
+        // registration on every slow-path call.
+        crate::native_stack::InterpreterFuture::new(async {
+            let mut execution = std::pin::pin!(self.execute_values_in_context(
+                class,
+                method,
+                parameters,
+                call_site_type,
+                false,
+            ));
+            std::future::poll_fn(|cx| {
+                if let Some(context) = &self.gc_context {
+                    context.with(|| execution.as_mut().poll(cx))
+                } else {
+                    execution.as_mut().poll(cx)
+                }
+            })
             .await
+        })
+        .await
     }
 
     async fn execute_inner(
@@ -527,6 +545,25 @@ impl Thread {
         call_site_type: Option<&Value>,
         charge_native_reentry: bool,
     ) -> Result<Option<Value>> {
+        let parameters = process_values(self, parameters).await?;
+        self.execute_values_in_context(
+            class,
+            method,
+            parameters,
+            call_site_type,
+            charge_native_reentry,
+        )
+        .await
+    }
+
+    async fn execute_values_in_context(
+        &self,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        parameters: Vec<Value>,
+        call_site_type: Option<&Value>,
+        charge_native_reentry: bool,
+    ) -> Result<Option<Value>> {
         let _native_reentry = if !charge_native_reentry || crate::native_stack::in_compiled_stack()
         {
             None
@@ -537,7 +574,6 @@ impl Thread {
         if !crate::native_stack::in_compiled_stack() {
             self.check_native_stack(class, method)?;
         }
-        let parameters = process_values(self, parameters).await?;
         let base_depth = self.stack.read().entries.len();
         let mut boundary = ExecutionBoundary {
             thread: self,

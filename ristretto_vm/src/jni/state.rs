@@ -19,12 +19,12 @@ use ristretto_intrinsics::native_library::{
     JniLibraryHook, JniVersion, NativeLibraries, libraries as native_libraries, library_stem,
 };
 use ristretto_types::Thread as _;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt::{self, Debug, Formatter};
 use std::ptr::{NonNull, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::ThreadId;
 
@@ -36,6 +36,11 @@ thread_local! {
     /// back registered function pointers before `dlclose()`.
     static ONLOAD_REGISTERED_NATIVES: RefCell<Vec<Vec<RegisteredNativeUndo>>> =
         const { RefCell::new(Vec::new()) };
+    /// Active `(runtime_ptr, logical_tid, env_ptr)` pinned by an enclosing [`FastJniPin`] on the
+    /// current OS thread so nested `execute_fast` frames inherit `cached_jni_env` with zero locks.
+    #[cfg(not(target_family = "wasm"))]
+    static CURRENT_FAST_JNI_ENV: Cell<(usize, u64, *mut JniEnvBox)> =
+        const { Cell::new((0, 0, null_mut())) };
 }
 
 struct RegisteredNativeUndo {
@@ -333,10 +338,24 @@ pub(crate) struct JniEnvBox {
     pub(crate) thread: Arc<Thread>,
     pub(crate) owner_os_thread: Mutex<ThreadId>,
     pub(crate) local_refs: Mutex<LocalRefTable>,
+    /// Lock-free dirty bit set whenever any local reference or user local frame is created on
+    /// this `JniEnvBox`, allowing zero-mutex cleanup when top-level primitive native calls exit.
+    pub(crate) has_local_refs: AtomicBool,
     pub(crate) pending_exception: Mutex<Option<Value>>,
+    /// Lock-free mirror of `pending_exception.is_some()`, avoiding mutex lock on every JNI return.
+    pub(crate) has_pending_exception: AtomicBool,
+    /// Raw `Arc<Class>` pointer of the currently executing direct-JNI native method (`0` if none),
+    /// pinned by the stub's `FastIcTable::owners` so `FindClass` honors the native class's loader
+    /// without eagerly mirroring `thread.stack`.
+    pub(crate) active_native_class: AtomicUsize,
+    /// Raw `Arc<Method>` pointer of the currently executing direct-JNI native method (`0` if none).
+    pub(crate) active_native_method: AtomicUsize,
     pub(crate) critical_depth: AtomicU32,
     /// Number of active `NativeCallEnvGuard` scopes currently borrowing this `JniEnvBox`.
     pub(crate) native_call_depth: AtomicU32,
+    /// Number of active [`FastJniPin`] scopes keeping this `JniEnvBox` pinned in `env_stacks`
+    /// across a synchronous Fast-JIT invocation so direct JNI stubs skip `env_state.lock()`.
+    pub(crate) fast_pin_count: AtomicU32,
     /// Number of active `run_async` / `block_on_upcall` frames on this `JniEnvBox` (only when
     /// `> 0` is cross-OS-thread logical reuse eligible on a `current_thread` Tokio helper).
     pub(crate) in_upcall_depth: AtomicU32,
@@ -365,11 +384,16 @@ impl JniEnvBox {
 
     /// Creates a new local reference in this thread's active local frame.
     pub(crate) fn new_local_ref(&self, value: &Value) -> jobject {
+        if value.is_null() {
+            return null_mut();
+        }
+        self.has_local_refs.store(true, Ordering::Release);
         self.local_refs.lock().add(value)
     }
 
     /// Creates a new local reference for a rooted [`GcObject`].
     pub(crate) fn new_local_ref_gc(&self, gc_obj: GcObject) -> jobject {
+        self.has_local_refs.store(true, Ordering::Release);
         self.local_refs.lock().add_gc(gc_obj)
     }
 
@@ -403,23 +427,51 @@ impl JniEnvBox {
     }
 
     /// Returns `true` if there is a pending Java exception on this `JNIEnv`.
+    #[inline]
     pub(crate) fn has_pending_exception(&self) -> bool {
-        self.pending_exception.lock().is_some()
+        self.has_pending_exception.load(Ordering::Acquire)
     }
 
     /// Stores a pending Java `Throwable` exception on this `JNIEnv`.
     pub(crate) fn set_pending_exception(&self, throwable: Value) {
         *self.pending_exception.lock() = Some(throwable);
+        self.has_pending_exception.store(true, Ordering::Release);
     }
 
     /// Takes and clears the pending Java exception, if any.
+    #[inline]
     pub(crate) fn take_pending_exception(&self) -> Option<Value> {
-        self.pending_exception.lock().take()
+        if !self.has_pending_exception.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self.pending_exception.lock();
+        self.has_pending_exception.store(false, Ordering::Release);
+        guard.take()
     }
 
     /// Clones the pending Java exception without clearing it.
     pub(crate) fn peek_pending_exception(&self) -> Option<Value> {
+        if !self.has_pending_exception.load(Ordering::Acquire) {
+            return None;
+        }
         self.pending_exception.lock().clone()
+    }
+
+    /// Returns the defining [`Class`] of the active direct-JNI native method on this `JNIEnv`, if
+    /// one is currently executing.
+    #[inline]
+    pub(crate) fn active_native_class_arc(&self) -> Option<Arc<Class>> {
+        let ptr = self.active_native_class.load(Ordering::Acquire);
+        if ptr == 0 {
+            return None;
+        }
+        let raw = ptr as *const Class;
+        // SAFETY: `active_native_class` is set from an `Arc<Class>` pinned in the active JNI
+        // stub's `FastIcTable::owners` for the entire duration of the native call.
+        unsafe {
+            Arc::increment_strong_count(raw);
+            Some(Arc::from_raw(raw))
+        }
     }
 
     /// Upgrades the owning [`VM`] weak reference.
@@ -797,22 +849,38 @@ impl JniRuntime {
 
     /// Invalidates all cached native method pointers belonging to `class_ptr`.
     pub(crate) fn invalidate_natives_for_class(&self, class_ptr: usize) {
-        let mut cache = self.resolved_natives.write();
-        self.native_cache_epoch.fetch_add(1, Ordering::AcqRel);
-        cache.retain(|&(c_ptr, _), entry| {
-            c_ptr != class_ptr && entry.class.strong_count() > 0 && entry.method.strong_count() > 0
-        });
+        {
+            let mut cache = self.resolved_natives.write();
+            self.native_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            cache.retain(|&(c_ptr, _), entry| {
+                c_ptr != class_ptr
+                    && entry.class.strong_count() > 0
+                    && entry.method.strong_count() > 0
+            });
+        }
+        if let Some(vm) = self.vm.upgrade()
+            && let Some(compiler) = vm.compiler()
+        {
+            compiler.invalidate_jni_trampolines_for_class(class_ptr);
+        }
     }
 
     /// Invalidates all cached native method pointers owned by library `lib_handle` before unload.
     pub(crate) fn invalidate_natives_for_library(&self, lib_handle: i64) {
-        let mut cache = self.resolved_natives.write();
-        self.native_cache_epoch.fetch_add(1, Ordering::AcqRel);
-        cache.retain(|_, entry| {
-            entry.lib_handle != lib_handle
-                && entry.class.strong_count() > 0
-                && entry.method.strong_count() > 0
-        });
+        {
+            let mut cache = self.resolved_natives.write();
+            self.native_cache_epoch.fetch_add(1, Ordering::AcqRel);
+            cache.retain(|_, entry| {
+                entry.lib_handle != lib_handle
+                    && entry.class.strong_count() > 0
+                    && entry.method.strong_count() > 0
+            });
+        }
+        if let Some(vm) = self.vm.upgrade()
+            && let Some(compiler) = vm.compiler()
+        {
+            compiler.invalidate_all_jni_trampolines();
+        }
     }
 
     /// Looks up an explicitly registered native function pointer without allocating temporary
@@ -926,9 +994,14 @@ impl JniRuntime {
             thread,
             owner_os_thread: Mutex::new(os_tid),
             local_refs: Mutex::new(LocalRefTable::new()),
+            has_local_refs: AtomicBool::new(false),
             pending_exception: Mutex::new(None),
+            has_pending_exception: AtomicBool::new(false),
+            active_native_class: AtomicUsize::new(0),
+            active_native_method: AtomicUsize::new(0),
             critical_depth: AtomicU32::new(0),
             native_call_depth: AtomicU32::new(initial_depth),
+            fast_pin_count: AtomicU32::new(0),
             in_upcall_depth: AtomicU32::new(0),
             is_attached_foreign,
             is_daemon,
@@ -966,18 +1039,20 @@ impl JniRuntime {
                 return;
             }
             state.env_by_logical_thread.remove(&logical_tid);
-            // Active native call guard will observe `unlinked` and free on drop.
-            (env_ref.native_call_depth.load(Ordering::Acquire) == 0).then(|| {
-                Self::unlink_env_addr(&mut state, addr);
-                addr
-            })
+            // Active native call guard or FastJniPin will observe `unlinked` and free on drop.
+            (env_ref.native_call_depth.load(Ordering::Acquire) == 0
+                && env_ref.fast_pin_count.load(Ordering::Acquire) == 0)
+                .then(|| {
+                    Self::unlink_env_addr(&mut state, addr);
+                    addr
+                })
         };
         if let Some(addr) = to_free {
             let ptr = std::ptr::with_exposed_provenance_mut::<JniEnvBox>(addr);
             // SAFETY: `addr` had `native_call_depth == 0` and was completely unlinked under lock.
             let boxed = unsafe { Box::from_raw(ptr) };
             boxed.local_refs.lock().clear();
-            let _ = boxed.pending_exception.lock().take();
+            let _ = boxed.take_pending_exception();
             drop(boxed);
         }
     }
@@ -998,7 +1073,9 @@ impl JniRuntime {
             let top_ptr = std::ptr::with_exposed_provenance_mut::<JniEnvBox>(top_addr);
             // SAFETY: `top_ptr` is owned by `state.env_stacks` while we hold `state`.
             let top_ref = unsafe { &*top_ptr };
-            if !top_ref.is_attached_foreign || top_ref.native_call_depth.load(Ordering::Acquire) > 0
+            if !top_ref.is_attached_foreign
+                || top_ref.native_call_depth.load(Ordering::Acquire) > 0
+                || top_ref.fast_pin_count.load(Ordering::Acquire) > 0
             {
                 return Err(());
             }
@@ -1011,10 +1088,141 @@ impl JniRuntime {
         // SAFETY: `ptr` had `native_call_depth == 0` and was completely unlinked under `env_state`.
         let boxed = unsafe { Box::from_raw(ptr) };
         boxed.local_refs.lock().clear();
-        let _ = boxed.pending_exception.lock().take();
+        let _ = boxed.take_pending_exception();
         let thread = boxed.thread.clone();
         drop(boxed);
         Ok(Some(thread))
+    }
+
+    /// Returns the already-pinned `*mut JniEnvBox` (as `*mut u8`) if an enclosing `FastJniPin`
+    /// on the current OS thread already owns the persistent `JniEnvBox` for `(self, thread)`,
+    /// enabling nested `execute_fast` frames to enter the inline direct-JNI stub with zero locks.
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    pub(crate) fn current_os_thread_fast_jni_env(
+        self: &Arc<Self>,
+        thread: &Arc<Thread>,
+    ) -> *mut u8 {
+        if self.is_shut_down() {
+            return null_mut();
+        }
+        let rt_ptr = Arc::as_ptr(self) as usize;
+        let logical_tid = thread.id();
+        let (cached_rt, cached_tid, env_ptr) = CURRENT_FAST_JNI_ENV.get();
+        if cached_rt == rt_ptr && cached_tid == logical_tid && !env_ptr.is_null() {
+            env_ptr.cast::<u8>()
+        } else {
+            null_mut()
+        }
+    }
+
+    /// Pins the persistent per-Java-thread [`JniEnvBox`] onto the current OS thread's `env_stacks`
+    /// for the duration of a synchronous Fast-JIT invocation (`execute_fast` / `execute_fast_osr`)
+    /// so subsequent direct C-ABI JNI calls run completely lock-free without touching `env_state`
+    /// or `owner_os_thread`.
+    ///
+    /// Supports re-entrant pinning on the same `(os_tid, thread)` when `native_call_depth == 0`.
+    /// Returns `None` if the runtime is shutting down, an unrelated `JNIEnv` is active on this OS
+    /// thread's stack, or the thread's env is foreign-attached / currently inside a native call.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn try_acquire_fast_jni_pin(
+        self: &Arc<Self>,
+        thread: &Arc<Thread>,
+    ) -> Option<FastJniPin> {
+        if self.is_shut_down() {
+            return None;
+        }
+        if thread.id() == 1 {
+            self.set_primordial_thread(thread);
+        }
+        let os_tid = std::thread::current().id();
+        let logical_tid = thread.id();
+        let rt_ptr = Arc::as_ptr(self) as usize;
+
+        let mut state = self.env_state.lock();
+        if state.shut_down {
+            return None;
+        }
+        let top_addr = state
+            .env_stacks
+            .get(&os_tid)
+            .and_then(|s| s.last().copied());
+
+        if let Some(&addr) = state.env_by_logical_thread.get(&logical_tid) {
+            if top_addr.is_some_and(|top| top != addr) {
+                return None;
+            }
+            let ptr = std::ptr::with_exposed_provenance_mut::<JniEnvBox>(addr);
+            // SAFETY: `ptr` is registered in `state.env_by_logical_thread` while we hold `state`.
+            let env_ref = unsafe { &*ptr };
+            if !Arc::ptr_eq(&env_ref.thread, thread)
+                || env_ref.is_attached_foreign
+                || env_ref.native_call_depth.load(Ordering::Acquire) != 0
+            {
+                return None;
+            }
+            let prev_os_thread = {
+                let mut owner = env_ref.owner_os_thread.lock();
+                let prev = *owner;
+                if env_ref.fast_pin_count.load(Ordering::Acquire) > 0 && prev != os_tid {
+                    return None;
+                }
+                *owner = os_tid;
+                (prev != os_tid).then_some(prev)
+            };
+            env_ref.fast_pin_count.fetch_add(1, Ordering::AcqRel);
+            let pushed_os_stack = top_addr != Some(addr);
+            if pushed_os_stack {
+                state.env_stacks.entry(os_tid).or_default().push(addr);
+            }
+            let prev_tls = CURRENT_FAST_JNI_ENV.replace((rt_ptr, logical_tid, ptr));
+            return Some(FastJniPin {
+                runtime: Arc::clone(self),
+                env_ptr: ptr,
+                prev_os_thread,
+                pushed_os_stack,
+                prev_tls,
+            });
+        }
+
+        if top_addr.is_some() {
+            return None;
+        }
+
+        // Allocate a fresh persistent per-Java-thread `JniEnvBox` with `fast_pin_count == 1`.
+        let functions = self.native_interface_ptr();
+        let env_box = Box::into_raw(Box::new(JniEnvBox {
+            functions,
+            java_vm: self.java_vm_box_ptr(),
+            vm: self.vm.clone(),
+            runtime: Arc::clone(self),
+            thread: Arc::clone(thread),
+            owner_os_thread: Mutex::new(os_tid),
+            local_refs: Mutex::new(LocalRefTable::new()),
+            has_local_refs: AtomicBool::new(false),
+            pending_exception: Mutex::new(None),
+            has_pending_exception: AtomicBool::new(false),
+            active_native_class: AtomicUsize::new(0),
+            active_native_method: AtomicUsize::new(0),
+            critical_depth: AtomicU32::new(0),
+            native_call_depth: AtomicU32::new(0),
+            fast_pin_count: AtomicU32::new(1),
+            in_upcall_depth: AtomicU32::new(0),
+            is_attached_foreign: false,
+            is_daemon: false,
+            check_jni: self.check_jni,
+        }));
+        let addr = env_box.expose_provenance();
+        state.env_stacks.entry(os_tid).or_default().push(addr);
+        state.env_by_logical_thread.insert(logical_tid, addr);
+        let prev_tls = CURRENT_FAST_JNI_ENV.replace((rt_ptr, logical_tid, env_box));
+        Some(FastJniPin {
+            runtime: Arc::clone(self),
+            env_ptr: env_box,
+            prev_os_thread: None,
+            pushed_os_stack: true,
+            prev_tls,
+        })
     }
 
     /// Enters a native call scope for `thread` on the current OS thread.
@@ -1166,9 +1374,11 @@ impl JniRuntime {
                 // SAFETY: Every pointer came from `Box::into_raw` and cannot be freed
                 // concurrently while we hold `state`.
                 let env_ref = unsafe { &*ptr };
+                env_ref.has_local_refs.store(false, Ordering::Release);
                 env_ref.local_refs.lock().clear();
-                let _ = env_ref.pending_exception.lock().take();
+                let _ = env_ref.take_pending_exception();
                 if env_ref.native_call_depth.load(Ordering::Acquire) == 0
+                    && env_ref.fast_pin_count.load(Ordering::Acquire) == 0
                     && free_set.insert(env_addr)
                 {
                     free_list.push(env_addr);
@@ -1313,12 +1523,16 @@ impl Drop for NativeCallEnvGuard {
             let prev_depth = env.native_call_depth.fetch_sub(1, Ordering::AcqRel);
             if prev_depth == 1 {
                 if !env.is_attached_foreign {
-                    env.local_refs.lock().clear();
-                    let _ = env.pending_exception.lock().take();
+                    if env.has_local_refs.swap(false, Ordering::AcqRel) {
+                        env.local_refs.lock().clear();
+                    }
+                    let _ = env.take_pending_exception();
                 }
                 let unlinked = !env.is_attached_foreign
                     && state.env_by_logical_thread.get(&env.thread.id()).copied() != Some(env_addr);
-                if state.shut_down || self.is_transient || unlinked {
+                if env.fast_pin_count.load(Ordering::Acquire) == 0
+                    && (state.shut_down || self.is_transient || unlinked)
+                {
                     JniRuntime::unlink_env_addr(&mut state, env_addr);
                     true
                 } else {
@@ -1330,11 +1544,86 @@ impl Drop for NativeCallEnvGuard {
         };
 
         if should_free {
-            // SAFETY: `self.env_ptr` reached `native_call_depth == 0` and was completely unlinked
-            // from `env_stacks` and `env_by_logical_thread` while holding `env_state.lock()`.
+            // SAFETY: `self.env_ptr` reached `native_call_depth == 0 && fast_pin_count == 0` and
+            // was completely unlinked from `env_stacks` and `env_by_logical_thread` while holding
+            // `env_state.lock()`.
             let boxed = unsafe { Box::from_raw(self.env_ptr) };
             boxed.local_refs.lock().clear();
-            let _ = boxed.pending_exception.lock().take();
+            let _ = boxed.take_pending_exception();
+            drop(boxed);
+        }
+    }
+}
+
+/// Scoped pin keeping a Java thread's persistent [`JniEnvBox`] registered on the current OS
+/// thread's `env_stacks` across a synchronous Fast-JIT invocation so direct C-ABI JNI stubs can
+/// run completely lock-free.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct FastJniPin {
+    runtime: Arc<JniRuntime>,
+    env_ptr: *mut JniEnvBox,
+    prev_os_thread: Option<ThreadId>,
+    pushed_os_stack: bool,
+    prev_tls: (usize, u64, *mut JniEnvBox),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl FastJniPin {
+    /// Returns the raw pinned `*mut JniEnvBox` pointer.
+    #[inline]
+    pub(crate) const fn env_ptr(&self) -> *mut JniEnvBox {
+        self.env_ptr
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for FastJniPin {
+    fn drop(&mut self) {
+        CURRENT_FAST_JNI_ENV.set(self.prev_tls);
+        let env_addr = self.env_ptr.addr();
+        let prev_tid = self.prev_os_thread.take();
+        let should_free = {
+            let mut state = self.runtime.env_state.lock();
+            // SAFETY: `self.env_ptr` is pinned by `fast_pin_count > 0` until decremented below.
+            let env = unsafe { &*self.env_ptr };
+            if self.pushed_os_stack {
+                let cur_tid = std::thread::current().id();
+                if let Some(stack) = state.env_stacks.get_mut(&cur_tid)
+                    && let Some(pos) = stack.iter().rposition(|&a| a == env_addr)
+                {
+                    stack.remove(pos);
+                    if stack.is_empty() {
+                        state.env_stacks.remove(&cur_tid);
+                    }
+                }
+            }
+            if let Some(prev_tid) = prev_tid {
+                *env.owner_os_thread.lock() = prev_tid;
+            }
+            let prev_pin = env.fast_pin_count.fetch_sub(1, Ordering::AcqRel);
+            if prev_pin == 1 && env.native_call_depth.load(Ordering::Acquire) == 0 {
+                if env.has_local_refs.swap(false, Ordering::AcqRel) {
+                    env.local_refs.lock().clear();
+                }
+                let _ = env.take_pending_exception();
+                let unlinked =
+                    state.env_by_logical_thread.get(&env.thread.id()).copied() != Some(env_addr);
+                if state.shut_down || unlinked {
+                    JniRuntime::unlink_env_addr(&mut state, env_addr);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_free {
+            // SAFETY: `self.env_ptr` reached `fast_pin_count == 0 && native_call_depth == 0` and
+            // was completely unlinked from both maps while holding `env_state.lock()`.
+            let boxed = unsafe { Box::from_raw(self.env_ptr) };
+            boxed.local_refs.lock().clear();
+            let _ = boxed.take_pending_exception();
             drop(boxed);
         }
     }
@@ -2008,6 +2297,46 @@ mod tests {
             scope.rollback(&runtime);
         }
         assert_eq!(runtime.find_cached_native(&str_cls, &intern), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reentrant_fast_jni_pin_inherits_tls_and_restores_cleanly() -> Result<()> {
+        let vm = VM::new(ConfigurationBuilder::default().build()?).await?;
+        let runtime = vm.jni_runtime().clone();
+        let thread = vm.primordial_thread().await?;
+
+        assert!(
+            runtime.current_os_thread_fast_jni_env(&thread).is_null(),
+            "no TLS env before first pin"
+        );
+        {
+            let outer_pin = runtime
+                .try_acquire_fast_jni_pin(&thread)
+                .expect("outer fast JNI pin should succeed");
+            let env_ptr = outer_pin.env_ptr().cast::<u8>();
+            assert_eq!(
+                runtime.current_os_thread_fast_jni_env(&thread),
+                env_ptr,
+                "nested execute_fast on same OS thread should inherit cached_jni_env via TLS"
+            );
+            {
+                let inner_pin = runtime
+                    .try_acquire_fast_jni_pin(&thread)
+                    .expect("re-entrant same-thread fast JNI pin should succeed");
+                assert_eq!(inner_pin.env_ptr(), outer_pin.env_ptr());
+                assert_eq!(runtime.current_os_thread_fast_jni_env(&thread), env_ptr);
+            }
+            assert_eq!(
+                runtime.current_os_thread_fast_jni_env(&thread),
+                env_ptr,
+                "outer TLS pin must remain active after inner pin drops"
+            );
+        }
+        assert!(
+            runtime.current_os_thread_fast_jni_env(&thread).is_null(),
+            "TLS env must clear after outer pin drops"
+        );
         Ok(())
     }
 }

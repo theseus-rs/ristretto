@@ -11,6 +11,20 @@ use tokio::sync::watch;
 
 use ristretto_gc::sync::{Mutex, RwLock};
 
+/// Granularity bit-shift of the lock-free managed-memory occupancy bitmap (`2 MiB` buckets).
+pub const MANAGED_OCCUPANCY_SHIFT: u32 = 21;
+/// Byte size of one managed-memory occupancy bucket (`2 MiB`).
+pub const MANAGED_OCCUPANCY_BUCKET_BYTES: usize = 1 << MANAGED_OCCUPANCY_SHIFT;
+/// Number of 2 MiB buckets in the pinned managed-memory occupancy bitmap (`4096` bits = `512` B).
+pub const MANAGED_OCCUPANCY_BITS: usize = 4096;
+/// Number of `u64` words in the pinned managed-memory occupancy bitmap.
+pub const MANAGED_OCCUPANCY_WORDS: usize = MANAGED_OCCUPANCY_BITS / 64;
+
+#[cfg(not(target_family = "wasm"))]
+const _: () = assert!(
+    size_of::<AtomicU64>() == size_of::<u64>() && align_of::<AtomicU64>() == align_of::<u64>()
+);
+
 const MAX_NATIVE_ALLOCATION_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum number of freed range tombstones retained to detect use-after-free accesses.
 const MAX_FREED_TOMBSTONES: usize = 16_384;
@@ -752,17 +766,18 @@ impl FreedRanges {
     }
 
     /// Records a freed native allocation and retains its backing buffer in quarantine until
-    /// eviction, returning any evicted buffers so the caller can drop them after releasing locks
-    /// and after their tombstones have already been removed.
+    /// eviction, returning `(quarantined, evicted)` where `evicted` contains any evicted
+    /// `(base, len, buffer)` entries so the caller can clear occupancy bits and drop buffers
+    /// after their tombstones have already been removed.
     #[cfg(not(target_family = "wasm"))]
     fn insert_quarantined(
         &mut self,
         base: i64,
         len: usize,
         buffer: RwLock<ManagedBuffer>,
-    ) -> Vec<RwLock<ManagedBuffer>> {
+    ) -> (bool, Vec<(i64, usize, RwLock<ManagedBuffer>)>) {
         if len == 0 || len > MAX_FREED_QUARANTINE_BYTES {
-            return vec![buffer];
+            return (false, vec![(base, len, buffer)]);
         }
         let mut evicted = Vec::new();
         while self.ranges.len() >= MAX_FREED_TOMBSTONES
@@ -774,7 +789,7 @@ impl FreedRanges {
             if let Some(old_len) = self.ranges.remove(&oldest) {
                 self.quarantined_bytes = self.quarantined_bytes.saturating_sub(old_len);
                 if let Some(old_buf) = self.quarantined.remove(&oldest) {
-                    evicted.push(old_buf);
+                    evicted.push((oldest, old_len, old_buf));
                 }
             }
         }
@@ -782,7 +797,7 @@ impl FreedRanges {
         self.quarantined.insert(base, buffer);
         self.quarantined_bytes = self.quarantined_bytes.saturating_add(len);
         self.order.push_back(base);
-        evicted
+        (true, evicted)
     }
 
     /// Removes or trims any tombstones overlapping `[start, start + len)` when the allocator
@@ -858,6 +873,134 @@ impl FreedRanges {
     }
 }
 
+/// Pinned 2 MiB-granularity occupancy bitmap covering all live and quarantined [`NativeMemory`]
+/// ranges so foreign host pointer accesses skip locks and `BTreeMap` lookups whenever every
+/// overlapping 2 MiB bucket is unoccupied.
+#[cfg(not(target_family = "wasm"))]
+struct ManagedOccupancy {
+    bits: Box<[AtomicU64; MANAGED_OCCUPANCY_WORDS]>,
+    counts: Mutex<Box<[u32; MANAGED_OCCUPANCY_BITS]>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl std::fmt::Debug for ManagedOccupancy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedOccupancy").finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for ManagedOccupancy {
+    fn default() -> Self {
+        Self {
+            bits: Box::new([const { AtomicU64::new(0) }; MANAGED_OCCUPANCY_WORDS]),
+            counts: Mutex::new(Box::new([0u32; MANAGED_OCCUPANCY_BITS])),
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ManagedOccupancy {
+    #[inline]
+    fn bucket_range(address: i64, len: usize) -> Option<(usize, usize)> {
+        if len == 0 {
+            return None;
+        }
+        let start = usize::try_from(address).ok()?;
+        let end_incl = start.checked_add(len - 1)?;
+        Some((
+            start >> MANAGED_OCCUPANCY_SHIFT,
+            end_incl >> MANAGED_OCCUPANCY_SHIFT,
+        ))
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u64 {
+        self.bits.as_ptr().cast::<u64>()
+    }
+
+    fn add_range(&self, address: i64, len: usize) {
+        let Some((first, last)) = Self::bucket_range(address, len) else {
+            return;
+        };
+        let mut counts = self.counts.lock();
+        let bump = |counts: &mut [u32; MANAGED_OCCUPANCY_BITS], idx: usize| {
+            if let Some(slot) = counts.get_mut(idx) {
+                let prev = *slot;
+                *slot = prev.saturating_add(1);
+                if prev == 0
+                    && let Some(word) = self.bits.get(idx >> 6)
+                {
+                    word.fetch_or(1u64 << (idx & 63), Ordering::Release);
+                }
+            }
+        };
+        if last - first + 1 >= MANAGED_OCCUPANCY_BITS {
+            for idx in 0..MANAGED_OCCUPANCY_BITS {
+                bump(&mut counts, idx);
+            }
+            return;
+        }
+        for bucket in first..=last {
+            bump(&mut counts, bucket & (MANAGED_OCCUPANCY_BITS - 1));
+        }
+    }
+
+    fn remove_range(&self, address: i64, len: usize) {
+        let Some((first, last)) = Self::bucket_range(address, len) else {
+            return;
+        };
+        let mut counts = self.counts.lock();
+        let drop_ref = |counts: &mut [u32; MANAGED_OCCUPANCY_BITS], idx: usize| {
+            if let Some(slot) = counts.get_mut(idx) {
+                let next = slot.saturating_sub(1);
+                *slot = next;
+                if next == 0
+                    && let Some(word) = self.bits.get(idx >> 6)
+                {
+                    word.fetch_and(!(1u64 << (idx & 63)), Ordering::Release);
+                }
+            }
+        };
+        if last - first + 1 >= MANAGED_OCCUPANCY_BITS {
+            for idx in 0..MANAGED_OCCUPANCY_BITS {
+                drop_ref(&mut counts, idx);
+            }
+            return;
+        }
+        for bucket in first..=last {
+            drop_ref(&mut counts, bucket & (MANAGED_OCCUPANCY_BITS - 1));
+        }
+    }
+
+    #[inline]
+    fn is_definitely_unmanaged(&self, address: i64, len: usize) -> bool {
+        let Some((first, last)) = Self::bucket_range(address, len) else {
+            return false;
+        };
+        if first == last {
+            let idx = first & (MANAGED_OCCUPANCY_BITS - 1);
+            let Some(word) = self.bits.get(idx >> 6) else {
+                return false;
+            };
+            return (word.load(Ordering::Acquire) & (1u64 << (idx & 63))) == 0;
+        }
+        if last - first >= MANAGED_OCCUPANCY_BITS {
+            return false;
+        }
+        for bucket in first..=last {
+            let idx = bucket & (MANAGED_OCCUPANCY_BITS - 1);
+            let Some(word) = self.bits.get(idx >> 6) else {
+                return false;
+            };
+            if (word.load(Ordering::Acquire) & (1u64 << (idx & 63))) != 0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Held by a Java frame from before its session checks through its final memory operation.
 #[derive(Debug)]
 pub struct ScopedAccess {
@@ -872,6 +1015,8 @@ pub struct NativeMemory {
     next_address: AtomicI64,
     memory: RwLock<BTreeMap<i64, RwLock<ManagedBuffer>>>,
     freed: RwLock<FreedRanges>,
+    #[cfg(not(target_family = "wasm"))]
+    occupancy: ManagedOccupancy,
     allow_foreign_host_access: AtomicBool,
     /// Host pointer ranges explicitly authorized by trusted native bridges (such as JNI
     /// `NewDirectByteBuffer`), stored as sorted, merged `[start, end)` intervals (`start -> end`).
@@ -903,9 +1048,36 @@ impl NativeMemory {
             next_address: AtomicI64::new(0x1000_0000),
             memory: RwLock::new(BTreeMap::new()),
             freed: RwLock::new(FreedRanges::default()),
+            #[cfg(not(target_family = "wasm"))]
+            occupancy: ManagedOccupancy::default(),
             allow_foreign_host_access: AtomicBool::new(allow_foreign_host_access),
             foreign_ranges: RwLock::new(BTreeMap::new()),
             scoped_accesses: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Returns a pinned pointer to the 64-word (`4096`-bit) lock-free managed-memory occupancy
+    /// bitmap, valid for the lifetime of this [`NativeMemory`].
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    #[must_use]
+    pub fn managed_occupancy_ptr(&self) -> *const u64 {
+        self.occupancy.as_ptr()
+    }
+
+    /// Lock-free check returning `true` only when `[address, address + len)` is guaranteed disjoint
+    /// from every live and quarantined VM-managed allocation (zero false negatives).
+    #[inline]
+    #[must_use]
+    pub fn is_definitely_unmanaged(&self, address: i64, len: usize) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.occupancy.is_definitely_unmanaged(address, len)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (address, len);
+            false
         }
     }
 
@@ -1013,7 +1185,9 @@ impl NativeMemory {
         #[cfg(not(target_family = "wasm"))]
         {
             let (address, buffer) = ManagedBuffer::allocate(size)?;
+            let backing_len = buffer.backing_len();
             let mut memory = self.memory.write();
+            self.occupancy.add_range(address, backing_len);
             memory.insert(address, RwLock::new(buffer));
             Some(address)
         }
@@ -1090,7 +1264,9 @@ impl NativeMemory {
         if address <= 0 {
             return None;
         }
+        let backing_len = backing.backing_len();
         let mut memory = self.memory.write();
+        self.occupancy.add_range(address, backing_len);
         memory.insert(address, RwLock::new(ManagedBuffer::External(backing)));
         Some(address)
     }
@@ -1170,14 +1346,29 @@ impl NativeMemory {
         let evicted = {
             let mut memory = self.memory.write();
             if let Some(buf_lock) = memory.remove(&address) {
-                let is_external = buf_lock.read().is_external();
+                let (is_external, backing_len) = {
+                    let buf = buf_lock.read();
+                    (buf.is_external(), buf.backing_len())
+                };
                 if is_external {
+                    self.occupancy.remove_range(address, backing_len);
                     vec![buf_lock]
                 } else {
-                    let backing_len = buf_lock.read().backing_len();
-                    self.freed
-                        .write()
-                        .insert_quarantined(address, backing_len, buf_lock)
+                    let (quarantined, evicted_entries) =
+                        self.freed
+                            .write()
+                            .insert_quarantined(address, backing_len, buf_lock);
+                    if !quarantined {
+                        self.occupancy.remove_range(address, backing_len);
+                    }
+                    let mut buffers = Vec::with_capacity(evicted_entries.len());
+                    for (ev_base, ev_len, ev_buf) in evicted_entries {
+                        if quarantined {
+                            self.occupancy.remove_range(ev_base, ev_len);
+                        }
+                        buffers.push(ev_buf);
+                    }
+                    buffers
                 }
             } else {
                 Vec::new()
@@ -1244,6 +1435,9 @@ impl NativeMemory {
         if N == 0 {
             return NativeAccessResult::Managed([0u8; N]);
         }
+        if self.is_definitely_unmanaged(address, N) {
+            return NativeAccessResult::Unmanaged;
+        }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
@@ -1272,6 +1466,9 @@ impl NativeMemory {
     ) -> NativeAccessResult<()> {
         if N == 0 {
             return NativeAccessResult::Managed(());
+        }
+        if self.is_definitely_unmanaged(address, N) {
+            return NativeAccessResult::Unmanaged;
         }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
@@ -1335,6 +1532,9 @@ impl NativeMemory {
         if len == 0 {
             return NativeAccessResult::Managed(f(&[]));
         }
+        if self.is_definitely_unmanaged(address, len) {
+            return NativeAccessResult::Unmanaged;
+        }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
@@ -1357,6 +1557,9 @@ impl NativeMemory {
     pub fn read_bytes_with_status(&self, address: i64, len: usize) -> NativeAccessResult<Vec<u8>> {
         if len == 0 {
             return NativeAccessResult::Managed(Vec::new());
+        }
+        if self.is_definitely_unmanaged(address, len) {
+            return NativeAccessResult::Unmanaged;
         }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
@@ -1401,6 +1604,9 @@ impl NativeMemory {
         if data.is_empty() {
             return NativeAccessResult::Managed(());
         }
+        if self.is_definitely_unmanaged(address, data.len()) {
+            return NativeAccessResult::Unmanaged;
+        }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
@@ -1440,6 +1646,9 @@ impl NativeMemory {
         if len == 0 {
             return NativeAccessResult::Managed(());
         }
+        if self.is_definitely_unmanaged(address, len) {
+            return NativeAccessResult::Unmanaged;
+        }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
@@ -1466,6 +1675,9 @@ impl NativeMemory {
         expected: [u8; N],
         replacement: [u8; N],
     ) -> NativeAccessResult<[u8; N]> {
+        if N > 0 && self.is_definitely_unmanaged(address, N) {
+            return NativeAccessResult::Unmanaged;
+        }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let start = offset_from_base(address, base);
@@ -1523,6 +1735,9 @@ impl NativeMemory {
     ///
     /// `None` if the address is not in any allocated region.
     pub fn try_read_bytes(&self, address: i64, len: usize) -> Option<Vec<u8>> {
+        if len > 0 && self.is_definitely_unmanaged(address, len) {
+            return None;
+        }
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
@@ -1548,6 +1763,9 @@ impl NativeMemory {
         if dst.is_empty() {
             return Some(());
         }
+        if self.is_definitely_unmanaged(address, dst.len()) {
+            return None;
+        }
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
@@ -1562,6 +1780,9 @@ impl NativeMemory {
     /// Returns the number of bytes from `address` to the end of its allocation.
     #[must_use]
     pub fn remaining_len(&self, address: i64) -> Option<usize> {
+        if self.is_definitely_unmanaged(address, 1) {
+            return None;
+        }
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
@@ -1578,6 +1799,9 @@ impl NativeMemory {
     where
         F: FnOnce(&[u8]) -> R,
     {
+        if len > 0 && self.is_definitely_unmanaged(address, len) {
+            return None;
+        }
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
@@ -1664,6 +1888,9 @@ impl NativeMemory {
     /// mistaken for a successful OS operation.
     #[must_use]
     pub fn try_write_bytes(&self, address: i64, data: &[u8]) -> bool {
+        if !data.is_empty() && self.is_definitely_unmanaged(address, data.len()) {
+            return false;
+        }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
@@ -1716,6 +1943,9 @@ impl NativeMemory {
     /// Unlike [`Self::read_cstring`], this distinguishes an invalid address from a valid empty
     /// string. The string is bounded by the allocation containing `address`.
     pub fn try_read_cstring(&self, address: i64) -> Option<Vec<u8>> {
+        if self.is_definitely_unmanaged(address, 1) {
+            return None;
+        }
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
@@ -1725,6 +1955,9 @@ impl NativeMemory {
 
     /// Checks if the given address falls within any managed allocation.
     pub fn contains(&self, address: i64) -> bool {
+        if self.is_definitely_unmanaged(address, 1) {
+            return false;
+        }
         let guard = self.memory.read();
         if let Some((&base, buf_lock)) = guard.range(..=address).next_back() {
             let offset = offset_from_base(address, base);
@@ -1748,6 +1981,9 @@ impl NativeMemory {
     where
         F: FnOnce(*const u8, usize) -> R,
     {
+        if len > 0 && self.is_definitely_unmanaged(address, len) {
+            return None;
+        }
         let guard = self.memory.read();
         let (&base, buf_lock) = guard.range(..=address).next_back()?;
         let offset = offset_from_base(address, base);
@@ -2404,5 +2640,44 @@ mod tests {
         assert!(!mem.is_registered_foreign_range(0x1300, 1));
         assert!(mem.is_registered_foreign_range(0x1000, 0));
         assert!(!mem.is_registered_foreign_range(0x1301, 0));
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_managed_occupancy_tracks_live_quarantined_evicted_and_boundary_ranges() {
+        let mem = NativeMemory::new();
+        assert!(!mem.managed_occupancy_ptr().is_null());
+        // Fresh instance has zero occupied buckets for any valid non-empty range.
+        assert!(mem.is_definitely_unmanaged(0x0040_0000, 8));
+        assert!(!mem.is_definitely_unmanaged(-4, 8));
+        assert!(!mem.is_definitely_unmanaged(0x0040_0000, 0));
+
+        // Live allocation marks its 2 MiB bucket(s) occupied (including trailing page slack).
+        let addr = allocate(&mem, 64);
+        assert!(!mem.is_definitely_unmanaged(addr, 8));
+        assert!(!mem.is_definitely_unmanaged(addr + 64, 4));
+        // A range starting before the allocation's bucket and crossing into it must never report
+        // definitely unmanaged.
+        let bucket_start = addr & !(i64::try_from(MANAGED_OCCUPANCY_BUCKET_BYTES).unwrap() - 1);
+        if bucket_start >= 8 {
+            assert!(!mem.is_definitely_unmanaged(bucket_start - 4, 8));
+        }
+
+        // Moving to quarantine on free keeps the bucket occupied so UAF detection stays exact.
+        mem.free(addr);
+        assert!(!mem.is_definitely_unmanaged(addr, 8));
+        assert_eq!(
+            mem.read_fixed_ordered::<4>(addr, Ordering::Relaxed),
+            NativeAccessResult::Freed
+        );
+
+        // Oversized allocation exceeding quarantine cap clears its bucket immediately on free.
+        let huge = allocate(&mem, MAX_FREED_QUARANTINE_BYTES + PAGE_SIZE);
+        assert!(!mem.is_definitely_unmanaged(huge, 8));
+        mem.free(huge);
+        assert_eq!(
+            mem.read_fixed_ordered::<4>(huge, Ordering::Relaxed),
+            NativeAccessResult::Unmanaged
+        );
     }
 }

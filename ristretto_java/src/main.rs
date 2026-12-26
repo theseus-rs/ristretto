@@ -39,6 +39,7 @@ use tracing::debug;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<()> {
+    ristretto_vm::tune_native_allocator();
     startup_trace!("[cli] entry point");
     let cli = Arguments::parse();
     startup_trace!("[cli] argument parse");

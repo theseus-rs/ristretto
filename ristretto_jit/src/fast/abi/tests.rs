@@ -371,6 +371,7 @@ fn aastore_ic_unloading_owner_dedup_and_target_invalidation_across_states() {
             .owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
             .len(),
         1
     );
@@ -432,4 +433,23 @@ fn aastore_ic_unloading_owner_dedup_and_target_invalidation_across_states() {
     assert_eq!(call0.state_value(), CallIc::UNRESOLVED);
     assert_eq!(call1.state_value(), CallIc::POLYMORPHIC_FAST);
     assert_eq!(call2.state_value(), CallIc::MEGAMORPHIC);
+
+    // Duplicate `insert_megamorphic` for an already-mapped `(ic, recv_tid) -> fn_ptr` must
+    // short-circuit without rebuilding `CallIcMega` or growing `owners`.
+    let dup_owner: Arc<dyn Any + Send + Sync> = Arc::new(999u64);
+    assert!(table.insert_megamorphic(epoch, call2, 77, 0xEE01, Arc::clone(&dup_owner)));
+    let owners_after_insert = table
+        .owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .1
+        .len();
+    assert!(!table.insert_megamorphic(epoch, call2, 77, 0xEE01, Arc::clone(&dup_owner)));
+    let owners_after_dup = table
+        .owners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .1
+        .len();
+    assert_eq!(owners_after_insert, owners_after_dup);
 }

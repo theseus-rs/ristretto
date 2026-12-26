@@ -19,7 +19,7 @@ mod cards;
 mod los;
 
 pub(crate) use block::DropEntry;
-pub use block::{BlockHeader, INLINE_CARDS_OFFSET, OBJ_START_BITMAP_OFFSET};
+pub use block::{BlockHeader, INLINE_CARDS_OFFSET, MARK_BITMAP_OFFSET, OBJ_START_BITMAP_OFFSET};
 #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
 pub(crate) use los::ArenaLosSpan;
 pub(crate) use los::{ExternalLosEntry, LargeAllocation};
@@ -144,6 +144,9 @@ struct ContiguousState {
     free_singles_zeroed: Vec<usize>,
     /// Coalesced free multi-block spans (`start_block -> span_len`).
     free_spans: BTreeMap<usize, usize>,
+    /// True if any initialized block was coalesced into `free_spans` before `should_decommit_excess`
+    /// became true, so `trim_idle_blocks_to_target` sweeps and decommits residual dirty free spans.
+    free_spans_dirty: bool,
     /// Active single/small Immix blocks currently in use (full/recyclable/allocating).
     active_blocks: Vec<usize>,
     /// Active arena LOS spans (`start_block`, `span_blocks`, `charged_bytes`).
@@ -494,6 +497,7 @@ impl Arena {
             free_singles: Vec::new(),
             free_singles_zeroed: Vec::new(),
             free_spans,
+            free_spans_dirty: false,
             active_blocks: Vec::new(),
             active_los_spans: Vec::new(),
         };
@@ -667,8 +671,9 @@ impl Arena {
                     .store(state.initialized_blocks, Ordering::Release);
             } else {
                 // SAFETY: previously initialized block owned exclusively by free pool;
-                // bitmaps were already zeroed on Immix reclaim (or untouched by LOS reuse).
+                // restore `block_index` in case `madvise(MADV_DONTNEED)` zeroed page 0.
                 unsafe {
+                    (&mut *ptr).block_index = u32::try_from(block_idx).unwrap_or(u32::MAX);
                     (&mut *ptr).span_blocks = 1;
                     (&*ptr).reset_for_immix_alloc();
                 }
@@ -770,18 +775,24 @@ impl Arena {
         pop_recyclable_matching(&mut list, min_bytes, tams_cycle_id)
     }
 
-    /// Pushes a recyclable young or `GEN_MIXED` block onto the recyclable pool during sweep.
-    pub(crate) fn push_recyclable_block(&self, block: *mut BlockHeader) {
-        // SAFETY: block owned by collector during sweep.
-        unsafe {
-            (&*block)
-                .state
-                .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
+    /// Pushes a batch of recyclable young or `GEN_MIXED` blocks onto the recyclable pool under a
+    /// single lock acquisition during parallel sweep.
+    pub(crate) fn push_recyclable_blocks(&self, blocks: &[*mut BlockHeader]) {
+        if blocks.is_empty() {
+            return;
+        }
+        for &block in blocks {
+            // SAFETY: block owned by collector during sweep.
+            unsafe {
+                (&*block)
+                    .state
+                    .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
+            }
         }
         self.recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(block);
+            .extend_from_slice(blocks);
     }
 
     /// Snapshots all currently active Immix blocks for sweeping or card-scanning.
@@ -834,7 +845,7 @@ impl Arena {
         if self.max_heap_bytes == usize::MAX {
             512
         } else {
-            (self.max_heap_bytes / BLOCK_SIZE).clamp(64, 4096)
+            (self.max_heap_bytes / BLOCK_SIZE / 4).clamp(64, 1024)
         }
     }
 
@@ -847,6 +858,67 @@ impl Arena {
             self.max_heap_bytes.saturating_mul(2).min(192 * 1024 * 1024)
         };
         initialized_blocks.saturating_mul(BLOCK_SIZE) > keep_bytes
+    }
+
+    /// Advises the OS via a single coalesced `madvise(MADV_DONTNEED)` syscall to release all
+    /// physical pages (after freeing any lazy `DropList`s) for the exclusively-owned contiguous
+    /// free span `[start .. start + len)`.
+    ///
+    /// Must be called **outside** `self.contiguous.lock()` so mutator TLAB refills never stall
+    /// behind kernel TLB shootdowns. `BLOCK_STATE_FREE == 0`, so zeroed pages remain cleanly
+    /// invisible to lock-free `is_active_header` / `with_validated_header` probes and `Drop`.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    #[inline]
+    pub(super) fn decommit_span_payloads(
+        base: NonNull<u8>,
+        start: usize,
+        len: usize,
+        initialized_blocks: usize,
+    ) {
+        let end = start.saturating_add(len).min(initialized_blocks);
+        if start >= end {
+            return;
+        }
+        for idx in start..end {
+            // SAFETY: `idx < initialized_blocks <= num_blocks` lies inside the contiguous mmap
+            // arena and is exclusively owned while detached from `active_blocks` / `free_spans`.
+            unsafe {
+                let blk = base.as_ptr().add(idx * BLOCK_SIZE).cast::<BlockHeader>();
+                (&*blk).free_drop_list();
+            }
+        }
+        // SAFETY: `[start..end)` is a 64 KiB-aligned exclusively-owned slice of the anonymous
+        // `mmap` arena whose lazy `DropList`s were freed above.
+        unsafe {
+            let ptr = base.as_ptr().add(start * BLOCK_SIZE);
+            libc::madvise(ptr.cast(), (end - start) * BLOCK_SIZE, libc::MADV_DONTNEED);
+        }
+    }
+
+    /// Merges an unsorted slice of free block indices into maximal contiguous `(start, len)` runs.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    pub(super) fn coalesce_index_runs(indices: &mut [usize]) -> Vec<(usize, usize)> {
+        if indices.is_empty() {
+            return Vec::new();
+        }
+        indices.sort_unstable();
+        let mut runs = Vec::new();
+        let mut iter = indices.iter().copied();
+        let Some(mut run_start) = iter.next() else {
+            return runs;
+        };
+        let mut run_len = 1usize;
+        for idx in iter {
+            if idx == run_start + run_len {
+                run_len += 1;
+            } else {
+                runs.push((run_start, run_len));
+                run_start = idx;
+                run_len = 1;
+            }
+        }
+        runs.push((run_start, run_len));
+        runs
     }
 
     /// Returns a free Immix block back to the arena's free pool and removes it from `active_blocks`.
@@ -874,39 +946,48 @@ impl Arena {
                 }
             }
             if !freed_indices.is_empty() {
-                let mut state = self
-                    .contiguous
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Remove reclaimed blocks from active_blocks in O(active + freed).
-                let mut remove_set: Vec<usize> = freed_indices.clone();
-                remove_set.sort_unstable();
-                state
-                    .active_blocks
-                    .retain(|idx| remove_set.binary_search(idx).is_err());
+                let mut to_decommit = Vec::new();
+                let (base, init_blocks) = {
+                    let mut state = self
+                        .contiguous
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    // Remove reclaimed blocks from active_blocks in O(active + freed).
+                    let mut remove_set: Vec<usize> = freed_indices.clone();
+                    remove_set.sort_unstable();
+                    state
+                        .active_blocks
+                        .retain(|idx| remove_set.binary_search(idx).is_err());
 
-                // Keep a hot LIFO cache of single blocks for zero-syscall reuse; coalesce excess!
-                let max_cached_singles = self.max_cached_singles();
-                let do_decommit =
-                    decommit_excess && self.should_decommit_excess(state.initialized_blocks);
-                for idx in freed_indices {
-                    if state.free_singles.len() < max_cached_singles && !do_decommit {
-                        state.free_singles.push(idx);
-                    } else {
-                        if do_decommit {
-                            // SAFETY: block is free; advise OS to drop physical pages to lower RSS.
-                            unsafe {
-                                let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                                if BLOCK_SIZE > 4096 {
-                                    libc::madvise(
-                                        ptr.add(4096).cast(),
-                                        BLOCK_SIZE - 4096,
-                                        libc::MADV_DONTNEED,
-                                    );
-                                }
-                            }
+                    // Keep a hot LIFO cache of single blocks for zero-syscall reuse; detach excess
+                    // blocks and run coalesced `MADV_DONTNEED` OUTSIDE `contiguous.lock()` before
+                    // returning them to `free_spans`.
+                    let max_cached_singles = self.max_cached_singles();
+                    let above_keep = self.should_decommit_excess(state.initialized_blocks);
+                    let do_decommit = decommit_excess && above_keep;
+                    for idx in freed_indices {
+                        if state.free_singles.len() < max_cached_singles && !do_decommit {
+                            state.free_singles.push(idx);
+                        } else if above_keep {
+                            to_decommit.push(idx);
+                        } else {
+                            state.free_spans_dirty = true;
+                            coalesce_free_span(&mut state.free_spans, idx, 1);
                         }
-                        coalesce_free_span(&mut state.free_spans, idx, 1);
+                    }
+                    (state.base, state.initialized_blocks)
+                };
+                if !to_decommit.is_empty() {
+                    let runs = Self::coalesce_index_runs(&mut to_decommit);
+                    for &(start, len) in &runs {
+                        Self::decommit_span_payloads(base, start, len, init_blocks);
+                    }
+                    let mut state = self
+                        .contiguous
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (start, len) in runs {
+                        coalesce_free_span(&mut state.free_spans, start, len);
                     }
                 }
             }
@@ -1156,23 +1237,119 @@ impl Arena {
         Some(blk)
     }
 
-    /// Pushes a moderately sparse `GEN_OLD` block onto the old-recyclable pool during Full sweep.
-    pub(crate) fn push_old_recyclable_block(&self, block: *mut BlockHeader) {
-        // SAFETY: block owned by collector during sweep.
-        unsafe {
-            (&*block)
-                .state
-                .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
+    /// Pushes a batch of moderately sparse `GEN_OLD` blocks onto the old-recyclable pool under a
+    /// single lock acquisition during parallel Full sweep.
+    pub(crate) fn push_old_recyclable_blocks(&self, blocks: &[*mut BlockHeader]) {
+        if blocks.is_empty() {
+            return;
+        }
+        for &block in blocks {
+            // SAFETY: block owned by collector during sweep.
+            unsafe {
+                (&*block)
+                    .state
+                    .store(BLOCK_STATE_RECYCLABLE, Ordering::Release);
+            }
         }
         self.old_recyclable_blocks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(block);
+            .extend_from_slice(blocks);
+    }
+
+    /// Extracts up to `max_blocks` initialized free blocks starting at `>= cursor` from
+    /// `state.free_spans` so they can be `MADV_DONTNEED`-decommitted outside `contiguous.lock()`
+    /// without starving concurrent mutator allocations.
+    #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+    fn extract_free_spans_batch(
+        state: &mut ContiguousState,
+        cursor: &mut usize,
+        max_blocks: usize,
+    ) -> Vec<(usize, usize)> {
+        let init_blocks = state.initialized_blocks;
+        let mut batch = Vec::new();
+        let mut taken = 0usize;
+        while taken < max_blocks {
+            let next_span = state
+                .free_spans
+                .range(*cursor..)
+                .next()
+                .map(|(&s, &len)| (s, len));
+            let Some((start, len)) = next_span else {
+                *cursor = init_blocks;
+                break;
+            };
+            if start >= init_blocks {
+                *cursor = init_blocks;
+                break;
+            }
+            let avail = len.min(init_blocks - start);
+            let take = avail.min(max_blocks - taken);
+            state.free_spans.remove(&start);
+            if len > take {
+                state.free_spans.insert(start + take, len - take);
+            }
+            batch.push((start, take));
+            taken += take;
+            *cursor = start + take;
+        }
+        batch
+    }
+
+    /// Decommits any dirty `free_spans` entries accumulated before `should_decommit_excess` or
+    /// coalesced from `free_singles` during multi-block LOS allocation, running all `madvise`
+    /// syscalls in bounded batches outside `contiguous.lock()`.
+    #[cfg_attr(
+        not(all(unix, target_pointer_width = "64", not(miri))),
+        expect(
+            clippy::unused_self,
+            reason = "contiguous Unix arenas decommit dirty free spans while slab targets are a no-op"
+        )
+    )]
+    pub(crate) fn decommit_dirty_free_spans(&self) {
+        #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
+        {
+            const BATCH_BLOCKS: usize = 256;
+            let (base, mut cursor, init_blocks) = {
+                let mut state = self
+                    .contiguous
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let init_blocks = state.initialized_blocks;
+                if !state.free_spans_dirty || !self.should_decommit_excess(init_blocks) {
+                    return;
+                }
+                state.free_spans_dirty = false;
+                (state.base, 0usize, init_blocks)
+            };
+            while cursor < init_blocks {
+                let batch = {
+                    let mut state = self
+                        .contiguous
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Self::extract_free_spans_batch(&mut state, &mut cursor, BATCH_BLOCKS)
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for &(start, len) in &batch {
+                    Self::decommit_span_payloads(base, start, len, init_blocks);
+                }
+                let mut state = self
+                    .contiguous
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (start, len) in batch {
+                    coalesce_free_span(&mut state.free_spans, start, len);
+                }
+            }
+        }
     }
 
     /// Trims excess idle cached single blocks above `target_keep_bytes`, advising the OS via
-    /// `madvise(MADV_DONTNEED)` to release physical payload pages while keeping `BlockHeader`
-    /// resident and coalescing freed blocks back into `free_spans` (DATAS RSS shrink).
+    /// coalesced `madvise(MADV_DONTNEED)` outside `contiguous.lock()` and returning freed blocks
+    /// to `free_spans` (DATAS RSS shrink).
     ///
     /// Returns the number of 64 KiB blocks trimmed (always `0` on Wasm/Miri/non-Unix).
     #[cfg_attr(
@@ -1185,30 +1362,72 @@ impl Arena {
     pub(crate) fn trim_idle_blocks_to_target(&self, target_keep_bytes: usize) -> usize {
         #[cfg(all(unix, target_pointer_width = "64", not(miri)))]
         {
-            let mut state = self
-                .contiguous
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            const BATCH_BLOCKS: usize = 256;
             let max_cached = self.max_cached_singles();
             let keep_singles = (target_keep_bytes / BLOCK_SIZE / 4).clamp(8, max_cached);
             let mut trimmed = 0usize;
-            while state.free_singles.len() + state.free_singles_zeroed.len() > keep_singles {
-                let idx = if let Some(i) = state.free_singles.pop() {
-                    i
-                } else if let Some(i) = state.free_singles_zeroed.pop() {
-                    i
-                } else {
-                    break;
-                };
-                // SAFETY: `idx` is an exclusively owned free block; keep page 0 (`BlockHeader`) resident.
-                unsafe {
-                    let ptr = state.base.as_ptr().add(idx * BLOCK_SIZE);
-                    if BLOCK_SIZE > 4096 {
-                        libc::madvise(ptr.add(4096).cast(), BLOCK_SIZE - 4096, libc::MADV_DONTNEED);
+            let (base, init_blocks, mut to_trim_singles, sweep_dirty_spans) = {
+                let mut state = self
+                    .contiguous
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut singles = Vec::new();
+                while state.free_singles.len() + state.free_singles_zeroed.len() > keep_singles {
+                    if let Some(i) = state.free_singles.pop() {
+                        singles.push(i);
+                    } else if let Some(i) = state.free_singles_zeroed.pop() {
+                        singles.push(i);
+                    } else {
+                        break;
                     }
                 }
-                coalesce_free_span(&mut state.free_spans, idx, 1);
-                trimmed += 1;
+                let init_blocks = state.initialized_blocks;
+                let sweep_dirty =
+                    state.free_spans_dirty && self.should_decommit_excess(init_blocks);
+                if sweep_dirty {
+                    state.free_spans_dirty = false;
+                }
+                (state.base, init_blocks, singles, sweep_dirty)
+            };
+            if !to_trim_singles.is_empty() {
+                trimmed = trimmed.saturating_add(to_trim_singles.len());
+                let runs = Self::coalesce_index_runs(&mut to_trim_singles);
+                for &(start, len) in &runs {
+                    Self::decommit_span_payloads(base, start, len, init_blocks);
+                }
+                let mut state = self
+                    .contiguous
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (start, len) in runs {
+                    coalesce_free_span(&mut state.free_spans, start, len);
+                }
+            }
+            if sweep_dirty_spans {
+                let mut cursor = 0usize;
+                while cursor < init_blocks {
+                    let batch = {
+                        let mut state = self
+                            .contiguous
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        Self::extract_free_spans_batch(&mut state, &mut cursor, BATCH_BLOCKS)
+                    };
+                    if batch.is_empty() {
+                        break;
+                    }
+                    for &(start, len) in &batch {
+                        Self::decommit_span_payloads(base, start, len, init_blocks);
+                        trimmed = trimmed.saturating_add(len);
+                    }
+                    let mut state = self
+                        .contiguous
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for (start, len) in batch {
+                        coalesce_free_span(&mut state.free_spans, start, len);
+                    }
+                }
             }
             trimmed
         }

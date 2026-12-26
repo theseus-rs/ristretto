@@ -781,10 +781,14 @@ fn dispatch_field_instance(
     if target.is_null() {
         return Err(NullPointerException(None).into());
     }
+    let slot = target
+        .as_object_ref()?
+        .class()
+        .instance_layout()?
+        .slot_for_byte_offset(offset)
+        .ok_or_else(|| InternalError(format!("Invalid instance field byte offset {offset}")))?;
     if let Some(ordering) = mode.load_ordering() {
-        return Ok(Some(
-            target.as_object_ref()?.value_ordered(offset, ordering)?,
-        ));
+        return Ok(Some(target.as_object_ref()?.value_ordered(slot, ordering)?));
     }
     if let Some(ordering) = mode.store_ordering() {
         let value = operands
@@ -792,7 +796,7 @@ fn dispatch_field_instance(
             .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
         target
             .as_object_mut()?
-            .set_value_ordered(offset, value.clone(), ordering)?;
+            .set_value_ordered(slot, value.clone(), ordering)?;
         return Ok(None);
     }
     let object = target.as_object_ref()?;
@@ -802,7 +806,7 @@ fn dispatch_field_instance(
             .last()
             .ok_or_else(|| InternalError("Missing VarHandle operand".into()))?;
         let (witness, succeeded) =
-            object.compare_exchange_slot(offset, expected, replacement.clone())?;
+            object.compare_exchange_slot(slot, expected, replacement.clone())?;
         let result = if mode.returns_witness() {
             witness
         } else {
@@ -810,13 +814,13 @@ fn dispatch_field_instance(
         };
         return Ok(Some(result));
     }
-    let mut current = object.value_ordered(offset, Ordering::SeqCst)?;
+    let mut current = object.value_ordered(slot, Ordering::SeqCst)?;
     loop {
         let (result, new) = mode.update(current.clone(), operands)?;
         let Some(replacement) = new else {
             return Ok(result);
         };
-        let (witness, succeeded) = object.compare_exchange_slot(offset, &current, replacement)?;
+        let (witness, succeeded) = object.compare_exchange_slot(slot, &current, replacement)?;
         if succeeded {
             return Ok(result);
         }

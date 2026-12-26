@@ -411,7 +411,10 @@ async fn test_object_field_offset() -> Result<()> {
         Reference::Object(member_name),
     ));
     let result = object_field_offset(thread, parameters).await?;
-    assert_eq!(Some(Value::Long(0)), result);
+    assert_eq!(
+        Some(Value::Long(i64::try_from(ristretto_gc::HEADER_SIZE)?)),
+        result
+    );
     Ok(())
 }
 

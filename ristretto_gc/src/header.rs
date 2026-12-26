@@ -183,6 +183,36 @@ impl ObjectHeader {
         unsafe { payload.sub(HEADER_SIZE).cast_mut().cast::<Self>() }
     }
 
+    /// Atomically publishes the represented class's `TypeTable` ID into `aux` on a live
+    /// `java.lang.Class` mirror instance (`FlatObjectKind::Instance`, where `aux` is otherwise
+    /// unused by the collector and never read non-atomically).
+    ///
+    /// # Safety
+    /// `header` must point to a live `FlatObjectKind::Instance` `java.lang.Class` mirror.
+    #[inline]
+    pub unsafe fn set_mirror_target_type_id(header: *mut Self, target_type_id: u32) {
+        // SAFETY: `aux` is a 4-byte-aligned `u32` at offset 12, exclusively accessed atomically
+        // on `FlatObjectKind::Instance` headers.
+        unsafe {
+            AtomicU32::from_ptr(&raw mut (*header).aux).store(target_type_id, Ordering::Release);
+        }
+    }
+
+    /// Atomically reads the represented class's `TypeTable` ID stored in `aux` on a live
+    /// `java.lang.Class` mirror instance (`0` if unset, primitive, or primitive array).
+    ///
+    /// # Safety
+    /// `header` must point to a live `FlatObjectKind::Instance` `java.lang.Class` mirror.
+    #[inline]
+    #[must_use]
+    pub unsafe fn mirror_target_type_id(header: *const Self) -> u32 {
+        // SAFETY: `aux` is a 4-byte-aligned `u32` at offset 12, exclusively accessed atomically
+        // on `FlatObjectKind::Instance` headers.
+        unsafe {
+            AtomicU32::from_ptr((&raw const (*header).aux).cast_mut()).load(Ordering::Acquire)
+        }
+    }
+
     /// Current mark color bits (`0`, `MARK_COLOR_A`, or `MARK_COLOR_B`).
     #[inline]
     #[must_use]
@@ -473,6 +503,24 @@ impl TypeDescriptor {
             }
         }
     }
+
+    /// Computes total aligned allocation size from `hdr` without touching `hdr.aux` for
+    /// `FlatObjectKind::Instance` (preserving race-freedom for atomic `mirror_target_type_id`).
+    #[inline]
+    #[must_use]
+    pub fn total_alloc_size_from_header(&self, hdr: &ObjectHeader) -> usize {
+        match self.kind {
+            FlatObjectKind::Instance => align_granule(self.instance_size as usize),
+            FlatObjectKind::PrimitiveArray { element_size } => {
+                let bytes = (hdr.aux as usize).saturating_mul(usize::from(element_size));
+                align_granule(HEADER_SIZE.saturating_add(bytes))
+            }
+            FlatObjectKind::ReferenceArray => {
+                let bytes = (hdr.aux as usize).saturating_mul(size_of::<HeapRef>());
+                align_granule(HEADER_SIZE.saturating_add(bytes))
+            }
+        }
+    }
 }
 
 /// Minimum observed leaf promotions between Full GCs before enabling pretenuring for a type.
@@ -488,9 +536,15 @@ pub(crate) struct CompiledTypeEntry {
     /// traceable strong reference field (excluding `Reference.referent`), covering up to 64
     /// pointer-sized slots (512 bytes on 64-bit targets, 256 bytes on 32-bit targets).
     pub ref_word_bitmap: u64,
+    /// Bit `k` (`0..64`) is 1 iff byte offset `HEADER_SIZE + k * size_of::<HeapRef>()` holds ANY
+    /// reference field (INCLUDING `Reference.referent`), used to validate `Unsafe` reference ops
+    /// and prevent primitive `Unsafe` writes from overwriting any GC pointer slot.
+    pub all_ref_word_bitmap: u64,
     /// `true` iff any traceable strong reference lies outside the inline 64-word bitmap
     /// (`offset >= HEADER_SIZE + 64 * size_of::<HeapRef>()` or not `HeapRef`-aligned).
     pub has_overflow_refs: bool,
+    /// `true` iff ANY reference field (including `Reference.referent`) lies outside the 64-word bitmap.
+    pub has_any_overflow_refs: bool,
     /// `true` iff instances of this type can never hold traceable strong references.
     pub is_leaf: bool,
     /// Cold counter of young->old promotions observed for this leaf type since the last Full GC.
@@ -515,23 +569,34 @@ pub(crate) struct CompiledTypeEntry {
 impl CompiledTypeEntry {
     fn from_descriptor(descriptor: TypeDescriptor) -> Self {
         let mut ref_word_bitmap = 0u64;
+        let mut all_ref_word_bitmap = 0u64;
         let mut has_overflow_refs = false;
+        let mut has_any_overflow_refs = false;
         let is_leaf = match descriptor.kind {
             FlatObjectKind::Instance => {
                 const REF_SLOT_SIZE: usize = size_of::<HeapRef>();
                 let skip_referent = descriptor.reference_kind.is_some();
                 let mut any_ref = false;
                 for &off in &descriptor.ref_offsets {
-                    if skip_referent && off == descriptor.referent_offset {
+                    let is_referent = skip_referent && off == descriptor.referent_offset;
+                    let off_usize = off as usize;
+                    let word_bit = off_usize
+                        .checked_sub(HEADER_SIZE)
+                        .filter(|rel| rel.is_multiple_of(REF_SLOT_SIZE))
+                        .map(|rel| rel / REF_SLOT_SIZE)
+                        .filter(|&w| w < 64)
+                        .map(|w| 1u64 << w);
+                    if let Some(bit) = word_bit {
+                        all_ref_word_bitmap |= bit;
+                    } else {
+                        has_any_overflow_refs = true;
+                    }
+                    if is_referent {
                         continue;
                     }
                     any_ref = true;
-                    let off_usize = off as usize;
-                    if let Some(rel) = off_usize.checked_sub(HEADER_SIZE)
-                        && rel.is_multiple_of(REF_SLOT_SIZE)
-                        && (rel / REF_SLOT_SIZE) < 64
-                    {
-                        ref_word_bitmap |= 1u64 << (rel / REF_SLOT_SIZE);
+                    if let Some(bit) = word_bit {
+                        ref_word_bitmap |= bit;
                     } else {
                         has_overflow_refs = true;
                     }
@@ -544,7 +609,9 @@ impl CompiledTypeEntry {
         Self {
             descriptor,
             ref_word_bitmap,
+            all_ref_word_bitmap,
             has_overflow_refs,
+            has_any_overflow_refs,
             is_leaf,
             promoted_count: AtomicU32::new(0),
             pretenured: AtomicBool::new(false),
@@ -553,6 +620,70 @@ impl CompiledTypeEntry {
             base_mirror_header: AtomicPtr::new(std::ptr::null_mut()),
             mirror_marked_cycle_id: AtomicU64::new(0),
         }
+    }
+
+    /// Validates that `byte_offset` is a reference field offset inside a `FlatObjectKind::Instance`.
+    /// Returns `Some(is_referent)` if valid (`is_referent == true` iff this field is
+    /// `java.lang.ref.Reference.referent`), or `None` if not a valid instance reference slot.
+    #[inline]
+    #[must_use]
+    pub fn instance_ref_field_check(&self, byte_offset: usize) -> Option<bool> {
+        if self.descriptor.kind != FlatObjectKind::Instance || byte_offset < HEADER_SIZE {
+            return None;
+        }
+        let is_referent = self.descriptor.reference_kind.is_some()
+            && byte_offset == self.descriptor.referent_offset as usize;
+        let rel = byte_offset - HEADER_SIZE;
+        let slot_size = size_of::<HeapRef>();
+        if rel.is_multiple_of(slot_size) {
+            let word_idx = rel / slot_size;
+            if word_idx < 64 && (self.all_ref_word_bitmap & (1u64 << word_idx)) != 0 {
+                return Some(is_referent);
+            }
+        }
+        if self.has_any_overflow_refs
+            && let Ok(off_u32) = u32::try_from(byte_offset)
+            && self.descriptor.ref_offsets.contains(&off_u32)
+        {
+            return Some(is_referent);
+        }
+        None
+    }
+
+    /// Returns `true` if the byte range `[byte_offset, byte_offset + width)` overlaps any
+    /// reference field slot inside this `FlatObjectKind::Instance`.
+    #[inline]
+    #[must_use]
+    pub fn overlaps_ref_slot(&self, byte_offset: usize, width: usize) -> bool {
+        if width == 0
+            || self.descriptor.kind != FlatObjectKind::Instance
+            || (self.all_ref_word_bitmap == 0 && !self.has_any_overflow_refs)
+        {
+            return false;
+        }
+        let end = byte_offset.saturating_add(width);
+        let slot_size = size_of::<HeapRef>();
+        if let Some(rel_start) = byte_offset.checked_sub(HEADER_SIZE)
+            && let Some(rel_last) = end.saturating_sub(1).checked_sub(HEADER_SIZE)
+        {
+            let w0 = rel_start / slot_size;
+            let w1 = rel_last / slot_size;
+            if w1 < 64 {
+                for w in w0..=w1 {
+                    if (self.all_ref_word_bitmap & (1u64 << w)) != 0 {
+                        return true;
+                    }
+                }
+                if !self.has_any_overflow_refs {
+                    return false;
+                }
+            }
+        }
+        self.descriptor.ref_offsets.iter().any(|&ref_off| {
+            let rs = ref_off as usize;
+            let re = rs.saturating_add(slot_size);
+            byte_offset < re && end > rs
+        })
     }
 
     /// Records a young->old promotion for a leaf object of this type (cold sweep path only).
@@ -618,9 +749,41 @@ impl TypePageDir {
     }
 }
 
-/// Number of lock-free flat `type_id -> Class mirror` slots cached directly in [`TypeTable`]
-/// for inline JIT `Object.getClass()` fast paths.
-pub const FAST_CLASS_MIRROR_SLOTS: usize = 8192;
+/// Number of lock-free flat `type_id` fast-table slots cached directly in [`TypeTable`]
+/// for inline JIT `Object.getClass()`, object-instance `Unsafe`, and Cohen display subtype checks.
+pub const FAST_CLASS_MIRROR_SLOTS: usize = 32768;
+
+/// Number of primary superclass display entries per `type_id` (depths `0..=7`, `0` = `Object`)
+/// stored in [`TypeTable`] for O(1) inline JIT `checkcast`/`instanceof`.
+pub const FAST_PRIMARY_DISPLAY_DEPTH: usize = 8;
+
+/// Compact 16-byte `#[repr(C)]` per-`type_id` metadata table entry read directly by Cranelift JIT
+/// for inline object-instance `Unsafe` bounds checking and GC reference-slot protection.
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct FastInstanceMeta {
+    /// Total aligned byte size (`>= HEADER_SIZE`) for `FlatObjectKind::Instance`; `0` for arrays
+    /// and unregistered `type_id`s.
+    pub instance_size: AtomicU32,
+    /// Bit 0 (`1`): instance has reference fields beyond the 64-word `all_ref_word_bitmap`.
+    /// Bit 1 (`2`): class subclasses `java.lang.ref.Reference` (has a `referent` field).
+    /// Bit 2 (`4`): `type_id` is a `FlatObjectKind::ReferenceArray`.
+    pub flags: AtomicU32,
+    /// Bit `k` (`0..64`) is 1 iff `HEADER_SIZE + k * size_of::<HeapRef>()` holds any reference
+    /// field (including `Reference.referent`).
+    pub all_ref_word_bitmap: AtomicU64,
+}
+
+impl FastInstanceMeta {
+    pub const FLAG_OVERFLOW_REFS: u32 = 1 << 0;
+    pub const FLAG_HAS_REFERENT: u32 = 1 << 1;
+    pub const FLAG_REF_ARRAY: u32 = 1 << 2;
+}
+
+const _: () = assert!(size_of::<FastInstanceMeta>() == 16);
+const _: () = assert!(std::mem::offset_of!(FastInstanceMeta, instance_size) == 0);
+const _: () = assert!(std::mem::offset_of!(FastInstanceMeta, flags) == 4);
+const _: () = assert!(std::mem::offset_of!(FastInstanceMeta, all_ref_word_bitmap) == 8);
 
 /// Lock-free-read per-collector table mapping `klass_id: u32` -> [`TypeDescriptor`], with safe
 /// post-sweep slot recycling for unloaded classes.
@@ -634,6 +797,8 @@ pub struct TypeTable {
     free_ids: std::sync::Mutex<Vec<u32>>,
     active_dynamic: AtomicU32,
     fast_class_mirrors: Box<[AtomicPtr<ObjectHeader>]>,
+    fast_instance_meta: Box<[FastInstanceMeta]>,
+    fast_primary_displays: Box<[[AtomicU32; FAST_PRIMARY_DISPLAY_DEPTH]]>,
 }
 
 // SAFETY: `TypeDescriptor`, `TypePage`, and `TypePageDir` allocations are immutable once published and freed in `Drop`.
@@ -699,6 +864,16 @@ impl TypeTable {
                 .take(FAST_CLASS_MIRROR_SLOTS)
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            fast_instance_meta: std::iter::repeat_with(FastInstanceMeta::default)
+                .take(FAST_CLASS_MIRROR_SLOTS)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            fast_primary_displays: std::iter::repeat_with(|| {
+                std::array::from_fn(|_| AtomicU32::new(0))
+            })
+            .take(FAST_CLASS_MIRROR_SLOTS)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
         };
         let primitives: [(u32, u8); 8] = [
             (TYPE_ID_BOOLEAN_ARRAY, 1),
@@ -819,9 +994,35 @@ impl TypeTable {
             .entries
             .get(slot_idx)
             .expect("TypeTable slot index verified within bounds");
-        let raw = Box::into_raw(Box::new(CompiledTypeEntry::from_descriptor(descriptor)));
+        let compiled = CompiledTypeEntry::from_descriptor(descriptor);
+        let (meta_size, meta_flags, meta_bitmap) = match compiled.descriptor.kind {
+            FlatObjectKind::Instance => {
+                let mut flags = 0u32;
+                if compiled.has_any_overflow_refs {
+                    flags |= FastInstanceMeta::FLAG_OVERFLOW_REFS;
+                }
+                if compiled.descriptor.reference_kind.is_some() {
+                    flags |= FastInstanceMeta::FLAG_HAS_REFERENT;
+                }
+                (
+                    compiled.descriptor.instance_size,
+                    flags,
+                    compiled.all_ref_word_bitmap,
+                )
+            }
+            FlatObjectKind::ReferenceArray => (0, FastInstanceMeta::FLAG_REF_ARRAY, 0),
+            FlatObjectKind::PrimitiveArray { .. } => (0, 0, 0),
+        };
+        let raw = Box::into_raw(Box::new(compiled));
         if let Some(mirror_slot) = self.fast_class_mirrors.get(index) {
             mirror_slot.store(std::ptr::null_mut(), Ordering::Release);
+        }
+        if let Some(meta_slot) = self.fast_instance_meta.get(index) {
+            meta_slot.flags.store(meta_flags, Ordering::Relaxed);
+            meta_slot
+                .all_ref_word_bitmap
+                .store(meta_bitmap, Ordering::Relaxed);
+            meta_slot.instance_size.store(meta_size, Ordering::Release);
         }
         slot.store(raw, Ordering::Release);
         self.active_dynamic.fetch_add(1, Ordering::Relaxed);
@@ -834,6 +1035,33 @@ impl TypeTable {
     #[must_use]
     pub fn fast_class_mirrors_ptr(&self) -> *const usize {
         self.fast_class_mirrors.as_ptr().cast::<usize>()
+    }
+
+    /// Returns the pinned raw pointer to the flat `FAST_CLASS_MIRROR_SLOTS`-entry
+    /// [`FastInstanceMeta`] array for inline JIT object-instance `Unsafe` bounds and ref checks.
+    #[inline]
+    #[must_use]
+    pub fn fast_instance_meta_ptr(&self) -> *const FastInstanceMeta {
+        self.fast_instance_meta.as_ptr()
+    }
+
+    /// Returns the pinned raw pointer to the flat `FAST_CLASS_MIRROR_SLOTS`-entry
+    /// `[u32; FAST_PRIMARY_DISPLAY_DEPTH]` Cohen display array for O(1) inline JIT subtype checks.
+    #[inline]
+    #[must_use]
+    pub fn fast_primary_displays_ptr(&self) -> *const u32 {
+        self.fast_primary_displays.as_ptr().cast::<u32>()
+    }
+
+    /// Publishes the primary superclass `type_id` display (`[Object_tid, ..., self_tid, 0, ...]`)
+    /// for `id` in the flat JIT fast table (ignored if `id >= FAST_CLASS_MIRROR_SLOTS`).
+    #[inline]
+    pub fn set_primary_display(&self, id: u32, display: &[u32; FAST_PRIMARY_DISPLAY_DEPTH]) {
+        if let Some(row) = self.fast_primary_displays.get(id as usize) {
+            for (slot, &tid) in row.iter().zip(display.iter()) {
+                slot.store(tid, Ordering::Release);
+            }
+        }
     }
 
     /// Publishes or clears the cached `java.lang.Class` mirror header for `id` in the flat
@@ -915,6 +1143,16 @@ impl TypeTable {
         if let Some(mirror_slot) = self.fast_class_mirrors.get(index) {
             mirror_slot.store(std::ptr::null_mut(), Ordering::Release);
         }
+        if let Some(meta_slot) = self.fast_instance_meta.get(index) {
+            meta_slot.instance_size.store(0, Ordering::Release);
+            meta_slot.flags.store(0, Ordering::Release);
+            meta_slot.all_ref_word_bitmap.store(0, Ordering::Relaxed);
+        }
+        if let Some(disp_row) = self.fast_primary_displays.get(index) {
+            for slot in disp_row {
+                slot.store(0, Ordering::Release);
+            }
+        }
         // SAFETY: caller guarantees zero live references to `id` remain after Full GC sweep;
         // `old_ptr` was allocated via `Box::into_raw` in `register`.
         unsafe {
@@ -984,6 +1222,41 @@ impl TypeTable {
     #[must_use]
     pub fn get(&self, id: u32) -> Option<&TypeDescriptor> {
         self.get_compiled(id).map(|entry| &entry.descriptor)
+    }
+
+    /// Lock-free O(1) check returning `Some(is_referent)` when `id` is a `FlatObjectKind::Instance`
+    /// and `byte_offset` points to a valid reference field slot.
+    #[inline]
+    #[must_use]
+    pub fn instance_ref_field_check(&self, id: u32, byte_offset: usize) -> Option<bool> {
+        self.get_compiled(id)?.instance_ref_field_check(byte_offset)
+    }
+
+    /// Lock-free O(1) check returning `Some(instance_size)` when `id` is a `FlatObjectKind::Instance`
+    /// and `[byte_offset, byte_offset + width)` lies within its payload (and does not overlap any
+    /// reference slot when `reject_ref_overlap` is `true`).
+    #[inline]
+    #[must_use]
+    pub fn instance_primitive_payload_size(
+        &self,
+        id: u32,
+        byte_offset: usize,
+        width: usize,
+        reject_ref_overlap: bool,
+    ) -> Option<usize> {
+        let entry = self.get_compiled(id)?;
+        if entry.descriptor.kind != FlatObjectKind::Instance {
+            return None;
+        }
+        let inst_size = entry.descriptor.instance_size as usize;
+        if byte_offset < HEADER_SIZE || byte_offset.checked_add(width).is_none_or(|e| e > inst_size)
+        {
+            return None;
+        }
+        if reject_ref_overlap && entry.overlaps_ref_slot(byte_offset, width) {
+            return None;
+        }
+        Some(inst_size)
     }
 
     /// Invokes `f` with the registered descriptor for `id`, if present (lock-free).

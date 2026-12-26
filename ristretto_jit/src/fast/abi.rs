@@ -39,15 +39,30 @@ pub const MAX_FAST_CALL_DEPTH: u32 = 1536;
 /// Maximum logical parameter count (including receiver) passed directly in CPU registers.
 pub const MAX_REG_ARGS: usize = 6;
 
-/// Number of flat `type_id -> Class mirror` slots cached in [`FastJitContext::class_mirrors`]
+/// Number of flat `type_id` slots cached in [`FastJitContext::class_mirrors`],
+/// [`FastJitContext::instance_meta`], and [`FastJitContext::primary_displays`]
 /// (must match `ristretto_gc::FAST_CLASS_MIRROR_SLOTS`).
-pub const FAST_CLASS_MIRROR_SLOTS: usize = 8192;
+pub const FAST_CLASS_MIRROR_SLOTS: usize = 32768;
+
+/// Number of primary superclass display entries per `type_id` (`[u32; 8]` = 32 bytes/row,
+/// must match `ristretto_gc::FAST_PRIMARY_DISPLAY_DEPTH`).
+pub const FAST_PRIMARY_DISPLAY_DEPTH: usize = 8;
+
+/// Granularity bit-shift of `NativeMemory`'s lock-free managed-memory occupancy bitmap (`2 MiB`).
+/// Verified at compile time against `ristretto_types::native_memory::MANAGED_OCCUPANCY_SHIFT`.
+pub const MANAGED_OCCUPANCY_SHIFT: u32 = 21;
+/// Byte size of one managed-memory occupancy bucket (`2 MiB`).
+pub const MANAGED_OCCUPANCY_BUCKET_BYTES: usize = 1 << MANAGED_OCCUPANCY_SHIFT;
+/// Number of 2 MiB buckets in `NativeMemory`'s pinned occupancy bitmap (`4096` bits = `512` B).
+pub const MANAGED_OCCUPANCY_BITS: usize = 4096;
 
 /// `ObjectHeader::mark_word` bit positions shared with `ristretto_gc::header` and verified at
 /// compile time in `ristretto_vm`.
 pub mod header_bits {
     /// Bit 2: object belongs to the old generation (`ristretto_gc::header::OLD_BIT`).
     pub const OLD_BIT: u64 = 1 << 2;
+    /// Bit 3: object lives in Large Object Space (arena LOS or external LOS).
+    pub const LOS_BIT: u64 = 1 << 3;
     /// Bit shift of the 2-bit monitor lock state (`00` unlocked, `01` thin, `10` inflated, `11` thin+contended).
     pub const LOCK_SHIFT: u32 = 12;
     /// Bitmask selecting the 2-bit monitor lock state.
@@ -87,6 +102,49 @@ pub enum FastValueKind {
     Object = 5,
 }
 
+/// Primitive C-ABI argument/return classification for direct compiled JNI native stubs.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
+pub enum JniPrimitiveKind {
+    Boolean = 0,
+    Byte = 1,
+    Char = 2,
+    Short = 3,
+    Int = 4,
+    Long = 5,
+    Float = 6,
+    Double = 7,
+}
+
+impl JniPrimitiveKind {
+    /// Corresponding Fast-JIT ABI value kind.
+    #[inline]
+    #[must_use]
+    pub const fn fast_value_kind(self) -> FastValueKind {
+        match self {
+            Self::Boolean | Self::Byte | Self::Char | Self::Short | Self::Int => FastValueKind::Int,
+            Self::Long => FastValueKind::Long,
+            Self::Float => FastValueKind::Float,
+            Self::Double => FastValueKind::Double,
+        }
+    }
+}
+
+/// Reserved stack-slot byte size passed to `jit_fast_jni_enter` / `jit_fast_jni_exit` by direct
+/// compiled JNI stubs (verified at compile time in `ristretto_vm`).
+pub const JNI_DIRECT_STATE_SIZE: u32 = 160;
+
+/// Byte offsets inside `ristretto_vm`'s `#[repr(C)] JniEnvBox` used by inline direct C-ABI JNI
+/// stubs to perform lock-free zero-FFI enter/exit on the uncontended fast path.
+#[derive(Clone, Copy, Debug)]
+pub struct JniDirectEnvLayout {
+    pub native_call_depth_offset: i32,
+    pub active_native_class_offset: i32,
+    pub active_native_method_offset: i32,
+    pub has_pending_exception_offset: i32,
+    pub has_local_refs_offset: i32,
+}
+
 /// Discriminant for packed flat instance field storage widths (matches `FlatFieldKind`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -111,6 +169,7 @@ pub struct FlatHeapAbi {
     pub aux_offset: u32,
     pub block_mask: u64,
     pub obj_start_bitmap_offset: u32,
+    pub mark_bitmap_offset: u32,
     /// Byte offset of inline per-block `cards` inside every 64 KiB Immix `BlockHeader` (`0` when
     /// using the contiguous flat card table via `ctx.card_table_bias`).
     pub inline_cards_offset: u32,
@@ -238,6 +297,28 @@ pub struct FastJitContext {
     /// `type_id -> *mut ObjectHeader` mirror cache for inline `Object.getClass()` dispatch
     /// (null in standalone JIT unit tests without a VM).
     pub class_mirrors: *const usize,
+    /// Pinned pointer to `NativeMemory`'s 64-word (`4096`-bit) lock-free managed-memory occupancy
+    /// bitmap when foreign host memory access is enabled, or null when disabled / on `wasm32`.
+    pub native_mem_occupancy: *const u64,
+    /// Pinned per-thread `*mut JniEnvBox` cached across direct C-ABI JNI calls within a single
+    /// `execute_fast` invocation (`null` until the first direct JNI call pins it).
+    pub cached_jni_env: *mut u8,
+    /// Pointer to `MutatorSlot::state` (`AtomicU32`) for inline direct-JNI GC detach/reattach.
+    pub gc_slot_state: *mut u32,
+    /// Pointer to `MutatorSlot::shadow_frame_top` (`AtomicPtr<ShadowFrame>`) for inline shadow
+    /// frame publication before direct-JNI calls.
+    pub gc_slot_shadow_frame_top: *mut *mut u8,
+    /// Pointer to `MutatorSlot::tlab_epoch` (`AtomicU64`) for inline verification that no GC scan
+    /// or upcall mutated the TLAB during a direct-JNI call.
+    pub gc_slot_tlab_epoch: *const u64,
+    /// Pinned pointer to `TypeTable`'s flat `FAST_CLASS_MIRROR_SLOTS`-entry 16-byte
+    /// `FastInstanceMeta` table (`instance_size: u32`, `flags: u32`, `all_ref_word_bitmap: u64`)
+    /// for inline object-instance `Unsafe` bounds and reference-slot protection.
+    pub instance_meta: *const u8,
+    /// Pinned pointer to `TypeTable`'s flat `FAST_CLASS_MIRROR_SLOTS`-entry
+    /// `[u32; FAST_PRIMARY_DISPLAY_DEPTH]` Cohen primary superclass display table for O(1) inline
+    /// `checkcast` / `instanceof` checks (32 bytes per `type_id`).
+    pub primary_displays: *const u32,
 }
 
 impl FastJitContext {
@@ -253,6 +334,7 @@ impl FastJitContext {
     pub const COOP_YIELD_SENTINEL: u64 = 2;
     pub const TLAB_CURSOR_OFFSET: i32 = offset_of!(Self, tlab_cursor) as i32;
     pub const TLAB_LIMIT_OFFSET: i32 = offset_of!(Self, tlab_limit) as i32;
+    pub const TLAB_SPAN_START_OFFSET: i32 = offset_of!(Self, tlab_span_start) as i32;
     pub const ALLOC_MARK_WORD_OFFSET: i32 = offset_of!(Self, alloc_mark_word) as i32;
     pub const LOCAL_ALLOC_OBJECTS_OFFSET: i32 = offset_of!(Self, local_alloc_objects) as i32;
     pub const SAFEPOINT_FLAG_OFFSET: i32 = offset_of!(Self, safepoint_flag) as i32;
@@ -275,6 +357,14 @@ impl FastJitContext {
     pub const COOP_YIELD_PENDING_OFFSET: i32 = offset_of!(Self, coop_yield_pending) as i32;
     pub const BIAS_MARK_PATTERN_OFFSET: i32 = offset_of!(Self, bias_mark_pattern) as i32;
     pub const CLASS_MIRRORS_OFFSET: i32 = offset_of!(Self, class_mirrors) as i32;
+    pub const NATIVE_MEM_OCCUPANCY_OFFSET: i32 = offset_of!(Self, native_mem_occupancy) as i32;
+    pub const CACHED_JNI_ENV_OFFSET: i32 = offset_of!(Self, cached_jni_env) as i32;
+    pub const GC_SLOT_STATE_OFFSET: i32 = offset_of!(Self, gc_slot_state) as i32;
+    pub const GC_SLOT_SHADOW_FRAME_TOP_OFFSET: i32 =
+        offset_of!(Self, gc_slot_shadow_frame_top) as i32;
+    pub const GC_SLOT_TLAB_EPOCH_OFFSET: i32 = offset_of!(Self, gc_slot_tlab_epoch) as i32;
+    pub const INSTANCE_META_OFFSET: i32 = offset_of!(Self, instance_meta) as i32;
+    pub const PRIMARY_DISPLAYS_OFFSET: i32 = offset_of!(Self, primary_displays) as i32;
 }
 
 /// Native stack-allocated shadow frame for Fast-JIT GC root scanning and stack walking.
@@ -319,6 +409,7 @@ pub struct AbiLayout {
     // FastJitContext offsets
     pub ctx_tlab_cursor: i32,
     pub ctx_tlab_limit: i32,
+    pub ctx_tlab_span_start: i32,
     pub ctx_alloc_mark_word: i32,
     pub ctx_local_alloc_objects: i32,
     pub ctx_safepoint_flag: i32,
@@ -341,6 +432,13 @@ pub struct AbiLayout {
     pub ctx_coop_yield_pending: i32,
     pub ctx_bias_mark_pattern: i32,
     pub ctx_class_mirrors: i32,
+    pub ctx_native_mem_occupancy: i32,
+    pub ctx_cached_jni_env: i32,
+    pub ctx_gc_slot_state: i32,
+    pub ctx_gc_slot_shadow_frame_top: i32,
+    pub ctx_gc_slot_tlab_epoch: i32,
+    pub ctx_instance_meta: i32,
+    pub ctx_primary_displays: i32,
     // FastShadowFrame layout
     pub sf_size: u32,
     pub sf_prev: i32,
@@ -351,11 +449,15 @@ pub struct AbiLayout {
     pub sf_ic_table_ptr: i32,
     pub sf_current_bci: i32,
     pub sf_inline_frame_id: i32,
-    // CallIc / CallIcPic / IndyIc / StaticIc pointer-width-dependent offsets
+    // CallIc / CallIcPic / MhDispatchEntry / IndyIc / StaticIc pointer-width-dependent offsets
     pub call_ic_fn_ptr: i32,
     pub call_ic_pic_ptr: i32,
     pub call_ic_mega_ptr: i32,
+    pub call_ic_mh_ptr: i32,
     pub call_ic_pic_fns: i32,
+    pub mh_entry_key_ptr: i32,
+    pub mh_entry_fn_ptr: i32,
+    pub mh_entry_flags: i32,
     pub indy_ic_fn_ptr: i32,
     pub indy_ic_payload: i32,
     pub static_ic_cell_ptr: i32,
@@ -369,6 +471,7 @@ impl AbiLayout {
         ref_shift: 3,
         ctx_tlab_cursor: 0,
         ctx_tlab_limit: 8,
+        ctx_tlab_span_start: 16,
         ctx_alloc_mark_word: 24,
         ctx_local_alloc_objects: 32,
         ctx_safepoint_flag: 40,
@@ -391,6 +494,13 @@ impl AbiLayout {
         ctx_coop_yield_pending: 236,
         ctx_bias_mark_pattern: 240,
         ctx_class_mirrors: 248,
+        ctx_native_mem_occupancy: 256,
+        ctx_cached_jni_env: 264,
+        ctx_gc_slot_state: 272,
+        ctx_gc_slot_shadow_frame_top: 280,
+        ctx_gc_slot_tlab_epoch: 288,
+        ctx_instance_meta: 296,
+        ctx_primary_displays: 304,
         sf_size: 56,
         sf_prev: 0,
         sf_count: 8,
@@ -403,7 +513,11 @@ impl AbiLayout {
         call_ic_fn_ptr: 16,
         call_ic_pic_ptr: 24,
         call_ic_mega_ptr: 32,
+        call_ic_mh_ptr: 40,
         call_ic_pic_fns: 16,
+        mh_entry_key_ptr: 0,
+        mh_entry_fn_ptr: 8,
+        mh_entry_flags: 48,
         indy_ic_fn_ptr: 16,
         indy_ic_payload: 24,
         static_ic_cell_ptr: 8,
@@ -416,6 +530,7 @@ impl AbiLayout {
         ref_shift: 2,
         ctx_tlab_cursor: 0,
         ctx_tlab_limit: 4,
+        ctx_tlab_span_start: 8,
         ctx_alloc_mark_word: 16,
         ctx_local_alloc_objects: 24,
         ctx_safepoint_flag: 28,
@@ -438,6 +553,13 @@ impl AbiLayout {
         ctx_coop_yield_pending: 192,
         ctx_bias_mark_pattern: 200,
         ctx_class_mirrors: 208,
+        ctx_native_mem_occupancy: 212,
+        ctx_cached_jni_env: 216,
+        ctx_gc_slot_state: 220,
+        ctx_gc_slot_shadow_frame_top: 224,
+        ctx_gc_slot_tlab_epoch: 228,
+        ctx_instance_meta: 232,
+        ctx_primary_displays: 236,
         sf_size: 32,
         sf_prev: 0,
         sf_count: 4,
@@ -450,7 +572,11 @@ impl AbiLayout {
         call_ic_fn_ptr: 16,
         call_ic_pic_ptr: 20,
         call_ic_mega_ptr: 24,
+        call_ic_mh_ptr: 28,
         call_ic_pic_fns: 16,
+        mh_entry_key_ptr: 0,
+        mh_entry_fn_ptr: 4,
+        mh_entry_flags: 32,
         indy_ic_fn_ptr: 16,
         indy_ic_payload: 24,
         static_ic_cell_ptr: 8,
@@ -480,6 +606,7 @@ const _: () = {
     let a = AbiLayout::NATIVE64;
     assert!(a.ctx_tlab_cursor == FastJitContext::TLAB_CURSOR_OFFSET);
     assert!(a.ctx_tlab_limit == FastJitContext::TLAB_LIMIT_OFFSET);
+    assert!(a.ctx_tlab_span_start == FastJitContext::TLAB_SPAN_START_OFFSET);
     assert!(a.ctx_alloc_mark_word == FastJitContext::ALLOC_MARK_WORD_OFFSET);
     assert!(a.ctx_local_alloc_objects == FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET);
     assert!(a.ctx_safepoint_flag == FastJitContext::SAFEPOINT_FLAG_OFFSET);
@@ -502,6 +629,13 @@ const _: () = {
     assert!(a.ctx_coop_yield_pending == FastJitContext::COOP_YIELD_PENDING_OFFSET);
     assert!(a.ctx_bias_mark_pattern == FastJitContext::BIAS_MARK_PATTERN_OFFSET);
     assert!(a.ctx_class_mirrors == FastJitContext::CLASS_MIRRORS_OFFSET);
+    assert!(a.ctx_native_mem_occupancy == FastJitContext::NATIVE_MEM_OCCUPANCY_OFFSET);
+    assert!(a.ctx_cached_jni_env == FastJitContext::CACHED_JNI_ENV_OFFSET);
+    assert!(a.ctx_gc_slot_state == FastJitContext::GC_SLOT_STATE_OFFSET);
+    assert!(a.ctx_gc_slot_shadow_frame_top == FastJitContext::GC_SLOT_SHADOW_FRAME_TOP_OFFSET);
+    assert!(a.ctx_gc_slot_tlab_epoch == FastJitContext::GC_SLOT_TLAB_EPOCH_OFFSET);
+    assert!(a.ctx_instance_meta == FastJitContext::INSTANCE_META_OFFSET);
+    assert!(a.ctx_primary_displays == FastJitContext::PRIMARY_DISPLAYS_OFFSET);
     assert!(a.sf_size == FastShadowFrame::SIZE);
     assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
     assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);
@@ -514,7 +648,12 @@ const _: () = {
     assert!(a.call_ic_fn_ptr == CallIc::FN_PTR_OFFSET);
     assert!(a.call_ic_pic_ptr == CallIc::PIC_PTR_OFFSET);
     assert!(a.call_ic_mega_ptr == CallIc::MEGA_PTR_OFFSET);
+    assert!(a.call_ic_mh_ptr == CallIc::MH_PTR_OFFSET);
     assert!(a.call_ic_pic_fns == CallIcPic::FNS_OFFSET);
+    assert!(a.mh_entry_key_ptr == MhDispatchEntry::KEY_PTR_OFFSET);
+    assert!(a.mh_entry_fn_ptr == MhDispatchEntry::FN_PTR_OFFSET);
+    assert!(a.mh_entry_flags == MhDispatchEntry::FLAGS_OFFSET);
+    assert!(offset_of!(MhDispatchTable, entries) == 0);
     assert!(a.indy_ic_fn_ptr == IndyIc::FN_PTR_OFFSET);
     assert!(a.indy_ic_payload == IndyIc::PAYLOAD_OFFSET);
     assert!(a.static_ic_cell_ptr == StaticIc::CELL_PTR_OFFSET);
@@ -525,6 +664,7 @@ const _: () = {
     let a = AbiLayout::WASM32;
     assert!(a.ctx_tlab_cursor == FastJitContext::TLAB_CURSOR_OFFSET);
     assert!(a.ctx_tlab_limit == FastJitContext::TLAB_LIMIT_OFFSET);
+    assert!(a.ctx_tlab_span_start == FastJitContext::TLAB_SPAN_START_OFFSET);
     assert!(a.ctx_alloc_mark_word == FastJitContext::ALLOC_MARK_WORD_OFFSET);
     assert!(a.ctx_local_alloc_objects == FastJitContext::LOCAL_ALLOC_OBJECTS_OFFSET);
     assert!(a.ctx_safepoint_flag == FastJitContext::SAFEPOINT_FLAG_OFFSET);
@@ -547,6 +687,13 @@ const _: () = {
     assert!(a.ctx_coop_yield_pending == FastJitContext::COOP_YIELD_PENDING_OFFSET);
     assert!(a.ctx_bias_mark_pattern == FastJitContext::BIAS_MARK_PATTERN_OFFSET);
     assert!(a.ctx_class_mirrors == FastJitContext::CLASS_MIRRORS_OFFSET);
+    assert!(a.ctx_native_mem_occupancy == FastJitContext::NATIVE_MEM_OCCUPANCY_OFFSET);
+    assert!(a.ctx_cached_jni_env == FastJitContext::CACHED_JNI_ENV_OFFSET);
+    assert!(a.ctx_gc_slot_state == FastJitContext::GC_SLOT_STATE_OFFSET);
+    assert!(a.ctx_gc_slot_shadow_frame_top == FastJitContext::GC_SLOT_SHADOW_FRAME_TOP_OFFSET);
+    assert!(a.ctx_gc_slot_tlab_epoch == FastJitContext::GC_SLOT_TLAB_EPOCH_OFFSET);
+    assert!(a.ctx_instance_meta == FastJitContext::INSTANCE_META_OFFSET);
+    assert!(a.ctx_primary_displays == FastJitContext::PRIMARY_DISPLAYS_OFFSET);
     assert!(a.sf_size == FastShadowFrame::SIZE);
     assert!(a.sf_prev == FastShadowFrame::PREV_OFFSET);
     assert!(a.sf_count == FastShadowFrame::COUNT_OFFSET);
@@ -559,7 +706,12 @@ const _: () = {
     assert!(a.call_ic_fn_ptr == CallIc::FN_PTR_OFFSET);
     assert!(a.call_ic_pic_ptr == CallIc::PIC_PTR_OFFSET);
     assert!(a.call_ic_mega_ptr == CallIc::MEGA_PTR_OFFSET);
+    assert!(a.call_ic_mh_ptr == CallIc::MH_PTR_OFFSET);
     assert!(a.call_ic_pic_fns == CallIcPic::FNS_OFFSET);
+    assert!(a.mh_entry_key_ptr == MhDispatchEntry::KEY_PTR_OFFSET);
+    assert!(a.mh_entry_fn_ptr == MhDispatchEntry::FN_PTR_OFFSET);
+    assert!(a.mh_entry_flags == MhDispatchEntry::FLAGS_OFFSET);
+    assert!(offset_of!(MhDispatchTable, entries) == 0);
     assert!(a.indy_ic_fn_ptr == IndyIc::FN_PTR_OFFSET);
     assert!(a.indy_ic_payload == IndyIc::PAYLOAD_OFFSET);
     assert!(a.static_ic_cell_ptr == StaticIc::CELL_PTR_OFFSET);

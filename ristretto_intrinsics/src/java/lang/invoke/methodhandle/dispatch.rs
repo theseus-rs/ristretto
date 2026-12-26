@@ -362,12 +362,16 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
             | ReferenceKind::GetStatic
             | ReferenceKind::PutStatic
     ) {
-        let slot = usize::try_from(member_field_offset(&*thread, member).await?)?;
+        let is_static = matches!(
+            reference_kind,
+            ReferenceKind::GetStatic | ReferenceKind::PutStatic
+        );
+        let raw_offset = usize::try_from(member_field_offset(&*thread, member, is_static).await?)?;
         return match reference_kind {
-            ReferenceKind::GetStatic => Ok(target_class.static_value(slot)?),
+            ReferenceKind::GetStatic => Ok(target_class.static_value(raw_offset)?),
             ReferenceKind::PutStatic => {
                 target_class.set_static_value(
-                    slot,
+                    raw_offset,
                     bounds::index(&arguments, 0, "static field value")?.clone(),
                 )?;
                 Ok(Value::Object(None))
@@ -380,7 +384,7 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                     )))
                     .into());
                 }
-                {
+                let slot = {
                     let recv_ref = receiver.as_object_ref()?;
                     let recv_cls = recv_ref.class();
                     if !Arc::ptr_eq(recv_cls, &target_class)
@@ -392,7 +396,15 @@ pub async fn call_method_handle_target<T: Thread + 'static>(
                         }
                         .into());
                     }
-                }
+                    recv_cls
+                        .instance_layout()?
+                        .slot_for_byte_offset(raw_offset)
+                        .ok_or_else(|| {
+                            InternalError(format!(
+                                "Invalid instance field byte offset {raw_offset}"
+                            ))
+                        })?
+                };
                 if reference_kind == ReferenceKind::GetField {
                     Ok(receiver.as_object_ref()?.value(slot)?)
                 } else {
