@@ -555,7 +555,7 @@ pub unsafe fn flat_array_length_raw(gc: &GarbageCollector, href: HeapRef) -> Opt
         return Some(hdr.aux as usize);
     }
     let desc = gc.types().get(type_id)?;
-    matches!(desc.kind, FlatObjectKind::ReferenceArray).then_some(hdr.aux as usize)
+    matches!(desc.kind, FlatObjectKind::ReferenceArray).then(|| hdr.aux as usize)
 }
 
 /// JVM primitive array element types supporting `Ordering::Relaxed` atomic loads and stores on

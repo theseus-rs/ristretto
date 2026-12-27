@@ -43,18 +43,22 @@ impl<T> ClassReferences<T> {
 /// The map is consulted once per frame; hits use the frame's indexed table directly.
 #[derive(Debug)]
 pub(crate) struct ReferenceCache<T> {
-    classes: DashMap<(usize, usize), Arc<ClassReferences<T>>>,
+    classes: DashMap<(usize, usize), Arc<ClassReferences<T>>, ahash::RandomState>,
+    /// Secondary index mapping `class_ptr -> tables` so Full GC remark (`trace_caches_for_class`)
+    /// runs in O(1) per marked class instead of scanning every cached class table (`O(N^2)`).
+    by_class: DashMap<usize, Vec<Arc<ClassReferences<T>>>, ahash::RandomState>,
     /// Secondary index containing only tables whose declaring class is unloadable so Young GC root
     /// tracing runs in O(unloadable) instead of scanning all boot/app class tables.
-    unloadable: DashMap<(usize, usize), Arc<ClassReferences<T>>>,
+    unloadable: DashMap<(usize, usize), Arc<ClassReferences<T>>, ahash::RandomState>,
     epoch: AtomicU64,
 }
 
 impl<T: Default> ReferenceCache<T> {
     pub(crate) fn new() -> Self {
         Self {
-            classes: DashMap::new(),
-            unloadable: DashMap::new(),
+            classes: DashMap::with_hasher(ahash::RandomState::new()),
+            by_class: DashMap::with_hasher(ahash::RandomState::new()),
+            unloadable: DashMap::with_hasher(ahash::RandomState::new()),
             epoch: AtomicU64::new(0),
         }
     }
@@ -90,10 +94,12 @@ impl<T: Default> ReferenceCache<T> {
         if let Some(entries) = self.classes.get(&identity) {
             return entries.clone();
         }
+        let mut inserted = false;
         let table = self
             .classes
             .entry(identity)
             .or_insert_with(|| {
+                inserted = true;
                 Arc::new(ClassReferences {
                     class: class.clone(),
                     _class_file: class_file.cloned(),
@@ -105,10 +111,16 @@ impl<T: Default> ReferenceCache<T> {
                 })
             })
             .clone();
-        if class.is_unloadable() {
-            self.unloadable
-                .entry(identity)
-                .or_insert_with(|| table.clone());
+        if inserted {
+            self.by_class
+                .entry(class_ptr)
+                .or_default()
+                .push(table.clone());
+            if class.is_unloadable() {
+                self.unloadable
+                    .entry(identity)
+                    .or_insert_with(|| table.clone());
+            }
         }
         table
     }
@@ -120,13 +132,21 @@ impl<T: Default> ReferenceCache<T> {
             entry.value().invalidate();
         }
         self.classes.clear();
+        self.by_class.clear();
         self.unloadable.clear();
     }
 
-    /// Visits every cached table whose caller class satisfies `filter`.
-    pub(crate) fn for_each_table(&self, mut f: impl FnMut(usize, &ClassReferences<T>)) {
-        for entry in &self.classes {
-            f(entry.key().0, entry.value());
+    /// Visits cached tables owned by `class_ptr` in O(1) time (used by Full GC Remark).
+    #[inline]
+    pub(crate) fn for_class_tables(
+        &self,
+        class_ptr: usize,
+        mut f: impl FnMut(&ClassReferences<T>),
+    ) {
+        if let Some(tables) = self.by_class.get(&class_ptr) {
+            for table in tables.value() {
+                f(table);
+            }
         }
     }
 
@@ -146,15 +166,23 @@ impl<T: Default> ReferenceCache<T> {
         &self,
         mut keep: impl FnMut(usize, &ClassReferences<T>) -> bool,
     ) {
+        let mut invalidated_classes: Vec<usize> = Vec::new();
         self.classes.retain(|&identity @ (class_ptr, _), table| {
             if keep(class_ptr, table) {
                 true
             } else {
                 table.invalidate();
                 self.unloadable.remove(&identity);
+                invalidated_classes.push(class_ptr);
                 false
             }
         });
+        for class_ptr in invalidated_classes {
+            self.by_class.remove_if_mut(&class_ptr, |_, tables| {
+                tables.retain(|t| !t.is_invalidated());
+                tables.is_empty()
+            });
+        }
     }
 
     #[cfg(test)]

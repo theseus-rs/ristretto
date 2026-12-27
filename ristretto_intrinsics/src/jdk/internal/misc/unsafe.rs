@@ -13,8 +13,7 @@ pub use memory::*;
 pub use system::*;
 
 use ristretto_classfile::{BaseType, FieldType};
-use ristretto_classloader::{Field, FlatObjectView, Value};
-use ristretto_types::Error::InternalError;
+use ristretto_classloader::{Field, Value};
 use ristretto_types::Result;
 
 pub(crate) const BOOLEAN_SIZE: usize = 1;
@@ -51,21 +50,6 @@ fn checked_field_word(field: &Field, value: Value) -> Result<Value> {
         _ => value,
     };
     Ok(field.checked_value(value)?)
-}
-
-fn store_instance_field_word_ordered(
-    object: &mut FlatObjectView<'_>,
-    slot: usize,
-    value: Value,
-    ordering: std::sync::atomic::Ordering,
-) -> Result<()> {
-    let layout = object.class().object_field_layout()?;
-    let field = layout
-        .get(slot)
-        .ok_or_else(|| InternalError(format!("Invalid field slot {slot}")))?;
-    let value = checked_field_word(field, value)?;
-    drop(layout);
-    Ok(object.set_value_at_slot_ordered(slot, value, ordering)?)
 }
 
 // A field is a slot, but Unsafe selects the width and signedness of its load independently

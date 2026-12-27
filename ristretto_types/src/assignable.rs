@@ -17,73 +17,123 @@ pub trait Assignable<T: Thread> {
     ) -> crate::BoxFuture<'a, Result<bool>>;
 }
 
+/// Synchronous, zero-allocation Java assignability check for already-loaded classes.
+///
+/// Returns `Ok(Some(bool))` whenever assignability can be decided purely from loaded class
+/// metadata (all non-array classes, primitive arrays, rank-mismatched arrays, and reference arrays
+/// whose base element classes are already linked). Returns `Ok(None)` only when two equal-rank
+/// reference arrays need asynchronous base-element class resolution.
+///
+/// # Errors
+/// Returns an error if reading parent/interface metadata fails.
+pub fn is_assignable_from_sync(target: &Class, other: &Class) -> Result<Option<bool>> {
+    if let Some(fast) = target.is_assignable_from_linked_non_array(other) {
+        return Ok(Some(fast));
+    }
+
+    let target_name = target.name();
+    if other.is_array() && target.is_array() {
+        let target_dimensions = target.array_dimensions();
+        let other_dimensions = other.array_dimensions();
+
+        if target_dimensions == other_dimensions {
+            let other_name = other.name();
+            let target_is_primitive = !target_name.ends_with(';');
+            let other_is_primitive = !other_name.ends_with(';');
+
+            if target_is_primitive && other_is_primitive {
+                return Ok(Some(target_name == other_name));
+            }
+            if target_is_primitive != other_is_primitive {
+                return Ok(Some(false));
+            }
+
+            if let (Some(target_base), Some(other_base)) =
+                (target.array_base_class(), other.array_base_class())
+                && target_base.is_linked()
+                && other_base.is_linked()
+            {
+                return is_assignable_from_sync(target_base, other_base);
+            }
+            return Ok(None);
+        } else if target_dimensions < other_dimensions {
+            return Ok(Some(matches!(
+                target.array_base_element_type(),
+                "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+            )));
+        }
+
+        return Ok(Some(false));
+    }
+
+    if target.is_array() {
+        return Ok(Some(false));
+    }
+
+    if other.is_array() {
+        return Ok(Some(matches!(
+            target_name,
+            "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
+        )));
+    }
+
+    let other_parent = other.parent()?;
+    let other_interfaces = other.interfaces()?;
+    let mut incomplete = (other.class_file().super_class != 0 && other_parent.is_none())
+        || other_interfaces.len() < other.class_file().interfaces.len();
+
+    if let Some(parent) = other_parent {
+        match is_assignable_from_sync(target, &parent)? {
+            Some(true) => return Ok(Some(true)),
+            Some(false) => {}
+            None => incomplete = true,
+        }
+    }
+
+    for interface in other_interfaces {
+        match is_assignable_from_sync(target, &interface)? {
+            Some(true) => return Ok(Some(true)),
+            Some(false) => {}
+            None => incomplete = true,
+        }
+    }
+
+    if incomplete {
+        return Ok(None);
+    }
+    Ok(Some(false))
+}
+
 impl<T: Thread + 'static> Assignable<T> for Arc<Class> {
     fn is_assignable_from<'a>(
         &'a self,
         thread: &'a T,
         other: &'a Arc<Class>,
     ) -> crate::BoxFuture<'a, Result<bool>> {
+        match is_assignable_from_sync(self, other) {
+            Ok(Some(result)) => return Box::pin(std::future::ready(Ok(result))),
+            Err(err) => return Box::pin(std::future::ready(Err(err))),
+            Ok(None) => {}
+        }
         let this = self.clone();
         let other = other.clone();
         Box::pin(async move {
-            if Self::ptr_eq(&this, &other) {
-                return Ok(true);
+            if this.is_array() && other.is_array() {
+                let target = reference_base(thread, &this).await?;
+                let source = reference_base(thread, &other).await?;
+                return target.is_assignable_from(thread, &source).await;
             }
-
-            let self_name = this.name();
-            if self_name == "java/lang/Object" {
-                return Ok(true);
-            }
-
-            // Handle array types
-            if other.is_array() && this.is_array() {
-                let self_dimensions = this.array_dimensions();
-                let other_dimensions = other.array_dimensions();
-
-                if self_dimensions == other_dimensions {
-                    let other_name = other.name();
-                    let self_is_primitive = !self_name.ends_with(';');
-                    let other_is_primitive = !other_name.ends_with(';');
-
-                    if self_is_primitive && other_is_primitive {
-                        return Ok(self_name == other_name);
-                    }
-
-                    if self_is_primitive != other_is_primitive {
-                        return Ok(false);
-                    }
-
-                    // Equal ranks reduce to the reference base types. Keep the resolved
-                    // definitions for hidden classes and classes from different loaders.
-                    let target = reference_base(thread, &this).await?;
-                    let source = reference_base(thread, &other).await?;
-                    return target.is_assignable_from(thread, &source).await;
-                } else if self_dimensions < other_dimensions {
-                    // At the target's innermost dimension the source component is still an array.
-                    return Ok(matches!(
-                        this.array_base_element_type(),
-                        "java/lang/Object" | "java/lang/Cloneable" | "java/io/Serializable"
-                    ));
-                }
-
-                return Ok(false);
-            }
-
-            // Check inheritance hierarchy
-            if let Some(parent) = other.parent()?
-                && this.is_assignable_from(thread, &parent).await?
-            {
-                return Ok(true);
-            }
-
-            // Check interfaces
-            for interface in other.interfaces()? {
-                if this.is_assignable_from(thread, &interface).await? {
-                    return Ok(true);
-                }
-            }
-
-            Ok(false)
+            let resolved_this = if this.is_linked() {
+                this
+            } else {
+                thread.resolve_class(&this, false).await?
+            };
+            let resolved_other = if other.is_linked() {
+                other
+            } else {
+                thread.resolve_class(&other, false).await?
+            };
+            Ok(is_assignable_from_sync(&resolved_this, &resolved_other)?.unwrap_or(false))
         })
     }
 }

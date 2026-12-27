@@ -30,6 +30,7 @@ pub(crate) const TEST_HEAP_ABI: FlatHeapAbi = FlatHeapAbi {
     aux_offset: 12,
     block_mask: 0x7FFF,
     obj_start_bitmap_offset: 0,
+    mark_bitmap_offset: 0,
     inline_cards_offset: 0,
     max_immix_object_size: 8192,
     card_shift: 9,
@@ -116,6 +117,13 @@ pub(crate) fn test_jit_context(flag: &u8) -> FastJitContext {
         coop_yield_pending: 0,
         bias_mark_pattern: 0,
         class_mirrors: std::ptr::null(),
+        native_mem_occupancy: std::ptr::null(),
+        cached_jni_env: std::ptr::null_mut(),
+        gc_slot_state: std::ptr::null_mut(),
+        gc_slot_shadow_frame_top: std::ptr::null_mut(),
+        gc_slot_tlab_epoch: std::ptr::null(),
+        instance_meta: std::ptr::null(),
+        primary_displays: std::ptr::null(),
     }
 }
 

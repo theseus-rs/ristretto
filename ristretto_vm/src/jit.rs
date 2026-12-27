@@ -151,7 +151,21 @@ mod tests;
         ))
     )
 ))]
-use dashmap::DashMap;
+type FastDashMap<K, V> = dashmap::DashMap<K, V, ahash::RandomState>;
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+type FastDashSet<K> = dashmap::DashSet<K, ahash::RandomState>;
 #[cfg(any(
     target_family = "wasm",
     all(
@@ -308,6 +322,42 @@ type RetiredFastEntry = (
     Arc<ristretto_jit::fast::FastFunction>,
 );
 
+/// RAII guard removing an in-flight compilation key from a [`FastDashSet`] on scope exit so
+/// concurrent threads never launch duplicate Cranelift compilations of the same method or OSR site.
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+pub(super) struct InFlightGuard<'a, K: Eq + std::hash::Hash>(&'a FastDashSet<K>, K);
+
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+impl<K: Eq + std::hash::Hash> Drop for InFlightGuard<'_, K> {
+    fn drop(&mut self) {
+        self.0.remove(&self.1);
+    }
+}
+
 /// RAII token tracking one in-flight compilation attempt in [`cha::ChaRegistry`].
 #[cfg(any(
     target_family = "wasm",
@@ -323,7 +373,7 @@ type RetiredFastEntry = (
     )
 ))]
 struct ChaCompileGuard<'a> {
-    cha: &'a std::sync::Mutex<cha::ChaRegistry>,
+    cha: &'a parking_lot::RwLock<cha::ChaRegistry>,
     compile_id: u64,
     finished: bool,
 }
@@ -342,11 +392,8 @@ struct ChaCompileGuard<'a> {
     )
 ))]
 impl<'a> ChaCompileGuard<'a> {
-    fn begin(cha: &'a std::sync::Mutex<cha::ChaRegistry>) -> Self {
-        let compile_id = cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .begin_compile();
+    fn begin(cha: &'a parking_lot::RwLock<cha::ChaRegistry>) -> Self {
+        let compile_id = cha.write().begin_compile();
         Self {
             cha,
             compile_id,
@@ -360,10 +407,7 @@ impl<'a> ChaCompileGuard<'a> {
 
     fn finish_is_stale(&mut self) -> bool {
         self.finished = true;
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .finish_compile(self.compile_id)
+        self.cha.write().finish_compile(self.compile_id)
     }
 }
 
@@ -383,10 +427,7 @@ impl<'a> ChaCompileGuard<'a> {
 impl Drop for ChaCompileGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.cha
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .abort_compile(self.compile_id);
+            self.cha.write().abort_compile(self.compile_id);
         }
     }
 }
@@ -418,6 +459,24 @@ struct ObservedCallReceivers {
 }
 
 /// Background Tier-2 recompilation job dispatched asynchronously off the mutator thread.
+/// Maximum Tier-2+ re-optimization attempts per method before retiring it from the reopt
+/// watchlist (keeps native JIT code cache and `retired_fast_functions` strictly bounded while
+/// preserving Wasm's higher phase-adaptive re-bundle budget).
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+pub(super) const MAX_TIER2_ATTEMPTS: u8 = if cfg!(target_family = "wasm") { 10 } else { 4 };
+
 #[cfg(all(
     not(target_family = "wasm"),
     target_endian = "little",
@@ -443,6 +502,7 @@ struct Tier2Job {
     method: Arc<Method>,
     old_fn: Option<Arc<ristretto_jit::fast::FastFunction>>,
     generation: usize,
+    mega_triggered: bool,
 }
 
 #[cfg(all(
@@ -489,7 +549,7 @@ struct BgCompileChannel {
         target_os = "solaris"
     ))
 ))]
-type Tier2Worker = (Arc<BgCompileChannel>, std::thread::JoinHandle<()>);
+type Tier2Worker = (Arc<BgCompileChannel>, Vec<std::thread::JoinHandle<()>>);
 
 #[cfg(any(
     target_family = "wasm",
@@ -646,7 +706,21 @@ pub struct Compiler {
             ))
         )
     ))]
-    fast_cache: Arc<DashMap<usize, FastCacheEntry>>,
+    fast_cache: Arc<FastDashMap<usize, FastCacheEntry>>,
+    /// Compiled JNI trampoline method keys indexed by declaring `class_ptr` so `RegisterNatives`,
+    /// `UnregisterNatives`, and library unload invalidate stale compiled JNI stubs immediately.
+    #[cfg(all(
+        not(target_family = "wasm"),
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    ))]
+    jni_trampoline_keys: FastDashMap<usize, Vec<usize>>,
     /// Per-VM cache of OSR-compiled loop-header entries keyed by `(method_ptr, osr_bci, local_kinds)`.
     #[cfg(any(
         target_family = "wasm",
@@ -661,7 +735,9 @@ pub struct Compiler {
             ))
         )
     ))]
-    osr_cache: DashMap<OsrCacheKey, FastCacheEntry>,
+    osr_cache: FastDashMap<OsrCacheKey, FastCacheEntry>,
+    /// Registry mapping each live `FastIcTable` address (root or bundled) to `(caller_method_key,
+    /// Weak<FastIcTable>)` for O(callers) Tier-2 IC patching and JNI invalidation.
     #[cfg(any(
         target_family = "wasm",
         all(
@@ -675,7 +751,57 @@ pub struct Compiler {
             ))
         )
     ))]
-    osr_bci_index: DashMap<(usize, usize), bool>,
+    ic_table_registry:
+        FastDashMap<usize, (usize, std::sync::Weak<ristretto_jit::fast::FastIcTable>)>,
+    /// Reverse edge index `callee_fn_addr -> [caller FastIcTable ptr]` updated whenever an IC
+    /// caches a compiled callee entry point, so `retire_replaced_entry` touches only actual
+    /// callers instead of scanning all cached/retired functions.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    callee_ic_callers: FastDashMap<usize, Vec<usize>>,
+    /// Retired/replaced entry-point forwarding map (`old_addr -> Option<(new_addr, Weak<FastFunction>)>`)
+    /// checked after recording a reverse edge to close any TOCTOU window between concurrent IC
+    /// population and `retire_replaced_entry`.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    retired_target_map:
+        FastDashMap<usize, Option<(usize, std::sync::Weak<ristretto_jit::fast::FastFunction>)>>,
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    osr_bci_index: FastDashMap<(usize, usize), bool>,
     /// Invocation counters for tiered compilation of hot methods, tagged with declaring class ptr.
     #[cfg(any(
         target_family = "wasm",
@@ -690,7 +816,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    fast_invocations: DashMap<usize, FastInvocationEntry>,
+    fast_invocations: FastDashMap<usize, FastInvocationEntry>,
     /// Retired `FastFunction`s kept alive after class redefinition/Tier-2 promotion so in-flight
     /// native frames remain valid while their `CallIc` tables have been reset.
     #[cfg(any(
@@ -753,7 +879,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    cha: std::sync::Mutex<cha::ChaRegistry>,
+    cha: parking_lot::RwLock<cha::ChaRegistry>,
     /// Accumulated concrete receiver `type_id` profiles per `(method_ptr, bci)` across Tier-1/Tier-2
     /// slow-path calls (retains up to 24 unique IDs; marks `megamorphic` above 8 classes).
     #[cfg(any(
@@ -769,7 +895,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    observed_call_receivers: DashMap<(usize, u32), ObservedCallReceivers>,
+    observed_call_receivers: FastDashMap<(usize, u32), ObservedCallReceivers>,
     /// Monotonic counter incremented whenever `observed_call_receivers` learns a new receiver
     /// `type_id` or transitions a site to megamorphic; used to skip redundant `T2 -> T2`
     /// guard-miss recompilations when zero new receivers were discovered since compilation.
@@ -801,7 +927,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    tier2_attempts: DashMap<usize, u8>,
+    tier2_attempts: FastDashMap<usize, u8>,
     /// Methods currently queued or compiling on the background Tier-2 worker thread.
     #[cfg(any(
         target_family = "wasm",
@@ -816,7 +942,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    tier1_in_flight: dashmap::DashSet<usize>,
+    tier1_in_flight: FastDashSet<usize>,
     #[cfg(any(
         target_family = "wasm",
         all(
@@ -830,7 +956,21 @@ pub struct Compiler {
             ))
         )
     ))]
-    tier2_in_flight: dashmap::DashSet<usize>,
+    osr_in_flight: FastDashSet<(usize, usize)>,
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    tier2_in_flight: FastDashSet<usize>,
     /// Methods that have entered a Phase-2 unbiased megamorphic re-profile (`T3 -> T2`) so their
     /// next megamorphic promotion compiles final Tier-4 code (`mega_profile_threshold = None`).
     /// Number of phase-shift unbiased re-profiles initiated for a megamorphic method (bounded by
@@ -849,7 +989,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    reprofiled_mega: DashMap<usize, u8>,
+    reprofiled_mega: FastDashMap<usize, u8>,
     /// Cumulative megamorphic receiver frequency profiles `(method_key, bci) -> (type_id -> weight)`
     /// accumulated across direct incremental specializations on `wasm32` so phase-shift expansions
     /// union newly hot receivers with already-specialized ones instead of dropping back to slow T2.
@@ -866,7 +1006,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    observed_mega_hits: DashMap<(usize, u32), ahash::AHashMap<u32, u64>>,
+    observed_mega_hits: FastDashMap<(usize, u32), ahash::AHashMap<u32, u64>>,
     /// Looping Tier-2/3 callers eligible to re-bundle once a hot inner loop callee stabilizes at T4.
     #[cfg(any(
         target_family = "wasm",
@@ -881,7 +1021,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    loop_caller_methods: DashMap<usize, (std::sync::Weak<Class>, std::sync::Weak<Method>)>,
+    loop_caller_methods: FastDashMap<usize, (std::sync::Weak<Class>, std::sync::Weak<Method>)>,
     /// `(caller_key, callee_key)` pairs already re-bundled into a unified outer+inner `.wasm`
     /// compilation unit so each stabilized inner loop triggers at most one outer re-bundle.
     #[cfg(any(
@@ -897,7 +1037,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    rebundled_caller_pairs: dashmap::DashSet<(usize, usize)>,
+    rebundled_caller_pairs: FastDashSet<(usize, usize)>,
     /// Inner megamorphic dispatch loops whose final merged receiver profiles have been committed
     /// into `observed_mega_hits` for direct unified outer+inner `.wasm` bundling.
     #[cfg(any(
@@ -913,7 +1053,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    stabilized_mega_callees: dashmap::DashSet<usize>,
+    stabilized_mega_callees: FastDashSet<usize>,
     /// Methods whose active IC table has a `MEGAMORPHIC` site or a Tier-2 guard-miss PIC site,
     /// polled on safepoints so loop-free leaf methods also promote without sitting on
     /// `shadow_frame_top` at a safepoint.
@@ -930,8 +1070,8 @@ pub struct Compiler {
             ))
         )
     ))]
-    reopt_candidate_methods: DashMap<usize, ReoptCandidateEntry>,
-    /// Safepoint tick counter throttling `poll_reopt_candidates` watchlist scans on `wasm32`.
+    reopt_candidate_methods: FastDashMap<usize, ReoptCandidateEntry>,
+    /// Safepoint tick counter throttling `poll_reopt_candidates` watchlist scans.
     #[cfg(any(
         target_family = "wasm",
         all(
@@ -946,6 +1086,22 @@ pub struct Compiler {
         )
     ))]
     reopt_poll_ticks: std::sync::atomic::AtomicU32,
+    /// Single-winner guard ensuring at most one native thread scans `reopt_candidate_methods` at a
+    /// time so concurrent safepoints never contend on `DashMap` shard locks.
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    reopt_poll_active: std::sync::atomic::AtomicBool,
     /// Lazily spawned background Tier-2 compilation channel (zero startup overhead when unused).
     #[cfg(all(
         not(target_family = "wasm"),
@@ -988,7 +1144,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    deopt_counts: DashMap<usize, u32>,
+    deopt_counts: FastDashMap<usize, u32>,
     /// Frozen `ConstantCallSite` `invokedynamic` resolutions keyed by `(caller_method_key, bci)`
     /// for Tier-2 direct lowering, call-site lambda specialization, and Escape Analysis.
     #[cfg(any(
@@ -1004,7 +1160,7 @@ pub struct Compiler {
             ))
         )
     ))]
-    indy_targets: DashMap<(usize, usize), RecordedIndyTarget>,
+    indy_targets: FastDashMap<(usize, usize), RecordedIndyTarget>,
     /// Cached immutable flat-heap layout of initialized bootstrap `java/lang/String`.
     #[cfg(any(
         target_family = "wasm",
@@ -1035,6 +1191,20 @@ pub struct Compiler {
         )
     ))]
     integer_layout: std::sync::OnceLock<ristretto_jit::fast::IntegerLayout>,
+    #[cfg(any(
+        target_family = "wasm",
+        all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )
+    ))]
+    reference_referent_offset: std::sync::OnceLock<u32>,
     /// Whether tiered threshold compilation is enabled (`false` = `-Xbatch`, compile on first call).
     batch_compilation_enabled: bool,
     /// Whether the compiler is in interpreted-only mode (`-Xint`).
@@ -1125,32 +1295,39 @@ impl Compiler {
             };
             Some(Self {
                 fast_compiler,
-                fast_cache: Arc::new(DashMap::new()),
-                osr_cache: DashMap::new(),
-                osr_bci_index: DashMap::new(),
-                fast_invocations: DashMap::new(),
+                fast_cache: Arc::new(FastDashMap::default()),
+                jni_trampoline_keys: FastDashMap::default(),
+                osr_cache: FastDashMap::default(),
+                ic_table_registry: FastDashMap::default(),
+                callee_ic_callers: FastDashMap::default(),
+                retired_target_map: FastDashMap::default(),
+                osr_bci_index: FastDashMap::default(),
+                fast_invocations: FastDashMap::default(),
                 retired_fast_functions: std::sync::Mutex::new(Vec::new()),
                 generation: std::sync::atomic::AtomicUsize::new(0),
                 non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
-                cha: std::sync::Mutex::new(cha::ChaRegistry::default()),
-                observed_call_receivers: DashMap::new(),
+                cha: parking_lot::RwLock::new(cha::ChaRegistry::default()),
+                observed_call_receivers: FastDashMap::default(),
                 observed_receivers_gen: std::sync::atomic::AtomicU64::new(0),
-                tier2_attempts: DashMap::new(),
-                tier1_in_flight: dashmap::DashSet::new(),
-                tier2_in_flight: dashmap::DashSet::new(),
-                reprofiled_mega: DashMap::new(),
-                observed_mega_hits: DashMap::new(),
-                loop_caller_methods: DashMap::new(),
-                rebundled_caller_pairs: dashmap::DashSet::new(),
-                stabilized_mega_callees: dashmap::DashSet::new(),
-                reopt_candidate_methods: DashMap::new(),
+                tier2_attempts: FastDashMap::default(),
+                tier1_in_flight: FastDashSet::default(),
+                osr_in_flight: FastDashSet::default(),
+                tier2_in_flight: FastDashSet::default(),
+                reprofiled_mega: FastDashMap::default(),
+                observed_mega_hits: FastDashMap::default(),
+                loop_caller_methods: FastDashMap::default(),
+                rebundled_caller_pairs: FastDashSet::default(),
+                stabilized_mega_callees: FastDashSet::default(),
+                reopt_candidate_methods: FastDashMap::default(),
                 reopt_poll_ticks: std::sync::atomic::AtomicU32::new(0),
+                reopt_poll_active: std::sync::atomic::AtomicBool::new(false),
                 tier2_tx: std::sync::Mutex::new(None),
                 shut_down: std::sync::atomic::AtomicBool::new(false),
-                deopt_counts: DashMap::new(),
-                indy_targets: DashMap::new(),
+                deopt_counts: FastDashMap::default(),
+                indy_targets: FastDashMap::default(),
                 string_layout: std::sync::OnceLock::new(),
                 integer_layout: std::sync::OnceLock::new(),
+                reference_referent_offset: std::sync::OnceLock::new(),
                 batch_compilation_enabled: batch_compilation,
                 interpreted,
                 bootstrapping: std::sync::atomic::AtomicBool::new(false),
@@ -1198,6 +1375,71 @@ impl Compiler {
     pub fn is_batch_compilation_enabled(&self) -> bool {
         self.batch_compilation_enabled
     }
+
+    /// Invalidates all compiled JNI trampolines belonging to `class_ptr` (`RegisterNatives` /
+    /// `UnregisterNatives`).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn invalidate_jni_trampolines_for_class(&self, class_ptr: usize) {
+        #[cfg(all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        {
+            let mut retired = self
+                .retired_fast_functions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, keys)) = self.jni_trampoline_keys.remove(&class_ptr) {
+                for key in keys {
+                    if let Some((_, prev)) = self.fast_cache.remove(&key) {
+                        let _ = self.retire_replaced_entry(&mut retired, key, prev, false, None);
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )))]
+        let _ = class_ptr;
+    }
+
+    /// Invalidates all compiled JNI trampolines across all classes (on native library unload).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn invalidate_all_jni_trampolines(&self) {
+        #[cfg(all(
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        {
+            let class_ptrs: Vec<usize> = self
+                .jni_trampoline_keys
+                .iter()
+                .map(|entry| *entry.key())
+                .collect();
+            for class_ptr in class_ptrs {
+                self.invalidate_jni_trampolines_for_class(class_ptr);
+            }
+        }
+    }
 }
 
 #[cfg(any(
@@ -1233,31 +1475,37 @@ impl Compiler {
         };
         Some(Self {
             fast_compiler,
-            fast_cache: Arc::new(DashMap::new()),
-            osr_cache: DashMap::new(),
-            osr_bci_index: DashMap::new(),
-            fast_invocations: DashMap::new(),
+            fast_cache: Arc::new(FastDashMap::default()),
+            osr_cache: FastDashMap::default(),
+            ic_table_registry: FastDashMap::default(),
+            callee_ic_callers: FastDashMap::default(),
+            retired_target_map: FastDashMap::default(),
+            osr_bci_index: FastDashMap::default(),
+            fast_invocations: FastDashMap::default(),
             retired_fast_functions: std::sync::Mutex::new(Vec::new()),
             generation: std::sync::atomic::AtomicUsize::new(0),
             non_finalizable_assumed_classes: std::sync::Mutex::new(ahash::AHashSet::default()),
-            cha: std::sync::Mutex::new(cha::ChaRegistry::default()),
-            observed_call_receivers: DashMap::new(),
+            cha: parking_lot::RwLock::new(cha::ChaRegistry::default()),
+            observed_call_receivers: FastDashMap::default(),
             observed_receivers_gen: std::sync::atomic::AtomicU64::new(0),
-            tier2_attempts: DashMap::new(),
-            tier1_in_flight: dashmap::DashSet::new(),
-            tier2_in_flight: dashmap::DashSet::new(),
-            reprofiled_mega: DashMap::new(),
-            observed_mega_hits: DashMap::new(),
-            loop_caller_methods: DashMap::new(),
-            rebundled_caller_pairs: dashmap::DashSet::new(),
-            stabilized_mega_callees: dashmap::DashSet::new(),
-            reopt_candidate_methods: DashMap::new(),
+            tier2_attempts: FastDashMap::default(),
+            tier1_in_flight: FastDashSet::default(),
+            osr_in_flight: FastDashSet::default(),
+            tier2_in_flight: FastDashSet::default(),
+            reprofiled_mega: FastDashMap::default(),
+            observed_mega_hits: FastDashMap::default(),
+            loop_caller_methods: FastDashMap::default(),
+            rebundled_caller_pairs: FastDashSet::default(),
+            stabilized_mega_callees: FastDashSet::default(),
+            reopt_candidate_methods: FastDashMap::default(),
             reopt_poll_ticks: std::sync::atomic::AtomicU32::new(0),
+            reopt_poll_active: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
-            deopt_counts: DashMap::new(),
-            indy_targets: DashMap::new(),
+            deopt_counts: FastDashMap::default(),
+            indy_targets: FastDashMap::default(),
             string_layout: std::sync::OnceLock::new(),
             integer_layout: std::sync::OnceLock::new(),
+            reference_referent_offset: std::sync::OnceLock::new(),
             batch_compilation_enabled: batch_compilation,
             interpreted,
             bootstrapping: std::sync::atomic::AtomicBool::new(false),
@@ -1265,6 +1513,72 @@ impl Compiler {
             #[cfg(feature = "execution-profile")]
             execution_recorder: Arc::new(crate::execution_profile::Recorder::default()),
         })
+    }
+
+    /// Registers a compiled function's `FastIcTable` (and any bundled sub-tables) in the
+    /// reverse-edge registry so O(callers) IC patching can reach it directly by table pointer.
+    pub(crate) fn register_function_ic_tables(
+        &self,
+        caller_method_key: usize,
+        func: &Arc<ristretto_jit::fast::FastFunction>,
+    ) {
+        fn register_recursive(
+            registry: &FastDashMap<
+                usize,
+                (usize, std::sync::Weak<ristretto_jit::fast::FastIcTable>),
+            >,
+            caller_key: usize,
+            table: &Arc<ristretto_jit::fast::FastIcTable>,
+        ) {
+            registry.insert(
+                Arc::as_ptr(table) as usize,
+                (caller_key, Arc::downgrade(table)),
+            );
+            for sub in table.bundled_ic_tables() {
+                register_recursive(registry, caller_key, sub);
+            }
+        }
+        register_recursive(&self.ic_table_registry, caller_method_key, func.ic_table());
+    }
+
+    /// Records a reverse edge `callee_addr -> ic_table` after `ic_table` caches `callee_addr`.
+    /// Immediately applies any concurrent replacement/invalidation recorded in `retired_target_map`
+    /// so no concurrent `retire_replaced_entry` can be missed.
+    pub(crate) fn record_ic_callee_edge(
+        &self,
+        callee_addr: usize,
+        ic_table: &ristretto_jit::fast::FastIcTable,
+    ) {
+        if callee_addr == 0 {
+            return;
+        }
+        let table_ptr = std::ptr::from_ref(ic_table) as usize;
+        {
+            let mut callers = self.callee_ic_callers.entry(callee_addr).or_default();
+            if !callers.contains(&table_ptr) {
+                callers.push(table_ptr);
+            }
+        }
+        if let Some(entry) = self.retired_target_map.get(&callee_addr) {
+            match entry.value() {
+                Some((new_addr, weak_fn)) => {
+                    if let Some(new_fn) = weak_fn.upgrade() {
+                        let new_owner: Arc<dyn std::any::Any + Send + Sync> = new_fn;
+                        if ic_table.replace_target_addr(callee_addr, *new_addr, &new_owner) {
+                            let mut callers = self.callee_ic_callers.entry(*new_addr).or_default();
+                            if !callers.contains(&table_ptr) {
+                                callers.push(table_ptr);
+                            }
+                        }
+                    } else {
+                        ic_table.invalidate_target_addr(callee_addr);
+                    }
+                }
+                None => {
+                    ic_table.invalidate_target_addr(callee_addr);
+                }
+            }
+        }
     }
 
     /// Lazily resolves and caches immutable flat-heap layouts for bootstrap `java/lang/String`
@@ -1292,6 +1606,11 @@ impl Compiler {
             && let Some(layout) = inliner::resolve_bootstrap_integer_layout(&self.cha, gc)
         {
             let _ = self.integer_layout.set(layout);
+        }
+        if self.reference_referent_offset.get().is_none()
+            && let Some(off) = inliner::resolve_bootstrap_reference_referent_offset(&self.cha)
+        {
+            let _ = self.reference_referent_offset.set(off);
         }
     }
 
@@ -1402,10 +1721,13 @@ impl Compiler {
         }
         self.fast_cache.clear();
         self.osr_cache.clear();
+        self.callee_ic_callers.clear();
+        self.retired_target_map.clear();
         self.osr_bci_index.clear();
         self.fast_invocations.clear();
         self.tier2_attempts.clear();
         self.tier1_in_flight.clear();
+        self.osr_in_flight.clear();
         self.tier2_in_flight.clear();
         self.reprofiled_mega.clear();
         self.observed_mega_hits.clear();
@@ -1418,10 +1740,7 @@ impl Compiler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear_assumptions();
+        self.cha.write().clear_assumptions();
         drop(retired);
     }
 
@@ -1494,20 +1813,8 @@ impl Compiler {
             dropped_methods.insert(method_ptr);
             self.osr_bci_index.remove(&(method_ptr, osr_bci));
         }
-        for old_addr in evicted_addrs {
-            for (_, _, _, existing) in retired.iter() {
-                existing.ic_table().invalidate_target_addr(old_addr);
-            }
-            for entry in self.fast_cache.iter() {
-                if let Some(func) = &entry.value().function {
-                    func.ic_table().invalidate_target_addr(old_addr);
-                }
-            }
-            for entry in &self.osr_cache {
-                if let Some(func) = &entry.value().function {
-                    func.ic_table().invalidate_target_addr(old_addr);
-                }
-            }
+        for &old_addr in &evicted_addrs {
+            self.retired_target_map.insert(old_addr, None);
         }
         self.fast_invocations.retain(|method_ptr, entry| {
             let keep = !unloaded_class_ptrs.contains(&entry.declaring_class_ptr);
@@ -1586,10 +1893,54 @@ impl Compiler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|ptr| !unloaded_class_ptrs.contains(ptr));
         self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write()
             .on_classes_unloaded(unloaded_class_ptrs, &dropped_methods);
         drop(retired);
+        self.invalidate_evicted_target_addrs(&evicted_addrs);
+    }
+
+    /// Invalidates all live inline-cache sites pointing at any evicted entry point in
+    /// `evicted_addrs` via the reverse caller index `callee_ic_callers` (plus a bounded scan of
+    /// `osr_cache`), eliminating O(|evicted| × |all compiled functions|) scans across `fast_cache`
+    /// and `retired_fast_functions`.
+    fn invalidate_evicted_target_addrs(&self, evicted_addrs: &[usize]) {
+        if evicted_addrs.is_empty() {
+            return;
+        }
+        let mut unique_addrs = ahash::AHashSet::with_capacity(evicted_addrs.len());
+        for &old_addr in evicted_addrs {
+            if old_addr == 0 || !unique_addrs.insert(old_addr) {
+                continue;
+            }
+            self.retired_target_map.insert(old_addr, None);
+            if let Some((_, caller_tables)) = self.callee_ic_callers.remove(&old_addr) {
+                for table_ptr in caller_tables {
+                    let entry = self
+                        .ic_table_registry
+                        .get(&table_ptr)
+                        .map(|e| e.value().1.upgrade());
+                    match entry {
+                        Some(Some(table)) => {
+                            table.invalidate_target_addr(old_addr);
+                        }
+                        Some(None) => {
+                            self.ic_table_registry.remove(&table_ptr);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if !self.osr_cache.is_empty() {
+            for entry in &self.osr_cache {
+                if let Some(func) = &entry.value().function {
+                    let table = func.ic_table();
+                    for &old_addr in &unique_addrs {
+                        table.invalidate_target_addr(old_addr);
+                    }
+                }
+            }
+        }
     }
 
     /// Returns `true` when `invokespecial java/lang/Object.<init>()V` executed by `caller_class`
@@ -1683,11 +2034,7 @@ impl Compiler {
     /// compiled code + inline caches if any ancestor class or interface was currently assumed to
     /// have a unique CHA implementation.
     pub(crate) fn on_class_linked(&self, class: &Arc<Class>) -> bool {
-        let affected = self
-            .cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .record_linked(class);
+        let affected = self.cha.write().record_linked(class);
         if !affected.is_empty() {
             self.invalidate_cha_dependents(&affected);
             return true;
@@ -1747,22 +2094,11 @@ impl Compiler {
             self.osr_bci_index.remove(&(k.0, k.1));
             self.osr_cache.remove(&k);
         }
-        for old_addr in evicted_addrs {
-            for (_, _, _, existing) in retired.iter() {
-                existing.ic_table().invalidate_target_addr(old_addr);
-            }
-            for entry in self.fast_cache.iter() {
-                if let Some(func) = &entry.value().function {
-                    func.ic_table().invalidate_target_addr(old_addr);
-                }
-            }
-            for entry in &self.osr_cache {
-                if let Some(func) = &entry.value().function {
-                    func.ic_table().invalidate_target_addr(old_addr);
-                }
-            }
+        for &old_addr in &evicted_addrs {
+            self.retired_target_map.insert(old_addr, None);
         }
         drop(retired);
+        self.invalidate_evicted_target_addrs(&evicted_addrs);
     }
 
     /// Queries the VM's CHA registry for a linked class matching `name` and `predicate`.
@@ -1771,11 +2107,7 @@ impl Compiler {
         name: &str,
         predicate: impl Fn(&Class) -> bool,
     ) -> Option<Arc<Class>> {
-        let cha = self
-            .cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cha.find_linked_class(name, predicate)
+        self.cha.read().find_linked_class(name, predicate)
     }
 
     /// Queries CHA for a unique concrete `invokevirtual` target across `base` and all linked
@@ -1787,10 +2119,14 @@ impl Compiler {
         dependent_method_key: usize,
         compile_id: u64,
     ) -> Option<ristretto_classloader::ResolvedMethod> {
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .single_virtual_target(base, resolved, dependent_method_key, compile_id)
+        cha::query_single_target(
+            &self.cha,
+            base,
+            resolved,
+            dependent_method_key,
+            compile_id,
+            false,
+        )
     }
 
     /// Queries CHA for a unique concrete public `invokeinterface` target across all linked
@@ -1803,10 +2139,14 @@ impl Compiler {
         dependent_method_key: usize,
         compile_id: u64,
     ) -> Option<ristretto_classloader::ResolvedMethod> {
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .single_interface_target(iface, resolved, dependent_method_key, compile_id)
+        cha::query_single_target(
+            &self.cha,
+            iface,
+            resolved,
+            dependent_method_key,
+            compile_id,
+            true,
+        )
     }
 
     /// Queries CHA for a dominant concrete `invokevirtual` target across `base` and all linked
@@ -1821,10 +2161,15 @@ impl Compiler {
         compile_id: u64,
         accept: impl Fn(&ristretto_classloader::ResolvedMethod, usize) -> bool,
     ) -> Option<(ristretto_classloader::ResolvedMethod, Vec<Arc<Class>>)> {
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .dominant_virtual_target(base, resolved, dependent_method_key, compile_id, accept)
+        cha::query_dominant_target(
+            &self.cha,
+            base,
+            resolved,
+            dependent_method_key,
+            compile_id,
+            false,
+            accept,
+        )
     }
 
     /// Queries CHA for a dominant concrete public `invokeinterface` target across all linked
@@ -1839,10 +2184,15 @@ impl Compiler {
         compile_id: u64,
         accept: impl Fn(&ristretto_classloader::ResolvedMethod, usize) -> bool,
     ) -> Option<(ristretto_classloader::ResolvedMethod, Vec<Arc<Class>>)> {
-        self.cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .dominant_interface_target(iface, resolved, dependent_method_key, compile_id, accept)
+        cha::query_dominant_target(
+            &self.cha,
+            iface,
+            resolved,
+            dependent_method_key,
+            compile_id,
+            true,
+            accept,
+        )
     }
 
     /// Signals VM teardown so background Tier-2 workers discard pending jobs and exit cleanly
@@ -1861,7 +2211,7 @@ impl Compiler {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.take()
             };
-            if let Some((channel, handle)) = worker {
+            if let Some((channel, handles)) = worker {
                 {
                     let mut q = channel
                         .queue
@@ -1872,8 +2222,11 @@ impl Compiler {
                     q.low.clear();
                 }
                 channel.cvar.notify_all();
-                if handle.thread().id() != std::thread::current().id() {
-                    let _ = handle.join();
+                let current = std::thread::current().id();
+                for handle in handles {
+                    if handle.thread().id() != current {
+                        let _ = handle.join();
+                    }
                 }
             }
         }

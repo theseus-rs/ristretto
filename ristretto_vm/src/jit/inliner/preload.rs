@@ -50,17 +50,17 @@ pub(super) fn register_inline_class_owner(
     by_ptr: &mut ahash::AHashMap<usize, Arc<crate::fast_jit::CompiledClassOwner>>,
     by_name: &mut ahash::AHashMap<String, Arc<crate::fast_jit::CompiledClassOwner>>,
 ) -> Arc<crate::fast_jit::CompiledClassOwner> {
-    if let Some(existing) = by_name
-        .get(class.name())
-        .filter(|o| Arc::ptr_eq(&o.class, class))
-    {
-        return existing.clone();
-    }
-    if let Some(existing) = by_ptr
-        .values()
-        .find(|o| o.mh_thunk.is_none() && Arc::ptr_eq(&o.class, class))
-    {
-        return existing.clone();
+    if let Some(existing) = by_name.get(class.name()) {
+        if Arc::ptr_eq(&existing.class, class) {
+            return existing.clone();
+        }
+        // Same binary name from a distinct class loader: fall back to checking `by_ptr`.
+        if let Some(other) = by_ptr
+            .values()
+            .find(|o| o.mh_thunk.is_none() && Arc::ptr_eq(&o.class, class))
+        {
+            return other.clone();
+        }
     }
     let owner = Arc::new(crate::fast_jit::CompiledClassOwner {
         class_file: class.current_class_file(),
@@ -1156,10 +1156,7 @@ fn preload_sync_class_if_linked(
         return;
     }
     let loaded = {
-        let cha = compiler
-            .cha
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cha = compiler.cha.read();
         cha.find_linked_class(name, |c| compatible_inline_loader(caller_class, c))
     };
     if let Some(cls) = loaded {
@@ -1832,10 +1829,7 @@ pub(in crate::jit) async fn preload_mh_thunk_provider<'a>(
                 existing.class.clone()
             } else {
                 let loaded_opt = {
-                    let cha = compiler
-                        .cha
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let cha = compiler.cha.read();
                     cha.find_linked_class(target_str.as_ref(), |c| {
                         compatible_inline_loader(&cur_owner.class, c) || is_bootstrap_loader(c)
                     })
@@ -2106,10 +2100,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
                     existing.class.clone()
                 } else {
                     let loaded_opt = {
-                        let cha = compiler
-                            .cha
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let cha = compiler.cha.read();
                         cha.find_linked_class(target_str.as_ref(), |c| {
                             compatible_inline_loader(&cur_owner.class, c)
                         })
@@ -2202,10 +2193,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
             by_ptr.values().cloned().collect();
         let mut extra_classes: Vec<Arc<Class>> = Vec::new();
         {
-            let cha = compiler
-                .cha
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cha = compiler.cha.read();
             let mut seen_extra = ahash::AHashSet::default();
             for owner in &initial_owners {
                 let cp = &owner.class_file.constant_pool;
@@ -2265,10 +2253,7 @@ pub(in crate::jit) fn build_sync_inline_provider<'a>(
     };
     let object_array_type_id = {
         let obj_arr = {
-            let cha = compiler
-                .cha
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cha = compiler.cha.read();
             cha.find_linked_class("[Ljava/lang/Object;", |_| true)
         };
         if let Some(c) = obj_arr {

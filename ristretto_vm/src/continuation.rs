@@ -683,12 +683,6 @@ impl Thread {
             }
         };
         let stack = self.stack.read();
-        stack
-            .entries
-            .get(start_depth..)
-            .unwrap_or(&[])
-            .iter()
-            .map(|entry| entry.frame.clone())
-            .collect()
+        stack.frames_materialized_from(&self.thread, start_depth)
     }
 }

@@ -31,7 +31,7 @@ pub fn available_processors<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     #[cfg(not(target_family = "wasm"))]
     {
-        let cpus = System::physical_core_count().unwrap_or(1);
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let cpus = i32::try_from(cpus)?;
         Ok(Some(Value::Int(cpus)))
     }

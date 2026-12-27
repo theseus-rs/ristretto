@@ -110,6 +110,10 @@ pub struct TypeCheckIc {
     pub target_type_id: AtomicU32,
     pub pos_tids: [AtomicU32; TYPE_CHECK_CACHE_LEN],
     pub neg_tids: [AtomicU32; TYPE_CHECK_NEG_CACHE_LEN],
+    /// Resolved target `Class` raw pointer (`0` = unresolved), retained in `FastIcTable::owners`
+    /// so polymorphic `checkcast`/`instanceof` misses check assignability synchronously without
+    /// entering the async slow-path bridge.
+    pub target_class_ptr: AtomicUsize,
 }
 
 impl TypeCheckIc {
@@ -253,12 +257,13 @@ pub const PIC_ENTRIES: usize = 4;
 /// Number of cached dispatch entries per polymorphic `MethodHandle` call site in [`MhDispatchTable`].
 pub const MH_DISPATCH_ENTRIES: usize = 4;
 
-/// Single cached synchronous dispatch entry for a polymorphic `MethodHandle` call site
-/// (`invokeExact`, `invokeBasic`, `invoke`, or `linkTo*`).
+/// Single cached synchronous dispatch entry for a polymorphic `MethodHandle` or `VarHandle` call
+/// site (`invokeExact`, `invokeBasic`, `invoke`, `linkTo*`, or `VarHandle` access modes).
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MhDispatchEntry {
-    /// Primary lookup key (`MethodHandle` raw header pointer for `invokeExact`/`invokeBasic`/
-    /// `invoke`, or `MemberName` raw header pointer for `linkTo*`). `0` = empty slot.
+    /// Primary lookup key (`MethodHandle` / `VarHandle` raw header pointer, or `MemberName` raw
+    /// header pointer for `linkTo*`). `0` = empty slot.
     pub key_ptr: usize,
     /// Compiled `FastFunction` entry point (`0` when [`Self::FLAG_IS_CONSTANT`] is set).
     pub fn_ptr: usize,
@@ -286,15 +291,42 @@ impl MhDispatchEntry {
     pub const FLAG_NULL_CHECK_ARG0: u32 = 1 << 2;
     /// Return `constant_bits` directly without invoking `fn_ptr`.
     pub const FLAG_IS_CONSTANT: u32 = 1 << 3;
+    /// Entry 0 is eligible for zero-FFI inline Cranelift dispatch (`fn_ptr != 0`, no mutable
+    /// `call_site_ptr` guard, no `expected_recv_tid` check, not `FLAG_KEY_IS_LAST`/`FLAG_IS_CONSTANT`).
+    pub const FLAG_INLINE_DIRECT: u32 = 1 << 4;
+
+    pub const KEY_PTR_OFFSET: i32 = offset_of!(Self, key_ptr) as i32;
+    pub const FN_PTR_OFFSET: i32 = offset_of!(Self, fn_ptr) as i32;
+    pub const FLAGS_OFFSET: i32 = offset_of!(Self, flags) as i32;
+
+    /// Computes and sets or clears [`Self::FLAG_INLINE_DIRECT`] based on this entry's fields.
+    #[inline]
+    #[must_use]
+    pub const fn with_inline_flag(mut self) -> Self {
+        let eligible = self.fn_ptr != 0
+            && self.call_site_ptr == 0
+            && self.expected_recv_tid == 0
+            && (self.flags & (Self::FLAG_KEY_IS_LAST | Self::FLAG_IS_CONSTANT)) == 0;
+        if eligible {
+            self.flags |= Self::FLAG_INLINE_DIRECT;
+        } else {
+            self.flags &= !Self::FLAG_INLINE_DIRECT;
+        }
+        self
+    }
 }
 
-/// Immutable per-site polymorphic `MethodHandle` dispatch table published into
-/// `FastIcTable::mh_slots` and retained in `FastIcTable::owners`.
+/// Immutable per-site polymorphic `MethodHandle` / `VarHandle` dispatch table published into
+/// [`CallIc::mh_ptr`] and retained in `FastIcTable::owners`.
+///
+/// `entries` is placed first (`offset 0`) so Cranelift inline monomorphic checks read
+/// `entries[0]` directly at fixed [`MhDispatchEntry`] offsets.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MhDispatchTable {
+    pub entries: [MhDispatchEntry; MH_DISPATCH_ENTRIES],
     pub len: usize,
     pub updates: u32,
-    pub entries: [MhDispatchEntry; MH_DISPATCH_ENTRIES],
 }
 
 impl MhDispatchTable {
@@ -480,6 +512,78 @@ impl CallIcMega {
         counts
     }
 
+    /// Zero-allocation check whether any active receiver slot in a live contiguous `CallIcMega`
+    /// buffer has reached at least `threshold` hits.
+    ///
+    /// # Safety
+    /// `table_addr` must be zero or a live pointer returned by [`Self::table_addr`] whose owning
+    /// `Arc<CallIcMega>` is still alive (e.g. retained in `FastIcTable::owners`).
+    #[must_use]
+    pub unsafe fn has_hit_at_least(table_addr: usize, threshold: u32) -> bool {
+        if table_addr == 0 {
+            return false;
+        }
+        let base = table_addr as *const CallIcMegaEntry;
+        // SAFETY: `entries[0]` is always the header with `tid = mask` and `fn_ptr = hash_offset`.
+        let (mask, hash_offset) = unsafe { ((*base).tid as usize, (*base).fn_ptr) };
+        let cap = mask.saturating_add(1);
+        let hash_base = (table_addr + hash_offset) as *const CallIcMegaEntry;
+        for i in 0..cap {
+            // SAFETY: `hash_base` points to the `cap` open-addressed hash slots in `entries`.
+            let slot = unsafe { &*hash_base.add(i) };
+            if slot.tid != 0 && slot.hit_count.load(Ordering::Relaxed) >= threshold {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Zero-allocation cost-scaled hotness check for a live contiguous `CallIcMega` buffer:
+    /// returns `true` iff at least one receiver reached `threshold` hits and total volume meets
+    /// `min(distinct_active_receivers, 256) * min_total_per_receiver`.
+    ///
+    /// # Safety
+    /// `table_addr` must be zero or a live pointer returned by [`Self::table_addr`] whose owning
+    /// `Arc<CallIcMega>` is still alive (e.g. retained in `FastIcTable::owners`).
+    #[must_use]
+    pub unsafe fn cost_scaled_hot(
+        table_addr: usize,
+        threshold: u32,
+        min_total_per_receiver: u64,
+    ) -> bool {
+        if table_addr == 0 {
+            return false;
+        }
+        let base = table_addr as *const CallIcMegaEntry;
+        // SAFETY: `entries[0]` is always the header with `tid = mask` and `fn_ptr = hash_offset`.
+        let (mask, hash_offset) = unsafe { ((*base).tid as usize, (*base).fn_ptr) };
+        let cap = mask.saturating_add(1);
+        let hash_base = (table_addr + hash_offset) as *const CallIcMegaEntry;
+        let mut max_hits = 0u32;
+        let mut total = 0u64;
+        let mut active_receivers = 0usize;
+        for i in 0..cap {
+            // SAFETY: `hash_base` points to the `cap` open-addressed hash slots in `entries`.
+            let slot = unsafe { &*hash_base.add(i) };
+            if slot.tid != 0 {
+                let hits = slot.hit_count.load(Ordering::Relaxed);
+                if hits != 0 {
+                    active_receivers = active_receivers.saturating_add(1);
+                    if hits > max_hits {
+                        max_hits = hits;
+                    }
+                    total = total.saturating_add(u64::from(hits));
+                }
+            }
+        }
+        if max_hits < threshold {
+            return false;
+        }
+        let required_total = u64::from(threshold)
+            .max((active_receivers.min(256) as u64).saturating_mul(min_total_per_receiver));
+        total >= required_total
+    }
+
     /// Snapshots up to `max_k` distinct non-zero receiver `type_id`s from a live contiguous
     /// `CallIcMega` buffer regardless of hit counts (used when a megamorphic site's receivers
     /// collapse to a small set of inherited methods).
@@ -649,6 +753,9 @@ pub struct CallIc {
     pub pic_ptr: AtomicUsize,
     /// `MEGAMORPHIC` immutable [`CallIcMega`] pointer (`0` when empty or reset).
     pub mega_ptr: AtomicUsize,
+    /// `MH_FAST` immutable [`MhDispatchTable`] pointer (`0` when empty or reset), read directly
+    /// by Cranelift inline monomorphic checks and `jit_fast_invoke_slow`.
+    pub mh_ptr: AtomicUsize,
 }
 
 impl CallIc {
@@ -660,8 +767,8 @@ impl CallIc {
     pub const MEGAMORPHIC: u32 = 5;
     /// The compiled caller can enter the embedded bytecode until its call sites are invalidated.
     pub const INLINED: u32 = 6;
-    /// Polymorphic `MethodHandle` (`invokeExact`/`invokeBasic`/`invoke`/`linkTo*`) fast-dispatch
-    /// site backed by a lock-free [`MhDispatchTable`] stored in `FastIcTable::mh_slots`.
+    /// Polymorphic `MethodHandle` / `VarHandle` fast-dispatch site backed by a lock-free
+    /// [`MhDispatchTable`] stored in [`Self::mh_ptr`].
     pub const MH_FAST: u32 = 7;
     /// Flag bit indicating this `CallIc` is the fallback miss site of a speculatively guarded
     /// virtual/interface inline (as opposed to an ordinary uninlined call site).
@@ -673,6 +780,7 @@ impl CallIc {
     pub const FN_PTR_OFFSET: i32 = offset_of!(Self, fn_ptr) as i32;
     pub const PIC_PTR_OFFSET: i32 = offset_of!(Self, pic_ptr) as i32;
     pub const MEGA_PTR_OFFSET: i32 = offset_of!(Self, mega_ptr) as i32;
+    pub const MH_PTR_OFFSET: i32 = offset_of!(Self, mh_ptr) as i32;
 
     /// Returns the current IC state.
     #[inline]
@@ -747,6 +855,39 @@ impl CallIc {
         }
     }
 
+    /// Zero-allocation check whether this megamorphic call site has any receiver with at least
+    /// `threshold` hits.
+    #[must_use]
+    pub fn has_hot_megamorphic_target(&self, threshold: u32) -> bool {
+        if self.state.load(Ordering::Acquire) != Self::MEGAMORPHIC {
+            return false;
+        }
+        let mega_addr = self.mega_ptr.load(Ordering::Acquire);
+        if mega_addr == 0 {
+            return false;
+        }
+        // SAFETY: `mega_addr` points to an `Arc<CallIcMega>` retained in `FastIcTable::owners`.
+        unsafe { CallIcMega::has_hit_at_least(mega_addr, threshold) }
+    }
+
+    /// Zero-allocation cost-scaled hotness check for this megamorphic call site.
+    #[must_use]
+    pub fn has_hot_megamorphic_cost_scaled(
+        &self,
+        threshold: u32,
+        min_total_per_receiver: u64,
+    ) -> bool {
+        if self.state.load(Ordering::Acquire) != Self::MEGAMORPHIC {
+            return false;
+        }
+        let mega_addr = self.mega_ptr.load(Ordering::Acquire);
+        if mega_addr == 0 {
+            return false;
+        }
+        // SAFETY: `mega_addr` points to an `Arc<CallIcMega>` retained in `FastIcTable::owners`.
+        unsafe { CallIcMega::cost_scaled_hot(mega_addr, threshold, min_total_per_receiver) }
+    }
+
     /// Returns the top `max_k` observed `(tid, hit_count)` receivers sorted by descending
     /// `hit_count` along with the total observed hit count across all megamorphic entries.
     #[must_use]
@@ -775,6 +916,7 @@ impl CallIc {
         self.fn_ptr.store(0, Ordering::Release);
         self.mega_ptr.store(0, Ordering::Release);
         self.pic_ptr.store(0, Ordering::Release);
+        self.mh_ptr.store(0, Ordering::Release);
         self.pic_count.store(0, Ordering::Release);
         self.state.store(Self::UNRESOLVED, Ordering::Release);
     }
@@ -1042,25 +1184,21 @@ impl CallIcPopulateGuard<'_> {
                     // Transition from 4-entry PIC to inline open-addressed `CallIcMega`, pre-seeding
                     // all existing PIC targets plus the new 5th receiver class immediately!
                     let ic_addr = std::ptr::from_ref(self.ic) as usize;
-                    let mut items = Vec::with_capacity(PIC_ENTRIES + 1);
-                    {
+                    let items: Vec<(u32, usize)> = {
                         let mut guard = self
                             .table
                             .megamorphic
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let site_map = guard.entry(ic_addr).or_default();
                         for (&tid, &f) in pic.tids.iter().zip(pic.fns.iter()) {
                             if tid != 0 && f != 0 {
-                                guard.insert((ic_addr, tid), f);
+                                site_map.insert(tid, f);
                             }
                         }
-                        guard.insert((ic_addr, expected_type_id), fn_ptr);
-                        for (&(addr, tid), &f) in guard.iter() {
-                            if addr == ic_addr {
-                                items.push((tid, f));
-                            }
-                        }
-                    }
+                        site_map.insert(expected_type_id, fn_ptr);
+                        site_map.iter().map(|(&tid, &f)| (tid, f)).collect()
+                    };
                     let mega = CallIcMega::build(&items);
                     let mega_addr = mega.table_addr();
                     self.table.retain_owner(mega);

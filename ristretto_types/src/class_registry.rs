@@ -254,8 +254,26 @@ impl ClassRegistry {
     ///
     /// # Errors
     /// Returns an error if the VM resource cannot be accessed.
+    #[inline]
     pub fn for_vm(vm: &impl VM) -> Result<Arc<Self>> {
+        if let Some(reg) = vm.class_registry() {
+            return Ok(Arc::clone(reg));
+        }
         vm.resource_manager().get_or_init(Self::default)
+    }
+
+    /// Runs `f` against this VM's [`ClassRegistry`] without cloning `Arc<ClassRegistry>` when the
+    /// VM caches the registry directly.
+    ///
+    /// # Errors
+    /// Returns an error if the VM resource cannot be accessed.
+    #[inline]
+    pub fn with_for_vm<R>(vm: &impl VM, f: impl FnOnce(&Self) -> R) -> Result<R> {
+        if let Some(reg) = vm.class_registry() {
+            return Ok(f(reg));
+        }
+        let reg = vm.resource_manager().get_or_init(Self::default)?;
+        Ok(f(&reg))
     }
 
     /// Record that `thread_id` is currently deriving `(loader_id, class_name)`.
@@ -347,6 +365,14 @@ impl ClassRegistry {
             return;
         };
         let id = reference.identity();
+        if !class.is_primitive()
+            && class.is_linked()
+            && let Some(gc) = reference.collector().upgrade()
+            && let Ok(tid) = class.gc_type_id(&gc)
+            && tid >= ristretto_gc::FIRST_DYNAMIC_TYPE_ID
+        {
+            reference.set_mirror_target_type_id(tid);
+        }
         if !class.is_unloadable() {
             self.mirrors.write().insert(id, class);
             return;

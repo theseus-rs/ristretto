@@ -1501,3 +1501,501 @@ async fn deopt_frame_reconstruction_and_direct_osr_entry() -> crate::Result<()> 
 
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end JIT verification of object/array Unsafe reference ops, GC barriers, and Reference.refersTo"
+)]
+async fn unsafe_reference_and_refers_to_inline_fast_paths() -> crate::Result<()> {
+    use ristretto_classfile::FieldAccessFlags;
+    use ristretto_classfile::attributes::{Attribute, Instruction};
+    use ristretto_classfile::{
+        ClassAccessFlags, ClassFile, ConstantPool, Field, MethodAccessFlags,
+    };
+    use ristretto_classloader::{Class, Value};
+    use ristretto_jit::fast::CallIc;
+
+    let config = crate::ConfigurationBuilder::default()
+        .add_export(crate::ModuleExport::new(
+            "java.base",
+            "jdk.internal.misc",
+            crate::ALL_UNNAMED,
+        ))
+        .batch_compilation(false)
+        .build()?;
+    let vm = crate::VM::new(config).await?;
+    let thread = vm.primordial_thread().await?;
+    let object_class = thread.class("java/lang/Object").await?;
+    let unsafe_class = thread.class("jdk/internal/misc/Unsafe").await?;
+    let weak_ref_class = thread.class("java/lang/ref/WeakReference").await?;
+    let _ = thread.class("[Ljava/lang/Object;").await?;
+
+    // Helper class with a single reference instance field `slot`.
+    let holder_class = {
+        let mut pool = ConstantPool::default();
+        let this_cls = pool.add_class("UnsafeRefHolder")?;
+        let super_cls = pool.add_class("java/lang/Object")?;
+        let slot_name = pool.add_utf8("slot")?;
+        let slot_desc = pool.add_utf8("Ljava/lang/Object;")?;
+        let cls = Class::from(
+            None,
+            ClassFile {
+                version: ristretto_classfile::JAVA_21,
+                access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+                constant_pool: pool,
+                this_class: this_cls,
+                super_class: super_cls,
+                fields: vec![Field {
+                    access_flags: FieldAccessFlags::PUBLIC,
+                    name_index: slot_name,
+                    descriptor_index: slot_desc,
+                    field_type: ristretto_classfile::FieldType::Object(
+                        ristretto_classfile::JavaString::from("java/lang/Object"),
+                    ),
+                    attributes: vec![],
+                }],
+                ..Default::default()
+            },
+        )?;
+        cls.set_parent(Some(object_class.clone()))?;
+        thread.register_class(cls.clone()).await?;
+        cls
+    };
+
+    // Harness with JIT-compiled methods invoking `Unsafe` reference ops and `Reference.refersTo0`.
+    let mut pool = ConstantPool::default();
+    let this_cls = pool.add_class("UnsafeRefInlineHarness")?;
+    let super_cls = pool.add_class("java/lang/Object")?;
+    let code_name = pool.add_utf8("Code")?;
+    let unsafe_cls_idx = pool.add_class("jdk/internal/misc/Unsafe")?;
+    let ref_cls_idx = pool.add_class("java/lang/ref/Reference")?;
+    let get_ref_v = pool.add_method_ref(
+        unsafe_cls_idx,
+        "getReferenceVolatile",
+        "(Ljava/lang/Object;J)Ljava/lang/Object;",
+    )?;
+    let put_ref_v = pool.add_method_ref(
+        unsafe_cls_idx,
+        "putReferenceVolatile",
+        "(Ljava/lang/Object;JLjava/lang/Object;)V",
+    )?;
+    let cas_ref = pool.add_method_ref(
+        unsafe_cls_idx,
+        "compareAndSetReference",
+        "(Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+    )?;
+    let xchg_ref = pool.add_method_ref(
+        unsafe_cls_idx,
+        "getAndSetReference",
+        "(Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;",
+    )?;
+    let refers_to = pool.add_method_ref(ref_cls_idx, "refersTo", "(Ljava/lang/Object;)Z")?;
+
+    let methods = vec![
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("getRef")?,
+            descriptor_index: pool
+                .add_utf8("(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;J)Ljava/lang/Object;")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 4,
+                max_locals: 4,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Lload_2,
+                    Instruction::Invokevirtual(get_ref_v),
+                    Instruction::Areturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("putRef")?,
+            descriptor_index: pool
+                .add_utf8("(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;JLjava/lang/Object;)V")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 5,
+                max_locals: 5,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Lload_2,
+                    Instruction::Aload(4),
+                    Instruction::Invokevirtual(put_ref_v),
+                    Instruction::Return,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("casRef")?,
+            descriptor_index: pool.add_utf8(
+                "(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+            )?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 6,
+                max_locals: 6,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Lload_2,
+                    Instruction::Aload(4),
+                    Instruction::Aload(5),
+                    Instruction::Invokevirtual(cas_ref),
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("xchgRef")?,
+            descriptor_index: pool.add_utf8(
+                "(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;",
+            )?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 5,
+                max_locals: 5,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Lload_2,
+                    Instruction::Aload(4),
+                    Instruction::Invokevirtual(xchg_ref),
+                    Instruction::Areturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+        ristretto_classfile::Method {
+            access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+            name_index: pool.add_utf8("checkRefersTo")?,
+            descriptor_index: pool.add_utf8("(Ljava/lang/ref/Reference;Ljava/lang/Object;)Z")?,
+            attributes: vec![Attribute::Code {
+                name_index: code_name,
+                max_stack: 2,
+                max_locals: 2,
+                code: vec![
+                    Instruction::Aload_0,
+                    Instruction::Aload_1,
+                    Instruction::Invokevirtual(refers_to),
+                    Instruction::Ireturn,
+                ],
+                exception_table: vec![],
+                attributes: vec![],
+            }],
+        },
+    ];
+
+    let harness = Class::from(
+        None,
+        ClassFile {
+            version: ristretto_classfile::JAVA_21,
+            access_flags: ClassAccessFlags::PUBLIC | ClassAccessFlags::SUPER,
+            constant_pool: pool,
+            this_class: this_cls,
+            super_class: super_cls,
+            methods,
+            ..Default::default()
+        },
+    )?;
+    harness.set_parent(Some(object_class.clone()))?;
+    thread.register_class(harness.clone()).await?;
+
+    let compiler = vm.compiler().expect("JIT compiler enabled");
+    let get_m = harness.try_get_method(
+        "getRef",
+        "(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;J)Ljava/lang/Object;",
+    )?;
+    let put_m = harness.try_get_method(
+        "putRef",
+        "(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;JLjava/lang/Object;)V",
+    )?;
+    let cas_m = harness.try_get_method(
+        "casRef",
+        "(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;JLjava/lang/Object;Ljava/lang/Object;)Z",
+    )?;
+    let xchg_m = harness.try_get_method(
+        "xchgRef",
+        "(Ljdk/internal/misc/Unsafe;Ljava/lang/Object;JLjava/lang/Object;)Ljava/lang/Object;",
+    )?;
+    let refers_m = harness.try_get_method(
+        "checkRefersTo",
+        "(Ljava/lang/ref/Reference;Ljava/lang/Object;)Z",
+    )?;
+
+    let get_fn = compiler
+        .compile_fast_eager(&vm, &thread, &harness, &get_m)
+        .await
+        .expect("getRef compiled");
+    let put_fn = compiler
+        .compile_fast_eager(&vm, &thread, &harness, &put_m)
+        .await
+        .expect("putRef compiled");
+    let cas_fn = compiler
+        .compile_fast_eager(&vm, &thread, &harness, &cas_m)
+        .await
+        .expect("casRef compiled");
+    let xchg_fn = compiler
+        .compile_fast_eager(&vm, &thread, &harness, &xchg_m)
+        .await
+        .expect("xchgRef compiled");
+    let refers_fn = compiler
+        .compile_fast_eager(&vm, &thread, &harness, &refers_m)
+        .await
+        .expect("checkRefersTo0 compiled");
+
+    let unsafe_inst = Value::new_object(
+        vm.garbage_collector(),
+        ristretto_classloader::Reference::from(ristretto_classloader::Object::new(unsafe_class)?),
+    );
+    let obj_a = Value::new_object(
+        vm.garbage_collector(),
+        ristretto_classloader::Reference::from(ristretto_classloader::Object::new(
+            object_class.clone(),
+        )?),
+    );
+    let obj_b = Value::new_object(
+        vm.garbage_collector(),
+        ristretto_classloader::Reference::from(ristretto_classloader::Object::new(
+            object_class.clone(),
+        )?),
+    );
+    let obj_c = Value::new_object(
+        vm.garbage_collector(),
+        ristretto_classloader::Reference::from(ristretto_classloader::Object::new(
+            object_class.clone(),
+        )?),
+    );
+
+    // 1. Object-instance reference field fast path (zero CallIc fallback!).
+    let holder = Value::new_object(
+        vm.garbage_collector(),
+        ristretto_classloader::Reference::from(ristretto_classloader::Object::new(
+            holder_class.clone(),
+        )?),
+    );
+    let slot_off = i64::from(
+        *holder_class
+            .instance_layout()?
+            .slot_offsets
+            .first()
+            .expect("slot 0"),
+    );
+    thread
+        .execute(
+            &harness,
+            &put_m,
+            &[
+                unsafe_inst.clone(),
+                holder.clone(),
+                Value::Long(slot_off),
+                obj_a.clone(),
+            ],
+        )
+        .await?;
+    let got1 = thread
+        .execute(
+            &harness,
+            &get_m,
+            &[unsafe_inst.clone(), holder.clone(), Value::Long(slot_off)],
+        )
+        .await?
+        .expect("obj_a");
+    assert_eq!(got1, obj_a);
+
+    // CAS hit (obj_a -> obj_b) and miss (obj_a != obj_b).
+    let cas_hit = thread
+        .execute(
+            &harness,
+            &cas_m,
+            &[
+                unsafe_inst.clone(),
+                holder.clone(),
+                Value::Long(slot_off),
+                obj_a.clone(),
+                obj_b.clone(),
+            ],
+        )
+        .await?;
+    assert_eq!(cas_hit, Some(Value::Int(1)));
+    let cas_miss = thread
+        .execute(
+            &harness,
+            &cas_m,
+            &[
+                unsafe_inst.clone(),
+                holder.clone(),
+                Value::Long(slot_off),
+                obj_a.clone(),
+                obj_c.clone(),
+            ],
+        )
+        .await?;
+    assert_eq!(cas_miss, Some(Value::Int(0)));
+
+    // XCHG (obj_b -> obj_c) returns obj_b.
+    let prev = thread
+        .execute(
+            &harness,
+            &xchg_m,
+            &[
+                unsafe_inst.clone(),
+                holder.clone(),
+                Value::Long(slot_off),
+                obj_c.clone(),
+            ],
+        )
+        .await?
+        .expect("obj_b");
+    assert_eq!(prev, obj_b);
+    let got_c = thread
+        .execute(
+            &harness,
+            &get_m,
+            &[unsafe_inst.clone(), holder.clone(), Value::Long(slot_off)],
+        )
+        .await?
+        .expect("obj_c");
+    assert_eq!(got_c, obj_c);
+
+    // 2. Reference array (`Object[]`) fast path (zero CallIc fallback!).
+    let arr_cls = thread.class("[Ljava/lang/Object;").await?;
+    let arr = Value::new_object(
+        vm.garbage_collector(),
+        ristretto_classloader::Reference::try_from((arr_cls, vec![Value::Object(None); 4]))?,
+    );
+    let elem2_off = i64::try_from(2 * size_of::<ristretto_gc::HeapRef>())?;
+    thread
+        .execute(
+            &harness,
+            &put_m,
+            &[
+                unsafe_inst.clone(),
+                arr.clone(),
+                Value::Long(elem2_off),
+                obj_a.clone(),
+            ],
+        )
+        .await?;
+    let elem_cas_ok = thread
+        .execute(
+            &harness,
+            &cas_m,
+            &[
+                unsafe_inst.clone(),
+                arr.clone(),
+                Value::Long(elem2_off),
+                obj_a.clone(),
+                obj_b.clone(),
+            ],
+        )
+        .await?;
+    assert_eq!(elem_cas_ok, Some(Value::Int(1)));
+    let arr_got = thread
+        .execute(
+            &harness,
+            &get_m,
+            &[unsafe_inst.clone(), arr.clone(), Value::Long(elem2_off)],
+        )
+        .await?
+        .expect("obj_b");
+    assert_eq!(arr_got, obj_b);
+
+    // Verify GC barriers preserved stored objects across collection.
+    vm.garbage_collector().collect();
+    let post_gc = thread
+        .execute(
+            &harness,
+            &get_m,
+            &[unsafe_inst.clone(), arr.clone(), Value::Long(elem2_off)],
+        )
+        .await?
+        .expect("obj_b after GC");
+    assert_eq!(post_gc, obj_b);
+
+    // Confirm EVERY call stayed on the inline Cranelift IR fast path (CallIc untouched!).
+    for (name, f) in [
+        ("getRef", &get_fn),
+        ("putRef", &put_fn),
+        ("casRef", &cas_fn),
+        ("xchgRef", &xchg_fn),
+    ] {
+        assert_eq!(
+            f.ic_table().calls.first().expect("call 0").state_value(),
+            CallIc::UNRESOLVED,
+            "{name} must stay on inline IR fast path without populating CallIc"
+        );
+    }
+
+    // 3. `Reference.refersTo0` inline IR fast path (zero CallIc fallback when GC is idle!).
+    let weak_ref = vm
+        .object(
+            "java/lang/ref/WeakReference",
+            "Ljava/lang/Object;",
+            std::slice::from_ref(&obj_a),
+        )
+        .await?;
+    let eq_true = thread
+        .execute(&harness, &refers_m, &[weak_ref.clone(), obj_a.clone()])
+        .await?;
+    assert_eq!(eq_true, Some(Value::Int(1)));
+    let eq_false = thread
+        .execute(&harness, &refers_m, &[weak_ref.clone(), obj_b.clone()])
+        .await?;
+    assert_eq!(eq_false, Some(Value::Int(0)));
+    assert_eq!(
+        refers_fn
+            .ic_table()
+            .calls
+            .first()
+            .expect("call 0")
+            .state_value(),
+        CallIc::UNRESOLVED,
+        "Reference.refersTo0 must stay on inline IR fast path when GC is idle"
+    );
+
+    // 4. `Unsafe.getReference` on `WeakReference.referent` MUST fall back to CallIc (`FLAG_HAS_REFERENT`).
+    let ref_slot = weak_ref_class
+        .java_reference_field_slot(ristretto_classloader::JavaReferenceField::Referent)?;
+    let ref_off = i64::from(
+        *weak_ref_class
+            .instance_layout()?
+            .slot_offsets
+            .get(ref_slot)
+            .expect("referent slot"),
+    );
+    let ref_got = thread
+        .execute(
+            &harness,
+            &get_m,
+            &[unsafe_inst, weak_ref, Value::Long(ref_off)],
+        )
+        .await?
+        .expect("obj_a via referent barrier");
+    assert_eq!(ref_got, obj_a);
+    assert_ne!(
+        get_fn
+            .ic_table()
+            .calls
+            .first()
+            .expect("call 0")
+            .state_value(),
+        CallIc::UNRESOLVED,
+        "Unsafe.getReference on Reference.referent must route through CallIc referent barrier"
+    );
+
+    Ok(())
+}

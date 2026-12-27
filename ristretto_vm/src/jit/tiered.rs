@@ -1,4 +1,6 @@
 #[cfg(not(target_family = "wasm"))]
+use super::InFlightGuard;
+#[cfg(not(target_family = "wasm"))]
 use super::Tier2Job;
 use super::compile::with_compile_stack;
 use super::inliner::{InlineContext, MegaReoptMode, build_sync_inline_provider};
@@ -79,10 +81,10 @@ impl Compiler {
         pic_miss_reopt: bool,
         t1_hot_promote: bool,
     ) {
-        const MAX_TIER2_ATTEMPTS: u8 = 10;
+        let max_tier2_attempts = super::MAX_TIER2_ATTEMPTS;
         let key = cache_key(method);
         let attempts_so_far = self.tier2_attempts.get(&key).map_or(0, |a| *a);
-        if attempts_so_far >= MAX_TIER2_ATTEMPTS {
+        if attempts_so_far >= max_tier2_attempts {
             return;
         }
         let method_has_loop = ristretto_jit::fast::FastCompiler::has_loop(method.definition());
@@ -142,7 +144,7 @@ impl Compiler {
                     || has_hot_mega
                     || has_new_t2_pic
                     || (t1_hot_promote
-                        && !old_fn.ic_table().used_wide_budget()
+                        && old_fn.ic_table().needs_t1_promotion()
                         && old_fn.ic_table().has_t1_promotion_sites())
             }
             2 => has_hot_mega || has_new_t2_pic,
@@ -183,6 +185,7 @@ impl Compiler {
         }
         #[cfg(not(target_family = "wasm"))]
         {
+            let mega_triggered = !pic_miss_reopt && !t1_hot_promote;
             let job = Tier2Job {
                 compiler: Arc::downgrade(compiler_arc),
                 gc: Arc::downgrade(vm.garbage_collector()),
@@ -199,6 +202,7 @@ impl Compiler {
                 method: method.clone(),
                 old_fn: Some(old_fn.clone()),
                 generation,
+                mega_triggered,
             };
             self.enqueue_bg_compile_job(job, key);
         }
@@ -231,13 +235,69 @@ impl Compiler {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "manages lazy background JIT worker thread spawn and priority queue enqueue"
-    )]
+    fn bg_worker_loop(worker_channel: &super::BgCompileChannel) {
+        while let Some(job) = Self::bg_worker_next_job(worker_channel) {
+            let (Some(compiler), Some(gc), Some(jvmti)) = (
+                job.compiler.upgrade(),
+                job.gc.upgrade(),
+                job.jvmti.upgrade(),
+            ) else {
+                continue;
+            };
+            let can_redefine = jvmti.is_active()
+                || job
+                    .instrumentation
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|mgr| {
+                        mgr.agents().iter().any(|agent| {
+                            let caps = agent.capabilities();
+                            caps.can_redefine_classes || caps.can_retransform_classes
+                        })
+                    });
+            if compiler
+                .shut_down
+                .load(std::sync::atomic::Ordering::Acquire)
+                || can_redefine
+            {
+                let in_flight = if job.old_fn.is_some() {
+                    &compiler.tier2_in_flight
+                } else {
+                    &compiler.tier1_in_flight
+                };
+                in_flight.remove(&cache_key(&job.method));
+                continue;
+            }
+            let string_pool = job.string_pool.upgrade();
+            let ctx = InlineContext {
+                compiler: Some(&compiler),
+                gc: &gc,
+                string_pool: string_pool.as_deref(),
+                method_registry: &job.method_registry,
+                reg_vm_cache: &job.reg_vm_cache,
+                verify_mode: job.verify_mode,
+                finalization_enabled: job.finalization_enabled,
+                can_redefine_classes: can_redefine,
+            };
+            if let Some(old_fn) = job.old_fn {
+                compiler.compile_tier2_sync(
+                    ctx,
+                    &job.class,
+                    &job.method,
+                    &old_fn,
+                    job.generation,
+                    job.mega_triggered,
+                );
+            } else {
+                compiler.compile_tier1_sync(ctx, &job.class, &job.method, job.generation);
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn enqueue_bg_compile_job_with_prio(&self, job: Tier2Job, key: usize, is_high_prio: bool) {
-        const MAX_HIGH_QUEUE: usize = 512;
-        const MAX_LOW_QUEUE: usize = 256;
+        const MAX_HIGH_QUEUE: usize = 4096;
+        const MAX_LOW_QUEUE: usize = 2048;
         let is_tier2 = job.old_fn.is_some();
         let in_flight = if is_tier2 {
             &self.tier2_in_flight
@@ -262,75 +322,22 @@ impl Compiler {
                     }),
                     cvar: std::sync::Condvar::new(),
                 });
-                let worker_channel = Arc::clone(&channel);
-                if let Ok(handle) = std::thread::Builder::new()
-                    .name("ristretto-jit-t2".to_owned())
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn(move || {
-                        while let Some(job) = Self::bg_worker_next_job(&worker_channel) {
-                            let (Some(compiler), Some(gc), Some(jvmti)) = (
-                                job.compiler.upgrade(),
-                                job.gc.upgrade(),
-                                job.jvmti.upgrade(),
-                            ) else {
-                                continue;
-                            };
-                            let can_redefine = jvmti.is_active()
-                                || job
-                                    .instrumentation
-                                    .as_ref()
-                                    .and_then(std::sync::Weak::upgrade)
-                                    .is_some_and(|mgr| {
-                                        mgr.agents().iter().any(|agent| {
-                                            let caps = agent.capabilities();
-                                            caps.can_redefine_classes
-                                                || caps.can_retransform_classes
-                                        })
-                                    });
-                            if compiler
-                                .shut_down
-                                .load(std::sync::atomic::Ordering::Acquire)
-                                || can_redefine
-                            {
-                                if job.old_fn.is_some() {
-                                    compiler.tier2_in_flight.remove(&cache_key(&job.method));
-                                } else {
-                                    compiler.tier1_in_flight.remove(&cache_key(&job.method));
-                                }
-                                continue;
-                            }
-                            let string_pool = job.string_pool.upgrade();
-                            let ctx = InlineContext {
-                                compiler: Some(&compiler),
-                                gc: &gc,
-                                string_pool: string_pool.as_deref(),
-                                method_registry: &job.method_registry,
-                                reg_vm_cache: &job.reg_vm_cache,
-                                verify_mode: job.verify_mode,
-                                finalization_enabled: job.finalization_enabled,
-                                can_redefine_classes: can_redefine,
-                            };
-                            if let Some(old_fn) = job.old_fn {
-                                compiler.compile_tier2_sync(
-                                    ctx,
-                                    &job.class,
-                                    &job.method,
-                                    &old_fn,
-                                    job.generation,
-                                    false,
-                                );
-                            } else {
-                                compiler.compile_tier1_sync(
-                                    ctx,
-                                    &job.class,
-                                    &job.method,
-                                    job.generation,
-                                );
-                            }
-                        }
-                    })
-                {
-                    *slot = Some((channel, handle));
+                let num_workers = std::thread::available_parallelism()
+                    .map_or(2, usize::from)
+                    .clamp(2, 4);
+                let mut handles = Vec::with_capacity(num_workers);
+                for worker_idx in 0..num_workers {
+                    let worker_channel = Arc::clone(&channel);
+                    if let Ok(handle) = std::thread::Builder::new()
+                        .name(format!("ristretto-jit-t2-{worker_idx}"))
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || Self::bg_worker_loop(&worker_channel))
+                    {
+                        handles.push(handle);
+                    }
+                }
+                if !handles.is_empty() {
+                    *slot = Some((channel, handles));
                 }
             }
             slot.as_ref().map(|(ch, _)| Arc::clone(ch))
@@ -419,6 +426,7 @@ impl Compiler {
             method: method.clone(),
             old_fn: None,
             generation,
+            mega_triggered: false,
         };
         self.enqueue_bg_compile_job_with_prio(job, key, high_prio);
     }
@@ -437,12 +445,6 @@ impl Compiler {
         method: &Arc<Method>,
         generation: usize,
     ) {
-        struct InFlightGuard<'a>(&'a dashmap::DashSet<usize>, usize);
-        impl Drop for InFlightGuard<'_> {
-            fn drop(&mut self) {
-                self.0.remove(&self.1);
-            }
-        }
         let key = cache_key(method);
         let guard = InFlightGuard(&self.tier1_in_flight, key);
         if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
@@ -573,6 +575,9 @@ impl Compiler {
             })
             .function
             .clone();
+        if let Some(func) = &published {
+            self.register_function_ic_tables(key, func);
+        }
         drop(guard);
         if let Some(func) = &published
             && func.tier() == 1
@@ -600,43 +605,62 @@ impl Compiler {
         if reset_self_calls {
             prev_fn.ic_table().reset_calls();
         }
-        if let Some(new_fn) = replacement {
-            let new_addr = new_fn.entry_point_addr();
-            let cloned_fn = Arc::clone(new_fn);
-            let new_owner: Arc<dyn std::any::Any + Send + Sync> = cloned_fn;
-            for (_, _, _, existing) in retired.iter() {
-                let _ = existing
-                    .ic_table()
-                    .replace_target_addr(old_addr, new_addr, &new_owner);
-            }
-            for entry in self.fast_cache.iter() {
-                if let Some(func) = &entry.value().function
-                    && func
-                        .ic_table()
-                        .replace_target_addr(old_addr, new_addr, &new_owner)
-                {
-                    patched_callers.push(*entry.key());
+        // Publish into `retired_target_map` BEFORE draining `callee_ic_callers` so any concurrent
+        // `record_ic_callee_edge` either lands in `callee_ic_callers` before our remove or sees
+        // our entry in `retired_target_map` and self-patches.
+        self.retired_target_map.insert(
+            old_addr,
+            replacement.map(|new_fn| (new_fn.entry_point_addr(), Arc::downgrade(new_fn))),
+        );
+        if let Some((_, caller_tables)) = self.callee_ic_callers.remove(&old_addr) {
+            if let Some(new_fn) = replacement {
+                let new_addr = new_fn.entry_point_addr();
+                let cloned_fn = Arc::clone(new_fn);
+                let new_owner: Arc<dyn std::any::Any + Send + Sync> = cloned_fn;
+                let mut moved_tables: Vec<usize> = Vec::new();
+                for table_ptr in caller_tables {
+                    let entry = self
+                        .ic_table_registry
+                        .get(&table_ptr)
+                        .map(|e| (e.value().0, e.value().1.upgrade()));
+                    match entry {
+                        Some((caller_key, Some(table))) => {
+                            if table.replace_target_addr(old_addr, new_addr, &new_owner) {
+                                moved_tables.push(table_ptr);
+                                if caller_key != 0 && !patched_callers.contains(&caller_key) {
+                                    patched_callers.push(caller_key);
+                                }
+                            }
+                        }
+                        Some((_, None)) => {
+                            self.ic_table_registry.remove(&table_ptr);
+                        }
+                        None => {}
+                    }
                 }
-            }
-            for entry in &self.osr_cache {
-                if let Some(func) = &entry.value().function {
-                    let _ = func
-                        .ic_table()
-                        .replace_target_addr(old_addr, new_addr, &new_owner);
+                if !moved_tables.is_empty() {
+                    let mut dst = self.callee_ic_callers.entry(new_addr).or_default();
+                    for table_ptr in moved_tables {
+                        if !dst.contains(&table_ptr) {
+                            dst.push(table_ptr);
+                        }
+                    }
                 }
-            }
-        } else {
-            for (_, _, _, existing) in retired.iter() {
-                existing.ic_table().invalidate_target_addr(old_addr);
-            }
-            for entry in self.fast_cache.iter() {
-                if let Some(func) = &entry.value().function {
-                    func.ic_table().invalidate_target_addr(old_addr);
-                }
-            }
-            for entry in &self.osr_cache {
-                if let Some(func) = &entry.value().function {
-                    func.ic_table().invalidate_target_addr(old_addr);
+            } else {
+                for table_ptr in caller_tables {
+                    let entry = self
+                        .ic_table_registry
+                        .get(&table_ptr)
+                        .map(|e| e.value().1.upgrade());
+                    match entry {
+                        Some(Some(table)) => {
+                            table.invalidate_target_addr(old_addr);
+                        }
+                        Some(None) => {
+                            self.ic_table_registry.remove(&table_ptr);
+                        }
+                        None => {}
+                    }
                 }
             }
         }
@@ -665,9 +689,9 @@ impl Compiler {
         generation: usize,
         mega_triggered: bool,
     ) {
-        const MAX_TIER2_ATTEMPTS: u8 = 10;
+        const MAX_TIER2_ATTEMPTS: u8 = super::MAX_TIER2_ATTEMPTS;
         const MAX_MEGA_REPROFILES: u8 = 1;
-        struct InFlightGuard<'a>(&'a dashmap::DashSet<usize>, usize);
+        struct InFlightGuard<'a>(&'a super::FastDashSet<usize>, usize);
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
                 self.0.remove(&self.1);
@@ -817,15 +841,14 @@ impl Compiler {
             cha_guard.id(),
             mega_mode,
         );
-        if cfg!(target_family = "wasm")
-            && old_fn.tier() == 2
+        if old_fn.tier() == 2
             && mega_triggered
             && !ristretto_jit::fast::InlineProvider::is_mega_specialized(&inliner)
             && !ristretto_jit::fast::InlineProvider::has_bundled_mega_callee(&inliner)
         {
             // Already compiled at Tier-2 and the megamorphic promotion trigger declined
-            // specialization: skip redundant synchronous Wasm recompilation and retire so
-            // interactive frames never stall on repeated 4096-method preloads.
+            // specialization: skip redundant recompilation and retire from the watchlist so
+            // neither Wasm frames nor native JIT arenas waste work/memory.
             self.tier2_attempts.insert(key, MAX_TIER2_ATTEMPTS);
             self.reopt_candidate_methods.remove(&key);
             return;
@@ -853,10 +876,8 @@ impl Compiler {
             if let Err(err) = compiled {
                 log_fast_jit_outcome(class, method, Some(&err));
             }
-            if cfg!(target_family = "wasm") {
-                self.tier2_attempts.insert(key, MAX_TIER2_ATTEMPTS);
-                self.reopt_candidate_methods.remove(&key);
-            }
+            self.tier2_attempts.insert(key, MAX_TIER2_ATTEMPTS);
+            self.reopt_candidate_methods.remove(&key);
             return;
         };
         let function = if cfg!(target_family = "wasm") && old_fn.tier() >= 4 {
@@ -891,15 +912,13 @@ impl Compiler {
             function.entry_point_addr(),
             function.code_bytes(),
         );
-        if cfg!(target_family = "wasm")
-            && old_fn.tier() == 2
+        if old_fn.tier() == 2
             && function.tier() == 2
             && !self.reprofiled_mega.contains_key(&key)
             && function.code_bytes().abs_diff(old_fn.code_bytes()) <= 16
         {
             // Guard-miss healing or declined megamorphic bundling produced a functionally
-            // identical Tier-2 body (up to LEB128 pointer encoding width); stop re-compiling
-            // and evict from the reopt watchlist.
+            // identical Tier-2 body; stop re-compiling and evict from the reopt watchlist.
             self.tier2_attempts.insert(key, MAX_TIER2_ATTEMPTS);
             self.reopt_candidate_methods.remove(&key);
             return;
@@ -922,6 +941,7 @@ impl Compiler {
         {
             return;
         }
+        self.register_function_ic_tables(key, &tier2_fn);
         let prev = self.fast_cache.insert(
             key,
             FastCacheEntry {

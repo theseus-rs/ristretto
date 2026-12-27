@@ -4,17 +4,20 @@ use super::{
     guard_ffi, run_async_gc_safe_coop,
 };
 use crate::Error::InternalError;
-use crate::JavaError::{ClassCastException, NullPointerException};
+use crate::JavaError::{
+    ArrayIndexOutOfBoundsException, ArrayStoreException, ClassCastException, NullPointerException,
+};
 use crate::instruction::{
     is_instance_of, resolve_reference_constant_in_class_file, resolve_symbolic_class,
     store_reference_array,
 };
 use ristretto_classfile::{ClassAccessFlags, ClassFile, FieldType};
-use ristretto_classloader::{Class, FlatReference, GcObject, Value};
+use ristretto_classloader::{BorrowedObject, Class, FlatReference, GcObject, Value};
 use ristretto_gc::{GarbageCollector, HeapRef, ObjectHeader};
 use ristretto_jit::fast::{
     AastoreIc, FastIcTable, FastJitContext, FieldIc, LdcIc, StaticIc, TypeCheckIc,
 };
+use ristretto_types::is_assignable_from_sync;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -479,6 +482,10 @@ pub(super) extern "C" fn jit_fast_putstatic_slow(
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "synchronous zero-rooting aastore fast path plus async fallback kept together"
+)]
 pub(super) extern "C" fn jit_fast_aastore_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -493,9 +500,81 @@ pub(super) extern "C" fn jit_fast_aastore_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
-            let gc = vm_ctx.gc.clone();
+            let gc = vm_ctx.gc;
             let arr_ptr = arr as usize as *mut ObjectHeader;
+            if arr_ptr.is_null() {
+                record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
+                return;
+            }
             let val_ptr = val as usize as *mut ObjectHeader;
+            // SAFETY: caller's active `FastShadowFrame` keeps `arr` and `val` rooted for this FFI call.
+            if let Some(arr_b) = unsafe { BorrowedObject::from_heap_ref(gc, HeapRef(arr_ptr)) }
+                && arr_b.is_reference_array()
+            {
+                let length = arr_b.array_length();
+                let Some(slot) = usize::try_from(index).ok().filter(|&i| i < length) else {
+                    record_error(
+                        jit_ctx,
+                        vm_ctx,
+                        bci,
+                        ArrayIndexOutOfBoundsException { index, length }.into(),
+                    );
+                    return;
+                };
+                if val_ptr.is_null() {
+                    let _ = arr_b.write_ref_array_elem_ordered(slot, None, Ordering::Relaxed);
+                    return;
+                }
+                // SAFETY: `val_ptr` is non-null and rooted by the caller's `FastShadowFrame`.
+                if let Some(val_b) = unsafe { BorrowedObject::from_heap_ref(gc, HeapRef(val_ptr)) }
+                    && let Some(arr_cls) = arr_b.object_class_ref()
+                {
+                    let sync_ok = if arr_cls.name() == "[Ljava/lang/Object;" {
+                        Some(true)
+                    } else if arr_cls.array_dimensions() == 1
+                        && let Some(elem_cls) = arr_cls.array_base_class()
+                        && elem_cls.is_linked()
+                        && let Some(val_cls) = val_b.object_class_ref()
+                    {
+                        is_assignable_from_sync(elem_cls, val_cls).ok().flatten()
+                    } else {
+                        None
+                    };
+                    match sync_ok {
+                        Some(true) => {
+                            let arr_tid = arr_b.type_id();
+                            let val_tid = val_b.type_id();
+                            let _ = arr_b.write_ref_array_elem_ordered(
+                                slot,
+                                Some(val_b),
+                                Ordering::Relaxed,
+                            );
+                            if val_tid != 0 && !ic_ptr.is_null() {
+                                // SAFETY: `ic_ptr` points to a pinned `AastoreIc` in `FastIcTable`.
+                                unsafe {
+                                    (*ic_ptr).record_valid_pair(arr_tid, val_tid);
+                                }
+                            }
+                            return;
+                        }
+                        Some(false) => {
+                            let val_name = val_b
+                                .object_class_ref()
+                                .map_or_else(String::new, |c| c.name().replace('/', "."));
+                            record_error(
+                                jit_ctx,
+                                vm_ctx,
+                                bci,
+                                ArrayStoreException(val_name).into(),
+                            );
+                            return;
+                        }
+                        None => {}
+                    }
+                }
+            }
+
+            let gc = vm_ctx.gc.clone();
             let Some(arr_obj) = GcObject::from_heap_ref_rooted(&gc, HeapRef(arr_ptr)) else {
                 record_error(jit_ctx, vm_ctx, bci, NullPointerException(None).into());
                 return;
@@ -529,6 +608,10 @@ pub(super) extern "C" fn jit_fast_aastore_slow(
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles synchronous assignability, async target resolution, TypeCheckIc population, and ClassCastException formatting"
+)]
 pub(super) extern "C" fn jit_fast_checkcast_slow(
     ctx: *mut FastJitContext,
     bci: i32,
@@ -544,10 +627,51 @@ pub(super) extern "C" fn jit_fast_checkcast_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            let obj_ptr = obj as usize as *mut ObjectHeader;
+            if obj_ptr.is_null() {
+                return;
+            }
+            // Zero-rooting synchronous fast path when `TypeCheckIc` already resolved `target`.
+            if !ic_ptr.is_null() {
+                // SAFETY: non-null `ic_ptr` points to a pinned `TypeCheckIc` in `ic_table`.
+                let ic = unsafe { &*ic_ptr };
+                let target_ptr = ic.target_class_ptr.load(Ordering::Acquire);
+                if target_ptr != 0 {
+                    // SAFETY: `target_ptr` is an `Arc<Class>` retained in `ic_table.owners` before publish.
+                    let target = unsafe { &*(target_ptr as *const Class) };
+                    // SAFETY: caller's `FastShadowFrame` keeps `obj_ptr` rooted for this FFI call.
+                    let obj_b =
+                        unsafe { BorrowedObject::from_heap_ref(vm_ctx.gc, HeapRef(obj_ptr)) };
+                    if let Some(obj_b) = obj_b
+                        && let Some(obj_cls) = obj_b.object_class_ref()
+                        && let Ok(Some(ok)) = is_assignable_from_sync(target, obj_cls)
+                    {
+                        if ok {
+                            let obj_tid = obj_b.type_id();
+                            if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed)
+                            {
+                                ic.record_positive_tid(obj_tid);
+                            }
+                            return;
+                        }
+                        let source_class_name = obj_cls.name().replace('/', ".");
+                        let target_class_name = target.name().replace('/', ".");
+                        record_error(
+                            jit_ctx,
+                            vm_ctx,
+                            bci,
+                            ClassCastException {
+                                source_class_name,
+                                target_class_name,
+                            }
+                            .into(),
+                        );
+                        return;
+                    }
+                }
+            }
             let gc = vm_ctx.gc.clone();
-            let Some(obj_rooted) =
-                GcObject::from_heap_ref_rooted(&gc, HeapRef(obj as usize as *mut ObjectHeader))
-            else {
+            let Some(obj_rooted) = GcObject::from_heap_ref_rooted(&gc, HeapRef(obj_ptr)) else {
                 return;
             };
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
@@ -623,10 +747,39 @@ pub(super) extern "C" fn jit_fast_instanceof_slow(
         std::panic::AssertUnwindSafe(|| {
             // SAFETY: JIT passes the live `FastJitContext` pinned on the stack of `execute_fast`.
             let (jit_ctx, vm_ctx) = unsafe { ctx_and_vm(ctx) };
+            let obj_ptr = obj as usize as *mut ObjectHeader;
+            if obj_ptr.is_null() {
+                return 0;
+            }
+            // Zero-rooting synchronous fast path when `TypeCheckIc` already resolved `target`.
+            if !ic_ptr.is_null() {
+                // SAFETY: non-null `ic_ptr` points to a pinned `TypeCheckIc` in `ic_table`.
+                let ic = unsafe { &*ic_ptr };
+                let target_ptr = ic.target_class_ptr.load(Ordering::Acquire);
+                if target_ptr != 0 {
+                    // SAFETY: `target_ptr` is an `Arc<Class>` retained in `ic_table.owners` before publish.
+                    let target = unsafe { &*(target_ptr as *const Class) };
+                    // SAFETY: caller's `FastShadowFrame` keeps `obj_ptr` rooted for this FFI call.
+                    let obj_b =
+                        unsafe { BorrowedObject::from_heap_ref(vm_ctx.gc, HeapRef(obj_ptr)) };
+                    if let Some(obj_b) = obj_b
+                        && let Some(obj_cls) = obj_b.object_class_ref()
+                        && let Ok(Some(ok)) = is_assignable_from_sync(target, obj_cls)
+                    {
+                        let obj_tid = obj_b.type_id();
+                        if obj_tid != 0 && obj_tid != ic.target_type_id.load(Ordering::Relaxed) {
+                            if ok {
+                                ic.record_positive_tid(obj_tid);
+                            } else {
+                                ic.record_negative_tid(obj_tid);
+                            }
+                        }
+                        return i32::from(ok);
+                    }
+                }
+            }
             let gc = vm_ctx.gc.clone();
-            let Some(obj_rooted) =
-                GcObject::from_heap_ref_rooted(&gc, HeapRef(obj as usize as *mut ObjectHeader))
-            else {
+            let Some(obj_rooted) = GcObject::from_heap_ref_rooted(&gc, HeapRef(obj_ptr)) else {
                 return 0;
             };
             // SAFETY: `class_ptr` is an `Arc<CompiledClassOwner>` pointer retained by the compiled function's IC table.
@@ -692,6 +845,9 @@ fn populate_type_check_ic(
     if ic.state.load(Ordering::Acquire) != TypeCheckIc::UNRESOLVED {
         return;
     }
+    ic_table.retain_owner(target.clone());
+    ic.target_class_ptr
+        .store(Arc::as_ptr(target) as usize, Ordering::Release);
     if target.name() == "java/lang/Object" {
         ic.state.store(TypeCheckIc::ANY_OBJECT, Ordering::Release);
     } else if target.is_array()
@@ -712,7 +868,6 @@ fn populate_type_check_ic(
             .contains(ClassAccessFlags::ABSTRACT)
         && let Ok(tid) = target.gc_type_id(gc)
     {
-        ic_table.retain_owner(target.clone());
         ic.target_type_id.store(tid, Ordering::Relaxed);
         let state = if !target.is_array()
             && target

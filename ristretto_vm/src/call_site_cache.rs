@@ -106,13 +106,17 @@ type SiteEntry = OnceLock<Result<ClassHeapValue, LinkageFailure>>;
 
 #[derive(Debug, Default)]
 pub struct CallSiteCache {
-    states: DashMap<CallSiteKey, Arc<SiteEntry>>,
+    states: DashMap<CallSiteKey, Arc<SiteEntry>, ahash::RandomState>,
+    /// Secondary index mapping `class_ptr -> site entries` for O(1) Full GC `trace_for_class`.
+    states_by_class: DashMap<usize, Vec<Arc<SiteEntry>>, ahash::RandomState>,
+    /// Secondary index containing only unloadable-class site entries for O(unloadable) Young GC.
+    unloadable_states: DashMap<usize, Vec<Arc<SiteEntry>>, ahash::RandomState>,
     /// Per-class cached `MethodHandles.Lookup` (`IMPL_LOOKUP.in(cls)`) keyed by `Arc::as_ptr(cls)`.
     /// Stores a `Weak<Class>` identity witness to prevent ABA reuse if a class drops outside GC unloading.
-    lookups: DashMap<usize, (std::sync::Weak<Class>, bool, ClassHeapValue)>,
+    lookups: DashMap<usize, (std::sync::Weak<Class>, bool, ClassHeapValue), ahash::RandomState>,
     /// Cached immutable `MethodType` singletons for descriptors using only primitives and permanent
     /// public `java.base` classes (`java/lang/Object`, `java/lang/String`, etc.).
-    bootstrap_method_types: DashMap<String, Value>,
+    bootstrap_method_types: DashMap<String, Value, ahash::RandomState>,
     unloadable_count: AtomicUsize,
 }
 
@@ -134,15 +138,28 @@ impl CallSiteCache {
         Fut: Future<Output = Result<Value>>,
     {
         let unrooted = key.class.is_unloadable();
-        let entry = match self.states.entry(key) {
-            dashmap::mapref::entry::Entry::Occupied(occ) => occ.get().clone(),
+        let class_ptr = Arc::as_ptr(&key.class) as usize;
+        let (entry, inserted) = match self.states.entry(key) {
+            dashmap::mapref::entry::Entry::Occupied(occ) => (occ.get().clone(), false),
             dashmap::mapref::entry::Entry::Vacant(vac) => {
                 if unrooted {
                     self.unloadable_count.fetch_add(1, Ordering::Release);
                 }
-                vac.insert(Arc::default()).clone()
+                (vac.insert(Arc::default()).clone(), true)
             }
         };
+        if inserted {
+            self.states_by_class
+                .entry(class_ptr)
+                .or_default()
+                .push(entry.clone());
+            if unrooted {
+                self.unloadable_states
+                    .entry(class_ptr)
+                    .or_default()
+                    .push(entry.clone());
+            }
+        }
         if entry.get().is_none() {
             match resolver().await {
                 Ok(site) => {
@@ -268,9 +285,9 @@ impl CallSiteCache {
         if self.unloadable_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        for entry in &self.states {
-            if entry.key().class.is_unloadable() {
-                Self::visit_entry(entry.value(), visit);
+        for entry in &self.unloadable_states {
+            for site in entry.value() {
+                Self::visit_entry(site, visit);
             }
         }
         for entry in &self.lookups {
@@ -283,7 +300,7 @@ impl CallSiteCache {
         }
     }
 
-    /// Traces all unrooted `CallSite` entries owned by `class_ptr` during Full GC marking.
+    /// Traces all unrooted `CallSite` entries owned by `class_ptr` during Full GC marking in O(1).
     pub(crate) fn trace_for_class(
         &self,
         class_ptr: usize,
@@ -292,9 +309,9 @@ impl CallSiteCache {
         if self.unloadable_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        for entry in &self.states {
-            if Arc::as_ptr(&entry.key().class) as usize == class_ptr {
-                Self::visit_entry(entry.value(), visit);
+        if let Some(entries) = self.states_by_class.get(&class_ptr) {
+            for site in entries.value() {
+                Self::visit_entry(site, visit);
             }
         }
         if let Some(entry) = self.lookups.get(&class_ptr)
@@ -324,6 +341,10 @@ impl CallSiteCache {
                 true
             }
         });
+        for &class_ptr in unloaded_class_ptrs {
+            self.states_by_class.remove(&class_ptr);
+            self.unloadable_states.remove(&class_ptr);
+        }
         self.lookups.retain(|class_ptr, (weak, unrooted, _)| {
             if unloaded_class_ptrs.contains(class_ptr) || weak.strong_count() == 0 {
                 if *unrooted {
@@ -343,6 +364,8 @@ impl CallSiteCache {
     /// Clear all cached call sites
     pub fn clear(&self) {
         self.states.clear();
+        self.states_by_class.clear();
+        self.unloadable_states.clear();
         self.lookups.clear();
         self.bootstrap_method_types.clear();
         self.unloadable_count.store(0, Ordering::Release);

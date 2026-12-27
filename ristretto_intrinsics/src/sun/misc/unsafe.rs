@@ -1265,7 +1265,7 @@ mod tests {
             .await?
             .expect("offset");
         let offset = value.as_i64()?;
-        assert_eq!(offset, 0);
+        assert_eq!(offset, i64::try_from(ristretto_gc::HEADER_SIZE)?);
         Ok(())
     }
 

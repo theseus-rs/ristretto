@@ -14,7 +14,7 @@ pub(super) enum DebugStepOutcome {
 impl Thread {
     /// Returns the number of call frames currently on this thread's stack.
     pub(crate) fn debug_frame_count(&self) -> usize {
-        self.stack.read().entries.len()
+        self.stack.read().materialized_frame_count()
     }
 
     /// Returns `(stack_depth, method_ptr, bci, line_number)` for the top frame (or zeros if empty).

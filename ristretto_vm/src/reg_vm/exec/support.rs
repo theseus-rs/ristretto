@@ -1015,7 +1015,11 @@ pub(super) fn try_resolve_reg_poly_mh(
         {
             return None;
         }
-        let fv = flat_fast::read_slot_field_sync(gc, recv_href, slot)?;
+        let field_slot = recv_cls
+            .instance_layout()
+            .ok()?
+            .slot_for_byte_offset(slot)?;
+        let fv = flat_fast::read_slot_field_sync(gc, recv_href, field_slot)?;
         if !site_info.return_kind.matches_frame_value(fv) {
             return None;
         }

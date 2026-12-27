@@ -341,13 +341,18 @@ impl GarbageCollector {
             let Some(desc) = self.types.get(hdr.type_id) else {
                 return Err(Error::OutOfMemory);
             };
-            let total = desc.total_alloc_size(hdr.aux);
+            let total = desc.total_alloc_size_from_header(hdr);
+            let aux = if desc.kind == FlatObjectKind::Instance {
+                0
+            } else {
+                hdr.aux
+            };
             let refs = match desc.kind {
                 FlatObjectKind::Instance => !desc.ref_offsets.is_empty(),
-                FlatObjectKind::ReferenceArray => hdr.aux > 0,
+                FlatObjectKind::ReferenceArray => aux > 0,
                 FlatObjectKind::PrimitiveArray { .. } => false,
             };
-            (hdr.type_id, hdr.aux, desc, total, refs)
+            (hdr.type_id, aux, desc, total, refs)
         };
         let (dst, slot) = self.alloc_flat_raw(total_size, type_id, aux, 0, false, true)?;
         let aligned_total = align_granule(total_size.max(HEADER_SIZE));
@@ -389,15 +394,20 @@ impl GarbageCollector {
             let Some(desc) = self.types.get(hdr.type_id) else {
                 return Err(Error::OutOfMemory);
             };
-            let total = desc.total_alloc_size(hdr.aux);
+            let total = desc.total_alloc_size_from_header(hdr);
+            let aux = if desc.kind == FlatObjectKind::Instance {
+                0
+            } else {
+                hdr.aux
+            };
             let refs = match desc.kind {
                 FlatObjectKind::Instance => !desc.ref_offsets.is_empty(),
-                FlatObjectKind::ReferenceArray => hdr.aux > 0,
+                FlatObjectKind::ReferenceArray => aux > 0,
                 FlatObjectKind::PrimitiveArray { .. } => false,
             };
             (
                 hdr.type_id,
-                hdr.aux,
+                aux,
                 hdr.is_reference_object(),
                 desc,
                 total,

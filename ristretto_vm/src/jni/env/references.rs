@@ -39,6 +39,8 @@ pub(crate) unsafe extern "system" fn push_local_frame(env: *mut JNIEnv, capacity
             );
             return JNI_ERR;
         }
+        env.has_local_refs
+            .store(true, std::sync::atomic::Ordering::Release);
         JNI_OK
     })
 }
