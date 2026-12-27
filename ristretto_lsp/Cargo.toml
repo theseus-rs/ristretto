@@ -45,9 +45,14 @@ ristretto_resolver = { path = "../ristretto_resolver", version = "0.37.0", defau
 tokio = { workspace = true, features = ["rt"], optional = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 ristretto_classfile = { path = "../ristretto_classfile" }
 ristretto_test_util = { path = "../ristretto_test_util" }
 tempfile = { workspace = true }
+
+[[bench]]
+harness = false
+name = "lsp"
 
 [features]
 default = ["cli", "tls-rustls-aws-lc-rs"]

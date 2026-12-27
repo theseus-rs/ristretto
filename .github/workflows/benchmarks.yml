@@ -28,6 +28,10 @@ jobs:
         include:
           - shard: core
             args: "-p ristretto_classfile -p ristretto_classloader -p ristretto_compiler"
+          - shard: engine
+            args: "--jobs 2 -p ristretto_gc -p ristretto_jit -p ristretto_lsp"
+          - shard: tools
+            args: "-p ristretto_pom -p ristretto_resolver -p ristretto_jar -p ristretto_jimage -p ristretto_jfr -p ristretto_gui"
           - shard: vm
             # Four concurrent LTO builds exhaust memory and swap on the ARM runner.
             args: "--jobs 2 -p ristretto_vm -p ristretto_javac"
@@ -83,6 +87,8 @@ jobs:
           set -euo pipefail
           cat \
             "$RUNNER_TEMP/shards/benchmark-results-core.txt" \
+            "$RUNNER_TEMP/shards/benchmark-results-engine.txt" \
+            "$RUNNER_TEMP/shards/benchmark-results-tools.txt" \
             "$RUNNER_TEMP/shards/benchmark-results-vm.txt" \
             > "$RUNNER_TEMP/benchmark-results.txt"
 

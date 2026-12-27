@@ -64,6 +64,23 @@ pub(super) fn poll_reopt_activity(
 }
 
 pub(super) fn tier2_call_threshold(class_name: &str, batch_enabled: bool, tier: u8) -> u32 {
+    tier2_call_threshold_with_stress(
+        class_name,
+        batch_enabled,
+        tier,
+        super::policy::jit_stress_xcomp_enabled(),
+    )
+}
+
+fn tier2_call_threshold_with_stress(
+    class_name: &str,
+    batch_enabled: bool,
+    tier: u8,
+    stress_xcomp: bool,
+) -> u32 {
+    if stress_xcomp {
+        return 1;
+    }
     if is_jdk_class_name(class_name) {
         if cfg!(target_family = "wasm") {
             65_536
@@ -881,5 +898,29 @@ impl Compiler {
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier2_call_threshold_respects_stress_override_and_defaults() {
+        assert_eq!(
+            tier2_call_threshold_with_stress("java/lang/String", true, 1, true),
+            1
+        );
+        assert_eq!(
+            tier2_call_threshold_with_stress("app/Main", false, 2, true),
+            1
+        );
+        assert_eq!(
+            tier2_call_threshold_with_stress("app/Main", false, 1, false),
+            4
+        );
+        assert!(tier2_call_threshold_with_stress("app/Main", true, 1, false) >= 8);
+        assert!(tier2_call_threshold_with_stress("java/lang/String", true, 1, false) >= 32);
+        assert!(tier2_call_threshold("app/Main", false, 1) >= 1);
     }
 }

@@ -1,0 +1,38 @@
+version = 2
+suite = "tools/appletviewer"
+id_prefix = "TOOL.APPLETVIEWER."
+
+[spec]
+appletviewer = "https://docs.oracle.com/javase/8/docs/technotes/tools/unix/appletviewer.html"
+
+[[case]]
+id = "TOOL.APPLETVIEWER.VERSION_OUTPUT"
+spec = ["appletviewer"]
+java = "$all"
+tool = "appletviewer"
+oracle = "spec"
+tool_args = ["-version"]
+expect_exit_code = 0
+stdout_contains = ["appletviewer ", "(Ristretto JVM)"]
+expect = "Reports the Ristretto appletviewer version banner and exits with status 0."
+
+[[case]]
+id = "TOOL.APPLETVIEWER.HELP_USAGE"
+spec = ["appletviewer"]
+java = "$all"
+tool = "appletviewer"
+oracle = "spec"
+tool_args = ["-help"]
+expect_exit_code = 0
+stdout_contains = ["Usage: appletviewer", "--class", "-Xtrustall"]
+expect = "Prints CLI usage documentation for appletviewer and exits with status 0."
+
+[[case]]
+id = "TOOL.APPLETVIEWER.MISSING_HTML_ERROR"
+spec = ["appletviewer"]
+java = "$all"
+tool = "appletviewer"
+oracle = "spec"
+tool_args = ["{work_dir}/does-not-exist.html"]
+expect_exit_code = 1
+expect = "Exits with a non-zero status when given a nonexistent HTML target file."

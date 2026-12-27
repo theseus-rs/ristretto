@@ -87,11 +87,14 @@ Catalogs under `docs/conformance/` mirror test suites under `tests/conformance/`
 - `docs/conformance/jni/references_exceptions_monitors.toml` ↔ `tests/conformance/jni/references_exceptions_monitors/`
 
 **JDK CLI Tools Layer (`tools/`)**
+- `docs/conformance/tools/appletviewer.toml` ↔ `tests/conformance/tools/appletviewer/`
 - `docs/conformance/tools/jar.toml` ↔ `tests/conformance/tools/jar/`
 - `docs/conformance/tools/jarsigner.toml` ↔ `tests/conformance/tools/jarsigner/`
+- `docs/conformance/tools/java.toml` ↔ `tests/conformance/tools/java/`
 - `docs/conformance/tools/javac.toml` ↔ `tests/conformance/tools/javac/`
 - `docs/conformance/tools/javadoc.toml` ↔ `tests/conformance/tools/javadoc/`
 - `docs/conformance/tools/javap.toml` ↔ `tests/conformance/tools/javap/`
+- `docs/conformance/tools/javaws.toml` ↔ `tests/conformance/tools/javaws/`
 - `docs/conformance/tools/jdb.toml` ↔ `tests/conformance/tools/jdb/`
 - `docs/conformance/tools/jdeprscan.toml` ↔ `tests/conformance/tools/jdeprscan/`
 - `docs/conformance/tools/jdeps.toml` ↔ `tests/conformance/tools/jdeps/`

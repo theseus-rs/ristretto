@@ -9,6 +9,27 @@ pub(super) fn fast_jit_trace_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("RISTRETTO_FAST_JIT_TRACE").is_ok())
 }
 
+pub(super) fn is_truthy_env_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+#[inline]
+pub(super) fn jit_stress_xcomp_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let is_truthy = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .as_deref()
+                .is_some_and(is_truthy_env_value)
+        };
+        is_truthy("RISTRETTO_JIT_STRESS_XCOMP") || is_truthy("CONFORMANCE_JIT_STRESS")
+    })
+}
+
 pub(super) fn log_fast_jit_symbol(
     tag: &str,
     class: &Class,
@@ -176,4 +197,23 @@ pub(super) fn can_redefine_classes(vm: &VM) -> bool {
                 caps.can_redefine_classes || caps.can_retransform_classes
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_truthy_env_value_parses_boolean_tokens() {
+        for truthy in ["1", "true", "TRUE", " True ", "yes", "YES", "on", "On"] {
+            assert!(
+                is_truthy_env_value(truthy),
+                "expected truthy for {truthy:?}"
+            );
+        }
+        for falsy in ["", "0", "false", "no", "off", "random"] {
+            assert!(!is_truthy_env_value(falsy), "expected falsy for {falsy:?}");
+        }
+        let _ = jit_stress_xcomp_enabled();
+    }
 }

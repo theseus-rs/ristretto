@@ -1,0 +1,147 @@
+name: Performance regression suite
+
+on:
+  schedule:
+    # Nightly end-to-end performance regression screen across Java LTS 8-25 at 07:00 UTC.
+    - cron: '0 7 * * *'
+  pull_request:
+    types: [ labeled ]
+  workflow_dispatch:
+    inputs:
+      java_version:
+        description: 'Java LTS version(s) to benchmark'
+        type: choice
+        default: all
+        options:
+          - all
+          - '8'
+          - '11'
+          - '17'
+          - '21'
+          - '25'
+      include_gc:
+        description: 'Include GC comparison screen against OpenJDK'
+        type: boolean
+        default: true
+      include_compiler:
+        description: 'Include compiler HelloWorld comparison against OpenJDK 25'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  end-to-end-perf:
+    name: End-to-end benchmarks (Java ${{ matrix.java }})
+    if: >-
+      (github.event_name != 'pull_request' ||
+       contains(github.event.pull_request.labels.*.name, 'run-perf-suite')) &&
+      (github.event_name != 'workflow_dispatch' ||
+       inputs.java_version == 'all' ||
+       inputs.java_version == matrix.java)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '8', '11', '17', '21', '25' ]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Install Linux dependencies
+        run: .github/scripts/setup-linux.sh
+
+      - name: Install OpenJDK ${{ matrix.java }}
+        id: jdk
+        uses: actions/setup-java@v5
+        with:
+          distribution: corretto
+          java-version: ${{ matrix.java }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: perf-regression
+          shared-key: perf-regression
+
+      - name: Build release benchmark drivers and CLI binaries
+        run: |
+          cargo build --release --locked -p ristretto_vm --example standard_bench --example gc_compare
+          if [ "${{ matrix.java }}" = "25" ]; then
+            cargo build --release --locked -p ristretto_javac --no-default-features --features ristretto,tls-rustls-ring --bin javac
+          fi
+
+      - name: Run AWFY + SciMark 2.0 native comparison (Java ${{ matrix.java }})
+        run: |
+          mkdir -p target/perf-regression
+          python3 benchmarks/standard/run_openjdk_comparison.py \
+            --mode native \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --heap-mib 256 --workers 2 --warmup 5 --measured 5 --repeats 2 --seed 42 \
+            --out-json target/perf-regression/standard_native-java${{ matrix.java }}.json
+
+      - name: Run Cold Startup (+ CDS on Java 11-25) benchmarks
+        run: |
+          python3 benchmarks/standard/run_startup_benchmarks.py \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --repeats 5 \
+            --out-json target/perf-regression/startup-java${{ matrix.java }}.json
+
+      - name: Run Compiler HelloWorld comparison (Java 25)
+        if: ${{ matrix.java == '25' && inputs.include_compiler != false }}
+        run: |
+          python3 benchmarks/compiler/run_openjdk_comparison.py \
+            --skip-build \
+            --hello-runs 10 \
+            --corpus-runs 0 \
+            --json target/perf-regression/compiler-java25.json
+
+      - name: Run GC saturation & tail-latency screen (Java 25 generational collectors)
+        if: ${{ matrix.java == '25' && inputs.include_gc != false }}
+        run: |
+          python3 benchmarks/gc/run_openjdk_comparison.py \
+            --mode native \
+            --jdk "${{ steps.jdk.outputs.path }}" \
+            --workers 2 --heap-mib 64 \
+            --warmup 2 --seconds 3 --repeats 2 --timeout 120 --seed 42 \
+            --raw-dir target/perf-regression/gc-raw-java25 \
+            --out-json target/perf-regression/gc_native-java25.json
+
+      - name: Export Bencher BMF metrics and evaluate scorecard gates (Java ${{ matrix.java }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(
+            --standard "target/perf-regression/standard_native-java${{ matrix.java }}.json"
+            --startup "target/perf-regression/startup-java${{ matrix.java }}.json"
+            --min-standard-geomean 45.0
+            --min-standard-floor 30.0
+            --out-bmf "target/perf-regression/bencher-bmf-java${{ matrix.java }}.json"
+          )
+          if [ -f target/perf-regression/compiler-java25.json ]; then
+            args+=(--compiler target/perf-regression/compiler-java25.json)
+          fi
+          if [ -f target/perf-regression/gc_native-java25.json ]; then
+            args+=(--gc target/perf-regression/gc_native-java25.json)
+          fi
+          python3 benchmarks/export_bmf.py "${args[@]}"
+
+      - name: Upload performance regression artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-regression-results-java${{ matrix.java }}
+          path: target/perf-regression/
+          retention-days: 14

@@ -611,6 +611,47 @@ pub(crate) fn decode_archive(bytes: &[u8], expected: &JdkFingerprint) -> Result<
     })
 }
 
+/// Validates raw CDS archive bytes (both as a complete archive and as a checksum-wrapped
+/// payload) for fuzzing and integrity testing.
+///
+/// # Errors
+///
+/// Returns an error if the bytes do not form a valid `RCDS` archive.
+#[doc(hidden)]
+pub fn validate_cds_archive_bytes(bytes: &[u8]) -> Result<CdsArchiveStats> {
+    let fp = JdkFingerprint {
+        jimage_size: 0,
+        jimage_mtime_secs: 0,
+        jimage_mtime_nanos: 0,
+        java_version: "25".to_owned(),
+    };
+    let loaded = if let Ok(loaded) = decode_archive(bytes, &fp) {
+        loaded
+    } else {
+        // Also wrap arbitrary bytes with a valid header + FNV-1a checksum so fuzzers
+        // reach all three payload sections directly.
+        let checksum = fnv1a_64(bytes);
+        let mut framed = Writer::with_capacity(64 + bytes.len());
+        framed.buf.extend_from_slice(CDS_MAGIC);
+        framed.write_u32(CDS_FORMAT_VERSION);
+        framed.write_u32(0);
+        framed.write_u64(fp.jimage_size);
+        framed.write_u64(fp.jimage_mtime_secs);
+        framed.write_u32(fp.jimage_mtime_nanos);
+        framed.write_str(&fp.java_version)?;
+        framed.write_u64(checksum);
+        framed.buf.extend_from_slice(bytes);
+        decode_archive(&framed.buf, &fp)?
+    };
+    Ok(CdsArchiveStats {
+        modules: loaded.modules.len(),
+        packages: loaded.packages.len(),
+        resolved_modules: loaded.resolved_config.len(),
+        classes: loaded.class_entries.len(),
+        bytes: bytes.len(),
+    })
+}
+
 /// Reads and validates a CDS archive from `archive_path` against `jimage_path` and `java_version`.
 pub(crate) fn load_archive_file(
     archive_path: &Path,
@@ -916,6 +957,43 @@ mod tests {
         // Writing through a file parent or over an existing directory fails cleanly.
         assert!(write_archive_file(&fake_jimage.join("child.rcds"), &encoded).is_err());
         assert!(write_archive_file(dir.path(), &encoded).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_cds_archive_bytes_accepts_full_and_raw_payloads() -> Result<()> {
+        let fp = JdkFingerprint {
+            jimage_size: 0,
+            jimage_mtime_secs: 0,
+            jimage_mtime_nanos: 0,
+            java_version: "25".to_owned(),
+        };
+        let modules = vec!["java.base".to_owned()];
+        let packages = vec![("java/lang".to_owned(), 0u16)];
+        let resolved = sample_resolved_config();
+        let classes = vec![("java/lang/Object".to_owned(), vec![0xCA, 0xFE, 0xBA, 0xBE])];
+        let (encoded, _) = encode_archive(&fp, &modules, &packages, &resolved, &classes)?;
+
+        // Full RCDS archive takes the direct decode path.
+        let full_stats = validate_cds_archive_bytes(&encoded)?;
+        assert_eq!(full_stats.modules, 1);
+        assert_eq!(full_stats.packages, 1);
+        assert_eq!(full_stats.resolved_modules, 1);
+        assert_eq!(full_stats.classes, 1);
+        assert_eq!(full_stats.bytes, encoded.len());
+
+        // Raw payload (without header + checksum) takes the checksum-wrapped framing path.
+        let header_len = CDS_MAGIC.len() + 4 + 4 + 8 + 8 + 4 + (4 + fp.java_version.len()) + 8;
+        let raw_payload = encoded.get(header_len..).expect("payload slice");
+        let raw_stats = validate_cds_archive_bytes(raw_payload)?;
+        assert_eq!(raw_stats.modules, 1);
+        assert_eq!(raw_stats.packages, 1);
+        assert_eq!(raw_stats.resolved_modules, 1);
+        assert_eq!(raw_stats.classes, 1);
+        assert_eq!(raw_stats.bytes, raw_payload.len());
+
+        // Arbitrary invalid bytes fail both direct and framed decoding.
+        assert!(validate_cds_archive_bytes(b"invalid-cds-payload").is_err());
         Ok(())
     }
 }
