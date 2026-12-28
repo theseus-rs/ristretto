@@ -14,6 +14,7 @@ const FUZZ_HEAP_ABI: FlatHeapAbi = FlatHeapAbi {
     type_id_offset: 8,
     aux_offset: 12,
     block_mask: 0x7FFF,
+    mark_bitmap_offset: 0,
     obj_start_bitmap_offset: 0,
     inline_cards_offset: 0,
     max_immix_object_size: 8192,

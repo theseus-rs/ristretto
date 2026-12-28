@@ -3,6 +3,8 @@
 use crate::module::descriptor::ModuleDescriptor;
 use crate::module::error::{ModuleError, Result};
 use crate::module::reference::{ModuleReference, ModuleSource};
+use crate::module::resolution::ResolvedConfiguration;
+use ahash::AHashMap;
 use parking_lot::RwLock;
 use ristretto_classfile::ClassFile;
 use std::collections::{BTreeSet, HashMap};
@@ -10,11 +12,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use zip::ZipArchive;
 
-type DescriptorCache = HashMap<(PathBuf, String), ModuleDescriptor>;
+type DescriptorCache = AHashMap<PathBuf, AHashMap<String, ModuleDescriptor>>;
+type ResolvedConfigCache = AHashMap<PathBuf, Arc<ResolvedConfiguration>>;
 
 fn shared_descriptor_cache() -> &'static RwLock<DescriptorCache> {
     static CACHE: OnceLock<RwLock<DescriptorCache>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    CACHE.get_or_init(|| RwLock::new(AHashMap::new()))
+}
+
+fn shared_resolved_config_cache() -> &'static RwLock<ResolvedConfigCache> {
+    static CACHE: OnceLock<RwLock<ResolvedConfigCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(AHashMap::new()))
 }
 
 /// Pre-seeds the system module descriptor cache from a Class Data Sharing archive.
@@ -26,10 +34,23 @@ pub fn seed_shared_descriptor_cache(
     descriptors: impl IntoIterator<Item = ModuleDescriptor>,
 ) {
     let mut cache = shared_descriptor_cache().write();
+    let per_image = cache.entry(jimage_path.to_path_buf()).or_default();
     for descriptor in descriptors {
-        let key = (jimage_path.to_path_buf(), descriptor.name.clone());
-        cache.entry(key).or_insert(descriptor);
+        per_image
+            .entry(descriptor.name.clone())
+            .or_insert(descriptor);
     }
+}
+
+/// Registers a pre-resolved boot [`ResolvedConfiguration`] for `jimage_path` in O(1).
+///
+/// Avoids cloning all system [`ModuleDescriptor`]s up front; individual descriptors are cloned
+/// lazily only when `read_module_descriptor` actually requests them.
+pub fn seed_shared_resolved_configuration(jimage_path: &Path, config: Arc<ResolvedConfiguration>) {
+    shared_resolved_config_cache()
+        .write()
+        .entry(jimage_path.to_path_buf())
+        .or_insert(config);
 }
 
 /// Cache for system module descriptors owned by a class loader.
@@ -49,6 +70,10 @@ impl ModuleDescriptorCache {
         jimage_path: &Path,
         module_name: &str,
     ) -> Result<ModuleDescriptor> {
+        if let Some(descriptor) = self.lookup_cached(jimage_path, module_name) {
+            return Ok(descriptor);
+        }
+
         #[cfg(not(target_family = "wasm"))]
         {
             let path = jimage_path.to_path_buf();
@@ -64,21 +89,45 @@ impl ModuleDescriptorCache {
         self.read_descriptor_from_jimage(jimage_path, module_name)
     }
 
+    fn lookup_cached(&self, jimage_path: &Path, module_name: &str) -> Option<ModuleDescriptor> {
+        if let Some(descriptor) = self
+            .descriptors
+            .read()
+            .get(jimage_path)
+            .and_then(|map| map.get(module_name))
+        {
+            return Some(descriptor.clone());
+        }
+        let shared = shared_descriptor_cache()
+            .read()
+            .get(jimage_path)
+            .and_then(|map| map.get(module_name))
+            .cloned()
+            .or_else(|| {
+                shared_resolved_config_cache()
+                    .read()
+                    .get(jimage_path)
+                    .and_then(|cfg| cfg.get(module_name))
+                    .map(|m| m.descriptor().clone())
+            });
+        if let Some(descriptor) = shared {
+            self.descriptors
+                .write()
+                .entry(jimage_path.to_path_buf())
+                .or_default()
+                .insert(module_name.to_string(), descriptor.clone());
+            return Some(descriptor);
+        }
+        None
+    }
+
     fn read_descriptor_from_jimage(
         &self,
         jimage_path: &Path,
         module_name: &str,
     ) -> Result<ModuleDescriptor> {
-        let cache_key = (jimage_path.to_path_buf(), module_name.to_string());
-        if let Some(descriptor) = self.descriptors.read().get(&cache_key) {
-            return Ok(descriptor.clone());
-        }
-
-        if let Some(descriptor) = shared_descriptor_cache().read().get(&cache_key) {
-            self.descriptors
-                .write()
-                .insert(cache_key, descriptor.clone());
-            return Ok(descriptor.clone());
+        if let Some(descriptor) = self.lookup_cached(jimage_path, module_name) {
+            return Ok(descriptor);
         }
 
         let image = crate::class_path_entry::Image::shared_jimage(jimage_path)
@@ -87,17 +136,83 @@ impl ModuleDescriptorCache {
         let resource = image
             .get_resource(&resource_name)
             .map_err(|error| ModuleError::IoError(error.to_string()))?;
-        let class_file = ClassFile::from_bytes(resource.data())
+        let class_file = ClassFile::from_slice(resource.data())
             .map_err(|error| ModuleError::DescriptorParseError(error.to_string()))?;
         let descriptor = ModuleDescriptor::from_class_file(&class_file)?;
         self.descriptors
             .write()
-            .insert(cache_key.clone(), descriptor.clone());
+            .entry(jimage_path.to_path_buf())
+            .or_default()
+            .insert(module_name.to_string(), descriptor.clone());
         shared_descriptor_cache()
             .write()
-            .insert(cache_key, descriptor.clone());
+            .entry(jimage_path.to_path_buf())
+            .or_default()
+            .insert(module_name.to_string(), descriptor.clone());
         Ok(descriptor)
     }
+
+    /// Returns `true` if `module_name` belongs to JEP 261's default `ALL-DEFAULT` boot layer for
+    /// `jimage_path`, matching full JPMS resolution identically across JDK 11–25 while avoiding
+    /// eager graph resolution for `java.base` and standard API modules.
+    pub(crate) fn is_default_system_module(&self, jimage_path: &Path, module_name: &str) -> bool {
+        if module_name == "java.base" {
+            return true;
+        }
+        if module_name.starts_with("jdk.incubator.") {
+            return false;
+        }
+        let cached_config = shared_resolved_config_cache()
+            .read()
+            .get(jimage_path)
+            .cloned();
+        if let Some(config) = cached_config {
+            return config.get(module_name).is_some();
+        }
+        if let Ok(descriptor) = self.read_descriptor_from_jimage(jimage_path, module_name)
+            && descriptor.exports.iter().any(|e| e.targets.is_none())
+        {
+            return true;
+        }
+        let resolved = resolve_default_system_configuration_sync(jimage_path);
+        let included = resolved.get(module_name).is_some();
+        seed_shared_resolved_configuration(jimage_path, resolved);
+        included
+    }
+}
+
+/// Resolves the standard JEP 261 `ALL-DEFAULT` boot configuration for `jimage_path`.
+fn resolve_default_system_configuration_sync(jimage_path: &Path) -> Arc<ResolvedConfiguration> {
+    let Ok(system_finder) = SystemModuleFinder::new_sync(jimage_path) else {
+        return Arc::new(ResolvedConfiguration::empty());
+    };
+    let mut finder_chain = ModuleFinderChain::new();
+    finder_chain.add(Box::new(system_finder));
+    if finder_chain.find("java.base").is_none() {
+        return Arc::new(ResolvedConfiguration::empty());
+    }
+    let mut root_modules = vec!["java.base".to_string()];
+    for reference in finder_chain.find_all() {
+        if matches!(
+            reference.source(),
+            ModuleSource::System | ModuleSource::Upgrade
+        ) && !reference.name().starts_with("jdk.incubator.")
+            && reference
+                .descriptor()
+                .exports
+                .iter()
+                .any(|e| e.targets.is_none())
+        {
+            let name = reference.name().to_string();
+            if !root_modules.contains(&name) {
+                root_modules.push(name);
+            }
+        }
+    }
+    let config = crate::module::Resolver::new()
+        .resolve(&root_modules, &finder_chain)
+        .unwrap_or_else(|_| ResolvedConfiguration::empty());
+    Arc::new(config)
 }
 
 /// A finder for modules in a specific location or set of locations.
@@ -204,25 +319,61 @@ impl SystemModuleFinder {
         Ok(Self { modules })
     }
 
+    /// Synchronously creates a new system module finder from a jimage file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the jimage cannot be read.
+    pub fn new_sync(jimage_path: &Path) -> Result<Self> {
+        let modules = Self::load_from_jimage(jimage_path)?;
+        Ok(Self { modules })
+    }
+
     /// Loads modules from a jimage file (sync implementation, single pass).
     fn load_from_jimage(jimage_path: &Path) -> Result<HashMap<String, ModuleReference>> {
-        let image = crate::class_path_entry::Image::shared_jimage(jimage_path)
-            .map_err(|e| ModuleError::IoError(e.to_string()))?;
-        let module_names = image
-            .module_names()
-            .map_err(|e| ModuleError::IoError(e.to_string()))?;
+        let (image, cached_root_modules) =
+            crate::class_path_entry::Image::shared_jimage_and_root_modules(jimage_path)
+                .map_err(|e| ModuleError::IoError(e.to_string()))?;
+        let module_names: Vec<String> = match cached_root_modules {
+            Some(names) => names.to_vec(),
+            None => image
+                .module_names()
+                .map_err(|e| ModuleError::IoError(e.to_string()))?
+                .into_iter()
+                .collect(),
+        };
         let mut modules = HashMap::with_capacity(module_names.len());
+        let mut newly_parsed = Vec::new();
+        let mut resource_name = String::with_capacity(64);
 
         for module_name in module_names {
-            let resource_name = ["/", &module_name, "/module-info.class"].concat();
-            let resource = image
-                .get_resource(&resource_name)
-                .map_err(|e| ModuleError::IoError(format!("{resource_name}: {e}")))?;
-            let class_file = ClassFile::from_bytes(resource.data())
-                .map_err(|e| ModuleError::DescriptorParseError(e.to_string()))?;
-            let descriptor = ModuleDescriptor::from_class_file(&class_file)?;
+            let cached = shared_descriptor_cache()
+                .read()
+                .get(jimage_path)
+                .and_then(|map| map.get(&module_name))
+                .cloned();
+            let descriptor = if let Some(descriptor) = cached {
+                descriptor
+            } else {
+                resource_name.clear();
+                resource_name.push('/');
+                resource_name.push_str(&module_name);
+                resource_name.push_str("/module-info.class");
+                let resource = image
+                    .get_resource(&resource_name)
+                    .map_err(|e| ModuleError::IoError(format!("{resource_name}: {e}")))?;
+                let class_file = ClassFile::from_slice(resource.data())
+                    .map_err(|e| ModuleError::DescriptorParseError(e.to_string()))?;
+                let descriptor = ModuleDescriptor::from_class_file(&class_file)?;
+                newly_parsed.push(descriptor.clone());
+                descriptor
+            };
             let reference = ModuleReference::new(descriptor, ModuleSource::System, None);
             modules.insert(module_name, reference);
+        }
+
+        if !newly_parsed.is_empty() {
+            seed_shared_descriptor_cache(jimage_path, newly_parsed);
         }
 
         Ok(modules)
@@ -380,7 +531,7 @@ impl ModulePathFinder {
             let mut data = Vec::new();
             std::io::Read::read_to_end(&mut module_info, &mut data)
                 .map_err(|e| ModuleError::IoError(e.to_string()))?;
-            let class_file = ClassFile::from_bytes(&data)
+            let class_file = ClassFile::from_slice(&data)
                 .map_err(|e| ModuleError::DescriptorParseError(e.to_string()))?;
             let mut descriptor = ModuleDescriptor::from_class_file(&class_file)?;
             // Add discovered packages
@@ -437,7 +588,7 @@ impl ModulePathFinder {
 
         let data =
             std::fs::read(&module_info_path).map_err(|e| ModuleError::IoError(e.to_string()))?;
-        let class_file = ClassFile::from_bytes(&data)
+        let class_file = ClassFile::from_slice(&data)
             .map_err(|e| ModuleError::DescriptorParseError(e.to_string()))?;
         let mut descriptor = ModuleDescriptor::from_class_file(&class_file)?;
 
@@ -556,10 +707,13 @@ mod tests {
             .await?;
         assert_eq!("java.base", descriptor.name);
         assert!(descriptor.packages.contains("java/lang"));
-        let cache_key = (jimage_path.clone(), "java.base".to_string());
         assert_eq!(
             Some(&descriptor),
-            descriptor_cache.descriptors.read().get(&cache_key)
+            descriptor_cache
+                .descriptors
+                .read()
+                .get(&jimage_path)
+                .and_then(|map| map.get("java.base"))
         );
         let cached_descriptor = Arc::clone(&descriptor_cache)
             .read_descriptor(&jimage_path, "java.base")

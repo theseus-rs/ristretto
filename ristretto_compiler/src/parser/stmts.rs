@@ -18,7 +18,7 @@ impl Parser<'_> {
                 span: start,
             };
         }
-        let mut stmts: SmallVec<[StmtId; 16]> = SmallVec::new();
+        let mut stmts: SmallVec<StmtId, 16> = SmallVec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             let pos_before = self.pos;
             stmts.push(self.parse_block_stmt());
@@ -373,7 +373,7 @@ impl Parser<'_> {
         } else if self.is_local_var_decl_start() {
             Some(ForInit::LocalVar(self.parse_local_var_decl(false)))
         } else {
-            let mut exprs: SmallVec<[ExprId; 4]> = SmallVec::new();
+            let mut exprs: SmallVec<ExprId, 4> = SmallVec::new();
             exprs.push(self.parse_expr());
             while self.eat(TokenKind::Comma) {
                 exprs.push(self.parse_expr());
@@ -389,7 +389,7 @@ impl Parser<'_> {
         };
         let _ = self.expect(TokenKind::Semi);
 
-        let mut update_buf: SmallVec<[ExprId; 4]> = SmallVec::new();
+        let mut update_buf: SmallVec<ExprId, 4> = SmallVec::new();
         if !self.at(TokenKind::RParen) {
             update_buf.push(self.parse_expr());
             while self.eat(TokenKind::Comma) {
@@ -686,7 +686,7 @@ impl Parser<'_> {
                 is_rule_style = false;
                 style_known = true;
 
-                let mut stmts: SmallVec<[StmtId; 16]> = SmallVec::new();
+                let mut stmts: SmallVec<StmtId, 16> = SmallVec::new();
                 while !self.at(TokenKind::KwCase)
                     && !self.at(TokenKind::KwDefault)
                     && !self.at(TokenKind::RBrace)

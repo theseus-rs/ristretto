@@ -702,10 +702,74 @@ pub async fn define_class_0_1<T: Thread + 'static>(
         let mut class_object = class.as_object_mut()?;
         class_object.set_value("classData", class_data)?;
     }
+    if is_hidden
+        && let Ok(vm) = thread.vm()
+        && crate::jdk::internal::misc::cds::CdsState::for_vm(&*vm)
+            .is_ok_and(|cds| cds.is_dumping_archive())
+        && let Ok(range) = class_byte_range(offset, length, i32::try_from(bytes.len())?)
+        && let Some(raw_slice) = bytes.get(range)
+        && let Ok(archive) =
+            crate::java::lang::invoke::lambdaproxyclassarchive::LambdaProxyArchive::for_vm(&*vm)
+    {
+        archive.stage_hidden_class_bytes(&defined_class, raw_slice.to_vec());
+    }
     if initialize {
         thread.resolve_class(&defined_class, true).await?;
     }
     Ok(Some(class))
+}
+
+/// Defines a hidden nestmate class from pre-validated bytecode bytes using `lookup_class` as the
+/// nestmate host, inheriting its defining class loader, runtime package, module, and
+/// `ProtectionDomain` (used by `LambdaProxyClassArchive.findFromArchive`).
+pub(crate) async fn define_hidden_nestmate_class<T: Thread + 'static>(
+    thread: &Arc<T>,
+    lookup_mirror: &Value,
+    lookup_class: &Arc<Class>,
+    bytes: &[u8],
+    strong_loader_link: bool,
+    initialize: bool,
+) -> Result<Value> {
+    let effective_protection_domain =
+        crate::java::lang::class::resolve_protection_domain_for_class(thread, lookup_class).await?;
+    let defining_class_loader = lookup_class.class_loader()?.as_ref().map(Arc::downgrade);
+    let length = i32::try_from(bytes.len())?;
+    let class = class_object_from_bytes_with_options(
+        thread,
+        None,
+        None,
+        bytes,
+        0,
+        length,
+        defining_class_loader,
+        effective_protection_domain,
+        true,
+        strong_loader_link,
+    )
+    .await?;
+    let defined_class = get_class_no_init(&**thread, &class).await?;
+    defined_class.set_module_name(lookup_class.module_name()?)?;
+    let host = ristretto_types::method_resolution::nest_host(&**thread, lookup_class).await?;
+    defined_class.set_dynamic_nest_host(host)?;
+
+    let class_loader = lookup_mirror
+        .as_object_ref()
+        .ok()
+        .and_then(|o| o.value("classLoader").ok())
+        .unwrap_or_else(Value::null);
+    set_defining_class_loader(&class, &class_loader)?;
+    if let Ok(lookup_module) = lookup_mirror
+        .as_object_ref()
+        .and_then(|o| o.value("module"))
+        && !lookup_module.is_null()
+    {
+        let mut class_object = class.as_object_mut()?;
+        class_object.set_value_unchecked("module", lookup_module)?;
+    }
+    if initialize {
+        thread.resolve_class(&defined_class, true).await?;
+    }
+    Ok(class)
 }
 
 #[intrinsic_method(

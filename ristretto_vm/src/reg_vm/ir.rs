@@ -639,9 +639,24 @@ pub(crate) enum RegOp {
         site: u16,
     },
     ReturnVoid,
+    /// `ReturnVoid` for `<init>` on a class declaring at least one `final` instance field
+    /// (emits a JLS §17.5 `Release` fence before returning without branching on ordinary returns).
+    ReturnVoidFreeze,
     ReturnVal {
         src: u8,
         narrow: ReturnNarrow,
+    },
+    /// Fast-path in-loop 0-argument `invokedynamic` for cached frozen `ConstantCallSite`
+    /// constants, falling back seamlessly to the canonical async handler when unlinked or dynamic.
+    IndyConstFast {
+        dst: u8,
+        jvm_idx: u32,
+    },
+    /// Fast-path in-loop capturing `invokedynamic` for cached frozen `ConstantCallSite`s targeting
+    /// trivial `DirectMethodHandle$Constructor` field initializers, falling back seamlessly to the
+    /// canonical async handler when unlinked, non-trivial, or when TLAB allocation misses.
+    IndyConstructFast {
+        site: u16,
     },
     /// Delegates rare/async opcodes (`athrow`, `invokedynamic`, `multianewarray`, etc.) seamlessly
     /// to the canonical interpreter/async handler.
@@ -731,6 +746,22 @@ pub(crate) struct RegCallSite {
     pub(crate) return_kind: RegReturnKind,
 }
 
+/// Per-`invokedynamic` capturing site metadata stored out-of-line from
+/// [`RegOp::IndyConstructFast`].
+#[derive(Debug)]
+pub(crate) struct RegIndySite {
+    /// Start index in [`RegProgram::call_arg_regs`].
+    pub(crate) arg_start: u32,
+    /// Number of JVM arguments captured by the `invokedynamic` call site.
+    pub(crate) arg_len: u16,
+    /// Destination register receiving the constructed object reference.
+    pub(crate) dst: u8,
+    /// JVM decoded instruction index of this `invokedynamic`.
+    pub(crate) jvm_idx: u32,
+    /// Raw JVM bytecode byte offset (`bci`) matching [`crate::call_site_cache::CallSiteKey`].
+    pub(crate) bci: u32,
+}
+
 /// Source value for a live JVM operand-stack slot when materializing a Register-VM frame back to
 /// a canonical [`crate::frame::FrameState`] at a cold async/fault/yield boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -765,6 +796,9 @@ pub(crate) struct CallSiteProfile {
 
 impl CallSiteProfile {
     /// Record an observed non-zero Immix receiver `type_id` at this call site.
+    ///
+    /// Uses non-RMW saturated counts so steady-state virtual/interface calls avoid `LOCK XADD`
+    /// serialization and cache-line dirtying in Tier-0 JIT mode.
     #[inline]
     pub(crate) fn record_receiver(&self, type_id: u32) {
         if type_id == 0 {
@@ -772,7 +806,10 @@ impl CallSiteProfile {
         }
         let t0 = self.type_id_0.load(Ordering::Relaxed);
         if t0 == type_id {
-            self.count_0.fetch_add(1, Ordering::Relaxed);
+            let c0 = self.count_0.load(Ordering::Relaxed);
+            if c0 < 16 {
+                self.count_0.store(c0 + 1, Ordering::Relaxed);
+            }
             return;
         }
         if t0 == 0
@@ -781,12 +818,15 @@ impl CallSiteProfile {
                 .compare_exchange(0, type_id, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            self.count_0.fetch_add(1, Ordering::Relaxed);
+            self.count_0.store(1, Ordering::Relaxed);
             return;
         }
         let t1 = self.type_id_1.load(Ordering::Relaxed);
         if t1 == type_id {
-            self.count_1.fetch_add(1, Ordering::Relaxed);
+            let c1 = self.count_1.load(Ordering::Relaxed);
+            if c1 < 16 {
+                self.count_1.store(c1 + 1, Ordering::Relaxed);
+            }
             return;
         }
         if t1 == 0
@@ -795,18 +835,54 @@ impl CallSiteProfile {
                 .compare_exchange(0, type_id, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            self.count_1.fetch_add(1, Ordering::Relaxed);
+            self.count_1.store(1, Ordering::Relaxed);
             return;
         }
-        self.overflow.fetch_add(1, Ordering::Relaxed);
+        if self.overflow.load(Ordering::Relaxed) == 0 {
+            self.overflow.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `true` if either recorded receiver `type_id` belongs to `unloaded_type_ids`.
+    #[inline]
+    pub(crate) fn references_unloaded_type_ids(
+        &self,
+        unloaded_type_ids: &ahash::AHashSet<u32>,
+    ) -> bool {
+        let t0 = self.type_id_0.load(Ordering::Relaxed);
+        if t0 != 0 && unloaded_type_ids.contains(&t0) {
+            return true;
+        }
+        let t1 = self.type_id_1.load(Ordering::Relaxed);
+        t1 != 0 && unloaded_type_ids.contains(&t1)
+    }
+
+    /// Clears recorded receiver `type_id`s so recycled `TypeTable` IDs cannot alias a previously
+    /// unloaded class even if an in-flight `Arc<CachedRegMethod>` survives temporarily.
+    #[inline]
+    pub(crate) fn reset(&self) {
+        self.type_id_0.store(0, Ordering::Relaxed);
+        self.count_0.store(0, Ordering::Relaxed);
+        self.type_id_1.store(0, Ordering::Relaxed);
+        self.count_1.store(0, Ordering::Relaxed);
+        self.overflow.store(0, Ordering::Relaxed);
     }
 }
+
+/// Packed `jit_state_epoch` state bits for lock-free Register-VM JIT dispatch checks.
+pub(crate) const JIT_STATE_MISSING: u32 = 0;
+pub(crate) const JIT_STATE_COMPILED: u32 = 1;
+pub(crate) const JIT_STATE_REJECTED: u32 = 2;
+pub(crate) const JIT_STATE_ENQUEUED: u32 = 3;
 
 /// Per-method Tier-0 profiling counters stored inline on [`RegProgram`].
 #[derive(Debug)]
 pub(crate) struct RegProfile {
     pub(crate) invocations: AtomicU32,
     pub(crate) backedges: AtomicU32,
+    /// Packed `(fast_cache_epoch_u30 << 2) | jit_state_u2` avoiding `DashMap` lookups on every
+    /// in-loop Register-VM call while auto-invalidating whenever `Compiler::fast_cache` mutates.
+    pub(crate) jit_state_epoch: AtomicU32,
     pub(crate) call_sites: Box<[CallSiteProfile]>,
 }
 
@@ -819,6 +895,7 @@ impl RegProfile {
         Self {
             invocations: AtomicU32::new(0),
             backedges: AtomicU32::new(0),
+            jit_state_epoch: AtomicU32::new(0),
             call_sites: sites.into_boxed_slice(),
         }
     }
@@ -846,7 +923,9 @@ pub(crate) struct RegProgram {
     pub(crate) lookup_switches: Box<[RegLookupSwitch]>,
     /// Out-of-line invoke site metadata.
     pub(crate) call_sites: Box<[RegCallSite]>,
-    /// Flat array of argument register indices referenced by [`RegCallSite`].
+    /// Out-of-line capturing `invokedynamic` site metadata.
+    pub(crate) indy_sites: Box<[RegIndySite]>,
+    /// Flat array of argument register indices referenced by [`RegCallSite`] and [`RegIndySite`].
     pub(crate) call_arg_regs: Box<[u8]>,
     /// Per-`RegOp` sync-point descriptor (`sync_entries.len() == ops.len()`).
     pub(crate) sync_entries: Box<[SyncEntry]>,

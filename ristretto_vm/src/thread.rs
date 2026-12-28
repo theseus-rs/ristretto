@@ -405,6 +405,11 @@ impl Thread {
         self.instruction_yield_count.load(Ordering::Relaxed)
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn stack_for_test(&self) -> &parking_lot::RwLock<JavaStack> {
+        &self.stack
+    }
+
     pub(crate) fn instruction_budget(&self) -> InstructionBudget<'_> {
         let count = self.instruction_yield_count.load(Ordering::Relaxed);
         InstructionBudget {
@@ -686,6 +691,10 @@ impl Thread {
     /// # Errors
     ///
     /// if the stack cannot be inspected.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "walks Java frames and interleaved native lazy Fast-JIT shadow segments in reverse"
+    )]
     pub fn access_control_stack(&self) -> Result<ristretto_types::AccessControlStack> {
         let start_depth = self.innermost_virtual_thread_entry_depth().unwrap_or(0);
         let stack = self.stack.read();
@@ -711,6 +720,18 @@ impl Thread {
 
         let stop_depth = active_pf.map_or(start_depth, |pf| pf.frame_depth);
         let mut cur_depth = total_entries;
+        #[cfg(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        ))]
+        let mut seg_end = stack.lazy_shadows.len();
         for (i, entry) in stack.entries.iter().enumerate().rev() {
             #[cfg(all(
                 not(target_family = "wasm"),
@@ -723,10 +744,17 @@ impl Thread {
                     target_os = "solaris"
                 ))
             ))]
-            if !stack.lazy_shadows.is_empty() {
+            {
                 let depth_after = i + 1;
-                for seg in stack.lazy_shadows.iter().rev() {
-                    if seg.base_entry_len != depth_after {
+                while let Some(seg) = seg_end
+                    .checked_sub(1)
+                    .and_then(|idx| stack.lazy_shadows.get(idx))
+                {
+                    if seg.base_entry_len < depth_after {
+                        break;
+                    }
+                    seg_end -= 1;
+                    if seg.base_entry_len > depth_after {
                         continue;
                     }
                     let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
@@ -1147,7 +1175,6 @@ impl Thread {
                 ))
             ))]
             if self.park_state.parked.load(Ordering::SeqCst)
-                && crate::fast_jit::is_in_fast_jit()
                 && native_hrtimer::wake_off_worker(Arc::clone(&self.park_state.notify))
             {
                 return;
@@ -1163,6 +1190,15 @@ impl Thread {
                 crate::fast_jit::wasm_rt::note_peer_unparked(self.id);
             }
         }
+    }
+
+    /// Interrupt and wake a thread during VM shutdown or task cancellation without signaling
+    /// the Wasm cooperative scheduler that a live peer thread was unparked.
+    pub(crate) fn wake_for_shutdown(&self) {
+        self.park_state.interrupted.store(true, Ordering::SeqCst);
+        self.park_state.permit.store(true, Ordering::SeqCst);
+        self.park_state.sleep_notify.notify_waiters();
+        self.park_state.notify.notify_waiters();
     }
 
     /// Print the stack trace. Used for debugging.
@@ -1564,7 +1600,7 @@ impl ristretto_types::Thread for Thread {
                     target_os = "solaris"
                 ))
             ))]
-            let mut extra_shadow_frames = 0usize;
+            let (mut extra_shadow_frames, mut seg_idx) = (0usize, 0usize);
             for (idx, entry) in stack.entries.iter().enumerate() {
                 #[cfg(all(
                     not(target_family = "wasm"),
@@ -1607,13 +1643,19 @@ impl ristretto_types::Thread for Thread {
                         target_os = "solaris"
                     ))
                 ))]
-                if !stack.lazy_shadows.is_empty() {
+                {
                     let depth_after = idx + 1;
-                    for seg in &stack.lazy_shadows {
-                        if seg.base_entry_len == depth_after {
-                            let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
-                            extra_shadow_frames += extra.len();
+                    while let Some(seg) = stack.lazy_shadows.get(seg_idx) {
+                        if seg.base_entry_len < depth_after {
+                            seg_idx += 1;
+                            continue;
                         }
+                        if seg.base_entry_len > depth_after {
+                            break;
+                        }
+                        seg_idx += 1;
+                        let (_, extra) = crate::fast_jit::expand_lazy_shadow_segment(seg);
+                        extra_shadow_frames += extra.len();
                     }
                 }
             }

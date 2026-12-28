@@ -342,18 +342,9 @@ impl Drop for ClassVerifyingGuard<'_> {
 }
 
 impl Thread {
+    #[inline]
     fn is_magic_accessor(class: &Arc<Class>) -> bool {
-        let mut current = class.parent().ok().flatten();
-        while let Some(parent) = current {
-            if matches!(
-                parent.name(),
-                "sun/reflect/MagicAccessorImpl" | "jdk/internal/reflect/MagicAccessorImpl"
-            ) {
-                return true;
-            }
-            current = parent.parent().ok().flatten();
-        }
-        false
+        class.is_magic_accessor()
     }
 
     pub(crate) fn should_verify_class(vm: &VM, class: &Arc<Class>) -> bool {

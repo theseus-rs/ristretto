@@ -28,7 +28,7 @@ pub use error::{ModuleError, Result};
 pub(crate) use finder::ModuleDescriptorCache;
 pub use finder::{
     ModuleFinder, ModuleFinderChain, ModulePathFinder, SystemModuleFinder,
-    seed_shared_descriptor_cache,
+    seed_shared_descriptor_cache, seed_shared_resolved_configuration,
 };
 pub use graph::ModuleGraph;
 pub use layer::ModuleLayer;

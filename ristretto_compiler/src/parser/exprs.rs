@@ -43,7 +43,7 @@ impl Parser<'_> {
                 span: start,
             };
         }
-        let mut elements: SmallVec<[ExprId; 8]> = SmallVec::new();
+        let mut elements: SmallVec<ExprId, 8> = SmallVec::new();
         while !self.at(TokenKind::RBrace) && !self.at_eof() {
             elements.push(self.parse_var_initializer());
             if !self.eat(TokenKind::Comma) {
@@ -116,7 +116,7 @@ impl Parser<'_> {
     fn parse_conditional(&mut self, allow_lambda: bool) -> ExprId {
         // The third operand is right-associative. Build that spine backwards
         // without a parser stack frame for every alternative.
-        let mut pending = SmallVec::<[_; 2]>::new();
+        let mut pending = SmallVec::<_, 2>::new();
         let mut expr = self.parse_binary_expr(1, allow_lambda);
         while self.eat(TokenKind::Question) {
             let then_expr = self.parse_expr();
@@ -211,7 +211,7 @@ impl Parser<'_> {
     fn parse_unary_expr(&mut self, allow_lambda: bool) -> ExprId {
         // Prefixes associate right to left. Consume them without one parser
         // frame per operator, then wrap the operand from the inside out.
-        let mut prefixes = SmallVec::<[_; 4]>::new();
+        let mut prefixes = SmallVec::<_, 4>::new();
         loop {
             let op = match self.current() {
                 TokenKind::PlusPlus => UnaryOp::PreInc,
@@ -1013,7 +1013,7 @@ impl Parser<'_> {
     }
 
     pub(crate) fn parse_call_arguments(&mut self) -> ExprList {
-        let mut args: SmallVec<[ExprId; 8]> = SmallVec::new();
+        let mut args: SmallVec<ExprId, 8> = SmallVec::new();
         let open_span = self.current_span();
         if !self.expect(TokenKind::LParen) {
             return ExprList::EMPTY;

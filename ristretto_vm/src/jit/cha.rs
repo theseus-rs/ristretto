@@ -41,6 +41,11 @@ struct ChaDependency {
 /// by a newly linked concrete class.
 #[derive(Default)]
 pub(super) struct ChaRegistry {
+    /// Lazily flipped to `true` on the first CHA query so cold startup without JIT compilation
+    /// never pays hash-table or string-clone overhead when linking classes.
+    materialized: bool,
+    /// Classes linked before the first CHA query; drained into the hierarchy maps on first query.
+    pending: Vec<Arc<Class>>,
     /// Superclass `Arc::as_ptr` -> direct linked subclasses.
     subclasses: AHashMap<usize, Vec<Arc<Class>>>,
     /// Interface `Arc::as_ptr` -> direct linked implementing classes and sub-interfaces.
@@ -74,28 +79,40 @@ impl ChaRegistry {
         self.dominant_cache.clear();
     }
 
-    /// Registers a newly linked (or manually registered) class in the hierarchy tables and returns
-    /// the exact set of compiled method keys (`cache_key(method)`) whose CHA assumptions were
-    /// invalidated by `class`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "updates subclass/interface tables, bumps hierarchy version, and walks ancestor CHA dependents"
-    )]
-    pub(super) fn record_linked(&mut self, class: &Arc<Class>) -> Vec<usize> {
-        if class.is_primitive() {
-            return Vec::new();
+    /// Materializes deferred linked classes into the hierarchy maps on the first CHA query.
+    fn materialize(&mut self) {
+        if self.materialized {
+            return;
         }
+        self.materialized = true;
+        let pending = std::mem::take(&mut self.pending);
+        let mut changed = false;
+        for class in &pending {
+            if self.index_linked_class(class) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_hierarchy_version();
+        }
+    }
+
+    /// Inserts a non-primitive class into `classes_by_name`, and non-array classes into
+    /// `subclasses` and `interface_impls`. Returns `true` if any hierarchy table changed.
+    fn index_linked_class(&mut self, class: &Arc<Class>) -> bool {
         let mut hierarchy_changed = false;
-        let by_name = self
-            .classes_by_name
-            .entry(class.name().to_owned())
-            .or_default();
-        if !by_name.iter().any(|c| Arc::ptr_eq(c, class)) {
-            by_name.push(class.clone());
+        if let Some(by_name) = self.classes_by_name.get_mut(class.name()) {
+            if !by_name.iter().any(|c| Arc::ptr_eq(c, class)) {
+                by_name.push(class.clone());
+                hierarchy_changed = true;
+            }
+        } else {
+            self.classes_by_name
+                .insert(class.name().to_owned(), vec![class.clone()]);
             hierarchy_changed = true;
         }
         if class.is_array() {
-            return Vec::new();
+            return hierarchy_changed;
         }
 
         if let Ok(Some(parent)) = class.parent() {
@@ -108,7 +125,9 @@ impl ChaRegistry {
                 hierarchy_changed = true;
             }
         }
-        if let Ok(ifaces) = class.interfaces() {
+        if class.has_interfaces_fast()
+            && let Ok(ifaces) = class.interfaces()
+        {
             for iface in ifaces {
                 let entry = self
                     .interface_impls
@@ -120,8 +139,25 @@ impl ChaRegistry {
                 }
             }
         }
-        if hierarchy_changed {
+        hierarchy_changed
+    }
+
+    /// Registers a newly linked (or manually registered) class in the hierarchy tables and returns
+    /// the exact set of compiled method keys (`cache_key(method)`) whose CHA assumptions were
+    /// invalidated by `class`.
+    pub(super) fn record_linked(&mut self, class: &Arc<Class>) -> Vec<usize> {
+        if class.is_primitive() {
+            return Vec::new();
+        }
+        if !self.materialized {
+            self.pending.push(Arc::clone(class));
+            return Vec::new();
+        }
+        if self.index_linked_class(class) {
             self.bump_hierarchy_version();
+        }
+        if class.is_array() {
+            return Vec::new();
         }
 
         // Interfaces and abstract classes cannot be instantiated and cannot be supertypes of any
@@ -233,6 +269,11 @@ impl ChaRegistry {
         dropped_methods: &AHashSet<usize>,
     ) {
         self.bump_hierarchy_version();
+        if !self.materialized {
+            self.pending
+                .retain(|c| !unloaded_class_ptrs.contains(&(Arc::as_ptr(c) as usize)));
+            return;
+        }
         self.subclasses.retain(|ptr, subs| {
             if unloaded_class_ptrs.contains(ptr) {
                 return false;
@@ -295,6 +336,13 @@ impl ChaRegistry {
         name: &str,
         matches_loader: impl Fn(&Class) -> bool,
     ) -> Option<Arc<Class>> {
+        if !self.materialized {
+            return self
+                .pending
+                .iter()
+                .find(|c| c.name() == name && matches_loader(c))
+                .cloned();
+        }
         let list = self.classes_by_name.get(name)?;
         list.iter().find(|c| matches_loader(c)).cloned()
     }
@@ -430,6 +478,7 @@ impl ChaRegistry {
         if !can_query_cha_target(base, resolved, dependent_method_key, false) {
             return None;
         }
+        self.materialize();
         let candidates = self.collect_concrete_candidates(base, false);
         let target = evaluate_single_target(&candidates, resolved, false)?;
         self.record_dependency(
@@ -454,6 +503,7 @@ impl ChaRegistry {
         if !can_query_cha_target(iface, resolved, dependent_method_key, true) {
             return None;
         }
+        self.materialize();
         let candidates = self.collect_concrete_candidates(iface, true);
         let target = evaluate_single_target(&candidates, resolved, true)?;
         self.record_dependency(
@@ -571,6 +621,12 @@ fn evaluate_dominant_target(
     Some((dominant, excluded))
 }
 
+fn ensure_materialized(lock: &RwLock<ChaRegistry>) {
+    if !lock.read().materialized {
+        lock.write().materialize();
+    }
+}
+
 /// Concurrent read-snapshot -> unlocked method-selection -> version-validated dependency query
 /// for a unique concrete `invokevirtual` (`is_interface == false`) or public `invokeinterface`
 /// (`is_interface == true`) implementation of `resolved` under `base`.
@@ -585,6 +641,7 @@ pub(super) fn query_single_target(
     if !can_query_cha_target(base, resolved, dependent_method_key, is_interface) {
         return None;
     }
+    ensure_materialized(lock);
     let base_ptr = Arc::as_ptr(base) as usize;
     let cache_key: ChaQueryKey = (
         base_ptr,
@@ -662,6 +719,7 @@ pub(super) fn query_dominant_target(
     if !can_query_cha_target(base, resolved, dependent_method_key, is_interface) {
         return None;
     }
+    ensure_materialized(lock);
     let base_ptr = Arc::as_ptr(base) as usize;
     let cache_key: ChaQueryKey = (
         base_ptr,

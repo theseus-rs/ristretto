@@ -326,7 +326,7 @@ pub struct ClassSymbol {
     /// Owning module name, if known.
     pub module_name: Option<String>,
     /// Name-indexed lookup table into [`Self::methods`] (populated for classes with `> 6` methods).
-    pub method_index: AHashMap<Symbol, SmallVec<[u32; 2]>>,
+    pub method_index: AHashMap<Symbol, SmallVec<u32, 2>>,
     /// Name-indexed lookup table into [`Self::fields`] (populated for classes with `> 6` fields).
     pub field_index: AHashMap<Symbol, u32>,
     /// Whether [`Self::method_index`] and [`Self::field_index`] are up to date.
@@ -349,7 +349,7 @@ impl ClassSymbol {
     pub fn rebuild_member_indices(&mut self) {
         self.members_indexed = true;
         if self.methods.len() > MEMBER_INDEX_THRESHOLD {
-            let mut idx_map: AHashMap<Symbol, SmallVec<[u32; 2]>> =
+            let mut idx_map: AHashMap<Symbol, SmallVec<u32, 2>> =
                 AHashMap::with_capacity(self.methods.len());
             for (i, m) in self.methods.iter().enumerate() {
                 if let Ok(idx) = u32::try_from(i) {
@@ -1870,7 +1870,7 @@ impl SymbolTable {
     }
 
     fn compute_strict_ancestors_for_cls(&self, cls: &ClassSymbol) -> ahash::AHashSet<Symbol> {
-        let mut stack: SmallVec<[Symbol; 16]> = SmallVec::new();
+        let mut stack: SmallVec<Symbol, 16> = SmallVec::new();
         if let Some(sc) = cls.super_class.as_ref() {
             let sc_sym = sc.internal_symbol();
             if sc_sym != Symbol::OBJECT && sc_sym != cls.internal_name {
@@ -3221,7 +3221,7 @@ impl SymbolTable {
             return Ok(None);
         }
 
-        let mut queue: SmallVec<[ClassType; 8]> = SmallVec::new();
+        let mut queue: SmallVec<ClassType, 8> = SmallVec::new();
         // Push superclass first so interfaces are checked before superclass (LIFO stack).
         if let Some(sc) = owner_cls.super_class.as_ref() {
             let inst = if owner_is_raw {
@@ -3327,7 +3327,7 @@ impl SymbolTable {
         let mut results: Vec<CandidateMethod> = Vec::new();
         // Lazily initialized only when >= 2 candidates with `name_sym` exist across the hierarchy,
         // avoiding `AHashMap` + `String` key allocations on the 90%+ single-candidate fast path.
-        let mut seen_erased: Option<AHashMap<String, SmallVec<[usize; 2]>>> = None;
+        let mut seen_erased: Option<AHashMap<String, SmallVec<usize, 2>>> = None;
 
         // Helper closure to record a single candidate method with lazy override deduplication.
         let mut push_candidate = |cand: CandidateMethod| {
@@ -3336,11 +3336,11 @@ impl SymbolTable {
                 return;
             }
             let map = seen_erased.get_or_insert_with(|| {
-                let mut m: AHashMap<String, SmallVec<[usize; 2]>> = AHashMap::with_capacity(4);
+                let mut m: AHashMap<String, SmallVec<usize, 2>> = AHashMap::with_capacity(4);
                 if let Some(first) = results.first() {
                     m.insert(
                         erased_params_key(&first.subst_params),
-                        smallvec::smallvec![0usize],
+                        SmallVec::from([0usize]),
                     );
                 }
                 m
@@ -3465,7 +3465,7 @@ impl SymbolTable {
             return results;
         }
 
-        let mut queue: SmallVec<[ClassType; 8]> = SmallVec::new();
+        let mut queue: SmallVec<ClassType, 8> = SmallVec::new();
         queue.push(owner.clone());
         let mut head = 0usize;
         let mut visited = SmallSymbolSet::new();
@@ -3581,7 +3581,7 @@ impl SymbolTable {
 /// Zero-heap-allocation visited-symbol set for shallow class hierarchy walks (`<= 8` classes),
 /// transparently spilling to an [`ahash::AHashSet`] on deeper hierarchies.
 struct SmallSymbolSet {
-    inline: SmallVec<[Symbol; 8]>,
+    inline: SmallVec<Symbol, 8>,
     overflow: Option<ahash::AHashSet<Symbol>>,
 }
 
@@ -3663,7 +3663,7 @@ fn methods_override_equivalent_in_decl(
         if subst.is_empty() {
             return erased_params_key(&method.params);
         }
-        let adapted: SmallVec<[Type; 4]> =
+        let adapted: SmallVec<Type, 4> =
             method.params.iter().map(|p| p.substitute(&subst)).collect();
         erased_params_key(&adapted)
     };
@@ -3856,7 +3856,7 @@ fn instantiate_candidate_method(
     cur_is_raw: bool,
     subst: Option<&ClassSubst>,
 ) -> CandidateMethod {
-    let m_names: SmallVec<[Symbol; 4]> = m.type_params.iter().map(|tp| tp.name).collect();
+    let m_names: SmallVec<Symbol, 4> = m.type_params.iter().map(|tp| tp.name).collect();
     let m_owner = m
         .type_params
         .first()
@@ -4036,14 +4036,14 @@ impl TypeHierarchy for SymbolTable {
         .flatten()
     }
 
-    fn interface_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+    fn interface_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
         self.with_class_sym(internal_name, |cls| {
             cls.interfaces.iter().map(Type::internal_symbol).collect()
         })
         .unwrap_or_default()
     }
 
-    fn type_param_names(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+    fn type_param_names(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
         self.with_class_sym(internal_name, |cls| {
             cls.type_params.iter().map(|tp| tp.name).collect()
         })
@@ -4055,7 +4055,7 @@ impl TypeHierarchy for SymbolTable {
             .unwrap_or(false)
     }
 
-    fn type_param_bounds(&self, internal_name: Symbol) -> SmallVec<[Type; 4]> {
+    fn type_param_bounds(&self, internal_name: Symbol) -> SmallVec<Type, 4> {
         self.with_class_sym(internal_name, |cls| {
             cls.type_params
                 .iter()
@@ -4070,7 +4070,7 @@ impl TypeHierarchy for SymbolTable {
             .flatten()
     }
 
-    fn interface_types(&self, internal_name: Symbol) -> SmallVec<[Type; 4]> {
+    fn interface_types(&self, internal_name: Symbol) -> SmallVec<Type, 4> {
         self.with_class_sym(internal_name, |cls| {
             cls.interfaces.iter().cloned().collect()
         })
@@ -4087,7 +4087,7 @@ impl TypeHierarchy for SymbolTable {
             .unwrap_or(false)
     }
 
-    fn permitted_subclasses(&self, internal_name: Symbol) -> SmallVec<[Symbol; 4]> {
+    fn permitted_subclasses(&self, internal_name: Symbol) -> SmallVec<Symbol, 4> {
         self.with_class_sym(internal_name, |cls| {
             cls.permitted_subclasses
                 .iter()

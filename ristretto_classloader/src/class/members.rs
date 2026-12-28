@@ -1,6 +1,6 @@
 //! Field, method, mirror object, constant-pool patch, and hierarchy accessors for `Class`.
 
-use super::{Class, POLYMORPHIC_METHODS, StaticFieldStorage};
+use super::{Class, MethodLookup, POLYMORPHIC_METHODS, StaticFieldStorage};
 use crate::Error::{FieldNotFound, MethodNotFound, PoisonedLock};
 use crate::field::FieldKey;
 use crate::{ClassHeapValue, Field, Method, Result, Value};
@@ -92,6 +92,35 @@ impl Class {
         }
         match self.parent()? {
             Some(parent) => parent.resolve_field(name, ty),
+            None => Ok(None),
+        }
+    }
+
+    /// Resolve a field by name and raw JVM descriptor bytes without allocating a [`FieldType`],
+    /// visiting direct superinterfaces before the superclass as specified by JVMS §5.4.3.2.
+    ///
+    /// # Errors
+    /// Returns an error if the class hierarchy cannot be read.
+    pub fn resolve_field_by_descriptor(
+        self: &Arc<Self>,
+        name: &str,
+        descriptor: &[u8],
+    ) -> Result<Option<(Arc<Self>, Arc<Field>)>> {
+        if let Some(field) = self
+            .static_fields
+            .iter()
+            .chain(&self.object_fields)
+            .find(|field| field.name() == name && field.field_type().matches_descriptor(descriptor))
+        {
+            return Ok(Some((self.clone(), field.clone())));
+        }
+        for interface in self.interfaces()? {
+            if let Some(found) = interface.resolve_field_by_descriptor(name, descriptor)? {
+                return Ok(Some(found));
+            }
+        }
+        match self.parent()? {
+            Some(parent) => parent.resolve_field_by_descriptor(name, descriptor),
             None => Ok(None),
         }
     }
@@ -415,15 +444,85 @@ impl Class {
         self.method(CONSTRUCTOR_NAME, descriptor)
     }
 
+    /// Returns `true` if this class declares at least one non-static, non-private `final` method.
+    #[inline]
+    pub(super) const fn has_final_instance_methods(&self) -> bool {
+        self.has_final_instance_methods
+    }
+
+    /// Invoke `f` for each declared method without allocating an intermediate `Vec`.
+    pub(super) fn try_for_each_method<E>(
+        &self,
+        mut f: impl FnMut(&Arc<Method>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if self.redefinition_version.load(Ordering::Acquire) != 0
+            && let Some(payload) = self.redefined_payload.read().as_ref()
+        {
+            for entry in &payload.methods {
+                f(&entry.0)?;
+            }
+            return Ok(());
+        }
+        for entry in &self.methods {
+            f(&entry.0)?;
+        }
+        Ok(())
+    }
+
     /// Get all methods.
+    #[must_use]
+    /// Returns the declared method at `index` in class-file declaration order without allocating
+    /// a `Vec`, respecting active JVMTI class redefinitions.
+    #[inline]
+    pub fn method_at(&self, index: usize) -> Option<Arc<Method>> {
+        if self.redefinition_version.load(Ordering::Acquire) != 0
+            && let Some(payload) = self.redefined_payload.read().as_ref()
+        {
+            return payload.methods.get_index(index).map(|e| Arc::clone(&e.0));
+        }
+        self.methods.get_index(index).map(|e| Arc::clone(&e.0))
+    }
+
     #[must_use]
     pub fn methods(&self) -> Vec<Arc<Method>> {
         if self.redefinition_version.load(Ordering::Acquire) != 0
             && let Some(payload) = self.redefined_payload.read().as_ref()
         {
-            return payload.methods.values().cloned().collect();
+            return payload
+                .methods
+                .iter()
+                .map(|entry| Arc::clone(&entry.0))
+                .collect();
         }
-        self.methods.values().cloned().collect()
+        self.methods
+            .iter()
+            .map(|entry| Arc::clone(&entry.0))
+            .collect()
+    }
+
+    /// Returns the indices of declared methods whose compact [`crate::FastCode`] stream has
+    /// already been built (used during `-Xshare:dump` to guide parallel CDS pre-warming).
+    #[must_use]
+    pub fn fast_code_method_indices(&self) -> Vec<u16> {
+        let mut indices = Vec::new();
+        for (idx, entry) in self.methods.iter().enumerate() {
+            if entry.0.has_fast_code()
+                && let Ok(idx_u16) = u16::try_from(idx)
+            {
+                indices.push(idx_u16);
+            }
+        }
+        indices
+    }
+
+    /// Pre-builds compact [`crate::FastCode`] streams for the declared methods at `indices`
+    /// (called off the mutator critical path by background CDS worker threads).
+    pub fn warm_fast_code_methods(&self, indices: &[u16]) {
+        for &idx in indices {
+            if let Some(entry) = self.methods.get_index(usize::from(idx)) {
+                let _ = entry.0.fast_code();
+            }
+        }
     }
 
     /// Get the classic public static main method declared by this class.
@@ -449,12 +548,12 @@ impl Class {
     {
         let name = name.as_ref();
         let descriptor = descriptor.as_ref();
-        let signature = [name, descriptor].concat();
+        let key = MethodLookup(name, descriptor);
         if self.redefinition_version.load(Ordering::Acquire) != 0
             && let Some(payload) = self.redefined_payload.read().as_ref()
         {
-            if let Some(method) = payload.methods.get(&signature) {
-                return Some(method.clone());
+            if let Some(entry) = payload.methods.get(&key) {
+                return Some(Arc::clone(&entry.0));
             }
             if let Some(polymorphic_descriptor) = POLYMORPHIC_METHODS.get(&(self.name(), name)) {
                 if self.name() == "java/lang/invoke/VarHandle"
@@ -463,15 +562,15 @@ impl Class {
                 {
                     return None;
                 }
-                let poly_sig = [name, polymorphic_descriptor].concat();
-                if let Some(method) = payload.methods.get(&poly_sig) {
-                    return Some(method.clone());
+                let poly_key = MethodLookup(name, polymorphic_descriptor);
+                if let Some(entry) = payload.methods.get(&poly_key) {
+                    return Some(Arc::clone(&entry.0));
                 }
             }
             return None;
         }
-        if let Some(method) = self.methods.get(&signature) {
-            return Some(method.clone());
+        if let Some(entry) = self.methods.get(&key) {
+            return Some(Arc::clone(&entry.0));
         }
 
         // Use the cached class name instead of parsing from class_file
@@ -484,9 +583,9 @@ impl Class {
             {
                 return None;
             }
-            let signature = [name, polymorphic_descriptor].concat();
-            if let Some(method) = self.methods.get(&signature) {
-                return Some(method.clone());
+            let poly_key = MethodLookup(name, polymorphic_descriptor);
+            if let Some(entry) = self.methods.get(&poly_key) {
+                return Some(Arc::clone(&entry.0));
             }
         }
 
@@ -713,6 +812,13 @@ impl Class {
         self.signed_jar_verified.store(true, Ordering::Release);
     }
 
+    /// Returns `true` if this class has live-object constant pool patches installed.
+    #[inline]
+    #[must_use]
+    pub fn has_constant_pool_patches(&self) -> bool {
+        self.has_constant_pool_patches.load(Ordering::Acquire)
+    }
+
     /// Look up a live-object constant pool patch installed for `index`, if any.
     ///
     /// # Errors
@@ -722,9 +828,11 @@ impl Class {
         if !self.has_constant_pool_patches.load(Ordering::Acquire) {
             return Ok(None);
         }
+        let Some(lock) = self.constant_pool_patches.get() else {
+            return Ok(None);
+        };
         let entry = {
-            let guard = self
-                .constant_pool_patches
+            let guard = lock
                 .read()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
             guard
@@ -751,9 +859,16 @@ impl Class {
             )
         };
         let has_patches = converted.is_some();
+        if !has_patches && self.constant_pool_patches.get().is_none() {
+            self.has_constant_pool_patches
+                .store(false, Ordering::Release);
+            return Ok(());
+        }
+        let lock = self
+            .constant_pool_patches
+            .get_or_init(|| Box::new(std::sync::RwLock::new(None)));
         let old = {
-            let mut guard = self
-                .constant_pool_patches
+            let mut guard = lock
                 .write()
                 .map_err(|error| PoisonedLock(error.to_string()))?;
             self.has_constant_pool_patches

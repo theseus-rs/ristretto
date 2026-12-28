@@ -5,7 +5,20 @@ Cross-platform (Windows, Linux, macOS) benchmark harness comparing **Ristretto**
 - **Are We Fast Yet (AWFY, 14 benchmarks — MIT)**: `Bounce`, `List`, `Mandelbrot`, `NBody`, `Permute`, `Queens`, `Sieve`, `Storage`, `Towers` (micro) and `CD`, `DeltaBlue`, `Havlak`, `Json`, `Richards` (macro).
 - **NIST SciMark 2.0 (5 numeric kernels — Public Domain)**: `SciMark_FFT`, `SciMark_SOR`, `SciMark_MonteCarlo`, `SciMark_SparseMatMult`, `SciMark_LU`.
 
-See [PERFORMANCE.md](PERFORMANCE.md) for current recorded results, SVG charts, and JIT telemetry audit, and [OPTIMIZATION_ROADMAP.md](OPTIMIZATION_ROADMAP.md) for the prioritized pure-Rust Cranelift optimization roadmap to reach **≥ 50% geomean of OpenJDK 25 C2** (with **≥ 35% floor** on every benchmark).
+See [PERFORMANCE.md](PERFORMANCE.md) for current recorded results, SVG charts, cold startup
+measurements, and JIT telemetry audit.
+
+## Suite Scope & Related Benchmarks
+
+This suite is intentionally scoped to **pure compute & OOP steady-state execution** on identical
+Java 8 bytecode across Native JIT, Native Interp, and WASI (`wasm32-wasip3`). Larger application
+suites, subsystem microbenchmarks, and cold startup are measured and reported with their own
+dedicated charts and per-suite geometric means rather than pooled into this suite's compute geomean:
+
+- **Cold Startup & First-Iteration Latency**: [`run_startup_benchmarks.py`](run_startup_benchmarks.py) (separate section in [PERFORMANCE.md](PERFORMANCE.md))
+- **Application Suites**: [DaCapo 23.11 Chopin](../dacapo/README.md) & [Renaissance 0.16](../renaissance/README.md) (Java 11+, multi-fork per-suite geomeans)
+- **Subsystem Microbenchmarks**: [JMH Suite](../jmh/README.md) (Java 8–25 LTS, per-category geomeans)
+- **Suite-Level Overview Charts & Reports**: [`../plot_app_suites.py`](../plot_app_suites.py) & [`../render_app_performance_md.py`](../render_app_performance_md.py)
 
 ## Zero-Vendor Upstream Sources
 
@@ -66,5 +79,6 @@ python3 benchmarks/standard/render_performance_md.py \
   --native benchmarks/standard/results/native_results.json \
   --wasi benchmarks/standard/results/wasi_results.json \
   --profile benchmarks/standard/results/execution_profile.json \
+  --startup benchmarks/standard/results/startup_results.json \
   --output benchmarks/standard/PERFORMANCE.md
 ```

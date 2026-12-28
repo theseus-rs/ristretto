@@ -7,6 +7,9 @@ Supports outputs from:
 - `benchmarks/standard/run_startup_benchmarks.py` (Cold Startup + CDS)
 - `benchmarks/compiler/run_openjdk_comparison.py` (HelloWorld + JDK 25 corpus)
 - `benchmarks/gc/run_openjdk_comparison.py` (GC saturation throughput & p99.9 latency)
+- `benchmarks/dacapo/run_dacapo.py` (DaCapo 23.11 Chopin + per-suite geomean)
+- `benchmarks/renaissance/run_renaissance.py` (Renaissance 0.16 + per-suite geomean)
+- `benchmarks/jmh/run_jmh.py` (JMH subsystem microbenchmarks + per-category geomeans)
 """
 from __future__ import annotations
 
@@ -84,6 +87,46 @@ def convert_gc(data: dict) -> dict:
     return bmf
 
 
+def convert_app_suite(data: dict, suite_name: str) -> dict:
+    bmf: dict[str, dict[str, dict[str, float]]] = {}
+    groups = data.get("groups")
+    if isinstance(groups, list) and groups:
+        for group in groups:
+            if group.get("runtime") != "ristretto-jit":
+                continue
+            med = group.get("steady_median_ms")
+            if med is not None:
+                bmf[f"{suite_name}/{group['workload']}"] = {"latency": {"value": float(med)}}
+    else:
+        val_key = "steady_median_ms" if suite_name == "renaissance" else "median_ms"
+        for rec in data.get("records", []):
+            if rec.get("runtime") == "ristretto-jit" and rec.get("ok") and rec.get(val_key) is not None:
+                bmf[f"{suite_name}/{rec['workload']}"] = {"latency": {"value": float(rec[val_key])}}
+
+    r_sum = data.get("summary_by_runtime", {}).get("ristretto-jit", {})
+    gm = r_sum.get("suite_geomean_pct")
+    if gm is not None:
+        bmf[f"{suite_name}/suite_geomean_pct_of_baseline"] = {
+            "throughput": {"value": float(gm)}
+        }
+    return bmf
+
+
+def convert_jmh(data: dict) -> dict:
+    bmf: dict[str, dict[str, dict[str, float]]] = {}
+    for row in data.get("results", []):
+        if row.get("ristretto_score") is None:
+            continue
+        short = str(row["benchmark"]).removeprefix("dev.ristretto.bench.")
+        bmf[f"jmh/{short}"] = {"latency": {"value": float(row["ristretto_score"])}}
+    for cat, stats in data.get("category_summary", {}).items():
+        if isinstance(stats, dict) and stats.get("geomean_pct") is not None:
+            bmf[f"jmh/{cat}/geomean_pct_of_openjdk"] = {
+                "throughput": {"value": float(stats["geomean_pct"])}
+            }
+    return bmf
+
+
 def check_standard_gates(
     data: dict,
     *,
@@ -117,6 +160,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--startup", type=Path, default=None)
     parser.add_argument("--compiler", type=Path, default=None)
     parser.add_argument("--gc", type=Path, default=None)
+    parser.add_argument("--dacapo", type=Path, default=None)
+    parser.add_argument("--renaissance", type=Path, default=None)
+    parser.add_argument("--jmh", type=Path, default=None)
     parser.add_argument("--min-standard-geomean", type=float, default=None)
     parser.add_argument("--min-standard-floor", type=float, default=None)
     parser.add_argument("--out-bmf", type=Path, required=True)
@@ -143,6 +189,12 @@ def main(argv: list[str] | None = None) -> int:
         merged.update(convert_compiler(json.loads(args.compiler.read_text(encoding="utf-8"))))
     if args.gc and args.gc.is_file():
         merged.update(convert_gc(json.loads(args.gc.read_text(encoding="utf-8"))))
+    if args.dacapo and args.dacapo.is_file():
+        merged.update(convert_app_suite(json.loads(args.dacapo.read_text(encoding="utf-8")), "dacapo"))
+    if args.renaissance and args.renaissance.is_file():
+        merged.update(convert_app_suite(json.loads(args.renaissance.read_text(encoding="utf-8")), "renaissance"))
+    if args.jmh and args.jmh.is_file():
+        merged.update(convert_jmh(json.loads(args.jmh.read_text(encoding="utf-8"))))
 
     args.out_bmf.parent.mkdir(parents=True, exist_ok=True)
     args.out_bmf.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")

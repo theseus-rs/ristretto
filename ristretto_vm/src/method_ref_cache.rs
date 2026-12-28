@@ -23,12 +23,58 @@ use crate::JavaError::IllegalAccessError;
 use crate::intrinsic_methods::{BoundIntrinsic, MethodRegistry};
 use crate::reference_cache::ReferenceCache;
 use ahash::AHashSet;
-use ristretto_classfile::{FieldType, JavaStr, MethodAccessFlags};
-use ristretto_classloader::{
-    Class, ClassHeapValue, Method, POLYMORPHIC_METHODS, ResolvedMethod, Value,
-};
+use ristretto_classfile::MethodAccessFlags;
+use ristretto_classloader::{Class, ClassHeapValue, Method, POLYMORPHIC_METHODS, ResolvedMethod};
 use ristretto_gc::ObjectHeader;
 use std::sync::{Arc, OnceLock};
+
+/// Computes `(param_count, has_return_type)` directly from a JVM method descriptor without
+/// allocating `Vec<FieldType>` or `JavaString` trees.
+#[inline]
+#[must_use]
+fn descriptor_arity(descriptor: &str) -> (usize, bool) {
+    let bytes = descriptor.as_bytes();
+    let has_return_type = !bytes.ends_with(b")V");
+    let mut param_count = 0usize;
+    let mut i = 1usize;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b')' => break,
+            b'L' => {
+                param_count += 1;
+                i += 1;
+                while let Some(&ch) = bytes.get(i) {
+                    i += 1;
+                    if ch == b';' {
+                        break;
+                    }
+                }
+            }
+            b'[' => {
+                param_count += 1;
+                while matches!(bytes.get(i), Some(b'[')) {
+                    i += 1;
+                }
+                if matches!(bytes.get(i), Some(b'L')) {
+                    i += 1;
+                    while let Some(&ch) = bytes.get(i) {
+                        i += 1;
+                        if ch == b';' {
+                            break;
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                param_count += 1;
+                i += 1;
+            }
+        }
+    }
+    (param_count, has_return_type)
+}
 
 #[inline]
 #[must_use]
@@ -101,15 +147,15 @@ pub struct ResolvedMethodRef {
     pub(crate) is_object_init: bool,
     /// The kind of invocation.
     pub invoke_kind: InvokeKind,
-    /// Method name (cached for error messages).
-    pub method_name: String,
-    /// Method descriptor (cached for error messages).
-    pub method_descriptor: String,
+    /// Call-site descriptor override when it differs from `method.descriptor()` (polymorphic calls).
+    call_site_descriptor: Option<Box<str>>,
     /// Whether this is a polymorphic method (e.g., `MethodHandle.invoke`). Cached to avoid
     /// `HashMap` lookup at invocation time.
     pub is_polymorphic: bool,
-    /// Caller-resolved signature of a signature-polymorphic invocation.
+    /// Caller-resolved signature of a signature-polymorphic invocation (`MethodHandle.invoke*`).
     pub(crate) call_site_type: Option<ClassHeapValue>,
+    /// Pre-resolved caller signature classes for `VarHandle` polymorphic invocations.
+    pub(crate) call_site_signature: Option<Arc<ristretto_types::CallSiteSignature>>,
     /// Number of parameters to pop from the operand stack. For polymorphic methods, this is
     /// computed from the call site descriptor. For regular methods, this is the method's declared
     /// parameter count.
@@ -137,28 +183,25 @@ impl ResolvedMethodRef {
         declaring_class: Arc<Class>,
         method: Arc<Method>,
         invoke_kind: InvokeKind,
-        method_descriptor: String,
+        method_descriptor: &str,
         intrinsic: Option<BoundIntrinsic>,
     ) -> Self {
-        let method_name = method.name().to_string();
-
         // Check if this is a polymorphic method (cached lookup)
         let is_polymorphic = POLYMORPHIC_METHODS
             .get(&(declaring_class.name(), method.name()))
             .is_some();
 
-        // Compute param_count and has_return_type once during resolution
-        let (param_count, has_return_type) = if is_polymorphic {
-            // For polymorphic methods, parse the call site descriptor
-            let d = JavaStr::cow_from_str(&method_descriptor);
-            match FieldType::parse_method_descriptor(&d).ok() {
-                Some((params, return_type)) => (params.len(), return_type.is_some()),
-                // Fallback to method's declared parameters if parsing fails
-                None => (method.parameters().len(), method.return_type().is_some()),
-            }
+        // Compute param_count and has_return_type directly from the descriptor string
+        // without materializing `Method::parsed_descriptor()`.
+        let effective_desc = if is_polymorphic {
+            method_descriptor
         } else {
-            (method.parameters().len(), method.return_type().is_some())
+            method.descriptor()
         };
+        let (param_count, has_return_type) = descriptor_arity(effective_desc);
+
+        let call_site_descriptor = (is_polymorphic && method_descriptor != method.descriptor())
+            .then(|| Box::<str>::from(method_descriptor));
 
         let can_inline_interpret = method_can_inline_interpret(&method, intrinsic);
         let is_object_init = is_object_init_method(&declaring_class, &method);
@@ -173,27 +216,43 @@ impl ResolvedMethodRef {
             can_inline_interpret,
             is_object_init,
             invoke_kind,
-            method_name,
-            method_descriptor,
+            call_site_descriptor,
             is_polymorphic,
             call_site_type: None,
+            call_site_signature: None,
             param_count,
             has_return_type,
         }
     }
 
-    /// Returns `true` if a signature-polymorphic call-site `MethodType` is attached to this entry.
+    /// Returns the effective call-site method descriptor without cloning.
     #[inline]
-    pub(crate) fn has_call_site_type(&self) -> bool {
-        self.call_site_type.is_some()
+    #[must_use]
+    pub(crate) fn method_descriptor(&self) -> &str {
+        self.call_site_descriptor
+            .as_deref()
+            .unwrap_or_else(|| self.method.descriptor())
     }
 
-    /// Returns the rooted `MethodType` for a signature-polymorphic call site, if any.
+    /// Returns `true` if signature-polymorphic call-site metadata is attached to this entry.
     #[inline]
-    pub(crate) fn call_site_type_value(&self) -> Option<Value> {
-        self.call_site_type
+    pub(crate) fn has_call_site_type(&self) -> bool {
+        self.call_site_type.is_some() || self.call_site_signature.is_some()
+    }
+
+    /// Returns the call-site metadata for a signature-polymorphic invocation, if any.
+    #[inline]
+    pub(crate) fn call_site_info(&self) -> Option<crate::frame::PolymorphicSite> {
+        if let Some(site_type) = self
+            .call_site_type
             .as_ref()
             .and_then(ClassHeapValue::to_value)
+        {
+            return Some(crate::frame::PolymorphicSite::MethodType(site_type));
+        }
+        self.call_site_signature
+            .as_ref()
+            .map(|sig| crate::frame::PolymorphicSite::Signature(Arc::clone(sig)))
     }
 
     /// Visits any unrooted heap references stored in this resolved method reference.
@@ -218,6 +277,15 @@ impl ResolvedMethodRef {
         }
         if let Some(special) = self.special_target.get()
             && unloaded_class_ptrs.contains(&(Arc::as_ptr(&special.class) as usize))
+        {
+            return true;
+        }
+        if let Some(sig) = &self.call_site_signature
+            && (unloaded_class_ptrs.contains(&(Arc::as_ptr(&sig.return_type) as usize))
+                || sig
+                    .parameter_types
+                    .iter()
+                    .any(|p| unloaded_class_ptrs.contains(&(Arc::as_ptr(p) as usize))))
         {
             return true;
         }
@@ -277,16 +345,18 @@ impl ResolvedMethodRef {
     }
 }
 
-/// Each invocation kind is validated independently, even when bytecodes share a CP index.
+/// Overflow storage used only when a single constant-pool index is invoked by more than one
+/// bytecode kind (e.g., `invokespecial` and `invokevirtual` sharing one `MethodRef`).
 #[derive(Debug, Default)]
-pub struct MethodRefEntry {
+struct OverflowMethodRefs {
     r#static: OnceLock<Arc<ResolvedMethodRef>>,
     special: OnceLock<Arc<ResolvedMethodRef>>,
     r#virtual: OnceLock<Arc<ResolvedMethodRef>>,
     interface: OnceLock<Arc<ResolvedMethodRef>>,
 }
 
-impl MethodRefEntry {
+impl OverflowMethodRefs {
+    #[inline]
     fn slot(&self, kind: InvokeKind) -> &OnceLock<Arc<ResolvedMethodRef>> {
         match kind {
             InvokeKind::Static => &self.r#static,
@@ -295,27 +365,54 @@ impl MethodRefEntry {
             InvokeKind::Interface => &self.interface,
         }
     }
+}
 
+/// Each invocation kind is validated independently, even when bytecodes share a CP index.
+/// Stores the common single-kind resolution inline (halving table memory from 64 B to 32 B
+/// per constant-pool slot) and boxes multi-kind slots only on collision.
+#[derive(Debug, Default)]
+pub struct MethodRefEntry {
+    primary: OnceLock<Arc<ResolvedMethodRef>>,
+    overflow: OnceLock<Box<OverflowMethodRefs>>,
+}
+
+impl MethodRefEntry {
+    #[inline]
     pub fn get(&self, kind: InvokeKind) -> Option<&Arc<ResolvedMethodRef>> {
-        self.slot(kind).get()
+        if let Some(primary) = self.primary.get()
+            && primary.invoke_kind == kind
+        {
+            return Some(primary);
+        }
+        let overflow = self.overflow.get()?;
+        overflow.slot(kind).get()
     }
 
     pub fn store(&self, resolved: Arc<ResolvedMethodRef>) -> Arc<ResolvedMethodRef> {
-        self.slot(resolved.invoke_kind)
-            .get_or_init(|| resolved)
-            .clone()
+        let kind = resolved.invoke_kind;
+        let primary = self.primary.get_or_init(|| resolved.clone());
+        if primary.invoke_kind == kind {
+            return primary.clone();
+        }
+        let overflow = self.overflow.get_or_init(Box::default);
+        overflow.slot(kind).get_or_init(|| resolved).clone()
     }
 
     /// Visits unrooted heap references across all populated invoke kinds in this slot.
     pub(crate) fn visit_heap_refs(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
-        for slot in [
-            &self.r#static,
-            &self.special,
-            &self.r#virtual,
-            &self.interface,
-        ] {
-            if let Some(resolved) = slot.get() {
-                resolved.visit_heap_refs(visit);
+        if let Some(resolved) = self.primary.get() {
+            resolved.visit_heap_refs(visit);
+        }
+        if let Some(overflow) = self.overflow.get() {
+            for slot in [
+                &overflow.r#static,
+                &overflow.special,
+                &overflow.r#virtual,
+                &overflow.interface,
+            ] {
+                if let Some(resolved) = slot.get() {
+                    resolved.visit_heap_refs(visit);
+                }
             }
         }
     }
@@ -325,16 +422,25 @@ impl MethodRefEntry {
         &self,
         unloaded_class_ptrs: &AHashSet<usize>,
     ) -> bool {
-        [
-            &self.r#static,
-            &self.special,
-            &self.r#virtual,
-            &self.interface,
-        ]
-        .into_iter()
-        .any(|slot| {
-            slot.get()
-                .is_some_and(|r| r.references_unloaded_classes(unloaded_class_ptrs))
+        if self
+            .primary
+            .get()
+            .is_some_and(|r| r.references_unloaded_classes(unloaded_class_ptrs))
+        {
+            return true;
+        }
+        self.overflow.get().is_some_and(|overflow| {
+            [
+                &overflow.r#static,
+                &overflow.special,
+                &overflow.r#virtual,
+                &overflow.interface,
+            ]
+            .into_iter()
+            .any(|slot| {
+                slot.get()
+                    .is_some_and(|r| r.references_unloaded_classes(unloaded_class_ptrs))
+            })
         })
     }
 }

@@ -243,8 +243,7 @@ pub fn disassemble(input: &Path, options: &DisassembleOptions) -> Result<Disasse
             .is_some_and(|ms| !current_group.is_empty() && current_bytes + chunk_len > ms);
 
         if exceeds_chunks || exceeds_size {
-            groups.push(current_group);
-            current_group = Vec::new();
+            groups.push(std::mem::take(&mut current_group));
             current_bytes = 0;
         }
         current_group.push(chunk);

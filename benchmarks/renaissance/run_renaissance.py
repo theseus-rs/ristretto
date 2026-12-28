@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Zero-vendor Renaissance Suite (MIT bundle) benchmark harness for Ristretto vs OpenJDK 25.
+"""Zero-vendor Renaissance Suite (MIT bundle) benchmark harness for Ristretto vs OpenJDK.
 
 Stresses modern JVM features: Streams, lambdas, ForkJoinPool, CompletableFuture, invokedynamic,
-concurrent collections, and Scala/Akka workloads.
+concurrent collections, and Scala/Akka workloads across multiple independent JVM forks with
+peak RSS capture, per-suite geometric means (% of OpenJDK C2; kept separate from AWFY + SciMark 2.0),
+SVG charts, and Markdown reports.
 """
 from __future__ import annotations
 
@@ -14,11 +16,16 @@ from pathlib import Path
 import re
 import shutil
 import statistics
-import subprocess
-import time
+import sys
 import urllib.request
 
 HERE = Path(__file__).resolve().parent
+BENCH_ROOT = HERE.parent
+if str(BENCH_ROOT) not in sys.path:
+    sys.path.insert(0, str(BENCH_ROOT))
+
+import suite_utils  # noqa: E402
+
 CACHE_DIR = HERE / ".cache"
 
 RENAISSANCE_VERSION = "0.16.0"
@@ -28,6 +35,7 @@ RENAISSANCE_URL = (
 )
 # Renaissance 0.16.0 requires Java 11+.
 SUPPORTED_LTS = ("11", "17", "21", "25")
+SUPPORTED_RUNTIMES = ("ristretto-jit", "openjdk-c2", "openjdk-c1")
 
 
 def detect_java_version(jdk: Path) -> str:
@@ -39,13 +47,14 @@ def detect_java_version(jdk: Path) -> str:
             return m.group(1)
     return "25"
 
+
 DEFAULT_WORKLOADS = (
     "fj-kmeans",
     "future-genetic",
     "mnemonics",
     "par-mnemonics",
-    "scrabble",
-    "rx-scrabble",
+    "scala-kmeans",
+    "scala-doku",
     "page-rank",
     "chi-square",
     "naive-bayes",
@@ -57,7 +66,7 @@ DEFAULT_WORKLOADS = (
 )
 
 ITER_RE = re.compile(
-    r"======\s+(?P<bench>\S+)\s+\([^)]*\),\s+iteration\s+(?P<iter>\d+)\s+completed\s+\((?P<ms>[0-9.]+)\s+ms\)\s+======"
+    r"======\s+(?P<bench>\S+)\s+\([^)]*\)(?:\s+\[[^\]]*\])?,\s+iteration\s+(?P<iter>\d+)\s+completed\s+\((?P<ms>[0-9.]+)\s+ms\)\s+======"
 )
 
 
@@ -127,9 +136,46 @@ def ensure_renaissance_jar(cache_dir: Path, url: str = RENAISSANCE_URL, sha256: 
     return dest
 
 
-def to_bencher_bmf(records: list[dict[str, object]]) -> dict[str, dict[str, dict[str, float]]]:
+def aggregate_renaissance_records(
+    records: list[dict[str, object]],
+    *,
+    runtimes: list[str] | tuple[str, ...],
+    workloads: list[str] | tuple[str, ...],
+    baseline_runtime: str = "openjdk-c2",
+) -> dict[str, object]:
+    """Aggregate multi-fork Renaissance records into per-(workload, runtime) stats and suite geomean."""
+    return suite_utils.aggregate_app_suite_records(
+        records,
+        runtimes=runtimes,
+        workloads=workloads,
+        baseline_runtime=baseline_runtime,
+        value_key="steady_median_ms",
+    )
+
+
+def to_bencher_bmf(records_or_data: list[dict[str, object]] | dict[str, object]) -> dict[str, dict[str, dict[str, float]]]:
+    """Export Renaissance median latency measurements (and suite geomean when aggregated) in BMF."""
     bmf: dict[str, dict[str, dict[str, float]]] = {}
-    for rec in records:
+    if isinstance(records_or_data, dict):
+        groups = records_or_data.get("groups")
+        if isinstance(groups, list) and groups:
+            for g in groups:
+                if g.get("runtime") == "ristretto-jit" and g.get("steady_median_ms") is not None:
+                    bmf[f"renaissance/{g['workload']}"] = {"latency": {"value": float(g["steady_median_ms"])}}
+        else:
+            raw_records = records_or_data.get("records")
+            if isinstance(raw_records, list):
+                bmf.update(to_bencher_bmf(raw_records))
+        summary = records_or_data.get("summary_by_runtime")
+        if isinstance(summary, dict):
+            r_sum = summary.get("ristretto-jit")
+            if isinstance(r_sum, dict) and r_sum.get("suite_geomean_pct") is not None:
+                bmf["renaissance/suite_geomean_pct_of_baseline"] = {
+                    "throughput": {"value": float(r_sum["suite_geomean_pct"])}
+                }
+        return bmf
+
+    for rec in records_or_data:
         if rec.get("runtime") == "ristretto-jit" and rec.get("ok") and rec.get("steady_median_ms") is not None:
             bmf[f"renaissance/{rec['workload']}"] = {
                 "latency": {"value": float(rec["steady_median_ms"])}
@@ -144,13 +190,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ristretto-java", type=Path, default=None)
     parser.add_argument("--jar", type=Path, default=None)
     parser.add_argument("--sha256", type=str, default=None)
-    parser.add_argument("--runtimes", nargs="+", default=["ristretto-jit", "openjdk-c2"])
+    parser.add_argument(
+        "--runtimes",
+        nargs="+",
+        choices=SUPPORTED_RUNTIMES,
+        default=["ristretto-jit", "openjdk-c2", "openjdk-c1"],
+    )
+    parser.add_argument("--baseline", choices=SUPPORTED_RUNTIMES, default="openjdk-c2")
     parser.add_argument("--workloads", nargs="+", choices=DEFAULT_WORKLOADS, default=list(DEFAULT_WORKLOADS))
     parser.add_argument("--repetitions", type=int, default=6)
+    parser.add_argument("--repeats", type=int, default=3, help="Independent JVM forks per (workload, runtime)")
     parser.add_argument("--heap-mib", type=int, default=1024)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--out-json", type=Path, required=True)
     parser.add_argument("--out-bmf", type=Path, default=None)
+    parser.add_argument("--graphs-dir", type=Path, default=None)
+    parser.add_argument("--out-md", type=Path, default=None)
     args = parser.parse_args(argv)
 
     jdk = args.jdk.resolve()
@@ -161,58 +216,103 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(os.environ)
     env["JAVA_VERSION"] = java_version
     env["JAVA_HOME"] = str(jdk)
-    records = []
+
+    env_info = suite_utils.collect_environment(
+        jdk=jdk,
+        java_version=java_version,
+        heap_mib=args.heap_mib,
+        extra={
+            "suite_version": RENAISSANCE_VERSION,
+            "repetitions": args.repetitions,
+            "repeats": args.repeats,
+        },
+    )
+
+    records: list[dict[str, object]] = []
     failures = 0
-    for wl in args.workloads:
-        for rt in args.runtimes:
-            ren_json = raw_dir / f"{wl}-{rt}.json"
-            cmd = build_renaissance_command(
-                runtime=rt,
-                jdk=jdk,
-                ristretto_java=args.ristretto_java.resolve() if args.ristretto_java else None,
-                jar=jar,
-                workload=wl,
-                repetitions=args.repetitions,
-                heap_mib=args.heap_mib,
-                json_out=ren_json,
-            )
-            t0 = time.perf_counter()
-            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.timeout)
-            wall_s = round(time.perf_counter() - t0, 3)
-            parsed = parse_renaissance_output(proc.stdout + "\n" + proc.stderr)
-            ok = proc.returncode == 0 and bool(parsed["passed"])
-            if not ok:
-                failures += 1
-            records.append({
-                "workload": wl,
-                "runtime": rt,
-                "java_version": java_version,
-                "ok": ok,
-                "returncode": proc.returncode,
-                "wall_seconds": wall_s,
-                **parsed,
-            })
-            print(f"[{'OK' if ok else 'FAIL'}] renaissance/{wl} (java{java_version}/{rt}) steady={parsed['steady_median_ms']}ms")
+    for rep in range(args.repeats):
+        for wl in args.workloads:
+            for rt in args.runtimes:
+                ren_json = raw_dir / f"{wl}-{rt}-rep{rep}.json"
+                cmd = build_renaissance_command(
+                    runtime=rt,
+                    jdk=jdk,
+                    ristretto_java=args.ristretto_java.resolve() if args.ristretto_java else None,
+                    jar=jar,
+                    workload=wl,
+                    repetitions=args.repetitions,
+                    heap_mib=args.heap_mib,
+                    json_out=ren_json,
+                )
+                res = suite_utils.execute_process(cmd, timeout=args.timeout, env=env)
+                parsed = parse_renaissance_output(f"{res['stdout']}\n{res['stderr']}")
+                ok = res["returncode"] == 0 and not res["timed_out"] and bool(parsed["passed"])
+                if not ok:
+                    failures += 1
+                rss_bytes = res["peak_rss_bytes"]
+                rss_str = f" rss={float(rss_bytes) / (1024 * 1024):.1f}MiB" if rss_bytes else ""
+                records.append({
+                    "repeat": rep,
+                    "workload": wl,
+                    "runtime": rt,
+                    "java_version": java_version,
+                    "ok": ok,
+                    "returncode": res["returncode"],
+                    "timed_out": res["timed_out"],
+                    "wall_seconds": res["wall_seconds"],
+                    "peak_rss_bytes": rss_bytes,
+                    **parsed,
+                })
+                print(
+                    f"[{'OK' if ok else 'FAIL'}] rep={rep} renaissance/{wl} "
+                    f"(java{java_version}/{rt}) steady={parsed['steady_median_ms']}ms{rss_str}",
+                    flush=True,
+                )
+
+    agg = aggregate_renaissance_records(
+        records,
+        runtimes=args.runtimes,
+        workloads=args.workloads,
+        baseline_runtime=args.baseline,
+    )
+    payload: dict[str, object] = {
+        "schema_version": 1,
+        "suite": "renaissance",
+        "version": RENAISSANCE_VERSION,
+        "java_version": java_version,
+        "repetitions": args.repetitions,
+        "repeats": args.repeats,
+        "heap_mib": args.heap_mib,
+        "baseline_runtime": args.baseline,
+        "runtimes": list(args.runtimes),
+        "workloads": list(args.workloads),
+        "environment": env_info,
+        "failures": failures,
+        "records": records,
+        "groups": agg["groups"],
+        "summary_by_runtime": agg["summary_by_runtime"],
+    }
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
-    args.out_json.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "suite": "renaissance",
-                "version": RENAISSANCE_VERSION,
-                "java_version": java_version,
-                "failures": failures,
-                "records": records,
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
+    args.out_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     if args.out_bmf:
         args.out_bmf.parent.mkdir(parents=True, exist_ok=True)
-        args.out_bmf.write_text(json.dumps(to_bencher_bmf(records), indent=2) + "\n", encoding="utf-8")
+        args.out_bmf.write_text(json.dumps(to_bencher_bmf(payload), indent=2) + "\n", encoding="utf-8")
+    if args.graphs_dir:
+        import plot_app_suites  # noqa: E402
+
+        plot_app_suites.render_suite_charts(payload, args.graphs_dir)
+    if args.out_md:
+        import render_app_performance_md  # noqa: E402
+
+        graphs_rel = (
+            os.path.relpath(args.graphs_dir.resolve(), args.out_md.resolve().parent)
+            if args.graphs_dir
+            else "results/graphs"
+        )
+        md = render_app_performance_md.build_app_markdown(renaissance=payload, graphs_rel=graphs_rel.replace("\\", "/"))
+        args.out_md.parent.mkdir(parents=True, exist_ok=True)
+        args.out_md.write_text(md, encoding="utf-8")
     return 1 if failures else 0
 
 

@@ -53,11 +53,9 @@ use cranelift::prelude::*;
 use ristretto_classfile::attributes::{Attribute, ExceptionTableEntry};
 use ristretto_classfile::{ClassFile, Method};
 use std::any::Any;
-use std::sync::Arc;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::Mutex;
 #[cfg(target_family = "wasm")]
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_family = "wasm"))]
 fn build_isa_flags(is_x86_64: bool) -> Result<Flags> {
@@ -175,6 +173,7 @@ impl FastCompiler {
             target_isa,
             arena_slot: Arc::new(Mutex::new(None)),
             stats: Arc::new(ArenaStats::default()),
+            ic_tables: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -193,6 +192,7 @@ impl FastCompiler {
             tier2_target,
             helper_decls,
             stats: Arc::new(crate::fast::arena::ArenaStats::default()),
+            ic_tables: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -355,13 +355,12 @@ impl FastCompiler {
             } else {
                 3
             }
-        } else if inliner.is_tier2()
-            || (inliner.use_wide_inline_budget() && !compiled.ic_table.needs_t1_promotion())
-        {
+        } else if inliner.is_tier2() {
             2
         } else {
             1
         };
+        self.track_ic_table(&compiled.ic_table);
         Ok(FastFunction::new(
             code,
             compiled.code_bytes,
@@ -434,6 +433,7 @@ impl FastCompiler {
         } else {
             1
         };
+        self.track_ic_table(&ic_table);
         Ok(FastFunction::new_wasm(
             table_slot,
             wasm_bytes.len(),
@@ -641,6 +641,7 @@ impl FastCompiler {
             compiled_code.buffer.relocs(),
         )?;
 
+        self.track_ic_table(&compiled.ic_table);
         Ok(FastFunction::new(
             code,
             compiled.code_bytes,
@@ -705,6 +706,7 @@ impl FastCompiler {
         self.stats
             .compiled_functions
             .fetch_add(1, Ordering::Relaxed);
+        self.track_ic_table(&built.ic_table);
         Ok(FastFunction::new_wasm(
             table_slot,
             wasm_bytes.len(),
@@ -829,6 +831,7 @@ impl FastCompiler {
             Vec::new(),
         ));
         ic_table.retain_owner(owner);
+        self.track_ic_table(&ic_table);
         Ok(FastFunction::new(
             code,
             code_bytes,
@@ -1526,6 +1529,7 @@ impl FastCompiler {
             Vec::new(),
         ));
         ic_table.retain_owner(owner);
+        self.track_ic_table(&ic_table);
         Ok(FastFunction::new_wasm(
             table_slot,
             wasm_bytes.len(),

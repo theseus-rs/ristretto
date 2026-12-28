@@ -46,6 +46,43 @@ class ExportBmfTests(unittest.TestCase):
         self.assertEqual(gc_bmf["gc/ristretto-candidate-jit/allocation/saturation"]["throughput"]["value"], 21_000_000.0)
         self.assertEqual(gc_bmf["gc/ristretto-candidate-jit/allocation/scheduled_p999_us"]["latency"]["value"], 24.0)
 
+    def test_dacapo_renaissance_and_jmh_conversions(self) -> None:
+        dac_bmf = exporter.convert_app_suite(
+            {
+                "groups": [
+                    {"workload": "lusearch", "runtime": "ristretto-jit", "steady_median_ms": 410.0},
+                    {"workload": "lusearch", "runtime": "openjdk-c2", "steady_median_ms": 205.0},
+                ],
+                "summary_by_runtime": {"ristretto-jit": {"suite_geomean_pct": 50.0}},
+            },
+            "dacapo",
+        )
+        self.assertEqual(dac_bmf["dacapo/lusearch"]["latency"]["value"], 410.0)
+        self.assertEqual(dac_bmf["dacapo/suite_geomean_pct_of_baseline"]["throughput"]["value"], 50.0)
+
+        ren_bmf = exporter.convert_app_suite(
+            {
+                "groups": [
+                    {"workload": "fj-kmeans", "runtime": "ristretto-jit", "steady_median_ms": 800.0},
+                ],
+                "summary_by_runtime": {"ristretto-jit": {"suite_geomean_pct": 62.5}},
+            },
+            "renaissance",
+        )
+        self.assertEqual(ren_bmf["renaissance/fj-kmeans"]["latency"]["value"], 800.0)
+        self.assertEqual(ren_bmf["renaissance/suite_geomean_pct_of_baseline"]["throughput"]["value"], 62.5)
+
+        jmh_bmf = exporter.convert_jmh(
+            {
+                "results": [
+                    {"benchmark": "dev.ristretto.bench.VectorApiBench.vectorApiDotProduct", "ristretto_score": 180.0},
+                ],
+                "category_summary": {"vector-api": {"geomean_pct": 55.5}},
+            }
+        )
+        self.assertEqual(jmh_bmf["jmh/VectorApiBench.vectorApiDotProduct"]["latency"]["value"], 180.0)
+        self.assertEqual(jmh_bmf["jmh/vector-api/geomean_pct_of_openjdk"]["throughput"]["value"], 55.5)
+
 
 if __name__ == "__main__":
     unittest.main()

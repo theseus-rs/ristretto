@@ -1383,4 +1383,95 @@ mod tests {
         assert!(ctx.shadow_frame_top.is_null());
         Ok(())
     }
+
+    #[test]
+    fn release_all_ic_owners_breaks_cyclic_fast_functions_and_frees_arena() -> Result<()> {
+        let compiler = FastCompiler::new()?;
+        let cloned_compiler = compiler.clone();
+        let live_chunks = compiler.live_chunks_counter();
+        let syms = stub_symbols();
+
+        let compile_stub =
+            |c: &FastCompiler, name: &str| -> Result<Arc<crate::fast::FastFunction>> {
+                let mut pool = ConstantPool::default();
+                let this_class = pool.add_class("CycleDropTest")?;
+                let code_idx = pool.add_utf8("Code")?;
+                let name_idx = pool.add_utf8(name)?;
+                let desc_idx = pool.add_utf8("(I)I")?;
+                let instructions = vec![Instruction::Iload_0, Instruction::Ireturn];
+                let max_stack = instructions.max_stack(&pool)?;
+                let mut method = Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index: name_idx,
+                    descriptor_index: desc_idx,
+                    attributes: vec![],
+                };
+                let max_locals = instructions.max_locals(&pool, &method)?;
+                method.attributes.push(Attribute::Code {
+                    name_index: code_idx,
+                    max_stack,
+                    max_locals,
+                    code: instructions,
+                    exception_table: vec![],
+                    attributes: vec![],
+                });
+                let cf = ClassFile {
+                    access_flags: ClassAccessFlags::PUBLIC,
+                    constant_pool: pool,
+                    this_class,
+                    methods: vec![method],
+                    ..Default::default()
+                };
+                let Some(m) = cf.methods.first() else {
+                    return Err(InternalError("missing test method".to_owned()));
+                };
+                Ok(Arc::new(c.compile(&cf, m, 0, 0, TEST_HEAP, &syms)?))
+            };
+
+        let f1 = compile_stub(&compiler, "f1")?;
+        let f2 = compile_stub(&cloned_compiler, "f2")?;
+        let external_owner = Arc::new(99u64);
+        let weak_f1 = Arc::downgrade(&f1);
+        let weak_f2 = Arc::downgrade(&f2);
+        let weak_ext = Arc::downgrade(&external_owner);
+
+        // Form a mutual recursion cycle `f1 -> f2 -> f1` (with `f2` wrapped in a tuple like
+        // polymorphic MethodHandle IC owners) plus a retained external handle.
+        f1.ic_table()
+            .retain_owner(Arc::new((Arc::clone(&f2), Arc::clone(&external_owner))));
+        f2.ic_table().retain_owner(f1.clone());
+        drop(external_owner);
+        drop(f1);
+        drop(f2);
+        drop(cloned_compiler);
+
+        // Exercise dead-weak pruning in `track_ic_table` (>= 1024 entries) while ensuring
+        // live cyclic tables (`f1`, `f2`) stay tracked for `release_all_ic_owners`.
+        for _ in 0..1025 {
+            let ephemeral = Arc::new(crate::fast::abi::FastIcTable::new(
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Vec::new(),
+            ));
+            compiler.track_ic_table(&ephemeral);
+        }
+
+        // Before teardown, the cycle keeps both compiled functions and the external owner alive.
+        assert!(weak_f1.strong_count() > 0);
+        assert!(weak_f2.strong_count() > 0);
+        assert!(weak_ext.strong_count() > 0);
+
+        compiler.release_all_ic_owners();
+        drop(compiler);
+
+        assert_eq!(weak_f1.strong_count(), 0);
+        assert_eq!(weak_f2.strong_count(), 0);
+        assert_eq!(weak_ext.strong_count(), 0);
+        assert_eq!(live_chunks.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
 }

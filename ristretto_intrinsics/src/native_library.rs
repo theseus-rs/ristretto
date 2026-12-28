@@ -759,6 +759,12 @@ impl NativeLibraries {
         self.initialized.write().insert(handle);
     }
 
+    /// Returns `true` if no dynamic JNI libraries have been loaded into this VM.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.load_order.read().is_empty()
+    }
+
     /// Invokes `JNI_OnUnload` for all initialized libraries and drops them during VM shutdown.
     pub fn unload_all(&self) {
         let handles: Vec<i64> = self.load_order.read().iter().rev().copied().collect();

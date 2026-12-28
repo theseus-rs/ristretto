@@ -232,65 +232,9 @@ const FAST_JIT_RED_ZONE: usize = 3 * 1024 * 1024 + 512 * 1024;
 #[cfg(not(target_family = "wasm"))]
 const FAST_JIT_STACK_BYTES: usize = 6 * 1024 * 1024;
 #[cfg(not(target_family = "wasm"))]
-const FAST_JIT_LEAF_RED_ZONE: usize = 256 * 1024;
+const FAST_JIT_LEAF_RED_ZONE: usize = 768 * 1024;
 #[cfg(not(target_family = "wasm"))]
-const FAST_JIT_LEAF_STACK_BYTES: usize = 1024 * 1024;
-
-#[cfg(not(target_family = "wasm"))]
-thread_local! {
-    static NATIVE_FAST_JIT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Returns `true` when the current OS thread is executing synchronous native Fast JIT code on a
-/// Tokio worker thread (so waking a parked peer Java thread directly via `Notify::notify_one`
-/// would place it into this worker's unstealable LIFO slot until the next async boundary).
-#[cfg(not(target_family = "wasm"))]
-#[inline]
-pub(crate) fn is_in_fast_jit() -> bool {
-    NATIVE_FAST_JIT_DEPTH.with(|depth| depth.get() > 0)
-}
-
-#[cfg(not(target_family = "wasm"))]
-pub(super) struct NativeFastJitActiveGuard;
-
-#[cfg(not(target_family = "wasm"))]
-impl NativeFastJitActiveGuard {
-    #[inline]
-    pub(super) fn enter() -> Self {
-        NATIVE_FAST_JIT_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for NativeFastJitActiveGuard {
-    #[inline]
-    fn drop(&mut self) {
-        NATIVE_FAST_JIT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct NativeFastJitSuspendGuard {
-    saved: u32,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl NativeFastJitSuspendGuard {
-    #[inline]
-    fn enter() -> Self {
-        let saved = NATIVE_FAST_JIT_DEPTH.with(|depth| depth.replace(0));
-        Self { saved }
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for NativeFastJitSuspendGuard {
-    #[inline]
-    fn drop(&mut self) {
-        NATIVE_FAST_JIT_DEPTH.with(|depth| depth.set(self.saved));
-    }
-}
+const FAST_JIT_LEAF_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 #[cfg(not(target_family = "wasm"))]
 #[inline]
@@ -689,28 +633,25 @@ where
     });
     let out = match sync_poll {
         std::task::Poll::Ready(res) => res,
-        std::task::Poll::Pending => {
-            let _suspend_jit = NativeFastJitSuspendGuard::enter();
-            gc_ctx.detach_while(|| {
-                tokio::task::block_in_place(|| {
-                    with_fast_jit_leaf_stack(|| {
-                        Handle::current().block_on(gc_ctx.scope(async move {
-                            if let Some(state) = exit_state {
-                                tokio::select! {
-                                    biased;
-                                    () = state.notified_shutdown_for(thread_id) => {
-                                        Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
-                                    }
-                                    res = future => res,
+        std::task::Poll::Pending => gc_ctx.detach_while(|| {
+            tokio::task::block_in_place(|| {
+                with_fast_jit_leaf_stack(|| {
+                    Handle::current().block_on(gc_ctx.scope(async move {
+                        if let Some(state) = exit_state {
+                            tokio::select! {
+                                biased;
+                                () = state.notified_shutdown_for(thread_id) => {
+                                    Err(crate::Error::Exit(state.exit_code().unwrap_or(0)))
                                 }
-                            } else {
-                                future.await
+                                res = future => res,
                             }
-                        }))
-                    })
+                        } else {
+                            future.await
+                        }
+                    }))
                 })
             })
-        }
+        }),
     };
     tlab_sync_in(jit_ctx, vm_ctx);
     out

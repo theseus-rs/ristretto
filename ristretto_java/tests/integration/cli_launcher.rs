@@ -9,9 +9,7 @@ use std::fs;
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::Command;
-#[cfg(unix)]
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -808,5 +806,105 @@ async fn cds_dump_and_reload_cli_flags_work_end_to_end() -> TestResult {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "cds-ok");
+    Ok(())
+}
+
+#[tokio::test]
+async fn jit_multi_thread_volatile_spin_wait_completes_without_deadlock() -> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("JitSpinSync.java"),
+        r#"public class JitSpinSync {
+    static volatile boolean started = false;
+    static volatile boolean ready = false;
+    static volatile boolean done = false;
+
+    static int spinUntilReady() {
+        int spins = 0;
+        while (!ready) {
+            spins++;
+        }
+        return spins;
+    }
+
+    public static void main(String[] args) throws Exception {
+        // Warm up `spinUntilReady()` so it compiles under the default JIT before threads start.
+        ready = true;
+        int warm = 0;
+        for (int i = 0; i < 2000; i++) {
+            warm += spinUntilReady();
+        }
+        ready = false;
+
+        Thread spinner = new Thread(() -> {
+            started = true;
+            spinUntilReady();
+            done = true;
+        }, "jit-spinner");
+
+        Thread releaser = new Thread(() -> {
+            while (!started) {
+                Thread.onSpinWait();
+            }
+            ready = true;
+        }, "jit-releaser");
+
+        spinner.start();
+        Thread.sleep(50);
+        releaser.start();
+
+        spinner.join();
+        releaser.join();
+        System.out.println("spin-sync-ok:" + warm + ":" + done);
+    }
+}
+"#,
+    )?;
+    let compile = Command::new(jdk.join("bin/javac"))
+        .current_dir(root)
+        .arg("JitSpinSync.java")
+        .output()?;
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let ristretto = Path::new(env!("CARGO_BIN_EXE_java"));
+    let mut child = command(ristretto, root, JAVA_25_VERSION)
+        .args(["-cp", ".", "JitSpinSync"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output()?;
+            panic!(
+                "CLI timed out waiting for JIT volatile spin-wait threads to synchronize (stdout={}, stderr={})",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "JitSpinSync failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "spin-sync-ok:0:true"
+    );
     Ok(())
 }

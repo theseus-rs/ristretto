@@ -1,6 +1,7 @@
 use super::cold::{
     exec_anewarray, exec_checkcast, exec_cold_op, exec_instanceof, exec_newarray,
     invalid_branch_target, resolve_slow_lookupswitch, resolve_slow_tableswitch,
+    try_sync_ldc_cached,
 };
 use super::{FastDispatchConfig, FastExecCtx, OpsExit, execute_fast_ops};
 use crate::Error::{
@@ -20,7 +21,7 @@ use ristretto_classloader::{
 };
 use ristretto_gc::HeapRef;
 use ristretto_types::Thread as _;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 fn op_simple(op: FastOpcode) -> FastOp {
     FastOp {
@@ -115,6 +116,7 @@ fn build_refs(vm: &VM, class: &Arc<Class>, method: &Arc<Method>, frame: &Frame) 
         method_refs: vm.method_ref_cache().for_class_file(class, method_cf),
         field_refs: vm.field_ref_cache().for_class_file(class, method_cf),
         alloc_refs: vm.alloc_ref_cache().for_class_file(class, method_cf),
+        resolved_constants: OnceLock::new(),
     }
 }
 
@@ -123,6 +125,7 @@ fn default_cfg() -> FastDispatchConfig {
         allow_inline_calls: false,
         allow_inline_intrinsics: false,
         finalization_enabled: false,
+        jit_cold_gate: false,
     }
 }
 
@@ -140,6 +143,7 @@ async fn test_fast_ops_overflow_and_underflow_guards() -> Result<()> {
     let fast_code = empty_fast_code();
     let ctx = FastExecCtx {
         thread: &thread,
+        thread_arc: Some(&thread),
         vm: &vm,
         gc: vm.garbage_collector(),
         frame: &frame,
@@ -367,6 +371,7 @@ async fn test_fast_ops_local_and_unary_type_mismatch_faults() -> Result<()> {
     let fast_code = empty_fast_code();
     let ctx = FastExecCtx {
         thread: &thread,
+        thread_arc: Some(&thread),
         vm: &vm,
         gc: vm.garbage_collector(),
         frame: &frame,
@@ -605,6 +610,7 @@ async fn test_fast_ops_binary_shift_and_array_fault_paths() -> Result<()> {
     let fast_code = empty_fast_code();
     let ctx = FastExecCtx {
         thread: &thread,
+        thread_arc: Some(&thread),
         vm: &vm,
         gc: vm.garbage_collector(),
         frame: &frame,
@@ -821,6 +827,7 @@ async fn test_fast_ops_branches_switches_alloc_typecheck_and_cold_ops() -> Resul
     let fast_code = empty_fast_code();
     let ctx = FastExecCtx {
         thread: &thread,
+        thread_arc: Some(&thread),
         vm: &vm,
         gc: vm.garbage_collector(),
         frame: &frame,
@@ -1009,8 +1016,8 @@ async fn test_fast_ops_branches_switches_alloc_typecheck_and_cold_ops() -> Resul
         .alloc_refs
         .get(cp_idx_1)
         .expect("this_class must have an alloc_refs slot");
-    let _ = entry.ref_array.set((arr_tid, ref_arr_cls));
-    let _ = entry.type_check.set(flat_fast::CachedTypeCheck::AnyObject);
+    entry.set_ref_array((arr_tid, ref_arr_cls));
+    entry.set_type_check(flat_fast::CachedTypeCheck::AnyObject);
     let mut sp_a = 0usize;
     assert!(matches!(
         exec_anewarray(&ctx, &mut stack, &mut sp_a, cp_idx_1),
@@ -1054,7 +1061,7 @@ async fn test_fast_ops_branches_switches_alloc_typecheck_and_cold_ops() -> Resul
     // Uncached field/invoke/multianewarray/aastore async exits + `New` stack overflow.
     if let Some(entry) = refs.alloc_refs.get(cp_idx_1) {
         let obj_tid = flat_fast::header_type_id(obj_href);
-        let _ = entry.instance.set((obj_tid, 32, 0, obj_cls));
+        entry.set_instance((obj_tid, 32, 0, obj_cls));
     }
     assert!(matches!(
         execute_fast_ops(
@@ -1091,5 +1098,259 @@ async fn test_fast_ops_branches_switches_alloc_typecheck_and_cold_ops() -> Resul
     // Unexpected cold opcode error.
     let mut state = FrameState::default();
     assert!(exec_cold_op(&frame, &mut state, 0, op_simple(FastOpcode::Nop)).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers hot LdcSlow hit/bailout plus cold String/Class try_sync_ldc_cached invalidation guards"
+)]
+async fn test_ldc_slow_and_try_sync_ldc_cached_bail_on_invalidated_table() -> Result<()> {
+    use crate::java_object::JavaObject;
+    use ristretto_classfile::JavaString;
+
+    struct LdcTestClass {
+        class: Arc<Class>,
+        method: Arc<Method>,
+        str_cp_idx: u16,
+        cold_str_cp_idx: u16,
+        cold_cls_cp_idx: u16,
+    }
+
+    let (vm, thread) = crate::test::thread().await?;
+    let make_ldc_class = |name: &str| -> Result<LdcTestClass> {
+        let mut cp = ConstantPool::default();
+        let this_class = cp.add_class(name)?;
+        let super_class = cp.add_class("java/lang/Object")?;
+        let name_index = cp.add_utf8("run")?;
+        let descriptor_index = cp.add_utf8("()V")?;
+        let code_index = cp.add_utf8("Code")?;
+        let str_cp_idx = cp.add_string("fast_dispatch_ldc_invalidation_hot")?;
+        let cold_str_cp_idx = cp.add_string("fast_dispatch_ldc_invalidation_cold")?;
+        let cold_cls_cp_idx = cp.add_class("java/lang/String")?;
+        let class = Class::from(
+            None,
+            ClassFile {
+                constant_pool: cp,
+                this_class,
+                super_class,
+                methods: vec![ristretto_classfile::Method {
+                    access_flags: MethodAccessFlags::PUBLIC | MethodAccessFlags::STATIC,
+                    name_index,
+                    descriptor_index,
+                    attributes: vec![Attribute::Code {
+                        name_index: code_index,
+                        max_stack: 8,
+                        max_locals: 8,
+                        code: vec![Instruction::Nop, Instruction::Return],
+                        exception_table: Vec::new(),
+                        attributes: Vec::new(),
+                    }],
+                }],
+                ..Default::default()
+            },
+        )?;
+        let method = class.try_get_method("run", "()V")?;
+        Ok(LdcTestClass {
+            class,
+            method,
+            str_cp_idx,
+            cold_str_cp_idx,
+            cold_cls_cp_idx,
+        })
+    };
+
+    let LdcTestClass {
+        class,
+        method,
+        str_cp_idx,
+        cold_str_cp_idx,
+        cold_cls_cp_idx,
+    } = make_ldc_class("LdcInvalidationTest")?;
+    let frame = Frame::new(&Arc::downgrade(&thread), &class, &method);
+    let refs = build_refs(&vm, &class, &method, &frame);
+    let fast_code = empty_fast_code();
+
+    // Intern both strings and ensure `java/lang/String`'s Class mirror is registered so synchronous
+    // cold lookups succeed on a valid table.
+    let hot_str = vm
+        .string_pool()
+        .intern_java_str(
+            &thread,
+            &JavaString::from("fast_dispatch_ldc_invalidation_hot"),
+        )
+        .await?;
+    let _cold_str = vm
+        .string_pool()
+        .intern_java_str(
+            &thread,
+            &JavaString::from("fast_dispatch_ldc_invalidation_cold"),
+        )
+        .await?;
+    let str_class = thread.class("java/lang/String").await?;
+    let _mirror = str_class.to_object(&thread).await?;
+
+    let make_state = || {
+        let mut s = FrameState {
+            locals: crate::local_variables::LocalVariables::with_max_size(8),
+            stack: crate::operand_stack::OperandStack::with_max_size(8),
+        };
+        let _ = s.unpin_for_sync(vm.garbage_collector());
+        s
+    };
+
+    // Baseline: on a separate valid class, cold String & Class resolution succeeds via `try_sync_ldc_cached`.
+    let LdcTestClass {
+        class: live_class,
+        method: live_method,
+        cold_str_cp_idx: live_cold_str,
+        cold_cls_cp_idx: live_cold_cls,
+        ..
+    } = make_ldc_class("LdcLiveBaselineTest")?;
+    let live_frame = Frame::new(&Arc::downgrade(&thread), &live_class, &live_method);
+    let live_refs = build_refs(&vm, &live_class, &live_method, &live_frame);
+    let mut live_state = make_state();
+    live_frame.set_instruction_index(0);
+    assert!(try_sync_ldc_cached(
+        &vm,
+        &live_frame,
+        &live_refs,
+        &mut live_state,
+        0,
+        live_cold_str
+    )?);
+    assert_eq!(live_state.stack.sp(), 1);
+    assert!(try_sync_ldc_cached(
+        &vm,
+        &live_frame,
+        &live_refs,
+        &mut live_state,
+        1,
+        live_cold_cls
+    )?);
+    assert_eq!(live_state.stack.sp(), 2);
+
+    // Initialize `refs.resolved_constants` on `class` and populate only `str_cp_idx`.
+    let table = vm
+        .resolved_constants
+        .for_class_file(&class, method.class_file());
+    let _ = table
+        .get(str_cp_idx)
+        .expect("resolved_constants slot for hot string")
+        .get_or_init(|| {
+            Box::new(Ok(ristretto_classloader::ClassHeapValue::from_value(
+                false,
+                hot_str.clone(),
+            )))
+        });
+    let _ = refs.resolved_constants.set(table.clone());
+
+    let ctx = FastExecCtx {
+        thread: &thread,
+        thread_arc: Some(&thread),
+        vm: &vm,
+        gc: vm.garbage_collector(),
+        frame: &frame,
+        fast_code: &fast_code,
+        refs: &refs,
+        cfg: default_cfg(),
+    };
+    let ldc_hot_op = FastOp {
+        op: FastOpcode::LdcSlow,
+        aux: 1,
+        u16_arg: str_cp_idx,
+        imm: 0,
+    };
+
+    // Valid table: `LdcSlow` hits directly in `execute_fast_ops`.
+    let mut locals = [FrameValue::Int(0); 2];
+    let mut stack = [FrameValue::Int(0); 4];
+    let hit = execute_fast_ops(&[ldc_hot_op], &mut locals, &mut stack, 0, 0, 1, &ctx);
+    assert!(matches!(hit.exit, OpsExit::SliceDone));
+    assert_eq!(hit.sp, 1);
+    assert_eq!(hit.cursor, 1);
+
+    // Valid table: `try_sync_ldc_cached` also hits on the cached entry.
+    let mut state = make_state();
+    frame.set_instruction_index(0);
+    assert!(try_sync_ldc_cached(
+        &vm, &frame, &refs, &mut state, 0, str_cp_idx
+    )?);
+    assert_eq!(state.stack.sp(), 1);
+    assert_eq!(frame.instruction_index_raw(), 1);
+
+    // Invalidate `table` (simulating concurrent Full GC class unloading).
+    table.invalidate();
+
+    // 1. Hot `LdcSlow` must NOT serve the stale cached entry; it must bail out to `ColdOp`.
+    let mut stale_stack = [FrameValue::Int(0); 4];
+    let miss = execute_fast_ops(&[ldc_hot_op], &mut locals, &mut stale_stack, 0, 0, 1, &ctx);
+    assert!(matches!(miss.exit, OpsExit::ColdOp(op) if op == ldc_hot_op));
+    assert_eq!(miss.sp, 0);
+    assert_eq!(miss.cursor, 0);
+
+    // 2. `try_sync_ldc_cached` on the invalidated populated entry must return `Ok(false)` without
+    //    mutating `state.stack` or advancing `frame`.
+    let mut state_populated = make_state();
+    frame.set_instruction_index(0);
+    assert!(!try_sync_ldc_cached(
+        &vm,
+        &frame,
+        &refs,
+        &mut state_populated,
+        0,
+        str_cp_idx
+    )?);
+    assert_eq!(state_populated.stack.sp(), 0);
+    assert_eq!(frame.instruction_index_raw(), 0);
+
+    // 3. Cold `Constant::String` and `Constant::Class` misses against both an already-initialized
+    //    `refs.resolved_constants` and an uninitialized `ClassRefBundle` fetching the invalidated
+    //    table from `vm.resolved_constants` must return `Ok(false)` without mutating stack or
+    //    inserting into the detached invalidated table.
+    let refs_uninit = build_refs(&vm, &class, &method, &frame);
+    for bundle in [&refs, &refs_uninit] {
+        let mut state_cold = make_state();
+        frame.set_instruction_index(0);
+        assert!(!try_sync_ldc_cached(
+            &vm,
+            &frame,
+            bundle,
+            &mut state_cold,
+            0,
+            cold_str_cp_idx
+        )?);
+        assert_eq!(state_cold.stack.sp(), 0);
+        assert_eq!(frame.instruction_index_raw(), 0);
+        assert!(
+            table
+                .get(cold_str_cp_idx)
+                .expect("cold string slot")
+                .get()
+                .is_none(),
+            "must not insert resolved String into detached invalidated table"
+        );
+
+        assert!(!try_sync_ldc_cached(
+            &vm,
+            &frame,
+            bundle,
+            &mut state_cold,
+            0,
+            cold_cls_cp_idx
+        )?);
+        assert_eq!(state_cold.stack.sp(), 0);
+        assert_eq!(frame.instruction_index_raw(), 0);
+        assert!(
+            table
+                .get(cold_cls_cp_idx)
+                .expect("cold class slot")
+                .get()
+                .is_none(),
+            "must not insert resolved Class mirror into detached invalidated table"
+        );
+    }
+
     Ok(())
 }

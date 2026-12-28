@@ -130,14 +130,21 @@
 //! - [JVMS §4.7.23](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.23)
 
 use crate::JavaError::BootstrapMethodError;
-use crate::call_site_cache::CallSiteKey;
+use crate::call_site_cache::{
+    CallSiteKey, DirectConstructorPlan, ResolvedCallSite, TrivialCtorFieldStore,
+};
+use crate::flat_fast;
 use crate::frame::{ExecutionResult, Frame};
+use crate::local_variables::FrameValue;
 use crate::operand_stack::OperandStack;
 use crate::thread::Thread;
 use crate::{JavaObject, Result};
-use ristretto_classfile::attributes::{Attribute, BootstrapMethod};
-use ristretto_classfile::{Constant, ConstantPool, FieldType, JavaStr, ReferenceKind};
-use ristretto_classloader::{Class, Reference, Value};
+use ristretto_classfile::attributes::{Attribute, BootstrapMethod, Instruction};
+use ristretto_classfile::{
+    BaseType, ClassAccessFlags, Constant, ConstantPool, FieldAccessFlags, FieldType, JavaStr,
+    ReferenceKind,
+};
+use ristretto_classloader::{Class, ClassLoaderType, FlatFieldKind, GcObject, Reference, Value};
 use ristretto_intrinsics::call_method_handle_target;
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::{
     LookupModeFlags, MemberNameFlags, check_method_access,
@@ -216,7 +223,7 @@ fn get_bootstrap_method_attribute(
 
 // A loader's ClassNotFoundException is the cause of NoClassDefFoundError
 // when a symbolic class reference is resolved for a bootstrap.
-async fn resolve_bootstrap_class(
+pub(super) async fn resolve_bootstrap_class(
     thread: &Thread,
     caller: &Arc<Class>,
     name: &JavaStr,
@@ -279,26 +286,51 @@ async fn resolve_bootstrap_class(
 /// # Errors
 ///
 /// Returns an error if the class cannot be resolved or if the field type is invalid.
+async fn get_field_type_class_arc(
+    thread: &Thread,
+    caller: &Arc<Class>,
+    field_type: Option<FieldType>,
+) -> Result<Arc<Class>> {
+    if let Some(FieldType::Base(base)) = field_type {
+        return thread.class(base.class_name()).await;
+    }
+    let Some(field_type) = field_type else {
+        return thread.class("void").await;
+    };
+    let class_name = field_type.class_name();
+    // Per JVM spec §5.4.3.5, resolving field/method types for method handles and
+    // method types should NOT trigger class initialization.
+    let class_name_java = JavaStr::cow_from_str(&class_name);
+    resolve_bootstrap_class(thread, caller, &class_name_java).await
+}
+
 async fn get_field_type_class(
     thread: &Thread,
     caller: &Arc<Class>,
     field_type: Option<FieldType>,
 ) -> Result<Value> {
-    if let Some(FieldType::Base(base)) = field_type {
-        let prim_name = base.class_name();
-        let class = thread.class(prim_name).await?;
-        return class.to_object(thread).await;
-    }
-    if field_type.is_none() {
-        let class = thread.class("void").await?;
-        return class.to_object(thread).await;
-    }
-    let class_name = field_type.map_or_else(|| "void".to_string(), |ft| ft.class_name());
-    // Per JVM spec §5.4.3.5, resolving field/method types for method handles and
-    // method types should NOT trigger class initialization.
-    let class_name_java = JavaStr::cow_from_str(&class_name);
-    let class = resolve_bootstrap_class(thread, caller, &class_name_java).await?;
+    let class = get_field_type_class_arc(thread, caller, field_type).await?;
     class.to_object(thread).await
+}
+
+/// Resolves all parameter and return types of a signature-polymorphic descriptor into
+/// [`ristretto_types::CallSiteSignature`] without loading `java.lang.invoke.MethodType`.
+pub(super) async fn resolve_call_site_signature(
+    thread: &Thread,
+    caller: &Arc<Class>,
+    method_descriptor: &str,
+) -> Result<Arc<ristretto_types::CallSiteSignature>> {
+    let method_descriptor = JavaStr::cow_from_str(method_descriptor);
+    let (argument_types, return_type) = FieldType::parse_method_descriptor(&method_descriptor)?;
+    let return_class = get_field_type_class_arc(thread, caller, return_type).await?;
+    let mut param_classes = Vec::with_capacity(argument_types.len());
+    for arg_type in argument_types {
+        param_classes.push(get_field_type_class_arc(thread, caller, Some(arg_type)).await?);
+    }
+    Ok(Arc::new(ristretto_types::CallSiteSignature {
+        return_type: return_class,
+        parameter_types: param_classes.into_boxed_slice(),
+    }))
 }
 
 /// **Step 3.2** Create `MethodType` from method descriptor:
@@ -316,7 +348,53 @@ async fn get_field_type_class(
 ///
 /// Returns an error if the method descriptor is invalid or if any of the field types cannot be
 /// resolved.
-fn is_permanent_bootstrap_field_type(ft: &FieldType) -> bool {
+/// Returns `true` when `class` is a primitive or a `PUBLIC`, non-array class loaded by the
+/// bootstrap loader from an unconditionally-exported `java.base` package (guaranteed accessible
+/// from every module/caller and never shadowable by custom loaders per `ClassLoader.preDefineClass`).
+fn is_unconditionally_accessible_bootstrap_class(class: &Class) -> bool {
+    if class.is_primitive() {
+        return true;
+    }
+    if class.is_array() || class.is_unloadable() {
+        return false;
+    }
+    if !class
+        .class_file()
+        .access_flags
+        .contains(ClassAccessFlags::PUBLIC)
+    {
+        return false;
+    }
+    let is_bootstrap = class
+        .class_loader()
+        .ok()
+        .flatten()
+        .is_none_or(|loader| loader.loader_type() == Some(ClassLoaderType::Bootstrap));
+    if !is_bootstrap {
+        return false;
+    }
+    matches!(
+        class.name().rsplit_once('/').map(|(pkg, _)| pkg),
+        Some(
+            "java/lang"
+                | "java/lang/invoke"
+                | "java/lang/reflect"
+                | "java/lang/runtime"
+                | "java/util"
+                | "java/util/function"
+                | "java/util/stream"
+                | "java/util/regex"
+                | "java/util/concurrent"
+                | "java/io"
+                | "java/math"
+                | "java/time"
+                | "java/time/format"
+                | "java/time/temporal"
+        )
+    )
+}
+
+fn is_permanent_bootstrap_array_type(ft: &FieldType) -> bool {
     match ft {
         FieldType::Base(_) => true,
         FieldType::Object(name) => matches!(
@@ -328,9 +406,16 @@ fn is_permanent_bootstrap_field_type(ft: &FieldType) -> bool {
                 | b"java/lang/invoke/MethodType"
                 | b"java/lang/invoke/MethodHandles$Lookup"
                 | b"java/lang/invoke/CallSite"
-                | b"java/lang/invoke/TypeDescriptor"
         ),
-        FieldType::Array(inner) => is_permanent_bootstrap_field_type(inner),
+        FieldType::Array(inner) => is_permanent_bootstrap_array_type(inner),
+    }
+}
+
+fn is_cacheable_method_type_part(ft: Option<&FieldType>, resolved: &Class) -> bool {
+    match ft {
+        None | Some(FieldType::Base(_)) => true,
+        Some(FieldType::Object(_)) => is_unconditionally_accessible_bootstrap_class(resolved),
+        Some(arr @ FieldType::Array(_)) => is_permanent_bootstrap_array_type(arr),
     }
 }
 
@@ -350,11 +435,9 @@ pub(super) async fn get_method_type(
     let method_descriptor_java = JavaStr::cow_from_str(method_descriptor);
     let (argument_types, return_type) =
         FieldType::parse_method_descriptor(&method_descriptor_java)?;
-    let cacheable = return_type
-        .as_ref()
-        .is_none_or(is_permanent_bootstrap_field_type)
-        && argument_types.iter().all(is_permanent_bootstrap_field_type);
-    let return_class = get_field_type_class(thread, caller, return_type).await?;
+    let return_cls = get_field_type_class_arc(thread, caller, return_type.clone()).await?;
+    let mut cacheable = is_cacheable_method_type_part(return_type.as_ref(), &return_cls);
+    let return_class = return_cls.to_object(thread).await?;
 
     let method_type_class = thread.class("java.lang.invoke.MethodType").await?;
     let result = if argument_types.is_empty() {
@@ -366,8 +449,10 @@ pub(super) async fn get_method_type(
             .try_execute(&method_type_class, &method, &[return_class])
             .await?
     } else if argument_types.len() == 1 {
-        let first_argument =
-            get_field_type_class(thread, caller, argument_types.into_iter().next()).await?;
+        let first_ft = argument_types.into_iter().next();
+        let first_cls = get_field_type_class_arc(thread, caller, first_ft.clone()).await?;
+        cacheable &= is_cacheable_method_type_part(first_ft.as_ref(), &first_cls);
+        let first_argument = first_cls.to_object(thread).await?;
         let method = method_type_class.try_get_method(
             "methodType",
             "(Ljava/lang/Class;Ljava/lang/Class;)Ljava/lang/invoke/MethodType;",
@@ -376,13 +461,16 @@ pub(super) async fn get_method_type(
             .try_execute(&method_type_class, &method, &[return_class, first_argument])
             .await?
     } else {
-        let first_argument =
-            get_field_type_class(thread, caller, argument_types.first().cloned()).await?;
+        let first_ft = argument_types.first().cloned();
+        let first_cls = get_field_type_class_arc(thread, caller, first_ft.clone()).await?;
+        cacheable &= is_cacheable_method_type_part(first_ft.as_ref(), &first_cls);
+        let first_argument = first_cls.to_object(thread).await?;
         let mut argument_classes: Vec<Value> = Vec::with_capacity(argument_types.len() - 1);
         for argument_type in argument_types.iter().skip(1) {
-            let argument_class =
-                get_field_type_class(thread, caller, Some(argument_type.clone())).await?;
-            argument_classes.push(argument_class);
+            let arg_cls =
+                get_field_type_class_arc(thread, caller, Some(argument_type.clone())).await?;
+            cacheable &= is_cacheable_method_type_part(Some(argument_type), &arg_cls);
+            argument_classes.push(arg_cls.to_object(thread).await?);
         }
         let class_array = thread.class("[Ljava/lang/Class;").await?;
         let reference_array = Reference::try_from((class_array, argument_classes))?;
@@ -407,6 +495,10 @@ pub(super) async fn get_method_type(
 }
 
 /// Resolve the symbolic member before loading the classes in its descriptor.
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles all JVMS §5.4.3.5 CONSTANT_MethodHandle reference kinds and BSM caching"
+)]
 async fn link_method_handle(
     thread: &Arc<Thread>,
     caller: &Arc<Class>,
@@ -436,15 +528,34 @@ async fn link_method_handle(
         }
     };
     let owner_name = pool.try_get_class(class_index)?;
+    let (name_index, descriptor_index) = pool.try_get_name_and_type(name_and_type_index)?;
+    let member_name = pool.try_get_utf8(*name_index)?;
+    let descriptor = pool.try_get_utf8(*descriptor_index)?;
+    let name = member_name.to_str_lossy();
+
+    // Fast path: reuse cached immutable public static non-`@CallerSensitive` bootstrap handles
+    // (such as `LambdaMetafactory.metafactory`, `StringConcatFactory.makeConcatWithConstants`,
+    // `ObjectMethods.bootstrap`, `SwitchBootstraps.*`) across caller classes.
+    if *reference_kind == ReferenceKind::InvokeStatic
+        && matches!(target, Constant::MethodRef { .. })
+    {
+        let owner_str = owner_name.to_str_lossy();
+        let desc_str = descriptor.to_str_lossy();
+        if let Some(cached) = thread
+            .vm()?
+            .call_site_cache()
+            .get_bootstrap_method_handle(&owner_str, &name, &desc_str)
+        {
+            return Ok(cached);
+        }
+    }
+
     let owner = if owner_name.as_bytes() == caller.name().as_bytes() {
         caller.clone()
     } else {
         resolve_bootstrap_class(thread, caller, owner_name).await?
     };
-    let (name_index, descriptor_index) = pool.try_get_name_and_type(name_and_type_index)?;
-    let member_name = pool.try_get_utf8(*name_index)?;
-    let descriptor = pool.try_get_utf8(*descriptor_index)?;
-    let name = member_name.to_str_lossy();
+    let mut cacheable_bsm_key: Option<(String, String, String)> = None;
     let member_type = if matches!(target, Constant::FieldRef { .. }) {
         let ty = FieldType::parse_java_str(descriptor)?;
         owner
@@ -481,6 +592,21 @@ async fn link_method_handle(
             ))
             .into());
         }
+        if *reference_kind == ReferenceKind::InvokeStatic
+            && matches!(target, Constant::MethodRef { .. })
+            && resolved.method.is_public()
+            && resolved.method.is_static()
+            && is_unconditionally_accessible_bootstrap_class(&owner)
+            && (owner.name().starts_with("java/lang/invoke/")
+                || owner.name().starts_with("java/lang/runtime/"))
+            && !method_is_caller_sensitive(&resolved.declaring_class, &resolved.method)
+        {
+            cacheable_bsm_key = Some((
+                owner.name().to_owned(),
+                name.into_owned(),
+                descriptor.to_string(),
+            ));
+        }
         get_method_type(thread, caller, &descriptor).await?
     };
     // A bootstrap handle is a symbolic reference of the class containing the constant.
@@ -496,12 +622,46 @@ async fn link_method_handle(
     } else {
         owner.to_object(thread).await?
     };
-    thread.try_invoke(
+    let handle = thread.try_invoke(
         "java/lang/invoke/MethodHandleNatives",
         "linkMethodHandleConstant(Ljava/lang/Class;ILjava/lang/Class;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/invoke/MethodHandle;",
         &[caller_obj, Value::Int(i32::from(reference_kind.kind())),
           owner_obj, member_name_val, member_type],
-    ).await
+    ).await?;
+    if let Some((owner_k, name_k, desc_k)) = cacheable_bsm_key {
+        thread
+            .vm()?
+            .call_site_cache()
+            .insert_bootstrap_method_handle(owner_k, name_k, desc_k, handle.clone());
+    }
+    Ok(handle)
+}
+
+fn method_is_caller_sensitive(
+    declaring_class: &Class,
+    method: &ristretto_classloader::Method,
+) -> bool {
+    let class_file = method
+        .class_file()
+        .cloned()
+        .unwrap_or_else(|| declaring_class.current_class_file());
+    let cp = &class_file.constant_pool;
+    for attr in &method.definition().attributes {
+        let (Attribute::RuntimeVisibleAnnotations { annotations, .. }
+        | Attribute::RuntimeInvisibleAnnotations { annotations, .. }) = attr
+        else {
+            continue;
+        };
+        for ann in annotations {
+            if let Ok(ann_type) = cp.try_get_utf8(ann.type_index)
+                && (ann_type == "Ljdk/internal/reflect/CallerSensitive;"
+                    || ann_type == "Lsun/reflect/CallerSensitive;")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// **Step 3.4** Prepare additional static arguments:
@@ -655,7 +815,7 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
         return Err(crate::Error::InvalidConstantIndex(index));
     };
     if let Some(cached) = entry.get() {
-        return match cached {
+        return match cached.as_ref() {
             Ok(value) => value
                 .to_value()
                 .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
@@ -684,7 +844,7 @@ async fn cached_constant<F: Future<Output = Result<Value>>>(
             ))
         }
     };
-    match entry.get_or_init(|| resolved) {
+    match entry.get_or_init(|| Box::new(resolved)).as_ref() {
         Ok(value) => value
             .to_value()
             .ok_or_else(|| crate::Error::InternalError("Collected cached constant".into())),
@@ -768,7 +928,7 @@ async fn resolve_dynamic_constant_uncached(
 ///
 /// - [JVMS §4.7.23](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-4.html#jvms-4.7.23)
 /// - [JVMS §5.4.3.6](https://docs.oracle.com/javase/specs/jvms/se25/html/jvms-5.html#jvms-5.4.3.6)
-async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<Value> {
+async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<ResolvedCallSite> {
     let thread = frame.thread()?;
     let class_file = frame.class_file_arc();
     resolve_call_site_for_class_file(
@@ -784,6 +944,9 @@ async fn resolve_call_site(frame: &Frame, method_index: u16) -> Result<Value> {
 
 /// Resolves and caches the `CallSite` for an `invokedynamic` site identified by
 /// `(current_class, current_method, bci)` using the exact `ClassFile` version of that frame.
+///
+/// `bci` is the raw JVM bytecode byte offset (matching `Frame::program_counter()` and `fast_jit`),
+/// **not** a decoded instruction index.
 pub(crate) async fn resolve_call_site_for_class_file(
     thread: &Arc<Thread>,
     current_class: &Arc<Class>,
@@ -791,29 +954,33 @@ pub(crate) async fn resolve_call_site_for_class_file(
     class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     bci: usize,
     method_index: u16,
-) -> Result<Value> {
+) -> Result<ResolvedCallSite> {
     let key = CallSiteKey::new(current_class.clone(), current_method.clone(), bci);
     thread
         .vm()?
         .call_site_cache()
-        .resolve_with_cache(thread, key, || {
-            resolve_call_site_uncached_for_class_file(
+        .resolve_site_with_cache(thread, key, || {
+            Box::pin(resolve_call_site_uncached_for_class_file(
                 thread,
                 current_class,
                 class_file,
                 method_index,
-            )
+            ))
         })
         .await
 }
 
 /// Internal function that performs the actual call site resolution without caching.
+#[expect(
+    clippy::too_many_lines,
+    reason = "performs full JVMS invokedynamic bootstrap resolution, linkage error wrapping, and ConstantCallSite constant extraction"
+)]
 async fn resolve_call_site_uncached_for_class_file(
     thread: &Arc<Thread>,
     current_class: &Arc<Class>,
     class_file: &Arc<ristretto_classfile::ClassFile<'static>>,
     method_index: u16,
-) -> Result<Value> {
+) -> Result<ResolvedCallSite> {
     let constant_pool = &class_file.constant_pool;
 
     // Get the bootstrap method attribute name and type
@@ -825,9 +992,9 @@ async fn resolve_call_site_uncached_for_class_file(
         constant_pool.try_get_name_and_type(name_and_type_index)?;
     let bootstrap_method_attr_name =
         constant_pool.try_get_utf8(*bootstrap_method_attr_name_index)?;
-    let bootstrap_method_attr_descriptor =
+    let bootstrap_method_attr_descriptor_java =
         constant_pool.try_get_utf8(*bootstrap_method_attr_descriptor_index)?;
-    let bootstrap_method_attr_descriptor = bootstrap_method_attr_descriptor.to_str_lossy();
+    let bootstrap_method_attr_descriptor = bootstrap_method_attr_descriptor_java.to_str_lossy();
 
     // Get the bootstrap method
     let bootstrap_method_attribute =
@@ -891,8 +1058,43 @@ async fn resolve_call_site_uncached_for_class_file(
     raw_arguments.push(method_type.clone());
     raw_arguments.extend(static_arguments);
 
-    match invoke_call_site_bootstrap(thread, handle, raw_arguments, method_type).await {
-        Ok(site) => Ok(site),
+    match Box::pin(invoke_call_site_bootstrap(
+        thread,
+        handle,
+        raw_arguments,
+        method_type,
+    ))
+    .await
+    {
+        Ok(site) => {
+            if let Ok((param_types, ret_type)) =
+                FieldType::parse_method_descriptor(bootstrap_method_attr_descriptor_java)
+            {
+                if let Some(value) =
+                    try_extract_constant_call_site_value(&site, &param_types, ret_type.as_ref())
+                {
+                    return Ok(ResolvedCallSite::ConstantValue {
+                        call_site: site,
+                        value,
+                    });
+                }
+                if let Some(plan) = Box::pin(try_extract_direct_constructor_plan(
+                    thread,
+                    current_class,
+                    &site,
+                    &param_types,
+                    ret_type.as_ref(),
+                ))
+                .await?
+                {
+                    return Ok(ResolvedCallSite::DirectConstructor {
+                        call_site: site,
+                        plan,
+                    });
+                }
+            }
+            Ok(ResolvedCallSite::JavaCallSite(site))
+        }
         Err(error) => {
             let cause = super::convert_error_to_throwable(thread, error).await?;
             let class = cause.as_object_ref()?.class().clone();
@@ -927,6 +1129,530 @@ async fn resolve_call_site_uncached_for_class_file(
     }
 }
 
+/// Extracts the immutable constant return value of a frozen standard `ConstantCallSite` whose
+/// target is a pure 0-argument `BoundMethodHandle` constant (`constant_*` / `identity_*`).
+pub(crate) fn try_extract_constant_value(
+    target_mh: &Value,
+    param_types: &[FieldType],
+    ret_type: Option<&FieldType>,
+) -> Option<Value> {
+    if !param_types.is_empty() {
+        return None;
+    }
+    let rt = ret_type?;
+    let mh_obj = target_mh.as_object_ref().ok()?;
+    let mh_class = mh_obj.class().name();
+    let form = mh_obj.value("form").ok().filter(|v| !v.is_null())?;
+    let form_ref = form.as_object_ref().ok()?;
+    if form_ref.value("arity").ok().and_then(|v| v.as_i32().ok()) != Some(1) {
+        return None;
+    }
+    let vmentry = form_ref.value("vmentry").ok().filter(|v| !v.is_null())?;
+    let vmentry_name = vmentry
+        .as_object_ref()
+        .ok()?
+        .value("name")
+        .ok()?
+        .as_string()
+        .ok()?;
+
+    let (expected_species, field_name) = match (vmentry_name.as_str(), rt) {
+        ("constant_L" | "identity_L", FieldType::Object(_) | FieldType::Array(_)) => {
+            ("java/lang/invoke/BoundMethodHandle$Species_L", "argL0")
+        }
+        (
+            "constant_I" | "identity_I",
+            FieldType::Base(
+                BaseType::Boolean
+                | BaseType::Byte
+                | BaseType::Char
+                | BaseType::Short
+                | BaseType::Int,
+            ),
+        ) => ("java/lang/invoke/BoundMethodHandle$Species_I", "argI0"),
+        ("constant_J" | "identity_J", FieldType::Base(BaseType::Long)) => {
+            ("java/lang/invoke/BoundMethodHandle$Species_J", "argJ0")
+        }
+        ("constant_F" | "identity_F", FieldType::Base(BaseType::Float)) => {
+            ("java/lang/invoke/BoundMethodHandle$Species_F", "argF0")
+        }
+        ("constant_D" | "identity_D", FieldType::Base(BaseType::Double)) => {
+            ("java/lang/invoke/BoundMethodHandle$Species_D", "argD0")
+        }
+        _ => return None,
+    };
+    if mh_class != expected_species {
+        return None;
+    }
+    let val = mh_obj.value(field_name).ok()?;
+    match (rt, &val) {
+        (FieldType::Base(BaseType::Boolean), Value::Int(v)) => Some(Value::Int(v & 1)),
+        (FieldType::Base(BaseType::Byte), Value::Int(v)) => Some(Value::Int((v << 24) >> 24)),
+        (FieldType::Base(BaseType::Char), Value::Int(v)) => Some(Value::Int(v & 0xFFFF)),
+        (FieldType::Base(BaseType::Short), Value::Int(v)) => Some(Value::Int((v << 16) >> 16)),
+        (FieldType::Base(BaseType::Int), Value::Int(_))
+        | (FieldType::Base(BaseType::Long), Value::Long(_))
+        | (FieldType::Base(BaseType::Float), Value::Float(_))
+        | (FieldType::Base(BaseType::Double), Value::Double(_))
+        | (FieldType::Object(_) | FieldType::Array(_), Value::Object(_)) => Some(val),
+        _ => None,
+    }
+}
+
+fn try_extract_constant_call_site_value(
+    site: &Value,
+    param_types: &[FieldType],
+    ret_type: Option<&FieldType>,
+) -> Option<Value> {
+    if !param_types.is_empty() {
+        return None;
+    }
+    let obj = site.as_object_ref().ok()?;
+    if obj.class().name() != "java/lang/invoke/ConstantCallSite" {
+        return None;
+    }
+    let is_frozen = obj
+        .value("isFrozen")
+        .ok()
+        .and_then(|v| v.as_bool().ok())
+        .unwrap_or(false);
+    if !is_frozen {
+        return None;
+    }
+    let target = obj.value("target").ok().filter(|v| !v.is_null())?;
+    try_extract_constant_value(&target, param_types, ret_type)
+}
+
+fn is_mh_holder_class(name: &str) -> bool {
+    matches!(
+        name,
+        "java/lang/invoke/DirectMethodHandle$Holder"
+            | "java/lang/invoke/DelegatingMethodHandle$Holder"
+            | "java/lang/invoke/Invokers$Holder"
+            | "java/lang/invoke/LambdaForm$Holder"
+            | "java/lang/invoke/MethodHandle"
+    ) || name.starts_with("java/lang/invoke/LambdaForm$")
+}
+
+fn extract_method_type_ptypes(mt: &Value) -> Option<Vec<Value>> {
+    let mt_obj = mt.as_object_ref().ok()?;
+    if mt_obj.class().name() != "java/lang/invoke/MethodType" {
+        return None;
+    }
+    let ptypes = mt_obj.value("ptypes").ok()?;
+    if ptypes.is_null() {
+        return None;
+    }
+    let pref = ptypes.as_reference().ok()?;
+    let (_, elems) = pref.as_class_vec_ref().ok()?;
+    Some(elems)
+}
+
+fn extract_member_ptype_mirrors(member: &Value) -> Option<Vec<Value>> {
+    let m_obj = member.as_object_ref().ok()?;
+    let mtype = m_obj.value("type").ok()?;
+    if mtype.is_null() {
+        return None;
+    }
+    extract_method_type_ptypes(&mtype)
+}
+
+fn is_aload_0(ins: &Instruction) -> bool {
+    matches!(ins, Instruction::Aload_0 | Instruction::Aload(0))
+}
+
+fn param_load_slot(ins: &Instruction) -> Option<(u16, u8)> {
+    // Returns (local_slot, category): 0=Ref, 1=Int, 2=Long, 3=Float, 4=Double
+    match *ins {
+        Instruction::Aload_1 => Some((1, 0)),
+        Instruction::Aload_2 => Some((2, 0)),
+        Instruction::Aload_3 => Some((3, 0)),
+        Instruction::Aload(s) => Some((u16::from(s), 0)),
+        Instruction::Aload_w(s) => Some((s, 0)),
+        Instruction::Iload_1 => Some((1, 1)),
+        Instruction::Iload_2 => Some((2, 1)),
+        Instruction::Iload_3 => Some((3, 1)),
+        Instruction::Iload(s) => Some((u16::from(s), 1)),
+        Instruction::Iload_w(s) => Some((s, 1)),
+        Instruction::Lload_1 => Some((1, 2)),
+        Instruction::Lload_2 => Some((2, 2)),
+        Instruction::Lload_3 => Some((3, 2)),
+        Instruction::Lload(s) => Some((u16::from(s), 2)),
+        Instruction::Lload_w(s) => Some((s, 2)),
+        Instruction::Fload_1 => Some((1, 3)),
+        Instruction::Fload_2 => Some((2, 3)),
+        Instruction::Fload_3 => Some((3, 3)),
+        Instruction::Fload(s) => Some((u16::from(s), 3)),
+        Instruction::Fload_w(s) => Some((s, 3)),
+        Instruction::Dload_1 => Some((1, 4)),
+        Instruction::Dload_2 => Some((2, 4)),
+        Instruction::Dload_3 => Some((3, 4)),
+        Instruction::Dload(s) => Some((u16::from(s), 4)),
+        Instruction::Dload_w(s) => Some((s, 4)),
+        _ => None,
+    }
+}
+
+const fn field_kind_load_cat(kind: FlatFieldKind) -> u8 {
+    match kind {
+        FlatFieldKind::Reference => 0,
+        FlatFieldKind::Boolean
+        | FlatFieldKind::Byte
+        | FlatFieldKind::Char
+        | FlatFieldKind::Short
+        | FlatFieldKind::Int => 1,
+        FlatFieldKind::Long => 2,
+        FlatFieldKind::Float => 3,
+        FlatFieldKind::Double => 4,
+    }
+}
+
+const fn field_type_load_cat(ft: &FieldType) -> u8 {
+    match ft {
+        FieldType::Object(_) | FieldType::Array(_) => 0,
+        FieldType::Base(BaseType::Long) => 2,
+        FieldType::Base(BaseType::Float) => 3,
+        FieldType::Base(BaseType::Double) => 4,
+        FieldType::Base(_) => 1,
+    }
+}
+
+/// Checks if `ctor_method` on `target_class` is a pure `Object`-subclass field initializer
+/// consisting strictly of one `aload_0; invokespecial java/lang/Object.<init>()V` and zero-or-more
+/// `aload_0; <load param>; putfield <own instance field>` triples, ending in `return`, with no
+/// exception handlers, branches, or other calls.
+fn analyze_trivial_constructor(
+    target_class: &Arc<Class>,
+    ctor_method: &ristretto_classloader::Method,
+    ctor_params: &[FieldType],
+) -> Option<Arc<[TrivialCtorFieldStore]>> {
+    if !ctor_method.exception_table().is_empty()
+        || ctor_method
+            .access_flags()
+            .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+        || ctor_method.is_native()
+        || target_class.declares_finalizer()
+    {
+        return None;
+    }
+    let parent = target_class.parent().ok()??;
+    if parent.name() != "java/lang/Object" {
+        return None;
+    }
+    let code = ctor_method.code();
+    if code.len() < 3 || !matches!(code.last(), Some(Instruction::Return)) {
+        return None;
+    }
+
+    // Map local slot -> (param_index, load_category) starting at slot 1 (slot 0 is `this`).
+    let mut slot_map: Vec<(u16, u16, u8)> = Vec::with_capacity(ctor_params.len());
+    let mut slot = 1u16;
+    for (idx, ft) in ctor_params.iter().enumerate() {
+        let p_idx = u16::try_from(idx).ok()?;
+        let cat = field_type_load_cat(ft);
+        slot_map.push((slot, p_idx, cat));
+        let width = if matches!(ft, FieldType::Base(BaseType::Long | BaseType::Double)) {
+            2
+        } else {
+            1
+        };
+        slot = slot.checked_add(width)?;
+    }
+
+    let cf = ctor_method
+        .class_file()
+        .cloned()
+        .unwrap_or_else(|| target_class.current_class_file());
+    let cp = &cf.constant_pool;
+    let body = code.get(..code.len() - 1)?;
+    let mut pos = 0usize;
+    let mut saw_super_init = false;
+    let mut stores: Vec<TrivialCtorFieldStore> = Vec::with_capacity(ctor_params.len());
+
+    while pos < body.len() {
+        if !is_aload_0(body.get(pos)?) {
+            return None;
+        }
+        if let Some(Instruction::Invokespecial(mref_cp)) = body.get(pos + 1) {
+            if saw_super_init {
+                return None;
+            }
+            let (cls_idx, nat_idx) = cp.try_get_method_ref(*mref_cp).ok()?;
+            let cls_name = cp.try_get_class(*cls_idx).ok()?;
+            let (m_name_idx, m_desc_idx) = cp.try_get_name_and_type(*nat_idx).ok()?;
+            let m_name = cp.try_get_utf8(*m_name_idx).ok()?;
+            let m_desc = cp.try_get_utf8(*m_desc_idx).ok()?;
+            if cls_name.as_str() != Some("java/lang/Object")
+                || m_name.as_str() != Some("<init>")
+                || m_desc.as_str() != Some("()V")
+            {
+                return None;
+            }
+            saw_super_init = true;
+            pos += 2;
+            continue;
+        }
+        let (load_slot, load_cat) = param_load_slot(body.get(pos + 1)?)?;
+        let &(_, param_index, param_cat) = slot_map.iter().find(|&&(s, _, _)| s == load_slot)?;
+        if param_cat != load_cat {
+            return None;
+        }
+        let Instruction::Putfield(fref_cp) = *body.get(pos + 2)? else {
+            return None;
+        };
+        let (f_cls_idx, f_nat_idx) = cp.try_get_field_ref(fref_cp).ok()?;
+        let f_cls_name = cp.try_get_class(*f_cls_idx).ok()?;
+        if f_cls_name.as_str() != Some(target_class.name()) {
+            return None;
+        }
+        let (f_name_idx, f_desc_idx) = cp.try_get_name_and_type(*f_nat_idx).ok()?;
+        let f_name = cp.try_get_utf8(*f_name_idx).ok()?;
+        let f_desc = cp.try_get_utf8(*f_desc_idx).ok()?;
+        let field = target_class.declared_field(f_name.as_str()?).ok()?;
+        if field.access_flags().contains(FieldAccessFlags::STATIC)
+            || field.field_type().descriptor() != f_desc.as_str()?
+        {
+            return None;
+        }
+        let f_slot = target_class.field_storage_slot(&field).ok()?;
+        let (byte_offset, kind) = target_class.field_byte_offset(f_slot).ok()?;
+        if field_kind_load_cat(kind) != load_cat {
+            return None;
+        }
+        let is_volatile = field.access_flags().contains(FieldAccessFlags::VOLATILE);
+        stores.push(TrivialCtorFieldStore {
+            param_index,
+            byte_offset,
+            kind,
+            is_volatile,
+        });
+        pos += 3;
+    }
+
+    saw_super_init.then(|| Arc::from(stores))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates frozen ConstantCallSite DirectMethodHandle$Constructor target, signature, layout, and trivial stores"
+)]
+async fn try_extract_direct_constructor_plan(
+    thread: &Arc<Thread>,
+    caller_class: &Arc<Class>,
+    site: &Value,
+    param_types: &[FieldType],
+    ret_type: Option<&FieldType>,
+) -> Result<Option<Arc<DirectConstructorPlan>>> {
+    if param_types.is_empty() || !matches!(ret_type, Some(FieldType::Object(_))) {
+        return Ok(None);
+    }
+    let Ok(param_count) = u16::try_from(param_types.len()) else {
+        return Ok(None);
+    };
+    let (instance_class_val, init_member, mh_ptype_mirrors) = {
+        let Ok(site_obj) = site.as_object_ref() else {
+            return Ok(None);
+        };
+        if site_obj.class().name() != "java/lang/invoke/ConstantCallSite" {
+            return Ok(None);
+        }
+        if !site_obj
+            .value("isFrozen")
+            .ok()
+            .and_then(|v| v.as_bool().ok())
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        let Ok(target_mh) = site_obj.value("target") else {
+            return Ok(None);
+        };
+        if target_mh.is_null() {
+            return Ok(None);
+        }
+        let Ok(mh_obj) = target_mh.as_object_ref() else {
+            return Ok(None);
+        };
+        if mh_obj.class().name() != "java/lang/invoke/DirectMethodHandle$Constructor" {
+            return Ok(None);
+        }
+        let Ok(ic) = mh_obj.value("instanceClass") else {
+            return Ok(None);
+        };
+        let Ok(im) = mh_obj.value("initMethod") else {
+            return Ok(None);
+        };
+        if ic.is_null() || im.is_null() {
+            return Ok(None);
+        }
+        let mh_ptypes = mh_obj
+            .value("type")
+            .ok()
+            .and_then(|mt| extract_method_type_ptypes(&mt));
+        (ic, im, mh_ptypes)
+    };
+
+    let Ok(target_class) =
+        ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, &instance_class_val)
+            .await
+    else {
+        return Ok(None);
+    };
+    if target_class.is_unloadable()
+        || target_class.declares_finalizer()
+        || is_mh_holder_class(target_class.name())
+        || super::check_new_target(&target_class).is_err()
+    {
+        return Ok(None);
+    }
+    let layout = target_class.instance_layout()?;
+    let alloc_size = layout.instance_size;
+    if layout.reference_kind.is_some()
+        || (alloc_size as usize) > ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE
+    {
+        return Ok(None);
+    }
+
+    let (init_clazz_val, init_name, member_descriptor) = {
+        let Ok(im_obj) = init_member.as_object_ref() else {
+            return Ok(None);
+        };
+        let Ok(clazz) = im_obj.value("clazz") else {
+            return Ok(None);
+        };
+        let Ok(name) = im_obj.value("name").and_then(|v| v.as_string()) else {
+            return Ok(None);
+        };
+        let Some(desc) = bsm_member_descriptor_sync(&im_obj) else {
+            return Ok(None);
+        };
+        (clazz, name, desc)
+    };
+    if init_name != "<init>" {
+        return Ok(None);
+    }
+    let Ok(init_class) =
+        ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, &init_clazz_val)
+            .await
+    else {
+        return Ok(None);
+    };
+    if !Arc::ptr_eq(&init_class, &target_class) {
+        return Ok(None);
+    }
+
+    let member_desc_java = JavaStr::cow_from_str(&member_descriptor);
+    let Ok((m_params, m_ret)) = FieldType::parse_method_descriptor(&member_desc_java) else {
+        return Ok(None);
+    };
+    if m_ret.is_some() || m_params.len() != param_types.len() {
+        return Ok(None);
+    }
+    let init_ptype_mirrors = extract_member_ptype_mirrors(&init_member);
+    for (idx, (mp, ip)) in m_params.iter().zip(param_types.iter()).enumerate() {
+        let mp_mirror = init_ptype_mirrors.as_ref().and_then(|m| m.get(idx));
+        let ip_mirror = mh_ptype_mirrors.as_ref().and_then(|m| m.get(idx));
+        if mp == ip {
+            if matches!(mp, FieldType::Base(_)) {
+                continue;
+            }
+            if matches!(mp, FieldType::Object(n) if n.as_str() == Some("java/lang/Object")) {
+                continue;
+            }
+            if let (Some(Value::Object(Some(a))), Some(Value::Object(Some(b)))) =
+                (mp_mirror, ip_mirror)
+                && a.header_ptr() == b.header_ptr()
+            {
+                continue;
+            }
+        }
+        let (
+            FieldType::Object(_) | FieldType::Array(_),
+            FieldType::Object(_) | FieldType::Array(_),
+        ) = (mp, ip)
+        else {
+            return Ok(None);
+        };
+        let mp_name = match mp {
+            FieldType::Object(n) => n.to_str_lossy().into_owned(),
+            FieldType::Array(_) => mp.descriptor(),
+            FieldType::Base(_) => return Ok(None),
+        };
+        if mp_name != "java/lang/Object" {
+            let ip_name = match ip {
+                FieldType::Object(n) => n.to_str_lossy().into_owned(),
+                FieldType::Array(_) => ip.descriptor(),
+                FieldType::Base(_) => return Ok(None),
+            };
+            let mp_cls = if let Some(m) = mp_mirror
+                && !m.is_null()
+            {
+                ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, m)
+                    .await
+                    .ok()
+            } else {
+                let j = JavaStr::cow_from_str(&mp_name);
+                thread.load_referenced_class(&target_class, &j).await.ok()
+            };
+            let ip_cls = if let Some(m) = ip_mirror
+                && !m.is_null()
+            {
+                ristretto_intrinsics::java::lang::class::get_class_no_init(&**thread, m)
+                    .await
+                    .ok()
+            } else {
+                let j = JavaStr::cow_from_str(&ip_name);
+                thread.load_referenced_class(caller_class, &j).await.ok()
+            };
+            let (Some(mp_cls), Some(ip_cls)) = (mp_cls, ip_cls) else {
+                return Ok(None);
+            };
+            if !Arc::ptr_eq(&mp_cls, &ip_cls)
+                && !mp_cls.is_assignable_from(&**thread, &ip_cls).await?
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    let Ok(resolved) = target_class.resolve_method("<init>", &member_descriptor) else {
+        return Ok(None);
+    };
+    if resolved.method.is_static()
+        || resolved.method.is_native()
+        || resolved
+            .method
+            .access_flags()
+            .contains(ristretto_classfile::MethodAccessFlags::SYNCHRONIZED)
+        || !Arc::ptr_eq(&resolved.declaring_class, &target_class)
+    {
+        return Ok(None);
+    }
+    let vm = thread.vm()?;
+    if vm.method_registry().has_any_entry(
+        target_class.name(),
+        resolved.method.name(),
+        resolved.method.descriptor(),
+    ) {
+        return Ok(None);
+    }
+    let type_id = target_class.gc_type_id(vm.garbage_collector())?;
+    if type_id == 0 {
+        return Ok(None);
+    }
+    let trivial_stores = analyze_trivial_constructor(&target_class, &resolved.method, &m_params);
+    let freeze_final_fields = target_class.has_final_instance_fields();
+    Ok(Some(Arc::new(DirectConstructorPlan {
+        target_class,
+        ctor_method: resolved.method,
+        type_id,
+        alloc_size,
+        param_count,
+        freeze_final_fields,
+        trivial_stores,
+    })))
+}
+
 fn read_standard_call_site_target(site: &Value) -> Option<Value> {
     let obj = site.as_object_ref().ok()?;
     match obj.class().name() {
@@ -950,6 +1676,21 @@ fn read_standard_call_site_target(site: &Value) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// Reads `CallSite.target` directly for standard JDK `CallSite` implementations, falling back to
+/// `CallSite.getTarget()` for custom `CallSite` subclasses or unfrozen `ConstantCallSite`.
+async fn get_call_site_target(thread: &Arc<Thread>, call_site: &Value) -> Result<Value> {
+    if let Some(target) = read_standard_call_site_target(call_site) {
+        return Ok(target);
+    }
+    thread
+        .try_invoke(
+            "java/lang/invoke/CallSite",
+            "getTarget()Ljava/lang/invoke/MethodHandle;",
+            std::slice::from_ref(call_site),
+        )
+        .await
 }
 
 fn bsm_member_descriptor_sync(
@@ -1088,7 +1829,10 @@ async fn try_invoke_direct_static_bsm(
         return Ok(None);
     };
     if !resolved.method.is_static()
-        || !matches!(resolved.method.return_type(), Some(FieldType::Object(_)))
+        || !matches!(
+            resolved.method.return_type(),
+            Some(FieldType::Object(_) | FieldType::Array(_))
+        )
     {
         return Ok(None);
     }
@@ -1244,8 +1988,12 @@ async fn invoke_call_site_bootstrap(
     raw_arguments: Vec<Value>,
     expected_type: Value,
 ) -> Result<Value> {
-    let site = if let Some(direct) =
-        try_invoke_direct_static_bsm(thread, &handle, &raw_arguments).await?
+    let site = if let Some(direct) = Box::pin(try_invoke_direct_static_bsm(
+        thread,
+        &handle,
+        &raw_arguments,
+    ))
+    .await?
     {
         direct
     } else {
@@ -1289,48 +2037,33 @@ async fn invoke_call_site_bootstrap(
             .await?;
         return Err(crate::Error::Throwable(cause));
     }
-    let target = if let Some(direct_target) = read_standard_call_site_target(&site) {
-        direct_target
-    } else {
-        thread
-            .try_invoke(
-                "java/lang/invoke/CallSite",
-                "getTarget()Ljava/lang/invoke/MethodHandle;",
-                std::slice::from_ref(&site),
-            )
-            .await?
-    };
-    let actual_type = target
+    let target = get_call_site_target(thread, &site).await?;
+    let direct_type = target
         .as_object_ref()
         .ok()
-        .and_then(|o| o.value("type").ok())
-        .filter(|v| !v.is_null());
-    let actual_type = if let Some(t) = actual_type {
-        t
+        .and_then(|obj| obj.value("type").ok())
+        .filter(|ty| !ty.is_null());
+    let actual_type = if let Some(ty) = direct_type {
+        ty
     } else {
         thread
             .try_invoke(
                 "java/lang/invoke/MethodHandle",
                 "type()Ljava/lang/invoke/MethodType;",
-                &[target],
+                std::slice::from_ref(&target),
             )
             .await?
     };
-    let same_ptr = matches!(
-        (&actual_type, &expected_type),
-        (Value::Object(Some(a)), Value::Object(Some(b))) if a.header_ptr() == b.header_ptr()
-    );
-    let matches = if same_ptr {
-        true
-    } else {
-        thread
+    let matches = match (&actual_type, &expected_type) {
+        (Value::Object(Some(a)), Value::Object(Some(b))) if a.ptr_eq(b) => true,
+        _ => thread
             .try_invoke(
                 "java/lang/invoke/MethodType",
                 "equals(Ljava/lang/Object;)Z",
                 &[actual_type, expected_type],
             )
             .await?
-            .as_bool()?
+            .as_bool()?,
     };
     if !matches {
         return Err(crate::JavaError::WrongMethodTypeException(
@@ -1382,18 +2115,68 @@ pub(crate) async fn invokedynamic(
     );
 
     // Step 1: Resolve the call site (this may be cached on subsequent calls)
-    let call_site = resolve_call_site(frame, method_index).await?;
-    let target_method_handle = if let Some(direct) = read_standard_call_site_target(&call_site) {
-        direct
-    } else {
-        thread
-            .try_invoke(
-                "java/lang/invoke/CallSite",
-                "getTarget()Ljava/lang/invoke/MethodHandle;",
-                &[call_site],
-            )
-            .await?
+    let call_site = match resolve_call_site(frame, method_index).await? {
+        ResolvedCallSite::ConstantValue { value, .. } => {
+            stack.push(value)?;
+            return Ok(ExecutionResult::Continue);
+        }
+        ResolvedCallSite::DirectConstructor { plan, .. } => {
+            let parameters = stack.drain_last(usize::from(plan.param_count));
+            if !plan.target_class.is_initialized()? {
+                thread.initialize_class(&plan.target_class).await?;
+            }
+            let vm = thread.vm()?;
+            let gc = vm.garbage_collector();
+            let new_obj = GcObject::try_new_instance_async(gc, &plan.target_class).await?;
+            let can_use_trivial = !cfg!(feature = "execution-profile")
+                && !crate::jvmti::any_field_watches_active()
+                && plan.target_class.redefinition_version() == 0;
+            if can_use_trivial && let Some(stores) = &plan.trivial_stores {
+                let href = new_obj.heap_ref();
+                let mut all_ok = true;
+                for store in stores.iter() {
+                    if let Some(arg_val) = parameters.get(usize::from(store.param_index)) {
+                        let fv = FrameValue::from_value(arg_val);
+                        if flat_fast::write_field(
+                            gc,
+                            href,
+                            store.byte_offset,
+                            store.kind,
+                            fv,
+                            store.is_volatile,
+                            false,
+                        )
+                        .is_err()
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    if plan.freeze_final_fields {
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+                    }
+                    stack.push(Value::Object(Some(new_obj)))?;
+                    return Ok(ExecutionResult::Continue);
+                }
+            }
+            let new_val = Value::Object(Some(new_obj));
+            let mut ctor_args = Vec::with_capacity(parameters.len() + 1);
+            ctor_args.push(new_val.clone());
+            ctor_args.extend(parameters);
+            let _ = thread
+                .execute(&plan.target_class, &plan.ctor_method, &ctor_args)
+                .await?;
+            stack.push(new_val)?;
+            return Ok(ExecutionResult::Continue);
+        }
+        ResolvedCallSite::JavaCallSite(call_site) => call_site,
     };
+    let target_method_handle = get_call_site_target(&thread, &call_site).await?;
 
     // Step 3: Get the method type to determine argument count and types
     let constant_pool = frame.constant_pool();
@@ -1530,14 +2313,22 @@ mod tests {
                 "java/lang/NoSuchMethodError"
             );
             assert!(matches!(
-                entries.get(index).and_then(|entry| entry.get()),
+                entries
+                    .get(index)
+                    .and_then(|entry| entry.get())
+                    .map(Box::as_ref),
                 Some(Err(_))
             ));
         }
         Ok(())
     }
 
-    async fn call_site_target(thread: &Arc<Thread>, call_site: &Value) -> Result<Value> {
+    async fn call_site_target(thread: &Arc<Thread>, call_site: &ResolvedCallSite) -> Result<Value> {
+        let ResolvedCallSite::JavaCallSite(call_site) = call_site else {
+            return Err(crate::Error::InternalError(
+                "expected JavaCallSite in test helper".to_owned(),
+            ));
+        };
         thread
             .try_invoke(
                 "java/lang/invoke/CallSite",
@@ -2720,7 +3511,7 @@ mod tests {
         let fast_site = try_invoke_direct_static_bsm(&thread, &mh_varargs, &fast_args)
             .await?
             .expect("3 separate varargs should take direct-static fast path");
-        let fast_target = call_site_target(&thread, &fast_site).await?;
+        let fast_target = get_call_site_target(&thread, &fast_site).await?;
         assert_eq!(
             invoke_method_handle_for_indy(&thread, &fast_target, Vec::new())
                 .await?
@@ -2757,7 +3548,7 @@ mod tests {
         );
         let site = invoke_call_site_bootstrap(&thread, mh_varargs, single_array_args, mt_i.clone())
             .await?;
-        let target = call_site_target(&thread, &site).await?;
+        let target = get_call_site_target(&thread, &site).await?;
         let observed_len = invoke_method_handle_for_indy(&thread, &target, Vec::new())
             .await?
             .as_i32()?;

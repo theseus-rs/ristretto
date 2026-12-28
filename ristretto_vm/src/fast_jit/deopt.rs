@@ -138,7 +138,6 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
                 return 0;
             };
             let root_bci = root_frame.bci as i32;
-            let root_method_ptr = Arc::as_ptr(&root_frame.method) as usize;
             let root_ret_type = root_frame.method.return_type().cloned();
 
             // Notify compiler to evict the deoptimized compiled function so subsequent calls either
@@ -148,7 +147,7 @@ pub(super) extern "C" fn jit_fast_deopt_trap(
             if site.reason != DeoptReason::ColdThrow
                 && let Some(compiler) = vm_ctx.vm.compiler()
             {
-                compiler.on_deopt(root_method_ptr);
+                compiler.on_deopt(&root_frame.class, &root_frame.method);
             }
 
             // Detect whether this deoptimizing frame is the top-level `execute_fast` frame (in which

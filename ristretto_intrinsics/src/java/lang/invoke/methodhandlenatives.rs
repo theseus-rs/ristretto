@@ -27,7 +27,7 @@ bitflags! {
         const IS_FIELD = 0x0004_0000;
         /// nested type
         const IS_TYPE = 0x0008_0000;
-        /// @CallerSensitive annotation detected
+        /// `@CallerSensitive` annotation detected
         const CALLER_SENSITIVE = 0x001_00000;
         /// trusted final field
         const TRUSTED_FINAL = 0x002_00000;
@@ -37,7 +37,7 @@ bitflags! {
         const INTERFACES = 0x0020_0000;
         /// refKind
         const REFERENCE_KIND_SHIFT = 24;
-        /// 0x0F00_0000 >> REFERENCE_KIND_SHIFT
+        /// `0x0F00_0000 >> REFERENCE_KIND_SHIFT`
         const REFERENCE_KIND_MASK = 0x0F00_0000 >> MemberNameFlags::REFERENCE_KIND_SHIFT.bits();
     }
 }

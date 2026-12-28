@@ -99,6 +99,17 @@ impl LocalScheduler {
         }
     }
 
+    #[cfg(target_os = "wasi")]
+    pub(crate) fn spawn_local(&self, future: ristretto_types::BoxFuture<'static, ()>) {
+        let local = wasi::SETS.with(|sets| {
+            sets.borrow_mut()
+                .entry(self.id)
+                .or_insert_with(|| std::rc::Rc::new(tokio::task::LocalSet::new()))
+                .clone()
+        });
+        local.spawn_local(future);
+    }
+
     #[cfg_attr(
         not(target_os = "wasi"),
         expect(

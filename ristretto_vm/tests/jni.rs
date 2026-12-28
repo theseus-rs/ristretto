@@ -3835,6 +3835,18 @@ fn concurrent_destroy_java_vm_primordial_detach_and_option_validation() {
 
     // Race two threads calling `DestroyJavaVM(vm_ptr)` simultaneously:
     // exactly one MUST succeed (`JNI_OK`), the other MUST return `JNI_ERR`, with zero UAF.
+    // Read the static `JNIInvokeInterface` function pointers before releasing the barrier so the
+    // losing thread does not dereference `*vm_ptr` after the winning thread has freed `JavaVmBox`.
+    // SAFETY: `vm_ptr` is live until one of the racing threads destroys it after `barrier.wait()`.
+    let (destroy_fn, attach_fn, detach_fn, get_env_fn) = unsafe {
+        let inv = &*(*vm_ptr);
+        (
+            inv.destroy_java_vm,
+            inv.attach_current_thread,
+            inv.detach_current_thread,
+            inv.get_env,
+        )
+    };
     let barrier = Arc::new(std::sync::Barrier::new(2));
     let b1 = Arc::clone(&barrier);
     let b2 = Arc::clone(&barrier);
@@ -3842,13 +3854,13 @@ fn concurrent_destroy_java_vm_primordial_detach_and_option_validation() {
         let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
         b1.wait();
         // SAFETY: Racing `DestroyJavaVM` against `t2`.
-        unsafe { ((*(*vp)).destroy_java_vm)(vp) }
+        unsafe { destroy_fn(vp) }
     });
     let t2 = std::thread::spawn(move || {
         let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
         b2.wait();
         // SAFETY: Racing `DestroyJavaVM` against `t1`.
-        unsafe { ((*(*vp)).destroy_java_vm)(vp) }
+        unsafe { destroy_fn(vp) }
     });
     let r1 = t1.join().expect("destroy racer 1");
     let r2 = t2.join().expect("destroy racer 2");
@@ -3860,6 +3872,26 @@ fn concurrent_destroy_java_vm_primordial_detach_and_option_validation() {
         "concurrent DestroyJavaVM must yield exactly one JNI_OK and one JNI_ERR, got ({r1}, {r2})"
     );
     assert!(!snapshot_created_java_vms().contains(&vm_ptr));
+
+    // Subsequent Invocation API calls on the destroyed `vm_ptr` must fail cleanly without UAF
+    // and zero `*penv` on failure.
+    // SAFETY: Invocation API validates `vm_ptr` against `ACTIVE_JAVA_VMS` without dereferencing it.
+    unsafe {
+        let mut env_out: *mut c_void = std::ptr::dangling_mut();
+        assert_eq!(destroy_fn(vm_ptr), JNI_ERR);
+        assert_eq!(attach_fn(vm_ptr, &raw mut env_out, null_mut()), JNI_ERR);
+        assert!(
+            env_out.is_null(),
+            "AttachCurrentThread on destroyed VM must zero *penv"
+        );
+        env_out = std::ptr::dangling_mut();
+        assert_eq!(detach_fn(vm_ptr), JNI_ERR);
+        assert_eq!(
+            get_env_fn(vm_ptr, &raw mut env_out, JNI_VERSION_1_8),
+            JNI_ERR
+        );
+        assert!(env_out.is_null());
+    }
 }
 
 /// Native helper verifying `DestroyJavaVM` inside an active native frame (`native_call_depth > 0`)
@@ -4589,4 +4621,146 @@ public class FinalizableWeakProbe {
     }
 
     Ok(())
+}
+
+/// Regression test racing `DestroyJavaVM` concurrently against `AttachCurrentThread`,
+/// `AttachCurrentThreadAsDaemon`, and JVMTI `GetEnv` across multiple VMs to verify:
+/// - No UAF when an Invocation API thread drops the final `Arc<VM>` after `DestroyJavaVM`
+/// - Every `JNI_ERR` return zeroes `*penv = null_mut()`
+/// - Every `JNI_OK` return yields a non-null env pointer
+/// - No post-shutdown `AttachCurrentThread` or JVMTI `GetEnv` succeeds or leaks
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "multi-thread Invocation API teardown race regression test"
+)]
+fn concurrent_destroy_java_vm_races_attach_and_jvmti_get_env() {
+    let _vms_guard = CREATED_VMS_CHECK_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[expect(clippy::cast_possible_wrap)]
+    let jvmti_ver = ristretto_vm::jvmti::JVMTI_VERSION_1_2 as jint;
+
+    for _ in 0..4 {
+        let mut init_args = JavaVmInitArgs {
+            version: JNI_VERSION_1_8,
+            n_options: 0,
+            options: null_mut(),
+            ignore_unrecognized: JNI_FALSE,
+        };
+        let mut vm_ptr: *mut JavaVM = null_mut();
+        let mut env_raw: *mut c_void = null_mut();
+        // SAFETY: Standard Invocation API VM creation.
+        let rc = unsafe {
+            create_java_vm(
+                &raw mut vm_ptr,
+                &raw mut env_raw,
+                (&raw mut init_args).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc, JNI_OK);
+
+        // Detach the primordial thread and read the static `JNIInvokeInterface` function pointers
+        // BEFORE releasing racing threads so no racer dereferences `*vm_ptr` after teardown.
+        // SAFETY: `vm_ptr` is live until `destroy_fn` completes after the barrier.
+        let (destroy_fn, attach_fn, attach_daemon_fn, detach_fn, get_env_fn) = unsafe {
+            let inv = &*(*vm_ptr);
+            assert_eq!((inv.detach_current_thread)(vm_ptr), JNI_OK);
+            (
+                inv.destroy_java_vm,
+                inv.attach_current_thread,
+                inv.attach_current_thread_as_daemon,
+                inv.detach_current_thread,
+                inv.get_env,
+            )
+        };
+
+        let vm_addr = vm_ptr.expose_provenance();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+
+        let b_destroy = Arc::clone(&barrier);
+        let t_destroy = std::thread::spawn(move || {
+            let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+            b_destroy.wait();
+            // SAFETY: Racing `DestroyJavaVM` against concurrent attach/GetEnv callers.
+            unsafe { destroy_fn(vp) }
+        });
+
+        let b_attach = Arc::clone(&barrier);
+        let t_attach = std::thread::spawn(move || {
+            let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+            b_attach.wait();
+            let mut out: *mut c_void = std::ptr::dangling_mut();
+            // SAFETY: Invocation API handles concurrent teardown without UAF.
+            let rc = unsafe { attach_fn(vp, &raw mut out, null_mut()) };
+            if rc == JNI_OK {
+                assert!(!out.is_null());
+                // Detach so a non-daemon attach that won the race lets `DestroyJavaVM` finish.
+                // SAFETY: `detach_fn` validates `vp` via `ACTIVE_JAVA_VMS`.
+                let _ = unsafe { detach_fn(vp) };
+            } else {
+                assert_eq!(rc, JNI_ERR);
+                assert!(out.is_null(), "failed AttachCurrentThread must zero *penv");
+            }
+        });
+
+        let b_daemon = Arc::clone(&barrier);
+        let t_daemon = std::thread::spawn(move || {
+            let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+            b_daemon.wait();
+            let mut out: *mut c_void = std::ptr::dangling_mut();
+            // SAFETY: Invocation API handles concurrent teardown without UAF.
+            let rc = unsafe { attach_daemon_fn(vp, &raw mut out, null_mut()) };
+            if rc == JNI_OK {
+                assert!(!out.is_null());
+                // SAFETY: `detach_fn` validates `vp` via `ACTIVE_JAVA_VMS`.
+                let _ = unsafe { detach_fn(vp) };
+            } else {
+                assert_eq!(rc, JNI_ERR);
+                assert!(
+                    out.is_null(),
+                    "failed AttachCurrentThreadAsDaemon must zero *penv"
+                );
+            }
+        });
+
+        let mut jvmti_threads = Vec::new();
+        for _ in 0..2 {
+            let b_jvmti = Arc::clone(&barrier);
+            jvmti_threads.push(std::thread::spawn(move || {
+                let vp = std::ptr::with_exposed_provenance_mut::<JavaVM>(vm_addr);
+                b_jvmti.wait();
+                let mut out: *mut c_void = std::ptr::dangling_mut();
+                // SAFETY: Invocation API handles concurrent teardown without UAF.
+                let rc = unsafe { get_env_fn(vp, &raw mut out, jvmti_ver) };
+                if rc == JNI_OK {
+                    assert!(!out.is_null());
+                } else {
+                    assert_eq!(rc, JNI_ERR);
+                    assert!(out.is_null(), "failed JVMTI GetEnv must zero *penv");
+                }
+            }));
+        }
+
+        assert_eq!(t_destroy.join().expect("destroy thread"), JNI_OK);
+        t_attach.join().expect("attach thread");
+        t_daemon.join().expect("daemon attach thread");
+        for t in jvmti_threads {
+            t.join().expect("jvmti thread");
+        }
+
+        // Post-destroy calls must always fail with `JNI_ERR` and zero `*penv`.
+        // SAFETY: Invocation API validates `vm_ptr` via `ACTIVE_JAVA_VMS` without dereferencing it.
+        unsafe {
+            let mut out: *mut c_void = std::ptr::dangling_mut();
+            assert_eq!(attach_fn(vm_ptr, &raw mut out, null_mut()), JNI_ERR);
+            assert!(out.is_null());
+            out = std::ptr::dangling_mut();
+            assert_eq!(attach_daemon_fn(vm_ptr, &raw mut out, null_mut()), JNI_ERR);
+            assert!(out.is_null());
+            out = std::ptr::dangling_mut();
+            assert_eq!(get_env_fn(vm_ptr, &raw mut out, jvmti_ver), JNI_ERR);
+            assert!(out.is_null());
+        }
+    }
 }

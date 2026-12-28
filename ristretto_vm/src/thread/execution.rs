@@ -127,9 +127,16 @@ impl<'b> CallerFrame<'_, 'b> {
     ) -> Result<crate::Parameters> {
         match parameters {
             CallParameters::Owned(values) => Ok(crate::Parameters::new(values)),
-            CallParameters::Polymorphic(values, method_type) => {
+            CallParameters::Polymorphic(values, site) => {
                 let mut params = crate::Parameters::new(values);
-                params.call_site_type = Some(method_type);
+                match site {
+                    crate::frame::PolymorphicSite::MethodType(method_type) => {
+                        params.set_call_site_type(method_type);
+                    }
+                    crate::frame::PolymorphicSite::Signature(signature) => {
+                        params.set_call_site_signature(signature);
+                    }
+                }
                 Ok(params)
             }
             CallParameters::Stack(count) => Ok(crate::Parameters::new(Self::drain_values_vec(
@@ -434,7 +441,10 @@ impl Thread {
         parameters: &[impl RustValue],
         call_site_type: Option<&Value>,
     ) -> Result<Option<Value>> {
-        self.execute_inner(class, method, parameters, call_site_type, true)
+        let site = call_site_type
+            .cloned()
+            .map(crate::frame::PolymorphicSite::MethodType);
+        self.execute_inner(class, method, parameters, site, true)
             .await
     }
 
@@ -456,7 +466,7 @@ impl Thread {
         class: &Arc<Class>,
         method: &Arc<Method>,
         parameters: Vec<Value>,
-        call_site_type: Option<&Value>,
+        call_site: Option<crate::frame::PolymorphicSite>,
     ) -> Result<Option<Value>> {
         // Ordinary Java calls routed through Fast-JIT slow paths are bounded by Java stack
         // capacity (`max_java_stack_size`) and `InterpreterFuture` stack growth rather than
@@ -464,13 +474,9 @@ impl Thread {
         // Passing owned `Vec<Value>` directly avoids redundant `process_values` cloning + GC root
         // registration on every slow-path call.
         crate::native_stack::InterpreterFuture::new(async {
-            let mut execution = std::pin::pin!(self.execute_values_in_context(
-                class,
-                method,
-                parameters,
-                call_site_type,
-                false,
-            ));
+            let mut execution = std::pin::pin!(
+                self.execute_values_in_context(class, method, parameters, call_site, false,)
+            );
             std::future::poll_fn(|cx| {
                 if let Some(context) = &self.gc_context {
                     context.with(|| execution.as_mut().poll(cx))
@@ -488,7 +494,7 @@ impl Thread {
         class: &Arc<Class>,
         method: &Arc<Method>,
         parameters: &[impl RustValue],
-        call_site_type: Option<&Value>,
+        call_site: Option<crate::frame::PolymorphicSite>,
         charge_native_reentry: bool,
     ) -> Result<Option<Value>> {
         crate::native_stack::InterpreterFuture::new(async {
@@ -496,7 +502,7 @@ impl Thread {
                 class,
                 method,
                 parameters,
-                call_site_type,
+                call_site,
                 charge_native_reentry,
             ));
             std::future::poll_fn(|cx| {
@@ -542,18 +548,12 @@ impl Thread {
         class: &Arc<Class>,
         method: &Arc<Method>,
         parameters: &[impl RustValue],
-        call_site_type: Option<&Value>,
+        call_site: Option<crate::frame::PolymorphicSite>,
         charge_native_reentry: bool,
     ) -> Result<Option<Value>> {
         let parameters = process_values(self, parameters).await?;
-        self.execute_values_in_context(
-            class,
-            method,
-            parameters,
-            call_site_type,
-            charge_native_reentry,
-        )
-        .await
+        self.execute_values_in_context(class, method, parameters, call_site, charge_native_reentry)
+            .await
     }
 
     async fn execute_values_in_context(
@@ -561,7 +561,7 @@ impl Thread {
         class: &Arc<Class>,
         method: &Arc<Method>,
         parameters: Vec<Value>,
-        call_site_type: Option<&Value>,
+        call_site: Option<crate::frame::PolymorphicSite>,
         charge_native_reentry: bool,
     ) -> Result<Option<Value>> {
         let _native_reentry = if !charge_native_reentry || crate::native_stack::in_compiled_stack()
@@ -585,8 +585,8 @@ impl Thread {
             intrinsic: crate::frame::IntrinsicBinding::Unresolved,
             class: class.clone(),
             method: method.clone(),
-            parameters: match call_site_type {
-                Some(method_type) => CallParameters::Polymorphic(parameters, method_type.clone()),
+            parameters: match call_site {
+                Some(site) => CallParameters::Polymorphic(parameters, site),
                 None => parameters.into(),
             },
             has_return_type: false,
@@ -1268,24 +1268,47 @@ impl Thread {
         let is_interpreted = vm
             .compiler()
             .is_none_or(crate::jit::Compiler::is_interpreted);
+        let is_initializing = vm.is_initializing();
 
-        // Use the fast stack-bytecode dispatch loop for `-Xint` and mounted continuations;
-        // use the Stage-3 Register-Based Bytecode VM below for JIT Tier-0 warmup, bootstrap
-        // deferral, receiver profiling, and Stage-4 OSR promotion.
+        // Use the zero-lowering fast stack-bytecode dispatch loop for `-Xint`, mounted
+        // continuations, one-shot `VM::initialize()` JDK bootstrap, and cold post-bootstrap frames
+        // in native tiered (`batch_compilation`) JIT mode; hot loops (`>= 2048` ops/frame),
+        // already-lowered/in-flight methods, and `-Xbatch` frames hand off cleanly to the Stage-3
+        // Register-Based Bytecode VM for Tier-0 profiling and Stage-4 OSR/JIT promotion.
+        let jit_cold_gate = cfg!(all(
+            not(target_family = "wasm"),
+            target_endian = "little",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_os = "dragonfly",
+                target_os = "solaris"
+            ))
+        )) && !is_interpreted
+            && !in_continuation
+            && !is_initializing
+            && !vm
+                .compiler()
+                .is_some_and(crate::jit::Compiler::is_bootstrapping)
+            && vm.configuration().batch_compilation();
+
         if !debug
             && !debug_active
             && self.gc_context.is_some()
-            && (is_interpreted || in_continuation)
+            && (is_interpreted || in_continuation || is_initializing || jit_cold_gate)
         {
-            let allow_inline_calls = in_continuation || is_interpreted;
+            let allow_inline_calls =
+                in_continuation || is_interpreted || is_initializing || jit_cold_gate;
             let cfg = FastDispatchConfig {
                 allow_inline_calls,
                 allow_inline_intrinsics: !in_continuation,
                 finalization_enabled: vm.finalization_enabled(),
+                jit_cold_gate,
             };
-            let gc = vm.garbage_collector();
             let mut thread_arc: Option<Arc<Self>> = None;
             let mut pending_return: Option<(FrameValue, bool)> = None;
+            let mut batch_executed = 0usize;
 
             loop {
                 let exit = {
@@ -1303,6 +1326,14 @@ impl Thread {
                             return Ok(InterpreterExit::Boundary(BatchExit::Fault(err)));
                         }
                     }
+                    if jit_cold_gate && batch_executed >= 2048 {
+                        drop(stack);
+                        break;
+                    }
+                    #[cfg(target_family = "wasm")]
+                    if crate::fast_jit::wasm_rt::coop_turn_expired() {
+                        return Ok(InterpreterExit::Boundary(BatchExit::Yield));
+                    }
                     let can_run_fast = stack.top_entry().is_some_and(|top| {
                         top.frame.class_file_ptr() != 0
                             && top.state.as_ref().is_some_and(|s| {
@@ -1317,11 +1348,11 @@ impl Thread {
                     crate::frame::fast_dispatch::run_fast_sync_loop(
                         self,
                         vm,
-                        gc,
                         &mut stack,
                         &mut budget,
                         base_depth,
                         cfg,
+                        &mut batch_executed,
                     )?
                 };
                 match exit {
@@ -1329,6 +1360,9 @@ impl Thread {
                         return Ok(InterpreterExit::Boundary(BatchExit::Complete(
                             ExecutionResult::Continue,
                         )));
+                    }
+                    FastSyncLoopExit::PromoteToRegVm => {
+                        break;
                     }
                     FastSyncLoopExit::Completed(value) => {
                         return Ok(InterpreterExit::Completed(value));
@@ -1391,6 +1425,7 @@ impl Thread {
             }
         }
 
+        let mut reg_thread_arc: Option<Arc<Self>> = None;
         let mut stack = self.stack.write();
         let mut remaining = if debug_active {
             1
@@ -1425,6 +1460,88 @@ impl Thread {
                         BatchExit::Complete(ExecutionResult::Return(None))
                     }
                     crate::reg_vm::RegBatchOutcome::Exit(exit) => exit,
+                    crate::reg_vm::RegBatchOutcome::InlineSyncIntrinsic {
+                        func,
+                        params,
+                        has_return_type,
+                        class,
+                        method,
+                    } => {
+                        drop(stack);
+                        #[cfg(feature = "execution-profile")]
+                        vm.execution_recorder.intrinsic(&class, &method);
+                        #[cfg(not(feature = "execution-profile"))]
+                        let _ = (&class, &method);
+                        let thread = if let Some(arc) = &reg_thread_arc {
+                            Arc::clone(arc)
+                        } else {
+                            let arc = self.thread.upgrade().ok_or_else(|| {
+                                InternalError("Call stack is not available".to_owned())
+                            })?;
+                            reg_thread_arc = Some(Arc::clone(&arc));
+                            arc
+                        };
+                        match func(thread, params) {
+                            Ok(value) => {
+                                remaining = remaining.saturating_sub(1);
+                                budget.consume(1);
+                                #[cfg(target_family = "wasm")]
+                                let wasm_expired = crate::fast_jit::wasm_rt::coop_turn_expired();
+                                #[cfg(not(target_family = "wasm"))]
+                                let wasm_expired = false;
+                                let should_yield =
+                                    remaining == 0 || budget.remaining() == 0 || wasm_expired;
+                                let has_rooted_obj = matches!(value, Some(Value::Object(Some(_))));
+                                if has_rooted_obj || self.has_pending_safepoint_or_control() {
+                                    if let Err(err) = self.complete_top_call(value, has_return_type)
+                                    {
+                                        return Ok(InterpreterExit::Boundary(BatchExit::Fault(
+                                            err,
+                                        )));
+                                    }
+                                    if self.has_pending_safepoint_or_control() {
+                                        return Ok(InterpreterExit::Boundary(BatchExit::Complete(
+                                            ExecutionResult::Continue,
+                                        )));
+                                    }
+                                    if should_yield {
+                                        return Ok(InterpreterExit::Boundary(BatchExit::Yield));
+                                    }
+                                    stack = self.stack.write();
+                                } else {
+                                    let fv = value.as_ref().map_or(
+                                        FrameValue::Object(ristretto_gc::HeapRef::NULL),
+                                        FrameValue::from_value,
+                                    );
+                                    stack = self.stack.write();
+                                    let entry = stack.entries.last_mut().ok_or_else(|| {
+                                        InternalError(
+                                            "Interpreter stack unexpectedly empty".to_owned(),
+                                        )
+                                    })?;
+                                    let state = entry.state.as_mut().ok_or_else(|| {
+                                        InternalError(
+                                            "Interpreter frame state is already in use".to_owned(),
+                                        )
+                                    })?;
+                                    if let Err(err) =
+                                        entry.frame.complete_call_frame(state, fv, has_return_type)
+                                    {
+                                        return Ok(InterpreterExit::Boundary(BatchExit::Fault(
+                                            err,
+                                        )));
+                                    }
+                                    if should_yield {
+                                        return Ok(InterpreterExit::Boundary(BatchExit::Yield));
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                return Ok(InterpreterExit::Boundary(BatchExit::Fault(err)));
+                            }
+                        }
+                    }
                     #[cfg(any(
                         target_family = "wasm",
                         all(
@@ -2332,6 +2449,14 @@ impl Thread {
         M: AsRef<str> + Send + Sync,
     {
         let class_name = class_name.as_ref();
+        let _overflow_reserve = matches!(
+            class_name,
+            "java/lang/StackOverflowError"
+                | "java.lang.StackOverflowError"
+                | "java/lang/reflect/InvocationTargetException"
+                | "java.lang.reflect.InvocationTargetException"
+        )
+        .then(|| self.stack_overflow_reserve());
         let descriptor = &["(", descriptor.as_ref(), ")V"].concat();
         let class = self.class(class_name).await?;
         let Some(constructor) = class.method(CONSTRUCTOR_NAME, descriptor) else {
@@ -2445,14 +2570,17 @@ mod tests {
         );
         let poly_params = CallerFrame::into_parameters(
             &mut no_caller,
-            CallParameters::Polymorphic(vec![Value::Int(3)], Value::Object(None)),
+            CallParameters::Polymorphic(
+                vec![Value::Int(3)],
+                crate::frame::PolymorphicSite::MethodType(Value::Object(None)),
+            ),
         )?;
-        assert!(poly_params.call_site_type.is_some());
+        assert!(poly_params.has_call_site_type());
         let owned_params = CallerFrame::into_parameters(
             &mut no_caller,
             CallParameters::Owned(vec![Value::Int(4)]),
         )?;
-        assert!(owned_params.call_site_type.is_none());
+        assert!(!owned_params.has_call_site_type());
 
         // State variant: as_values, push_back_values, drain_values_vec, into_parameters, restore.
         let mut standalone = FrameState::default();

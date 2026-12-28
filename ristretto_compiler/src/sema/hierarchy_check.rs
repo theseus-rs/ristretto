@@ -1019,7 +1019,7 @@ fn build_method_tv_adaptation(
     m: &MethodSymbol,
     parent: &MethodSymbol,
 ) -> (AHashMap<Symbol, Type>, AHashMap<Symbol, Type>) {
-    let m_tp_names: SmallVec<[Symbol; 4]> = m.type_params.iter().map(|tp| tp.name).collect();
+    let m_tp_names: SmallVec<Symbol, 4> = m.type_params.iter().map(|tp| tp.name).collect();
     let m_owner = variable_owner(m);
     let vars: AHashMap<Symbol, Type> = m
         .type_params
@@ -1152,9 +1152,9 @@ impl ErasedParam {
     }
 }
 
-type ErasedParams = SmallVec<[ErasedParam; 4]>;
+type ErasedParams = SmallVec<ErasedParam, 4>;
 type ErasedSig = (Symbol, ErasedParams);
-type InheritedReturns<'a> = SmallVec<[(&'a MethodSymbol, &'a Type); 1]>;
+type InheritedReturns<'a> = SmallVec<(&'a MethodSymbol, &'a Type), 1>;
 
 #[inline]
 fn erased_params_sig(params: &[Type]) -> ErasedParams {
@@ -1249,7 +1249,7 @@ pub(super) fn check_overrides_and_abstracts(
             !cls.is_abstract()
         };
     let mut inherited: Vec<InheritedMethod> = Vec::new();
-    let mut inherited_by_name: AHashMap<Symbol, SmallVec<[usize; 4]>> = AHashMap::new();
+    let mut inherited_by_name: AHashMap<Symbol, SmallVec<usize, 4>> = AHashMap::new();
     let mut queue = std::collections::VecDeque::new();
     let mut iface_queue = std::collections::VecDeque::new();
     if let Some(Type::Class(sc)) = &cls.super_class {
@@ -1373,9 +1373,9 @@ pub(super) fn check_overrides_and_abstracts(
                 // Tag this method's own type parameters with `METHOD_TYPE_VAR_TAG` before class
                 // substitution so subclass class type variables of the same name are never clobbered
                 // during `is_subsignature` alpha-renaming.
-                let m_tp_names: SmallVec<[Symbol; 4]> =
+                let m_tp_names: SmallVec<Symbol, 4> =
                     m.type_params.iter().map(|tp| tp.name).collect();
-                let hidden: SmallVec<[(Symbol, Type); 4]> =
+                let hidden: SmallVec<(Symbol, Type), 4> =
                     if !m_tp_names.is_empty() && !subst.is_empty() {
                         m_tp_names
                             .iter()

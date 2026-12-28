@@ -339,6 +339,8 @@ def main() -> int:
             except RuntimeError:
                 wasi_cds_archive = None
 
+        rt_cmds: dict[str, tuple[list[str], dict[str, str]]] = {}
+        samples_by_rt: dict[str, list[float]] = {rt: [] for rt in runtimes}
         for rt in runtimes:
             cmd, env = build_cmd(
                 rt,
@@ -355,9 +357,18 @@ def main() -> int:
                 cds_archive,
                 wasi_cds_archive,
             )
+            rt_cmds[rt] = (cmd, env)
             # 1 untimed OS page-cache warmup run so disk cache state is uniform across runtimes
             _ = measure_one(cmd, expected, args.timeout, env=env)
-            samples = [measure_one(cmd, expected, args.timeout, env=env) for _ in range(args.repeats)]
+
+        # Interleave runtimes across repeats to eliminate CPU-frequency / thermal drift bias.
+        for _ in range(args.repeats):
+            for rt in runtimes:
+                cmd, env = rt_cmds[rt]
+                samples_by_rt[rt].append(measure_one(cmd, expected, args.timeout, env=env))
+
+        for rt in runtimes:
+            samples = samples_by_rt[rt]
             med = statistics.median(samples)
             groups[bench_name][rt] = {
                 "samples_ms": [round(s, 2) for s in samples],

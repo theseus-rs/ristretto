@@ -102,7 +102,11 @@ pub(crate) fn try_field(
     if crate::jvmti::any_field_watches_active() {
         return Ok(None);
     }
-    let Some(resolved) = frame.field_refs()?.get(index).and_then(OnceLock::get) else {
+    let field_refs = frame.field_refs()?;
+    if field_refs.is_invalidated() {
+        return Ok(None);
+    }
+    let Some(resolved) = field_refs.get(index).and_then(OnceLock::get) else {
         return Ok(None);
     };
     resolved.check_kind(matches!(

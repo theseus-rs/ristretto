@@ -24,70 +24,70 @@
 <line x1="190.0" y1="106" x2="190.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
 <text x="190.0" y="820" text-anchor="middle" class="axis">0 ms</text>
 <line x1="330.0" y1="106" x2="330.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
-<text x="330.0" y="820" text-anchor="middle" class="axis">113 ms</text>
+<text x="330.0" y="820" text-anchor="middle" class="axis">84 ms</text>
 <line x1="470.0" y1="106" x2="470.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
-<text x="470.0" y="820" text-anchor="middle" class="axis">226 ms</text>
+<text x="470.0" y="820" text-anchor="middle" class="axis">168 ms</text>
 <line x1="610.0" y1="106" x2="610.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
-<text x="610.0" y="820" text-anchor="middle" class="axis">340 ms</text>
+<text x="610.0" y="820" text-anchor="middle" class="axis">252 ms</text>
 <line x1="750.0" y1="106" x2="750.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
-<text x="750.0" y="820" text-anchor="middle" class="axis">453 ms</text>
+<text x="750.0" y="820" text-anchor="middle" class="axis">336 ms</text>
 <line x1="890.0" y1="106" x2="890.0" y2="802" stroke="#E2E8F0" stroke-width="1"/>
-<text x="890.0" y="820" text-anchor="middle" class="axis">566 ms</text>
+<text x="890.0" y="820" text-anchor="middle" class="axis">420 ms</text>
 <text x="176" y="215.0" text-anchor="end" class="bname">HelloWorld</text>
-<rect x="190" y="115" width="35.3" height="16" rx="3" fill="#2563EB"/>
-<text x="231.3" y="127" class="val">28.5 ms</text>
-<rect x="190" y="137" width="28.1" height="16" rx="3" fill="#0891B2"/>
-<text x="224.1" y="149" class="val">22.8 ms</text>
-<rect x="190" y="159" width="41.0" height="16" rx="3" fill="#64748B"/>
-<text x="237.0" y="171" class="val">33.2 ms</text>
-<rect x="190" y="181" width="97.3" height="16" rx="3" fill="#EA580C"/>
-<text x="293.3" y="193" class="val">78.7 ms</text>
-<rect x="190" y="203" width="79.5" height="16" rx="3" fill="#16A34A"/>
-<text x="275.5" y="215" class="val">64.3 ms</text>
-<rect x="190" y="225" width="92.1" height="16" rx="3" fill="#D97706"/>
-<text x="288.1" y="237" class="val">74.5 ms</text>
-<rect x="190" y="247" width="75.6" height="16" rx="3" fill="#059669"/>
-<text x="271.6" y="259" class="val">61.1 ms</text>
-<rect x="190" y="269" width="153.3" height="16" rx="3" fill="#7C3AED"/>
-<text x="349.3" y="281" class="val">124.0 ms</text>
-<rect x="190" y="291" width="68.9" height="16" rx="3" fill="#9333EA"/>
-<text x="264.9" y="303" class="val">55.7 ms</text>
+<rect x="190" y="115" width="28.0" height="16" rx="3" fill="#2563EB"/>
+<text x="224.0" y="127" class="val">16.8 ms</text>
+<rect x="190" y="137" width="27.2" height="16" rx="3" fill="#0891B2"/>
+<text x="223.2" y="149" class="val">16.3 ms</text>
+<rect x="190" y="159" width="37.2" height="16" rx="3" fill="#64748B"/>
+<text x="233.2" y="171" class="val">22.3 ms</text>
+<rect x="190" y="181" width="111.5" height="16" rx="3" fill="#EA580C"/>
+<text x="307.5" y="193" class="val">66.9 ms</text>
+<rect x="190" y="203" width="69.1" height="16" rx="3" fill="#16A34A"/>
+<text x="265.1" y="215" class="val">41.4 ms</text>
+<rect x="190" y="225" width="111.5" height="16" rx="3" fill="#D97706"/>
+<text x="307.5" y="237" class="val">66.9 ms</text>
+<rect x="190" y="247" width="59.8" height="16" rx="3" fill="#059669"/>
+<text x="255.8" y="259" class="val">35.9 ms</text>
+<rect x="190" y="269" width="191.1" height="16" rx="3" fill="#7C3AED"/>
+<text x="387.1" y="281" class="val">114.6 ms</text>
+<rect x="190" y="291" width="61.9" height="16" rx="3" fill="#9333EA"/>
+<text x="257.9" y="303" class="val">37.2 ms</text>
 <text x="176" y="437.0" text-anchor="end" class="bname">ClassLoadBurst</text>
-<rect x="190" y="337" width="41.2" height="16" rx="3" fill="#2563EB"/>
-<text x="237.2" y="349" class="val">33.3 ms</text>
-<rect x="190" y="359" width="38.2" height="16" rx="3" fill="#0891B2"/>
-<text x="234.2" y="371" class="val">30.9 ms</text>
-<rect x="190" y="381" width="68.2" height="16" rx="3" fill="#64748B"/>
-<text x="264.2" y="393" class="val">55.1 ms</text>
-<rect x="190" y="403" width="490.3" height="16" rx="3" fill="#EA580C"/>
-<text x="686.3" y="415" class="val">396.6 ms</text>
-<rect x="190" y="425" width="455.3" height="16" rx="3" fill="#16A34A"/>
-<text x="651.3" y="437" class="val">368.2 ms</text>
-<rect x="190" y="447" width="370.4" height="16" rx="3" fill="#D97706"/>
-<text x="566.4" y="459" class="val">299.5 ms</text>
-<rect x="190" y="469" width="347.7" height="16" rx="3" fill="#059669"/>
-<text x="543.7" y="481" class="val">281.2 ms</text>
+<rect x="190" y="337" width="73.7" height="16" rx="3" fill="#2563EB"/>
+<text x="269.7" y="349" class="val">44.2 ms</text>
+<rect x="190" y="359" width="54.4" height="16" rx="3" fill="#0891B2"/>
+<text x="250.4" y="371" class="val">32.7 ms</text>
+<rect x="190" y="381" width="85.5" height="16" rx="3" fill="#64748B"/>
+<text x="281.5" y="393" class="val">51.3 ms</text>
+<rect x="190" y="403" width="321.7" height="16" rx="3" fill="#EA580C"/>
+<text x="517.7" y="415" class="val">193.0 ms</text>
+<rect x="190" y="425" width="263.6" height="16" rx="3" fill="#16A34A"/>
+<text x="459.6" y="437" class="val">158.1 ms</text>
+<rect x="190" y="447" width="353.3" height="16" rx="3" fill="#D97706"/>
+<text x="549.3" y="459" class="val">211.9 ms</text>
+<rect x="190" y="469" width="278.1" height="16" rx="3" fill="#059669"/>
+<text x="474.1" y="481" class="val">166.8 ms</text>
 <rect x="190" y="491" width="608.7" height="16" rx="3" fill="#7C3AED"/>
-<text x="804.7" y="503" class="val">492.3 ms</text>
-<rect x="190" y="513" width="520.1" height="16" rx="3" fill="#9333EA"/>
-<text x="716.1" y="525" class="val">420.6 ms</text>
+<text x="804.7" y="503" class="val">365.1 ms</text>
+<rect x="190" y="513" width="488.6" height="16" rx="3" fill="#9333EA"/>
+<text x="684.6" y="525" class="val">293.1 ms</text>
 <text x="176" y="659.0" text-anchor="end" class="bname">StartupToFirstIter</text>
-<rect x="190" y="559" width="29.9" height="16" rx="3" fill="#2563EB"/>
-<text x="225.9" y="571" class="val">24.2 ms</text>
-<rect x="190" y="581" width="25.6" height="16" rx="3" fill="#0891B2"/>
-<text x="221.6" y="593" class="val">20.7 ms</text>
-<rect x="190" y="603" width="30.0" height="16" rx="3" fill="#64748B"/>
-<text x="226.0" y="615" class="val">24.2 ms</text>
-<rect x="190" y="625" width="118.3" height="16" rx="3" fill="#EA580C"/>
-<text x="314.3" y="637" class="val">95.7 ms</text>
-<rect x="190" y="647" width="117.5" height="16" rx="3" fill="#16A34A"/>
-<text x="313.5" y="659" class="val">95.0 ms</text>
-<rect x="190" y="669" width="107.2" height="16" rx="3" fill="#D97706"/>
-<text x="303.2" y="681" class="val">86.7 ms</text>
-<rect x="190" y="691" width="81.0" height="16" rx="3" fill="#059669"/>
-<text x="277.0" y="703" class="val">65.5 ms</text>
-<rect x="190" y="713" width="165.8" height="16" rx="3" fill="#7C3AED"/>
-<text x="361.8" y="725" class="val">134.1 ms</text>
-<rect x="190" y="735" width="85.4" height="16" rx="3" fill="#9333EA"/>
-<text x="281.4" y="747" class="val">69.1 ms</text>
+<rect x="190" y="559" width="31.2" height="16" rx="3" fill="#2563EB"/>
+<text x="227.2" y="571" class="val">18.7 ms</text>
+<rect x="190" y="581" width="39.0" height="16" rx="3" fill="#0891B2"/>
+<text x="235.0" y="593" class="val">23.4 ms</text>
+<rect x="190" y="603" width="31.3" height="16" rx="3" fill="#64748B"/>
+<text x="227.3" y="615" class="val">18.8 ms</text>
+<rect x="190" y="625" width="146.3" height="16" rx="3" fill="#EA580C"/>
+<text x="342.3" y="637" class="val">87.7 ms</text>
+<rect x="190" y="647" width="88.2" height="16" rx="3" fill="#16A34A"/>
+<text x="284.2" y="659" class="val">52.9 ms</text>
+<rect x="190" y="669" width="105.8" height="16" rx="3" fill="#D97706"/>
+<text x="301.8" y="681" class="val">63.4 ms</text>
+<rect x="190" y="691" width="82.4" height="16" rx="3" fill="#059669"/>
+<text x="278.4" y="703" class="val">49.4 ms</text>
+<rect x="190" y="713" width="196.3" height="16" rx="3" fill="#7C3AED"/>
+<text x="392.3" y="725" class="val">117.8 ms</text>
+<rect x="190" y="735" width="71.2" height="16" rx="3" fill="#9333EA"/>
+<text x="267.2" y="747" class="val">42.7 ms</text>
 </svg>

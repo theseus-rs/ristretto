@@ -9,7 +9,8 @@ use super::policy::{
 };
 use super::profiling::{collect_inlined_class_ptrs, tier2_call_threshold};
 use super::{
-    ChaCompileGuard, Compiler, FastCacheEntry, FastInvocationEntry, InFlightGuard, cache_key,
+    ChaCompileGuard, Compiler, FastCacheEntry, FastInvocationEntry, InFlightGuard,
+    Tier1InFlightGuard, cache_key,
 };
 use crate::{Thread, VM};
 use ristretto_classloader::{Class, Method};
@@ -95,7 +96,7 @@ impl Compiler {
     /// osr_bci, local_kinds)` so hot interpreted loops promote directly into native Cranelift code.
     #[expect(
         clippy::too_many_lines,
-        reason = "compiles, validates, registers IC tables, and publishes an OSR loop entry atomically"
+        reason = "compiles, validates, deduplicates, registers IC tables, and publishes an OSR loop entry atomically"
     )]
     pub(crate) async fn compile_osr(
         &self,
@@ -126,6 +127,13 @@ impl Compiler {
         let osr_key = (method_key, osr_bci, local_kinds.to_vec());
         if let Some(entry) = self.osr_cache.get(&osr_key) {
             return entry.function.clone();
+        }
+        if self.is_deopt_blacklisted(method_key) {
+            self.osr_bci_index.insert((method_key, osr_bci), false);
+            self.osr_cache
+                .entry(osr_key)
+                .or_insert_with(|| FastCacheEntry::rejected(declaring_class_ptr));
+            return None;
         }
         let osr_flight_key = (method_key, osr_bci);
         if !self.osr_in_flight.insert(osr_flight_key) {
@@ -160,9 +168,10 @@ impl Compiler {
         let arena = vm.garbage_collector().arena();
         let heap =
             crate::fast_jit::flat_heap_abi(arena.is_always_contiguous(), arena.uses_inline_cards());
+        let fast_compiler = self.fast_compiler()?;
         let compile = || {
             with_compile_stack(|| {
-                self.fast_compiler.compile_osr(
+                fast_compiler.compile_osr(
                     &class_file,
                     method.definition(),
                     class_ptr,
@@ -195,6 +204,7 @@ impl Compiler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
             || cha_guard.finish_is_stale()
+            || self.is_deopt_blacklisted(method_key)
         {
             return None;
         }
@@ -252,13 +262,19 @@ impl Compiler {
                 .load(std::sync::atomic::Ordering::Acquire)
             || method.is_native()
             || method.is_abstract()
+            || method.name() == "<clinit>"
             || is_daemon_blocking_method(class, method)
         {
             return None;
         }
         let key = cache_key(method);
         let declaring_class_ptr = Arc::as_ptr(class) as usize;
-        if let Some(entry) = self.fast_cache.get(&key) {
+        if (method.jit_gate_flags()
+            & (Method::JIT_GATE_FAST_COMPILED | Method::JIT_GATE_FAST_REJECTED))
+            != 0
+            && self.has_fast_cache_entries()
+            && let Some(entry) = self.fast_cache.get(&key)
+        {
             let cached = entry.function.clone();
             drop(entry);
             if let Some(func) = &cached {
@@ -338,6 +354,59 @@ impl Compiler {
             }
             return cached;
         }
+        let method_name = method.name();
+        let is_jdk = class.is_jdk_class();
+
+        // In default tiered mode on native hosts, check invocation thresholds BEFORE scanning
+        // bytecode/annotations and compile Tier-1 asynchronously on the background worker thread
+        // so cold startup never stalls on synchronous Cranelift compilation (while hot loops still
+        // promote immediately via OSR and warm methods compile in the background).
+        #[cfg(not(target_family = "wasm"))]
+        if self.batch_compilation_enabled && !class.is_vector_support() && !can_redefine_classes(vm)
+        {
+            if (method.jit_gate_flags() & Method::JIT_GATE_TIER1_IN_FLIGHT) != 0
+                && self.tier1_in_flight.contains(key)
+            {
+                return None;
+            }
+            let next_count = method.increment_jit_invocations();
+            let should_enqueue = if is_jdk {
+                if next_count < 64 {
+                    false
+                } else if ristretto_jit::fast::FastCompiler::has_loop(method.definition()) {
+                    let len = method.code().len();
+                    if len <= 80 {
+                        true
+                    } else if len <= 200 {
+                        next_count >= 128
+                    } else {
+                        next_count >= 256
+                    }
+                } else if method.code().len() <= 24 {
+                    next_count >= 1024
+                } else {
+                    next_count >= 256
+                }
+            } else {
+                // Warm user methods compile on repeated invocation; loop-bearing user methods
+                // enqueue on their second call so benchmark/server hot loops transition cleanly
+                // from OSR to full Tier-1/Tier-2 well within warmup without spawning the compiler
+                // thread on single-call cold startups.
+                next_count >= 16
+                    || (next_count >= 2
+                        && ristretto_jit::fast::FastCompiler::has_loop(method.definition()))
+            };
+            if should_enqueue {
+                let _ = self.enqueue_tier1(vm, class, method);
+            }
+            return None;
+        }
+
+        if self.has_fast_cache_entries()
+            && let Some(entry) = self.fast_cache.get(&key)
+        {
+            return entry.function.clone();
+        }
         // Fast path for warm interpreted methods that already passed `can_compile` on their first
         // call: a read-locked counter increment avoids cloning `ClassFile`, re-parsing method
         // descriptors, and scanning bytecode twice on every interpreted call.
@@ -401,11 +470,12 @@ impl Compiler {
                 && !jit_stress_xcomp_enabled()
                 && !can_redefine_classes(vm)
             {
-                self.enqueue_tier1_background(vm, class, method);
+                let _ = self.enqueue_tier1(vm, class, method);
                 return None;
             }
             return self.compile_fast_eager(vm, thread, class, method).await;
         }
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let class_file = method
             .class_file()
             .cloned()
@@ -415,26 +485,15 @@ impl Compiler {
         {
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
-            self.fast_cache.insert(
-                key,
-                FastCacheEntry {
-                    declaring_class_ptr,
-                    inlined_class_ptrs: Vec::new(),
-                    function: None,
-                    compiled_recv_gen: 0,
-                },
-            );
+            self.publish_fast_rejection(key, declaring_class_ptr, method, generation, true);
             return None;
         }
-        let name = class.name();
-        let method_name = method.name();
-        let is_jdk = is_jdk_class_name(name);
         // Never eagerly compile JDK bootstrap or daemon-thread methods on first call (even under
         // `-Xbatch`), so cold bootstrap stays fast and Tokio shutdown/halt can cancel idle daemon
         // tasks cleanly instead of trapping them inside `block_in_place`.
         let has_loop = ristretto_jit::fast::FastCompiler::has_loop(method.definition());
         let stress_xcomp = jit_stress_xcomp_enabled();
-        let eager = name == "jdk/internal/vm/vector/VectorSupport"
+        let eager = class.is_vector_support()
             || (stress_xcomp && method_name != "<clinit>")
             || (!is_jdk
                 && method_name != "<clinit>"
@@ -556,7 +615,7 @@ impl Compiler {
             drop(inv_entry);
             #[cfg(not(target_family = "wasm"))]
             if self.batch_compilation_enabled && !can_redefine_classes(vm) {
-                self.enqueue_tier1_background(vm, class, method);
+                let _ = self.enqueue_tier1(vm, class, method);
                 return None;
             }
         }
@@ -581,9 +640,14 @@ impl Compiler {
         // Detach this mutator thread's GC safepoint state while Cranelift compiles bytecode into
         // native code so concurrent GC handshakes never spin-wait on JIT compilation. Compilation
         // only reads immutable class/method metadata and never accesses GC heap objects.
+        let Some(fast_compiler) = self.fast_compiler() else {
+            return Err(ristretto_jit::Error::UnsupportedTargetISA(
+                "JIT compiler unavailable",
+            ));
+        };
         let compile = || {
             with_compile_stack(|| {
-                self.fast_compiler.compile_with_inliner(
+                fast_compiler.compile_with_inliner(
                     class_file, method_def, class_ptr, method_ptr, heap, &symbols, inliner,
                 )
             })
@@ -592,6 +656,49 @@ impl Compiler {
             gc_ctx.detach_while(compile)
         } else {
             compile()
+        }
+    }
+
+    /// Publishes a negative (rejected) `fast_cache` entry serialized under
+    /// `retired_fast_functions` with a `generation` check matching positive compilation
+    /// publication, preventing stale pre-invalidation rejections from persisting after
+    /// `invalidate_all()` or `on_classes_unloaded()`.
+    pub(super) fn publish_fast_rejection(
+        &self,
+        key: usize,
+        declaring_class_ptr: usize,
+        method: &Method,
+        generation: usize,
+        bump_epoch: bool,
+    ) {
+        let _publication = self
+            .retired_fast_functions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.shut_down.load(std::sync::atomic::Ordering::Acquire)
+            || self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
+        {
+            return;
+        }
+        self.fast_cache_has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
+        let has_compiled = self
+            .fast_cache
+            .entry(key)
+            .or_insert(FastCacheEntry {
+                declaring_class_ptr,
+                inlined_class_ptrs: Vec::new(),
+                function: None,
+                compiled_recv_gen: 0,
+            })
+            .function
+            .is_some();
+        if !has_compiled {
+            method.clear_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+        }
+        if bump_epoch {
+            self.bump_fast_cache_epoch();
         }
     }
 
@@ -618,10 +725,15 @@ impl Compiler {
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
-        if !self.tier1_in_flight.insert(key) {
+        if !self
+            .tier1_in_flight
+            .try_insert_for_gen(key, generation, || {
+                method.set_jit_gate_flag(Method::JIT_GATE_TIER1_IN_FLIGHT);
+            })
+        {
             return self.fast_cache.get(&key)?.function.clone();
         }
-        let in_flight_guard = InFlightGuard(&self.tier1_in_flight, key);
+        let in_flight_guard = Tier1InFlightGuard(self, key, generation, method);
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
@@ -634,15 +746,7 @@ impl Compiler {
         {
             #[cfg(feature = "execution-profile")]
             self.execution_recorder.rejected(class, method);
-            self.fast_cache.insert(
-                key,
-                FastCacheEntry {
-                    declaring_class_ptr,
-                    inlined_class_ptrs: Vec::new(),
-                    function: None,
-                    compiled_recv_gen: 0,
-                },
-            );
+            self.publish_fast_rejection(key, declaring_class_ptr, method, generation, true);
             return None;
         }
         let root_owner = Arc::new(crate::fast_jit::CompiledClassOwner {
@@ -724,9 +828,12 @@ impl Compiler {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation
             || cha_guard.finish_is_stale()
+            || self.is_deopt_blacklisted(key)
         {
             return None;
         }
+        self.fast_cache_has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         let published = self
             .fast_cache
             .entry(key)
@@ -740,7 +847,13 @@ impl Compiler {
             .clone();
         if let Some(func) = &published {
             self.register_function_ic_tables(key, func);
+            method.clear_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+        } else {
+            method.clear_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
         }
+        self.bump_fast_cache_epoch();
         drop(in_flight_guard);
         if let Some(func) = &published
             && func.tier() == 1
@@ -768,8 +881,9 @@ impl Compiler {
     ///
     /// At `16` slow-path hits, schedules the callee on the high-priority background queue so it
     /// compiles off-thread ahead of cold bootstrap jobs with zero mutator stall; if it is still
-    /// uncompiled by `128` hits (`32` for non-JDK methods), returns `true` so the caller compiles
-    /// it synchronously and immediately populates `CallIc::DIRECT_FAST`.
+    /// uncompiled by `512` hits (`128` for non-JDK methods in tiered batch mode, `32` otherwise),
+    /// returns `true` so the caller compiles it synchronously and immediately populates
+    /// `CallIc::DIRECT_FAST`.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn record_jit_slow_call_and_should_compile_eager(
         &self,
@@ -784,12 +898,14 @@ impl Compiler {
                 .load(std::sync::atomic::Ordering::Acquire)
             || method.is_native()
             || method.is_abstract()
+            || (method.jit_gate_flags() & Method::JIT_GATE_FAST_REJECTED) != 0
             || is_daemon_blocking_method(class, method)
+            || is_stack_sensitive_method(class, method)
         {
             return false;
         }
         let key = cache_key(method);
-        if self.fast_cache.contains_key(&key) || self.tier1_in_flight.contains(&key) {
+        if self.fast_cache.contains_key(&key) || self.tier1_in_flight.contains(key) {
             return false;
         }
         let hits = if let Some(inv_entry) = self.fast_invocations.get(&key) {
@@ -798,7 +914,20 @@ impl Compiler {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1
         } else {
-            return false;
+            let declaring_class_ptr = Arc::as_ptr(class) as usize;
+            let inv_entry =
+                self.fast_invocations
+                    .entry(key)
+                    .or_insert_with(|| FastInvocationEntry {
+                        declaring_class_ptr,
+                        count: std::sync::atomic::AtomicU32::new(0),
+                        jit_slow_hits: std::sync::atomic::AtomicU32::new(0),
+                        threshold: 0,
+                    });
+            inv_entry
+                .jit_slow_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1
         };
         let eager_threshold = if is_jdk_class_name(class.name()) {
             512
@@ -816,7 +945,7 @@ impl Compiler {
             self.enqueue_tier1_background_prio(vm, class, method, true);
             return false;
         }
-        hits >= eager_threshold && !self.tier1_in_flight.contains(&key)
+        hits >= eager_threshold && !self.tier1_in_flight.contains(key)
     }
 
     /// Compiles an ephemeral synthetic `MethodHandle`/`LambdaForm` thunk immediately into a
@@ -968,10 +1097,15 @@ impl Compiler {
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
-        if !self.tier1_in_flight.insert(key) {
+        if !self
+            .tier1_in_flight
+            .try_insert_for_gen(key, generation, || {
+                method.set_jit_gate_flag(Method::JIT_GATE_TIER1_IN_FLIGHT);
+            })
+        {
             return self.fast_cache.get(&key)?.function.clone();
         }
-        let in_flight_guard = InFlightGuard(&self.tier1_in_flight, key);
+        let in_flight_guard = Tier1InFlightGuard(self, key, generation, method);
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
@@ -1016,10 +1150,11 @@ impl Compiler {
         });
         let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
         let symbols = crate::fast_jit::fast_helper_symbols();
+        let fast_compiler = self.fast_compiler()?;
         let compile = || {
             with_compile_stack(|| {
                 if is_identity_hash {
-                    self.fast_compiler.compile_identity_hash_trampoline(
+                    fast_compiler.compile_identity_hash_trampoline(
                         arg_kinds,
                         return_kind,
                         trampoline_ptr,
@@ -1027,7 +1162,7 @@ impl Compiler {
                         &symbols,
                     )
                 } else {
-                    self.fast_compiler.compile_sync_intrinsic_trampoline(
+                    fast_compiler.compile_sync_intrinsic_trampoline(
                         arg_kinds,
                         return_kind,
                         trampoline_ptr,
@@ -1051,6 +1186,8 @@ impl Compiler {
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
             return None;
         }
+        self.fast_cache_has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         let published = self
             .fast_cache
             .entry(key)
@@ -1062,6 +1199,12 @@ impl Compiler {
             })
             .function
             .clone();
+        if let Some(func) = &published {
+            self.register_function_ic_tables(key, func);
+            method.clear_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+        }
+        self.bump_fast_cache_epoch();
         drop(in_flight_guard);
         published
     }
@@ -1103,10 +1246,15 @@ impl Compiler {
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
-        if !self.tier1_in_flight.insert(key) {
+        if !self
+            .tier1_in_flight
+            .try_insert_for_gen(key, generation, || {
+                method.set_jit_gate_flag(Method::JIT_GATE_TIER1_IN_FLIGHT);
+            })
+        {
             return self.fast_cache.get(&key)?.function.clone();
         }
-        let in_flight_guard = InFlightGuard(&self.tier1_in_flight, key);
+        let in_flight_guard = Tier1InFlightGuard(self, key, generation, method);
         if let Some(entry) = self.fast_cache.get(&key) {
             return entry.function.clone();
         }
@@ -1149,6 +1297,7 @@ impl Compiler {
             Some(rt) => to_jni_prim(rt).map(Some),
         };
 
+        let fast_compiler = self.fast_compiler()?;
         let symbols = crate::fast_jit::fast_helper_symbols();
         let compiled_fn = if let (
             Some(jni_params),
@@ -1182,7 +1331,7 @@ impl Compiler {
                 crate::fast_jit::jni_bridge::jit_fast_jni_inline_exit_slow as *const () as usize;
             let compile = || {
                 with_compile_stack(|| {
-                    self.fast_compiler.compile_jni_direct_trampoline(
+                    fast_compiler.compile_jni_direct_trampoline(
                         &jni_params,
                         jni_ret,
                         native_fn_ptr,
@@ -1233,7 +1382,7 @@ impl Compiler {
             let trampoline_ptr = Arc::as_ptr(&trampoline_desc) as usize;
             let compile = || {
                 with_compile_stack(|| {
-                    self.fast_compiler.compile_sync_intrinsic_trampoline(
+                    fast_compiler.compile_sync_intrinsic_trampoline(
                         arg_kinds,
                         return_kind,
                         trampoline_ptr,
@@ -1261,6 +1410,8 @@ impl Compiler {
         {
             return None;
         }
+        self.fast_cache_has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         let result = self
             .fast_cache
             .entry(key)
@@ -1272,6 +1423,12 @@ impl Compiler {
             })
             .function
             .clone();
+        if let Some(func) = &result {
+            self.register_function_ic_tables(key, func);
+            method.clear_jit_gate_flag(Method::JIT_GATE_FAST_REJECTED);
+            method.set_jit_gate_flag(Method::JIT_GATE_FAST_COMPILED);
+        }
+        self.bump_fast_cache_epoch();
         self.jni_trampoline_keys
             .entry(class_ptr)
             .or_default()

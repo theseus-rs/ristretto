@@ -181,7 +181,10 @@ async fn caller_identity_shared_records_and_invocation_kind() -> Result<()> {
 #[tokio::test]
 async fn receiver_identity_polymorphism_and_overflow() -> Result<()> {
     let (vm, thread) = crate::test::thread().await?;
+    let object = thread.class("java/lang/Object").await?;
     let base = target("VirtualBase", Some(MethodAccessFlags::PUBLIC), false)?;
+    base.set_parent(Some(object))?;
+    base.finalize_field_layout()?;
     thread.register_class(base.clone()).await?;
     let (frame, index) = caller(&thread, &base)?;
     let mut receivers = Vec::new();
@@ -351,7 +354,10 @@ async fn special_conflicts_check_null_before_selection_on_cold_and_cached_calls(
 #[tokio::test]
 async fn private_receiver_methods_do_not_override_virtual_targets() -> Result<()> {
     let (vm, thread) = crate::test::thread().await?;
+    let object = thread.class("java/lang/Object").await?;
     let base = target("VirtualBase", Some(MethodAccessFlags::PUBLIC), false)?;
+    base.set_parent(Some(object))?;
+    base.finalize_field_layout()?;
     thread.register_class(base.clone()).await?;
     let private = target("PrivateReceiver", Some(MethodAccessFlags::PRIVATE), false)?;
     private.set_parent(Some(base.clone()))?;
@@ -599,6 +605,9 @@ async fn fields_have_sync_hits_and_check_static_kind() -> Result<()> {
             ..Default::default()
         },
     )?;
+    let object_class = thread.class("java/lang/Object").await?;
+    class.set_parent(Some(object_class))?;
+    class.finalize_field_layout()?;
     thread.register_class(class.clone()).await?;
     let pool = Arc::get_mut(frame.class_mut())
         .expect("unique caller")

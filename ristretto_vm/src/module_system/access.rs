@@ -1,4 +1,6 @@
-use super::{ALL_UNNAMED, AccessCheckResult, ModuleSystem};
+use super::{
+    ALL_UNNAMED, AccessCheckResult, JAVA_BASE_MODULE, ModuleSystem, is_java_base_unqualified_export,
+};
 use crate::JavaError::{IllegalAccessError, InaccessibleObjectException};
 use crate::Result;
 use ristretto_classloader::module::AccessCheck;
@@ -28,10 +30,23 @@ impl ModuleSystem {
     ) -> AccessCheckResult {
         let from = from_module.unwrap_or(ALL_UNNAMED);
         let to = to_module.unwrap_or(ALL_UNNAMED);
+        if from == to {
+            return AccessCheckResult::Allowed;
+        }
         let package = Self::package_from_class_name(to_class_name);
 
+        // Fast path for standard classpath startups: every module (named or unnamed) implicitly
+        // reads `java.base`, and the verified `JAVA_BASE_UNQUALIFIED_EXPORTS` packages are
+        // unconditionally exported across JDK 11–25.
+        if self.is_standard_system_only()
+            && to == JAVA_BASE_MODULE
+            && is_java_base_unqualified_export(package)
+        {
+            return AccessCheckResult::Allowed;
+        }
+
         // First check static configuration
-        let static_checker = AccessCheck::new(&self.resolved_configuration);
+        let static_checker = AccessCheck::new(self.resolved_configuration());
         let static_result = static_checker.check_access(from, to, package);
         if static_result.is_allowed() {
             return static_result;
@@ -70,10 +85,13 @@ impl ModuleSystem {
         }
         let from = from_module.unwrap_or(ALL_UNNAMED);
         let to = to_module.unwrap_or(ALL_UNNAMED);
+        if from == to {
+            return AccessCheckResult::Allowed;
+        }
         let package = Self::package_from_class_name(to_class_name);
 
         // First check static configuration
-        let static_checker = AccessCheck::new(&self.resolved_configuration);
+        let static_checker = AccessCheck::new(self.resolved_configuration());
         let static_result = static_checker.check_reflection_access(from, to, package);
         if static_result.is_allowed() {
             return static_result;

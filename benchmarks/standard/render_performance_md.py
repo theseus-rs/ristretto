@@ -54,7 +54,12 @@ def status_badge(pct: float | None) -> str:
     return "GAP (<35%)"
 
 
-def build_markdown(native: dict, wasi: dict | None, profile: dict | None) -> str:
+def build_markdown(
+    native: dict,
+    wasi: dict | None,
+    profile: dict | None,
+    startup: dict | None = None,
+) -> str:
     n_env = native["environment"]
     n_idx = idx(native)
     n_sum = native["summary_by_runtime"]
@@ -342,6 +347,68 @@ def build_markdown(native: dict, wasi: dict | None, profile: dict | None) -> str
             f"| **OpenJDK 25 (`-Xint`)** | {fmt_mib(w_sum.get('openjdk-int', {}).get('median_peak_rss_mib'))} |",
         ]
 
+    # Section 4: Cold Startup & First-Iteration Latency (kept separate from compute geomean).
+    if startup and startup.get("groups"):
+        s_groups = startup["groups"]
+        s_benches = startup.get("benchmarks") or [
+            {"name": name, "description": ""} for name in s_groups
+        ]
+        s_repeats = startup.get("repeats", "?")
+        s_os = startup.get("os", "")
+        has_wasi_startup = any(
+            "ristretto-wasi" in s_groups.get(b["name"], {}) or "ristretto-wasi-aot" in s_groups.get(b["name"], {})
+            for b in s_benches
+        )
+        lines += [
+            "",
+            "---",
+            "",
+            "## 4. Cold Startup & First-Iteration Latency",
+            "",
+            f"Median wall-clock latency across `{s_repeats}` cold process launches per runtime"
+            + (f" (`{s_os}`)" if s_os else "")
+            + " comparing Ristretto (JIT, JIT + CDS, Interp + CDS, WASI, WASI AOT + CDS) against OpenJDK 25 "
+            "(C2 default, C1 Tier-1, `-Xint`). Cold startup is measured orthogonally and is **excluded** from the "
+            "19-benchmark steady-state compute geometric mean above.",
+            "",
+            "![Cold Startup Comparison](results/graphs/startup_comparison.svg)",
+            "",
+        ]
+        if has_wasi_startup:
+            lines += [
+                "| Benchmark | Description | Ristretto JIT + CDS (ms) | Ristretto JIT (ms) | OpenJDK C2 (ms) | JIT + CDS / C2 | Ristretto WASI AOT + CDS (ms) | Ristretto WASI (ms) |",
+                "|---|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        else:
+            lines += [
+                "| Benchmark | Description | Ristretto JIT + CDS (ms) | Ristretto JIT (ms) | OpenJDK C2 (ms) | JIT + CDS / C2 |",
+                "|---|---|---:|---:|---:|---:|",
+            ]
+        for b in s_benches:
+            name = b["name"]
+            desc = b.get("description", "")
+            g = s_groups.get(name, {})
+            r_cds = g.get("ristretto-jit-cds", {}).get("median_ms")
+            r_jit = g.get("ristretto-jit", {}).get("median_ms")
+            o_c2 = g.get("openjdk-c2", {}).get("median_ms")
+            ratio = (float(r_cds) / float(o_c2)) if (r_cds and o_c2) else None
+            ratio_str = f"{ratio:.2f}×" if ratio is not None else "—"
+            r_cds_s = f"**{float(r_cds):.2f}**" if r_cds is not None else "—"
+            r_jit_s = f"{float(r_jit):.2f}" if r_jit is not None else "—"
+            o_c2_s = f"{float(o_c2):.2f}" if o_c2 is not None else "—"
+            if has_wasi_startup:
+                r_waot = g.get("ristretto-wasi-aot", {}).get("median_ms")
+                r_wasi = g.get("ristretto-wasi", {}).get("median_ms")
+                r_waot_s = f"{float(r_waot):.2f}" if r_waot is not None else "—"
+                r_wasi_s = f"{float(r_wasi):.2f}" if r_wasi is not None else "—"
+                lines.append(
+                    f"| `{name}` | {desc} | {r_cds_s} | {r_jit_s} | {o_c2_s} | {ratio_str} | {r_waot_s} | {r_wasi_s} |"
+                )
+            else:
+                lines.append(
+                    f"| `{name}` | {desc} | {r_cds_s} | {r_jit_s} | {o_c2_s} | {ratio_str} |"
+                )
+
     lines += [
         "",
         "---",
@@ -383,6 +450,12 @@ def build_markdown(native: dict, wasi: dict | None, profile: dict | None) -> str
         "  --mode profile --jdk \"$JAVA_HOME\" \\",
         f"  --heap-mib {n_env.get('heap_mib', 256)} --workers {n_env.get('workers', 2)} --warmup 2 --measured 2 \\",
         "  --out-json benchmarks/standard/results/execution_profile.json",
+        "",
+        "# Cold Startup & First-Iteration Latency (+ CDS / WASI AOT)",
+        "python3 benchmarks/standard/run_startup_benchmarks.py \\",
+        "  --jdk \"$JAVA_HOME\" --wasmtime \"$(command -v wasmtime)\" --repeats 5 \\",
+        "  --out-json benchmarks/standard/results/startup_results.json \\",
+        "  --out-svg benchmarks/standard/results/graphs/startup_comparison.svg",
         "```",
         "",
         "### 3. Regenerate SVG Graphs & This Report from Recorded JSON",
@@ -394,6 +467,7 @@ def build_markdown(native: dict, wasi: dict | None, profile: dict | None) -> str
         "  --native benchmarks/standard/results/native_results.json \\",
         "  --wasi benchmarks/standard/results/wasi_results.json \\",
         "  --profile benchmarks/standard/results/execution_profile.json \\",
+        "  --startup benchmarks/standard/results/startup_results.json \\",
         "  --output benchmarks/standard/PERFORMANCE.md",
         "```",
         "",
@@ -406,14 +480,16 @@ def main() -> int:
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--wasi", type=Path, default=None)
     parser.add_argument("--profile", type=Path, default=None)
+    parser.add_argument("--startup", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
     native = json.loads(args.native.read_text(encoding="utf-8"))
     wasi = json.loads(args.wasi.read_text(encoding="utf-8")) if args.wasi and args.wasi.is_file() else None
     profile = json.loads(args.profile.read_text(encoding="utf-8")) if args.profile and args.profile.is_file() else None
+    startup = json.loads(args.startup.read_text(encoding="utf-8")) if args.startup and args.startup.is_file() else None
 
-    md = build_markdown(native, wasi, profile)
+    md = build_markdown(native, wasi, profile, startup=startup)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(md, encoding="utf-8")
     print(f"Rendered {args.output}")

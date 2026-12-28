@@ -115,6 +115,7 @@ pub fn check_unit_with_lint(
         last_call_throws: Vec::new(),
         stmt_expr_id: None,
         static_call_recv: false,
+        suppress_suggestions: 0,
     };
 
     let pkg = unit
@@ -308,6 +309,9 @@ struct BodyChecker<'a> {
     stmt_expr_id: Option<ExprId>,
     /// True while resolving a method call on a type receiver (`ClassName.foo(...)`).
     static_call_recv: bool,
+    /// Nesting depth of speculative checks whose diagnostics will be unconditionally discarded;
+    /// skips expensive auto-import/classpath/typo suggestion searches while > 0.
+    suppress_suggestions: u32,
 }
 
 struct MethodRefSignature {
@@ -564,13 +568,21 @@ impl BodyChecker<'_> {
     /// Resolve a member header type reference that was already resolved and diagnosed in Phase 2
     /// (`enter::resolve_headers`) for non-local classes, routing any duplicate diagnostics to a
     /// temporary scratch bag so Phase 4 never re-emits Phase 2 header errors.
+    #[inline]
+    fn with_suppressed_suggestions<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.suppress_suggestions += 1;
+        let result = f(self);
+        self.suppress_suggestions -= 1;
+        result
+    }
+
     fn resolve_header_type_ref(&mut self, ty_ref: &TypeRef, already_diagnosed: bool) -> Type {
         self.check_type_annotations(ty_ref);
         if !already_diagnosed {
             return self.resolve_local_type(ty_ref);
         }
         let saved_len = self.diagnostics.items().len();
-        let ty = self.resolve_local_type(ty_ref);
+        let ty = self.with_suppressed_suggestions(|this| this.resolve_local_type(ty_ref));
         self.diagnostics.truncate(saved_len);
         ty
     }
@@ -956,6 +968,14 @@ impl BodyChecker<'_> {
                             {
                                 return Type::Error;
                             }
+                            if self.suppress_suggestions > 0 {
+                                self.diagnostics.push(Diagnostic::error(
+                                    DiagnosticCode::UNRESOLVED_TYPE,
+                                    *span,
+                                    "cannot find symbol",
+                                ));
+                                return Type::Error;
+                            }
                             let sugg_span = if let [only] = segments.as_slice() {
                                 only.name.span
                             } else {
@@ -1096,7 +1116,7 @@ impl BodyChecker<'_> {
     fn has_safe_varargs_annotation(&self, anns: &[crate::ast::Annotation]) -> bool {
         anns.iter().any(|a| {
             a.name.parts.last().is_some_and(|p| p.name == "SafeVarargs") && {
-                let parts: smallvec::SmallVec<[&str; 4]> =
+                let parts: smallvec::SmallVec<&str, 4> =
                     a.name.parts.iter().map(|p| p.name.as_str()).collect();
                 crate::sema::enter::resolve_type_name(
                     &parts,
@@ -3260,6 +3280,14 @@ impl BodyChecker<'_> {
             self.table,
         )
         .and_then(|name| self.table.get_class(&name)) else {
+            if self.suppress_suggestions > 0 {
+                self.diagnostics.push(Diagnostic::error(
+                    DiagnosticCode::UNRESOLVED_TYPE,
+                    ann.span,
+                    "cannot find symbol",
+                ));
+                return;
+            }
             let (help, suggs) = crate::sema::enter::suggest_unresolved_type_infos(
                 &segments,
                 ann.name.span,
@@ -5593,7 +5621,7 @@ impl BodyChecker<'_> {
     fn resolve_pattern_type_silent(&mut self, tr: &TypeRef) -> Type {
         let saved_diags = self.diagnostics.items().len();
         let saved_uses = self.sema.type_uses.len();
-        let t = self.resolve_local_or_type_ref(tr);
+        let t = self.with_suppressed_suggestions(|this| this.resolve_local_or_type_ref(tr));
         self.diagnostics.truncate(saved_diags);
         self.sema.type_uses.truncate(saved_uses);
         t
@@ -7422,6 +7450,15 @@ impl BodyChecker<'_> {
             return Type::Error;
         }
 
+        if self.suppress_suggestions > 0 {
+            self.diagnostics.push(Diagnostic::error(
+                DiagnosticCode::UNRESOLVED_VARIABLE,
+                expr.span,
+                "cannot find symbol",
+            ));
+            return Type::Error;
+        }
+
         let (help, suggs) = self.suggest_unresolved_ident_infos(name, expr.span);
         let mut diag = Diagnostic::error(
             DiagnosticCode::UNRESOLVED_VARIABLE,
@@ -8694,9 +8731,9 @@ impl BodyChecker<'_> {
         // First type-check non-poly arguments once; poly arguments (lambdas/method refs/diamond)
         // AND generic method calls with unconstrained inference vars or poly args are checked
         // with the winning candidate's formal parameter types!
-        let mut initial_arg_types: smallvec::SmallVec<[Option<Type>; 4]> =
+        let mut initial_arg_types: smallvec::SmallVec<Option<Type>, 4> =
             smallvec::SmallVec::with_capacity(args.len());
-        let mut speculative_poly_types: Option<smallvec::SmallVec<[Option<Type>; 4]>> = None;
+        let mut speculative_poly_types: Option<smallvec::SmallVec<Option<Type>, 4>> = None;
         let mut incompatible_switch = false;
         for (i, &a) in args.iter().enumerate() {
             if is_poly_expr(self.arena, a) {
@@ -8781,7 +8818,7 @@ impl BodyChecker<'_> {
                         self.diagnostics.truncate(diag_before);
                     }
                     let spec = speculative_poly_types
-                        .get_or_insert_with(|| smallvec::smallvec![None; args.len()]);
+                        .get_or_insert_with(|| std::iter::repeat_n(None, args.len()).collect());
                     if let Some(slot) = spec.get_mut(i) {
                         *slot = Some(ty);
                     }
@@ -8792,7 +8829,7 @@ impl BodyChecker<'_> {
             }
         }
 
-        let mut rechecked_calls = smallvec::SmallVec::<[usize; 2]>::new();
+        let mut rechecked_calls = smallvec::SmallVec::<usize, 2>::new();
         // Run JLS §15.12 3 phases: 0 = strict (no boxing, no varargs), 1 = loose (boxing, no varargs), 2 = varargs.
         let last_phase = if self.version.supports_generics() {
             2u8
@@ -8803,7 +8840,7 @@ impl BodyChecker<'_> {
             if incompatible_switch {
                 break;
             }
-            let mut matches: smallvec::SmallVec<[MatchedCandidate<'_>; 2]> =
+            let mut matches: smallvec::SmallVec<MatchedCandidate<'_>, 2> =
                 smallvec::SmallVec::new();
             for cand in candidates {
                 let is_varargs = cand.symbol.is_varargs();
@@ -8824,7 +8861,7 @@ impl BodyChecker<'_> {
                 }
                 // JLS §5.1.10 / §15.12.2: capture-convert top-level wildcard arguments at positions
                 // where the candidate's formal parameter expects an `Exact` inference variable.
-                let captured_args: Option<smallvec::SmallVec<[Option<Type>; 4]>> = (has_method_tps
+                let captured_args: Option<smallvec::SmallVec<Option<Type>, 4>> = (has_method_tps
                     && explicit_targs.is_empty()
                     && initial_arg_types.iter().any(|opt| {
                         matches!(
@@ -8873,7 +8910,7 @@ impl BodyChecker<'_> {
                 // Validate argument constraints in every invocation phase, including
                 // calls with a single candidate (JLS 18.5.1).
                 if has_method_tps {
-                    let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                    let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                         cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                     let mut bounds_ok = true;
                     for tp in &cand.symbol.type_params {
@@ -9006,7 +9043,9 @@ impl BodyChecker<'_> {
                             {
                                 rechecked_calls.push(i);
                             }
-                            let rechecked = self.check_expr(arg_expr, Some(formal));
+                            let rechecked = self.with_suppressed_suggestions(|this| {
+                                this.check_expr(arg_expr, Some(formal))
+                            });
                             let recheck_ok = self.diagnostics.items().len() == saved_diag_len
                                 && if phase == 0 {
                                     is_subtype(self.table, &rechecked, formal)
@@ -9236,7 +9275,7 @@ impl BodyChecker<'_> {
                 // captured types through `refined_arg_types`, `cur_subst`, and post-poly re-inference
                 // so poly arguments cannot widen away capture variables (JLS §5.1.10 / §18.5.2).
                 let mut active_varargs_elem = varargs_elem;
-                let winner_args: smallvec::SmallVec<[Option<Type>; 4]> = if !cand
+                let winner_args: smallvec::SmallVec<Option<Type>, 4> = if !cand
                     .symbol
                     .type_params
                     .is_empty()
@@ -9274,7 +9313,7 @@ impl BodyChecker<'_> {
                 } else {
                     initial_arg_types.clone()
                 };
-                let mut refined_arg_types: smallvec::SmallVec<[Option<Type>; 4]> =
+                let mut refined_arg_types: smallvec::SmallVec<Option<Type>, 4> =
                     winner_args.clone();
                 let mut poly_constrained = false;
                 let mut poly_return_constraints: Vec<(Type, Type)> = Vec::new();
@@ -9369,7 +9408,7 @@ impl BodyChecker<'_> {
                             && let Some(MethodRefSignature { param_pairs, .. }) =
                                 self.exact_method_ref_signature(stripped, &orig_ft.sam_param_types)
                         {
-                            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                             let mut ctx =
                                 InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
@@ -9647,7 +9686,7 @@ impl BodyChecker<'_> {
                         // JLS §18.5.2 sequential poly-arg inference: immediately propagate newly inferred
                         // type variables (e.g. `() -> new int[1]` -> `A = int[]`, `thenCompose` -> `U = Void`)!
                         if step_constrained && (i + 1 < args.len() || is_generic_lambda_arg) {
-                            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                             let mut ctx =
                                 InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
@@ -9769,7 +9808,9 @@ impl BodyChecker<'_> {
                     let saved_diag_len = self.diagnostics.items().len();
                     let saved_type = self.sema.get_type(arg_expr).clone();
                     let saved_res = self.sema.get_resolution(arg_expr).cloned();
-                    let refined_ty = self.check_expr(arg_expr, Some(&refined_formal));
+                    let refined_ty = self.with_suppressed_suggestions(|this| {
+                        this.check_expr(arg_expr, Some(&refined_formal))
+                    });
                     if self.diagnostics.items().len() == saved_diag_len {
                         if let Some(slot) = refined_arg_types.get_mut(i) {
                             *slot = Some(refined_ty);
@@ -9788,7 +9829,7 @@ impl BodyChecker<'_> {
                 }
 
                 if poly_constrained {
-                    let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                    let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                         cand.symbol.type_params.iter().map(|tp| tp.name).collect();
                     let mut ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
                         (
@@ -10148,7 +10189,7 @@ impl BodyChecker<'_> {
             orig_fp.clone()
         } else {
             let exp = expected?;
-            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
             let mut tmp_ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
                 (
@@ -10163,7 +10204,7 @@ impl BodyChecker<'_> {
             .with_owner_filter(METHOD_TYPE_VAR_TAG);
             tmp_ctx.constrain_return(self.table, &cand.subst_return, exp);
             tmp_ctx.incorporate_bounds(self.table);
-            let mentioned_tps: smallvec::SmallVec<[Symbol; 4]> = cand
+            let mentioned_tps: smallvec::SmallVec<Symbol, 4> = cand
                 .symbol
                 .type_params
                 .iter()
@@ -10220,7 +10261,7 @@ impl BodyChecker<'_> {
             }
             return (map, AHashSet::new());
         }
-        let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+        let m_tp_names: smallvec::SmallVec<Symbol, 4> =
             cand.symbol.type_params.iter().map(|tp| tp.name).collect();
         let mut ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
             (
@@ -10268,7 +10309,7 @@ impl BodyChecker<'_> {
     /// strictly void-compatible (`() -> voidCall()`) or strictly value-compatible (JLS §15.12.2.1 / §15.27.2).
     fn filter_matches_by_lambda_return_kind(
         &mut self,
-        matches: &mut smallvec::SmallVec<[MatchedCandidate<'_>; 2]>,
+        matches: &mut smallvec::SmallVec<MatchedCandidate<'_>, 2>,
         args: &[ExprId],
     ) {
         for (i, &arg) in args.iter().enumerate() {
@@ -10324,7 +10365,7 @@ impl BodyChecker<'_> {
                         || matches!(params, LambdaParams::Typed(v) if v.is_empty())
                     {
                         let saved_diags = self.diagnostics.items().len();
-                        let ty = self.check_expr(*e, None);
+                        let ty = self.with_suppressed_suggestions(|this| this.check_expr(*e, None));
                         self.diagnostics.truncate(saved_diags);
                         if ty == Type::Void {
                             (true, false, false)
@@ -10343,7 +10384,7 @@ impl BodyChecker<'_> {
             };
             if void_ok != value_ok || prefer_non_void {
                 let want_void = void_ok && !value_ok;
-                let filtered: smallvec::SmallVec<[_; 2]> = matches
+                let filtered: smallvec::SmallVec<_, 2> = matches
                     .iter()
                     .filter(|(_, ps, _, _)| {
                         ps.get(i)
@@ -10405,7 +10446,9 @@ impl BodyChecker<'_> {
                 // return type. The selected target is checked normally after selection.
                 let pending = self.diagnostics.items().len();
                 let saved = self.lambda_ret_override.replace(Type::object());
-                let _ = self.check_lambda(expr, params, body, Some(a));
+                let _ = self.with_suppressed_suggestions(|this| {
+                    this.check_lambda(expr, params, body, Some(a))
+                });
                 self.lambda_ret_override = saved;
                 self.diagnostics.truncate(pending);
                 match body {
@@ -10437,24 +10480,29 @@ impl BodyChecker<'_> {
             return None;
         }
         let saved_diags = self.diagnostics.items().len();
-        let (recv_is_type, recv_ty, is_super) = match receiver {
-            MethodRefReceiver::Type(tr) => (true, self.resolve_local_or_type_ref(tr), false),
-            MethodRefReceiver::Expr(e) => {
-                if let ExprKind::Ident(id) = &self.arena.expr(*e).kind
-                    && self.lookup_local(&id.name).is_none()
-                    && let Some(sym) = Symbol::lookup(&id.name)
-                    && let Some(tv) = self.tv_scope.get(&sym).cloned()
-                {
-                    (true, tv, false)
-                } else {
-                    let t = self.check_expr_inner(*e, None, true);
-                    let is_t = matches!(self.sema.get_resolution(*e), Some(Resolution::Type(_)));
-                    (is_t, t, false)
+        let (recv_is_type, recv_ty, is_super) =
+            self.with_suppressed_suggestions(|this| match receiver {
+                MethodRefReceiver::Type(tr) => (true, this.resolve_local_or_type_ref(tr), false),
+                MethodRefReceiver::Expr(e) => {
+                    if let ExprKind::Ident(id) = &this.arena.expr(*e).kind
+                        && this.lookup_local(&id.name).is_none()
+                        && let Some(sym) = Symbol::lookup(&id.name)
+                        && let Some(tv) = this.tv_scope.get(&sym).cloned()
+                    {
+                        (true, tv, false)
+                    } else {
+                        let t = this.check_expr_inner(*e, None, true);
+                        let is_t =
+                            matches!(this.sema.get_resolution(*e), Some(Resolution::Type(_)));
+                        (is_t, t, false)
+                    }
                 }
-            }
-            MethodRefReceiver::Super(_, _) => return None,
-        };
+                MethodRefReceiver::Super(_, _) => (false, Type::Error, true),
+            });
         self.diagnostics.truncate(saved_diags);
+        if is_super {
+            return None;
+        }
         let sam_arity = orig_sam_params.len();
         let candidates = reference_candidates(self.table, &recv_ty, &name.name);
         let mut matching: Vec<&CandidateMethod> = Vec::new();
@@ -10547,7 +10595,7 @@ impl BodyChecker<'_> {
                         let saved_diags = self.diagnostics.items().len();
                         let saved_type = self.sema.get_type(b).clone();
                         let saved_res = self.sema.get_resolution(b).cloned();
-                        let bt = self.check_expr(b, None);
+                        let bt = self.with_suppressed_suggestions(|this| this.check_expr(b, None));
                         let ok = self.diagnostics.items().len() == saved_diags
                             && (bt.is_error() || is_assignable(self.table, formal, &bt));
                         self.diagnostics.truncate(saved_diags);
@@ -10571,7 +10619,8 @@ impl BodyChecker<'_> {
                 let saved_diag_len = self.diagnostics.items().len();
                 let saved_type = self.sema.get_type(expr_id).clone();
                 let saved = self.invocation_switch.replace(phase);
-                let ty = self.check_expr(expr_id, Some(formal));
+                let ty =
+                    self.with_suppressed_suggestions(|this| this.check_expr(expr_id, Some(formal)));
                 self.invocation_switch = saved;
                 let ok = self.diagnostics.items().len() == saved_diag_len
                     && is_assignable(self.table, formal, &ty);
@@ -10587,6 +10636,7 @@ impl BodyChecker<'_> {
                 let saved_uses = self.sema.type_uses.len();
                 let saved_lint = self.lint_enabled;
                 self.lint_enabled = false;
+                self.suppress_suggestions += 1;
                 let raw_ty = if let Some(q) = nc.qualifier {
                     let qt = self.check_expr(q, None);
                     if qt.is_error() {
@@ -10621,6 +10671,7 @@ impl BodyChecker<'_> {
                 } else {
                     self.resolve_local_type(&nc.ty)
                 };
+                self.suppress_suggestions -= 1;
                 self.lint_enabled = saved_lint;
                 self.diagnostics.truncate(saved_diags);
                 self.sema.type_uses.truncate(saved_uses);
@@ -10639,7 +10690,9 @@ impl BodyChecker<'_> {
                 let params = &lam.params;
                 let body = &lam.body;
                 let saved = self.diagnostics.items().len();
-                let ground = self.explicit_lambda_target(formal, params);
+                let ground = self.with_suppressed_suggestions(|this| {
+                    this.explicit_lambda_target(formal, params)
+                });
                 self.diagnostics.truncate(saved);
                 let target_ref = ground.as_ref().unwrap_or(formal);
                 let Some(ft) = self.table.resolve_functional_interface(target_ref) else {
@@ -10671,7 +10724,9 @@ impl BodyChecker<'_> {
                         if matches!(p.ty, TypeRef::Var(_)) || sam_ty.is_error() {
                             continue;
                         }
-                        let mut p_ty = self.resolve_local_or_type_ref(&p.ty);
+                        let mut p_ty = self.with_suppressed_suggestions(|this| {
+                            this.resolve_local_or_type_ref(&p.ty)
+                        });
                         for _ in 0..p.extra_dims {
                             p_ty = Type::Array(Arc::new(p_ty));
                         }
@@ -10742,7 +10797,9 @@ impl BodyChecker<'_> {
                     let saved_lint = self.lint_enabled;
                     let saved_target = self.sema.lambda_targets.get(&expr_id).cloned();
                     self.lint_enabled = false;
-                    let _ = self.check_lambda(expr, params, body, Some(target_ref));
+                    let _ = self.with_suppressed_suggestions(|this| {
+                        this.check_lambda(expr, params, body, Some(target_ref))
+                    });
                     let had_diags = self.diagnostics.items().len() > saved_diags;
                     self.lint_enabled = saved_lint;
                     self.diagnostics.truncate(saved_diags);
@@ -10821,23 +10878,33 @@ impl BodyChecker<'_> {
                 let sam_arity = ft.sam_param_types.len();
                 let saved_diags = self.diagnostics.items().len();
                 let saved_uses = self.sema.type_uses.len();
-                let (recv_is_type, recv_ty) = match receiver {
-                    MethodRefReceiver::Type(tr) => (true, self.resolve_local_or_type_ref(tr)),
-                    MethodRefReceiver::Expr(e) => {
-                        if let ExprKind::Ident(id) = &self.arena.expr(*e).kind
-                            && self.lookup_local(&id.name).is_none()
-                            && let Some(sym) = Symbol::lookup(&id.name)
-                            && let Some(tv) = self.tv_scope.get(&sym).cloned()
-                        {
-                            (true, tv)
-                        } else {
-                            let t = self.check_expr_inner(*e, None, true);
-                            let is_t =
-                                matches!(self.sema.get_resolution(*e), Some(Resolution::Type(_)));
-                            (is_t, t)
+                let Some((recv_is_type, recv_ty)) =
+                    self.with_suppressed_suggestions(|this| match receiver {
+                        MethodRefReceiver::Type(tr) => {
+                            Some((true, this.resolve_local_or_type_ref(tr)))
                         }
-                    }
-                    MethodRefReceiver::Super(_, _) => return true,
+                        MethodRefReceiver::Expr(e) => {
+                            if let ExprKind::Ident(id) = &this.arena.expr(*e).kind
+                                && this.lookup_local(&id.name).is_none()
+                                && let Some(sym) = Symbol::lookup(&id.name)
+                                && let Some(tv) = this.tv_scope.get(&sym).cloned()
+                            {
+                                Some((true, tv))
+                            } else {
+                                let t = this.check_expr_inner(*e, None, true);
+                                let is_t = matches!(
+                                    this.sema.get_resolution(*e),
+                                    Some(Resolution::Type(_))
+                                );
+                                Some((is_t, t))
+                            }
+                        }
+                        MethodRefReceiver::Super(_, _) => None,
+                    })
+                else {
+                    self.diagnostics.truncate(saved_diags);
+                    self.sema.type_uses.truncate(saved_uses);
+                    return true;
                 };
                 self.diagnostics.truncate(saved_diags);
                 self.sema.type_uses.truncate(saved_uses);
@@ -11309,7 +11376,7 @@ impl BodyChecker<'_> {
             }
             let mut diamond_cands: Vec<CandidateMethod> = Vec::new();
             if cls.is_interface() {
-                let tp_names: smallvec::SmallVec<[Symbol; 4]> =
+                let tp_names: smallvec::SmallVec<Symbol, 4> =
                     cls.type_params.iter().map(|tp| tp.name).collect();
                 // Anonymous interface diamond uses a synthetic constructor.
                 // Its bounds must refer to the same inference variables as its return type.
@@ -11587,13 +11654,15 @@ impl BodyChecker<'_> {
         .with_owner_filter(ct.internal_name);
         let saved_diags = self.diagnostics.items().len();
         let saved_uses = self.sema.type_uses.len();
-        for (p, formal) in ps.iter().zip(&template.sam_param_types) {
-            let mut ty = self.resolve_local_or_type_ref(&p.ty);
-            for _ in 0..usize::from(p.extra_dims) + usize::from(p.is_varargs) {
-                ty = Type::Array(Arc::new(ty));
+        self.with_suppressed_suggestions(|this| {
+            for (p, formal) in ps.iter().zip(&template.sam_param_types) {
+                let mut ty = this.resolve_local_or_type_ref(&p.ty);
+                for _ in 0..usize::from(p.extra_dims) + usize::from(p.is_varargs) {
+                    ty = Type::Array(Arc::new(ty));
+                }
+                ctx.constrain_eq(this.table, &ty, formal);
             }
-            ctx.constrain_eq(self.table, &ty, formal);
-        }
+        });
         self.diagnostics.truncate(saved_diags);
         self.sema.type_uses.truncate(saved_uses);
         let solved = ctx.resolve(self.table);
@@ -13933,7 +14002,7 @@ impl BodyChecker<'_> {
         let n_params = cand.subst_params.len();
         let mut inferred_subst: AHashMap<Symbol, Type> = AHashMap::new();
         if !cand.symbol.type_params.is_empty() {
-            let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+            let m_tp_names: smallvec::SmallVec<Symbol, 4> =
                 cand.symbol.type_params.iter().map(|tp| tp.name).collect();
             let mut ictx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
                 (
@@ -14582,7 +14651,7 @@ fn match_method_ref_candidate(
                 .collect(),
         )
     } else {
-        let m_tp_names: smallvec::SmallVec<[Symbol; 4]> =
+        let m_tp_names: smallvec::SmallVec<Symbol, 4> =
             cand.symbol.type_params.iter().map(|tp| tp.name).collect();
         let mut ctx = InferenceContext::new(cand.symbol.type_params.iter().map(|tp| {
             (
@@ -14687,7 +14756,7 @@ fn method_ref_bounds_satisfied(
     cand: &CandidateMethod,
     solved: &AHashMap<Symbol, Type>,
 ) -> bool {
-    let names: smallvec::SmallVec<[Symbol; 4]> =
+    let names: smallvec::SmallVec<Symbol, 4> =
         cand.symbol.type_params.iter().map(|tp| tp.name).collect();
     cand.symbol.type_params.iter().all(|tp| {
         let Some(actual) = solved.get(&tp.name) else {
@@ -15645,7 +15714,7 @@ fn diamond_constructor(
         }
     }
     params.extend(ctor.type_params.iter().cloned());
-    let names: smallvec::SmallVec<[Symbol; 4]> = params.iter().map(|tp| tp.name).collect();
+    let names: smallvec::SmallVec<Symbol, 4> = params.iter().map(|tp| tp.name).collect();
     let tag = |ty: &Type| {
         adapt(ty).tag_type_vars_scoped(&names, Some(cls.internal_name), METHOD_TYPE_VAR_TAG)
     };

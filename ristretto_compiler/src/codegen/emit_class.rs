@@ -1617,7 +1617,7 @@ fn emit_class_with_members(
     // processing ONLY methods with branch targets or exception handlers while sharing one
     // `StackMapEncoder` across all selected methods in the class.
     if options.target_version.requires_stack_map_table() {
-        let mut need_smt_indices: smallvec::SmallVec<[usize; 8]> = smallvec::SmallVec::new();
+        let mut need_smt_indices: smallvec::SmallVec<usize, 8> = smallvec::SmallVec::new();
         for (idx, method) in class_file.methods.iter().enumerate() {
             let (_, needs_smt) = method_code_stack_map_need(method);
             if needs_smt {

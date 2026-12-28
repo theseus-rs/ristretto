@@ -1,10 +1,11 @@
 //! Per-instruction linkage results for invokedynamic (JVMS §5.4.3.6).
+use crate::local_variables::FrameValue;
 use crate::{Error, JavaError, Result, Thread};
 use ahash::AHashSet;
 use dashmap::DashMap;
 use ristretto_classfile::{CONSTRUCTOR_NAME, JavaString};
-use ristretto_classloader::{Class, ClassHeapValue, Method, Object, Value};
-use ristretto_gc::ObjectHeader;
+use ristretto_classloader::{Class, ClassHeapValue, FlatFieldKind, Method, Object, Value};
+use ristretto_gc::{GarbageCollector, ObjectHeader};
 use ristretto_types::Assignable;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -17,7 +18,8 @@ pub struct CallSiteKey {
     /// Retain the defining class so identities cannot be reused while a site is cached.
     pub class: Arc<Class>,
     method: Arc<Method>,
-    instruction_index: usize,
+    /// Raw JVM bytecode byte offset (`bci`) matching `Frame::program_counter()` and `fast_jit`.
+    bci: usize,
 }
 
 impl fmt::Debug for CallSiteKey {
@@ -25,19 +27,16 @@ impl fmt::Debug for CallSiteKey {
         f.debug_struct("CallSiteKey")
             .field("class", &self.class.name())
             .field("method", &self.method.name())
-            .field("instruction_index", &self.instruction_index)
+            .field("bci", &self.bci)
             .finish()
     }
 }
 
 impl CallSiteKey {
-    /// Create a new call site key
-    pub fn new(class: Arc<Class>, method: Arc<Method>, instruction_index: usize) -> Self {
-        Self {
-            class,
-            method,
-            instruction_index,
-        }
+    /// Create a new call site key from `(class, method, bci)`, where `bci` is the raw JVM
+    /// bytecode byte offset (matching `Frame::program_counter()`).
+    pub fn new(class: Arc<Class>, method: Arc<Method>, bci: usize) -> Self {
+        Self { class, method, bci }
     }
 }
 
@@ -45,7 +44,7 @@ impl PartialEq for CallSiteKey {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.class, &other.class)
             && Arc::ptr_eq(&self.method, &other.method)
-            && self.instruction_index == other.instruction_index
+            && self.bci == other.bci
     }
 }
 
@@ -55,7 +54,7 @@ impl Hash for CallSiteKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::ptr::hash(Arc::as_ptr(&self.class), state);
         std::ptr::hash(Arc::as_ptr(&self.method), state);
-        self.instruction_index.hash(state);
+        self.bci.hash(state);
     }
 }
 
@@ -102,9 +101,74 @@ impl LinkageFailure {
     }
 }
 
-type SiteEntry = OnceLock<Result<ClassHeapValue, LinkageFailure>>;
+/// Pre-decoded field-store step for a trivial `java.lang.Object`-subclass constructor:
+/// `aload_0; invokespecial Object.<init>()V; (aload_0; <load param>; putfield f;)* return`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrivialCtorFieldStore {
+    /// Index into the `invokedynamic` call-site argument list (`0..param_count`).
+    pub(crate) param_index: u16,
+    /// Byte offset of the instance field within the flat Immix object layout.
+    pub(crate) byte_offset: u32,
+    /// Storage kind of the flat instance field (including sub-int narrowing / reference barrier).
+    pub(crate) kind: FlatFieldKind,
+    /// True if the target field is declared `volatile`.
+    pub(crate) is_volatile: bool,
+}
 
-#[derive(Debug, Default)]
+/// Cached link-time execution plan for a frozen `ConstantCallSite` targeting a
+/// `DirectMethodHandle$Constructor`.
+#[derive(Debug)]
+pub(crate) struct DirectConstructorPlan {
+    pub(crate) target_class: Arc<Class>,
+    pub(crate) ctor_method: Arc<Method>,
+    pub(crate) type_id: u32,
+    pub(crate) alloc_size: u32,
+    pub(crate) param_count: u16,
+    pub(crate) freeze_final_fields: bool,
+    /// Present when `<init>` is a pure `Object`-subclass field initializer with no calls,
+    /// branches, or exception handlers, enabling zero-frame in-loop construction in `reg_vm`.
+    pub(crate) trivial_stores: Option<Arc<[TrivialCtorFieldStore]>>,
+}
+
+/// Resolved payload stored inside a [`CallSiteCache`] entry.
+#[derive(Debug)]
+enum LinkedCallSite {
+    /// Standard Java `java.lang.invoke.CallSite` object.
+    JavaCallSite(ClassHeapValue),
+    /// Frozen standard `java.lang.invoke.ConstantCallSite` whose target is a pure 0-arg constant
+    /// `BoundMethodHandle` (`constant_*` / `identity_*`), caching both the `CallSite` and its
+    /// immutable constant return value for zero-adapter dispatch in the interpreter, Register VM,
+    /// and Fast-JIT.
+    ConstantValue {
+        call_site: ClassHeapValue,
+        value: ClassHeapValue,
+    },
+    /// Frozen standard `java.lang.invoke.ConstantCallSite` whose target is a
+    /// `DirectMethodHandle$Constructor` allocating a non-unloadable concrete class and running its
+    /// verified `<init>` constructor.
+    DirectConstructor {
+        call_site: ClassHeapValue,
+        plan: Arc<DirectConstructorPlan>,
+    },
+}
+
+/// Resolved result returned to `invokedynamic` callers (interpreter and Fast-JIT).
+#[derive(Clone, Debug)]
+pub(crate) enum ResolvedCallSite {
+    /// Standard Java `java.lang.invoke.CallSite` object.
+    JavaCallSite(Value),
+    /// Frozen `ConstantCallSite` paired with its pre-extracted immutable constant return value.
+    ConstantValue { call_site: Value, value: Value },
+    /// Frozen `ConstantCallSite` paired with its validated direct constructor execution plan.
+    DirectConstructor {
+        call_site: Value,
+        plan: Arc<DirectConstructorPlan>,
+    },
+}
+
+type SiteEntry = OnceLock<Result<LinkedCallSite, LinkageFailure>>;
+
+#[derive(Debug)]
 pub struct CallSiteCache {
     states: DashMap<CallSiteKey, Arc<SiteEntry>, ahash::RandomState>,
     /// Secondary index mapping `class_ptr -> site entries` for O(1) Full GC `trace_for_class`.
@@ -114,19 +178,45 @@ pub struct CallSiteCache {
     /// Per-class cached `MethodHandles.Lookup` (`IMPL_LOOKUP.in(cls)`) keyed by `Arc::as_ptr(cls)`.
     /// Stores a `Weak<Class>` identity witness to prevent ABA reuse if a class drops outside GC unloading.
     lookups: DashMap<usize, (std::sync::Weak<Class>, bool, ClassHeapValue), ahash::RandomState>,
-    /// Cached immutable `MethodType` singletons for descriptors using only primitives and permanent
-    /// public `java.base` classes (`java/lang/Object`, `java/lang/String`, etc.).
+    /// Cached immutable `MethodType` singletons for descriptors using only primitives and
+    /// unconditionally exported public `java.base` classes.
     bootstrap_method_types: DashMap<String, Value, ahash::RandomState>,
+    /// Cached immutable `REF_invokeStatic` `MethodHandle`s for public non-`@CallerSensitive`
+    /// bootstrap methods in `java/lang/invoke` and `java/lang/runtime`.
+    bootstrap_method_handles: DashMap<(String, String, String), Value, ahash::RandomState>,
     unloadable_count: AtomicUsize,
+}
+
+impl Default for CallSiteCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CallSiteCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            states: DashMap::with_hasher_and_shard_amount(ahash::RandomState::new(), 16),
+            states_by_class: DashMap::with_hasher_and_shard_amount(ahash::RandomState::new(), 16),
+            unloadable_states: DashMap::with_hasher_and_shard_amount(ahash::RandomState::new(), 16),
+            lookups: DashMap::with_hasher_and_shard_amount(ahash::RandomState::new(), 16),
+            bootstrap_method_types: DashMap::with_hasher_and_shard_amount(
+                ahash::RandomState::new(),
+                16,
+            ),
+            bootstrap_method_handles: DashMap::with_hasher_and_shard_amount(
+                ahash::RandomState::new(),
+                16,
+            ),
+            unloadable_count: AtomicUsize::new(0),
+        }
     }
 
-    /// Publish a single outcome. Bootstrap code can re-enter the same instruction or
-    /// synchronize with a concurrent bootstrap, so execute it outside the cache lock.
+    /// Publish a single `CallSite` object outcome.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by CallSiteCache unit tests")
+    )]
     pub async fn resolve_with_cache<F, Fut>(
         &self,
         thread: &Thread,
@@ -136,6 +226,34 @@ impl CallSiteCache {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Value>>,
+    {
+        match self
+            .resolve_site_with_cache(thread, key, || async {
+                Ok(ResolvedCallSite::JavaCallSite(resolver().await?))
+            })
+            .await?
+        {
+            ResolvedCallSite::JavaCallSite(site)
+            | ResolvedCallSite::ConstantValue {
+                call_site: site, ..
+            }
+            | ResolvedCallSite::DirectConstructor {
+                call_site: site, ..
+            } => Ok(site),
+        }
+    }
+
+    /// Publish a single outcome. Bootstrap code can re-enter the same instruction or
+    /// synchronize with a concurrent bootstrap, so execute it outside the cache lock.
+    pub(crate) async fn resolve_site_with_cache<F, Fut>(
+        &self,
+        thread: &Thread,
+        key: CallSiteKey,
+        resolver: F,
+    ) -> Result<ResolvedCallSite>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<ResolvedCallSite>>,
     {
         let unrooted = key.class.is_unloadable();
         let class_ptr = Arc::as_ptr(&key.class) as usize;
@@ -162,8 +280,24 @@ impl CallSiteCache {
         }
         if entry.get().is_none() {
             match resolver().await {
-                Ok(site) => {
-                    let stored = ClassHeapValue::from_value(unrooted, site);
+                Ok(outcome) => {
+                    let stored = match outcome {
+                        ResolvedCallSite::JavaCallSite(site) => {
+                            LinkedCallSite::JavaCallSite(ClassHeapValue::from_value(unrooted, site))
+                        }
+                        ResolvedCallSite::ConstantValue { call_site, value } => {
+                            LinkedCallSite::ConstantValue {
+                                call_site: ClassHeapValue::from_value(unrooted, call_site),
+                                value: ClassHeapValue::from_value(unrooted, value),
+                            }
+                        }
+                        ResolvedCallSite::DirectConstructor { call_site, plan } => {
+                            LinkedCallSite::DirectConstructor {
+                                call_site: ClassHeapValue::from_value(unrooted, call_site),
+                                plan,
+                            }
+                        }
+                    };
                     let _ = entry.set(Ok(stored));
                 }
                 Err(error) => {
@@ -195,26 +329,118 @@ impl CallSiteCache {
         Self::published(&entry, thread).await
     }
 
-    async fn published(entry: &SiteEntry, thread: &Thread) -> Result<Value> {
+    /// Lock-free / synchronous fast lookup for an already-linked frozen `ConstantCallSite`
+    /// constant value (used by `reg_vm` `RegOp::IndyConstFast` to avoid exiting to async).
+    ///
+    /// `bci` is the raw JVM bytecode byte offset matching `Frame::program_counter()`.
+    pub(crate) fn get_constant_frame_value_sync(
+        &self,
+        gc: &GarbageCollector,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        bci: usize,
+    ) -> Option<FrameValue> {
+        let key = CallSiteKey::new(Arc::clone(class), Arc::clone(method), bci);
+        let stored_val = {
+            let entry = self.states.get(&key)?;
+            let outcome = entry.value().get()?;
+            match outcome {
+                Ok(LinkedCallSite::ConstantValue { value, .. }) => value.clone(),
+                _ => return None,
+            }
+        };
+        let value = stored_val.to_value()?;
+        let fv = FrameValue::from_value(&value);
+        if let FrameValue::Object(href) = fv
+            && !href.is_null()
+        {
+            gc.shade_flat_header(href.0);
+        }
+        Some(fv)
+    }
+
+    /// Synchronous fast lookup for an already-linked frozen `ConstantCallSite` targeting a
+    /// `DirectMethodHandle$Constructor` (used by `reg_vm` `RegOp::IndyConstructFast`).
+    ///
+    /// `bci` is the raw JVM bytecode byte offset matching `Frame::program_counter()`.
+    pub(crate) fn get_direct_constructor_sync(
+        &self,
+        class: &Arc<Class>,
+        method: &Arc<Method>,
+        bci: usize,
+    ) -> Option<Arc<DirectConstructorPlan>> {
+        let key = CallSiteKey::new(Arc::clone(class), Arc::clone(method), bci);
+        let entry = self.states.get(&key)?;
+        match entry.value().get()? {
+            Ok(LinkedCallSite::DirectConstructor { plan, .. }) => Some(Arc::clone(plan)),
+            _ => None,
+        }
+    }
+
+    async fn published(entry: &SiteEntry, thread: &Thread) -> Result<ResolvedCallSite> {
         match entry
             .get()
             .ok_or_else(|| Error::InternalError("Missing invokedynamic linkage result".into()))?
         {
-            Ok(site) => site
+            Ok(LinkedCallSite::JavaCallSite(site)) => site
                 .to_value()
+                .map(ResolvedCallSite::JavaCallSite)
                 .ok_or_else(|| Error::InternalError("Collected invokedynamic call site".into())),
-            Err(error) => error.replay(thread).await,
+            Ok(LinkedCallSite::ConstantValue { call_site, value }) => {
+                let call_site = call_site.to_value().ok_or_else(|| {
+                    Error::InternalError("Collected invokedynamic call site".into())
+                })?;
+                let value = value.to_value().ok_or_else(|| {
+                    Error::InternalError("Collected invokedynamic constant value".into())
+                })?;
+                Ok(ResolvedCallSite::ConstantValue { call_site, value })
+            }
+            Ok(LinkedCallSite::DirectConstructor { call_site, plan }) => {
+                let call_site = call_site.to_value().ok_or_else(|| {
+                    Error::InternalError("Collected invokedynamic call site".into())
+                })?;
+                Ok(ResolvedCallSite::DirectConstructor {
+                    call_site,
+                    plan: Arc::clone(plan),
+                })
+            }
+            Err(error) => error
+                .replay(thread)
+                .await
+                .map(ResolvedCallSite::JavaCallSite),
         }
     }
 
     fn visit_entry(entry: &SiteEntry, visit: &mut dyn FnMut(*mut ObjectHeader)) {
         if let Some(outcome) = entry.get() {
-            let hdr = match outcome {
-                Ok(site) => site.raw_header(),
-                Err(failure) => failure.message.raw_header(),
-            };
-            if !hdr.is_null() {
-                visit(hdr);
+            match outcome {
+                Ok(
+                    LinkedCallSite::JavaCallSite(site)
+                    | LinkedCallSite::DirectConstructor {
+                        call_site: site, ..
+                    },
+                ) => {
+                    let hdr = site.raw_header();
+                    if !hdr.is_null() {
+                        visit(hdr);
+                    }
+                }
+                Ok(LinkedCallSite::ConstantValue { call_site, value }) => {
+                    let cs_hdr = call_site.raw_header();
+                    if !cs_hdr.is_null() {
+                        visit(cs_hdr);
+                    }
+                    let val_hdr = value.raw_header();
+                    if !val_hdr.is_null() {
+                        visit(val_hdr);
+                    }
+                }
+                Err(failure) => {
+                    let hdr = failure.message.raw_header();
+                    if !hdr.is_null() {
+                        visit(hdr);
+                    }
+                }
             }
         }
     }
@@ -280,6 +506,35 @@ impl CallSiteCache {
             .or_insert(method_type);
     }
 
+    /// Looks up a cached immutable public static bootstrap `MethodHandle`.
+    pub(crate) fn get_bootstrap_method_handle(
+        &self,
+        owner: &str,
+        name: &str,
+        descriptor: &str,
+    ) -> Option<Value> {
+        // Check emptiness first to avoid allocating lookup keys before any handle is cached.
+        if self.bootstrap_method_handles.is_empty() {
+            return None;
+        }
+        self.bootstrap_method_handles
+            .get(&(owner.to_owned(), name.to_owned(), descriptor.to_owned()))
+            .map(|e| e.value().clone())
+    }
+
+    /// Caches an immutable public static bootstrap `MethodHandle`.
+    pub(crate) fn insert_bootstrap_method_handle(
+        &self,
+        owner: String,
+        name: String,
+        descriptor: String,
+        handle: Value,
+    ) {
+        self.bootstrap_method_handles
+            .entry((owner, name, descriptor))
+            .or_insert(handle);
+    }
+
     /// Traces all unrooted `CallSite` entries owned by unloadable classes during Young GC.
     pub(crate) fn trace_all_for_young(&self, visit: &mut dyn FnMut(*mut ObjectHeader)) {
         if self.unloadable_count.load(Ordering::Acquire) == 0 {
@@ -330,9 +585,14 @@ impl CallSiteCache {
             return;
         }
         let mut removed_unloadable = 0usize;
-        self.states.retain(|key, _| {
+        self.states.retain(|key, entry| {
             let class_ptr = Arc::as_ptr(&key.class) as usize;
-            if unloaded_class_ptrs.contains(&class_ptr) {
+            let target_unloaded = matches!(
+                entry.get(),
+                Some(Ok(LinkedCallSite::DirectConstructor { plan, .. }))
+                    if unloaded_class_ptrs.contains(&(Arc::as_ptr(&plan.target_class) as usize))
+            );
+            if unloaded_class_ptrs.contains(&class_ptr) || target_unloaded {
                 if key.class.is_unloadable() {
                     removed_unloadable += 1;
                 }
@@ -368,6 +628,7 @@ impl CallSiteCache {
         self.unloadable_states.clear();
         self.lookups.clear();
         self.bootstrap_method_types.clear();
+        self.bootstrap_method_handles.clear();
         self.unloadable_count.store(0, Ordering::Release);
     }
 

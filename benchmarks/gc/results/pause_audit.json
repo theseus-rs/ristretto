@@ -12,7 +12,7 @@
     "cpu_model": "Intel(R) Core(TM) i9-14900",
     "logical_cpus": 32,
     "memory_gib": 61.5,
-    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
     "java": "openjdk version \"25.0.5.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS)\nOpenJDK 64-Bit Server VM Corretto-25.0.5.1.2 (build 25.0.5.1+2-LTS, mixed mode, sharing)",
     "cpus": [
       0,
@@ -29,33 +29,33 @@
     {
       "workload": "allocation",
       "measured_seconds": 5,
-      "collections_measured_min": 915,
-      "collections_measured_max": 915,
-      "collections_total": 1394,
-      "completed_ops": 108247418,
-      "service_max_us": 718.64,
-      "total_stalls": 2820,
+      "collections_measured_min": 993,
+      "collections_measured_max": 993,
+      "collections_total": 1474,
+      "completed_ops": 110805973,
+      "service_max_us": 123.41,
+      "total_stalls": 2948,
       "dropped_events": 0,
       "open_events": 0,
       "instrumented_capture_complete": true,
       "stalls_by_kind": {
         "allocation_assist": {
-          "completed": 32,
-          "count": 32,
-          "max_ns": 3346663,
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
           "open": 0,
-          "p99_ns": 3346663,
-          "retained": 32,
-          "total_ns": 7884179
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
         },
         "handshake_self_scan": {
-          "completed": 2788,
-          "count": 2788,
-          "max_ns": 3491,
+          "completed": 2948,
+          "count": 2948,
+          "max_ns": 26364,
           "open": 0,
-          "p99_ns": 1271,
-          "retained": 2788,
-          "total_ns": 1606042
+          "p99_ns": 817,
+          "retained": 2948,
+          "total_ns": 1135819
         },
         "make_room_recovery": {
           "completed": 0,
@@ -69,22 +69,22 @@
       },
       "measurement_stalls_by_kind": {
         "allocation_assist": {
-          "completed": 1,
-          "count": 1,
-          "max_ns": 718074,
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
           "open": 0,
-          "p99_ns": 718074,
-          "retained": 1,
-          "total_ns": 718074
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
         },
         "handshake_self_scan": {
-          "completed": 1830,
-          "count": 1830,
-          "max_ns": 2702,
+          "completed": 1986,
+          "count": 1986,
+          "max_ns": 26364,
           "open": 0,
-          "p99_ns": 1283,
-          "retained": 1830,
-          "total_ns": 1083247
+          "p99_ns": 797,
+          "retained": 1986,
+          "total_ns": 769854
         },
         "make_room_recovery": {
           "completed": 0,
@@ -100,42 +100,42 @@
     {
       "workload": "roots",
       "measured_seconds": 5,
-      "collections_measured_min": 898,
-      "collections_measured_max": 898,
-      "collections_total": 1331,
-      "completed_ops": 56842969,
-      "service_max_us": 181.97,
-      "total_stalls": 2840,
+      "collections_measured_min": 968,
+      "collections_measured_max": 968,
+      "collections_total": 1435,
+      "completed_ops": 60822010,
+      "service_max_us": 847.32,
+      "total_stalls": 2907,
       "dropped_events": 0,
       "open_events": 0,
       "instrumented_capture_complete": true,
       "stalls_by_kind": {
         "allocation_assist": {
-          "completed": 177,
-          "count": 177,
-          "max_ns": 740098,
+          "completed": 38,
+          "count": 38,
+          "max_ns": 3011128,
           "open": 0,
-          "p99_ns": 382336,
-          "retained": 177,
-          "total_ns": 3655215
+          "p99_ns": 3011128,
+          "retained": 38,
+          "total_ns": 3626496
         },
         "handshake_self_scan": {
-          "completed": 2662,
-          "count": 2662,
-          "max_ns": 13995,
+          "completed": 2869,
+          "count": 2869,
+          "max_ns": 1623,
           "open": 0,
-          "p99_ns": 1141,
-          "retained": 2662,
-          "total_ns": 1623362
+          "p99_ns": 913,
+          "retained": 2869,
+          "total_ns": 1296380
         },
         "make_room_recovery": {
-          "completed": 1,
-          "count": 1,
-          "max_ns": 5359330,
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
           "open": 0,
-          "p99_ns": 5359330,
-          "retained": 1,
-          "total_ns": 5359330
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
         }
       },
       "measurement_stalls_by_kind": {
@@ -149,13 +149,13 @@
           "total_ns": 0
         },
         "handshake_self_scan": {
-          "completed": 1796,
-          "count": 1796,
-          "max_ns": 13995,
+          "completed": 1936,
+          "count": 1936,
+          "max_ns": 1623,
           "open": 0,
-          "p99_ns": 1151,
-          "retained": 1796,
-          "total_ns": 1111638
+          "p99_ns": 909,
+          "retained": 1936,
+          "total_ns": 874708
         },
         "make_room_recovery": {
           "completed": 0,
@@ -171,33 +171,33 @@
     {
       "workload": "mixed",
       "measured_seconds": 5,
-      "collections_measured_min": 2623,
-      "collections_measured_max": 2623,
-      "collections_total": 3817,
-      "completed_ops": 63134569,
-      "service_max_us": 170.12,
-      "total_stalls": 7642,
+      "collections_measured_min": 2625,
+      "collections_measured_max": 2625,
+      "collections_total": 3773,
+      "completed_ops": 63226541,
+      "service_max_us": 234.55,
+      "total_stalls": 7546,
       "dropped_events": 0,
       "open_events": 0,
       "instrumented_capture_complete": true,
       "stalls_by_kind": {
         "allocation_assist": {
-          "completed": 8,
-          "count": 8,
-          "max_ns": 2817367,
+          "completed": 0,
+          "count": 0,
+          "max_ns": null,
           "open": 0,
-          "p99_ns": 2817367,
-          "retained": 8,
-          "total_ns": 4528021
+          "p99_ns": null,
+          "retained": 0,
+          "total_ns": 0
         },
         "handshake_self_scan": {
-          "completed": 7634,
-          "count": 7634,
-          "max_ns": 16777,
+          "completed": 7546,
+          "count": 7546,
+          "max_ns": 12978,
           "open": 0,
-          "p99_ns": 1268,
-          "retained": 7634,
-          "total_ns": 4380172
+          "p99_ns": 844,
+          "retained": 7546,
+          "total_ns": 2975907
         },
         "make_room_recovery": {
           "completed": 0,
@@ -220,13 +220,13 @@
           "total_ns": 0
         },
         "handshake_self_scan": {
-          "completed": 5246,
-          "count": 5246,
-          "max_ns": 16777,
+          "completed": 5250,
+          "count": 5250,
+          "max_ns": 12978,
           "open": 0,
-          "p99_ns": 1266,
-          "retained": 5246,
-          "total_ns": 2990599
+          "p99_ns": 832,
+          "retained": 5250,
+          "total_ns": 2075759
         },
         "make_room_recovery": {
           "completed": 0,
@@ -242,213 +242,213 @@
     {
       "workload": "reference-array",
       "measured_seconds": 5,
-      "collections_measured_min": 12266,
-      "collections_measured_max": 12266,
-      "collections_total": 16812,
-      "completed_ops": 12065207,
-      "service_max_us": 1619.88,
-      "total_stalls": 49375,
+      "collections_measured_min": 9565,
+      "collections_measured_max": 9565,
+      "collections_total": 13553,
+      "completed_ops": 6934709,
+      "service_max_us": 7025.97,
+      "total_stalls": 27145,
       "dropped_events": 0,
       "open_events": 0,
       "instrumented_capture_complete": true,
       "stalls_by_kind": {
         "allocation_assist": {
-          "completed": 676,
-          "count": 676,
-          "max_ns": 1043992,
+          "completed": 3,
+          "count": 3,
+          "max_ns": 936336,
           "open": 0,
-          "p99_ns": 73362,
-          "retained": 676,
-          "total_ns": 9381996
+          "p99_ns": 936336,
+          "retained": 3,
+          "total_ns": 1024939
         },
         "handshake_self_scan": {
-          "completed": 33622,
-          "count": 33622,
-          "max_ns": 19497,
+          "completed": 27104,
+          "count": 27104,
+          "max_ns": 25132,
           "open": 0,
-          "p99_ns": 679,
-          "retained": 33622,
-          "total_ns": 8246651
+          "p99_ns": 656,
+          "retained": 27104,
+          "total_ns": 6291573
         },
         "make_room_recovery": {
-          "completed": 15077,
-          "count": 15077,
-          "max_ns": 3938121,
+          "completed": 38,
+          "count": 38,
+          "max_ns": 4567667,
           "open": 0,
-          "p99_ns": 620287,
-          "retained": 15077,
-          "total_ns": 3083231612
+          "p99_ns": 4567667,
+          "retained": 38,
+          "total_ns": 80277742
         }
       },
       "measurement_stalls_by_kind": {
         "allocation_assist": {
-          "completed": 489,
-          "count": 489,
-          "max_ns": 99045,
+          "completed": 2,
+          "count": 2,
+          "max_ns": 936336,
           "open": 0,
-          "p99_ns": 73886,
-          "retained": 489,
-          "total_ns": 6091075
+          "p99_ns": 936336,
+          "retained": 2,
+          "total_ns": 963261
         },
         "handshake_self_scan": {
-          "completed": 24533,
-          "count": 24533,
-          "max_ns": 19497,
+          "completed": 19130,
+          "count": 19130,
+          "max_ns": 25132,
           "open": 0,
-          "p99_ns": 661,
-          "retained": 24533,
-          "total_ns": 5882984
+          "p99_ns": 675,
+          "retained": 19130,
+          "total_ns": 4435885
         },
         "make_room_recovery": {
-          "completed": 11055,
-          "count": 11055,
-          "max_ns": 1619163,
+          "completed": 31,
+          "count": 31,
+          "max_ns": 4567667,
           "open": 0,
-          "p99_ns": 591191,
-          "retained": 11055,
-          "total_ns": 2149090080
+          "p99_ns": 4567667,
+          "retained": 31,
+          "total_ns": 72402836
         }
       }
     },
     {
       "workload": "multi-thread",
       "measured_seconds": 5,
-      "collections_measured_min": 619,
-      "collections_measured_max": 619,
-      "collections_total": 863,
-      "completed_ops": 14641066,
-      "service_max_us": 70605.61,
-      "total_stalls": 44412,
+      "collections_measured_min": 682,
+      "collections_measured_max": 682,
+      "collections_total": 954,
+      "completed_ops": 12533968,
+      "service_max_us": 58660.63,
+      "total_stalls": 49333,
       "dropped_events": 0,
       "open_events": 0,
       "instrumented_capture_complete": true,
       "stalls_by_kind": {
         "allocation_assist": {
-          "completed": 36746,
-          "count": 36746,
-          "max_ns": 26190531,
+          "completed": 40850,
+          "count": 40850,
+          "max_ns": 18672117,
           "open": 0,
-          "p99_ns": 3386467,
-          "retained": 36746,
-          "total_ns": 4298513363
+          "p99_ns": 3425549,
+          "retained": 40850,
+          "total_ns": 4543756922
         },
         "handshake_self_scan": {
-          "completed": 6900,
-          "count": 6900,
-          "max_ns": 9659,
+          "completed": 7621,
+          "count": 7621,
+          "max_ns": 1109770,
           "open": 0,
-          "p99_ns": 1816,
-          "retained": 6900,
-          "total_ns": 5821304
+          "p99_ns": 1598,
+          "retained": 7621,
+          "total_ns": 7321658
         },
         "make_room_recovery": {
-          "completed": 766,
-          "count": 766,
-          "max_ns": 80754467,
+          "completed": 862,
+          "count": 862,
+          "max_ns": 149618955,
           "open": 0,
-          "p99_ns": 70604077,
-          "retained": 766,
-          "total_ns": 7732799158
+          "p99_ns": 67166973,
+          "retained": 862,
+          "total_ns": 9528274782
         }
       },
       "measurement_stalls_by_kind": {
         "allocation_assist": {
-          "completed": 25474,
-          "count": 25474,
-          "max_ns": 26190531,
+          "completed": 30119,
+          "count": 30119,
+          "max_ns": 18672117,
           "open": 0,
-          "p99_ns": 3540451,
-          "retained": 25474,
-          "total_ns": 3285145198
+          "p99_ns": 3449620,
+          "retained": 30119,
+          "total_ns": 3385163801
         },
         "handshake_self_scan": {
-          "completed": 4948,
-          "count": 4948,
-          "max_ns": 5034,
+          "completed": 5454,
+          "count": 5454,
+          "max_ns": 1109770,
           "open": 0,
-          "p99_ns": 1837,
-          "retained": 4948,
-          "total_ns": 4228530
+          "p99_ns": 1604,
+          "retained": 5454,
+          "total_ns": 5845290
         },
         "make_room_recovery": {
-          "completed": 571,
-          "count": 571,
-          "max_ns": 80754467,
+          "completed": 604,
+          "count": 604,
+          "max_ns": 149618955,
           "open": 0,
-          "p99_ns": 46183090,
-          "retained": 571,
-          "total_ns": 5057565613
+          "p99_ns": 60748462,
+          "retained": 604,
+          "total_ns": 6627467195
         }
       }
     },
     {
       "workload": "fragmentation",
       "measured_seconds": 5,
-      "collections_measured_min": 1737,
-      "collections_measured_max": 1737,
-      "collections_total": 2437,
-      "completed_ops": 10388009,
-      "service_max_us": 9740.64,
-      "total_stalls": 29118,
+      "collections_measured_min": 2258,
+      "collections_measured_max": 2258,
+      "collections_total": 3136,
+      "completed_ops": 10068816,
+      "service_max_us": 6332.07,
+      "total_stalls": 6415,
       "dropped_events": 0,
       "open_events": 0,
       "instrumented_capture_complete": true,
       "stalls_by_kind": {
         "allocation_assist": {
-          "completed": 23491,
-          "count": 23491,
-          "max_ns": 3832077,
+          "completed": 72,
+          "count": 72,
+          "max_ns": 1265169,
           "open": 0,
-          "p99_ns": 123770,
-          "retained": 23491,
-          "total_ns": 97586585
+          "p99_ns": 1265169,
+          "retained": 72,
+          "total_ns": 5240444
         },
         "handshake_self_scan": {
-          "completed": 4872,
-          "count": 4872,
-          "max_ns": 4767,
+          "completed": 6271,
+          "count": 6271,
+          "max_ns": 24657,
           "open": 0,
-          "p99_ns": 1328,
-          "retained": 4872,
-          "total_ns": 2374858
+          "p99_ns": 981,
+          "retained": 6271,
+          "total_ns": 2573823
         },
         "make_room_recovery": {
-          "completed": 755,
-          "count": 755,
-          "max_ns": 9739384,
+          "completed": 72,
+          "count": 72,
+          "max_ns": 13756003,
           "open": 0,
-          "p99_ns": 6815980,
-          "retained": 755,
-          "total_ns": 2485920124
+          "p99_ns": 13756003,
+          "retained": 72,
+          "total_ns": 274453110
         }
       },
       "measurement_stalls_by_kind": {
         "allocation_assist": {
-          "completed": 16725,
-          "count": 16725,
-          "max_ns": 3824438,
+          "completed": 21,
+          "count": 21,
+          "max_ns": 809284,
           "open": 0,
-          "p99_ns": 84694,
-          "retained": 16725,
-          "total_ns": 56137097
+          "p99_ns": 809284,
+          "retained": 21,
+          "total_ns": 2699691
         },
         "handshake_self_scan": {
-          "completed": 3473,
-          "count": 3473,
-          "max_ns": 4739,
+          "completed": 4515,
+          "count": 4515,
+          "max_ns": 24657,
           "open": 0,
-          "p99_ns": 1323,
-          "retained": 3473,
-          "total_ns": 1666758
+          "p99_ns": 968,
+          "retained": 4515,
+          "total_ns": 1828162
         },
         "make_room_recovery": {
-          "completed": 529,
-          "count": 529,
-          "max_ns": 9739384,
+          "completed": 43,
+          "count": 43,
+          "max_ns": 6330945,
           "open": 0,
-          "p99_ns": 6815980,
-          "retained": 529,
-          "total_ns": 1787228358
+          "p99_ns": 6330945,
+          "retained": 43,
+          "total_ns": 164102357
         }
       }
     }

@@ -1004,7 +1004,7 @@ impl ManagedOccupancy {
 /// Held by a Java frame from before its session checks through its final memory operation.
 #[derive(Debug)]
 pub struct ScopedAccess {
-    sessions: SmallVec<[i64; 2]>,
+    sessions: SmallVec<i64, 2>,
     finished: watch::Sender<()>,
 }
 
@@ -1144,7 +1144,7 @@ impl NativeMemory {
         &self,
         sessions: impl Iterator<Item = i64>,
     ) -> Option<Arc<ScopedAccess>> {
-        let sessions: SmallVec<_> = sessions.collect();
+        let sessions: SmallVec<_, 2> = sessions.collect();
         if sessions.is_empty() {
             return None;
         }

@@ -8,12 +8,12 @@ mod cfg;
 mod ops;
 
 use super::ir::{
-    InvokeOpKind, MAX_REGISTERS, RegCallSite, RegLookupSwitch, RegOp, RegProfile, RegProgram,
-    RegTableSwitch, ReturnNarrow, SyncEntry, SyncSlot,
+    InvokeOpKind, MAX_REGISTERS, RegCallSite, RegIndySite, RegLookupSwitch, RegOp, RegProfile,
+    RegProgram, RegReturnKind, RegTableSwitch, ReturnNarrow, SyncEntry, SyncSlot,
 };
 use cfg::{
-    PendingLookupSwitch, PendingPatch, PendingTableSwitch, SlotCat, VReg, VSlot, analyze_cfg,
-    branch_target_for_offset, compute_param_local_slots, iload_local, local_load_info,
+    PendingLookupSwitch, PendingPatch, PendingTableSwitch, SlotCat, StackCats, VReg, VSlot,
+    analyze_cfg, branch_target_for_offset, compute_param_local_slots, iload_local, local_load_info,
     local_store_index, lookup_method_return_kind, lookup_method_sig, return_narrow_for,
 };
 use ristretto_classfile::ClassFile;
@@ -51,6 +51,7 @@ enum FusionStep {
 struct Lowerer<'a> {
     class_file: &'a ClassFile<'static>,
     method: &'a Method,
+    freeze_final_fields: bool,
     max_locals: u8,
     num_regs: u8,
     ops: Vec<RegOp>,
@@ -59,6 +60,7 @@ struct Lowerer<'a> {
     const_i64: Vec<i64>,
     const_f64: Vec<f64>,
     call_sites: Vec<RegCallSite>,
+    indy_sites: Vec<RegIndySite>,
     call_arg_regs: Vec<u8>,
     patches: Vec<PendingPatch>,
     pending_tables: Vec<PendingTableSwitch>,
@@ -828,7 +830,11 @@ impl Lowerer<'_> {
     ) -> Option<StepOutcome> {
         match ins {
             Instruction::Return => {
-                self.emit(RegOp::ReturnVoid, idx);
+                if self.freeze_final_fields {
+                    self.emit(RegOp::ReturnVoidFreeze, idx);
+                } else {
+                    self.emit(RegOp::ReturnVoid, idx);
+                }
             }
             Instruction::Ireturn => {
                 let sync = self.push_sync(idx);
@@ -858,26 +864,70 @@ impl Lowerer<'_> {
         Some(StepOutcome::reset(idx + 1))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles invokedynamic fast-path lowering alongside monitor and rare async opcodes"
+    )]
     fn lower_fallback_or_monitor(&mut self, ins: &Instruction, idx: usize) -> Option<StepOutcome> {
         // --- Rare/async opcodes delegate cleanly via canonical `Fallback` ---
         match ins {
             Instruction::Invokedynamic(cp) => {
                 let (argc, ret_cat) = lookup_method_sig(self.class_file, *cp, false)?;
                 self.materialize_all(idx)?;
-                self.emit(
-                    RegOp::Fallback {
-                        jvm_idx: u32::try_from(idx).ok()?,
-                    },
-                    idx,
-                );
-                let new_len = self.vstack.len().checked_sub(argc)?;
-                self.vstack.truncate(new_len);
-                if let Some(cat) = ret_cat {
+                let jvm_idx = u32::try_from(idx).ok()?;
+                if argc == 0
+                    && let Some(cat) = ret_cat
+                {
                     let d = self.stack_reg(self.vstack.len())?;
+                    self.emit(RegOp::IndyConstFast { dst: d, jvm_idx }, idx);
                     self.vstack.push(VSlot {
                         vreg: VReg::Reg(d),
                         cat,
                     });
+                } else if argc > 0
+                    && ret_cat == Some(SlotCat::Cat1)
+                    && lookup_method_return_kind(self.class_file, *cp)
+                        == Some(RegReturnKind::Object)
+                    && let Ok(site_idx) = u16::try_from(self.indy_sites.len())
+                    && let Ok(arg_start) = u32::try_from(self.call_arg_regs.len())
+                    && let Ok(arg_len) = u16::try_from(argc)
+                    && let Some(bci) = self
+                        .method
+                        .instruction_offset(idx)
+                        .and_then(|off| u32::try_from(off).ok())
+                {
+                    let sync = self.push_sync(idx);
+                    let stack_arg_base = self.vstack.len().checked_sub(argc)?;
+                    for slot in self.vstack.drain(stack_arg_base..) {
+                        let VReg::Reg(r) = slot.vreg else {
+                            return None;
+                        };
+                        self.call_arg_regs.push(r);
+                    }
+                    let d = self.stack_reg(self.vstack.len())?;
+                    self.vstack.push(VSlot {
+                        vreg: VReg::Reg(d),
+                        cat: SlotCat::Cat1,
+                    });
+                    self.indy_sites.push(RegIndySite {
+                        arg_start,
+                        arg_len,
+                        dst: d,
+                        jvm_idx,
+                        bci,
+                    });
+                    self.emit_with_sync(RegOp::IndyConstructFast { site: site_idx }, sync);
+                } else {
+                    self.emit(RegOp::Fallback { jvm_idx }, idx);
+                    let new_len = self.vstack.len().checked_sub(argc)?;
+                    self.vstack.truncate(new_len);
+                    if let Some(cat) = ret_cat {
+                        let d = self.stack_reg(self.vstack.len())?;
+                        self.vstack.push(VSlot {
+                            vreg: VReg::Reg(d),
+                            cat,
+                        });
+                    }
                 }
                 Some(StepOutcome::advance(idx + 1))
             }
@@ -936,22 +986,29 @@ impl Lowerer<'_> {
 
 /// Lowers `method` into a compact 3-address [`RegProgram`], or returns `None` if the method uses
 /// legacy `jsr`/`ret` subroutines, exceeds 248 registers, or cannot be statically verified.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Single-pass bytecode-to-register lowerer orchestrates CFG, lowering, and target patching"
-)]
 pub(crate) fn lower_method(
     class_file: &ClassFile<'static>,
     method: &Method,
 ) -> Option<Arc<RegProgram>> {
-    let code = method.code();
-    let cfg = analyze_cfg(class_file, method)?;
+    lower_method_with_freeze(class_file, method, false)
+}
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single-pass bytecode-to-register lowerer orchestrates CFG, lowering, and target patching"
+)]
+pub(crate) fn lower_method_with_freeze(
+    class_file: &ClassFile<'static>,
+    method: &Method,
+    freeze_final_fields: bool,
+) -> Option<Arc<RegProgram>> {
+    let code = method.code();
     // Reserve +1 scratch register at the top of the register window for rare dup/swap cycles.
     let total_regs = method.max_locals() + method.max_stack() + 1;
     if total_regs > MAX_REGISTERS || method.max_locals() > 240 {
         return None;
     }
+    let cfg = analyze_cfg(class_file, method)?;
     let max_locals = u8::try_from(method.max_locals()).ok()?;
     let num_regs = u8::try_from(total_regs).ok()?;
     let param_local_slots = compute_param_local_slots(method)?;
@@ -960,6 +1017,7 @@ pub(crate) fn lower_method(
     let mut l = Lowerer {
         class_file,
         method,
+        freeze_final_fields,
         max_locals,
         num_regs,
         ops: Vec::with_capacity(code.len()),
@@ -968,6 +1026,7 @@ pub(crate) fn lower_method(
         const_i64: Vec::new(),
         const_f64: Vec::new(),
         call_sites: Vec::new(),
+        indy_sites: Vec::new(),
         call_arg_regs: Vec::new(),
         patches: Vec::new(),
         pending_tables: Vec::new(),
@@ -982,12 +1041,16 @@ pub(crate) fn lower_method(
     let mut need_canonical_reset = true;
 
     while idx < n {
-        let entry_cats_opt = cfg.entry_cats.get(idx).and_then(Option::as_ref);
-        let Some(entry_cats) = entry_cats_opt else {
+        let entry_cats = cfg
+            .entry_cats
+            .get(idx)
+            .copied()
+            .unwrap_or(StackCats::UNVISITED);
+        if !entry_cats.is_visited() {
             idx += 1;
             need_canonical_reset = true;
             continue;
-        };
+        }
 
         let is_leader = *cfg.is_leader.get(idx).unwrap_or(&false);
         if is_leader && !need_canonical_reset {
@@ -996,11 +1059,11 @@ pub(crate) fn lower_method(
         }
         if is_leader || need_canonical_reset {
             l.vstack.clear();
-            for (depth, &cat) in entry_cats.iter().enumerate() {
+            for depth in 0..entry_cats.len() {
                 let r = l.stack_reg(depth)?;
                 l.vstack.push(VSlot {
                     vreg: VReg::Reg(r),
-                    cat,
+                    cat: entry_cats.get(depth),
                 });
             }
             need_canonical_reset = false;
@@ -1091,8 +1154,7 @@ pub(crate) fn lower_method(
             && cfg
                 .entry_cats
                 .get(patch.target_jvm_idx)
-                .and_then(Option::as_ref)
-                .is_some_and(Vec::is_empty)
+                .is_some_and(|st| st.is_visited() && st.is_empty())
             && jvm_to_reg_pc.get(patch.target_jvm_idx).copied() == Some(target_pc)
             && let Ok(target_jvm_u32) = u32::try_from(patch.target_jvm_idx)
         {
@@ -1157,6 +1219,14 @@ pub(crate) fn lower_method(
         for (k, t) in pl.pairs {
             pairs.push((k, resolve_pc(t)?));
         }
+        // `RegOp::LookupSwitch` dispatches via `binary_search_by_key`; reject unsorted tables
+        // from unverified/synthetic bytecode so execution falls back to `fast_dispatch`.
+        if pairs
+            .windows(2)
+            .any(|w| matches!(w, [(a, _), (b, _)] if a >= b))
+        {
+            return None;
+        }
         lookup_switches.push(RegLookupSwitch {
             default_target,
             pairs: pairs.into_boxed_slice(),
@@ -1177,6 +1247,7 @@ pub(crate) fn lower_method(
         table_switches: table_switches.into_boxed_slice(),
         lookup_switches: lookup_switches.into_boxed_slice(),
         call_sites: l.call_sites.into_boxed_slice(),
+        indy_sites: l.indy_sites.into_boxed_slice(),
         call_arg_regs: l.call_arg_regs.into_boxed_slice(),
         sync_entries: l.sync_entries.into_boxed_slice(),
         sync_slots: l.sync_slots.into_boxed_slice(),

@@ -173,10 +173,8 @@ impl ModuleDescriptor {
         }
         if package.contains('/') {
             self.packages.contains(&package.replace('/', "."))
-        } else if package.contains('.') {
-            self.packages.contains(&package.replace('.', "/"))
         } else {
-            false
+            package.contains('.') && self.packages.contains(&package.replace('.', "/"))
         }
     }
 
@@ -244,7 +242,7 @@ impl ModuleDescriptor {
     /// # Errors
     ///
     /// Returns an error if the class file is not a valid module-info.class.
-    pub fn from_class_file(class_file: &ClassFile<'static>) -> Result<Self> {
+    pub fn from_class_file(class_file: &ClassFile<'_>) -> Result<Self> {
         // Find the Module attribute
         let mut module_attr = None;
         let mut packages_attr = None;

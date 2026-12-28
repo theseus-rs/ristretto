@@ -28,6 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     result
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-entry benchmark harness wiring CLI flags, CDS, execution profile, and GC telemetry"
+)]
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [home, classes, heap, workers, mode, main_class, rest @ ..] = args.as_slice() else {
@@ -75,7 +79,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(archive_path) = &cds_archive {
         config_builder = config_builder.class_data_archive(archive_path.clone());
         if cds_dump {
-            config_builder = config_builder.share_mode(ristretto_vm::ShareMode::Off);
+            config_builder = config_builder.share_mode(ristretto_vm::ShareMode::Dump);
         } else {
             config_builder = config_builder.share_mode(ristretto_vm::ShareMode::On);
         }
@@ -101,8 +105,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if cds_dump && let Some(archive_path) = &cds_archive {
         let stats = vm.dump_class_data_archive(archive_path).await?;
         println!(
-            "RISTRETTO_CDS_DUMP {{\"modules\":{},\"packages\":{},\"resolved_modules\":{},\"classes\":{},\"bytes\":{}}}",
-            stats.modules, stats.packages, stats.resolved_modules, stats.classes, stats.bytes
+            "RISTRETTO_CDS_DUMP {{\"modules\":{},\"packages\":{},\"resolved_modules\":{},\"classes\":{},\"lambda_proxies\":{},\"bytes\":{}}}",
+            stats.modules,
+            stats.packages,
+            stats.resolved_modules,
+            stats.classes,
+            stats.lambda_proxies,
+            stats.bytes
         );
     }
 

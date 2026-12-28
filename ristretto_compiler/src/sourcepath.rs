@@ -1062,7 +1062,7 @@ pub(crate) fn load_dependencies(
         let exported_by = cand
             .rsplit_once('/')
             .and_then(|(pkg, _)| module_exports.get(pkg));
-        let mut probe_buckets: smallvec::SmallVec<[Symbol; 4]> = smallvec::SmallVec::new();
+        let mut probe_buckets: smallvec::SmallVec<Symbol, 4> = smallvec::SmallVec::new();
         if !owner.is_empty() {
             probe_buckets.push(owner);
         }

@@ -18,28 +18,34 @@ use ristretto_types::{Parameters, Result, Thread, VM};
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use tracing::debug;
 
 /// `CDS.IS_DUMPING_ARCHIVE` (`1 << 0`).
 const IS_DUMPING_ARCHIVE: i32 = 1 << 0;
-/// `CDS.IS_DUMPING_DYNAMIC_ARCHIVE` (`1 << 2`).
-const IS_DUMPING_DYNAMIC_ARCHIVE: i32 = 1 << 2;
-/// `CDS.IS_LOGGING_LAMBDA_FORM_INVOKERS` (`1 << 4`).
-const IS_LOGGING_LAMBDA_FORM_INVOKERS: i32 = 1 << 4;
+/// `CDS.IS_LOGGING_LAMBDA_FORM_INVOKERS` (`1 << 3`, verified against `OpenJDK` 25 `CDS.java`).
+const IS_LOGGING_LAMBDA_FORM_INVOKERS: i32 = 1 << 3;
+/// `CDS.IS_USING_ARCHIVE` (`1 << 4`, verified against `OpenJDK` 25 `CDS.java`).
+const IS_USING_ARCHIVE: i32 = 1 << 4;
 
 /// Per-VM Class Data Sharing state tracked across `jdk.internal.misc.CDS` and `VM`.
-pub(crate) struct CdsState {
-    config_status: i32,
-    dumping_archive: bool,
-    dumping_class_list: bool,
-    sharing_enabled: bool,
+#[derive(Debug)]
+pub struct CdsState {
+    config_status: AtomicI32,
+    dumping_archive: AtomicBool,
+    dumping_class_list: AtomicBool,
+    sharing_enabled: AtomicBool,
     archived_modules_defined: AtomicBool,
     lambda_form_invokers: Mutex<Vec<String>>,
 }
 
 impl CdsState {
-    pub(crate) fn for_vm<V: VM>(vm: &V) -> Result<Arc<Self>> {
+    /// Returns the per-VM [`CdsState`], initializing it from runtime arguments if needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the VM's resource manager cannot initialize the entry.
+    pub fn for_vm<V: VM>(vm: &V) -> Result<Arc<Self>> {
         vm.resource_manager().get_or_init(|| {
             let mut config_status = 0i32;
             let mut dumping_archive = false;
@@ -54,21 +60,62 @@ impl CdsState {
                     config_status |= IS_LOGGING_LAMBDA_FORM_INVOKERS;
                 } else if arg.starts_with("-XX:ArchiveClassesAtExit=") {
                     dumping_archive = true;
-                    config_status |= IS_DUMPING_ARCHIVE
-                        | IS_DUMPING_DYNAMIC_ARCHIVE
-                        | IS_LOGGING_LAMBDA_FORM_INVOKERS;
+                    config_status |= IS_DUMPING_ARCHIVE | IS_LOGGING_LAMBDA_FORM_INVOKERS;
                 }
             }
 
             Self {
-                config_status,
-                dumping_archive,
-                dumping_class_list,
-                sharing_enabled: false,
+                config_status: AtomicI32::new(config_status),
+                dumping_archive: AtomicBool::new(dumping_archive),
+                dumping_class_list: AtomicBool::new(dumping_class_list),
+                sharing_enabled: AtomicBool::new(false),
                 archived_modules_defined: AtomicBool::new(false),
                 lambda_form_invokers: Mutex::new(Vec::new()),
             }
         })
+    }
+
+    /// Marks whether this VM is actively using a validated RCDS archive (enabling `OpenJDK`'s
+    /// `LambdaProxyClassArchive.findFromArchive` lookup path on JDK 17, 21, and 25+).
+    pub fn set_using_archive(&self, enabled: bool) {
+        if enabled && !self.dumping_archive.load(Ordering::Acquire) {
+            self.sharing_enabled.store(true, Ordering::Release);
+            self.config_status
+                .fetch_or(IS_USING_ARCHIVE, Ordering::AcqRel);
+        } else {
+            self.sharing_enabled.store(false, Ordering::Release);
+            self.config_status
+                .fetch_and(!IS_USING_ARCHIVE, Ordering::AcqRel);
+        }
+    }
+
+    /// Marks whether this VM is recording classes and lambda proxies for an RCDS dump (enabling
+    /// `OpenJDK`'s `LambdaProxyClassArchive.addToArchive` registration path on JDK 17, 21, and 25+).
+    pub fn set_dumping_archive(&self, enabled: bool) {
+        self.dumping_archive.store(enabled, Ordering::Release);
+        if enabled {
+            self.sharing_enabled.store(false, Ordering::Release);
+            let _ = self
+                .config_status
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some((cur & !IS_USING_ARCHIVE) | IS_DUMPING_ARCHIVE)
+                });
+        } else {
+            self.config_status
+                .fetch_and(!IS_DUMPING_ARCHIVE, Ordering::AcqRel);
+        }
+    }
+
+    /// Returns `true` if this VM is currently recording metadata for a CDS archive dump.
+    #[must_use]
+    pub fn is_dumping_archive(&self) -> bool {
+        self.dumping_archive.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if this VM is actively using a validated CDS archive.
+    #[must_use]
+    pub fn is_using_archive(&self) -> bool {
+        self.sharing_enabled.load(Ordering::Acquire)
     }
 
     pub(crate) fn initialize_class_from_archive(
@@ -76,8 +123,8 @@ impl CdsState {
         _class: Option<&ristretto_classloader::GcObject>,
     ) {
         // Ristretto does not map a pre-archived heap graph, so class static fields are left
-        // untouched for standard `<clinit>` initialization when sharing is disabled.
-        let _ = self.sharing_enabled;
+        // untouched for standard `<clinit>` initialization.
+        let _ = self.sharing_enabled.load(Ordering::Relaxed);
     }
 
     fn log_lambda_form_invoker(&self, line: String) {
@@ -258,7 +305,9 @@ pub fn get_cds_config_status<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
     let state = CdsState::for_vm(&*vm)?;
-    Ok(Some(Value::Int(state.config_status)))
+    Ok(Some(Value::Int(
+        state.config_status.load(Ordering::Acquire),
+    )))
 }
 
 #[intrinsic_method(
@@ -301,7 +350,9 @@ pub fn is_dumping_archive_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
     let state = CdsState::for_vm(&*vm)?;
-    Ok(Some(Value::from(state.dumping_archive)))
+    Ok(Some(Value::from(
+        state.dumping_archive.load(Ordering::Acquire),
+    )))
 }
 
 #[intrinsic_method(
@@ -314,7 +365,9 @@ pub fn is_dumping_class_list_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
     let state = CdsState::for_vm(&*vm)?;
-    Ok(Some(Value::from(state.dumping_class_list)))
+    Ok(Some(Value::from(
+        state.dumping_class_list.load(Ordering::Acquire),
+    )))
 }
 
 #[intrinsic_method(
@@ -327,7 +380,9 @@ pub fn is_sharing_enabled_0<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     let vm = thread.vm()?;
     let state = CdsState::for_vm(&*vm)?;
-    Ok(Some(Value::from(state.sharing_enabled)))
+    Ok(Some(Value::from(
+        state.sharing_enabled.load(Ordering::Acquire),
+    )))
 }
 
 #[intrinsic_method(

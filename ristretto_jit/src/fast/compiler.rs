@@ -37,7 +37,8 @@ use shadow::{LeafShadowMeta, ShadowState, SharedThrowBlocks};
 
 use crate::fast::abi::{
     AllocIc, CallIc, FAST_INVOKE_INTERFACE, FAST_INVOKE_SPECIAL, FAST_INVOKE_STATIC,
-    FAST_INVOKE_VIRTUAL, FastFieldKind, FastShadowFrame, FieldIc, IndyIc, StaticIc, TypeCheckIc,
+    FAST_INVOKE_VIRTUAL, FastFieldKind, FastIcTable, FastShadowFrame, FieldIc, IndyIc, StaticIc,
+    TypeCheckIc,
 };
 use crate::fast::arena::ArenaStats;
 #[cfg(not(target_family = "wasm"))]
@@ -50,10 +51,8 @@ use cranelift::codegen::isa::OwnedTargetIsa;
 use cranelift::prelude::*;
 use ristretto_classfile::{ClassFile, Constant, ConstantPool, FieldAccessFlags, Method};
 use std::any::Any;
-use std::sync::Arc;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
 
 #[cfg(all(debug_assertions, not(target_family = "wasm")))]
 const ENABLE_VERIFIER: &str = "true";
@@ -768,6 +767,10 @@ pub struct FastCompiler {
     #[cfg(target_family = "wasm")]
     helper_decls: crate::fast::arena::HelperDecls,
     stats: Arc<ArenaStats>,
+    /// Shared weak handles to every [`FastIcTable`] produced by this compiler (and its clones)
+    /// so VM teardown can break cyclic `FastFunction -> FastIcTable::owners -> FastFunction`
+    /// references cleanly.
+    ic_tables: Arc<Mutex<Vec<Weak<FastIcTable>>>>,
 }
 
 impl std::fmt::Debug for FastCompiler {
@@ -809,7 +812,37 @@ impl FastCompiler {
         self.stats.compiled_functions.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    pub(super) fn track_ic_table(&self, ic_table: &Arc<FastIcTable>) {
+        let mut guard = self
+            .ic_tables
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 1024 && guard.len().is_power_of_two() {
+            guard.retain(|weak| weak.strong_count() > 0);
+        }
+        guard.push(Arc::downgrade(ic_table));
+    }
+
+    /// Clears strongly retained IC owners across every [`FastIcTable`] produced by this compiler.
+    ///
+    /// Must only be invoked during VM teardown once no thread can execute compiled code from this
+    /// compiler.
+    pub fn release_all_ic_owners(&self) {
+        let tables = {
+            let mut guard = self
+                .ic_tables
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for weak in tables {
+            if let Some(table) = weak.upgrade() {
+                table.clear_owners_recursive();
+            }
+        }
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn live_chunks_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         Arc::clone(&self.stats.live_chunks)
     }

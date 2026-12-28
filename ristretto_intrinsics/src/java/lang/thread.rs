@@ -935,7 +935,7 @@ pub async fn start_0<T: Thread + 'static>(
         // Keep the Java heap alive until the task finishes accessing its thread object.
         let spawn_vm = Arc::downgrade(&vm);
         let keep_vm = (!is_daemon).then(|| vm.clone());
-        let join_handle = tokio::spawn(async move {
+        let task = async move {
             let _completion_guard = CompletionGuard(done_tx);
             let _keep_vm = keep_vm;
             if let Some(spawn_vm_ref) = spawn_vm.upgrade()
@@ -1044,7 +1044,20 @@ pub async fn start_0<T: Thread + 'static>(
                 let _ = spawn_vm.thread_handles().remove(&internal_thread_id).await;
                 spawn_vm.release_thread_resources(internal_thread_id);
             }
-        });
+        };
+        // Spawn onto the VM's persistent multi-threaded Tokio runtime handle when available so
+        // Java threads (including lazily started ReferenceHandler/Finalizer daemons) launched from
+        // a JNI/FFM upcall's temporary current-thread runtime are not aborted when the upcall
+        // returns. Never spawn onto a `CurrentThread` VM handle from an upcall helper thread
+        // because the VM's sole driver thread is blocked waiting for the upcall to return.
+        let join_handle = if let Some(handle) =
+            vm.resource_manager().get::<tokio::runtime::Handle>()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            handle.spawn(task)
+        } else {
+            tokio::spawn(task)
+        };
 
         // Attach the join handle to the pre-registered entry; abort if the VM already halted
         // or if the task already completed and unregistered itself.
@@ -1160,9 +1173,19 @@ pub async fn start_0<T: Thread + 'static>(
             let _ = task.await;
         });
         #[cfg(target_os = "wasi")]
-        tokio::task::spawn_local(async move {
-            let _ = task.await;
-        });
+        {
+            let fut = async move {
+                let _ = task.await;
+            };
+            if let Some(spawner) = vm
+                .resource_manager()
+                .get::<ristretto_types::WasiLocalSpawner>()
+            {
+                spawner.spawn(fut);
+            } else {
+                tokio::task::spawn_local(fut);
+            }
+        }
     }
 
     Ok(None)

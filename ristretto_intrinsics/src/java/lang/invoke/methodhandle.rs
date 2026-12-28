@@ -37,7 +37,7 @@ async fn invoke_handle<T: Thread + 'static>(
     mut parameters: Parameters,
     operation: &str,
 ) -> Result<Option<Value>> {
-    let call_site_type = parameters.call_site_type.take();
+    let call_site_type = parameters.take_call_site_type();
     let mut arguments = parameters.into_vec();
     let arg_count = arguments.len();
     let handle = arguments
@@ -82,22 +82,19 @@ async fn invoke_handle<T: Thread + 'static>(
         // (or `allocateInstance` / `fieldOffset` / `Unsafe`) bytecode trampoline.
         // For `DirectMethodHandle$Special`, only bypass when `caller` is confirmed non-interface
         // (interface special handles require `checkReceiver` -> `IncompatibleClassChangeError`).
-        let special_caller_is_non_interface =
-            if cls_name == "java/lang/invoke/DirectMethodHandle$Special" {
-                handle_ref
-                    .value("caller")
-                    .ok()
-                    .filter(|v| !v.is_null())
-                    .and_then(|caller_mirror| {
-                        let vm = thread.vm().ok()?;
-                        let reg = ClassRegistry::for_vm(&*vm).ok()?;
-                        let cls = reg.class(&caller_mirror)?;
-                        Some(!cls.is_interface())
-                    })
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+        let special_caller_is_non_interface = cls_name
+            == "java/lang/invoke/DirectMethodHandle$Special"
+            && handle_ref
+                .value("caller")
+                .ok()
+                .filter(|v| !v.is_null())
+                .and_then(|caller_mirror| {
+                    let vm = thread.vm().ok()?;
+                    let reg = ClassRegistry::for_vm(&*vm).ok()?;
+                    let cls = reg.class(&caller_mirror)?;
+                    Some(!cls.is_interface())
+                })
+                .unwrap_or(false);
         let direct = if direct_ctor.is_some() {
             None
         } else if matches!(

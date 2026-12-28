@@ -1,6 +1,7 @@
 use crate::thread::Thread;
 use crate::{JavaObject, Result};
 use ahash::AHashMap;
+use portable_atomic::{AtomicU64, Ordering as PortableOrdering};
 use ristretto_classfile::{JavaStr, JavaString};
 use ristretto_classloader::{GcObjectWeak, Value};
 use ristretto_gc::ReferenceKind;
@@ -19,6 +20,7 @@ const PRUNE_INTERVAL: usize = 1024;
 pub struct StringPool {
     strings: RwLock<AHashMap<JavaString, GcObjectWeak>>,
     inserts_since_prune: AtomicUsize,
+    last_pruned_cycle: AtomicU64,
 }
 
 impl StringPool {
@@ -28,6 +30,7 @@ impl StringPool {
         Self {
             strings: RwLock::new(AHashMap::default()),
             inserts_since_prune: AtomicUsize::new(0),
+            last_pruned_cycle: AtomicU64::new(0),
         }
     }
 
@@ -40,9 +43,42 @@ impl StringPool {
         weak.upgrade()
     }
 
-    fn lookup_live(&self, key: &JavaStr) -> Option<Value> {
+    pub(crate) fn lookup_live(&self, key: &JavaStr) -> Option<Value> {
         self.lookup_live_object(key)
             .map(|obj| Value::Object(Some(obj)))
+    }
+
+    /// Synchronously resolves or interns a constant-pool `JavaStr` directly in the current
+    /// thread's TLAB without leaving the interpreter sync loop or boxing an async future.
+    ///
+    /// Returns `None` if `java.lang.String` is not yet initialized, the string exceeds the TLAB
+    /// fast-path limit, or the current thread's TLAB needs a refill (caller falls back to async).
+    pub(crate) fn try_intern_java_str_sync(
+        &self,
+        vm: &crate::VM,
+        string: &JavaStr,
+    ) -> Option<Value> {
+        if let Some(live) = self.lookup_live(string) {
+            return Some(live);
+        }
+        let str_class = if let Some(cached) = vm.cached_string_class() {
+            cached
+        } else {
+            let cls = vm
+                .root_class_loader()
+                .find_loaded_local_sync(JavaStr::try_from_str("java/lang/String").ok()?)?;
+            if !cls.is_initialized().ok()? {
+                return None;
+            }
+            vm.cache_string_class(cls);
+            vm.cached_string_class()?
+        };
+        let value = vm.string_factory().try_create_java_str_tlab(
+            str_class,
+            vm.garbage_collector(),
+            string,
+        )?;
+        Some(self.insert_or_get_live(string.to_java_string(), value))
     }
 
     /// Publishes a newly allocated string object into the pool, returning any concurrently
@@ -70,8 +106,15 @@ impl StringPool {
             };
             let Some(existing) = existing else {
                 let count = self.inserts_since_prune.fetch_add(1, Ordering::Relaxed) + 1;
-                if count.is_multiple_of(PRUNE_INTERVAL) {
-                    self.prune_cleared();
+                if count.is_multiple_of(PRUNE_INTERVAL)
+                    && let Some(gc) = obj.collector().upgrade()
+                {
+                    let cycle = gc.cycle_count();
+                    if cycle != self.last_pruned_cycle.load(PortableOrdering::Relaxed) {
+                        self.last_pruned_cycle
+                            .store(cycle, PortableOrdering::Relaxed);
+                        self.prune_cleared();
+                    }
                 }
                 return value;
             };
@@ -299,5 +342,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_string_pool_try_intern_java_str_sync() -> Result<()> {
+        let (vm, thread) = thread().await?;
+        let pool = StringPool::new();
+        // Ensure `java.lang.String` is loaded and cached before testing the sync TLAB path.
+        let _ = "init-string-class".to_object(&thread).await?;
+        let gc = vm.garbage_collector();
+        let ctx = gc.register_context();
+
+        for input in [
+            "",
+            "sync-ldc-ascii",
+            "caf\u{00e9}",
+            "\u{2030}\u{221e}\u{2212}",
+            "a\0b",
+            "\u{1f600}",
+        ] {
+            let js = JavaString::from(input);
+            let sync_val = ctx.with(|| -> Result<Value> {
+                let _prime = ristretto_classloader::GcObject::try_from_primitive_slice(
+                    gc,
+                    ristretto_gc::TYPE_ID_BYTE_ARRAY,
+                    &[0i8; 8],
+                )?;
+                Ok(pool
+                    .try_intern_java_str_sync(&vm, &js)
+                    .expect("sync TLAB interning should succeed once String is initialized"))
+            })?;
+            assert_eq!(sync_val.as_string()?, input);
+            let async_val = pool.intern_java_str(&thread, &js).await?;
+            assert_same_string(&sync_val, &async_val);
+            let sync_hit = pool
+                .try_intern_java_str_sync(&vm, &js)
+                .expect("second sync interning should hit pool");
+            assert_same_string(&sync_val, &sync_hit);
+        }
+        Ok(())
     }
 }

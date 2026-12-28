@@ -1,16 +1,48 @@
 //! Value extraction, narrowing, inline-call eligibility, stack materialization, and cold
 //! execution helpers for the Register-Based Bytecode VM.
 
-use super::super::ir::{InvokeOpKind, RegCallSite, RegProgram, ReturnNarrow, SyncSlot};
-use super::super::{CachedRegMethod, RegCallIcTarget, RegFrameEntry};
+use super::super::ir::{InvokeOpKind, RegCallSite, ReturnNarrow, SyncSlot};
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+use super::super::ir::{
+    JIT_STATE_COMPILED, JIT_STATE_ENQUEUED, JIT_STATE_MISSING, JIT_STATE_REJECTED, RegProgram,
+};
+use super::super::{CachedRegMethod, RegFrameEntry};
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+use super::super::{JIT_FLAG_CLINIT, JIT_FLAG_JDK, JIT_FLAG_STAY_INLINE, JIT_FLAG_VECTOR_SUPPORT};
 use super::RegBatchOutcome;
 use crate::Error::{InternalError, InvalidOperand};
 use crate::JavaError::NullPointerException;
-use crate::flat_fast;
-use crate::frame::BatchExit;
-use crate::intrinsic_methods::BoundIntrinsic;
+use crate::field_ref_cache::{FieldRefEntry, ResolvedFieldRef};
+use crate::flat_fast::{self, AllocRefEntry};
+use crate::frame::{BatchExit, CallParameters, ExecutionResult, IntrinsicBinding, MethodCall};
+use crate::intrinsic_methods::{BoundIntrinsic, IntrinsicMethod};
 use crate::local_variables::FrameValue;
-use crate::method_ref_cache::InvokeKind;
+use crate::method_ref_cache::{InvokeKind, MethodRefEntry, ReceiverTarget, ResolvedMethodRef};
+use crate::reference_cache::ClassReferences;
 use crate::thread::{JavaStack, Thread};
 use crate::{Result, VM};
 use ristretto_classfile::attributes::Instruction;
@@ -19,14 +51,17 @@ use ristretto_classloader::{Class, FastArrayAccess, Method, Value};
 use ristretto_gc::{GarbageCollector, HeapRef};
 use ristretto_intrinsics::java::lang::invoke::methodhandlenatives::MemberNameFlags;
 use ristretto_types::ClassRegistry;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 
 /// Resolved call target returned by [`resolve_invoke_ic_miss`].
 pub(super) struct ResolvedRegInvoke {
     pub(super) class: Arc<Class>,
     pub(super) method: Arc<Method>,
     pub(super) intrinsic: Option<BoundIntrinsic>,
+    pub(super) fast_intrinsic: Option<ristretto_types::FastIntrinsicMethod<Thread>>,
     pub(super) callee: Option<Arc<CachedRegMethod>>,
+    pub(super) is_object_init: bool,
 }
 
 /// Polymorphic `MethodHandle` entry kind eligible for synchronous in-loop Register-VM dispatch.
@@ -185,34 +220,605 @@ pub(super) fn dcmp(a: f64, b: f64, nan_val: i32) -> i32 {
     }
 }
 
-/// Checks if `target_method` is eligible to be pushed directly onto the in-loop Register-VM stack
-/// without leaving `run_sync_interpreter`.
-#[inline]
+/// Synchronously resolves a cached or cold single-slot `ldc`/`ldc_w` constant without
+/// materializing the Register-VM stack or pinning `ActiveFrame`.
+#[cold]
+#[inline(never)]
 #[expect(
     clippy::too_many_lines,
-    reason = "evaluates Register-VM inline eligibility, JIT handoff thresholds, and background Tier-1 enqueue"
+    reason = "handles cached ldc hits plus synchronous cold String/Class mirror lookups"
 )]
-pub(super) fn can_inline_call_in_reg_vm(
+pub(super) fn try_resolve_ldc_sync(
     vm: &VM,
-    class: &Arc<Class>,
-    method: &Arc<Method>,
-    in_continuation: bool,
-    is_interpreted: bool,
-    program: &RegProgram,
-) -> bool {
-    if method.is_native()
-        || method.is_abstract()
-        || method.is_scoped_memory_access()
-        || method
-            .access_flags()
-            .contains(MethodAccessFlags::SYNCHRONIZED)
+    caller: &Arc<Class>,
+    method: &Method,
+    cached: &CachedRegMethod,
+    cp_idx: u16,
+) -> Option<(FrameValue, Option<Value>)> {
+    if cached.invalidated.load(Ordering::Acquire) {
+        return None;
+    }
+    let cf_owned;
+    let cf = if let Some(shared) = method.class_file() {
+        shared.as_ref()
+    } else {
+        cf_owned = caller.current_class_file();
+        cf_owned.as_ref()
+    };
+    if matches!(
+        cf.constant_pool.get(cp_idx),
+        Some(ristretto_classfile::Constant::Dynamic { .. })
+    ) {
+        // Dynamic constants store boxed values in `resolved_constants` and require descriptor-based
+        // unboxing in `ldc.rs` for primitive types.
+        return None;
+    }
+
+    let table = if let Some(table) = cached.resolved_constants.get() {
+        if table.is_invalidated() {
+            return None;
+        }
+        Some(table)
+    } else {
+        vm.resolved_constants
+            .try_for_class_file(caller, method.class_file())
+            .filter(|table| !table.is_invalidated())
+            .map(|table| cached.resolved_constants.get_or_init(|| table))
+            .filter(|table| !table.is_invalidated())
+    };
+    if let Some(table) = table
+        && let Some(entry) = table.get(cp_idx).and_then(OnceLock::get)
+        && let Ok(chv) = entry.as_ref()
     {
+        if let ristretto_classloader::ClassHeapValue::Strong(Value::Object(Some(obj))) = chv {
+            return Some((FrameValue::Object(obj.heap_ref()), None));
+        }
+        let val = chv.to_value()?;
+        let fv = FrameValue::from_value(&val);
+        return Some((fv, Some(val)));
+    }
+
+    if caller.has_constant_pool_patches() {
+        return None;
+    }
+    match cf.constant_pool.get(cp_idx) {
+        Some(ristretto_classfile::Constant::Integer(v)) => Some((FrameValue::Int(*v), None)),
+        Some(ristretto_classfile::Constant::Float(v)) => Some((FrameValue::Float(*v), None)),
+        Some(ristretto_classfile::Constant::String(utf8_idx)) => {
+            let utf8 = cf.constant_pool.try_get_utf8(*utf8_idx).ok()?;
+            let value = vm.string_pool().try_intern_java_str_sync(vm, utf8)?;
+            let Value::Object(Some(obj)) = &value else {
+                return None;
+            };
+            let href = obj.heap_ref();
+            let table = cached.resolved_constants.get_or_init(|| {
+                vm.resolved_constants
+                    .for_class_file(caller, method.class_file())
+            });
+            if table.is_invalidated() {
+                return None;
+            }
+            let unloadable = caller.is_unloadable();
+            let keep_alive = unloadable.then(|| value.clone());
+            if let Some(entry) = table.get(cp_idx) {
+                let _ = entry.get_or_init(|| {
+                    Box::new(Ok(ristretto_classloader::ClassHeapValue::from_value(
+                        unloadable, value,
+                    )))
+                });
+            }
+            Some((FrameValue::Object(href), keep_alive))
+        }
+        Some(ristretto_classfile::Constant::Class(cls_idx)) => {
+            let class_name = cf.constant_pool.try_get_utf8(*cls_idx).ok()?;
+            let target = crate::instruction::method_resolver::try_resolve_symbolic_class_sync(
+                vm, caller, class_name,
+            )?;
+            if !target.is_mirror_registered() {
+                return None;
+            }
+            let value = target.object().ok()??;
+            let Value::Object(Some(mirror)) = &value else {
+                return None;
+            };
+            if *vm.java_class_file_version() > ristretto_classfile::JAVA_8 {
+                let expected = target.canonical_module_header();
+                if expected.is_null() {
+                    return None;
+                }
+                let view = value.as_object_ref().ok()?;
+                let mod_slot = vm.class_module_slot(view.class())?;
+                let Value::Object(Some(current_mod)) = view.value_at_slot(mod_slot).ok()? else {
+                    return None;
+                };
+                if current_mod.header_ptr() != expected {
+                    return None;
+                }
+            }
+            let href = mirror.heap_ref();
+            let keep_alive = if vm.is_initializing() {
+                Some(value)
+            } else {
+                let table = cached.resolved_constants.get_or_init(|| {
+                    vm.resolved_constants
+                        .for_class_file(caller, method.class_file())
+                });
+                if table.is_invalidated() {
+                    return None;
+                }
+                let unloadable = caller.is_unloadable();
+                let keep = unloadable.then(|| value.clone());
+                if let Some(entry) = table.get(cp_idx) {
+                    let _ = entry.get_or_init(|| {
+                        Box::new(Ok(ristretto_classloader::ClassHeapValue::from_value(
+                            unloadable, value,
+                        )))
+                    });
+                }
+                keep
+            };
+            Some((FrameValue::Object(href), keep_alive))
+        }
+        _ => None,
+    }
+}
+
+/// Synchronously resolves a cold field reference when the declaring class is already loaded and
+/// accessible, populating `field_refs` in place.
+#[cold]
+#[inline(never)]
+pub(super) fn try_resolve_field_sync<'a>(
+    vm: &VM,
+    caller: &Arc<Class>,
+    method: &Method,
+    field_refs: &'a ClassReferences<FieldRefEntry>,
+    cp: u16,
+    is_static: bool,
+) -> Option<&'a Arc<ResolvedFieldRef>> {
+    if crate::jvmti::any_field_watches_active() || field_refs.is_invalidated() {
+        return None;
+    }
+    let entry = field_refs.get(cp)?;
+    if let Some(existing) = entry.get() {
+        return existing.check_kind(is_static).is_ok().then_some(existing);
+    }
+    let cf_owned;
+    let cf = if let Some(shared) = method.class_file() {
+        shared.as_ref()
+    } else {
+        cf_owned = caller.current_class_file();
+        cf_owned.as_ref()
+    };
+    let _ = crate::field_ref_cache::try_resolve_field_ref_sync(vm, caller, cf, entry, cp)?;
+    let resolved = entry.get()?;
+    resolved.check_kind(is_static).is_ok().then_some(resolved)
+}
+
+/// Synchronously resolves a cold `new` target class when already loaded and initialized.
+#[cold]
+#[inline(never)]
+pub(super) fn try_resolve_new_sync(
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    caller: &Arc<Class>,
+    method: &Method,
+    alloc_refs: &ClassReferences<AllocRefEntry>,
+    cp: u16,
+) -> Option<(u32, usize, u64)> {
+    if alloc_refs.is_invalidated() {
+        return None;
+    }
+    let entry = alloc_refs.get(cp)?;
+    if entry.instance().is_some() {
+        return None;
+    }
+    let cf_owned;
+    let cf = if let Some(shared) = method.class_file() {
+        shared.as_ref()
+    } else {
+        cf_owned = caller.current_class_file();
+        cf_owned.as_ref()
+    };
+    let name = cf.constant_pool.try_get_class(cp).ok()?;
+    let class =
+        crate::instruction::method_resolver::try_resolve_symbolic_class_sync(vm, caller, name)?;
+    if crate::instruction::check_new_target(&class).is_err()
+        || !matches!(class.is_initialized(), Ok(true))
+    {
+        return None;
+    }
+    let (Ok(type_id), Ok(layout)) = (class.gc_type_id(gc), class.instance_layout()) else {
+        return None;
+    };
+    let size = layout.instance_size as usize;
+    let extra_flags = if layout.reference_kind.is_some() {
+        ristretto_gc::IS_REFERENCE_BIT
+    } else {
+        0
+    };
+    entry.set_instance((type_id, size, extra_flags, class));
+    (extra_flags == 0 && size <= ristretto_gc::arena::MAX_IMMIX_OBJECT_SIZE).then_some((
+        type_id,
+        size,
+        extra_flags,
+    ))
+}
+
+/// Synchronously resolves a cold `anewarray` target array class when already loaded.
+#[cold]
+#[inline(never)]
+pub(super) fn try_resolve_anewarray_sync(
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    caller: &Arc<Class>,
+    method: &Method,
+    alloc_refs: &ClassReferences<AllocRefEntry>,
+    cp: u16,
+) -> Option<u32> {
+    if alloc_refs.is_invalidated() {
+        return None;
+    }
+    let entry = alloc_refs.get(cp)?;
+    if entry.ref_array().is_some() {
+        return None;
+    }
+    let cf_owned;
+    let cf = if let Some(shared) = method.class_file() {
+        shared.as_ref()
+    } else {
+        cf_owned = caller.current_class_file();
+        cf_owned.as_ref()
+    };
+    let name = cf.constant_pool.try_get_class(cp).ok()?;
+    let component =
+        crate::instruction::method_resolver::try_resolve_symbolic_class_sync(vm, caller, name)?;
+    let array_name_str = if component.is_array() {
+        ["[", component.name()].concat()
+    } else {
+        ["[L", component.name(), ";"].concat()
+    };
+    let array_name = ristretto_classfile::JavaStr::try_from_str(&array_name_str).ok()?;
+    let array_class = match component.class_loader() {
+        Ok(Some(loader)) => loader.find_loaded_local_sync(array_name),
+        Ok(None) => vm.root_class_loader().find_loaded_local_sync(array_name),
+        Err(_) => return None,
+    }?;
+    if !array_class.is_linked() {
+        return None;
+    }
+    let type_id = array_class.gc_type_id(gc).ok()?;
+    entry.set_ref_array((type_id, array_class));
+    Some(type_id)
+}
+
+/// Synchronously resolves and evaluates a `checkcast` or `instanceof` subtype check (including
+/// interfaces and non-final superclasses) without leaving `execute_reg_batch`.
+#[cold]
+#[inline(never)]
+pub(super) fn try_check_type_sync(
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    caller: &Arc<Class>,
+    method: &Method,
+    alloc_refs: &ClassReferences<AllocRefEntry>,
+    cp: u16,
+    href: HeapRef,
+) -> Option<bool> {
+    let cf_owned;
+    let cf = if let Some(shared) = method.class_file() {
+        shared.as_ref()
+    } else {
+        cf_owned = caller.current_class_file();
+        cf_owned.as_ref()
+    };
+    let name = cf.constant_pool.try_get_class(cp).ok()?;
+    let target =
+        crate::instruction::method_resolver::try_resolve_symbolic_class_sync(vm, caller, name)?;
+    if !alloc_refs.is_invalidated()
+        && let Some(entry) = alloc_refs.get(cp)
+        && entry.type_check().is_none()
+    {
+        crate::instruction::cache_type_check_entry(entry, &target, gc);
+    }
+    let obj_class = flat_fast::header_class(gc, href)?;
+    ristretto_types::is_assignable_from_sync(&target, &obj_class)
+        .ok()
+        .flatten()
+}
+
+/// Synchronously resolves a cold method reference in `method_refs`.
+#[cold]
+#[inline(never)]
+fn try_resolve_method_ref_sync_reg(
+    vm: &VM,
+    caller: &Arc<Class>,
+    method: &Method,
+    method_refs: &ClassReferences<MethodRefEntry>,
+    cp: u16,
+    kind: InvokeKind,
+) -> Option<Arc<ResolvedMethodRef>> {
+    if method_refs.is_invalidated() {
+        return None;
+    }
+    let entry = method_refs.get(cp)?;
+    if let Some(existing) = entry.get(kind) {
+        return Some(existing.clone());
+    }
+    let cf_owned;
+    let cf = if let Some(shared) = method.class_file() {
+        shared.as_ref()
+    } else {
+        cf_owned = caller.current_class_file();
+        cf_owned.as_ref()
+    };
+    crate::instruction::method_resolver::try_resolve_method_ref_sync(
+        vm, caller, cf, entry, cp, kind,
+    )
+}
+
+/// Synchronously selects and caches a virtual/interface receiver target when `dispatch` misses.
+#[cold]
+#[inline(never)]
+fn try_resolve_receiver_target_sync(
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    resolved: &ResolvedMethodRef,
+    recv_href: HeapRef,
+    kind: InvokeKind,
+) -> Option<(Arc<Class>, Arc<Method>, Option<BoundIntrinsic>)> {
+    let tid = flat_fast::header_type_id(recv_href);
+    let receiver_class = flat_fast::header_class(gc, recv_href)?;
+    if receiver_class.is_interface() {
+        return None;
+    }
+    if kind == InvokeKind::Interface
+        && !matches!(
+            ristretto_types::is_assignable_from_sync(&resolved.referenced_class, &receiver_class),
+            Ok(Some(true))
+        )
+    {
+        return None;
+    }
+    let target_desc = ristretto_classloader::ResolvedMethod {
+        declaring_class: resolved.declaring_class.clone(),
+        method: resolved.method.clone(),
+    };
+    let selected = receiver_class.select_method(&target_desc).ok()?;
+    if selected.method.is_static() || selected.method.is_abstract() {
+        return None;
+    }
+    if kind == InvokeKind::Interface
+        && !selected.method.is_public()
+        && !selected.method.is_private()
+    {
+        return None;
+    }
+    let intrinsic = vm
+        .method_registry()
+        .bind(selected.declaring_class.name(), &selected.method)
+        .ok()?;
+    let can_inline_interpret =
+        crate::method_ref_cache::method_can_inline_interpret(&selected.method, intrinsic);
+    let ret = (
+        selected.declaring_class.clone(),
+        selected.method.clone(),
+        intrinsic,
+    );
+    resolved.dispatch.store(ReceiverTarget {
+        receiver_type_id: tid,
+        receiver_class,
+        class: selected.declaring_class,
+        method: selected.method,
+        intrinsic,
+        can_inline_interpret,
+    });
+    Some(ret)
+}
+
+/// Cold slow-path refreshing a method's packed `(fast_cache_epoch << 2) | jit_state` entry after
+/// `Compiler::fast_cache` mutates.
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+#[cold]
+#[inline(never)]
+fn refresh_reg_jit_state(
+    compiler: &crate::jit::Compiler,
+    class: &Class,
+    method: &Arc<Method>,
+    program: &RegProgram,
+    epoch: u32,
+) -> u32 {
+    let fresh = match compiler.fast_cache_state(class, method) {
+        crate::jit::FastCacheState::Missing => {
+            if compiler.is_tier1_in_flight(method) {
+                JIT_STATE_ENQUEUED
+            } else {
+                JIT_STATE_MISSING
+            }
+        }
+        crate::jit::FastCacheState::Compiled => JIT_STATE_COMPILED,
+        crate::jit::FastCacheState::Rejected => JIT_STATE_REJECTED,
+    };
+    program
+        .profile
+        .jit_state_epoch
+        .store((epoch << 2) | fresh, Ordering::Release);
+    fresh
+}
+
+/// JIT-mode eligibility check for pushing `method` onto the in-loop Register-VM stack.
+#[cfg(all(
+    not(target_family = "wasm"),
+    target_endian = "little",
+    target_pointer_width = "64",
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_os = "dragonfly",
+        target_os = "solaris"
+    ))
+))]
+#[inline]
+fn record_and_enqueue_reg_vm_tier1(
+    vm: &VM,
+    compiler: &crate::jit::Compiler,
+    cached: &CachedRegMethod,
+    threshold: u32,
+) {
+    let profile = &cached.program.profile;
+    let epoch = compiler.fast_cache_epoch();
+    let enqueued_tag = (epoch << 2) | JIT_STATE_ENQUEUED;
+    if profile.jit_state_epoch.load(Ordering::Acquire) == enqueued_tag {
+        return;
+    }
+    let inv = profile.invocations.load(Ordering::Relaxed);
+    let next = inv.saturating_add(1);
+    if next >= threshold {
+        if compiler.enqueue_tier1(vm, &cached.class, &cached.method) {
+            profile.invocations.store(next, Ordering::Relaxed);
+            profile
+                .jit_state_epoch
+                .store(enqueued_tag, Ordering::Release);
+        } else {
+            // Back off briefly on transient queue saturation so subsequent calls retry
+            // instead of permanently suppressing Tier-1 compilation.
+            profile
+                .invocations
+                .store(threshold.saturating_sub(16), Ordering::Relaxed);
+        }
+    } else {
+        profile.invocations.store(next, Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(
+    target_family = "wasm",
+    all(
+        target_endian = "little",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_os = "dragonfly",
+            target_os = "solaris"
+        ))
+    )
+))]
+#[inline]
+fn can_inline_call_in_reg_vm_jit(vm: &VM, cached: &CachedRegMethod) -> bool {
+    let Some(compiler) = vm.compiler() else {
+        return true;
+    };
+    if compiler.is_bootstrapping() {
+        return true;
+    }
+    let program = &cached.program;
+    let flags = cached.jit_flags;
+    let stay_inline = (flags & JIT_FLAG_STAY_INLINE) != 0;
+    #[cfg(not(target_family = "wasm"))]
+    let async_batch =
+        vm.configuration().batch_compilation() && !crate::jit::policy::can_redefine_classes(vm);
+    #[cfg(target_family = "wasm")]
+    let async_batch = vm.configuration().batch_compilation();
+    #[cfg(not(target_family = "wasm"))]
+    if async_batch {
+        let threshold = cached.jit_batch_threshold;
+        if threshold == u32::MAX && stay_inline {
+            // Tiny loop-free JDK leaves and short `<clinit>` methods never tier up from `reg_vm`
+            // and always remain inline even if compiled elsewhere.
+            return true;
+        }
+        if threshold == 0 {
+            return false;
+        }
+        if !compiler.has_fast_cache_entries() {
+            if threshold != u32::MAX {
+                record_and_enqueue_reg_vm_tier1(vm, compiler, cached, threshold);
+            }
+            return true;
+        }
+    }
+    let epoch = compiler.fast_cache_epoch();
+    let packed = program.profile.jit_state_epoch.load(Ordering::Acquire);
+    let state = if (packed >> 2) == epoch {
+        packed & 3
+    } else {
+        refresh_reg_jit_state(compiler, &cached.class, &cached.method, program, epoch)
+    };
+    match state {
+        JIT_STATE_REJECTED | JIT_STATE_ENQUEUED => return true,
+        // Never pay a ~5us `reg_vm -> ActiveFrame -> async -> JIT` boundary bounce for tiny
+        // call-free loop-free JDK leaf helpers; JIT-compiled callers invoke them natively.
+        // All call-making, recursive, or loop-bearing compiled callees exit `reg_vm` immediately
+        // to execute compiled code.
+        JIT_STATE_COMPILED => return stay_inline,
+        _ => {}
+    }
+    if (flags & JIT_FLAG_VECTOR_SUPPORT) != 0 {
         return false;
     }
-    if !is_interpreted && !in_continuation {
-        // In Native JIT mode, respect tiered JIT compilation triggers:
-        // - If already JIT-compiled, exit so JIT executes it!
-        // - If non-JDK with a loop (or `-Xbatch`), or past threshold, exit so JIT compiles it!
+    #[cfg(not(target_family = "wasm"))]
+    if async_batch {
+        let threshold = cached.jit_batch_threshold;
+        if threshold != u32::MAX {
+            record_and_enqueue_reg_vm_tier1(vm, compiler, cached, threshold);
+        }
+        return true;
+    }
+    let is_jdk = (flags & JIT_FLAG_JDK) != 0;
+    let is_clinit = (flags & JIT_FLAG_CLINIT) != 0;
+    if !is_jdk && !is_clinit && (!async_batch || program.has_loop) {
+        return false;
+    }
+    let threshold = if cfg!(target_family = "wasm") && is_jdk {
+        #[cfg(target_family = "wasm")]
+        {
+            if crate::fast_jit::wasm_rt::has_active_peer_threads() {
+                2
+            } else {
+                128
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            128
+        }
+    } else if is_jdk {
+        if program.has_loop { 64 } else { 256 }
+    } else {
+        16
+    };
+    let prev = program.profile.invocations.load(Ordering::Relaxed);
+    let next = prev.wrapping_add(1);
+    program.profile.invocations.store(next, Ordering::Relaxed);
+    if next >= threshold {
+        return compiler.should_stay_in_reg_vm_on_warm_call(&cached.method);
+    }
+    true
+}
+
+/// Fast JIT-only check for a pre-validated monomorphic IC callee whose static metadata
+/// (`!native && !abstract && !scoped && !synchronized && verified`) was already confirmed at IC
+/// population time and whose invalidation is guarded by the batch-level invalidation epoch.
+#[inline]
+pub(super) fn can_inline_ic_callee_in_reg_vm(
+    vm: &VM,
+    cached: &CachedRegMethod,
+    in_continuation: bool,
+    track_jit: bool,
+) -> bool {
+    if track_jit && !in_continuation {
         #[cfg(any(
             target_family = "wasm",
             all(
@@ -226,110 +832,7 @@ pub(super) fn can_inline_call_in_reg_vm(
                 ))
             )
         ))]
-        if let Some(compiler) = vm.compiler() {
-            if compiler.is_bootstrapping() {
-                return true;
-            }
-            let cname = class.name();
-            if cname == "jdk/internal/vm/vector/VectorSupport" {
-                return false;
-            }
-            let is_jdk = cname.starts_with("java/")
-                || cname.starts_with("javax/")
-                || cname.starts_with("jdk/")
-                || cname.starts_with("sun/")
-                || cname.starts_with("com/sun/");
-            let batch = vm.configuration().batch_compilation();
-
-            // On native with tiered batch compilation, executing a straight-line (loop-free)
-            // method (`<= 384` bytecode instructions) inline inside `reg_vm` (~100-500 ns) is
-            // far cheaper than exiting `reg_vm` -> `materialize_to_java_stack` -> `Thread::execute`
-            // -> `execute_fast` -> `init_reg_batch` (~8-10 us). Skip the per-call `fast_cache`
-            // DashMap lookup altogether and enqueue background Tier-1 compilation in place once
-            // hot so compiled JIT callers still get `CallIc::DIRECT_FAST`.
-            #[cfg(not(target_family = "wasm"))]
-            if batch && !program.has_loop && method.code().len() <= 384 {
-                let threshold = if is_jdk { 64 } else { 16 };
-                let cur = program
-                    .profile
-                    .invocations
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                let prev = if cur <= threshold {
-                    program
-                        .profile
-                        .invocations
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                } else {
-                    cur
-                };
-                if prev.saturating_add(1) == threshold {
-                    compiler.enqueue_tier1_background(vm, class, method);
-                }
-                if method.code().len() <= 64 || prev < threshold {
-                    return true;
-                }
-                return compiler.fast_cache_state(class, method) != Some(true);
-            }
-
-            if let Some(is_compiled) = compiler.fast_cache_state(class, method) {
-                if !is_compiled {
-                    return true;
-                }
-                // Executing a tiny straight-line method (<= 48 instructions), or a tiny guarded
-                // loop (<= 24 instructions) whose loop has taken zero backedges (e.g.,
-                // `ReferencedKeyMap.removeStaleReferences` with an empty reference queue), inline
-                // inside the register VM (~50-100 ns) avoids the much heavier `reg_vm ->
-                // Thread::execute -> execute_fast` stack-materialization boundary (~1.2-5 us).
-                if (!program.has_loop && method.code().len() <= 48)
-                    || (method.code().len() <= 24
-                        && program
-                            .profile
-                            .backedges
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                            == 0)
-                {
-                    return true;
-                }
-                return false;
-            }
-            if !is_jdk && method.name() != "<clinit>" && (!batch || program.has_loop) {
-                return false;
-            }
-            let threshold = if cfg!(target_family = "wasm") && is_jdk {
-                #[cfg(target_family = "wasm")]
-                {
-                    if crate::fast_jit::wasm_rt::has_active_peer_threads() {
-                        2
-                    } else {
-                        128
-                    }
-                }
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    128
-                }
-            } else if is_jdk {
-                if program.has_loop { 32 } else { 128 }
-            } else {
-                16
-            };
-            let prev = program
-                .profile
-                .invocations
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if prev.saturating_add(1) >= threshold {
-                #[cfg(not(target_family = "wasm"))]
-                if batch && is_jdk {
-                    if prev.saturating_add(1) == threshold {
-                        compiler.enqueue_tier1_background(vm, class, method);
-                    }
-                    // Keep running in `reg_vm` while the background worker compiles the method
-                    // instead of exiting on every call before `fast_cache` is populated.
-                    return true;
-                }
-                return compiler.should_stay_in_reg_vm_on_warm_call(method);
-            }
-        }
+        return can_inline_call_in_reg_vm_jit(vm, cached);
         #[cfg(not(any(
             target_family = "wasm",
             all(
@@ -344,7 +847,63 @@ pub(super) fn can_inline_call_in_reg_vm(
             )
         )))]
         {
-            let _ = (vm, class, program);
+            let _ = (vm, cached);
+        }
+    }
+    true
+}
+
+/// Checks if `cached` is eligible to be pushed directly onto the in-loop Register-VM stack
+/// without leaving `run_sync_interpreter`.
+#[inline]
+pub(super) fn can_inline_call_in_reg_vm(
+    vm: &VM,
+    cached: &CachedRegMethod,
+    in_continuation: bool,
+    track_jit: bool,
+) -> bool {
+    let method = &cached.method;
+    if cached.invalidated.load(Ordering::Acquire)
+        || method.is_native()
+        || method.is_abstract()
+        || method.is_scoped_memory_access()
+        || method
+            .access_flags()
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+        || (!cached.class.is_verified_ok() && Thread::should_verify_class(vm, &cached.class))
+    {
+        return false;
+    }
+    if track_jit && !in_continuation {
+        #[cfg(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        ))]
+        return can_inline_call_in_reg_vm_jit(vm, cached);
+        #[cfg(not(any(
+            target_family = "wasm",
+            all(
+                target_endian = "little",
+                target_pointer_width = "64",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_os = "dragonfly",
+                    target_os = "solaris"
+                ))
+            )
+        )))]
+        {
+            let _ = (vm, cached);
         }
     }
     true
@@ -395,6 +954,21 @@ pub(super) fn materialize_to_java_stack_with_osr(
     pop_top_stack_count: usize,
     top_osr_jvm_idx: Option<usize>,
 ) -> Result<()> {
+    // Validate the root JavaStack entry before taking `reg_window.frames` so that if
+    // materialization fails, the caller's error cleanup still sees every nested `RegFrameEntry`
+    // and refunds their `used_slots` cleanly.
+    if !stack.reg_window.frames.is_empty() {
+        let Some(entry0) = stack.entries.last() else {
+            return Err(InternalError(
+                "Interpreter stack unexpectedly empty during reg_vm sync".to_owned(),
+            ));
+        };
+        if entry0.state.is_none() {
+            return Err(InternalError(
+                "Interpreter frame state is already in use".to_owned(),
+            ));
+        }
+    }
     let mut frames = std::mem::take(&mut stack.reg_window.frames);
     let regs = std::mem::take(&mut stack.reg_window.regs);
     let mut tmp_stack = Vec::with_capacity(16);
@@ -449,11 +1023,14 @@ pub(super) fn materialize_to_java_stack_with_osr(
             if thread.gc_context().is_some() {
                 let _ = state.unpin_for_sync(gc);
             }
-            state.stack.reset(frame_entry.method.max_stack());
+            state.stack.reset(frame_entry.cached.method.max_stack());
             state.locals.overwrite_from_frame_slice(locals_slice);
             state.stack.overwrite_from_frame_slice(&tmp_stack);
-            let frame =
-                stack.take_frame(thread.weak_self(), &frame_entry.class, &frame_entry.method);
+            let frame = stack.take_frame(
+                thread.weak_self(),
+                &frame_entry.cached.class,
+                &frame_entry.cached.method,
+            );
             frame.set_instruction_index(jvm_idx);
             stack.push_materialized_reg_frame(
                 frame,
@@ -480,13 +1057,10 @@ pub(super) fn materialize_to_java_stack_with_osr(
 }
 
 /// Validates Register-VM eligibility for the top `StackEntry` and seeds `stack.reg_window` with
-/// its locals and operand stack, returning `(root_cached, start_pc)` on success.
-pub(super) fn init_reg_batch(
-    vm: &VM,
-    stack: &mut JavaStack,
-) -> Option<(Arc<CachedRegMethod>, usize)> {
+/// its locals and operand stack, returning `start_pc` on success.
+pub(super) fn init_reg_batch(vm: &VM, stack: &mut JavaStack) -> Option<usize> {
     let reg_cache = vm.reg_vm_cache();
-    let (root_class, root_method, root_cached, start_pc) = {
+    let (root_cached, start_pc) = {
         let entry = stack.entries.last()?;
         let state = entry.state.as_ref()?;
         if !state.stack.is_unpinned_sync() {
@@ -496,12 +1070,7 @@ pub(super) fn init_reg_batch(
         let cur_jvm_idx = entry.frame.instruction_index_raw();
         let cur_sp = state.stack.as_frame_slice().len();
         let start_pc = cached.program.entry_pc(cur_jvm_idx, cur_sp)?;
-        (
-            entry.frame.class().clone(),
-            entry.frame.method().clone(),
-            cached,
-            start_pc,
-        )
+        (cached, start_pc)
     };
 
     // Load root frame's locals and operand stack into `stack.reg_window.regs[0..num_regs]`.
@@ -534,9 +1103,7 @@ pub(super) fn init_reg_batch(
     }
     stack.reg_window.frames.clear();
     stack.reg_window.frames.push(RegFrameEntry {
-        class: root_class,
-        method: root_method,
-        cached: Arc::clone(&root_cached),
+        cached: root_cached,
         reg_base: 0,
         pc: start_pc,
         pending_call_args: 0,
@@ -544,21 +1111,32 @@ pub(super) fn init_reg_batch(
         has_return_type: false,
         slots: 0,
     });
-    Some((root_cached, start_pc))
+    Some(start_pc)
 }
 
 /// Cold path for a Register-VM call-site inline-cache miss: resolves the cached method reference,
 /// lazily lowers eligible ordinary Java callees, and populates the per-site monomorphic IC.
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "cold IC-miss resolver takes receiver metadata and site index without boxing"
+)]
 pub(super) fn resolve_invoke_ic_miss(
     vm: &VM,
+    gc: &Arc<GarbageCollector>,
     cur_cached: &CachedRegMethod,
     kind: InvokeOpKind,
     cp: u16,
     site_usize: usize,
-    recv_cls_opt: Option<&Class>,
+    arg_len: usize,
+    recv_tid: u32,
+    recv_href_opt: Option<HeapRef>,
 ) -> RegInvokeMiss {
+    if cur_cached.method_refs.is_invalidated() || cur_cached.invalidated.load(Ordering::Acquire) {
+        return RegInvokeMiss::ExitAsync;
+    }
     let invoke_kind = match kind {
         InvokeOpKind::Static => InvokeKind::Static,
         InvokeOpKind::Special => InvokeKind::Special,
@@ -570,6 +1148,16 @@ pub(super) fn resolve_invoke_ic_miss(
         .get(cp)
         .and_then(|e| e.get(invoke_kind))
         .cloned()
+        .or_else(|| {
+            try_resolve_method_ref_sync_reg(
+                vm,
+                &cur_cached.class,
+                &cur_cached.method,
+                &cur_cached.method_refs,
+                cp,
+                invoke_kind,
+            )
+        })
     else {
         return RegInvokeMiss::ExitAsync;
     };
@@ -589,6 +1177,11 @@ pub(super) fn resolve_invoke_ic_miss(
         }
         return RegInvokeMiss::ExitAsync;
     }
+    if resolved.has_call_site_type() {
+        return RegInvokeMiss::ExitAsync;
+    }
+    let mut is_object_init = false;
+    let mut recv_is_unloadable = false;
     let target = match kind {
         InvokeOpKind::Static => {
             matches!(resolved.declaring_class.is_initialized(), Ok(true)).then(|| {
@@ -599,27 +1192,51 @@ pub(super) fn resolve_invoke_ic_miss(
                 )
             })
         }
-        InvokeOpKind::Special => resolved
-            .special_target_fast()
-            .map(|t| (t.class.clone(), t.method.clone(), t.intrinsic)),
-        InvokeOpKind::Virtual if resolved.method.is_private() && !resolved.has_call_site_type() => {
-            // Per JVMS §6.5 `invokevirtual` (Java 11+ JEP 181 nestmates), private virtual targets
-            // bind directly to the resolved method without dynamic dispatch (and
-            // `select_virtual_target` does not populate `resolved.dispatch` for them).
-            Some((
-                resolved.declaring_class.clone(),
-                resolved.method.clone(),
-                resolved.intrinsic,
-            ))
+        InvokeOpKind::Special => {
+            let sp_target = if let Some(cached) = resolved.special_target_fast() {
+                Some(cached)
+            } else {
+                resolved
+                    .select_special_ref(&cur_cached.class, vm.method_registry())
+                    .ok()
+            };
+            sp_target.map(|t| {
+                is_object_init = t.is_object_init;
+                (t.class.clone(), t.method.clone(), t.intrinsic)
+            })
         }
-        InvokeOpKind::Virtual | InvokeOpKind::Interface => recv_cls_opt
-            .and_then(|recv_cls| resolved.dispatch.get_by_ref(recv_cls))
-            .map(|t| (t.class.clone(), t.method.clone(), t.intrinsic)),
+        InvokeOpKind::Virtual | InvokeOpKind::Interface => recv_href_opt.and_then(|recv_href| {
+            let recv_cls = flat_fast::header_class_ref(gc, recv_href)?;
+            recv_is_unloadable = recv_cls.is_unloadable();
+            if kind == InvokeOpKind::Virtual && resolved.method.is_private() {
+                Some((
+                    resolved.declaring_class.clone(),
+                    resolved.method.clone(),
+                    resolved.intrinsic,
+                ))
+            } else if let Some(t) = resolved.dispatch.get_by_ref(recv_cls) {
+                Some((t.class.clone(), t.method.clone(), t.intrinsic))
+            } else {
+                try_resolve_receiver_target_sync(vm, gc, &resolved, recv_href, invoke_kind)
+            }
+        }),
     };
     let Some((tc, tm, intr)) = target else {
         return RegInvokeMiss::ExitAsync;
     };
-    let callee = if intr.is_none()
+    let fast_intrinsic = if let Some(BoundIntrinsic::Builtin(
+        IntrinsicMethod::SyncFast { try_fast, .. } | IntrinsicMethod::AsyncFast { try_fast, .. },
+    )) = intr
+        && !tm.access_flags().contains(MethodAccessFlags::SYNCHRONIZED)
+        && !tm.is_scoped_memory_access()
+        && arg_len <= 8
+    {
+        Some(try_fast)
+    } else {
+        None
+    };
+    let callee = if !is_object_init
+        && intr.is_none()
         && !tm.is_native()
         && !tm.is_abstract()
         && !tm.is_scoped_memory_access()
@@ -629,21 +1246,36 @@ pub(super) fn resolve_invoke_ic_miss(
     } else {
         None
     };
-    let recv_cls_ptr = recv_cls_opt.map_or(0usize, |c| std::ptr::from_ref(c) as usize);
-    if let Some(cell) = cur_cached.call_ics.get(site_usize) {
-        let _ = cell.set(RegCallIcTarget {
-            receiver_class_ptr: recv_cls_ptr,
-            target_class: tc.clone(),
-            target_method: tm.clone(),
-            intrinsic: intr,
-            callee: callee.clone(),
+    // Match `ReceiverCache::store`: never pin unloadable receiver or target classes (or a zero
+    // receiver `type_id` on virtual/interface invokes) in a `OnceLock` monomorphic IC slot, so
+    // `TypeTable` `type_id` recycling after class unloading can never alias a stale target.
+    let can_cache_ic = !recv_is_unloadable
+        && !tc.is_unloadable()
+        && (!matches!(kind, InvokeOpKind::Virtual | InvokeOpKind::Interface) || recv_tid != 0);
+    if can_cache_ic && let Some(cell) = cur_cached.call_ics.get(site_usize) {
+        let callee_inline_ready = callee.as_ref().is_some_and(|c| {
+            c.class.is_verified_ok() || !Thread::should_verify_class(vm, &c.class)
         });
+        vm.reg_vm_cache().populate_ic_target(
+            cur_cached,
+            cell,
+            recv_tid,
+            tc.clone(),
+            tm.clone(),
+            intr,
+            fast_intrinsic,
+            callee.as_ref(),
+            callee_inline_ready,
+            is_object_init,
+        );
     }
     RegInvokeMiss::Resolved(ResolvedRegInvoke {
         class: tc,
         method: tm,
         intrinsic: intr,
+        fast_intrinsic,
         callee,
+        is_object_init,
     })
 }
 
@@ -1167,7 +1799,7 @@ pub(super) fn try_resolve_reg_poly_mh(
     {
         return None;
     }
-    if vm.configuration().verify_mode() == crate::VerifyMode::All && !tc.is_verified() {
+    if !tc.is_verified_ok() && Thread::should_verify_class(vm, &tc) {
         return None;
     }
     if vm
@@ -1183,14 +1815,7 @@ pub(super) fn try_resolve_reg_poly_mh(
     }
     let callee = vm.reg_vm_cache().get_or_lower(vm, &tc, &tm)?;
     if callee.program.param_local_slots.len() != fwd_regs.len()
-        || !can_inline_call_in_reg_vm(
-            vm,
-            &tc,
-            &tm,
-            in_continuation,
-            is_interpreted,
-            &callee.program,
-        )
+        || !can_inline_call_in_reg_vm(vm, &callee, in_continuation, !is_interpreted)
     {
         return None;
     }
@@ -1214,39 +1839,45 @@ pub(super) fn exec_fallback(
     cur_base: usize,
     jvm_idx: u32,
 ) -> Result<RegBatchOutcome> {
-    let (ins, top_reg) = {
+    let (ins, top_slot) = {
         let frame = stack.reg_window.frames.last().ok_or_else(|| {
             InternalError("Register VM frame stack unexpectedly empty".to_owned())
         })?;
-        let ins = frame
-            .method
-            .code()
-            .get(jvm_idx as usize)
-            .cloned()
-            .ok_or_else(|| InternalError(format!("Missing fallback JVM op at {jvm_idx}")))?;
-        let top_reg = frame
-            .cached
-            .program
-            .sync_slots_at(pc)
-            .last()
-            .copied()
-            .and_then(|s| match s {
-                SyncSlot::Reg(r) => Some(r),
-                SyncSlot::ConstI32(_) => None,
-            });
-        (ins, top_reg)
+        let ins = frame.cached.method.code().get(jvm_idx as usize).cloned();
+        let top_slot = frame.cached.program.sync_slots_at(pc).last().copied();
+        (ins, top_slot)
+    };
+    let Some(ins) = ins else {
+        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+        return Ok(RegBatchOutcome::Exit(BatchExit::Fault(InternalError(
+            format!("Missing fallback JVM op at {jvm_idx}"),
+        ))));
     };
     if matches!(ins, Instruction::Athrow) {
         // `athrow` pops the throwable from the operand stack before throwing!
-        let exc_href = match top_reg {
-            Some(r) => {
-                let fv = *stack
-                    .reg_window
-                    .regs
-                    .get(cur_base + usize::from(r))
-                    .ok_or_else(|| InternalError(format!("Register index out of bounds: {r}")))?;
-                expect_obj(fv)?
+        let exc_href = match top_slot {
+            Some(SyncSlot::Reg(r)) => {
+                let Some(&fv) = stack.reg_window.regs.get(cur_base + usize::from(r)) else {
+                    materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                    return Ok(RegBatchOutcome::Exit(BatchExit::Fault(InternalError(
+                        format!("Register index out of bounds: {r}"),
+                    ))));
+                };
+                match expect_obj(fv) {
+                    Ok(href) => href,
+                    Err(err) => {
+                        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                        return Ok(RegBatchOutcome::Exit(BatchExit::Fault(err)));
+                    }
+                }
             }
+            Some(SyncSlot::ConstI32(v)) => match expect_obj(FrameValue::Int(v)) {
+                Ok(href) => href,
+                Err(err) => {
+                    materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                    return Ok(RegBatchOutcome::Exit(BatchExit::Fault(err)));
+                }
+            },
             None => HeapRef::NULL,
         };
         materialize_to_java_stack(thread, vm, stack, pc, 1)?;
@@ -1267,4 +1898,410 @@ pub(super) fn exec_fallback(
     }
     materialize_to_java_stack(thread, vm, stack, pc, 0)?;
     Ok(RegBatchOutcome::Exit(BatchExit::Async(ins)))
+}
+
+/// Outcome of the cold Register-VM invoke miss / polymorphic `MethodHandle` handler.
+pub(super) enum ColdInvokeOutcome {
+    /// Advance caller `pc += 1` (e.g. `Object.<init>`, `FastIntrinsic`, or immediate `PolyMh`).
+    NextPc,
+    /// Pushed a callee frame onto `stack.reg_window.frames`; switch to `(callee_base, pc = 0)`.
+    PushedFrame { callee_base: usize },
+    /// Exit the Register-VM batch with `outcome` (boxed to keep `execute_reg_batch_inner`'s stack
+    /// frame compact).
+    Exit(Box<RegBatchOutcome>),
+}
+
+/// Cold boundary handler for a monomorphic IC hit that cannot stay in the Register-VM loop
+/// (non-fast `Sync` intrinsic, `SyncFast` fallback, synchronized/native method, or compiled JIT).
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold IC-hit slow boundary keeps sync-intrinsic and MethodCall setup out of execute_reg_batch_inner"
+)]
+pub(super) fn exec_ic_hit_cold(
+    thread: &Thread,
+    vm: &VM,
+    stack: &mut JavaStack,
+    pc: usize,
+    arg_len: usize,
+    caller_has_return: bool,
+    in_continuation: bool,
+    target_class: Arc<Class>,
+    target_method: Arc<Method>,
+    intrinsic: Option<BoundIntrinsic>,
+) -> Result<RegBatchOutcome> {
+    if let Some(BoundIntrinsic::Builtin(
+        IntrinsicMethod::Sync(func) | IntrinsicMethod::SyncFast { fallback: func, .. },
+    )) = intrinsic
+        && !in_continuation
+        && !target_method
+            .access_flags()
+            .contains(MethodAccessFlags::SYNCHRONIZED)
+        && !target_method.is_scoped_memory_access()
+    {
+        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+        let params = if arg_len == 0 {
+            crate::Parameters::default()
+        } else {
+            let Some(state) = stack.entries.last_mut().and_then(|e| e.state.as_mut()) else {
+                return Err(InternalError(
+                    "Missing frame state after reg_vm sync materialization".to_owned(),
+                ));
+            };
+            match state.stack.drain_values(arg_len) {
+                Ok(drained) => drained.collect(),
+                Err(err) => return Ok(RegBatchOutcome::Exit(BatchExit::Fault(err))),
+            }
+        };
+        return Ok(RegBatchOutcome::InlineSyncIntrinsic {
+            func,
+            params,
+            has_return_type: caller_has_return,
+            class: target_class,
+            method: target_method,
+        });
+    }
+    materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+    Ok(RegBatchOutcome::Exit(BatchExit::Complete(
+        ExecutionResult::Call(MethodCall {
+            class: target_class,
+            method: target_method,
+            intrinsic: IntrinsicBinding::Resolved(intrinsic),
+            parameters: CallParameters::Stack(arg_len),
+            has_return_type: caller_has_return,
+        }),
+    )))
+}
+
+/// Cold IC-miss and polymorphic `MethodHandle` invoke handler kept out-of-line from
+/// `execute_reg_batch_inner` to preserve hot-loop I-cache footprint and register allocation.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
+    reason = "cold IC-miss and polymorphic MethodHandle dispatch kept out of execute_reg_batch_inner hot loop"
+)]
+pub(super) fn exec_invoke_miss_cold(
+    thread: &Thread,
+    vm: &VM,
+    gc: &Arc<GarbageCollector>,
+    stack: &mut JavaStack,
+    pc: usize,
+    cur_base: usize,
+    kind: InvokeOpKind,
+    cp: u16,
+    site_usize: usize,
+    recv_tid: u32,
+    recv_href_opt: Option<HeapRef>,
+    ticks_remaining: &mut usize,
+    cached_thread_arc: &mut Option<Arc<Thread>>,
+    in_continuation: bool,
+    is_interpreted: bool,
+    track_jit: bool,
+    finalization_enabled: bool,
+) -> Result<ColdInvokeOutcome> {
+    let cur_cached = Arc::clone(
+        &stack
+            .reg_window
+            .frames
+            .last()
+            .ok_or_else(|| InternalError("Register VM frame stack unexpectedly empty".to_owned()))?
+            .cached,
+    );
+    let cur_prog = &cur_cached.program;
+    let Some(site_info) = cur_prog.call_sites.get(site_usize) else {
+        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+        return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+            BatchExit::Fault(InternalError("Invalid Register-VM call site".to_owned())),
+        ))));
+    };
+    let arg_start = site_info.arg_start as usize;
+    let arg_len = usize::from(site_info.arg_len);
+    let caller_arg_len = site_info.arg_len;
+    let caller_dst = site_info.dst;
+    let caller_has_return = site_info.has_return;
+    let Some(arg_regs) = cur_prog.call_arg_regs.get(arg_start..arg_start + arg_len) else {
+        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+        return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+            BatchExit::Fault(InternalError("Invalid call argument slice".to_owned())),
+        ))));
+    };
+
+    let ResolvedRegInvoke {
+        class: target_class,
+        method: target_method,
+        intrinsic,
+        fast_intrinsic,
+        callee: prelowered_callee,
+        is_object_init,
+    } = match resolve_invoke_ic_miss(
+        vm,
+        gc,
+        &cur_cached,
+        kind,
+        cp,
+        site_usize,
+        arg_len,
+        recv_tid,
+        recv_href_opt,
+    ) {
+        RegInvokeMiss::Resolved(resolved) => resolved,
+        RegInvokeMiss::PolymorphicMh(poly_kind) => {
+            if let Some(action) = try_resolve_reg_poly_mh(
+                vm,
+                gc,
+                poly_kind,
+                &stack.reg_window.regs,
+                cur_base,
+                arg_regs,
+                site_info,
+                in_continuation,
+                is_interpreted,
+            ) {
+                match action {
+                    RegPolyMhAction::NullPointer => {
+                        materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                        return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+                            BatchExit::Fault(NullPointerException(None).into()),
+                        ))));
+                    }
+                    RegPolyMhAction::Immediate(ret_fv) => {
+                        if let Some(dst) = caller_dst
+                            && let Some(slot) =
+                                stack.reg_window.regs.get_mut(cur_base + usize::from(dst))
+                        {
+                            *slot = ret_fv;
+                        }
+                        return Ok(ColdInvokeOutcome::NextPc);
+                    }
+                    RegPolyMhAction::PushFrame {
+                        class: target_class,
+                        method: target_method,
+                        callee: callee_cached,
+                        arg_skip_first,
+                        arg_drop_last,
+                    } => {
+                        *ticks_remaining = ticks_remaining.saturating_sub(1);
+                        if *ticks_remaining == 0 {
+                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                            return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+                                BatchExit::Yield,
+                            ))));
+                        }
+                        if thread.has_thread_control_event()
+                            || thread
+                                .gc_context()
+                                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
+                        {
+                            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                            return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+                                BatchExit::Complete(ExecutionResult::Continue),
+                            ))));
+                        }
+                        let callee_slots = callee_cached.stack_slots;
+                        let new_used = match stack.checked_used_slots(
+                            callee_slots,
+                            &target_class,
+                            &target_method,
+                        ) {
+                            Ok(u) => u,
+                            Err(err) => {
+                                materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                                return Ok(ColdInvokeOutcome::Exit(Box::new(
+                                    RegBatchOutcome::Exit(BatchExit::Fault(err)),
+                                )));
+                            }
+                        };
+                        stack.used_slots = new_used;
+                        let fwd_start = usize::from(arg_skip_first);
+                        let fwd_end = arg_len.saturating_sub(usize::from(arg_drop_last));
+                        let fwd_regs = arg_regs.get(fwd_start..fwd_end).unwrap_or(&[]);
+                        let callee_base = stack.reg_window.regs.len();
+                        let callee_num_regs = usize::from(callee_cached.program.num_regs);
+                        stack
+                            .reg_window
+                            .regs
+                            .resize(callee_base + callee_num_regs, FrameValue::Unused);
+                        let regs_slice = stack.reg_window.regs.as_mut_slice();
+                        for (&src_r, &dst_local) in fwd_regs
+                            .iter()
+                            .zip(callee_cached.program.param_local_slots.iter())
+                        {
+                            let v = regs_slice
+                                .get(cur_base + usize::from(src_r))
+                                .copied()
+                                .unwrap_or(FrameValue::Unused);
+                            if let Some(dst_slot) =
+                                regs_slice.get_mut(callee_base + usize::from(dst_local))
+                            {
+                                *dst_slot = v;
+                            }
+                        }
+                        if let Some(caller) = stack.reg_window.frames.last_mut() {
+                            caller.pc = pc;
+                            caller.pending_call_args = caller_arg_len;
+                        }
+                        stack.reg_window.frames.push(RegFrameEntry {
+                            cached: callee_cached,
+                            reg_base: callee_base,
+                            pc: 0,
+                            pending_call_args: 0,
+                            caller_ret_dst: caller_dst,
+                            has_return_type: caller_has_return,
+                            slots: callee_slots,
+                        });
+                        return Ok(ColdInvokeOutcome::PushedFrame { callee_base });
+                    }
+                }
+            }
+            return Ok(ColdInvokeOutcome::Exit(Box::new(super::exit_async_cold(
+                thread, vm, stack, pc,
+            )?)));
+        }
+        RegInvokeMiss::ExitAsync => {
+            return Ok(ColdInvokeOutcome::Exit(Box::new(super::exit_async_cold(
+                thread, vm, stack, pc,
+            )?)));
+        }
+    };
+
+    #[cfg(feature = "execution-profile")]
+    let _ = (is_object_init, finalization_enabled);
+    #[cfg(not(feature = "execution-profile"))]
+    if is_object_init
+        && !in_continuation
+        && let Some(recv_href) = recv_href_opt
+        && (!finalization_enabled
+            || flat_fast::header_class_ref(gc, recv_href).and_then(Class::has_finalizer_fast)
+                == Some(false))
+    {
+        return Ok(ColdInvokeOutcome::NextPc);
+    }
+
+    // Fast Path 1 (IC miss): Zero-refcount borrowed `SyncFast` / `AsyncFast` intrinsic!
+    if let Some(try_fast) = fast_intrinsic
+        && let Some(thread_arc) = {
+            if cached_thread_arc.is_none() {
+                *cached_thread_arc = thread.weak_self().upgrade();
+            }
+            cached_thread_arc.as_ref()
+        }
+    {
+        let regs = stack.reg_window.regs.as_mut_slice();
+        let mut arg_vals = [FrameValue::Unused; 8];
+        for (slot, &r) in arg_vals.iter_mut().zip(arg_regs.iter()) {
+            *slot = *regs
+                .get(cur_base + usize::from(r))
+                .unwrap_or(&FrameValue::Unused);
+        }
+        let slice = arg_vals.get(..arg_len).unwrap_or(&[]);
+        match flat_fast::try_call_fast_intrinsic_raw(gc, thread_arc, try_fast, slice) {
+            Ok(Some(ret_fv)) => {
+                #[cfg(feature = "execution-profile")]
+                vm.execution_recorder
+                    .intrinsic(&target_class, &target_method);
+                if let Some(dst) = caller_dst
+                    && let Some(slot) = regs.get_mut(cur_base + usize::from(dst))
+                {
+                    *slot = ret_fv;
+                }
+                return Ok(ColdInvokeOutcome::NextPc);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+                    BatchExit::Fault(err),
+                ))));
+            }
+        }
+    }
+
+    // Fast Path 2 (IC miss): Synchronous in-loop Java-to-Java Register-VM frame push!
+    if intrinsic.is_none()
+        && let Some(callee_cached) = prelowered_callee
+        && can_inline_call_in_reg_vm(vm, &callee_cached, in_continuation, track_jit)
+        && callee_cached.program.param_local_slots.len() == arg_len
+    {
+        *ticks_remaining = ticks_remaining.saturating_sub(1);
+        if *ticks_remaining == 0 {
+            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+            return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+                BatchExit::Yield,
+            ))));
+        }
+        if thread.has_thread_control_event()
+            || thread
+                .gc_context()
+                .is_some_and(ristretto_gc::ExecutionContext::safepoint_requested)
+        {
+            materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+            return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+                BatchExit::Complete(ExecutionResult::Continue),
+            ))));
+        }
+
+        let callee_slots = callee_cached.stack_slots;
+        let new_used = match stack.checked_used_slots(callee_slots, &target_class, &target_method) {
+            Ok(u) => u,
+            Err(err) => {
+                materialize_to_java_stack(thread, vm, stack, pc, 0)?;
+                return Ok(ColdInvokeOutcome::Exit(Box::new(RegBatchOutcome::Exit(
+                    BatchExit::Fault(err),
+                ))));
+            }
+        };
+        stack.used_slots = new_used;
+
+        let callee_base = stack.reg_window.regs.len();
+        let callee_num_regs = usize::from(callee_cached.program.num_regs);
+        stack
+            .reg_window
+            .regs
+            .resize(callee_base + callee_num_regs, FrameValue::Unused);
+        let regs_slice = stack.reg_window.regs.as_mut_slice();
+        for (&src_r, &dst_local) in arg_regs
+            .iter()
+            .zip(callee_cached.program.param_local_slots.iter())
+        {
+            let v = regs_slice
+                .get(cur_base + usize::from(src_r))
+                .copied()
+                .unwrap_or(FrameValue::Unused);
+            if let Some(dst_slot) = regs_slice.get_mut(callee_base + usize::from(dst_local)) {
+                *dst_slot = v;
+            }
+        }
+
+        if let Some(caller) = stack.reg_window.frames.last_mut() {
+            caller.pc = pc;
+            caller.pending_call_args = caller_arg_len;
+        }
+        stack.reg_window.frames.push(RegFrameEntry {
+            cached: callee_cached,
+            reg_base: callee_base,
+            pc: 0,
+            pending_call_args: 0,
+            caller_ret_dst: caller_dst,
+            has_return_type: caller_has_return,
+            slots: callee_slots,
+        });
+        return Ok(ColdInvokeOutcome::PushedFrame { callee_base });
+    }
+
+    Ok(ColdInvokeOutcome::Exit(Box::new(exec_ic_hit_cold(
+        thread,
+        vm,
+        stack,
+        pc,
+        arg_len,
+        caller_has_return,
+        in_continuation,
+        target_class,
+        target_method,
+        intrinsic,
+    )?)))
 }

@@ -110,20 +110,32 @@ pub(crate) fn to_bytes_lossless(data: &str) -> Vec<u8> {
 /// Encodes UTF-8 that needs conversion; callers have already checked the copy path.
 #[expect(clippy::cast_possible_truncation)]
 pub(crate) fn encode_mutf8(data: &str, conversion: Conversion) -> Vec<u8> {
-    // NUL doubles in size; supplementary characters expand from four to six bytes.
-    let mut encoded = Vec::with_capacity(data.len() * 2);
-    // For longer ASCII text, avoid the Unicode decoder when only NUL needs
-    // expansion. Reuse the caller's classification instead of rescanning.
-    if data.len() >= 64 && conversion == Conversion::AsciiNul {
-        for &byte in data.as_bytes() {
+    // For ASCII text containing only NUL bytes, bypass the UTF-8 char decoder for all lengths
+    // (including tiny single-NUL strings) and copy contiguous non-zero slices directly.
+    if conversion == Conversion::AsciiNul {
+        let bytes = data.as_bytes();
+        let mut encoded = Vec::with_capacity(bytes.len() * 2);
+        let mut start = 0usize;
+        for (i, &byte) in bytes.iter().enumerate() {
             if byte == 0 {
+                if start < i
+                    && let Some(chunk) = bytes.get(start..i)
+                {
+                    encoded.extend_from_slice(chunk);
+                }
                 encoded.extend_from_slice(&[0xC0, 0x80]);
-            } else {
-                encoded.push(byte);
+                start = i + 1;
             }
+        }
+        if start < bytes.len()
+            && let Some(tail) = bytes.get(start..)
+        {
+            encoded.extend_from_slice(tail);
         }
         return encoded;
     }
+    // NUL doubles in size; supplementary characters expand from four to six bytes.
+    let mut encoded = Vec::with_capacity(data.len() * 2);
     for ch in data.chars() {
         let code = ch as u32;
         match code {
