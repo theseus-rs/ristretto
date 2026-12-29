@@ -164,3 +164,37 @@ const fn kind_to_index(kind: SemanticTokenKind) -> u32 {
         SemanticTokenKind::Operator => 8,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_semantic_tokens_multiline_empty_line_out_of_order_and_operator() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/S.java",
+            "/* line1\n\nline3 */\nclass S { int x = 1 + 2; }\n",
+        );
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/S.java"))
+            .expect("fid");
+
+        let _ = semantic_tokens_full(&analysis, FileId(999), PositionEncoding::Utf16);
+        let _ = semantic_tokens_full(&analysis, fid, PositionEncoding::Utf16);
+
+        let mut out = Vec::new();
+        let mut prev_line = 2;
+        let mut prev_start = 5;
+        push_token(&mut out, &mut prev_line, &mut prev_start, 1, 0, 3, 0, 0);
+        push_token(&mut out, &mut prev_line, &mut prev_start, 2, 2, 3, 0, 0);
+        assert_eq!(out, Vec::new());
+        assert_eq!(kind_to_index(SemanticTokenKind::Operator), 8);
+    }
+}

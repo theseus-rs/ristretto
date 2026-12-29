@@ -373,4 +373,24 @@ mod tests {
         let sets = plugin.report_sets.unwrap();
         assert_eq!(sets.report_sets.len(), 1);
     }
+
+    #[test]
+    fn test_reporting_builders_append_multiple_items() {
+        let reporting = Reporting::builder()
+            .plugin(
+                ReportPlugin::builder("p1")
+                    .report_set(
+                        ReportSet::builder()
+                            .id("s1")
+                            .report("r1")
+                            .report("r2")
+                            .build(),
+                    )
+                    .report_set(ReportSet::builder().id("s2").build())
+                    .build(),
+            )
+            .plugin(ReportPlugin::builder("p2").build())
+            .build();
+        assert_eq!(reporting.plugins.as_ref().map(|p| p.plugins.len()), Some(2));
+    }
 }

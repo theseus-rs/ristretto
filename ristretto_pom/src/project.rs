@@ -949,4 +949,30 @@ mod tests {
         assert_eq!(project.name, Some("My Application".to_string()));
         assert!(project.properties.contains_key("java.version"));
     }
+
+    #[test]
+    fn test_validate_build_plugin_management() -> Result<()> {
+        let xml = "
+<project>
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>com.example</groupId>
+    <artifactId>my-app</artifactId>
+    <version>1.0.0</version>
+    <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <version>3.13.0</version>
+                </plugin>
+            </plugins>
+        </pluginManagement>
+    </build>
+</project>
+";
+        let project = Project::from_reader(xml.as_bytes())?;
+        project.validate()?;
+        Ok(())
+    }
 }

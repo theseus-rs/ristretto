@@ -107,3 +107,32 @@ pub fn folding_ranges(analysis: &Analysis, file: FileId) -> Vec<FoldingRange> {
     });
     ranges
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn folding_ranges_includes_multiline_text_blocks() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/F.java",
+            "class F {\n    String s = \"\"\"\n        line1\n        line2\n        \"\"\";\n}\n",
+        );
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/F.java"))
+            .expect("fid");
+        let ranges = folding_ranges(&analysis, fid);
+        assert!(
+            ranges
+                .iter()
+                .any(|r| r.collapsed_text.as_deref() == Some("\"\"\"...\"\"\""))
+        );
+    }
+}

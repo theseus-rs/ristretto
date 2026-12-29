@@ -670,36 +670,64 @@ mod tests {
         assert!(lock.attach_repositories(repositories.clone()).is_err());
 
         let mut lock = resolution.to_lock()?;
+        let mut bad_to = ArtifactCoordinate::new("org.example", "new", "1")?;
+        bad_to.version = "..".to_string();
         lock.nodes
             .get_mut(1)
             .expect("child")
             .events
             .push(ResolutionEvent::Relocated {
                 from: ArtifactCoordinate::new("org.example", "old", "1")?,
-                to: ArtifactCoordinate::new("org.example", "new", "1")?,
+                to: bad_to,
             });
-        if let Some(ResolutionEvent::Relocated { to, .. }) =
-            lock.nodes.get_mut(1).expect("child").events.last_mut()
-        {
-            to.version = "..".to_string();
-        }
         assert!(lock.attach_repositories(repositories.clone()).is_err());
 
         let mut lock = resolution.to_lock()?;
+        let mut bad_from = ArtifactCoordinate::new("org.example", "old", "1")?;
+        bad_from.version = "..".to_string();
         lock.nodes
             .get_mut(1)
             .expect("child")
             .events
             .push(ResolutionEvent::Relocated {
-                from: ArtifactCoordinate::new("org.example", "old", "1")?,
+                from: bad_from,
                 to: ArtifactCoordinate::new("org.example", "new", "1")?,
             });
-        if let Some(ResolutionEvent::Relocated { from, .. }) =
-            lock.nodes.get_mut(1).expect("child").events.last_mut()
-        {
-            from.version = "..".to_string();
-        }
-        assert!(lock.attach_repositories(repositories).is_err());
+        assert!(lock.attach_repositories(repositories.clone()).is_err());
+
+        // Valid conflict, mediation, relocation, and cycle in paths_to
+        let mut rich = sample()?;
+        let duplicate_child = DependencyNode {
+            id: NodeId(2),
+            coordinate: ArtifactCoordinate::new("org.example", "child", "2")?,
+            requested: None,
+            scope: DependencyScope::Compile,
+            optional: false,
+            depth: 2,
+            status: NodeStatus::Conflict { winner: NodeId(1) },
+            events: vec![
+                ResolutionEvent::Mediated { winner: NodeId(1) },
+                ResolutionEvent::Managed {
+                    requested: Some("1".to_string()),
+                    selected: "2".to_string(),
+                },
+                ResolutionEvent::Relocated {
+                    from: ArtifactCoordinate::new("org.example", "old", "1")?,
+                    to: ArtifactCoordinate::new("org.example", "child", "2")?,
+                },
+            ],
+            repository_id: Some(repositories.first().expect("repository").id.clone()),
+        };
+        rich.nodes.push(duplicate_child);
+        rich.edges.push(DependencyEdge {
+            from: NodeId(1),
+            to: NodeId(0),
+        });
+        let child_key = ArtifactKey::new("org.example", "child")?;
+        assert_ne!(rich.paths_to(&child_key).len(), 0);
+        assert!(rich.explain(NodeId(2)).is_some());
+        let attached = rich.to_lock()?.attach_repositories(repositories)?;
+        assert_eq!(attached.nodes.len(), 3);
         Ok(())
     }
 }

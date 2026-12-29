@@ -132,3 +132,24 @@ fn clean_javadoc(raw: &str) -> String {
     }
     lines.join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn extract_javadoc_stops_at_comments_after_decl_start() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file("/A.java", "class A {}\n/** later */\nclass B {}\n");
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/A.java"))
+            .expect("fid");
+        assert!(extract_javadoc(&analysis, fid, 0).is_none());
+    }
+}

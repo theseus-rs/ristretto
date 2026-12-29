@@ -198,3 +198,69 @@ fn organize_imports_action(
         ..CodeAction::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::Position;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_code_actions_unregistered_doc_and_missing_file() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file("/pkg/Helper.java", "package pkg;\npublic class Helper {}\n");
+        ws.set_file("/Main.java", "class Main { Helper h; }\n");
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/Main.java"))
+            .expect("fid");
+        let uri = Uri::from_str("file:///Main.java").expect("uri");
+        let full_range = Range::new(Position::new(0, 0), Position::new(1, 0));
+
+        // Missing file returns empty
+        assert_eq!(
+            code_actions(
+                &analysis,
+                &DocumentStore::new(),
+                FileId(999),
+                &uri,
+                full_range,
+                None,
+                PositionEncoding::Utf16
+            ),
+            Vec::new()
+        );
+
+        // Unregistered DocumentStore causes `docs.uri_for_path` to return None and skip quickfix edits
+        let empty_docs = DocumentStore::new();
+        let _ = code_actions(
+            &analysis,
+            &empty_docs,
+            fid,
+            &uri,
+            full_range,
+            None,
+            PositionEncoding::Utf16,
+        );
+
+        // Filtered by non-matching kind
+        let only_refactor = [CodeActionKind::REFACTOR];
+        assert_eq!(
+            code_actions(
+                &analysis,
+                &empty_docs,
+                fid,
+                &uri,
+                full_range,
+                Some(&only_refactor),
+                PositionEncoding::Utf16
+            ),
+            Vec::new()
+        );
+    }
+}

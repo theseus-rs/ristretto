@@ -3516,4 +3516,100 @@ mod tests {
         assert!(is_valid_jdk_home(&fake_jdk8));
         assert_eq!(detect_host_jdk_major(&fake_jdk8), Some(8));
     }
+
+    #[test]
+    fn test_classpath_module_package_jimage_and_ctsym_queries() {
+        let Some(home) = discover_default_java_home() else {
+            return;
+        };
+        let index = ClassPathIndex::from_options(&CompilerOptions {
+            java_home: Some(home.clone()),
+            ..CompilerOptions::default()
+        })
+        .expect("index");
+        let index11 = ClassPathIndex::from_options(&CompilerOptions {
+            java_home: Some(home.clone()),
+            release: Some(SourceVersion::Java11),
+            ..CompilerOptions::default()
+        })
+        .expect("index11");
+        let limited = index
+            .with_user_classpath(&CompilerOptions {
+                java_home: Some(home),
+                limit_modules: vec!["java.base".to_string()],
+                ..CompilerOptions::default()
+            })
+            .expect("limited");
+
+        // module_has_package on jimage (unindexed + indexed), ct.sym, limited
+        assert!(index.module_has_package("java.base", "java/lang"));
+        assert!(!index.module_has_package("java.base", "no/such/pkg"));
+        assert!(index11.module_has_package("java.base", "java/util"));
+        assert!(!index11.module_has_package("java.base", "no/such/pkg"));
+        assert!(!limited.module_has_package("java.xml", "javax/xml/parsers"));
+
+        // package_module, first_package_class, exported_to, has_package, has_package_prefix
+        assert!(matches!(
+            index.package_module("java/util"),
+            ClassModule::Named(m) if m == "java.base"
+        ));
+        assert!(matches!(
+            limited.package_module("javax/xml/parsers"),
+            ClassModule::NotFound
+        ));
+        assert!(index.first_package_class("java/util").is_some());
+        assert!(index.has_package("java/util"));
+        assert!(index.has_package_prefix("java"));
+        assert!(index.has_package_prefix("java/util"));
+        assert!(!index.has_package_prefix("zzz/nonexistent"));
+        assert!(index.exported_to("java.base", "java/lang", Some("my.mod")));
+        assert!(!limited.exported_to("java.xml", "javax/xml/parsers", Some("my.mod")));
+
+        // Force jimage indexing and re-query indexed branches
+        if let Some(jimg) = &index.jimage {
+            jimg.ensure_indexed();
+            assert!(jimage_has_class(jimg, "java/lang/String", "java/lang"));
+            assert!(!jimage_has_class(
+                jimg,
+                "java/lang/NoSuchClassXyz",
+                "java/lang"
+            ));
+            assert!(index.first_package_class("java/util").is_some());
+            assert!(index.module_has_package("java.base", "java/lang"));
+            assert!(!index.module_has_package("java.base", "no/such/pkg"));
+        }
+
+        // Cache hit paths in module_of_class & load_class
+        let _ = index.load_class("java/lang/String");
+        assert!(matches!(
+            index.module_of_class("java/lang/String"),
+            ClassModule::Named(m) if m == "java.base"
+        ));
+        assert!(matches!(
+            limited.module_of_class("javax/xml/parsers/DocumentBuilder"),
+            ClassModule::NotFound
+        ));
+
+        // Directory with nested package & root class + collect_output_packages
+        let tmp = ristretto_test_util::new_tempdir().expect("tempdir");
+        let dir_root = tmp.path().join("out");
+        std::fs::create_dir_all(dir_root.join("a/b")).expect("mkdir a/b");
+        std::fs::write(dir_root.join("Root.class"), b"").expect("root");
+        std::fs::write(dir_root.join("a/b/Leaf.class"), b"").expect("leaf");
+        let dir_idx = ClassPathIndex::from_options(&CompilerOptions {
+            no_system: true,
+            class_path: vec![dir_root.clone()],
+            ..CompilerOptions::default()
+        })
+        .expect("dir_idx");
+        let mut pkgs = AHashSet::new();
+        dir_idx.collect_output_packages(&dir_root, "none", &mut pkgs);
+        assert!(matches!(dir_idx.package_module(""), ClassModule::Unnamed));
+        assert!(matches!(
+            dir_idx.package_module("a/b"),
+            ClassModule::Unnamed
+        ));
+        assert_ne!(dir_idx.list_package_classes("").len(), 0);
+        assert_ne!(dir_idx.list_package_classes("a/b").len(), 0);
+    }
 }

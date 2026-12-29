@@ -437,5 +437,11 @@ mod tests {
                 PathBuf::from("OverlayOnly.java"),
             ]
         );
+        // Exercise DotPrefixedBase methods and OverlayFileSystem::open_seekable
+        assert!(DotPrefixedBase.is_file(Path::new("x")));
+        assert!(DotPrefixedBase.is_dir(Path::new("x")));
+        assert!(DotPrefixedBase.read_bytes(Path::new("x")).is_ok());
+        assert!(overlay.open_seekable(Path::new("Foo.java")).is_ok());
+        assert!(overlay.open_seekable(Path::new("BaseOnly.java")).is_ok());
     }
 }

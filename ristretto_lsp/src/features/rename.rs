@@ -246,3 +246,101 @@ pub fn is_valid_java_identifier(name: &str) -> bool {
             | "_"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_rename_guards_method_ref_fallback_and_decl_ident() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/R.java",
+            "class R {\n    static void helper() {}\n    void run() {\n        Runnable r = R::helper;\n        helper();\n    }\n}\n",
+        );
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/R.java"))
+            .expect("fid");
+        let sf = analysis.file(fid).expect("sf");
+        let empty_docs = DocumentStore::new();
+
+        // Invalid identifiers
+        assert!(!is_valid_java_identifier(""));
+        assert!(!is_valid_java_identifier("1abc"));
+        assert!(!is_valid_java_identifier("a-b"));
+        assert!(!is_valid_java_identifier("class"));
+        assert!(
+            rename(
+                &analysis,
+                &empty_docs,
+                fid,
+                Position::new(1, 16),
+                "class",
+                PositionEncoding::Utf16
+            )
+            .is_none()
+        );
+
+        // Invalid FileId and non-symbol position return None
+        assert!(
+            rename(
+                &analysis,
+                &empty_docs,
+                FileId(999),
+                Position::new(0, 0),
+                "renamed",
+                PositionEncoding::Utf16,
+            )
+            .is_none()
+        );
+        assert!(
+            rename(
+                &analysis,
+                &empty_docs,
+                fid,
+                Position::new(0, 0),
+                "renamed",
+                PositionEncoding::Utf16,
+            )
+            .is_none()
+        );
+
+        // With registered DocumentStore, rename covers MethodRef (`R::helper`) and MethodCall (`helper()`)
+        let mut docs = DocumentStore::new();
+        let uri = crate::position::path_to_uri(std::path::Path::new("/R.java")).expect("uri");
+        docs.register_path(std::path::Path::new("/R.java"), uri);
+        let edit = rename(
+            &analysis,
+            &docs,
+            fid,
+            Position::new(1, 16),
+            "renamed",
+            PositionEncoding::Utf16,
+        );
+        assert!(edit.is_some());
+
+        // prepare_rename on non-symbol whitespace returns None
+        assert!(
+            prepare_rename(&analysis, fid, Position::new(0, 0), PositionEncoding::Utf16).is_none()
+        );
+
+        // narrow_to_ident_range fallback token search (wider span covering `void helper()`)
+        let wider_start =
+            u32::try_from(sf.text.as_str().find("void helper").expect("decl")).expect("u32");
+        let wider = Span::new(fid, TextRange::new(wider_start, wider_start + 13));
+        assert!(narrow_to_ident_range(&analysis, sf, wider, "helper").is_some());
+        assert!(narrow_to_ident_range(&analysis, sf, wider, "no_such_ident").is_none());
+
+        // extract_decl_ident on wider slice
+        assert_eq!(
+            extract_decl_ident("int myField", TextRange::new(0, 11)),
+            Some("myField")
+        );
+    }
+}

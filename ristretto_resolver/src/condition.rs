@@ -889,5 +889,16 @@ mod tests {
             &properties
         ));
         assert!(!matches("contains('a' 'a')", &context, &properties));
+        assert!(matches(
+            "bare_identifier == 'bare_identifier'",
+            &context,
+            &properties
+        ));
+        assert!(matches(
+            "(true || false) && 'a' != 'b' && 1 == 1",
+            &context,
+            &properties
+        ));
+        assert!(!matches(")", &context, &properties));
     }
 }

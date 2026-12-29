@@ -143,6 +143,12 @@ mod tests {
                 std::io::stderr().write_all(&bytes)?;
                 std::process::exit(7);
             }
+            Ok("echo_stdin") => {
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)?;
+                std::io::stdout().write_all(&buf)?;
+                std::io::stdout().flush()?;
+            }
             _ => {}
         }
         Ok(())
@@ -182,6 +188,20 @@ mod tests {
         assert!(output.stdout.len() >= 256 * 1024);
         assert!(output.stderr.len() >= 256 * 1024);
         assert!(output.require_success().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn passes_stdin_and_accepts_successful_exit() -> Result<()> {
+        let output = run_with_stdin(
+            &mut child("echo_stdin")?,
+            Some(b"hello stdin"),
+            Duration::from_secs(10),
+        )?;
+        assert!(!output.timed_out);
+        assert!(output.success());
+        output.require_success()?;
+        assert!(output.stdout.contains("hello stdin"));
         Ok(())
     }
 }

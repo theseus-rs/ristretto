@@ -4702,3 +4702,101 @@ fn format_type_ref(ty: &TypeRef) -> String {
         TypeRef::Wildcard { .. } => "?".to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varset_large_and_top_operations() {
+        let mut s = VarSet::empty();
+        s.insert(0);
+        s.insert(70); // promotes Small -> Large
+        s.insert(130); // resizes Large
+        assert!(s.contains(0) && s.contains(70) && s.contains(130));
+
+        let mut top = VarSet::Top;
+        top.remove(70, 75); // Top -> Large with rem != 0
+        assert!(!top.contains(70) && top.contains(0) && top.contains(74));
+
+        let mut top64 = VarSet::Top;
+        top64.remove(1, 64); // Top -> Small with count == 64
+        assert!(!top64.contains(1) && top64.contains(63));
+
+        // Large & Small intersection
+        let mut lg = s.clone();
+        let mut sm = VarSet::empty();
+        sm.insert(0);
+        lg.intersect_with(&sm);
+        assert!(lg.contains(0) && !lg.contains(70));
+
+        // Unions: Small | Top, Small | Large, Large | Small, Large | Large (grow)
+        let mut u1 = VarSet::empty();
+        u1.union_with(&VarSet::Top);
+        assert!(u1.contains(500));
+
+        let mut u2 = VarSet::empty();
+        u2.insert(2);
+        u2.union_with(&s);
+        assert!(u2.contains(2) && u2.contains(130));
+
+        let mut u3 = s.clone();
+        u3.union_with(&sm);
+        assert!(u3.contains(0) && u3.contains(130));
+
+        let mut u4 = VarSet::empty();
+        u4.insert(65);
+        u4.union_with(&s);
+        assert!(u4.contains(65) && u4.contains(130));
+    }
+
+    #[test]
+    fn format_type_ref_all_variants() {
+        let sp = Span::SYNTHETIC;
+        assert_eq!(format_type_ref(&TypeRef::Void(sp)), "void");
+        assert_eq!(format_type_ref(&TypeRef::Var(sp)), "var");
+        assert_eq!(format_type_ref(&TypeRef::Error(sp)), "<error>");
+        assert_eq!(
+            format_type_ref(&TypeRef::Wildcard {
+                annotations: Vec::new(),
+                bound: None,
+                span: sp,
+            }),
+            "?"
+        );
+        let prim = TypeRef::Primitive {
+            kind: crate::ast::PrimitiveKind::Int,
+            annotations: Vec::new(),
+            span: sp,
+        };
+        let arr = TypeRef::Array {
+            element: Box::new(prim.clone()),
+            annotations: Vec::new(),
+            span: sp,
+        };
+        assert_eq!(format_type_ref(&arr), "int[]");
+        let named = TypeRef::Named {
+            segments: vec![crate::ast::TypeSegment {
+                annotations: Vec::new(),
+                name: crate::ast::Ident {
+                    name: Symbol::intern("Foo"),
+                    span: sp,
+                },
+                type_args: None,
+            }],
+            span: sp,
+        };
+        assert_eq!(format_type_ref(&named), "Foo");
+        assert_eq!(
+            format_type_ref(&TypeRef::Intersection(
+                vec![prim.clone(), named.clone()],
+                sp
+            )),
+            "int & Foo"
+        );
+        assert_eq!(
+            format_type_ref(&TypeRef::Union(vec![prim, named], sp)),
+            "int | Foo"
+        );
+    }
+}

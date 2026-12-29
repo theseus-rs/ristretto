@@ -310,10 +310,62 @@ mod tests {
     #[test]
     fn test_packaging_from_str() {
         assert_eq!("jar".parse::<Packaging>().unwrap(), Packaging::Jar);
+        assert_eq!("war".parse::<Packaging>().unwrap(), Packaging::War);
+        assert_eq!("ear".parse::<Packaging>().unwrap(), Packaging::Ear);
         assert_eq!("pom".parse::<Packaging>().unwrap(), Packaging::Pom);
+        assert_eq!(
+            "maven-plugin".parse::<Packaging>().unwrap(),
+            Packaging::MavenPlugin
+        );
+        assert_eq!("ejb".parse::<Packaging>().unwrap(), Packaging::Ejb);
+        assert_eq!("rar".parse::<Packaging>().unwrap(), Packaging::Rar);
         assert_eq!(
             "custom".parse::<Packaging>().unwrap(),
             Packaging::Other("custom".to_string())
+        );
+    }
+
+    #[test]
+    fn test_packaging_and_update_policy_xml_deserialization() {
+        #[derive(Deserialize)]
+        struct PackagingHolder {
+            packaging: Packaging,
+        }
+        #[derive(Deserialize)]
+        struct PolicyHolder {
+            policy: UpdatePolicy,
+        }
+        for (raw, expected) in [
+            ("jar", Packaging::Jar),
+            ("war", Packaging::War),
+            ("ear", Packaging::Ear),
+            ("pom", Packaging::Pom),
+            ("maven-plugin", Packaging::MavenPlugin),
+            ("ejb", Packaging::Ejb),
+            ("rar", Packaging::Rar),
+            ("bundle", Packaging::Other("bundle".to_string())),
+        ] {
+            let xml = format!("<root><packaging>{raw}</packaging></root>");
+            let parsed: PackagingHolder = quick_xml::de::from_str(&xml).unwrap();
+            assert_eq!(parsed.packaging, expected);
+        }
+
+        for (raw, expected) in [
+            ("always", UpdatePolicy::Always),
+            ("daily", UpdatePolicy::Daily),
+            ("never", UpdatePolicy::Never),
+            (
+                "interval:45",
+                UpdatePolicy::Interval("interval:45".to_string()),
+            ),
+        ] {
+            let xml = format!("<root><policy>{raw}</policy></root>");
+            let parsed: PolicyHolder = quick_xml::de::from_str(&xml).unwrap();
+            assert_eq!(parsed.policy, expected);
+        }
+        assert!(
+            quick_xml::de::from_str::<PolicyHolder>("<root><policy>invalid</policy></root>")
+                .is_err()
         );
     }
 }

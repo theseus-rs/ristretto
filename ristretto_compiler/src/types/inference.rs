@@ -1181,4 +1181,131 @@ mod tests {
         ok_ctx.constrain_subtype(&h, &tv_plain, &num_c);
         assert!(!ok_ctx.has_conflicting_bounds(&h, &AHashMap::from([(t, int_c), (u, str_c)])));
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises inference constraint and incorporation paths in one unit test"
+    )]
+    fn test_inference_deep_bounds_intersections_wildcards_and_incorporation() {
+        let h = OwnerIfaceHierarchy;
+        let t = Symbol::intern("T");
+        let u = Symbol::intern("U");
+        let list_sym = Symbol::intern("java/util/List");
+        let int_c = Type::class("java/lang/Integer");
+        let num_c = Type::class("java/lang/Number");
+        let str_c = Type::string();
+        let iface_a = Type::class("IfaceA");
+        let iface_b = Type::class("IfaceB");
+
+        let tv_t = Type::TypeVar(TypeVar {
+            name: t,
+            owner: Symbol::EMPTY,
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: None,
+            capture_id: 0,
+        });
+        let tv_u = Type::TypeVar(TypeVar {
+            name: u,
+            owner: Symbol::EMPTY,
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: None,
+            capture_id: 0,
+        });
+        let foreign_tv = Type::TypeVar(TypeVar {
+            name: Symbol::intern("F"),
+            owner: Symbol::intern("Other"),
+            upper_bound: Arc::new(num_c.clone()),
+            lower_bound: None,
+            capture_id: 0,
+        });
+
+        let mut ctx = InferenceContext::new([(t, Type::object()), (u, Type::object())]);
+        // TypeVar <: TypeVar (distinct matching vars), Intersection arg, foreign TypeVar with upper bound
+        ctx.constrain_subtype(&h, &tv_t, &tv_u);
+        ctx.constrain_subtype(
+            &h,
+            &Type::Intersection(Arc::from([int_c.clone(), iface_a.clone()])),
+            &tv_t,
+        );
+        ctx.constrain_subtype(&h, &foreign_tv, &tv_u);
+        // Array return constraint & array equality constraint
+        ctx.constrain_return(
+            &h,
+            &Type::Array(Arc::new(tv_t.clone())),
+            &Type::Array(Arc::new(num_c.clone())),
+        );
+        ctx.constrain_eq(
+            &h,
+            &Type::Array(Arc::new(tv_u.clone())),
+            &Type::Array(Arc::new(num_c.clone())),
+        );
+        // Wildcard extends / super constraints
+        let w_ext_t = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: Some(Arc::new(tv_t.clone())),
+                lower: None,
+            }],
+        ));
+        let w_ext_num = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: Some(Arc::new(num_c)),
+                lower: None,
+            }],
+        ));
+        let w_sup_u = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: None,
+                lower: Some(Arc::new(tv_u.clone())),
+            }],
+        ));
+        let w_sup_int = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: None,
+                lower: Some(Arc::new(int_c)),
+            }],
+        ));
+        ctx.constrain_return(&h, &w_ext_t, &w_ext_num);
+        ctx.constrain_return(&h, &w_sup_u, &w_sup_int);
+        ctx.incorporate_bounds(&h);
+        let solved = ctx.resolve(&h);
+        assert!(solved.contains_key(&t));
+        assert!(solved.contains_key(&u));
+
+        // Multiple upper bounds incorporating (u1_has && !u2_has, u1_has && u2_has),
+        // non-proper lowers fallback, self-referential declared bound
+        let mut ctx2 = InferenceContext::new([(t, tv_u.clone()), (u, iface_a)]);
+        ctx2.constrain_subtype(&h, &tv_t, &tv_u);
+        ctx2.constrain_subtype(&h, &tv_t, &iface_b);
+        ctx2.constrain_subtype(&h, &tv_u, &tv_t);
+        ctx2.constrain_eq(&h, &tv_t, &Type::Array(Arc::new(tv_u.clone())));
+        ctx2.incorporate_bounds(&h);
+        let solved2 = ctx2.resolve(&h);
+        assert!(solved2.contains_key(&t));
+
+        // infer_diamond_type_args with target
+        let diamond = infer_diamond_type_args(
+            &h,
+            list_sym,
+            &[(t, Type::object())],
+            &[tv_t],
+            &[str_c],
+            Some(&w_ext_num),
+        );
+        assert_eq!(diamond.len(), 1);
+
+        // Exercise SimpleHierarchy methods
+        let sh = SimpleHierarchy;
+        assert!(sh.is_interface(list_sym));
+        assert!(sh.is_final(Symbol::STRING));
+        assert!(sh.type_param_names(Symbol::OBJECT).is_empty());
+        assert_eq!(
+            h.super_class_name(Symbol::intern("java/lang/Integer")),
+            Some(Symbol::intern("java/lang/Number"))
+        );
+    }
 }

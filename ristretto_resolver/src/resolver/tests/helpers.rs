@@ -743,3 +743,210 @@ fn covers_raw_coordinates_and_dependency_merge_precedence() {
         repositories.len()
     );
 }
+
+#[test]
+fn covers_additional_model_policy_dependency_and_checksum_branches() {
+    let mut properties = BTreeMap::from([
+        ("cls".to_string(), "linux".to_string()),
+        ("ver".to_string(), "1.2.3".to_string()),
+        ("sys".to_string(), "/opt/lib.jar".to_string()),
+        ("opt".to_string(), "true".to_string()),
+        ("sc".to_string(), "runtime".to_string()),
+        ("eg".to_string(), "org.excl".to_string()),
+        ("ea".to_string(), "excl-art".to_string()),
+        ("cycle".to_string(), "${cycle}".to_string()),
+    ]);
+    let mut context = ResolutionContext::default();
+    context
+        .environment
+        .insert("CHANNEL".to_string(), "release".to_string());
+    context
+        .properties
+        .insert("mode".to_string(), "release".to_string());
+
+    // dependency_from_pom with XML-parsed expressions for classifier, version, systemPath, optional, scope, exclusions
+    let xml_dep: Dependency = quick_xml::de::from_str(
+        "<dependency><groupId>org.example</groupId><artifactId>demo</artifactId>\
+         <version>${ver}</version><classifier>${cls}</classifier><systemPath>${sys}</systemPath>\
+         <optional>${opt}</optional><scope>${sc}</scope>\
+         <exclusions><exclusion><groupId>${eg}</groupId><artifactId>${ea}</artifactId></exclusion></exclusions>\
+         </dependency>",
+    )
+    .expect("xml dep");
+    let effective = dependency_from_pom(&xml_dep, &properties, &context).expect("effective dep");
+    assert_eq!(effective.key.classifier.as_deref(), Some("linux"));
+    assert_eq!(effective.version.as_deref(), Some("1.2.3"));
+    assert_eq!(effective.system_path.as_deref(), Some("/opt/lib.jar"));
+    assert!(effective.optional);
+    assert!(effective.optional_explicit);
+    assert_eq!(effective.scope, Runtime);
+    assert!(effective.scope_explicit);
+
+    // Trigger interpolation errors in classifier, version, systemPath, exclusions, optional, scope
+    for xml in [
+        "<dependency><groupId>g</groupId><artifactId>a</artifactId><classifier>${cycle}</classifier></dependency>",
+        "<dependency><groupId>g</groupId><artifactId>a</artifactId><version>${cycle}</version></dependency>",
+        "<dependency><groupId>g</groupId><artifactId>a</artifactId><systemPath>${cycle}</systemPath></dependency>",
+        "<dependency><groupId>g</groupId><artifactId>a</artifactId><exclusions><exclusion><groupId>${cycle}</groupId><artifactId>b</artifactId></exclusion></exclusions></dependency>",
+        "<dependency><groupId>g</groupId><artifactId>a</artifactId><optional>${cycle}</optional></dependency>",
+        "<dependency><groupId>g</groupId><artifactId>a</artifactId><scope>${cycle}</scope></dependency>",
+    ] {
+        let dep: Dependency = quick_xml::de::from_str(xml).expect("cycle dep");
+        assert!(dependency_from_pom(&dep, &properties, &context).is_err());
+    }
+
+    // raw_project_coordinate with group_id present but version missing
+    let no_ver = Project::builder("child")
+        .group_id("org.example")
+        .build_project();
+    assert!(raw_project_coordinate(&no_ver, &context).is_none());
+
+    // merge_dependencies: managed with explicit scope/optional/system_path/exclusions AND existing with system_path
+    let managed_xml: Dependency = quick_xml::de::from_str(
+        "<dependency><groupId>org.example</groupId><artifactId>managed</artifactId>\
+         <version>1.0</version><scope>runtime</scope><optional>true</optional>\
+         <systemPath>/managed.jar</systemPath>\
+         <exclusions><exclusion><groupId>x</groupId><artifactId>y</artifactId></exclusion></exclusions>\
+         </dependency>",
+    )
+    .expect("managed xml");
+    let managed_eff = dependency_from_pom(&managed_xml, &properties, &context).expect("managed");
+    let management = BTreeMap::from([(managed_eff.key.clone(), managed_eff)]);
+    let mut dest = Vec::new();
+    let bare = Dependencies::from_vec(vec![Dependency::builder("org.example", "managed").build()]);
+    merge_dependencies(&mut dest, &bare, &management, &properties, &context)
+        .expect("merge managed");
+    let merged = dest.first().expect("merged");
+    assert_eq!(merged.scope, Runtime);
+    assert!(merged.optional);
+    assert_eq!(merged.system_path.as_deref(), Some("/managed.jar"));
+
+    // Existing entry inherits system_path/scope/optional when management lacks explicit flags
+    let unexplicit_mgmt = BTreeMap::from([(
+        merged.key.clone(),
+        super::EffectiveDependency {
+            key: merged.key.clone(),
+            version: None,
+            scope: Compile,
+            scope_explicit: false,
+            system_path: None,
+            optional: false,
+            optional_explicit: false,
+            exclusions: BTreeSet::new(),
+        },
+    )]);
+    merge_dependencies(&mut dest, &bare, &unexplicit_mgmt, &properties, &context)
+        .expect("merge existing");
+    let merged = dest.first().expect("merged existing");
+    assert_eq!(merged.scope, Runtime);
+    assert!(merged.optional);
+    assert_eq!(merged.system_path.as_deref(), Some("/managed.jar"));
+
+    // activation_matches: packaging property, env property, and cyclic property value fallback
+    assert!(activation_matches(
+        &Activation::property("packaging", Some("jar".to_string())),
+        "jar",
+        &context,
+        &properties
+    ));
+    assert!(activation_matches(
+        &Activation::property("env.CHANNEL", Some("release".to_string())),
+        "jar",
+        &context,
+        &properties
+    ));
+    context
+        .properties
+        .insert("cycle".to_string(), "${cycle}".to_string());
+    assert!(!activation_matches(
+        &Activation::property("mode", Some("${cycle}".to_string())),
+        "jar",
+        &context,
+        &properties
+    ));
+
+    // append_pom_repositories with cyclic layout expression
+    let bad_layout_repo = Repository::builder("bad", "https://repo.example")
+        .layout(RepositoryLayout::Other("${cycle}".to_string()))
+        .build();
+    assert!(
+        append_pom_repositories(
+            &mut Vec::new(),
+            Some(&Repositories::from_vec(vec![bad_layout_repo])),
+            &properties,
+            &context,
+        )
+        .is_err()
+    );
+
+    // interpolated_update_policy and interpolated_checksum_policy all branches in one instantiation
+    for (raw, expected) in [
+        ("always", UpdatePolicy::Always),
+        ("daily", UpdatePolicy::Daily),
+        ("never", UpdatePolicy::Never),
+        ("interval:10", UpdatePolicy::IntervalMinutes(10)),
+    ] {
+        let p: ristretto_pom::RepositoryPolicy = quick_xml::de::from_str(&format!(
+            "<releases><updatePolicy>{raw}</updatePolicy></releases>"
+        ))
+        .expect("update policy");
+        assert_eq!(
+            interpolated_update_policy(&p, &properties, &context).expect("update"),
+            expected
+        );
+    }
+    assert_eq!(
+        interpolated_update_policy(
+            &ristretto_pom::RepositoryPolicy::default(),
+            &properties,
+            &context
+        )
+        .expect("default update"),
+        UpdatePolicy::Daily
+    );
+
+    for (raw, expected) in [
+        ("fail", ChecksumPolicy::Fail),
+        ("ignore", ChecksumPolicy::Ignore),
+        ("warn", ChecksumPolicy::Warn),
+    ] {
+        let p: ristretto_pom::RepositoryPolicy = quick_xml::de::from_str(&format!(
+            "<releases><checksumPolicy>{raw}</checksumPolicy></releases>"
+        ))
+        .expect("checksum policy");
+        assert_eq!(
+            interpolated_checksum_policy(&p, &properties, &context).expect("checksum"),
+            expected
+        );
+    }
+    assert_eq!(
+        interpolated_checksum_policy(
+            &ristretto_pom::RepositoryPolicy::default(),
+            &properties,
+            &context
+        )
+        .expect("default checksum"),
+        ChecksumPolicy::Warn
+    );
+
+    // parse_checksum with '=' format falling back to first candidate when length differs
+    assert_eq!(
+        parse_checksum(b"SHA1(demo.jar) = deadbeef", "SHA-1").as_deref(),
+        Some("deadbeef")
+    );
+
+    // apply_mirrors wildcard fallback (no exact match)
+    let repo = RemoteRepository::new("other-repo", "https://other.example").expect("other");
+    let wildcard = Mirror {
+        repository: RemoteRepository::new("mirror-all", "https://mirror.example").expect("mirror"),
+        mirror_of: "*".to_string(),
+    };
+    let resolver = Resolver::builder()
+        .repositories(vec![repo.clone()])
+        .mirror(wildcard)
+        .build()
+        .expect("resolver");
+    let mirrored = resolver.apply_mirrors(&[repo]);
+    assert_eq!(mirrored.first().map(|r| r.id.as_str()), Some("mirror-all"));
+    properties.clear();
+}

@@ -355,4 +355,31 @@ mod tests {
         let deep_generic = format!("{}LA;{}", "LA<".repeat(300), ">;".repeat(300));
         assert!(parse_field_signature(&deep_generic).is_none());
     }
+
+    #[test]
+    fn test_signature_void_nested_and_malformed_paths() {
+        // Multi-segment nested class internal name (`$`)
+        let nested =
+            parse_field_signature("Lpkg/Outer<Ljava/lang/String;>.Inner;").expect("nested");
+        assert_eq!(
+            nested.class_internal_name().as_deref(),
+            Some("pkg/Outer$Inner")
+        );
+        assert!(SigType::Void.class_internal_name().is_none());
+
+        // Void return in method signature
+        let ms = parse_method_signature("()V").expect("void method");
+        assert_eq!(ms.return_type, SigType::Void);
+
+        // Malformed signatures covering every error branch
+        assert!(parse_class_signature("<T>Ljava/lang/Object;").is_none());
+        assert!(parse_class_signature("<T:Ljava/lang/Object;Ljava/lang/Object;").is_none());
+        assert!(parse_class_signature("BAD").is_none());
+        assert!(parse_field_signature("TT").is_none());
+        assert!(parse_field_signature("?").is_none());
+        assert!(parse_field_signature("Lpkg/A").is_none());
+        assert!(parse_field_signature("Lpkg/A<Ljava/lang/String;").is_none());
+        assert!(parse_method_signature(")V").is_none());
+        assert!(parse_method_signature("(I").is_none());
+    }
 }

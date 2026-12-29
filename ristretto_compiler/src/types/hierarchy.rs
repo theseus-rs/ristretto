@@ -2251,5 +2251,184 @@ mod tests {
             ],
         ));
         assert!(is_subtype(&DepBoundHierarchy, &pair_wild, &pair_ext_num));
+
+        // Exercise DepBoundHierarchy unused trait methods directly
+        let _ = is_erased_subtype(
+            &DepBoundHierarchy,
+            Symbol::intern("java/lang/Integer"),
+            Symbol::OBJECT,
+        );
+        assert!(!DepBoundHierarchy.is_interface(Symbol::OBJECT));
+        assert!(!DepBoundHierarchy.is_final(Symbol::OBJECT));
+        assert!(DepBoundHierarchy.interface_names(Symbol::OBJECT).is_empty());
+        assert!(
+            DepBoundHierarchy
+                .type_param_names(Symbol::OBJECT)
+                .is_empty()
+        );
+        assert!(
+            DepBoundHierarchy
+                .type_param_bounds(Symbol::OBJECT)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises glb, lcta, and castability edge cases in one unit test"
+    )]
+    fn test_hierarchy_edge_cases_glb_lcta_jls_equiv_and_castable() {
+        let h = MockHierarchy::new();
+        let num = Type::class("java/lang/Number");
+        let int_c = Type::class("java/lang/Integer");
+        let str_c = Type::string();
+        let list_sym = Symbol::intern("java/util/List");
+        let ser = Type::class("java/io/Serializable");
+        let cmp = Type::class("java/lang/Comparable");
+
+        // glb_pair with nested Intersection, Object, Error, and subtype collapse
+        let inter_ser = Type::Intersection(Arc::from([ser.clone(), cmp.clone()]));
+        assert_eq!(glb_pair(&h, &Type::object(), &Type::Error), Type::object());
+        assert_eq!(glb_pair(&h, &num, &int_c), int_c);
+        assert!(matches!(
+            glb_pair(&h, &inter_ser, &num),
+            Type::Intersection(_)
+        ));
+
+        // lub on primitives and unrelated types
+        assert_eq!(
+            lub(
+                &h,
+                &Type::Primitive(PrimitiveKind::Int),
+                &Type::Primitive(PrimitiveKind::Long)
+            ),
+            Type::Primitive(PrimitiveKind::Long)
+        );
+        assert_eq!(
+            lub(
+                &h,
+                &Type::Primitive(PrimitiveKind::Boolean),
+                &Type::Primitive(PrimitiveKind::Int)
+            ),
+            Type::object()
+        );
+
+        // is_castable on Intersection target, Array with Error, raw/unbounded wildcards, and owner args
+        assert!(is_castable(&h, &inter_ser, &Type::object()));
+        assert!(is_castable(
+            &h,
+            &Type::Array(Arc::new(Type::Error)),
+            &Type::Array(Arc::new(str_c.clone()))
+        ));
+        let outer_wild =
+            ClassType::parameterized(Symbol::intern("Outer"), vec![TypeArg::unbounded()]);
+        let inner_owned = Type::Class(
+            ClassType::parameterized(Symbol::intern("Outer$Inner"), vec![TypeArg::unbounded()])
+                .with_owner(outer_wild),
+        );
+        assert!(is_castable(&h, &inner_owned, &Type::class("Outer$Inner")));
+
+        // LCTA with captured TypeVars (lower_bound = Some(Null), lower_bound = Some(Int), upper_bound != Object)
+        let cap_unbounded = TypeArg::Exact(Type::TypeVar(TypeVar {
+            name: Symbol::intern("T"),
+            owner: list_sym,
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: Some(Arc::new(Type::Null)),
+            capture_id: 101,
+        }));
+        let cap_ext_num = TypeArg::Exact(Type::TypeVar(TypeVar {
+            name: Symbol::intern("T"),
+            owner: list_sym,
+            upper_bound: Arc::new(num.clone()),
+            lower_bound: Some(Arc::new(Type::Null)),
+            capture_id: 102,
+        }));
+        let cap_sup_int = TypeArg::Exact(Type::TypeVar(TypeVar {
+            name: Symbol::intern("T"),
+            owner: list_sym,
+            upper_bound: Arc::new(Type::object()),
+            lower_bound: Some(Arc::new(int_c)),
+            capture_id: 103,
+        }));
+        let l1 = Type::Class(ClassType::parameterized(list_sym, vec![cap_unbounded]));
+        let l2 = Type::Class(ClassType::parameterized(list_sym, vec![cap_ext_num]));
+        let l3 = Type::Class(ClassType::parameterized(list_sym, vec![cap_sup_int]));
+        let l_ext_obj = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: Some(Arc::new(Type::object())),
+                lower: None,
+            }],
+        ));
+        let l_ext_ser = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: Some(Arc::new(ser.clone())),
+                lower: None,
+            }],
+        ));
+        let l_sup_ser = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: None,
+                lower: Some(Arc::new(ser)),
+            }],
+        ));
+        let l_sup_cmp = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: None,
+                lower: Some(Arc::new(cmp)),
+            }],
+        ));
+        let _ = lub(&h, &l1, &l2);
+        let _ = lub(&h, &l2, &l3);
+        let _ = lub(&h, &l3, &l_sup_ser);
+        let _ = lub(&h, &l_sup_ser, &l_sup_cmp);
+        let _ = lub(&h, &l_ext_obj, &l_ext_ser);
+        let _ = lub(&h, &l_ext_ser, &l_sup_ser);
+
+        // same_type_jls_equiv / provably distinct on arrays, intersections, owners, ? super Object
+        let arr_str = Type::Array(Arc::new(str_c));
+        let arr_num = Type::Array(Arc::new(num));
+        let list_arr_s = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Exact(arr_str)],
+        ));
+        let list_arr_n = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Exact(arr_num)],
+        ));
+        assert!(!is_castable(&h, &list_arr_s, &list_arr_n));
+        let list_sup_obj = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Wildcard {
+                upper: None,
+                lower: Some(Arc::new(Type::object())),
+            }],
+        ));
+        let list_obj = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Exact(Type::object())],
+        ));
+        let list_of_sup_obj = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Exact(list_sup_obj)],
+        ));
+        let list_of_obj = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Exact(list_obj)],
+        ));
+        assert!(is_castable(&h, &list_of_sup_obj, &list_of_obj));
+        let list_inter_a = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Exact(inter_ser.clone())],
+        ));
+        let list_inter_b = Type::Class(ClassType::parameterized(
+            list_sym,
+            vec![TypeArg::Exact(inter_ser)],
+        ));
+        assert!(is_castable(&h, &list_inter_a, &list_inter_b));
     }
 }

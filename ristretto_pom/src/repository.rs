@@ -479,4 +479,35 @@ mod tests {
         assert!(xml.contains("<updatePolicy>never</updatePolicy>"));
         assert!(xml.contains("<checksumPolicy>ignore</checksumPolicy>"));
     }
+
+    #[test]
+    fn covers_all_policy_parser_branches() {
+        assert_eq!(
+            parse_update_policy("always"),
+            Ok(Some(UpdatePolicy::Always))
+        );
+        assert_eq!(parse_update_policy("daily"), Ok(Some(UpdatePolicy::Daily)));
+        assert_eq!(parse_update_policy("never"), Ok(Some(UpdatePolicy::Never)));
+        assert_eq!(parse_update_policy("${update.policy}"), Ok(None));
+        assert_eq!(
+            parse_update_policy("interval:30"),
+            Ok(Some(UpdatePolicy::Interval("interval:30".to_string())))
+        );
+        assert!(parse_update_policy("bogus").is_err());
+
+        assert_eq!(
+            parse_checksum_policy("fail"),
+            Ok(Some(ChecksumPolicy::Fail))
+        );
+        assert_eq!(
+            parse_checksum_policy("ignore"),
+            Ok(Some(ChecksumPolicy::Ignore))
+        );
+        assert_eq!(
+            parse_checksum_policy("warn"),
+            Ok(Some(ChecksumPolicy::Warn))
+        );
+        assert_eq!(parse_checksum_policy("${checksum.policy}"), Ok(None));
+        assert!(parse_checksum_policy("bogus").is_err());
+    }
 }

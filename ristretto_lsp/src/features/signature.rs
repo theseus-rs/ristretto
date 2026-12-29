@@ -366,3 +366,38 @@ fn resolve_simple_or_qualified_class(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_signature_varargs_and_same_package_resolution() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/pkg/Helper.java",
+            "package pkg;\npublic class Helper {\n    public Helper(int a, int... rest) {}\n}\n",
+        );
+        ws.set_file(
+            "/pkg/Caller.java",
+            "package pkg;\npublic class Caller {\n    void call(int a, int... more) {}\n    void run() {\n        call(1, 2);\n        new Helper(1, 2);\n    }\n}\n",
+        );
+        let analysis = ws.analysis();
+        let fid = analysis
+            .file_id(std::path::Path::new("/pkg/Caller.java"))
+            .expect("fid");
+        let sf = analysis.file(fid).expect("sf");
+        let call_off =
+            u32::try_from(sf.text.as_str().find("call(1, 2)").expect("call") + 6).expect("u32");
+        let pos = crate::position::offset_to_position(sf, call_off, PositionEncoding::Utf16);
+        let sig = signature_help(&analysis, fid, pos, PositionEncoding::Utf16);
+        assert!(sig.is_some());
+        assert!(resolve_simple_or_qualified_class(&analysis, fid, "Helper").is_some());
+        assert!(resolve_simple_or_qualified_class(&analysis, fid, "Missing").is_none());
+    }
+}

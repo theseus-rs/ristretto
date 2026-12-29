@@ -768,3 +768,160 @@ fn java_keywords(version: SourceVersion) -> Vec<&'static str> {
     }
     kws
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn covers_completion_edge_cases_across_constructs() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/pkg/Other.java",
+            "package pkg;\npublic class Other {\n    public static int VAL = 1;\n}\n",
+        );
+        ws.set_file(
+            "/app/Main.java",
+            "package app;\nimport pkg.Other;\npublic class Main {\n    int f;\n    static { int initLocal = 1; }\n    Main(int p) { int c = p; }\n    void a() {\n        int otherMethodLocal = 1;\n    }\n    void b() {\n        int[] arr = new int[1];\n        int _ = 0;\n        int x = arr.len;\n        int y = Other.;\n        \n    }\n    interface I { default void m() { int i = 1; } }\n    enum E { A; void e() { int v = 1; } }\n    @interface Ann {}\n    record R(int a) { R { int rc = a; } }\n}\n",
+        );
+        ws.set_file(
+            "/Compact.java",
+            "void main() {\n    int local = 1;\n    \n}\n",
+        );
+        ws.set_file("/module-info.java", "module demo {}\n");
+
+        let analysis = ws.analysis();
+        let main_id = analysis
+            .file_id(std::path::Path::new("/app/Main.java"))
+            .expect("main");
+        let compact_id = analysis
+            .file_id(std::path::Path::new("/Compact.java"))
+            .expect("compact");
+        let mod_id = analysis
+            .file_id(std::path::Path::new("/module-info.java"))
+            .expect("mod");
+
+        // Dot completion on invalid FileId
+        assert_eq!(
+            dot_member_completions(&analysis, FileId(999), "x", ""),
+            Vec::new()
+        );
+
+        // Dot completion on array (`arr.len`)
+        let main_text = analysis.file(main_id).expect("sf").text.as_str();
+        let arr_dot = main_text.find("arr.len").expect("arr.len") + 3;
+        let arr_items = dot_member_completions(
+            &analysis,
+            main_id,
+            main_text.get(..arr_dot).expect("arr prefix"),
+            "len",
+        );
+        assert!(arr_items.iter().any(|i| i.label == "length"));
+
+        // Dot completion fallback via resolve_type_by_name (`Other.`)
+        let other_dot = main_text.find("Other.;").expect("Other.") + 5;
+        let other_items = dot_member_completions(
+            &analysis,
+            main_id,
+            main_text.get(..other_dot).expect("other prefix"),
+            "",
+        );
+        assert!(other_items.iter().any(|i| i.label == "VAL"));
+
+        // General completion inside method `b` (auto-import, local filtering, unnamed `_` skip)
+        let _ = completions(
+            &analysis,
+            main_id,
+            Position::new(14, 8),
+            SourceVersion::Java25,
+            PositionEncoding::Utf16,
+        );
+
+        // Completion inside Java 25 compact source file
+        let _ = completions(
+            &analysis,
+            compact_id,
+            Position::new(2, 4),
+            SourceVersion::Java25,
+            PositionEncoding::Utf16,
+        );
+
+        // collect_local_completions / find_enclosing_callable_range across all decl kinds
+        let main_unit = analysis.unit(main_id).expect("unit");
+        let mod_unit = analysis.unit(mod_id).expect("mod unit");
+        assert!(find_enclosing_callable_range(mod_unit, 0).is_none());
+        let mut seen = AHashSet::new();
+        let mut items = Vec::new();
+        collect_local_completions(
+            &analysis,
+            FileId(999),
+            main_unit,
+            0,
+            "",
+            &mut seen,
+            &mut items,
+        );
+        for needle in [
+            "int initLocal",
+            "int c = p",
+            "int i = 1",
+            "int v = 1",
+            "int rc = a",
+        ] {
+            let off = u32::try_from(main_text.find(needle).expect(needle)).expect("u32");
+            let _ = find_enclosing_callable_range(main_unit, off);
+        }
+
+        // collect_enclosing_member_completions on nonexistent file
+        collect_enclosing_member_completions(&analysis, FileId(999), 0, "", &mut seen, &mut items);
+
+        // convert_compiler_completions covering all CompletionKind variants + 0-arg vs multi-arg methods
+        let converted = convert_compiler_completions(
+            vec![
+                ristretto_compiler::CompletionItem {
+                    label: "v".to_string(),
+                    kind: CompletionKind::Variable,
+                    detail: Some("int".to_string()),
+                },
+                ristretto_compiler::CompletionItem {
+                    label: "f".to_string(),
+                    kind: CompletionKind::Field,
+                    detail: Some("int".to_string()),
+                },
+                ristretto_compiler::CompletionItem {
+                    label: "m0".to_string(),
+                    kind: CompletionKind::Method,
+                    detail: Some("() -> void".to_string()),
+                },
+                ristretto_compiler::CompletionItem {
+                    label: "m1".to_string(),
+                    kind: CompletionKind::Method,
+                    detail: Some("(int) -> void".to_string()),
+                },
+                ristretto_compiler::CompletionItem {
+                    label: "C".to_string(),
+                    kind: CompletionKind::Class,
+                    detail: None,
+                },
+                ristretto_compiler::CompletionItem {
+                    label: "if".to_string(),
+                    kind: CompletionKind::Keyword,
+                    detail: None,
+                },
+            ],
+            "",
+        );
+        assert_eq!(converted.len(), 6);
+
+        // resolve_type_by_name via import and same-package lookup
+        assert!(resolve_type_by_name(&analysis, main_id, "Other").is_some());
+        assert!(resolve_type_by_name(&analysis, main_id, "Main").is_some());
+        assert!(resolve_type_by_name(&analysis, main_id, "DoesNotExist").is_none());
+    }
+}

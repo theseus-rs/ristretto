@@ -164,3 +164,36 @@ pub fn inlay_hints(
 const fn ranges_overlap(a: TextRange, b: TextRange) -> bool {
     a.start <= b.end && b.start <= a.end
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lsp_types::Position;
+    use ristretto_compiler::{ClassPathIndex, CompilerOptions, Workspace};
+    use std::sync::Arc;
+
+    #[test]
+    fn covers_inlay_hints_missing_file_and_unnamed_var() {
+        let mut ws = Workspace::with_classpath(
+            CompilerOptions::default(),
+            Arc::new(ClassPathIndex::empty()),
+        );
+        ws.set_file(
+            "/IH.java",
+            "class IH {\n    void helper(int alpha) {}\n    void run() {\n        var _ = 1;\n        helper(42);\n    }\n}\n",
+        );
+        let analysis = ws.analysis();
+        let range = Range::new(Position::new(0, 0), Position::new(10, 0));
+        assert!(inlay_hints(&analysis, FileId(999), range, PositionEncoding::Utf16).is_empty());
+
+        let fid = analysis
+            .file_id(std::path::Path::new("/IH.java"))
+            .expect("fid");
+        let hints = inlay_hints(&analysis, fid, range, PositionEncoding::Utf16);
+        assert!(
+            hints
+                .iter()
+                .any(|h| matches!(&h.label, InlayHintLabel::String(s) if s == "alpha:"))
+        );
+    }
+}

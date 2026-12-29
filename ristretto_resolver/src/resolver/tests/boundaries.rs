@@ -915,4 +915,623 @@ async fn covers_imported_bom_exclusion_boundary() {
         .await
         .expect("excluded BOM management");
     assert!(model.dependency_management.is_empty());
+
+    // Also cover non-import management entry and non-excluded BOM management entry in unit test
+    let project_with_import = project_helper(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+          <artifactId>bom-root2</artifactId><version>1</version>
+          <dependencyManagement><dependencies>
+            <dependency><groupId>org.example</groupId><artifactId>plain</artifactId><version>1</version></dependency>
+            <dependency><groupId>org.example</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>
+          </dependencies></dependencyManagement></project>",
+    );
+    let model = session
+        .build_effective_model(
+            project_with_import,
+            None,
+            None,
+            &repositories,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("imported BOM management");
+    assert_eq!(model.dependency_management.len(), 2);
+}
+
+fn project_helper(xml: &str) -> ristretto_pom::Project {
+    project(xml)
+}
+
+#[tokio::test]
+async fn covers_model_relocation_missing_coords_and_local_parent() {
+    let context = ResolutionContext::default();
+
+    // Missing groupId (line 270) and missing version (line 275)
+    let mut missing_group = project(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>no-group</artifactId><version>1</version></project>",
+    );
+    missing_group.group_id = None;
+    assert!(
+        build_test_project(missing_group, context.clone(), Vec::new())
+            .await
+            .is_err()
+    );
+
+    let mut missing_version = project(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>no-ver</artifactId><version>1</version></project>",
+    );
+    missing_version.version = None;
+    assert!(
+        build_test_project(missing_version, context.clone(), Vec::new())
+            .await
+            .is_err()
+    );
+
+    // Relocation with omitted fields (hits unwrap_or_else closures) and explicit interpolated fields
+    let reloc_defaults = project(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+          <artifactId>reloc-default</artifactId><version>1</version>
+          <distributionManagement><relocation/></distributionManagement></project>",
+    );
+    let model = build_test_project(reloc_defaults, context.clone(), Vec::new())
+        .await
+        .expect("default relocation");
+    assert_eq!(
+        model
+            .relocation
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("org.example:reloc-default:1")
+    );
+
+    let reloc_explicit = project(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+          <artifactId>reloc-explicit</artifactId><version>1</version>
+          <properties><ng>org.new</ng><na>new-art</na><nv>2</nv></properties>
+          <distributionManagement><relocation><groupId>${ng}</groupId><artifactId>${na}</artifactId><version>${nv}</version></relocation></distributionManagement></project>",
+    );
+    let model = build_test_project(reloc_explicit, context.clone(), Vec::new())
+        .await
+        .expect("explicit relocation");
+    assert_eq!(
+        model
+            .relocation
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("org.new:new-art:2")
+    );
+
+    let reloc_invalid = project(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+          <artifactId>reloc-bad</artifactId><version>1</version>
+          <distributionManagement><relocation><version>..</version></relocation></distributionManagement></project>",
+    );
+    assert!(
+        build_test_project(reloc_invalid, context.clone(), Vec::new())
+            .await
+            .is_err()
+    );
+
+    // Local parent with base_directory = None (line 150) and valid local parent directory (line 172)
+    let with_parent = project(
+        "<project><modelVersion>4.0.0</modelVersion><parent>
+          <groupId>org.example</groupId><artifactId>parent</artifactId><version>1</version>
+          </parent><artifactId>child</artifactId></project>",
+    );
+    assert!(
+        build_test_project(with_parent.clone(), context.clone(), Vec::new())
+            .await
+            .is_err()
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let child_dir = dir.path().join("child");
+    std::fs::create_dir_all(&child_dir).expect("child dir");
+    std::fs::write(
+        dir.path().join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+          <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging></project>",
+    )
+    .expect("parent pom");
+    let mut local_ctx = context.clone();
+    local_ctx.base_directory = Some(child_dir);
+    let child_model = build_test_project(with_parent, local_ctx, Vec::new())
+        .await
+        .expect("local parent model");
+    assert_eq!(child_model.coordinate.to_string(), "org.example:child:1");
+
+    // expected_coordinate = Some(...) (line 316)
+    let resolver = Resolver::builder().build().expect("resolver");
+    let req = ResolutionRequest::from_project_bytes(b"<project/>".to_vec());
+    let repos = resolver.repositories.clone();
+    let mut session = ResolutionSession::new(&resolver, &req);
+    let expected = ArtifactCoordinate::new("org.example", "child", "1").expect("expected");
+    let p = project(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+          <artifactId>child</artifactId><version>1</version></project>",
+    );
+    let model = session
+        .build_effective_model_with_context(
+            p,
+            None,
+            Some(expected),
+            &repos,
+            &mut Vec::new(),
+            &context,
+        )
+        .await
+        .expect("expected coordinate model");
+    assert_eq!(model.coordinate.to_string(), "org.example:child:1");
+}
+
+#[tokio::test]
+async fn covers_materializer_and_session_unit_instantiation_paths() {
+    use crate::resolver::materializer::ChecksumDigester;
+    use crate::resolver::{ArtifactSelection, SYSTEM_REPOSITORY_ID};
+    use crate::transport::TransportResponse;
+    use bytes::Bytes;
+    use futures_util::stream;
+
+    #[derive(Debug)]
+    struct MapTransport(BTreeMap<String, Vec<u8>>);
+
+    impl Transport for MapTransport {
+        fn supports(&self, scheme: &str) -> bool {
+            scheme == "memory"
+        }
+
+        fn get<'a>(
+            &'a self,
+            request: &'a TransportRequest,
+        ) -> crate::BoxFuture<'a, crate::Result<Option<TransportResponse>>> {
+            let found = self.0.get(&request.url).cloned();
+            Box::pin(async move {
+                Ok(found.map(|bytes| {
+                    let len = bytes.len() as u64;
+                    TransportResponse {
+                        body: Box::pin(stream::once(async move { Ok(Bytes::from(bytes)) })),
+                        content_length: Some(len),
+                        from_cache: false,
+                    }
+                }))
+            })
+        }
+    }
+
+    let coord = ArtifactCoordinate::new("org.example", "demo", "1").expect("coord");
+    let repo1 = RemoteRepository::new("repo1", "memory://repo1/").expect("repo1");
+    let mut repo2 = RemoteRepository::new("repo2", "memory://repo2/").expect("repo2");
+    repo2.releases.checksum = ChecksumPolicy::Fail;
+    let jar_bytes = b"hello-jar".to_vec();
+    let mut digester = ChecksumDigester::new("SHA-1");
+    digester.update(&jar_bytes);
+    let sha1_hex = digester.finish();
+    let url2 = repo2.resource_url(&coord.artifact_path()).expect("url2");
+    let url2_sha1 = format!("{url2}.sha1");
+    let pom_url = repo1.resource_url(&coord.pom_path()).expect("pom url");
+    let meta_url = repo1
+        .resource_url(&coord.key.metadata_path())
+        .expect("meta url");
+    let snap = ArtifactCoordinate::new("org.example", "demo", "1-SNAPSHOT").expect("snap");
+    let snap_meta_url = repo1
+        .resource_url(&snap.snapshot_metadata_path())
+        .expect("snap meta");
+
+    let mut files = BTreeMap::new();
+    files.insert(url2.clone(), jar_bytes.clone());
+    files.insert(url2_sha1.clone(), sha1_hex.into_bytes());
+    files.insert(
+        pom_url.clone(),
+        b"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId><artifactId>demo</artifactId><version>1</version></project>".to_vec(),
+    );
+    files.insert(
+        meta_url.clone(),
+        b"<metadata><groupId>org.example</groupId><artifactId>demo</artifactId><versioning><versions><version>1</version><version>2</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        snap_meta_url,
+        b"<metadata><groupId>org.example</groupId><artifactId>demo</artifactId><version>1-SNAPSHOT</version><versioning><snapshotVersions/></versioning></metadata>".to_vec(),
+    );
+
+    let cache_dir = TempDir::new().expect("cache dir");
+    let resolver = Resolver::builder()
+        .repositories(vec![repo1.clone(), repo2.clone()])
+        .transports(vec![Arc::new(MapTransport(files.clone()))])
+        .file_cache(crate::FileCache::new(cache_dir.path()))
+        .build()
+        .expect("resolver");
+
+    // 1. Download via fallback (repo1 misses -> falls back to repo2 with verified SHA1 + cache commit)
+    let mut resolution = scripted_resolution(repo1.clone(), coord.clone());
+    resolution.repositories.push(repo2.clone());
+    let report = resolver
+        .download(&resolution, &Sink)
+        .await
+        .expect("fallback download with checksum");
+    assert_eq!(report.artifacts.len(), 1);
+    assert!(
+        report
+            .artifacts
+            .first()
+            .and_then(|a| a.checksum.as_ref())
+            .is_some()
+    );
+
+    // 2. Second download hits file cache (response.from_cache == true)
+    let report2 = resolver
+        .download(&resolution, &Sink)
+        .await
+        .expect("cached download");
+    assert_eq!(report2.artifacts.len(), 1);
+
+    // 3. fetch_small: store_small, session_cache hit, and file_cache hit on fresh resolver
+    let fetched1 = resolver
+        .fetch_small(&repo1, &pom_url, ResourceKind::Pom)
+        .await
+        .expect("fetch_small 1");
+    assert!(fetched1.is_some());
+    let fetched2 = resolver
+        .fetch_small(&repo1, &pom_url, ResourceKind::Pom)
+        .await
+        .expect("fetch_small session cache");
+    assert_eq!(fetched1, fetched2);
+    let fresh_resolver = Resolver::builder()
+        .repositories(vec![repo1.clone()])
+        .transports(vec![Arc::new(TestTransport(TestBehavior::Missing))])
+        .file_cache(crate::FileCache::new(cache_dir.path()))
+        .offline(true)
+        .build()
+        .expect("fresh offline resolver");
+    let fetched3 = fresh_resolver
+        .fetch_small(&repo1, &pom_url, ResourceKind::Pom)
+        .await
+        .expect("fetch_small file cache");
+    assert_eq!(fetched1, fetched3);
+
+    // 4. Offline checksum fetch returns None, warn emits diagnostic, fail returns MissingChecksum
+    let mut files_no_sum = BTreeMap::new();
+    let url1 = repo1.resource_url(&coord.artifact_path()).expect("url1");
+    files_no_sum.insert(url1.clone(), jar_bytes.clone());
+    let warn_resolver = Resolver::builder()
+        .repositories(vec![repo1.clone()])
+        .transports(vec![Arc::new(MapTransport(files_no_sum.clone()))])
+        .build()
+        .expect("warn resolver");
+    let mut warn_res = scripted_resolution(repo1.clone(), coord.clone());
+    warn_res
+        .repositories
+        .first_mut()
+        .expect("repo")
+        .releases
+        .checksum = ChecksumPolicy::Warn;
+    let warn_report = warn_resolver
+        .download(&warn_res, &Sink)
+        .await
+        .expect("warn download");
+    assert_ne!(warn_report.diagnostics.len(), 0);
+
+    let mut fail_res = scripted_resolution(repo1.clone(), coord.clone());
+    fail_res
+        .repositories
+        .first_mut()
+        .expect("repo")
+        .releases
+        .checksum = ChecksumPolicy::Fail;
+    assert!(matches!(
+        warn_resolver.download(&fail_res, &Sink).await,
+        Err(Error::MissingChecksum(_))
+    ));
+
+    // Checksum mismatch
+    let mut files_bad_sum = files_no_sum;
+    files_bad_sum.insert(format!("{url1}.sha1"), vec![b'0'; 40]);
+    let bad_sum_resolver = Resolver::builder()
+        .repositories(vec![repo1.clone()])
+        .transports(vec![Arc::new(MapTransport(files_bad_sum))])
+        .build()
+        .expect("bad sum resolver");
+    assert!(matches!(
+        bad_sum_resolver.download(&fail_res, &Sink).await,
+        Err(Error::ChecksumMismatch { .. })
+    ));
+
+    // Mismatched artifact URL & SYSTEM_REPOSITORY_ID validation
+    let mut bad_url_res = scripted_resolution(repo1.clone(), coord.clone());
+    bad_url_res.artifacts.first_mut().expect("artifact").url =
+        "memory://repo1/wrong/path.jar".to_string();
+    assert!(matches!(
+        warn_resolver.download(&bad_url_res, &Sink).await,
+        Err(Error::InvalidConfiguration(_))
+    ));
+    let sys_file = cache_dir.path().join("sys.jar");
+    std::fs::write(&sys_file, b"sys").expect("sys jar");
+    let sys_url = url::Url::from_file_path(&sys_file)
+        .expect("sys url")
+        .to_string();
+    let sys_repo = RemoteRepository::new(SYSTEM_REPOSITORY_ID, "file:///").expect("sys repo");
+    let mut sys_res = scripted_resolution(sys_repo.clone(), coord.clone());
+    sys_res.artifacts.first_mut().expect("artifact").url = sys_url;
+    let sys_resolver = Resolver::builder().build().expect("sys resolver");
+    assert!(sys_resolver.download(&sys_res, &Sink).await.is_ok());
+
+    // Offline fetch_checksum path via offline resolver with file-cached artifact
+    let offline_artifact_res = scripted_resolution(repo2.clone(), coord.clone());
+    let offline_resolver = Resolver::builder()
+        .repositories(vec![repo2.clone()])
+        .file_cache(crate::FileCache::new(cache_dir.path()))
+        .offline(true)
+        .build()
+        .expect("offline resolver");
+    let _ = offline_resolver
+        .download(&offline_artifact_res, &Sink)
+        .await;
+
+    // snapshot_file_version fallback when metadata lacks matching snapshot entry (line 485)
+    let fallback_ver = resolver
+        .snapshot_file_version(&snap, &repo1, "jar", None)
+        .await
+        .expect("snapshot fallback");
+    assert_eq!(fallback_ver, "1-SNAPSHOT");
+
+    // Session unit-instantiation paths: fetch_project Ok, select_coordinate exact & range,
+    // artifacts_for with repository_id = None, poms = true, attachments, and resolve_pass edges
+    let req = ResolutionRequest::new(coord.clone()).with_artifacts(ArtifactSelection {
+        main_artifacts: true,
+        poms: true,
+        attachments: vec![("sources".to_string(), "jar".to_string())],
+    });
+    let session = ResolutionSession::new(&resolver, &req);
+    let (fetched_proj, repo_id) = session
+        .fetch_project(&coord, std::slice::from_ref(&repo1))
+        .await
+        .expect("fetch_project ok");
+    assert_eq!(fetched_proj.artifact_id, "demo");
+    assert_eq!(repo_id, "repo1");
+
+    let mut events = Vec::new();
+    let exact_selected = session
+        .select_coordinate(&coord.key, "1", std::slice::from_ref(&repo1), &mut events)
+        .await
+        .expect("exact select");
+    assert_eq!(exact_selected.version, "1");
+    let range_selected = session
+        .select_coordinate(
+            &coord.key,
+            "[1,2]",
+            std::slice::from_ref(&repo1),
+            &mut events,
+        )
+        .await
+        .expect("range select");
+    assert_eq!(range_selected.version, "2");
+
+    let mut no_repo_model = (*effective_model(coord.clone(), Vec::new())).clone();
+    no_repo_model.repository_id = None;
+    let selected_artifacts = session
+        .artifacts_for(NodeId(0), &no_repo_model, std::slice::from_ref(&repo1))
+        .await
+        .expect("artifacts_for");
+    assert_eq!(selected_artifacts.len(), 3);
+
+    // resolve_pass edge cases:
+    // 1. Local project with include_artifact: true (line 154)
+    let local_inc = b"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+        <artifactId>demo</artifactId><version>1</version></project>";
+    let mut inc_req = ResolutionRequest::from_project_bytes(local_inc.to_vec());
+    inc_req.roots = vec![ResolutionRoot::ProjectBytes {
+        bytes: local_inc.to_vec(),
+        include_artifact: true,
+    }];
+    let res = resolver
+        .resolve(&inc_req)
+        .await
+        .expect("local include_artifact");
+    assert_ne!(res.artifacts.len(), 0);
+
+    // 2. Managed optional_explicit (line 197), excluded with None version (line 223),
+    //    override ForceVersion/Replace/Exclude with None version (line 266), missing version error
+    let a = ArtifactCoordinate::new("org.example", "a", "1").expect("a");
+    let b_key = ArtifactKey::new("org.example", "b").expect("b");
+    let c_key = ArtifactKey::new("org.example", "c").expect("c");
+    let d_key = ArtifactKey::new("org.example", "d").expect("d");
+    let e_key = ArtifactKey::new("org.example", "e").expect("e");
+    let f_key = ArtifactKey::new("org.example", "f").expect("f");
+    let root_xml = b"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+        <artifactId>root</artifactId><version>1</version>
+        <dependencyManagement><dependencies><dependency>
+          <groupId>org.example</groupId><artifactId>b</artifactId><version>1</version><optional>true</optional>
+        </dependency></dependencies></dependencyManagement>
+        <dependencies><dependency><groupId>org.example</groupId><artifactId>a</artifactId><version>1</version>
+          <exclusions><exclusion><groupId>org.example</groupId><artifactId>c</artifactId></exclusion></exclusions>
+        </dependency></dependencies></project>";
+    let mut dep_c = effective_dependency(c_key, "1");
+    dep_c.version = None;
+    let mut dep_d = effective_dependency(d_key.clone(), "1");
+    dep_d.version = None;
+    let dep_e = effective_dependency(e_key.clone(), "1");
+    let dep_f = effective_dependency(f_key.clone(), "1");
+    let f_repl = ArtifactCoordinate::new("org.example", "f-repl", "2").expect("f-repl");
+    let req_rich = ResolutionRequest::from_project_bytes(root_xml.to_vec())
+        .with_override(OverrideRule::new(
+            crate::OverrideMatcher::new("org.example", "d"),
+            OverrideAction::Exclude,
+        ))
+        .with_override(OverrideRule::new(
+            crate::OverrideMatcher::new("org.example", "e"),
+            OverrideAction::ForceVersion(Version::new("9")),
+        ))
+        .with_override(OverrideRule::new(
+            crate::OverrideMatcher::new("org.example", "f"),
+            OverrideAction::Replace(f_repl.clone()),
+        ));
+    let mut rich_session = ResolutionSession::new(&resolver, &req_rich);
+    rich_session.model_cache.insert(
+        a.clone(),
+        effective_model(
+            a.clone(),
+            vec![effective_dependency(b_key, "1"), dep_c, dep_d, dep_e, dep_f],
+        ),
+    );
+    let e9 = ArtifactCoordinate::new("org.example", "e", "9").expect("e9");
+    rich_session
+        .model_cache
+        .insert(e9.clone(), effective_model(e9, Vec::new()));
+    rich_session
+        .model_cache
+        .insert(f_repl.clone(), effective_model(f_repl, Vec::new()));
+    let rich_res = rich_session.resolve().await.expect("rich session resolve");
+    assert!(
+        rich_res
+            .nodes
+            .iter()
+            .any(|n| n.status == NodeStatus::Optional)
+    );
+    assert!(
+        rich_res
+            .nodes
+            .iter()
+            .any(|n| n.status == NodeStatus::Excluded)
+    );
+    assert!(
+        rich_res
+            .nodes
+            .iter()
+            .any(|n| n.status == NodeStatus::OverriddenOut)
+    );
+
+    // 3. System dependency errors: repository POM declaring system scope, relative path without base_dir, missing file, non-exact version, main_artifacts=false
+    let mut repo_sys_dep =
+        effective_dependency(ArtifactKey::new("org.example", "sys").expect("sys"), "1");
+    repo_sys_dep.scope = ristretto_pom::DependencyScope::System;
+    let sys_err_req = ResolutionRequest::new(a.clone()).with_classpath(Classpath::Test);
+    let mut sys_err_session = ResolutionSession::new(&resolver, &sys_err_req);
+    sys_err_session
+        .model_cache
+        .insert(a.clone(), effective_model(a, vec![repo_sys_dep]));
+    assert!(sys_err_session.resolve().await.is_err());
+
+    let rel_sys_xml = b"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+        <artifactId>sys-rel</artifactId><version>1</version><dependencies><dependency>
+        <groupId>org.example</groupId><artifactId>s</artifactId><version>1</version>
+        <scope>system</scope><systemPath>libs/missing.jar</systemPath>
+        </dependency></dependencies></project>";
+    assert!(
+        resolver
+            .resolve(
+                &ResolutionRequest::from_project_bytes(rel_sys_xml.to_vec())
+                    .with_classpath(Classpath::Test)
+            )
+            .await
+            .is_err()
+    );
+    let ctx_with_base = ResolutionContext {
+        base_directory: Some(cache_dir.path().to_path_buf()),
+        ..ResolutionContext::default()
+    };
+    assert!(
+        resolver
+            .resolve(
+                &ResolutionRequest::from_project_bytes(rel_sys_xml.to_vec())
+                    .with_classpath(Classpath::Test)
+                    .with_context(ctx_with_base.clone())
+            )
+            .await
+            .is_err()
+    );
+    let range_sys_xml = b"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+        <artifactId>sys-rng</artifactId><version>1</version><dependencies><dependency>
+        <groupId>org.example</groupId><artifactId>s</artifactId><version>[1,2)</version>
+        <scope>system</scope><systemPath>sys.jar</systemPath>
+        </dependency></dependencies></project>";
+    assert!(
+        resolver
+            .resolve(
+                &ResolutionRequest::from_project_bytes(range_sys_xml.to_vec())
+                    .with_classpath(Classpath::Test)
+                    .with_context(ctx_with_base.clone())
+            )
+            .await
+            .is_err()
+    );
+    let valid_rel_sys_xml =
+        b"<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>
+        <artifactId>sys-ok</artifactId><version>1</version><dependencies><dependency>
+        <groupId>org.example</groupId><artifactId>s</artifactId><version>1</version>
+        <scope>system</scope><systemPath>sys.jar</systemPath>
+        </dependency></dependencies></project>";
+    let ok_sys_res = resolver
+        .resolve(
+            &ResolutionRequest::from_project_bytes(valid_rel_sys_xml.to_vec())
+                .with_classpath(Classpath::Test)
+                .with_context(ctx_with_base)
+                .with_artifacts(ArtifactSelection {
+                    main_artifacts: false,
+                    poms: false,
+                    attachments: Vec::new(),
+                }),
+        )
+        .await
+        .expect("relative system path with main_artifacts=false");
+    assert_eq!(ok_sys_res.artifacts.len(), 0);
+
+    // 4. Cycle detection + range constraint restart
+    let cyc_a = ArtifactCoordinate::new("org.example", "cyc-a", "1").expect("cyc-a");
+    let cyc_b = ArtifactCoordinate::new("org.example", "cyc-b", "1").expect("cyc-b");
+    let cyc_req = ResolutionRequest::new(cyc_a.clone());
+    let mut cyc_session = ResolutionSession::new(&resolver, &cyc_req);
+    cyc_session.model_cache.insert(
+        cyc_a.clone(),
+        effective_model(
+            cyc_a.clone(),
+            vec![effective_dependency(cyc_b.key.clone(), "1")],
+        ),
+    );
+    cyc_session.model_cache.insert(
+        cyc_b.clone(),
+        effective_model(cyc_b, vec![effective_dependency(cyc_a.key, "1")]),
+    );
+    let cycle_outcome = cyc_session.resolve().await.expect("cycle resolution");
+    assert!(
+        cycle_outcome
+            .nodes
+            .iter()
+            .any(|n| n.status == NodeStatus::Cycle)
+    );
+
+    // Range constraint restart (demo selected as 2, then constrained by [1,1] -> restart with forced 1)
+    let r_a = ArtifactCoordinate::new("org.example", "ra", "1").expect("ra");
+    let r_b = ArtifactCoordinate::new("org.example", "rb", "1").expect("rb");
+    let demo1 = ArtifactCoordinate::new("org.example", "demo", "1").expect("demo1");
+    let demo2 = ArtifactCoordinate::new("org.example", "demo", "2").expect("demo2");
+    let rng_req = ResolutionRequest::new(r_a.clone());
+    let mut rng_session = ResolutionSession::new(&resolver, &rng_req);
+    rng_session.model_cache.insert(
+        r_a.clone(),
+        effective_model(
+            r_a,
+            vec![
+                effective_dependency(demo2.key.clone(), "[1,2]"),
+                effective_dependency(r_b.key.clone(), "1"),
+            ],
+        ),
+    );
+    rng_session.model_cache.insert(
+        r_b.clone(),
+        effective_model(r_b, vec![effective_dependency(demo1.key.clone(), "[1,1]")]),
+    );
+    rng_session
+        .model_cache
+        .insert(demo1.clone(), effective_model(demo1, Vec::new()));
+    rng_session
+        .model_cache
+        .insert(demo2.clone(), effective_model(demo2, Vec::new()));
+    let range_outcome = rng_session.resolve().await.expect("range restart resolve");
+    assert!(
+        range_outcome
+            .nodes
+            .iter()
+            .any(|n| n.coordinate.to_string() == "org.example:demo:1")
+    );
 }

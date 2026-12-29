@@ -296,5 +296,44 @@ mod tests {
         )
         .to_string();
         assert!(bad_option.contains("compile_error"));
+
+        let trailing_comma_only = process(
+            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, },
+            quote! { pub async fn get_class() -> u8 { 7 } },
+        )
+        .to_string();
+        assert!(!trailing_comma_only.contains("compile_error"));
+
+        let trailing_comma_after_fast_sync = process(
+            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, fast_sync = get_class_fast, },
+            quote! { pub async fn get_class() -> u8 { 7 } },
+        )
+        .to_string();
+        assert!(!trailing_comma_after_fast_sync.contains("compile_error"));
+
+        let unexpected_trailing = process(
+            quote! { "java/lang/Object.getClass()Ljava/lang/Class;", Any, fast_sync = get_class_fast, extra },
+            quote! { pub async fn get_class() -> u8 { 7 } },
+        )
+        .to_string();
+        assert!(unexpected_trailing.contains("compile_error"));
+    }
+
+    #[test]
+    fn process_rejects_malformed_class_and_method_signatures() {
+        for attributes in [
+            quote! { "pkg/Example.run", Any },
+            quote! { ".run()V", Any },
+            quote! { "pkg//Example.run()V", Any },
+            quote! { "pkg.Example.run()V", Any },
+            quote! { "pkg/Example.()V", Any },
+            quote! { "pkg/Example.bad/name()V", Any },
+        ] {
+            assert!(
+                process(attributes, quote! { fn run() {} })
+                    .to_string()
+                    .contains("compile_error")
+            );
+        }
     }
 }

@@ -703,6 +703,14 @@ mod tests {
         assert_eq!(normalize_qualifier("z", true), "z");
         assert_eq!(normalize_qualifier("m", true), "milestone");
         assert_eq!(normalize_qualifier("final", false), "");
+        assert_eq!(
+            "RELEASE".parse::<VersionSpec>().ok(),
+            Some(VersionSpec::Release)
+        );
+        assert_eq!(
+            "LATEST".parse::<VersionSpec>().ok(),
+            Some(VersionSpec::Latest)
+        );
     }
 
     #[test]

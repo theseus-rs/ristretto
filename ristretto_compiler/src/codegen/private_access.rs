@@ -1617,3 +1617,24 @@ pub(super) fn parse_descriptor_types(desc: &str) -> (Vec<Type>, Type) {
         .map_or(Type::Void, Type::from_descriptor);
     (params, ret)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_access_lookup_field_wrappers() {
+        let plan = PrivateAccessTable::default();
+        let owner = Symbol::intern("Outer");
+        let name = Symbol::intern("x");
+        let desc = Symbol::intern("I");
+        assert!(
+            plan.lookup_field_get("Outer$Inner", owner, name, desc, false)
+                .is_none()
+        );
+        assert!(
+            plan.lookup_field_set("Outer$Inner", owner, name, desc, true)
+                .is_none()
+        );
+    }
+}

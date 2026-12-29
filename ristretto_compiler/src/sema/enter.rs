@@ -9262,3 +9262,62 @@ pub(crate) fn suggest_unresolved_type_infos(
         Vec::new(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::span::Span;
+
+    #[test]
+    fn enter_helpers_suggestions_and_qualified_refs() {
+        let table = SymbolTable::new(Arc::new(crate::classpath::ClassPathIndex::empty()));
+        let help = suggest_unresolved_type_help(&["Strng"], "", crate::span::FileId(0), &table);
+        assert!(help.contains("String"), "{help}");
+        let (help2, sugg) = suggest_unresolved_type_info(
+            &["Strng"],
+            Span::new(crate::span::FileId(0), TextRange::new(0, 5)),
+            "",
+            crate::span::FileId(0),
+            &table,
+        );
+        assert!(help2.contains("String") && sugg.is_some());
+
+        let mut sink = TypeUseSink::Ignore;
+        sink.record(&table, Span::SYNTHETIC, Span::SYNTHETIC);
+
+        let sp = Span::SYNTHETIC;
+        let prim = TypeRef::Primitive {
+            kind: crate::ast::PrimitiveKind::Int,
+            annotations: Vec::new(),
+            span: sp,
+        };
+        assert!(!type_ref_has_qualified_name(&prim));
+        assert!(!type_ref_has_qualified_name(&TypeRef::Array {
+            element: Box::new(prim.clone()),
+            annotations: Vec::new(),
+            span: sp,
+        }));
+        assert!(!type_ref_has_qualified_name(&TypeRef::Wildcard {
+            annotations: Vec::new(),
+            bound: None,
+            span: sp,
+        }));
+        assert!(!type_ref_has_qualified_name(&TypeRef::Wildcard {
+            annotations: Vec::new(),
+            bound: Some(WildcardBound::Extends(Box::new(prim.clone()))),
+            span: sp,
+        }));
+        assert!(!type_ref_has_qualified_name(&TypeRef::Intersection(
+            vec![prim.clone()],
+            sp
+        )));
+        assert!(!type_ref_has_qualified_name(&TypeRef::Union(
+            vec![prim],
+            sp
+        )));
+        assert_eq!(
+            primitive_type_arg_help(&Type::Void),
+            "generic type arguments must be reference types"
+        );
+    }
+}

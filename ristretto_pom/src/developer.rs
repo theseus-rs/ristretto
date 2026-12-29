@@ -330,9 +330,10 @@ mod tests {
             .email("jane@example.com")
             .url("https://github.com/john/doe")
             .role("Tester")
+            .role("Reviewer")
             .build();
 
         assert_eq!(contrib.name, Some("John Doe".to_string()));
-        assert!(contrib.roles.is_some());
+        assert_eq!(contrib.roles.as_ref().map(|r| r.roles.len()), Some(2));
     }
 }
