@@ -1145,4 +1145,324 @@ mod tests {
         end(thread, parameters)?;
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_deflater_all_variants_dictionary_params_and_errors() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        // checked_array_end overflow & OOB
+        assert!(checked_array_end(usize::MAX, 1, 10).is_err());
+        assert!(checked_array_end(5, 10, 10).is_err());
+        assert_eq!(level_to_compression(0), Compression::none());
+
+        // 1. deflateBufferBuffer with real native buffers, dictionary, level change, & all flush modes
+        let handle = create_deflater(&thread, 1, false)?;
+        let dict = b"shared-dict-bytes";
+        let dict_addr = vm.native_memory().allocate(dict.len()).expect("dict");
+        vm.native_memory().write_bytes(dict_addr, dict);
+        set_dictionary_buffer(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(handle),
+                Value::Long(dict_addr),
+                Value::Int(i32::try_from(dict.len())?),
+            ]),
+        )?;
+        let dict_adler = get_adler(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?
+            .expect("adler")
+            .as_i32()?;
+        assert_ne!(dict_adler, 1);
+
+        let payload = b"shared-dict-bytes hello deflate buffer";
+        let in_addr = vm.native_memory().allocate(payload.len()).expect("in");
+        let out_addr = vm.native_memory().allocate(256).expect("out");
+        vm.native_memory().write_bytes(in_addr, payload);
+
+        // params bit 0 set -> updates level (9 << 3 | 1) before buffering, then Sync (2), Full (3), Finish (4)
+        for flush_mode in [0, 2, 3, 4] {
+            let params_word = if flush_mode == 0 { (9 << 3) | 1 } else { 0 };
+            let in_l = if flush_mode == 0 {
+                i32::try_from(payload.len())?
+            } else {
+                0
+            };
+            let packed = deflate_buffer_buffer(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(in_addr),
+                    Value::Int(in_l),
+                    Value::Long(out_addr),
+                    Value::Int(256),
+                    Value::Int(flush_mode),
+                    Value::Int(params_word),
+                ]),
+            )?
+            .expect("packed")
+            .as_i64()?;
+            if flush_mode == 4 {
+                assert_ne!(packed & (1i64 << 62), 0);
+            }
+        }
+
+        // 2. deflateBufferBytes & deflateBytesBuffer with real data + null/error paths
+        reset(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        let out_arr = Value::new_object(gc, Reference::from(vec![0i8; 256]));
+        let Value::Object(out_ref) = out_arr.clone() else {
+            panic!("expected obj");
+        };
+        let packed_bb = deflate_buffer_bytes(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(handle),
+                Value::Long(in_addr),
+                Value::Int(i32::try_from(payload.len())?),
+                out_arr.clone(),
+                Value::Int(0),
+                Value::Int(256),
+                Value::Int(4),
+                Value::Int(0),
+            ]),
+        )?
+        .expect("bb")
+        .as_i64()?;
+        assert_ne!(packed_bb & (1i64 << 62), 0);
+
+        // Null output array error
+        assert!(
+            deflate_buffer_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(in_addr),
+                    Value::Int(4),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(16),
+                    Value::Int(4),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+
+        reset(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        let in_i8: Vec<i8> = payload.iter().map(|b| b.cast_signed()).collect();
+        let in_arr = Value::new_object(gc, Reference::from(in_i8));
+        let packed_bytes_to_buf = deflate_bytes_buffer(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(handle),
+                in_arr.clone(),
+                Value::Int(0),
+                Value::Int(i32::try_from(payload.len())?),
+                Value::Long(out_addr),
+                Value::Int(256),
+                Value::Int(4),
+                Value::Int(0),
+            ]),
+        )?
+        .expect("byb")
+        .as_i64()?;
+        assert_ne!(packed_bytes_to_buf & (1i64 << 62), 0);
+
+        // Null input / output errors & zero-len paths
+        assert!(
+            deflate_bytes_buffer(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Long(out_addr),
+                    Value::Int(16),
+                    Value::Int(4),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            deflate_bytes_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    in_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(16),
+                    Value::Int(4),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            deflate_bytes_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    in_arr,
+                    Value::Int(0),
+                    Value::Int(0),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::Long(0))
+        );
+
+        // setDictionary null / zero-len / closed handle errors
+        assert!(
+            set_dictionary(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(4),
+                ]),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            set_dictionary(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            None
+        );
+
+        // Close handle and verify all operations throw RuntimeException("Deflater has been closed")
+        end(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        assert!(get_adler(thread.clone(), Parameters::new(vec![Value::Long(handle)])).is_err());
+        assert!(reset(thread.clone(), Parameters::new(vec![Value::Long(handle)])).is_err());
+        assert!(
+            set_dictionary(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(4),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            set_dictionary_buffer(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(dict_addr),
+                    Value::Int(4),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            deflate_buffer_buffer(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(in_addr),
+                    Value::Int(4),
+                    Value::Long(out_addr),
+                    Value::Int(16),
+                    Value::Int(4),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+
+        // Java 8 deflateBytes with setParams=true, finish=false, flush modes 2 & 3, null output, out_len=0, closed handle
+        let (_vm8, thread8) = crate::test::java8_thread().await?;
+        let gc8 = thread8.vm()?.garbage_collector().clone();
+        let h8 = create_deflater(&thread8, 6, false)?;
+        let mut d_obj = Object::new(thread8.class("java/util/zip/Deflater").await?)?;
+        d_obj.set_value("buf", Value::Object(None))?;
+        d_obj.set_value("off", Value::Int(0))?;
+        d_obj.set_value("len", Value::Int(0))?;
+        d_obj.set_value("level", Value::Int(3))?;
+        d_obj.set_value("finish", Value::from(false))?;
+        d_obj.set_value("setParams", Value::from(true))?;
+        let def8 = Value::new_object(&gc8, Reference::Object(d_obj));
+        let out8 = Value::new_object(&gc8, Reference::from(vec![0i8; 64]));
+        assert!(
+            deflate_bytes(
+                thread8.clone(),
+                Parameters::new(vec![
+                    def8.clone(),
+                    Value::Long(h8),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(16),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            deflate_bytes(
+                thread8.clone(),
+                Parameters::new(vec![
+                    def8.clone(),
+                    Value::Long(h8),
+                    out8.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+        for fm in [2, 3, 99] {
+            let _ = deflate_bytes(
+                thread8.clone(),
+                Parameters::new(vec![
+                    def8.clone(),
+                    Value::Long(h8),
+                    out8.clone(),
+                    Value::Int(0),
+                    Value::Int(64),
+                    Value::Int(fm),
+                ]),
+            )?;
+        }
+        end(thread8.clone(), Parameters::new(vec![Value::Long(h8)]))?;
+        assert!(
+            deflate_bytes(
+                thread8,
+                Parameters::new(vec![
+                    def8,
+                    Value::Long(h8),
+                    out8,
+                    Value::Int(0),
+                    Value::Int(64),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+
+        let _ = out_ref;
+        for ptr in [dict_addr, in_addr, out_addr] {
+            vm.native_memory().free(ptr);
+        }
+        Ok(())
+    }
 }

@@ -395,4 +395,314 @@ mod tests {
         let result = writev_0(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_datagram_dispatcher_read_write_vectored_and_dup() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let s1 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s1.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
+        let a1 = s1.local_addr()?;
+        let s2 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s2.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
+        let a2 = s2.local_addr()?;
+        s1.connect(&a2)?;
+        s2.connect(&a1)?;
+        s2.set_nonblocking(true)?;
+
+        let fd1 = vm.next_nio_fd();
+        let fd2 = vm.next_nio_fd();
+        let fd3 = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(fd1, SocketHandle::new(SocketType::Raw(s1)))
+            .await?;
+        let mut h2 = SocketHandle::new(SocketType::Raw(s2));
+        h2.non_blocking = true;
+        vm.socket_handles().insert(fd2, h2).await?;
+
+        let fd1_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd1_obj, fd1)?;
+        let fd2_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd2_obj, fd2)?;
+        let fd3_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd3_obj, fd3)?;
+        let bad_fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&bad_fd_obj, -1)?;
+        let missing_fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&missing_fd_obj, 999_999)?;
+
+        // dup0: same fd, new target, overwrite existing target, invalid target, unknown source
+        assert_eq!(
+            dup_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj.clone(), fd1_obj.clone()]),
+            )
+            .await?,
+            None
+        );
+        assert_eq!(
+            dup_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj.clone(), fd3_obj.clone()]),
+            )
+            .await?,
+            None
+        );
+        // Overwriting an existing target closes previous handle
+        assert_eq!(
+            dup_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj.clone(), fd3_obj.clone()]),
+            )
+            .await?,
+            None
+        );
+        assert!(
+            dup_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj.clone(), bad_fd_obj]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            dup_0(
+                thread.clone(),
+                Parameters::new(vec![missing_fd_obj, fd3_obj.clone()]),
+            )
+            .await
+            .is_err()
+        );
+
+        let wbuf = vm.native_memory().allocate(32).expect("wbuf");
+        let rbuf = vm.native_memory().allocate(32).expect("rbuf");
+        vm.native_memory().write_bytes(wbuf, b"abcdef");
+
+        // read_0 count == 0 returns 0; non-blocking empty returns IOS_UNAVAILABLE
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![fd2_obj.clone(), Value::Long(rbuf), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![fd2_obj.clone(), Value::Long(rbuf), Value::Int(16)]),
+            )
+            .await?,
+            Some(Value::Int(crate::sun::nio::ch::IOS_UNAVAILABLE))
+        );
+
+        // write_0 + blocking read_0
+        assert_eq!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj.clone(), Value::Long(wbuf), Value::Int(6)]),
+            )
+            .await?,
+            Some(Value::Int(6))
+        );
+        vm.socket_handles()
+            .get_mut(&fd2)
+            .await
+            .expect("fd2")
+            .non_blocking = false;
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![fd2_obj.clone(), Value::Long(rbuf), Value::Int(16)]),
+            )
+            .await?,
+            Some(Value::Int(6))
+        );
+        assert_eq!(
+            vm.native_memory().try_read_bytes(rbuf, 6),
+            Some(b"abcdef".to_vec())
+        );
+
+        // writev_0 + readv_0 across two iovec buffers (plus zero-length readv_0)
+        let part1 = vm.native_memory().allocate(8).expect("p1");
+        let part2 = vm.native_memory().allocate(8).expect("p2");
+        vm.native_memory().write_bytes(part1, b"123");
+        vm.native_memory().write_bytes(part2, b"4567");
+        let mut wiov_bytes = Vec::new();
+        for word in [usize::try_from(part1)?, 3, usize::try_from(part2)?, 4] {
+            wiov_bytes.extend_from_slice(&word.to_ne_bytes());
+        }
+        let wiov = vm.native_memory().allocate(wiov_bytes.len()).expect("wiov");
+        vm.native_memory().write_bytes(wiov, &wiov_bytes);
+
+        let r1 = vm.native_memory().allocate(8).expect("r1");
+        let r2 = vm.native_memory().allocate(8).expect("r2");
+        let mut riov_bytes = Vec::new();
+        for word in [usize::try_from(r1)?, 2, usize::try_from(r2)?, 8] {
+            riov_bytes.extend_from_slice(&word.to_ne_bytes());
+        }
+        let riov = vm.native_memory().allocate(riov_bytes.len()).expect("riov");
+        vm.native_memory().write_bytes(riov, &riov_bytes);
+
+        // Zero count readv returns 0
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd2_obj.clone(), Value::Long(riov), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+
+        assert_eq!(
+            writev_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj, Value::Long(wiov), Value::Int(2)]),
+            )
+            .await?,
+            Some(Value::Long(7))
+        );
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd2_obj.clone(), Value::Long(riov), Value::Int(2)]),
+            )
+            .await?,
+            Some(Value::Long(7))
+        );
+        assert_eq!(
+            vm.native_memory().try_read_bytes(r1, 2),
+            Some(b"12".to_vec())
+        );
+        assert_eq!(
+            vm.native_memory().try_read_bytes(r2, 5),
+            Some(b"34567".to_vec())
+        );
+
+        // Non-blocking readv_0 empty -> IOS_UNAVAILABLE
+        vm.socket_handles()
+            .get_mut(&fd2)
+            .await
+            .expect("fd2")
+            .non_blocking = true;
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![fd2_obj, Value::Long(riov), Value::Int(2)]),
+            )
+            .await?,
+            Some(Value::Long(i64::from(crate::sun::nio::ch::IOS_UNAVAILABLE)))
+        );
+
+        // Error paths: missing fd & non-raw socket (TcpListener) across dup_0, read_0, readv_0, write_0, writev_0
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lfd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                lfd,
+                SocketHandle::new(SocketType::TcpListener(Arc::new(listener))),
+            )
+            .await?;
+        let lfd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&lfd_obj, lfd)?;
+        let miss_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&miss_obj, 999_888)?;
+        for fobj in [miss_obj, lfd_obj] {
+            assert!(
+                dup_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj.clone(), fd3_obj.clone()])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                read_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj.clone(), Value::Long(rbuf), Value::Int(4)])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                readv_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj.clone(), Value::Long(riov), Value::Int(1)])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                write_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj.clone(), Value::Long(wbuf), Value::Int(4)])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                writev_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj, Value::Long(wiov), Value::Int(1)])
+                )
+                .await
+                .is_err()
+            );
+        }
+        vm.socket_handles().remove(&lfd).await;
+
+        // Unconnected UDP write_0 & writev_0 hit datagram_io_status error path
+        let unconn = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        let ufd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(ufd, SocketHandle::new(SocketType::Raw(unconn)))
+            .await?;
+        let ufd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&ufd_obj, ufd)?;
+        assert!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![ufd_obj.clone(), Value::Long(wbuf), Value::Int(4)])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            writev_0(
+                thread,
+                Parameters::new(vec![ufd_obj, Value::Long(wiov), Value::Int(1)])
+            )
+            .await
+            .is_err()
+        );
+        vm.socket_handles().remove(&ufd).await;
+
+        for ptr in [wbuf, rbuf, part1, part2, wiov, r1, r2, riov] {
+            vm.native_memory().free(ptr);
+        }
+        vm.socket_handles().remove(&fd1).await;
+        vm.socket_handles().remove(&fd2).await;
+        vm.socket_handles().remove(&fd3).await;
+        Ok(())
+    }
 }

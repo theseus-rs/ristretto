@@ -1123,6 +1123,400 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_socket_dispatcher_helpers_errors_and_interruption() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let mem = vm.native_memory();
+
+        // socket_io_status all error kinds
+        assert_eq!(
+            socket_io_status("op", &std::io::Error::from(std::io::ErrorKind::WouldBlock))?,
+            i64::from(super::super::IOS_UNAVAILABLE)
+        );
+        assert_eq!(
+            socket_io_status("op", &std::io::Error::from(std::io::ErrorKind::TimedOut))?,
+            i64::from(super::super::IOS_UNAVAILABLE)
+        );
+        assert_eq!(
+            socket_io_status("op", &std::io::Error::from(std::io::ErrorKind::Interrupted))?,
+            i64::from(super::super::IOS_INTERRUPTED)
+        );
+        assert!(
+            socket_io_status(
+                "op",
+                &std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            )
+            .is_err()
+        );
+        assert!(
+            socket_io_status("op", &std::io::Error::from(std::io::ErrorKind::BrokenPipe)).is_err()
+        );
+
+        // native_bytes & write_native_bytes empty and invalid range
+        assert_eq!(native_bytes(mem, 0, 0, "op")?, [] as [u8; 0]);
+        assert!(native_bytes(mem, 0, 4, "op").is_err());
+        write_native_bytes(mem, 0, &[], "op")?;
+        assert!(write_native_bytes(mem, 0, b"abcd", "op").is_err());
+
+        // Zero-length read_0, write_0, readv_0, writev_0 & wrong SocketType (TcpListener)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lfd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                lfd,
+                SocketHandle::new(SocketType::TcpListener(Arc::new(listener))),
+            )
+            .await?;
+        let lfd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&lfd_obj, lfd)?;
+
+        let buf = mem.allocate(8).expect("buf");
+        mem.write_bytes(buf, b"12345678");
+        let mut iov_bytes = Vec::new();
+        for w in [usize::try_from(buf)?, 4usize] {
+            iov_bytes.extend_from_slice(&w.to_ne_bytes());
+        }
+        let iov = mem.allocate(iov_bytes.len()).expect("iov");
+        mem.write_bytes(iov, &iov_bytes);
+
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj.clone(), Value::Long(buf), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj.clone(), Value::Long(buf), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj.clone(), Value::Long(iov), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+        assert_eq!(
+            writev_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj.clone(), Value::Long(iov), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Long(0))
+        );
+        // Wrong SocketType -> InternalError on all 4 ops
+        assert!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            writev_0(
+                thread.clone(),
+                Parameters::new(vec![lfd_obj, Value::Long(iov), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        vm.socket_handles().remove(&lfd).await;
+
+        // Public read_0 / readv_0 / write_0 / writev_0 fallback to managed_files when fd not in socket_handles
+        let temp = tempfile::NamedTempFile::new_in(crate::properties::host_temp_dir())?;
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(temp.path())
+            .await?;
+        let ffd = vm.next_nio_fd();
+        vm.file_handles()
+            .insert(i64::from(ffd), FileHandle::from((file, false)))
+            .await?;
+        let ffd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&ffd_obj, ffd)?;
+        assert_eq!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![ffd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            writev_0(
+                thread.clone(),
+                Parameters::new(vec![ffd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(4))
+        );
+        managed_files::seek(&*vm, i64::from(ffd), SeekFrom::Start(0)).await?;
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![ffd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![ffd_obj, Value::Long(iov), Value::Int(1)]),
+            )
+            .await?,
+            Some(Value::Long(4))
+        );
+        managed_files::close(vm.file_handles(), i64::from(ffd)).await;
+
+        // wait_raw_socket interrupted immediately when fd is not registered
+        assert_eq!(
+            wait_raw_socket(&thread, 98765, false).await?,
+            i64::from(super::super::IOS_INTERRUPTED)
+        );
+
+        // Blocking TcpStream read_0 & readv_0 awaiting readable() after WouldBlock (lines 338-341, 479-480)
+        // plus partial-fill readv_0 breaking out of iovec loop (line 218)
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr2 = listener2.local_addr()?;
+        let (cli2, (mut peer2, _)) =
+            tokio::try_join!(tokio::net::TcpStream::connect(addr2), listener2.accept())?;
+        let bfd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                bfd,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(cli2))),
+            )
+            .await?;
+        let bfd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&bfd_obj, bfd)?;
+
+        let writer_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = peer2.write_all(b"hi").await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = peer2.write_all(b"yo").await;
+            peer2
+        });
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![bfd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(2))
+        );
+        // 2-entry iovec where only 2 bytes arrive -> second iovec hits `if remaining == 0 { break }`
+        let mut two_iov_bytes = Vec::new();
+        for (base, len) in [
+            (usize::try_from(buf)?, 4usize),
+            (usize::try_from(buf)? + 4, 4usize),
+        ] {
+            two_iov_bytes.extend_from_slice(&base.to_ne_bytes());
+            two_iov_bytes.extend_from_slice(&len.to_ne_bytes());
+        }
+        let two_iov = mem.allocate(two_iov_bytes.len()).expect("two_iov");
+        mem.write_bytes(two_iov, &two_iov_bytes);
+        assert_eq!(
+            readv_0(
+                thread.clone(),
+                Parameters::new(vec![bfd_obj.clone(), Value::Long(two_iov), Value::Int(2)]),
+            )
+            .await?,
+            Some(Value::Long(2))
+        );
+        let peer2 = writer_task.await.expect("writer");
+        // Drop peer2 while keeping bfd open -> write after close triggers BrokenPipe/error path
+        drop(peer2);
+        // Interrupt blocking read_0 by removing handle after 120ms (lines 347-349)
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr3 = listener3.local_addr()?;
+        let (cli3, (_peer3, _)) =
+            tokio::try_join!(tokio::net::TcpStream::connect(addr3), listener3.accept())?;
+        let ifd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                ifd,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(cli3))),
+            )
+            .await?;
+        let intr_fd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&intr_fd_obj, ifd)?;
+        let vm_bg = vm.clone();
+        let remover = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            vm_bg.socket_handles().remove(&ifd).await;
+        });
+        assert_eq!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![intr_fd_obj, Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(super::super::IOS_INTERRUPTED))
+        );
+        let _ = remover.await;
+        vm.socket_handles().remove(&bfd).await;
+
+        // Raw socketpair (non-blocking & blocking) covers Raw read_0/readv_0/write_0/writev_0 paths
+        #[cfg(unix)]
+        {
+            use socket2::{Domain, Socket, Type};
+            let (sock_a, mut sock_b) = Socket::pair(Domain::UNIX, Type::STREAM, None)?;
+            sock_a.set_nonblocking(true)?;
+            let rfd = vm.next_nio_fd();
+            let mut rh = SocketHandle::new(SocketType::Raw(sock_a));
+            rh.non_blocking = true;
+            vm.socket_handles().insert(rfd, rh).await?;
+            let rfd_obj = thread
+                .object("java.io.FileDescriptor", "", &[] as &[Value])
+                .await?;
+            set_fd(&rfd_obj, rfd)?;
+
+            // Non-blocking Raw read_0 & readv_0 -> IOS_UNAVAILABLE (-2)
+            assert_eq!(
+                read_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+                )
+                .await?,
+                Some(Value::Int(super::super::IOS_UNAVAILABLE))
+            );
+            assert_eq!(
+                readv_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+                )
+                .await?,
+                Some(Value::Long(i64::from(super::super::IOS_UNAVAILABLE)))
+            );
+            // Non-blocking Raw write_0 & writev_0
+            assert_eq!(
+                write_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(buf), Value::Int(4)]),
+                )
+                .await?,
+                Some(Value::Int(4))
+            );
+            assert_eq!(
+                writev_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+                )
+                .await?,
+                Some(Value::Long(4))
+            );
+
+            // Switch Raw handle to blocking -> exercises wait_raw_socket for read_0, readv_0, write_0, writev_0
+            {
+                let mut h = vm.socket_handles().get_mut(&rfd).await.expect("raw");
+                h.non_blocking = false;
+            }
+            let bg = tokio::spawn(async move {
+                use std::io::Write;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = sock_b.write_all(b"ab");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = sock_b.write_all(b"cd");
+                sock_b
+            });
+            assert_eq!(
+                read_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(buf), Value::Int(2)]),
+                )
+                .await?,
+                Some(Value::Int(2))
+            );
+            assert_eq!(
+                readv_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+                )
+                .await?,
+                Some(Value::Long(2))
+            );
+            let sock_b = bg.await.expect("bg");
+            assert_eq!(
+                write_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(buf), Value::Int(2)]),
+                )
+                .await?,
+                Some(Value::Int(2))
+            );
+            assert_eq!(
+                writev_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(iov), Value::Int(1)]),
+                )
+                .await?,
+                Some(Value::Long(4))
+            );
+            // Drop peer -> write on broken pipe hits error path in Raw write_0 & writev_0
+            drop(sock_b);
+            assert!(
+                write_0(
+                    thread.clone(),
+                    Parameters::new(vec![rfd_obj.clone(), Value::Long(buf), Value::Int(2)]),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                writev_0(
+                    thread,
+                    Parameters::new(vec![rfd_obj, Value::Long(iov), Value::Int(1)]),
+                )
+                .await
+                .is_err()
+            );
+            vm.socket_handles().remove(&rfd).await;
+        }
+        mem.free(two_iov);
+        Ok(())
+    }
+
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn test_close0() {

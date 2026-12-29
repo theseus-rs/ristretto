@@ -400,4 +400,95 @@ mod tests {
         assert_eq!(Some(Value::from(expected)), result);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_get_and_set_all_socket_options() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        let fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(fd, SocketHandle::new(SocketType::Raw(socket)))
+            .await?;
+        let fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd_obj, fd)?;
+
+        for (level, opt, val) in [
+            (sock_const::SOL_SOCKET, sock_const::SO_REUSEADDR, 1),
+            (sock_const::SOL_SOCKET, sock_const::SO_KEEPALIVE, 1),
+            (sock_const::SOL_SOCKET, sock_const::SO_LINGER, 3),
+            (sock_const::SOL_SOCKET, sock_const::SO_LINGER, -1),
+            (sock_const::SOL_SOCKET, sock_const::SO_OOBINLINE, 1),
+            (sock_const::SOL_SOCKET, sock_const::SO_SNDBUF, 16384),
+            (sock_const::SOL_SOCKET, sock_const::SO_RCVBUF, 16384),
+            (sock_const::IPPROTO_TCP, sock_const::TCP_NODELAY, 1),
+            #[cfg(unix)]
+            (libc::IPPROTO_IP, libc::IP_TTL, 32),
+        ] {
+            set_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::from(false),
+                    Value::Int(level),
+                    Value::Int(opt),
+                    Value::Int(val),
+                    Value::from(false),
+                ]),
+            )
+            .await?;
+            let got = get_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::from(false),
+                    Value::Int(level),
+                    Value::Int(opt),
+                ]),
+            )
+            .await?
+            .expect("opt value")
+            .as_i32()?;
+            if opt == sock_const::SO_LINGER {
+                assert_eq!(got, if val < 0 { -1 } else { val });
+            }
+        }
+
+        // Invalid option exercises raw error path
+        assert!(
+            get_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd_obj.clone(),
+                    Value::from(false),
+                    Value::Int(sock_const::SOL_SOCKET),
+                    Value::Int(9999),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_int_option_0(
+                thread,
+                Parameters::new(vec![
+                    fd_obj,
+                    Value::from(false),
+                    Value::Int(sock_const::SOL_SOCKET),
+                    Value::Int(9999),
+                    Value::Int(1),
+                    Value::from(false),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        vm.socket_handles().remove(&fd).await;
+        Ok(())
+    }
 }

@@ -718,4 +718,518 @@ mod tests {
         let result = send_0_1(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
+
+    #[test]
+    fn test_datagram_helpers_and_sockaddr_roundtrip() -> Result<()> {
+        let memory = ristretto_types::NativeMemory::new();
+        assert_eq!(native_bytes(&memory, 0, 0, "op")?, Vec::<u8>::new());
+        assert!(native_bytes(&memory, 0, 4, "op").is_err());
+
+        // IPv4 write_sockaddr / read_sockaddr roundtrip
+        let addr_ptr = memory.allocate(32).expect("alloc");
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54321));
+        write_sockaddr(&memory, addr_ptr, &v4)?;
+        let parsed_v4 = read_sockaddr(&memory, addr_ptr, 16)?;
+        assert_eq!(parsed_v4.as_socket(), Some(v4));
+
+        // IPv6 write_sockaddr / read_sockaddr roundtrip with scope_id
+        let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 12345, 0, 3));
+        write_sockaddr(&memory, addr_ptr, &v6)?;
+        let parsed_v6 = read_sockaddr(&memory, addr_ptr, 28)?;
+        assert_eq!(parsed_v6.as_socket(), Some(v6));
+
+        // Error paths in read_sockaddr / write_sockaddr
+        assert!(read_sockaddr(&memory, addr_ptr, 1).is_err());
+        assert!(read_sockaddr(&memory, addr_ptr, 16).is_err()); // IPv6 needs 28
+        memory.write_bytes(addr_ptr, &99u16.to_ne_bytes());
+        assert!(read_sockaddr(&memory, addr_ptr, 16).is_err());
+        assert!(write_sockaddr(&memory, 0, &v4).is_err());
+        memory.free(addr_ptr);
+
+        // datagram_io_status mapping
+        assert_eq!(
+            datagram_io_status(&std::io::Error::from(std::io::ErrorKind::WouldBlock))?,
+            i64::from(super::super::IOS_UNAVAILABLE)
+        );
+        assert_eq!(
+            datagram_io_status(&std::io::Error::from(std::io::ErrorKind::Interrupted))?,
+            i64::from(super::super::IOS_INTERRUPTED)
+        );
+        assert!(matches!(
+            datagram_io_status(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+            Err(ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::PortUnreachableException(_)
+            ))
+        ));
+        assert!(matches!(
+            datagram_io_status(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            Err(ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::PortUnreachableException(_)
+            ))
+        ));
+        assert!(matches!(
+            datagram_io_status(&std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+            Err(ristretto_types::Error::JavaError(
+                ristretto_types::JavaError::SocketException(_)
+            ))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_datagram_send_receive_disconnect_loopback() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_classloader::Object;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // Test inet_socket_address_value for IPv4, IPv6 unscoped, and IPv6 scoped
+        let (_, sa_v4) = inet_socket_address_value(
+            &thread,
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80)),
+        )
+        .await?;
+        assert!(!sa_v4.is_null());
+        let (_, sa_v6) = inet_socket_address_value(
+            &thread,
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 80, 0, 0)),
+        )
+        .await?;
+        assert!(!sa_v6.is_null());
+        let (_, sa_v6_scoped) = inet_socket_address_value(
+            &thread,
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                80,
+                0,
+                1,
+            )),
+        )
+        .await?;
+        assert!(!sa_v6_scoped.is_null());
+
+        // Create two loopback IPv4 UDP sockets
+        let s1 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s1.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
+        let addr1 = s1.local_addr()?.as_socket().expect("s1 addr");
+        let s2 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s2.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
+        s2.set_nonblocking(true)?;
+        let addr2 = s2.local_addr()?.as_socket().expect("s2 addr");
+
+        let fd1 = vm.next_nio_fd();
+        let fd2 = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(fd1, SocketHandle::new(SocketType::Raw(s1)))
+            .await?;
+        let mut h2 = SocketHandle::new(SocketType::Raw(s2));
+        h2.non_blocking = true;
+        vm.socket_handles().insert(fd2, h2).await?;
+
+        let fd1_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd1_obj, fd1)?;
+        let fd2_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd2_obj, fd2)?;
+
+        let send_buf = vm.native_memory().allocate(64).expect("send buf");
+        let recv_buf = vm.native_memory().allocate(64).expect("recv buf");
+        let sa_buf = vm.native_memory().allocate(32).expect("sa buf");
+        vm.native_memory().write_bytes(send_buf, b"hello-udp");
+
+        // 1. send_0_1 + receive_0_1 (non-blocking empty -> IOS_UNAVAILABLE, then data!)
+        let empty = receive_0_1(
+            thread.clone(),
+            Parameters::new(vec![
+                fd2_obj.clone(),
+                Value::Long(recv_buf),
+                Value::Int(64),
+                Value::Long(sa_buf),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        assert_eq!(empty, Some(Value::Int(super::super::IOS_UNAVAILABLE)));
+
+        write_sockaddr(vm.native_memory(), sa_buf, &addr2)?;
+        let sent = send_0_1(
+            thread.clone(),
+            Parameters::new(vec![
+                fd1_obj.clone(),
+                Value::Long(send_buf),
+                Value::Int(9),
+                Value::Long(sa_buf),
+                Value::Int(16),
+            ]),
+        )
+        .await?;
+        assert_eq!(sent, Some(Value::Int(9)));
+
+        // Switch fd2 to blocking wait so receive_0_1 exercises wait_raw_socket too
+        vm.socket_handles()
+            .get_mut(&fd2)
+            .await
+            .expect("fd2")
+            .non_blocking = false;
+        let recvd = receive_0_1(
+            thread.clone(),
+            Parameters::new(vec![
+                fd2_obj.clone(),
+                Value::Long(recv_buf),
+                Value::Int(64),
+                Value::Long(sa_buf),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        assert_eq!(recvd, Some(Value::Int(9)));
+        assert_eq!(
+            vm.native_memory().try_read_bytes(recv_buf, 9),
+            Some(b"hello-udp".to_vec())
+        );
+        assert_eq!(
+            read_sockaddr(vm.native_memory(), sa_buf, 16)?.as_socket(),
+            Some(addr1)
+        );
+
+        // 2. send_0_0 + receive_0_0 (Java 11 signature) using a DatagramChannelImpl object
+        let (vm11, thread11) = crate::test::java11_thread().await?;
+        let s3 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s3.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
+        let s4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s4.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
+        let addr4 = s4.local_addr()?.as_socket().expect("s4 addr");
+        let fd3 = vm11.next_nio_fd();
+        let fd4 = vm11.next_nio_fd();
+        vm11.socket_handles()
+            .insert(fd3, SocketHandle::new(SocketType::Raw(s3)))
+            .await?;
+        vm11.socket_handles()
+            .insert(fd4, SocketHandle::new(SocketType::Raw(s4)))
+            .await?;
+        let fd3_obj = thread11
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd3_obj, fd3)?;
+        let fd4_obj = thread11
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd4_obj, fd4)?;
+        let sb11 = vm11.native_memory().allocate(32).expect("sb11");
+        let rb11 = vm11.native_memory().allocate(32).expect("rb11");
+        vm11.native_memory().write_bytes(sb11, b"j11udp");
+        let (lo_inet, _) = inet_socket_address_value(&thread11, addr4).await?;
+
+        let sent11 = send_0_0(
+            thread11.clone(),
+            Parameters::new(vec![
+                Value::from(false),
+                fd3_obj,
+                Value::Long(sb11),
+                Value::Int(6),
+                lo_inet,
+                Value::Int(i32::from(addr4.port())),
+            ]),
+        )
+        .await?;
+        assert_eq!(sent11, Some(Value::Int(6)));
+
+        let dci_cls = thread11.class("sun/nio/ch/DatagramChannelImpl").await?;
+        let dci_obj = Value::try_new_object_async(
+            vm11.garbage_collector(),
+            Reference::Object(Object::new(dci_cls)?),
+        )
+        .await?;
+        let recvd11 = receive_0_0(
+            thread11.clone(),
+            Parameters::new(vec![
+                dci_obj,
+                fd4_obj,
+                Value::Long(rb11),
+                Value::Int(32),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        assert_eq!(recvd11, Some(Value::Int(6)));
+        assert_eq!(
+            vm11.native_memory().try_read_bytes(rb11, 6),
+            Some(b"j11udp".to_vec())
+        );
+        vm11.native_memory().free(sb11);
+        vm11.native_memory().free(rb11);
+
+        // 3. Connect fd1 -> addr2, then disconnect_0 (and again when already disconnected)
+        {
+            let guard = vm.socket_handles().get(&fd1).await.expect("fd1");
+            guard
+                .socket_type
+                .as_raw()
+                .expect("raw")
+                .connect(&SockAddr::from(addr2))?;
+        }
+        assert_eq!(
+            disconnect_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj.clone(), Value::from(false)]),
+            )
+            .await?,
+            None
+        );
+        assert_eq!(
+            disconnect_0(
+                thread.clone(),
+                Parameters::new(vec![fd1_obj, Value::from(false)]),
+            )
+            .await?,
+            None
+        );
+
+        vm.native_memory().free(send_buf);
+        vm.native_memory().free(recv_buf);
+        vm.native_memory().free(sa_buf);
+        vm.socket_handles().remove(&fd1).await;
+        vm.socket_handles().remove(&fd2).await;
+
+        // Error paths: missing fd, non-raw socket (TcpListener), negative len, invalid native buf, IPv6 sockaddr
+        let bad_fd = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&bad_fd, 999_888)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lfd = vm.next_nio_fd();
+        let mut lhandle = SocketHandle::new(SocketType::TcpListener(Arc::new(listener)));
+        lhandle.non_blocking = true;
+        vm.socket_handles().insert(lfd, lhandle).await?;
+        let lfd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&lfd_obj, lfd)?;
+        let (lo_inet2, _) = inet_socket_address_value(&thread, addr1).await?;
+
+        for fobj in [bad_fd, lfd_obj] {
+            assert!(
+                disconnect_0(
+                    thread.clone(),
+                    Parameters::new(vec![fobj.clone(), Value::from(false)])
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                receive_0_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Object(None),
+                        fobj.clone(),
+                        Value::Long(0),
+                        Value::Int(8),
+                        Value::from(false)
+                    ]),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                receive_0_1(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        fobj.clone(),
+                        Value::Long(0),
+                        Value::Int(8),
+                        Value::Long(0),
+                        Value::from(false)
+                    ]),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                send_0_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::from(false),
+                        fobj.clone(),
+                        Value::Long(0),
+                        Value::Int(4),
+                        lo_inet2.clone(),
+                        Value::Int(1)
+                    ]),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                send_0_1(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        fobj,
+                        Value::Long(0),
+                        Value::Int(4),
+                        Value::Long(0),
+                        Value::Int(16)
+                    ]),
+                )
+                .await
+                .is_err()
+            );
+        }
+        vm.socket_handles().remove(&lfd).await;
+
+        // Negative len errors + IPv6 read_sockaddr/write_sockaddr + non-object receiver in receive_0_0
+        let s5 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s5.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
+        s5.set_nonblocking(true)?;
+        let a5 = s5.local_addr()?.as_socket().expect("a5");
+        let fd5 = vm.next_nio_fd();
+        let mut h5 = SocketHandle::new(SocketType::Raw(s5));
+        h5.non_blocking = true;
+        vm.socket_handles().insert(fd5, h5).await?;
+        let fd5_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd5_obj, fd5)?;
+        assert!(
+            receive_0_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd5_obj.clone(),
+                    Value::Long(0),
+                    Value::Int(-1),
+                    Value::from(false)
+                ])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            receive_0_1(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd5_obj.clone(),
+                    Value::Long(0),
+                    Value::Int(-1),
+                    Value::Long(0),
+                    Value::from(false)
+                ])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            send_0_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::from(false),
+                    fd5_obj.clone(),
+                    Value::Long(0),
+                    Value::Int(-1),
+                    lo_inet2.clone(),
+                    Value::Int(1)
+                ])
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            send_0_1(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd5_obj.clone(),
+                    Value::Long(0),
+                    Value::Int(-1),
+                    Value::Long(0),
+                    Value::Int(16)
+                ])
+            )
+            .await
+            .is_err()
+        );
+        // Non-blocking receive_0_0 empty -> IOS_UNAVAILABLE
+        assert_eq!(
+            receive_0_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd5_obj.clone(),
+                    Value::Long(0),
+                    Value::Int(8),
+                    Value::from(false)
+                ])
+            )
+            .await?,
+            Some(Value::Int(super::super::IOS_UNAVAILABLE))
+        );
+        // Send 2 bytes to fd5, then receive_0_1 with invalid native buf (0) -> err, then receive_0_0 with non-object receiver -> err
+        let s6 = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        s6.send_to(b"hi", a5)?;
+        assert!(
+            receive_0_1(
+                thread.clone(),
+                Parameters::new(vec![
+                    fd5_obj.clone(),
+                    Value::Long(0),
+                    Value::Int(8),
+                    Value::Long(0),
+                    Value::from(false)
+                ])
+            )
+            .await
+            .is_err()
+        );
+        s6.send_to(b"hi", a5)?;
+        let ok_buf = vm.native_memory().allocate(8).expect("ok_buf");
+        let arr_recv =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::from(vec![0i8; 2]))
+                .await?;
+        assert!(
+            receive_0_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    arr_recv,
+                    fd5_obj.clone(),
+                    Value::Long(ok_buf),
+                    Value::Int(8),
+                    Value::from(false)
+                ])
+            )
+            .await
+            .is_err()
+        );
+        s6.send_to(b"hi", a5)?;
+        assert!(
+            receive_0_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    fd5_obj,
+                    Value::Long(0),
+                    Value::Int(8),
+                    Value::from(false)
+                ])
+            )
+            .await
+            .is_err()
+        );
+        vm.native_memory().free(ok_buf);
+        vm.socket_handles().remove(&fd5).await;
+
+        // IPv6 write_sockaddr + read_sockaddr round trip
+        let v6_sockaddr_buf = vm.native_memory().allocate(32).expect("sa6");
+        let v6_addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 4321, 0, 0));
+        write_sockaddr(vm.native_memory(), v6_sockaddr_buf, &v6_addr)?;
+        assert_eq!(
+            read_sockaddr(vm.native_memory(), v6_sockaddr_buf, 28)?.as_socket(),
+            Some(v6_addr)
+        );
+        vm.native_memory().free(v6_sockaddr_buf);
+        Ok(())
+    }
 }

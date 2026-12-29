@@ -519,3 +519,63 @@ pub(crate) async fn set_tcp_keepalive_probes<T: Thread + 'static>(
         Err(UnsupportedOperationException("unsupported socket option".to_string()).into())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use ristretto_types::handles::{SocketHandle, SocketType};
+
+    #[tokio::test]
+    async fn test_socket_options_round_trip_and_errors() -> Result<()> {
+        const TCP_FD: i32 = 51;
+        const UDP_FD: i32 = 52;
+
+        let (vm, thread) = crate::test::thread().await?;
+        assert!(tcp_keepalive_supported());
+
+        // Error mapping: ENOPROTOOPT -> UnsupportedOperationException, EBADF -> SocketException.
+        assert!(matches!(
+            socket_option_error("opt", &io::Error::from_raw_os_error(libc::ENOPROTOOPT)),
+            Error::JavaError(UnsupportedOperationException(_))
+        ));
+        assert!(matches!(
+            socket_option_error("opt", &io::Error::from_raw_os_error(libc::EBADF)),
+            Error::JavaError(SocketException(_))
+        ));
+
+        // Raw syscall errors on invalid fd.
+        assert!(get_raw_int_option(-1, libc::SOL_SOCKET, libc::SO_REUSEADDR).is_err());
+        assert!(set_raw_int_option(-1, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1).is_err());
+
+        // Valid TCP socket keepalive round-trip.
+        let tcp = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        vm.socket_handles()
+            .insert(TCP_FD, SocketHandle::new(SocketType::Raw(tcp)))
+            .await?;
+        set_tcp_keepalive_time(&thread, TCP_FD, 33).await?;
+        assert_eq!(get_tcp_keepalive_time(&thread, TCP_FD).await?, 33);
+        set_tcp_keepalive_intvl(&thread, TCP_FD, 11).await?;
+        assert_eq!(get_tcp_keepalive_intvl(&thread, TCP_FD).await?, 11);
+        set_tcp_keepalive_probes(&thread, TCP_FD, 4).await?;
+        assert_eq!(get_tcp_keepalive_probes(&thread, TCP_FD).await?, 4);
+
+        // Missing fd errors for both get and set.
+        assert!(matches!(
+            get_tcp_keepalive_time(&thread, i32::MAX).await,
+            Err(Error::JavaError(SocketException(_)))
+        ));
+        assert!(matches!(
+            set_tcp_keepalive_time(&thread, i32::MAX, 10).await,
+            Err(Error::JavaError(SocketException(_)))
+        ));
+
+        // TCP option on UDP socket triggers syscall error in get_int_option & set_int_option.
+        let udp = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        vm.socket_handles()
+            .insert(UDP_FD, SocketHandle::new(SocketType::Raw(udp)))
+            .await?;
+        assert!(get_tcp_keepalive_time(&thread, UDP_FD).await.is_err());
+        assert!(set_tcp_keepalive_time(&thread, UDP_FD, 10).await.is_err());
+        Ok(())
+    }
+}

@@ -823,6 +823,50 @@ pub async fn pcsc_exception<T: Thread>(thread: &T, code: i32) -> Error {
     }
 }
 
+#[cfg(all(test, target_family = "unix"))]
+impl PcscLibrary {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn from_test_fns(
+        establish_context: FnEstablishContext,
+        release_context: Option<FnReleaseContext>,
+        list_readers: FnListReaders,
+        connect: FnConnect,
+        disconnect: FnDisconnect,
+        status: FnStatus,
+        get_status_change: FnGetStatusChange,
+        transmit: FnTransmit,
+        begin_transaction: FnBeginTransaction,
+        end_transaction: FnEndTransaction,
+        control: FnControl,
+    ) -> Self {
+        let library = libloading::Library::from(libloading::os::unix::Library::this());
+        Self {
+            _library: library,
+            establish_context,
+            release_context,
+            list_readers,
+            connect,
+            disconnect,
+            status,
+            get_status_change,
+            transmit,
+            begin_transaction,
+            end_transaction,
+            control,
+        }
+    }
+}
+
+#[cfg(all(test, target_family = "unix"))]
+impl PcscState {
+    pub(crate) fn install_test_library(&self, library: Arc<PcscLibrary>) {
+        *self
+            .library
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(library);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +893,21 @@ mod tests {
         assert_eq!(convert_timeout(i64::MAX), PcscDword::from(u32::MAX - 1));
         let no_readers = 0x8010_002Eu32.cast_signed();
         assert_eq!(no_readers, -2_146_435_026);
+        assert_eq!(dword_to_i32(dword_from_i32(-5)), -5);
+        assert_eq!(rv_to_i32(0), 0);
+        assert_eq!(check_rv(0), Ok(()));
+        assert!(check_rv(1).is_err());
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn test_pcsc_load_errors_and_debug() {
+        assert!(PcscLibrary::load("/nonexistent_pcsc_test_lib.so").is_err());
+        #[cfg(target_os = "linux")]
+        assert!(PcscLibrary::load("libc.so.6").is_err());
+        let state = PcscState::default();
+        assert!(format!("{state:?}").contains("PcscState"));
+        assert_eq!(state.library().unwrap_err(), SCARD_E_NO_SERVICE);
     }
 
     #[cfg(all(target_os = "macos", target_pointer_width = "64"))]

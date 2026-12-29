@@ -157,3 +157,64 @@ pub(crate) fn take_directory<V: VM + ?Sized>(vm: &V, handle: i64) -> Result<Opti
         })?
         .remove(&handle))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[expect(
+        unsafe_code,
+        reason = "open libc FILE* and DIR* handles for native_resources tests"
+    )]
+    #[tokio::test]
+    async fn test_native_resources_file_directory_and_drop() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let file_path = dir.path().join("res.txt");
+        std::fs::write(&file_path, b"hello")?;
+        let c_file = std::ffi::CString::new(file_path.to_str().expect("path")).expect("cstr");
+        let c_dir = std::ffi::CString::new(dir.path().to_str().expect("dir")).expect("cstr");
+
+        // File insert / with / take
+        // SAFETY: valid C strings for fopen.
+        let fp1 = unsafe { libc::fopen(c_file.as_ptr(), c"r".as_ptr()) };
+        assert!(!fp1.is_null());
+        let h1 = insert_file(&*vm, fp1)?;
+        assert_eq!(with_file(&*vm, h1, |p| !p.is_null())?, Some(true));
+        assert_eq!(with_file(&*vm, h1 + 999, |_| true)?, None);
+        let taken = take_file(&*vm, h1)?.expect("taken file");
+        // SAFETY: ownership transferred back from `take_file`.
+        unsafe {
+            libc::fclose(taken as *mut libc::FILE);
+        }
+        assert_eq!(take_file(&*vm, h1)?, None);
+
+        // Directory insert / with / take
+        // SAFETY: valid C string for opendir.
+        let dp1 = unsafe { libc::opendir(c_dir.as_ptr()) };
+        assert!(!dp1.is_null());
+        let dh1 = insert_directory(&*vm, dp1)?;
+        assert_eq!(with_directory(&*vm, dh1, |p| !p.is_null())?, Some(true));
+        assert_eq!(with_directory(&*vm, dh1 + 999, |_| true)?, None);
+        let taken_dir = take_directory(&*vm, dh1)?.expect("taken dir");
+        // SAFETY: ownership transferred back from `take_directory`.
+        unsafe {
+            libc::closedir(taken_dir as *mut libc::DIR);
+        }
+        assert_eq!(take_directory(&*vm, dh1)?, None);
+
+        // Direct Drop cleanup of unclosed FILE* and DIR*
+        // SAFETY: valid C strings for fopen/opendir.
+        let fp2 = unsafe { libc::fopen(c_file.as_ptr(), c"r".as_ptr()) };
+        // SAFETY: valid C string for opendir.
+        let dp2 = unsafe { libc::opendir(c_dir.as_ptr()) };
+        assert!(!fp2.is_null() && !dp2.is_null());
+        {
+            let nr = NativeResources::new();
+            assert!(format!("{nr:?}").contains("NativeResources"));
+            nr.files.lock().expect("lock").insert(1, fp2 as usize);
+            nr.directories.lock().expect("lock").insert(2, dp2 as usize);
+        }
+        Ok(())
+    }
+}

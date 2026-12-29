@@ -328,4 +328,146 @@ mod tests {
         .await;
         assert_eq!(Some(Value::Int(0)), result.expect("wait"));
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_epoll_ctl_and_wait_with_pipe() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let epfd = create(thread.clone(), Parameters::default())?
+            .expect("epfd")
+            .as_i32()?;
+
+        // Create non-blocking pipe
+        let Value::Long(packed) =
+            super::super::ioutil::make_pipe(thread.clone(), Parameters::new(vec![Value::Int(0)]))
+                .await?
+                .expect("pipe")
+        else {
+            panic!("expected long");
+        };
+        let read_fd = i32::try_from(packed >> 32)?;
+        let write_fd = i32::try_from(packed & 0xFFFF_FFFF)?;
+
+        // Register read_fd for EPOLLIN
+        let rc = ctl(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(epfd),
+                Value::Int(libc::EPOLL_CTL_ADD),
+                Value::Int(read_fd),
+                Value::Int(libc::EPOLLIN),
+            ]),
+        )
+        .await?;
+        assert_eq!(rc, Some(Value::Int(0)));
+
+        let ev_buf = vm.native_memory().allocate(24).expect("ev_buf");
+
+        // Timeout with no data returns 0
+        assert_eq!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(epfd),
+                    Value::Long(ev_buf),
+                    Value::Int(2),
+                    Value::Int(15),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(0))
+        );
+
+        // Write a byte -> wait returns 1 and writes event record
+        super::super::ioutil::write_1(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(write_fd), Value::Int(1)]),
+        )
+        .await?;
+        assert_eq!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(epfd),
+                    Value::Long(ev_buf),
+                    Value::Int(2),
+                    Value::Int(100),
+                ]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        let ev_flags = vm.native_memory().read_i32(ev_buf).expect("ev_flags");
+        assert_ne!(ev_flags & libc::EPOLLIN, 0);
+
+        // Also exercise Java 8 epoll_wait (infinite timeout, ready immediately)
+        assert_eq!(
+            epoll_wait(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(epfd), Value::Long(ev_buf), Value::Int(2)]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+
+        // Error paths: negative num_fds, invalid epfd, invalid output buffer address
+        assert!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(epfd),
+                    Value::Long(ev_buf),
+                    Value::Int(-1),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(-1),
+                    Value::Long(ev_buf),
+                    Value::Int(1),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            wait(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(epfd),
+                    Value::Long(0),
+                    Value::Int(1),
+                    Value::Int(50),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Remove from epoll and clean up
+        let del_rc = epoll_ctl(
+            thread,
+            Parameters::new(vec![
+                Value::Int(epfd),
+                Value::Int(libc::EPOLL_CTL_DEL),
+                Value::Int(read_fd),
+                Value::Int(0),
+            ]),
+        )
+        .await?;
+        assert_eq!(del_rc, Some(Value::Int(0)));
+
+        vm.native_memory().free(ev_buf);
+        let _ = super::super::posix::close_descriptor(&*vm, epfd)?;
+        vm.file_handles().remove(&i64::from(read_fd)).await;
+        vm.file_handles().remove(&i64::from(write_fd)).await;
+        Ok(())
+    }
 }

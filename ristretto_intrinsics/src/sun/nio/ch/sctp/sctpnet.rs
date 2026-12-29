@@ -1746,6 +1746,780 @@ mod tests {
         assert!(result >= 0);
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_socket_error_and_sockaddr_helpers() -> Result<()> {
+        assert!(matches!(
+            socket_error("op", std::io::Error::from_raw_os_error(libc::EPROTO)),
+            Error::JavaError(JavaError::ProtocolException(_))
+        ));
+        assert!(matches!(
+            socket_error("op", std::io::Error::from_raw_os_error(libc::ECONNREFUSED)),
+            Error::JavaError(JavaError::ConnectException(_))
+        ));
+        assert!(matches!(
+            socket_error("op", std::io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+            Error::JavaError(JavaError::ConnectException(_))
+        ));
+        assert!(matches!(
+            socket_error("op", std::io::Error::from_raw_os_error(libc::EHOSTUNREACH)),
+            Error::JavaError(JavaError::NoRouteToHostException(_))
+        ));
+        assert!(matches!(
+            socket_error("op", std::io::Error::from_raw_os_error(libc::EADDRINUSE)),
+            Error::JavaError(JavaError::BindException(_))
+        ));
+        assert!(matches!(
+            socket_error("op", std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL)),
+            Error::JavaError(JavaError::BindException(_))
+        ));
+        assert!(matches!(
+            socket_error("op", std::io::Error::from_raw_os_error(libc::EINVAL)),
+            Error::JavaError(JavaError::SocketException(_))
+        ));
+
+        for opt in 1..=7 {
+            assert!(map_int_option(opt).is_some());
+        }
+        assert!(matches!(
+            unsupported_option(99),
+            Error::JavaError(JavaError::SocketException(_))
+        ));
+        assert!(matches!(
+            socket_option_error("opt", std::io::Error::from_raw_os_error(libc::EINVAL)),
+            Error::JavaError(JavaError::SocketException(_))
+        ));
+
+        // IPv4-mapped IPv6 and UNSPECIFIED conversion paths
+        let (mapped_storage, mapped_len) =
+            make_sockaddr(InetAddressValue::V4(Ipv4Addr::LOCALHOST), 8080, true);
+        let (bytes, port, scope_id, _) =
+            parse_sockaddr(sockaddr_bytes(&mapped_storage, mapped_len)?)
+                .expect("parse mapped ipv4");
+        assert_eq!(bytes, vec![127, 0, 0, 1]);
+        assert_eq!(port, 8080);
+        assert_eq!(scope_id, 0);
+
+        let (unspec_storage, unspec_len) =
+            make_sockaddr(InetAddressValue::V4(Ipv4Addr::UNSPECIFIED), 0, true);
+        let (u_bytes, u_port, _, _) = parse_sockaddr(sockaddr_bytes(&unspec_storage, unspec_len)?)
+            .expect("parse unspecified ipv6");
+        assert_eq!(u_bytes, Ipv6Addr::UNSPECIFIED.octets().to_vec());
+        assert_eq!(u_port, 0);
+
+        // Multiple sockaddrs and error cases
+        let mut combined = Vec::new();
+        combined.extend_from_slice(sockaddr_bytes(&mapped_storage, mapped_len)?);
+        combined.extend_from_slice(sockaddr_bytes(&unspec_storage, unspec_len)?);
+        let parsed = parse_sockaddrs(&combined, 2)?;
+        assert_eq!(parsed.len(), 2);
+        assert!(parse_sockaddr(&[0u8; 4]).is_none());
+        assert!(parse_sockaddrs(&[0u8; 4], 1).is_err());
+
+        // Invalid fd duplication
+        assert!(duplicate_socket(-1, "bad dup").is_err());
+
+        // Control buffer too small fails cleanly
+        #[expect(unsafe_code)]
+        // SAFETY: `libc::msghdr` is a plain C struct where zero-initialization is valid.
+        let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        let mut tiny = [0u8; 1];
+        assert!(write_sctp_control(&mut msghdr, &mut tiny, SctpSndRcvInfo::default()).is_err());
+        let mut ctrl = vec![0u8; control_buffer_size()];
+        write_sctp_control(&mut msghdr, &mut ctrl, SctpSndRcvInfo::default())?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn make_inet_address<T: Thread + 'static>(
+        thread: &Arc<T>,
+        octets: &[u8],
+    ) -> Result<Value> {
+        let vm = thread.vm()?;
+        let signed: Box<[i8]> = octets.iter().map(|&b| b.cast_signed()).collect();
+        let arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::ByteArray(signed.into()),
+        )
+        .await?;
+        thread
+            .try_invoke(
+                "java.net.InetAddress",
+                "getByAddress([B)Ljava/net/InetAddress;",
+                &[arr],
+            )
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn make_inet_address_array<T: Thread + 'static>(
+        thread: &Arc<T>,
+        elements: Vec<Value>,
+    ) -> Result<Value> {
+        let vm = thread.vm()?;
+        let class = thread.class("[Ljava/net/InetAddress;").await?;
+        let array = Reference::try_from((class, elements))?;
+        Ok(Value::try_new_object_async(vm.garbage_collector(), array).await?)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn try_open_sctp_socket<T: Thread + 'static>(
+        thread: &Arc<T>,
+        one_to_one: bool,
+        use_v11: bool,
+    ) -> Result<Option<i32>> {
+        let res = if use_v11 {
+            socket0_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![Value::from(one_to_one)]),
+            )
+            .await
+        } else {
+            socket_0(
+                thread.clone(),
+                Parameters::new(vec![Value::from(one_to_one)]),
+            )
+            .await
+        };
+        match res {
+            Ok(Some(Value::Int(fd))) => Ok(Some(fd)),
+            Err(Error::JavaError(JavaError::UnsupportedOperationException(_))) => Ok(None),
+            Err(error) => Err(error),
+            Ok(other) => Err(InternalError(format!(
+                "unexpected socket0 result: {other:?}"
+            ))),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn extract_first_port<T: Thread + 'static>(
+        thread: &Arc<T>,
+        addr_array: &Value,
+    ) -> Result<i32> {
+        let first = {
+            let guard = addr_array.as_reference()?;
+            let ristretto_classloader::FlatReference::Array(arr) = &*guard else {
+                return Err(InternalError("expected SocketAddress[]".to_string()));
+            };
+            arr.get(0)
+                .ok_or_else(|| InternalError("empty SocketAddress[]".to_string()))?
+        };
+        Ok(thread
+            .try_invoke("java.net.InetSocketAddress", "getPort()I", &[first])
+            .await?
+            .as_i32()?)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_sctp_one_to_one_loopback_lifecycle() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let _ = init(thread.clone(), Parameters::default())?;
+        assert!(socket_info(&vm, 999_999).await.is_err());
+
+        let Some(server_fd) = try_open_sctp_socket(&thread, true, false).await? else {
+            return Ok(());
+        };
+        let Some(client_fd) = try_open_sctp_socket(&thread, true, true).await? else {
+            let _ = close_0(thread, Parameters::new(vec![Value::Int(server_fd)])).await?;
+            return Ok(());
+        };
+
+        let loopback_v4 = make_inet_address(&thread, &[127, 0, 0, 1]).await?;
+        let loopback_v6 = make_inet_address(&thread, &Ipv6Addr::LOCALHOST.octets()).await?;
+        assert_eq!(
+            inet_address_value(&loopback_v4)?,
+            InetAddressValue::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            inet_address_value(&loopback_v6)?,
+            InetAddressValue::V6(Ipv6Addr::LOCALHOST, 0)
+        );
+        // Exercise build_socket_address with scoped IPv6
+        let scoped =
+            build_socket_address(&thread, Ipv6Addr::LOCALHOST.octets().to_vec(), 9000, 1).await?;
+        assert!(!scoped.is_null());
+
+        // Exercise bindx with address_count == 0 (no-op) and error cases
+        let addrs_v4 = make_inet_address_array(&thread, vec![loopback_v4.clone()]).await?;
+        assert_eq!(
+            bindx(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(server_fd),
+                    addrs_v4.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::from(true),
+                    Value::from(false),
+                ]),
+            )
+            .await?,
+            None
+        );
+        // Non-array fails
+        assert!(
+            bindx(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(server_fd),
+                    loopback_v4.clone(),
+                    Value::Int(0),
+                    Value::Int(1),
+                    Value::from(true),
+                    Value::from(false),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        // Out-of-bounds address_count fails
+        assert!(
+            bindx(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(server_fd),
+                    addrs_v4.clone(),
+                    Value::Int(0),
+                    Value::Int(5),
+                    Value::from(true),
+                    Value::from(false),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Bind server to 127.0.0.1:0 via bindx_linux_ge_v11
+        bindx_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(server_fd),
+                addrs_v4.clone(),
+                Value::Int(0),
+                Value::Int(1),
+                Value::from(true),
+                Value::from(true),
+            ]),
+        )
+        .await?;
+
+        // Attempt removing sole bound address (exercises SCTP_SOCKOPT_BINDX_REM and error mapping)
+        let _ = bindx(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(server_fd),
+                addrs_v4.clone(),
+                Value::Int(0),
+                Value::Int(1),
+                Value::from(false),
+                Value::from(true),
+            ]),
+        )
+        .await;
+
+        // InitMsg options (set/get + Java 11 wrappers + error paths)
+        set_init_msg_option_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(server_fd), Value::Int(8), Value::Int(4)]),
+        )
+        .await?;
+        set_init_msg_option0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(6), Value::Int(5)]),
+        )
+        .await?;
+        let init_out =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0i32; 2]))
+                .await?;
+        get_init_msg_option_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(server_fd), init_out.clone()]),
+        )
+        .await?;
+        get_init_msg_option0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), init_out.clone()]),
+        )
+        .await?;
+        let short_arr =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0i32; 1]))
+                .await?;
+        assert!(
+            get_init_msg_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), short_arr]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_init_msg_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), loopback_v4.clone()]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Int options: 1, 3, 4, 5, 6 (<1024 clamping & >=4096), 7 (linger >=0 & -1), 2 (invalid), 99 (unsupported)
+        for (opt, val) in [
+            (1, 1),
+            (3, 1),
+            (4, 1),
+            (5, 16384),
+            (6, 512),
+            (6, 16384),
+            (7, 2),
+            (7, -1),
+        ] {
+            set_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(server_fd),
+                    Value::Int(opt),
+                    Value::Int(val),
+                ]),
+            )
+            .await?;
+            let got = get_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), Value::Int(opt)]),
+            )
+            .await?
+            .expect("int option")
+            .as_i32()?;
+            if opt == 7 {
+                if val < 0 {
+                    assert_eq!(got, -1);
+                } else {
+                    assert_eq!(got, val);
+                }
+            }
+        }
+        set_int_option0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(4), Value::Int(1)]),
+        )
+        .await?;
+        let _ = get_int_option0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(4)]),
+        )
+        .await?;
+        assert!(
+            get_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), Value::Int(99)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), Value::Int(99), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        // Option 2 maps to SCTP_EXPLICIT_EOR (-1), exercising getsockopt/setsockopt failure path
+        assert!(
+            get_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), Value::Int(2)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_int_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), Value::Int(2), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Local addresses & listen
+        let local_addrs =
+            get_local_addresses_0(thread.clone(), Parameters::new(vec![Value::Int(server_fd)]))
+                .await?
+                .expect("local addrs");
+        let port = extract_first_port(&thread, &local_addrs).await?;
+        assert!(port > 0);
+        let _ = get_local_addresses0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(server_fd)]),
+        )
+        .await?;
+
+        listen0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(server_fd), Value::Int(8)]),
+        )
+        .await?;
+
+        // Connect client -> server on loopback
+        let connect_res = connect0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(client_fd),
+                loopback_v4.clone(),
+                Value::Int(port),
+            ]),
+        )
+        .await?
+        .expect("connect result")
+        .as_i32()?;
+        assert_eq!(connect_res, 1);
+
+        // Remote addresses and primary address options on connected client
+        let remote = get_remote_addresses_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(0)]),
+        )
+        .await?
+        .expect("remote addrs");
+        assert!(!remote.is_null());
+        let _ = get_remote_addresses0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(0)]),
+        )
+        .await?;
+
+        let prim = get_prim_addr_option_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(0)]),
+        )
+        .await?
+        .expect("primary addr");
+        assert!(!prim.is_null());
+        let _ = get_prim_addr_option0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(0)]),
+        )
+        .await?;
+
+        set_prim_addr_option0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(client_fd),
+                Value::Int(0),
+                loopback_v4.clone(),
+                Value::Int(port),
+            ]),
+        )
+        .await?;
+
+        // Peer primary address may require net.sctp.addip_enable=1; exercise both call paths either way.
+        let _ = set_peer_prim_addr_option0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(client_fd),
+                Value::Int(0),
+                loopback_v4.clone(),
+                Value::Int(port),
+                Value::from(true),
+            ]),
+        )
+        .await;
+
+        // Shutdown write side (association_id = -1)
+        shutdown0_linux_ge_v11(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(-1)]),
+        )
+        .await?;
+
+        // preClose0 & close0 (including fd == -1 no-op and Java 11 wrappers)
+        pre_close0_linux_ge_v11(thread.clone(), Parameters::new(vec![Value::Int(-1)])).await?;
+        pre_close0_linux_ge_v11(thread.clone(), Parameters::new(vec![Value::Int(client_fd)]))
+            .await?;
+        close0_linux_ge_v11(thread.clone(), Parameters::new(vec![Value::Int(-1)])).await?;
+        close0_linux_ge_v11(thread.clone(), Parameters::new(vec![Value::Int(client_fd)])).await?;
+        close_0(thread, Parameters::new(vec![Value::Int(server_fd)])).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_sctp_one_to_many_branch_and_shutdown() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let _ = init(thread.clone(), Parameters::default())?;
+
+        let Some(server_fd) = try_open_sctp_socket(&thread, false, false).await? else {
+            return Ok(());
+        };
+        let Some(client_fd) = try_open_sctp_socket(&thread, false, false).await? else {
+            let _ = close_0(thread, Parameters::new(vec![Value::Int(server_fd)])).await?;
+            return Ok(());
+        };
+
+        let loopback_v4 = make_inet_address(&thread, &[127, 0, 0, 1]).await?;
+        let addrs_v4 = make_inet_address_array(&thread, vec![loopback_v4.clone()]).await?;
+        bindx(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(server_fd),
+                addrs_v4,
+                Value::Int(0),
+                Value::Int(1),
+                Value::from(true),
+                Value::from(true),
+            ]),
+        )
+        .await?;
+        let local_addrs =
+            get_local_addresses_0(thread.clone(), Parameters::new(vec![Value::Int(server_fd)]))
+                .await?
+                .expect("local addrs");
+        let port = extract_first_port(&thread, &local_addrs).await?;
+        listen_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(server_fd), Value::Int(8)]),
+        )
+        .await?;
+
+        // Invalid branch/shutdown on non-existent association hits error paths
+        assert!(
+            branch0_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), Value::Int(99_999)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            shutdown_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(server_fd), Value::Int(99_999)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Connect 1-to-many client to server and retrieve association id via receive0 notification
+        let connect_res = connect_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), loopback_v4, Value::Int(port)]),
+        )
+        .await?
+        .expect("connect")
+        .as_i32()?;
+        assert_eq!(connect_res, 1);
+
+        let container = thread
+            .object("sun.nio.ch.sctp.ResultContainer", "", &[] as &[Value])
+            .await?;
+        let _ = super::super::sctpchannelimpl::receive0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(client_fd),
+                container.clone(),
+                Value::Long(0),
+                Value::Int(0),
+                Value::from(false),
+            ]),
+        )
+        .await?;
+        let assoc_id = {
+            let obj = container.as_object_ref()?;
+            let val = obj.value("value")?;
+            if val.is_null() {
+                0
+            } else {
+                val.as_object_ref()?.value("assocId")?.as_i32()?
+            }
+        };
+        if assoc_id > 0 {
+            let branched_fd = branch0_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(client_fd), Value::Int(assoc_id)]),
+            )
+            .await?
+            .expect("branched fd")
+            .as_i32()?;
+            assert!(branched_fd > 0);
+            // Graceful association shutdown on server side or branched socket
+            let _ = shutdown_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(branched_fd), Value::Int(assoc_id)]),
+            )
+            .await;
+            close_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(branched_fd)]),
+            )
+            .await?;
+        }
+
+        // Unbound socket get_local_addresses_0 may return null (count == 0)
+        if let Some(unbound_fd) = try_open_sctp_socket(&thread, true, false).await? {
+            let _ = get_local_addresses_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(unbound_fd)]),
+            )
+            .await;
+            // Connect to closed port exercises ConnectException (ECONNREFUSED)
+            let unused_port = 1;
+            let addr = make_inet_address(&thread, &[127, 0, 0, 1]).await?;
+            let _ = connect_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(unbound_fd), addr, Value::Int(unused_port)]),
+            )
+            .await;
+            close_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(unbound_fd)]),
+            )
+            .await?;
+        }
+
+        close_0(thread.clone(), Parameters::new(vec![Value::Int(client_fd)])).await?;
+        close_0(thread, Parameters::new(vec![Value::Int(server_fd)])).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_sctpnet_validation_and_syscall_error_paths() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let gc = vm.garbage_collector();
+
+        // Invalid Inet6Address.ipaddress (wrong length & non-byte[])
+        let lo6_bytes = Value::try_new_object_async(
+            gc,
+            Reference::from(vec![0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+        )
+        .await?;
+        let inet6 = thread
+            .try_invoke(
+                "java.net.InetAddress",
+                "getByAddress([B)Ljava/net/InetAddress;",
+                &[lo6_bytes],
+            )
+            .await?;
+        let short_arr = Value::try_new_object_async(gc, Reference::from(vec![0i8; 4])).await?;
+        let holder6 = inet6.as_object_ref()?.value("holder6")?;
+        holder6.as_object_mut()?.set_value("ipaddress", short_arr)?;
+        assert!(inet_address_value(&inet6).is_err());
+        let int_arr = Value::try_new_object_async(gc, Reference::from(vec![0i32; 4])).await?;
+        holder6.as_object_mut()?.set_value("ipaddress", int_arr)?;
+        assert!(inet_address_value(&inet6).is_err());
+
+        // Negative parameter validation errors in bindx, connect_0, set_init_msg_option_0
+        let dummy_arr = Value::Object(None);
+        let lo4 = make_inet_address(&thread, &[127, 0, 0, 1]).await?;
+        assert!(
+            bindx(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(0),
+                    dummy_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(-1),
+                    Value::from(true),
+                    Value::from(false),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            bindx(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(0),
+                    dummy_arr,
+                    Value::Int(-1),
+                    Value::Int(1),
+                    Value::from(true),
+                    Value::from(false),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            connect_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(0), lo4, Value::Int(-1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_init_msg_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(0), Value::Int(-1), Value::Int(1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_init_msg_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(0), Value::Int(1), Value::Int(-1)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Register a non-SCTP (UDP) raw socket so SCTP getsockopt/setsockopt/listen error paths execute
+        let udp = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        let ufd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(ufd, SocketHandle::new(SocketType::Raw(udp)))
+            .await?;
+        let int_out = Value::try_new_object_async(gc, Reference::from(vec![0i32; 2])).await?;
+        assert!(
+            get_local_addresses_0(thread.clone(), Parameters::new(vec![Value::Int(ufd)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            get_init_msg_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(ufd), int_out]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_prim_addr_option_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(ufd), Value::Int(0)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            listen_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(ufd), Value::Int(4)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_init_msg_option_0(
+                thread,
+                Parameters::new(vec![Value::Int(ufd), Value::Int(2), Value::Int(2)]),
+            )
+            .await
+            .is_err()
+        );
+        vm.socket_handles().remove(&ufd).await;
+        Ok(())
+    }
 }
 
 #[cfg(all(test, not(target_os = "linux"), not(target_family = "wasm")))]

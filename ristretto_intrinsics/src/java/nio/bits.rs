@@ -265,4 +265,63 @@ mod tests {
         assert_eq!(result, vec![4, 3, 2, 1, 8, 7, 6, 5]);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_copy_swap_memory_0_invalid_types_and_bounds() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let obj = thread.object("java/lang/Object", "", &[]).await?;
+        let bytes4 = byte_array_value(&vm, &[1, 2, 3, 4]);
+        let bytes2 = byte_array_value(&vm, &[0, 0]);
+
+        // Negative bytes count -> IllegalArgumentException
+        let mut p_neg = Parameters::default();
+        p_neg.push(bytes4.clone());
+        p_neg.push_long(0);
+        p_neg.push(bytes4.clone());
+        p_neg.push_long(0);
+        p_neg.push_long(-2);
+        p_neg.push_long(2);
+        assert!(copy_swap_memory_0(thread.clone(), p_neg).is_err());
+
+        // Non-byte-array source -> InternalError
+        let mut p_src_type = Parameters::default();
+        p_src_type.push(obj.clone());
+        p_src_type.push_long(0);
+        p_src_type.push(bytes4.clone());
+        p_src_type.push_long(0);
+        p_src_type.push_long(4);
+        p_src_type.push_long(2);
+        assert!(copy_swap_memory_0(thread.clone(), p_src_type).is_err());
+
+        // Source out of bounds -> ArrayIndexOutOfBoundsException
+        let mut p_src_oob = Parameters::default();
+        p_src_oob.push(bytes4.clone());
+        p_src_oob.push_long(2);
+        p_src_oob.push(bytes4.clone());
+        p_src_oob.push_long(0);
+        p_src_oob.push_long(4);
+        p_src_oob.push_long(2);
+        assert!(copy_swap_memory_0(thread.clone(), p_src_oob).is_err());
+
+        // Non-byte-array destination -> InternalError
+        let mut p_dst_type = Parameters::default();
+        p_dst_type.push(bytes4.clone());
+        p_dst_type.push_long(0);
+        p_dst_type.push(obj);
+        p_dst_type.push_long(0);
+        p_dst_type.push_long(4);
+        p_dst_type.push_long(2);
+        assert!(copy_swap_memory_0(thread.clone(), p_dst_type).is_err());
+
+        // Destination out of bounds -> ArrayIndexOutOfBoundsException
+        let mut p_dst_oob = Parameters::default();
+        p_dst_oob.push(bytes4);
+        p_dst_oob.push_long(0);
+        p_dst_oob.push(bytes2);
+        p_dst_oob.push_long(0);
+        p_dst_oob.push_long(4);
+        p_dst_oob.push_long(2);
+        assert!(copy_swap_memory_0(thread, p_dst_oob).is_err());
+        Ok(())
+    }
 }

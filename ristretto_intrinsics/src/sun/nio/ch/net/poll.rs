@@ -387,4 +387,122 @@ mod tests {
         assert_eq!(Some(Value::Int(i32::from(expected))), result);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_poll_and_poll_connect_live_loopback() -> Result<()> {
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use socket2::{Domain, Protocol, Socket, Type};
+        use std::io::Write;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(addr)?;
+        let (mut server, _) = listener.accept()?;
+        client.set_nonblocking(true)?;
+
+        let client_fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(
+                client_fd,
+                SocketHandle::new(SocketType::TcpStream(Arc::new(
+                    tokio::net::TcpStream::from_std(client)?,
+                ))),
+            )
+            .await?;
+        let fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd_obj, client_fd)?;
+
+        #[cfg(unix)]
+        let (pollin, pollout) = (i32::from(libc::POLLIN), i32::from(libc::POLLOUT));
+        #[cfg(windows)]
+        let (pollin, pollout) = (
+            i32::from(windows_sys::Win32::Networking::WinSock::POLLIN),
+            i32::from(windows_sys::Win32::Networking::WinSock::POLLOUT),
+        );
+
+        // Ready immediately for POLLOUT
+        let out_ready = poll(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::Int(pollout), Value::Long(100)]),
+        )
+        .await?
+        .expect("pollout")
+        .as_i32()?;
+        assert_ne!(out_ready & pollout, 0);
+
+        // Times out with 0 for POLLIN when no data sent
+        let in_timeout = poll(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::Int(pollin), Value::Long(15)]),
+        )
+        .await?
+        .expect("pollin timeout")
+        .as_i32()?;
+        assert_eq!(in_timeout, 0);
+
+        // Write from server -> POLLIN returns ready with negative timeout (-1)
+        server.write_all(b"x")?;
+        let in_ready = poll(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::Int(pollin), Value::Long(-1)]),
+        )
+        .await?
+        .expect("pollin ready")
+        .as_i32()?;
+        assert_ne!(in_ready & pollin, 0);
+
+        // poll_connect on already-connected TcpStream returns true
+        assert_eq!(
+            poll_connect(
+                thread.clone(),
+                Parameters::new(vec![fd_obj, Value::Long(50)]),
+            )
+            .await?,
+            Some(Value::from(true))
+        );
+
+        // poll_connect on raw non-blocking connecting socket
+        let raw_cli = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        raw_cli.set_nonblocking(true)?;
+        let _ = raw_cli.connect(&socket2::SockAddr::from(addr));
+        let raw_fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(raw_fd, SocketHandle::new(SocketType::Raw(raw_cli)))
+            .await?;
+        let raw_fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&raw_fd_obj, raw_fd)?;
+        let connected = poll_connect(
+            thread.clone(),
+            Parameters::new(vec![raw_fd_obj, Value::Long(200)]),
+        )
+        .await?
+        .expect("raw poll_connect")
+        .as_bool()?;
+        assert!(connected);
+
+        // poll_connect on an unconnected raw socket times out and returns false
+        let idle_raw = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        let idle_fd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(idle_fd, SocketHandle::new(SocketType::Raw(idle_raw)))
+            .await?;
+        let idle_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&idle_obj, idle_fd)?;
+        let idle_res =
+            poll_connect(thread, Parameters::new(vec![idle_obj, Value::Long(15)])).await?;
+        assert_eq!(idle_res, Some(Value::from(false)));
+
+        vm.socket_handles().remove(&client_fd).await;
+        vm.socket_handles().remove(&raw_fd).await;
+        vm.socket_handles().remove(&idle_fd).await;
+        Ok(())
+    }
 }

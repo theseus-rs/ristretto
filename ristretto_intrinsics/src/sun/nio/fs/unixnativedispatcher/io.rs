@@ -708,4 +708,169 @@ mod tests {
             "expected ParametersUnderflow, got {result:?}"
         );
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_fopen_getlinelen_rewind_openat_and_io_errors() -> Result<()> {
+        let (vm, thread) = crate::test::java11_thread().await?;
+        let temp = tempfile::NamedTempFile::new()?;
+        std::fs::write(temp.path(), b"line1\nline2\n")?;
+        let path_addr = write_cstring_to_native(&*vm, temp.path().to_str().expect("path"));
+        let mode_addr = write_cstring_to_native(&*vm, "r");
+        let missing_addr = write_cstring_to_native(&*vm, "/nonexistent_io_test_xyz");
+
+        // fopen_0 (ok + ENOENT), getlinelen (line1, line2, EOF -1, EBADF), rewind (ok + EBADF), fclose_1
+        assert!(
+            fopen_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(missing_addr), Value::Long(mode_addr)]),
+            )
+            .await
+            .is_err()
+        );
+        let fp = fopen_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(path_addr), Value::Long(mode_addr)]),
+        )
+        .await?
+        .expect("fp")
+        .as_i64()?;
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(fp)])).await?,
+            Some(Value::Int(6))
+        );
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(fp)])).await?,
+            Some(Value::Int(6))
+        );
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(fp)])).await?,
+            Some(Value::Int(-1))
+        );
+        rewind(thread.clone(), Parameters::new(vec![Value::Long(fp)])).await?;
+        assert_eq!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(fp)])).await?,
+            Some(Value::Int(6))
+        );
+        fclose_1(thread.clone(), Parameters::new(vec![Value::Long(fp)])).await?;
+        assert!(
+            getlinelen(thread.clone(), Parameters::new(vec![Value::Long(fp)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            rewind(thread.clone(), Parameters::new(vec![Value::Long(fp)]))
+                .await
+                .is_err()
+        );
+
+        // openat_0 (ok + ENOENT), read/write wrappers + negative/EFAULT/EBADF errors, close (Java 8)
+        assert!(
+            open_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(missing_addr),
+                    Value::Int(0),
+                    Value::Int(0)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            openat_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(libc::AT_FDCWD),
+                    Value::Long(missing_addr),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        let fd = openat_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(libc::AT_FDCWD),
+                Value::Long(path_addr),
+                Value::Int(libc::O_RDWR),
+                Value::Int(0),
+            ]),
+        )
+        .await?
+        .expect("fd")
+        .as_i32()?;
+
+        let buf = vm.native_memory().allocate(8).expect("buf");
+        vm.native_memory().write_bytes(buf, b"ABCD");
+        assert_eq!(
+            write(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        assert_eq!(
+            read(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(buf), Value::Int(4)]),
+            )
+            .await?,
+            Some(Value::Int(4))
+        );
+        // Invalid count / invalid native address / invalid fd
+        assert!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(buf), Value::Int(-1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(0), Value::Int(4)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            read_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(99999), Value::Long(buf), Value::Int(4)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(buf), Value::Int(-1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(0), Value::Int(4)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            write_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(99999), Value::Long(buf), Value::Int(4)]),
+            )
+            .await
+            .is_err()
+        );
+        close(thread, Parameters::new(vec![Value::Int(fd)])).await?;
+        Ok(())
+    }
 }

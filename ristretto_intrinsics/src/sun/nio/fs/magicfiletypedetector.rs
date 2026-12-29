@@ -146,4 +146,49 @@ mod tests {
             .expect("probe");
         assert_eq!(result, Some(Value::Object(None)));
     }
+
+    #[tokio::test]
+    async fn test_magic_probe_with_real_file() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let file_path = dir.path().join("sample.txt");
+        std::fs::write(&file_path, b"hello libmagic mime detection\n")?;
+
+        let mut path_bytes = file_path.to_string_lossy().as_bytes().to_vec();
+        path_bytes.push(0);
+        let path_addr = vm.native_memory().allocate(path_bytes.len()).expect("path");
+        vm.native_memory().write_bytes(path_addr, &path_bytes);
+
+        // Probe before init returns null
+        assert_eq!(
+            probe0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr)])
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+
+        let ok = initialize0(thread.clone(), Parameters::default())?
+            .expect("init")
+            .as_bool()?;
+        if ok {
+            let mime = probe0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr)]),
+            )
+            .await?
+            .expect("mime");
+            assert!(!mime.is_null());
+            let bytes: Vec<u8> = mime
+                .as_byte_vec_ref()?
+                .iter()
+                .map(|b| b.cast_unsigned())
+                .collect();
+            assert!(std::str::from_utf8(&bytes).unwrap_or("").contains("text/"));
+        }
+
+        vm.native_memory().free(path_addr);
+        Ok(())
+    }
 }

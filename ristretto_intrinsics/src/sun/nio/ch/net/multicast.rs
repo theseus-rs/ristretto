@@ -658,4 +658,227 @@ mod tests {
         let result = set_interface_6(thread, Parameters::default()).await;
         assert!(result.is_err());
     }
+
+    #[test]
+    fn test_multicast_status_and_unsupported_helpers() -> Result<()> {
+        assert_eq!(multicast_status(Ok(()), true)?, 0);
+        let unsup = std::io::Error::new(std::io::ErrorKind::Unsupported, "no");
+        assert!(multicast_unsupported(&unsup));
+        assert_eq!(multicast_status(Err(unsup), true)?, IOS_UNAVAILABLE);
+        let unsup2 = std::io::Error::new(std::io::ErrorKind::Unsupported, "no");
+        assert!(multicast_status(Err(unsup2), false).is_err());
+        #[cfg(unix)]
+        {
+            assert!(multicast_unsupported(&std::io::Error::from_raw_os_error(
+                libc::ENOPROTOOPT
+            )));
+            assert!(multicast_unsupported(&std::io::Error::from_raw_os_error(
+                libc::EOPNOTSUPP
+            )));
+            assert!(!multicast_unsupported(&std::io::Error::from_raw_os_error(
+                libc::EINVAL
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_multicast_ipv4_and_ipv6_operations() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // IPv4 UDP multicast lifecycle
+        let s4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        let fd4 = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(fd4, SocketHandle::new(SocketType::Raw(s4)))
+            .await?;
+        let fd4_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&fd4_obj, fd4)?;
+
+        let lo_int = i32::from_be_bytes([127, 0, 0, 1]);
+        set_interface_4(
+            thread.clone(),
+            Parameters::new(vec![fd4_obj.clone(), Value::Int(lo_int)]),
+        )
+        .await?;
+        let got_if4 = get_interface_4(thread.clone(), Parameters::new(vec![fd4_obj.clone()]))
+            .await?
+            .expect("if4")
+            .as_i32()?;
+        assert_eq!(got_if4, lo_int);
+
+        // Join/block/unblock/leave IPv4 group 224.0.0.251 on loopback
+        let group4 = i32::from_be_bytes([224, 0, 0, 251]);
+        let _ = join_or_drop_4(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(1),
+                fd4_obj.clone(),
+                Value::Int(group4),
+                Value::Int(lo_int),
+                Value::Int(0),
+            ]),
+        )
+        .await;
+        for block in [1, 0] {
+            let _ = block_or_unblock_4(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(block),
+                    fd4_obj.clone(),
+                    Value::Int(group4),
+                    Value::Int(lo_int),
+                    Value::Int(lo_int),
+                ]),
+            )
+            .await;
+        }
+        let _ = join_or_drop_4(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(0),
+                fd4_obj,
+                Value::Int(group4),
+                Value::Int(lo_int),
+                Value::Int(0),
+            ]),
+        )
+        .await;
+
+        // IPv6 UDP multicast lifecycle
+        if let Ok(s6) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+            let fd6 = vm.next_nio_fd();
+            let mut h6 = SocketHandle::new(SocketType::Raw(s6));
+            h6.is_ipv6 = true;
+            vm.socket_handles().insert(fd6, h6).await?;
+            let fd6_obj = thread
+                .object("java/io/FileDescriptor", "", &[] as &[Value])
+                .await?;
+            set_fd(&fd6_obj, fd6)?;
+
+            set_interface_6(
+                thread.clone(),
+                Parameters::new(vec![fd6_obj.clone(), Value::Int(1)]),
+            )
+            .await?;
+            let got_if6 = get_interface_6(thread.clone(), Parameters::new(vec![fd6_obj.clone()]))
+                .await?
+                .expect("if6")
+                .as_i32()?;
+            assert_eq!(got_if6, 1);
+
+            // Negative interface fails
+            assert!(
+                set_interface_6(
+                    thread.clone(),
+                    Parameters::new(vec![fd6_obj.clone(), Value::Int(-1)]),
+                )
+                .await
+                .is_err()
+            );
+
+            let group6_bytes: Box<[i8]> = [0xffu8, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                .map(u8::cast_signed)
+                .into();
+            let src6_bytes: Box<[i8]> = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                .map(u8::cast_signed)
+                .into();
+            let group6 = Value::try_new_object_async(
+                vm.garbage_collector(),
+                Reference::ByteArray(group6_bytes.into()),
+            )
+            .await?;
+            let src6 = Value::try_new_object_async(
+                vm.garbage_collector(),
+                Reference::ByteArray(src6_bytes.into()),
+            )
+            .await?;
+            let short_arr = Value::try_new_object_async(
+                vm.garbage_collector(),
+                Reference::ByteArray(vec![0i8; 4]),
+            )
+            .await?;
+
+            // Short group/source fails cleanly
+            assert!(
+                join_or_drop_6(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Int(1),
+                        fd6_obj.clone(),
+                        short_arr.clone(),
+                        Value::Int(1),
+                        Value::Object(None),
+                    ]),
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                block_or_unblock_6(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Int(1),
+                        fd6_obj.clone(),
+                        short_arr,
+                        Value::Int(1),
+                        src6.clone(),
+                    ]),
+                )
+                .await
+                .is_err()
+            );
+
+            // Join/leave without source, block/unblock with source, join/leave with source
+            for join in [1, 0] {
+                let _ = join_or_drop_6(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Int(join),
+                        fd6_obj.clone(),
+                        group6.clone(),
+                        Value::Int(1),
+                        Value::Object(None),
+                    ]),
+                )
+                .await;
+            }
+            for block in [1, 0] {
+                let _ = block_or_unblock_6(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Int(block),
+                        fd6_obj.clone(),
+                        group6.clone(),
+                        Value::Int(1),
+                        src6.clone(),
+                    ]),
+                )
+                .await;
+            }
+            for join in [1, 0] {
+                let _ = join_or_drop_6(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Int(join),
+                        fd6_obj.clone(),
+                        group6.clone(),
+                        Value::Int(1),
+                        src6.clone(),
+                    ]),
+                )
+                .await;
+            }
+            vm.socket_handles().remove(&fd6).await;
+        }
+
+        vm.socket_handles().remove(&fd4).await;
+        Ok(())
+    }
 }

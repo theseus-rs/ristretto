@@ -1192,4 +1192,301 @@ mod tests {
         end(thread, end_params)?;
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_inflater_bytes_bytes_dict_buffer_and_error_paths() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        assert!(checked_array_end(usize::MAX, 1, 10).is_err());
+        assert!(checked_array_end(5, 10, 10).is_err());
+
+        // Compress with dictionary for setDictionaryBuffer & Java 8 inflateBytes
+        let dict = b"inflater-dict-buf";
+        let payload = b"inflater-dict-buf and trailing payload";
+        let mut comp = Compress::new(Compression::default(), true);
+        comp.set_dictionary(dict).expect("dict");
+        let mut compressed = vec![0u8; 256];
+        assert!(matches!(
+            comp.compress(payload, &mut compressed, FlushCompress::Finish)
+                .expect("compress"),
+            Status::StreamEnd
+        ));
+        let clen = usize::try_from(comp.total_out())?;
+        let comp_i8: Vec<i8> = compressed
+            .get(..clen)
+            .expect("slice")
+            .iter()
+            .map(|b| b.cast_signed())
+            .collect();
+        let comp_arr = Value::new_object(gc, Reference::from(comp_i8));
+        let out_arr = Value::new_object(gc, Reference::from(vec![0i8; 128]));
+
+        // 1. inflateBytesBytes with dictionary via setDictionaryBuffer (wrong then right)
+        let h = init(thread.clone(), Parameters::new(vec![Value::Int(0)]))?
+            .expect("h")
+            .as_i64()?;
+        let packed = inflate_bytes_bytes(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(h),
+                comp_arr.clone(),
+                Value::Int(0),
+                Value::Int(i32::try_from(clen)?),
+                out_arr.clone(),
+                Value::Int(0),
+                Value::Int(128),
+            ]),
+        )?
+        .expect("packed")
+        .as_i64()?;
+        assert_ne!(packed & (1i64 << 63), 0);
+
+        let wrong_addr = vm.native_memory().allocate(4).expect("wrong");
+        vm.native_memory().write_bytes(wrong_addr, b"nope");
+        assert!(
+            set_dictionary_buffer(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(h), Value::Long(wrong_addr), Value::Int(4)]),
+            )
+            .is_err()
+        );
+        let dict_addr = vm.native_memory().allocate(dict.len()).expect("dict");
+        vm.native_memory().write_bytes(dict_addr, dict);
+        set_dictionary_buffer(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(h),
+                Value::Long(dict_addr),
+                Value::Int(i32::try_from(dict.len())?),
+            ]),
+        )?;
+        let read_so_far = i32::try_from(packed & 0x7fff_ffff)?;
+        let packed2 = inflate_bytes_bytes(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(h),
+                comp_arr.clone(),
+                Value::Int(read_so_far),
+                Value::Int(i32::try_from(clen)? - read_so_far),
+                out_arr.clone(),
+                Value::Int(0),
+                Value::Int(128),
+            ]),
+        )?
+        .expect("packed2")
+        .as_i64()?;
+        let written = usize::try_from((packed2 >> 31) & 0x7fff_ffff)?;
+        assert_eq!(written, payload.len());
+        assert_ne!(packed2 & (1i64 << 62), 0);
+
+        // Null output array when data is written -> NPE
+        let mut raw_comp = Compress::new(Compression::default(), false);
+        let mut raw_out = vec![0u8; 64];
+        let _ = raw_comp
+            .compress(b"abc", &mut raw_out, FlushCompress::Finish)
+            .expect("raw");
+        let rlen = usize::try_from(raw_comp.total_out())?;
+        let raw_i8: Vec<i8> = raw_out
+            .get(..rlen)
+            .expect("raw slice")
+            .iter()
+            .map(|b| b.cast_signed())
+            .collect();
+        let raw_arr = Value::new_object(gc, Reference::from(raw_i8));
+        let h_raw = init(thread.clone(), Parameters::new(vec![Value::Int(1)]))?
+            .expect("h_raw")
+            .as_i64()?;
+        assert!(
+            inflate_bytes_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(h_raw),
+                    raw_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(i32::try_from(rlen)?),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(16),
+                ]),
+            )
+            .is_err()
+        );
+        // Null input array -> NPE
+        assert!(
+            inflate_bytes_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(h_raw),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(4),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(16),
+                ]),
+            )
+            .is_err()
+        );
+        // inflate_buffer_bytes with null output -> NPE
+        let raw_addr = vm.native_memory().allocate(rlen).expect("raw_addr");
+        vm.native_memory()
+            .write_bytes(raw_addr, raw_out.get(..rlen).expect("raw"));
+        reset(thread.clone(), Parameters::new(vec![Value::Long(h_raw)]))?;
+        assert!(
+            inflate_buffer_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(h_raw),
+                    Value::Long(raw_addr),
+                    Value::Int(i32::try_from(rlen)?),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(16),
+                ]),
+            )
+            .is_err()
+        );
+
+        // Corrupt zlib stream -> InternalError("Decompression error")
+        reset(thread.clone(), Parameters::new(vec![Value::Long(h)]))?;
+        let bad_arr = Value::new_object(gc, Reference::from(vec![0x78i8, 0x00, 0x01, 0x02]));
+        assert!(
+            inflate_bytes_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(h),
+                    bad_arr,
+                    Value::Int(0),
+                    Value::Int(4),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(16),
+                ]),
+            )
+            .is_err()
+        );
+
+        // Closed handle errors across all ops
+        end(thread.clone(), Parameters::new(vec![Value::Long(h)]))?;
+        end(thread.clone(), Parameters::new(vec![Value::Long(h_raw)]))?;
+        assert!(get_adler(thread.clone(), Parameters::new(vec![Value::Long(h)])).is_err());
+        assert!(reset(thread.clone(), Parameters::new(vec![Value::Long(h)])).is_err());
+        assert!(
+            set_dictionary(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(h),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )
+            .is_err()
+        );
+        assert!(
+            set_dictionary_buffer(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(h), Value::Long(dict_addr), Value::Int(4)]),
+            )
+            .is_err()
+        );
+        assert!(
+            inflate_bytes_bytes(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(h),
+                    comp_arr,
+                    Value::Int(0),
+                    Value::Int(4),
+                    out_arr,
+                    Value::Int(0),
+                    Value::Int(16),
+                ]),
+            )
+            .is_err()
+        );
+
+        // Java 8 inflateBytes: null output, len <= 0, needDict, corrupt stream, closed handle
+        let (_vm8, thread8) = crate::test::java8_thread().await?;
+        let gc8 = thread8.vm()?.garbage_collector().clone();
+        let h8 = init(thread8.clone(), Parameters::new(vec![Value::Int(0)]))?
+            .expect("h8")
+            .as_i64()?;
+        let j8_input_bytes: Vec<i8> = compressed
+            .get(..clen)
+            .expect("slice")
+            .iter()
+            .map(|b| b.cast_signed())
+            .collect();
+        let j8_input_arr = Value::new_object(&gc8, Reference::from(j8_input_bytes));
+        let mut inf8_obj = Object::new(thread8.class("java/util/zip/Inflater").await?)?;
+        inf8_obj.set_value("buf", j8_input_arr)?;
+        inf8_obj.set_value("off", Value::Int(0))?;
+        inf8_obj.set_value("len", Value::Int(i32::try_from(clen)?))?;
+        let inf8 = Value::new_object(&gc8, Reference::Object(inf8_obj));
+        let out8 = Value::new_object(&gc8, Reference::from(vec![0i8; 64]));
+
+        assert!(
+            inflate_bytes(
+                thread8.clone(),
+                Parameters::new(vec![
+                    inf8.clone(),
+                    Value::Long(h8),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(16),
+                ]),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            inflate_bytes(
+                thread8.clone(),
+                Parameters::new(vec![
+                    inf8.clone(),
+                    Value::Long(h8),
+                    out8.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+        // Triggers needDict = true
+        assert_eq!(
+            inflate_bytes(
+                thread8.clone(),
+                Parameters::new(vec![
+                    inf8.clone(),
+                    Value::Long(h8),
+                    out8.clone(),
+                    Value::Int(0),
+                    Value::Int(64),
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(inf8.as_object_ref()?.value("needDict")?, Value::from(true));
+        end(thread8.clone(), Parameters::new(vec![Value::Long(h8)]))?;
+        assert!(
+            inflate_bytes(
+                thread8,
+                Parameters::new(vec![
+                    inf8,
+                    Value::Long(h8),
+                    out8,
+                    Value::Int(0),
+                    Value::Int(64),
+                ]),
+            )
+            .is_err()
+        );
+
+        for ptr in [wrong_addr, dict_addr, raw_addr] {
+            vm.native_memory().free(ptr);
+        }
+        Ok(())
+    }
 }

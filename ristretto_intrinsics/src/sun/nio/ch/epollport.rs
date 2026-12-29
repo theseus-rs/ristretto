@@ -118,4 +118,32 @@ mod tests {
         let result = socketpair(thread, Parameters::new(vec![Value::Object(None)]));
         assert!(result.is_err());
     }
+
+    #[tokio::test]
+    async fn test_epoll_port_socketpair_interrupt_drain_close() -> Result<()> {
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        let small =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0i32; 1]))
+                .await?;
+        assert!(socketpair(thread.clone(), Parameters::new(vec![small])).is_err());
+
+        let pair =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::IntArray(vec![0i32; 2]))
+                .await?;
+        socketpair(thread.clone(), Parameters::new(vec![pair.clone()]))?;
+        let (fd0, fd1) = {
+            let ints = pair.as_int_vec_ref()?;
+            (*ints.first().expect("fd0"), *ints.get(1).expect("fd1"))
+        };
+        assert!(fd0 >= 3 && fd1 >= 3);
+
+        interrupt(thread.clone(), Parameters::new(vec![Value::Int(fd1)])).await?;
+        drain1(thread.clone(), Parameters::new(vec![Value::Int(fd0)])).await?;
+        close0(thread.clone(), Parameters::new(vec![Value::Int(fd0)]))?;
+        close0(thread, Parameters::new(vec![Value::Int(fd1)]))?;
+        Ok(())
+    }
 }

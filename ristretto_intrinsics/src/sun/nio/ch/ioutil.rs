@@ -618,4 +618,131 @@ mod tests {
         assert_eq!(result, Some(Value::Long(expected)));
         Ok(())
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_ioutil_pipe_write_drain_configure_and_fd_val() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::handles::{SocketHandle, SocketType};
+        use socket2::{Domain, Protocol, Socket, Type};
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // Non-blocking pipe via make_pipe(0)
+        let Value::Long(packed) = make_pipe(thread.clone(), Parameters::new(vec![Value::Int(0)]))
+            .await?
+            .expect("pipe")
+        else {
+            panic!("expected long");
+        };
+        let read_fd = i32::try_from(packed >> 32)?;
+        let write_fd = i32::try_from(packed & 0xFFFF_FFFF)?;
+
+        // fdVal & setfdVal
+        let fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        setfd_val(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::Int(read_fd)]),
+        )?;
+        assert_eq!(
+            fd_val(thread.clone(), Parameters::new(vec![fd_obj.clone()]))?,
+            Some(Value::Int(read_fd))
+        );
+
+        // configureBlocking on raw unix pipe fd (false -> true -> false)
+        configure_blocking(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::from(true)]),
+        )
+        .await?;
+        configure_blocking(
+            thread.clone(),
+            Parameters::new(vec![fd_obj.clone(), Value::from(false)]),
+        )
+        .await?;
+
+        // configureBlocking on managed raw socket fd
+        let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        let sfd = vm.next_nio_fd();
+        vm.socket_handles()
+            .insert(sfd, SocketHandle::new(SocketType::Raw(sock)))
+            .await?;
+        let sfd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        setfd_val(
+            thread.clone(),
+            Parameters::new(vec![sfd_obj.clone(), Value::Int(sfd)]),
+        )?;
+        configure_blocking(
+            thread.clone(),
+            Parameters::new(vec![sfd_obj, Value::from(false)]),
+        )
+        .await?;
+
+        // Invalid fd fails configureBlocking
+        let bad_fd_obj = thread
+            .object("java/io/FileDescriptor", "", &[] as &[Value])
+            .await?;
+        setfd_val(
+            thread.clone(),
+            Parameters::new(vec![bad_fd_obj.clone(), Value::Int(-1)]),
+        )?;
+        assert!(
+            configure_blocking(
+                thread.clone(),
+                Parameters::new(vec![bad_fd_obj, Value::from(false)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // write1, drain1 (1 byte then empty -> 0), drain (multiple bytes -> true then empty -> false)
+        assert_eq!(
+            write_1(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(write_fd), Value::Int(0x55)]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            drain_1(thread.clone(), Parameters::new(vec![Value::Int(read_fd)])).await?,
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            drain_1(thread.clone(), Parameters::new(vec![Value::Int(read_fd)])).await?,
+            Some(Value::Int(0))
+        );
+
+        for b in [1, 2, 3] {
+            write_1(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(write_fd), Value::Int(b)]),
+            )
+            .await?;
+        }
+        assert_eq!(
+            drain(thread.clone(), Parameters::new(vec![Value::Int(read_fd)])).await?,
+            Some(Value::from(true))
+        );
+        assert_eq!(
+            drain(thread.clone(), Parameters::new(vec![Value::Int(read_fd)])).await?,
+            Some(Value::from(false))
+        );
+
+        // randomBytes throws UnsupportedOperationException on unix
+        let arr =
+            Value::try_new_object_async(vm.garbage_collector(), Reference::ByteArray(vec![0i8; 8]))
+                .await?;
+        assert!(random_bytes(thread, Parameters::new(vec![arr])).is_err());
+
+        vm.socket_handles().remove(&sfd).await;
+        vm.file_handles().remove(&i64::from(read_fd)).await;
+        vm.file_handles().remove(&i64::from(write_fd)).await;
+        Ok(())
+    }
 }

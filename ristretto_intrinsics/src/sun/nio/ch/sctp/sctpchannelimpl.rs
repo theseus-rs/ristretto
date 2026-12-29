@@ -726,4 +726,667 @@ mod tests {
         let (_vm, thread) = crate::test::thread().await.expect("thread");
         assert!(send0(thread, Parameters::default()).await.is_err());
     }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::indexing_slicing,
+        reason = "synthetic fixed-size SCTP notification byte layout tests"
+    )]
+    async fn test_handle_notifications_all_variants() -> Result<()> {
+        let (_vm, thread) = crate::test::thread().await?;
+        let container = thread
+            .object("sun.nio.ch.sctp.ResultContainer", "", &[] as &[Value])
+            .await?;
+
+        // 1. SCTP_ASSOC_CHANGE (20 bytes)
+        let mut assoc_buf = vec![0u8; 20];
+        assoc_buf[0..2].copy_from_slice(&SCTP_ASSOC_CHANGE.to_ne_bytes());
+        assoc_buf[4..8].copy_from_slice(&20u32.to_ne_bytes());
+        assoc_buf[8..10].copy_from_slice(&0u16.to_ne_bytes()); // COMM_UP -> +1
+        assoc_buf[12..14].copy_from_slice(&4u16.to_ne_bytes()); // outbound
+        assoc_buf[14..16].copy_from_slice(&8u16.to_ne_bytes()); // inbound
+        assoc_buf[16..20].copy_from_slice(&7i32.to_ne_bytes()); // assoc_id
+        let pkt = ReceivedPacket {
+            data: assoc_buf,
+            source: Vec::new(),
+            info: None,
+            flags: libc::MSG_NOTIFICATION,
+        };
+        assert!(handle_notification(&thread, &container, &pkt).await?);
+        assert_eq!(
+            container.as_object_ref()?.value("type")?.as_i32()?,
+            RESULT_ASSOCIATION_CHANGED
+        );
+
+        // 2. SCTP_PEER_ADDR_CHANGE (148 bytes with sockaddr_in at offset 8)
+        let mut peer_buf = vec![0u8; 148];
+        peer_buf[0..2].copy_from_slice(&SCTP_PEER_ADDR_CHANGE.to_ne_bytes());
+        peer_buf[4..8].copy_from_slice(&148u32.to_ne_bytes());
+        let fam = u16::try_from(libc::AF_INET).unwrap_or(2);
+        peer_buf[8..10].copy_from_slice(&fam.to_ne_bytes());
+        peer_buf[10..12].copy_from_slice(&5000u16.to_be_bytes());
+        peer_buf[12..16].copy_from_slice(&[127, 0, 0, 1]);
+        peer_buf[136..140].copy_from_slice(&0i32.to_ne_bytes()); // state
+        peer_buf[144..148].copy_from_slice(&9i32.to_ne_bytes()); // assoc_id
+        let peer_pkt = ReceivedPacket {
+            data: peer_buf,
+            source: Vec::new(),
+            info: None,
+            flags: libc::MSG_NOTIFICATION,
+        };
+        assert!(handle_notification(&thread, &container, &peer_pkt).await?);
+        assert_eq!(
+            container.as_object_ref()?.value("type")?.as_i32()?,
+            RESULT_PEER_ADDRESS_CHANGED
+        );
+
+        // 3. SCTP_SEND_FAILED (48 header + 4 payload bytes, IPv4 source)
+        let mut sf_buf = vec![0u8; 52];
+        sf_buf[0..2].copy_from_slice(&SCTP_SEND_FAILED.to_ne_bytes());
+        sf_buf[4..8].copy_from_slice(&52u32.to_ne_bytes());
+        sf_buf[8..12].copy_from_slice(&42u32.to_ne_bytes()); // error
+        sf_buf[12..14].copy_from_slice(&2u16.to_ne_bytes()); // stream
+        sf_buf[44..48].copy_from_slice(&11i32.to_ne_bytes()); // assoc_id
+        sf_buf[48..52].copy_from_slice(b"fail");
+        let mut src = vec![0u8; size_of::<libc::sockaddr_in>()];
+        src[0..2].copy_from_slice(&fam.to_ne_bytes());
+        src[2..4].copy_from_slice(&6000u16.to_be_bytes());
+        src[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let sf_pkt = ReceivedPacket {
+            data: sf_buf,
+            source: src,
+            info: None,
+            flags: libc::MSG_NOTIFICATION,
+        };
+        assert!(handle_notification(&thread, &container, &sf_pkt).await?);
+        assert_eq!(
+            container.as_object_ref()?.value("type")?.as_i32()?,
+            RESULT_SEND_FAILED
+        );
+
+        // 4. SCTP_SHUTDOWN_EVENT (12 bytes)
+        let mut shutdown_buf = vec![0u8; 12];
+        shutdown_buf[0..2].copy_from_slice(&SCTP_SHUTDOWN_EVENT.to_ne_bytes());
+        shutdown_buf[4..8].copy_from_slice(&12u32.to_ne_bytes());
+        shutdown_buf[8..12].copy_from_slice(&13i32.to_ne_bytes());
+        let shutdown_pkt = ReceivedPacket {
+            data: shutdown_buf,
+            source: Vec::new(),
+            info: None,
+            flags: libc::MSG_NOTIFICATION,
+        };
+        assert!(handle_notification(&thread, &container, &shutdown_pkt).await?);
+        assert_eq!(
+            container.as_object_ref()?.value("type")?.as_i32()?,
+            RESULT_SHUTDOWN
+        );
+
+        // 5. Unknown notification type -> Ok(false)
+        let mut unk_buf = vec![0u8; 8];
+        unk_buf[0..2].copy_from_slice(&0x8099u16.to_ne_bytes());
+        unk_buf[4..8].copy_from_slice(&8u32.to_ne_bytes());
+        let unk_pkt = ReceivedPacket {
+            data: unk_buf,
+            source: Vec::new(),
+            info: None,
+            flags: libc::MSG_NOTIFICATION,
+        };
+        assert!(!handle_notification(&thread, &container, &unk_pkt).await?);
+
+        // 6. Truncated notification errors
+        let empty_pkt = ReceivedPacket {
+            data: Vec::new(),
+            source: Vec::new(),
+            info: None,
+            flags: libc::MSG_NOTIFICATION,
+        };
+        assert!(
+            handle_notification(&thread, &container, &empty_pkt)
+                .await
+                .is_err()
+        );
+
+        let mut short_decl = vec![0u8; 8];
+        short_decl[0..2].copy_from_slice(&SCTP_ASSOC_CHANGE.to_ne_bytes());
+        short_decl[4..8].copy_from_slice(&64u32.to_ne_bytes());
+        let short_pkt = ReceivedPacket {
+            data: short_decl,
+            source: Vec::new(),
+            info: None,
+            flags: libc::MSG_NOTIFICATION,
+        };
+        assert!(
+            handle_notification(&thread, &container, &short_pkt)
+                .await
+                .is_err()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_sctp_send_receive_and_check_connect_loopback() -> Result<()> {
+        use super::super::sctpnet::{
+            bindx, close_0, connect_0, get_local_addresses_0, init, listen_0, shutdown_0, socket_0,
+        };
+        use super::super::sctpserverchannelimpl::accept0;
+        use crate::java::io::socketfiledescriptor::set_fd;
+        use ristretto_classloader::Reference;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let _ = init(thread.clone(), Parameters::default())?;
+
+        let server_fd = match socket_0(thread.clone(), Parameters::new(vec![Value::from(true)]))
+            .await
+        {
+            Ok(Some(Value::Int(fd))) => fd,
+            Err(ristretto_types::Error::JavaError(JavaError::UnsupportedOperationException(_))) => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+            Ok(other) => return Err(InternalError(format!("unexpected socket_0: {other:?}"))),
+        };
+        let client_fd = socket_0(thread.clone(), Parameters::new(vec![Value::from(true)]))
+            .await?
+            .expect("client fd")
+            .as_i32()?;
+
+        // Bind & listen on 127.0.0.1:0
+        let lo_bytes: Box<[i8]> = [127i8, 0, 0, 1].into();
+        let lo_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::ByteArray(lo_bytes.into()),
+        )
+        .await?;
+        let loopback = thread
+            .try_invoke(
+                "java.net.InetAddress",
+                "getByAddress([B)Ljava/net/InetAddress;",
+                &[lo_arr],
+            )
+            .await?;
+        let inet_arr_cls = thread.class("[Ljava/net/InetAddress;").await?;
+        let inet_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((inet_arr_cls, vec![loopback.clone()]))?,
+        )
+        .await?;
+        bindx(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(server_fd),
+                inet_arr,
+                Value::Int(0),
+                Value::Int(1),
+                Value::from(true),
+                Value::from(true),
+            ]),
+        )
+        .await?;
+        let local_addrs =
+            get_local_addresses_0(thread.clone(), Parameters::new(vec![Value::Int(server_fd)]))
+                .await?
+                .expect("local addrs");
+        let first_addr = {
+            let guard = local_addrs.as_reference()?;
+            let ristretto_classloader::FlatReference::Array(arr) = &*guard else {
+                return Err(InternalError("expected SocketAddress[]".to_string()));
+            };
+            arr.get(0).expect("first addr")
+        };
+        let port = thread
+            .try_invoke("java.net.InetSocketAddress", "getPort()I", &[first_addr])
+            .await?
+            .as_i32()?;
+        listen_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(server_fd), Value::Int(8)]),
+        )
+        .await?;
+
+        // Connect client -> server and accept
+        let conn = connect_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(client_fd),
+                loopback.clone(),
+                Value::Int(port),
+            ]),
+        )
+        .await?
+        .expect("connect")
+        .as_i32()?;
+        assert_eq!(conn, 1);
+
+        let server_fd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&server_fd_obj, server_fd)?;
+        let accepted_fd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        let isa_cls = thread.class("[Ljava/net/InetSocketAddress;").await?;
+        let isa_arr = Value::try_new_object_async(
+            vm.garbage_collector(),
+            Reference::try_from((isa_cls, vec![Value::Object(None)]))?,
+        )
+        .await?;
+        let accepted_res = accept0(
+            thread.clone(),
+            Parameters::new(vec![server_fd_obj, accepted_fd_obj.clone(), isa_arr]),
+        )
+        .await?
+        .expect("accept0")
+        .as_i32()?;
+        assert_eq!(accepted_res, 1);
+        let accepted_fd = get_fd(&accepted_fd_obj)?;
+
+        // check_connect on connected client (ready=true, ready=false block=false, ready=false block=true)
+        let client_fd_obj = thread
+            .object("java.io.FileDescriptor", "", &[] as &[Value])
+            .await?;
+        set_fd(&client_fd_obj, client_fd)?;
+        assert_eq!(
+            check_connect(
+                thread.clone(),
+                Parameters::new(vec![
+                    client_fd_obj.clone(),
+                    Value::from(false),
+                    Value::from(true)
+                ]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            check_connect(
+                thread.clone(),
+                Parameters::new(vec![
+                    client_fd_obj.clone(),
+                    Value::from(false),
+                    Value::from(false)
+                ]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            check_connect(
+                thread.clone(),
+                Parameters::new(vec![client_fd_obj, Value::from(true), Value::from(false)]),
+            )
+            .await?,
+            Some(Value::Int(1))
+        );
+
+        // Allocate native memory for send & receive
+        let send_addr = vm.native_memory().allocate(64).expect("alloc send");
+        let recv_addr = vm.native_memory().allocate(64).expect("alloc recv");
+        let payload = b"hello-sctp-loopback";
+        vm.native_memory().write_bytes(send_addr, payload);
+
+        // Invalid native memory ranges return error
+        assert!(
+            send0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(client_fd),
+                    Value::Long(0),
+                    Value::Int(8),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::from(false),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        let container = thread
+            .object("sun.nio.ch.sctp.ResultContainer", "", &[] as &[Value])
+            .await?;
+        assert!(
+            receive0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(accepted_fd),
+                    container.clone(),
+                    Value::Long(0),
+                    Value::Int(8),
+                    Value::from(false),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Send unordered message with ppid and stream 1
+        let sent = send0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(client_fd),
+                Value::Long(send_addr),
+                Value::Int(i32::try_from(payload.len())?),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(1),
+                Value::from(true),
+                Value::Int(0x1234),
+            ]),
+        )
+        .await?
+        .expect("sent")
+        .as_i32()?;
+        assert_eq!(sent, i32::try_from(payload.len())?);
+
+        // Receive notifications until we get the data message (also exercise peek=true first!)
+        let mut got_message = false;
+        for _ in 0..8 {
+            let n = receive0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(accepted_fd),
+                    container.clone(),
+                    Value::Long(recv_addr),
+                    Value::Int(64),
+                    Value::from(false),
+                ]),
+            )
+            .await?
+            .expect("recv")
+            .as_i32()?;
+            let res_type = container.as_object_ref()?.value("type")?.as_i32()?;
+            if res_type == RESULT_MESSAGE && n > 0 {
+                let got = vm
+                    .native_memory()
+                    .try_read_bytes(recv_addr, usize::try_from(n)?)
+                    .expect("read recv");
+                assert_eq!(got, payload);
+                got_message = true;
+                break;
+            }
+        }
+        assert!(got_message);
+
+        // Send another message with target address specified and peek before consuming
+        let sent2 = send0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(client_fd),
+                Value::Long(send_addr),
+                Value::Int(5),
+                loopback,
+                Value::Int(port),
+                Value::Int(0),
+                Value::Int(0),
+                Value::from(false),
+                Value::Int(0),
+            ]),
+        )
+        .await?
+        .expect("sent2")
+        .as_i32()?;
+        assert_eq!(sent2, 5);
+
+        let peeked = receive0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(accepted_fd),
+                container.clone(),
+                Value::Long(recv_addr),
+                Value::Int(64),
+                Value::from(true),
+            ]),
+        )
+        .await?
+        .expect("peek")
+        .as_i32()?;
+        assert_eq!(peeked, 5);
+        let consumed = receive0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(accepted_fd),
+                container.clone(),
+                Value::Long(recv_addr),
+                Value::Int(64),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("consume")
+        .as_i32()?;
+        assert_eq!(consumed, 5);
+
+        // Non-blocking receive0 returns -2 (EAGAIN) when no data pending
+        {
+            let mut guard = vm
+                .socket_handles()
+                .get_mut(&accepted_fd)
+                .await
+                .expect("handle");
+            guard.non_blocking = true;
+            #[expect(unsafe_code)]
+            // SAFETY: `raw` is a valid open socket fd owned by `guard`.
+            unsafe {
+                let raw = guard.socket_type.raw_fd();
+                let flags = libc::fcntl(raw, libc::F_GETFL);
+                libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+        let nb = receive0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(accepted_fd),
+                container.clone(),
+                Value::Long(recv_addr),
+                Value::Int(64),
+                Value::from(false),
+            ]),
+        )
+        .await?
+        .expect("nonblocking recv")
+        .as_i32()?;
+        assert_eq!(nb, -2);
+
+        // Shutdown client and close to deliver shutdown/EOF to accepted_fd
+        shutdown_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(client_fd), Value::Int(-1)]),
+        )
+        .await?;
+        close_0(thread.clone(), Parameters::new(vec![Value::Int(client_fd)])).await?;
+
+        // Drain shutdown notification / EOF with blocking mode restored
+        {
+            let mut guard = vm
+                .socket_handles()
+                .get_mut(&accepted_fd)
+                .await
+                .expect("handle");
+            guard.non_blocking = false;
+            #[expect(unsafe_code)]
+            // SAFETY: `raw` is a valid open socket fd owned by `guard`.
+            unsafe {
+                let raw = guard.socket_type.raw_fd();
+                let flags = libc::fcntl(raw, libc::F_GETFL);
+                libc::fcntl(raw, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+        for _ in 0..4 {
+            let n = receive0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(accepted_fd),
+                    container.clone(),
+                    Value::Long(recv_addr),
+                    Value::Int(64),
+                    Value::from(false),
+                ]),
+            )
+            .await?
+            .expect("drain")
+            .as_i32()?;
+            let res_type = container.as_object_ref()?.value("type")?.as_i32()?;
+            if res_type == RESULT_MESSAGE && n == 0 {
+                break;
+            }
+        }
+
+        vm.native_memory().free(send_addr);
+        vm.native_memory().free(recv_addr);
+        close_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(accepted_fd)]),
+        )
+        .await?;
+        close_0(thread.clone(), Parameters::new(vec![Value::Int(server_fd)])).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_sctp_channel_notifications_poll_and_error_paths() -> Result<()> {
+        use super::super::sctpnet::{close_0, socket_0};
+        use std::os::fd::AsRawFd;
+
+        let write_bytes = |dst: &mut [u8], offset: usize, src: &[u8]| {
+            if let Some(slot) = dst.get_mut(offset..offset + src.len()) {
+                slot.copy_from_slice(src);
+            }
+        };
+
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let container = thread
+            .object("sun.nio.ch.sctp.ResultContainer", "", &[] as &[Value])
+            .await?;
+
+        // Truncated notification error branches in handle_notification (lines 265-360)
+        let make_pkt = |data: Vec<u8>, source: Vec<u8>| ReceivedPacket {
+            data,
+            source,
+            info: None,
+            flags: 0,
+        };
+        // Truncated header (only 4 bytes -> missing declared_length)
+        assert!(
+            handle_notification(&thread, &container, &make_pkt(vec![0, 0, 0, 0], vec![]))
+                .await
+                .is_err()
+        );
+        // Truncated SCTP_ASSOC_CHANGE at various offsets (8, 12, 14, 16)
+        for len in [8usize, 10, 14, 16] {
+            let mut d = vec![0u8; len];
+            write_bytes(&mut d, 0, &SCTP_ASSOC_CHANGE.to_ne_bytes());
+            write_bytes(&mut d, 4, &u32::try_from(len).unwrap_or(0).to_ne_bytes());
+            assert!(
+                handle_notification(&thread, &container, &make_pkt(d, vec![]))
+                    .await
+                    .is_err()
+            );
+        }
+        // Truncated / invalid SCTP_PEER_ADDR_CHANGE
+        for len in [8usize, 20, 140, 144] {
+            let mut d = vec![0u8; len];
+            write_bytes(&mut d, 0, &SCTP_PEER_ADDR_CHANGE.to_ne_bytes());
+            write_bytes(&mut d, 4, &u32::try_from(len).unwrap_or(0).to_ne_bytes());
+            if len >= 20 {
+                // Valid IPv4 sockaddr at offset 8..24
+                let mut sa_bytes = [0u8; 16];
+                write_bytes(
+                    &mut sa_bytes,
+                    0,
+                    &u16::try_from(libc::AF_INET).unwrap_or(2).to_ne_bytes(),
+                );
+                write_bytes(&mut sa_bytes, 2, &80u16.to_be_bytes());
+                write_bytes(&mut sa_bytes, 4, &[127, 0, 0, 1]);
+                write_bytes(&mut d, 8, &sa_bytes);
+            }
+            if len == 140 {
+                write_bytes(&mut d, 136, &i32::MAX.to_ne_bytes());
+            }
+            assert!(
+                handle_notification(&thread, &container, &make_pkt(d, vec![]))
+                    .await
+                    .is_err()
+            );
+        }
+        // Truncated / invalid SCTP_SEND_FAILED
+        for len in [8usize, 12, 48] {
+            let mut d = vec![0u8; len];
+            write_bytes(&mut d, 0, &SCTP_SEND_FAILED.to_ne_bytes());
+            write_bytes(&mut d, 4, &u32::try_from(len).unwrap_or(0).to_ne_bytes());
+            assert!(
+                handle_notification(&thread, &container, &make_pkt(d, vec![]))
+                    .await
+                    .is_err()
+            );
+        }
+        // Truncated SCTP_SHUTDOWN_EVENT (len = 8)
+        let mut sd = vec![0u8; 8];
+        write_bytes(&mut sd, 0, &SCTP_SHUTDOWN_EVENT.to_ne_bytes());
+        write_bytes(&mut sd, 4, &8u32.to_ne_bytes());
+        assert!(
+            handle_notification(&thread, &container, &make_pkt(sd, vec![]))
+                .await
+                .is_err()
+        );
+        // Unknown notification type -> Ok(false)
+        let mut unk = vec![0u8; 8];
+        write_bytes(&mut unk, 0, &0xFFFFu16.to_ne_bytes());
+        write_bytes(&mut unk, 4, &8u32.to_ne_bytes());
+        assert!(!handle_notification(&thread, &container, &make_pkt(unk, vec![])).await?);
+
+        // poll_descriptor on a live socketpair (ready)
+        let (sa, _sb) = Socket::pair(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        poll_descriptor(sa.as_raw_fd(), libc::POLLOUT)?;
+
+        // check_connect nonblocking & send0 / receive0 error branches on unconnected SCTP socket
+        if let Ok(Some(Value::Int(fd))) =
+            socket_0(thread.clone(), Parameters::new(vec![Value::from(true)])).await
+        {
+            // Non-blocking check_connect on unconnected socket (may return -2 or Err)
+            let _ = check_connect(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::from(false), Value::from(false)]),
+            )
+            .await;
+            // send0 with length == 0 and assoc_id == 1 on unconnected socket -> hits lines 618, 647, 573-594, 664
+            let _ = send0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(0),
+                    Value::Int(0),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(1),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::from(false),
+                ]),
+            )
+            .await;
+            // receive0 on unconnected one-to-one socket -> ENOTCONN -> returns 0 (lines 182-187)
+            let _ = receive0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    container,
+                    Value::Long(0),
+                    Value::Int(0),
+                    Value::from(false),
+                ]),
+            )
+            .await;
+            close_0(thread, Parameters::new(vec![Value::Int(fd)])).await?;
+        }
+        let _ = vm;
+        Ok(())
+    }
 }

@@ -376,4 +376,212 @@ mod tests {
             "expected ParametersUnderflow, got {result:?}"
         );
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_xattr_roundtrip_and_validation_errors() -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let file =
+            tempfile::NamedTempFile::new_in(".").or_else(|_| tempfile::NamedTempFile::new())?;
+        let fd = file.as_file().as_raw_fd();
+
+        let attr_name = b"user.ristretto_xattr_test\0";
+        let name_addr = vm.native_memory().allocate(attr_name.len()).expect("name");
+        vm.native_memory().write_bytes(name_addr, attr_name);
+        let val_addr = vm.native_memory().allocate(32).expect("val");
+        vm.native_memory().write_bytes(val_addr, b"hello");
+        let list_addr = vm.native_memory().allocate(256).expect("list");
+
+        // Validation errors: negative lengths and invalid native addresses
+        assert!(
+            fsetxattr_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(name_addr),
+                    Value::Long(val_addr),
+                    Value::Int(-1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fsetxattr_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(name_addr),
+                    Value::Long(0),
+                    Value::Int(4),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fgetxattr_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(name_addr),
+                    Value::Long(val_addr),
+                    Value::Int(-1),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fgetxattr_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(name_addr),
+                    Value::Long(0),
+                    Value::Int(4),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            flistxattr(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(list_addr), Value::Int(-1)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            flistxattr(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(0), Value::Int(16)]),
+            )
+            .await
+            .is_err()
+        );
+
+        // Full set -> query size -> get -> list size -> list -> empty set -> remove -> remove missing
+        if fsetxattr_0(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Int(fd),
+                Value::Long(name_addr),
+                Value::Long(val_addr),
+                Value::Int(5),
+            ]),
+        )
+        .await
+        .is_ok()
+        {
+            let size = fgetxattr_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(name_addr),
+                    Value::Long(0),
+                    Value::Int(0),
+                ]),
+            )
+            .await?;
+            assert_eq!(size, Some(Value::Int(5)));
+
+            let read_buf = vm.native_memory().allocate(16).expect("read_buf");
+            let read_len = fgetxattr_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(name_addr),
+                    Value::Long(read_buf),
+                    Value::Int(16),
+                ]),
+            )
+            .await?;
+            assert_eq!(read_len, Some(Value::Int(5)));
+            assert_eq!(
+                vm.native_memory().try_read_bytes(read_buf, 5),
+                Some(b"hello".to_vec())
+            );
+            vm.native_memory().free(read_buf);
+
+            let list_sz = flistxattr(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(0), Value::Int(0)]),
+            )
+            .await?
+            .expect("list_sz")
+            .as_i32()?;
+            assert!(list_sz >= 0);
+            let list_got = flistxattr(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(list_addr),
+                    Value::Int(256),
+                ]),
+            )
+            .await?
+            .expect("list_got")
+            .as_i32()?;
+            assert!(list_got >= 0);
+
+            // Set zero-length value
+            fsetxattr_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Int(fd),
+                    Value::Long(name_addr),
+                    Value::Long(0),
+                    Value::Int(0),
+                ]),
+            )
+            .await?;
+
+            // Remove then removing again fails with ENODATA
+            fremovexattr_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(fd), Value::Long(name_addr)]),
+            )
+            .await?;
+            assert!(
+                fremovexattr_0(
+                    thread.clone(),
+                    Parameters::new(vec![Value::Int(fd), Value::Long(name_addr)]),
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        // Bad fd error path for flistxattr and fgetxattr_0
+        assert!(
+            flistxattr(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(-1), Value::Long(0), Value::Int(0)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            fgetxattr_0(
+                thread,
+                Parameters::new(vec![
+                    Value::Int(-1),
+                    Value::Long(name_addr),
+                    Value::Long(0),
+                    Value::Int(0),
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        for ptr in [name_addr, val_addr, list_addr] {
+            vm.native_memory().free(ptr);
+        }
+        Ok(())
+    }
 }

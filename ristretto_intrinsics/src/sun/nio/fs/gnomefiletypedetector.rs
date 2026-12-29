@@ -275,4 +275,65 @@ mod tests {
             .expect("probe");
         assert_eq!(result, Some(Value::Object(None)));
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_gio_and_gnome_vfs_probe_with_real_file() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let dir = tempfile::tempdir_in(crate::properties::host_temp_dir())?;
+        let file_path = dir.path().join("sample.txt");
+        std::fs::write(&file_path, b"hello gio mime detection\n")?;
+
+        let mut path_bytes = file_path.to_string_lossy().as_bytes().to_vec();
+        path_bytes.push(0);
+        let path_addr = vm.native_memory().allocate(path_bytes.len()).expect("path");
+        vm.native_memory().write_bytes(path_addr, &path_bytes);
+
+        // Probe before init returns null
+        assert_eq!(
+            probe_using_gio(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr)])
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+        assert_eq!(
+            probe_using_gnome_vfs(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr)])
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+
+        let gio_ok = initialize_gio(thread.clone(), Parameters::default())?
+            .expect("gio")
+            .as_bool()?;
+        if gio_ok {
+            let mime = probe_using_gio(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(path_addr)]),
+            )
+            .await?
+            .expect("mime");
+            assert!(!mime.is_null());
+            let missing = b"/nonexistent_ristretto_gio_file.xyz\0";
+            let miss_addr = vm.native_memory().allocate(missing.len()).expect("miss");
+            vm.native_memory().write_bytes(miss_addr, missing);
+            let _ = probe_using_gio(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(miss_addr)]),
+            )
+            .await?;
+            vm.native_memory().free(miss_addr);
+        }
+
+        let _ = initialize_gnome_vfs(thread.clone(), Parameters::default())?;
+        let _ =
+            probe_using_gnome_vfs(thread, Parameters::new(vec![Value::Long(path_addr)])).await?;
+
+        vm.native_memory().free(path_addr);
+        Ok(())
+    }
 }

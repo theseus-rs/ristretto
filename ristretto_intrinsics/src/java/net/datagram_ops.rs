@@ -803,4 +803,79 @@ mod tests {
         }
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_datagram_ops_cancel_interfaces_and_bounds() -> Result<()> {
+        let (vm, thread) = crate::test::java17_thread().await?;
+        let loopback = InetAddressValue::V4(Ipv4Addr::LOCALHOST);
+
+        // create() helper + cancel receive_packet & peek_address via close
+        let rx_fd = create(vm.as_ref()).await?;
+        let _ = bind(vm.as_ref(), rx_fd, loopback, 0).await?;
+        let target = byte_array(vm.as_ref(), &[0; 8]);
+        let pkt = thread
+            .object(
+                "java.net.DatagramPacket",
+                "[BII",
+                &[target.clone(), Value::Int(0), Value::Int(8)],
+            )
+            .await?;
+
+        // Timeout on receive_packet
+        assert!(
+            receive_packet(&thread, rx_fd, &pkt, Some(5), false)
+                .await
+                .is_err()
+        );
+
+        // Cancel receive_packet via close
+        let vm_bg = vm.clone();
+        let closer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            socket_ops::close(vm_bg.as_ref(), rx_fd).await;
+        });
+        assert!(
+            receive_packet(&thread, rx_fd, &pkt, None, false)
+                .await
+                .is_err()
+        );
+        let _ = closer.await;
+
+        // Cancel peek_address via close
+        let rx2 = socket_ops::create(vm.as_ref(), false, false).await?;
+        let _ = bind(vm.as_ref(), rx2, loopback, 0).await?;
+        let peek_target =
+            java_inet_address(&thread, InetAddressValue::V4(Ipv4Addr::UNSPECIFIED), None).await?;
+        let vm_bg2 = vm.clone();
+        let closer2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            socket_ops::close(vm_bg2.as_ref(), rx2).await;
+        });
+        assert!(
+            peek_address(vm.as_ref(), rx2, &peek_target, None)
+                .await
+                .is_err()
+        );
+        let _ = closer2.await;
+
+        // Real NetworkInterface helpers + IPv6 multicast join/leave
+        let all_ifaces = crate::java::net::networkinterface::get_all(
+            thread.clone(),
+            ristretto_types::Parameters::default(),
+        )
+        .await?
+        .expect("ifaces");
+        let (_, iface_vals) = all_ifaces.as_class_vec_ref()?;
+        if let Some(first_iface) = iface_vals.first() {
+            let _ = interface_index(first_iface)?;
+            let _ = interface_v4(first_iface)?;
+        }
+        if let Ok(v6_fd) = socket_ops::create(vm.as_ref(), false, true).await {
+            let v6_group = InetAddressValue::V6("ff02::1".parse().expect("v6"), 0);
+            let _ = multicast(vm.as_ref(), v6_fd, v6_group, &Value::Object(None), true).await;
+            let _ = multicast(vm.as_ref(), v6_fd, v6_group, &Value::Object(None), false).await;
+            socket_ops::close(vm.as_ref(), v6_fd).await;
+        }
+        Ok(())
+    }
 }

@@ -908,4 +908,97 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_ipv6_dont_fragment_and_error_paths() -> Result<()> {
+        const UDP6_FD: i32 = 45;
+        const UDP4_FD: i32 = 46;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // IPv6 IP_DONTFRAGMENT round-trip (covers is_ipv6 == true in get & set).
+        if let Ok(sock6) = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+            register_socket(vm.as_ref(), UDP6_FD, sock6).await?;
+            assert_eq!(
+                set_ip_dont_fragment_0(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Int(UDP6_FD),
+                        Value::from(true),
+                        Value::from(true),
+                    ]),
+                )
+                .await?,
+                None
+            );
+            assert_eq!(
+                get_ip_dont_fragment_0(
+                    thread.clone(),
+                    Parameters::new(vec![Value::Int(UDP6_FD), Value::from(true)]),
+                )
+                .await?,
+                Some(Value::from(true))
+            );
+        }
+
+        // TCP option on UDP socket triggers ENOPROTOOPT -> UnsupportedOperationException.
+        let udp4 = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        register_socket(vm.as_ref(), UDP4_FD, udp4).await?;
+        let get_err = get_quick_ack_0(thread.clone(), Parameters::new(vec![Value::Int(UDP4_FD)]))
+            .await
+            .expect_err("TCP_QUICKACK on UDP must fail");
+        assert!(matches!(
+            get_err,
+            Error::JavaError(
+                JavaError::UnsupportedOperationException(_) | JavaError::SocketException(_)
+            )
+        ));
+        let set_err = set_quick_ack_0(
+            thread.clone(),
+            Parameters::new(vec![Value::Int(UDP4_FD), Value::from(true)]),
+        )
+        .await
+        .expect_err("set TCP_QUICKACK on UDP must fail");
+        assert!(matches!(
+            set_err,
+            Error::JavaError(
+                JavaError::UnsupportedOperationException(_) | JavaError::SocketException(_)
+            )
+        ));
+
+        // Bad fd in set_int_socket_option and get_peer_credentials.
+        assert!(matches!(
+            set_quick_ack_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Int(i32::MAX), Value::from(true)]),
+            )
+            .await,
+            Err(Error::JavaError(JavaError::SocketException(_)))
+        ));
+        assert!(matches!(
+            get_so_peer_cred_0(thread.clone(), Parameters::new(vec![Value::Int(i32::MAX)])).await,
+            Err(Error::JavaError(JavaError::SocketException(_)))
+        ));
+
+        // SO_PEERCRED on an unconnected UDP socket returns uid == u32::MAX -> EINVAL or fails.
+        assert!(
+            get_so_peer_cred_0(thread, Parameters::new(vec![Value::Int(UDP4_FD)]))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_socket_option_helpers() {
+        assert!(matches!(
+            socket_option_error("test", &io::Error::from_raw_os_error(libc::ENOPROTOOPT)),
+            Error::JavaError(JavaError::UnsupportedOperationException(_))
+        ));
+        assert!(!socket_option_supported(libc::IPPROTO_TCP, 99_999));
+        assert!(get_raw_int_socket_option(-1, libc::SOL_SOCKET, libc::SO_REUSEADDR).is_err());
+        assert!(set_raw_int_socket_option(-1, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1).is_err());
+    }
 }

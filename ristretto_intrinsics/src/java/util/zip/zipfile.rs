@@ -1834,4 +1834,285 @@ mod tests {
         close(thread, parameters)?;
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_zipfile_entry_bytes_messages_comments_and_error_paths() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let gc = vm.garbage_collector();
+        let (_temp, path) = create_test_zip();
+
+        // Empty path & invalid zip file errors
+        let empty_str = create_string_ref(&thread, "").await?;
+        let mut p = Parameters::default();
+        p.push_reference(empty_str);
+        p.push_int(1);
+        p.push_long(0);
+        p.push_int(0);
+        assert!(open(thread.clone(), p).is_err());
+
+        let bad_file = new_named_temp_file();
+        std::fs::write(bad_file.path(), b"not a zip archive")?;
+        let bad_str = create_string_ref(&thread, &bad_file.path().to_string_lossy()).await?;
+        let mut p = Parameters::default();
+        p.push_reference(bad_str);
+        p.push_int(1);
+        p.push_long(0);
+        p.push_int(0);
+        assert!(open(thread.clone(), p).is_err());
+
+        let handle = open_zip(&thread, &path).await?;
+
+        // getEntry(J[B)J wrapper (no add_slash)
+        let name_ref = Some(create_byte_array_ref(gc, b"hello.txt"));
+        let mut p = Parameters::default();
+        p.push_long(handle);
+        p.push_reference(name_ref.clone());
+        let entry_handle = get_entry_no_add_slash(thread.clone(), p)?
+            .expect("entry handle")
+            .as_i64()?;
+        assert!(entry_handle > 0);
+
+        // Populate comment, message, extra_bytes, comment_bytes directly on state
+        {
+            let state = get_zip_file_state(&thread)?;
+            let mut zip_guard = state.zip_handles.write();
+            if let Some(ctx) = zip_guard.get_mut(&handle) {
+                ctx.comment = b"archive-comment".to_vec();
+                *ctx.message.write() = Some("diagnostic message".to_string());
+                if let Some(first) = ctx.entries.first_mut() {
+                    first.extra_bytes = b"extra-data".to_vec();
+                    first.comment_bytes = b"entry-comment".to_vec();
+                }
+            }
+        }
+
+        // getCommentBytes & getZipMessage (present)
+        let comment = get_comment_bytes(thread.clone(), Parameters::new(vec![Value::Long(handle)]))
+            .await?
+            .expect("comment");
+        assert!(!comment.is_null());
+        let msg = get_zip_message(thread.clone(), Parameters::new(vec![Value::Long(handle)]))
+            .await?
+            .expect("msg");
+        assert_eq!(msg.as_string()?, "diagnostic message");
+
+        // getEntryBytes: type 1 (extra), type 2 (comment), type 99 (invalid -> null), invalid entry handle -> null
+        for (ty, expect_null) in [(1, false), (2, false), (99, true)] {
+            let res = get_entry_bytes(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(entry_handle), Value::Int(ty)]),
+            )
+            .await?
+            .expect("entry bytes");
+            assert_eq!(res.is_null(), expect_null);
+        }
+        assert_eq!(
+            get_entry_bytes(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(999_999), Value::Int(0)]),
+            )
+            .await?,
+            Some(Value::Object(None))
+        );
+
+        // read() edge cases: null output, len <= 0, pos >= len (-1), OOB
+        assert!(
+            read(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(entry_handle),
+                    Value::Long(0),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(4),
+                ]),
+            )
+            .is_err()
+        );
+        let out_arr = Value::new_object(gc, Reference::from(vec![0i8; 4]));
+        assert_eq!(
+            read(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(entry_handle),
+                    Value::Long(0),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            read(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(entry_handle),
+                    Value::Long(1000),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(4),
+                ]),
+            )?,
+            Some(Value::Int(-1))
+        );
+        assert!(
+            read(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(entry_handle),
+                    Value::Long(0),
+                    out_arr.clone(),
+                    Value::Int(3),
+                    Value::Int(4),
+                ]),
+            )
+            .is_err()
+        );
+
+        // Invalid entry handle errors on all metadata accessors + read
+        let bad_entry = 999_888i64;
+        assert!(
+            get_entry_c_size(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(bad_entry)])
+            )
+            .is_err()
+        );
+        assert!(
+            get_entry_crc(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(bad_entry)])
+            )
+            .is_err()
+        );
+        assert!(
+            get_entry_flag(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(bad_entry)])
+            )
+            .is_err()
+        );
+        assert!(
+            get_entry_method(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(bad_entry)])
+            )
+            .is_err()
+        );
+        assert!(
+            get_entry_size(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(bad_entry)])
+            )
+            .is_err()
+        );
+        assert!(
+            get_entry_time(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(bad_entry)])
+            )
+            .is_err()
+        );
+        assert!(
+            read(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(handle),
+                    Value::Long(bad_entry),
+                    Value::Long(0),
+                    out_arr.clone(),
+                    Value::Int(0),
+                    Value::Int(2),
+                ]),
+            )
+            .is_err()
+        );
+
+        // Simulate stale entry handle pointing to closed zip handle AND out-of-range index
+        let stale_closed_entry = 777_001i64;
+        let stale_oob_entry = 777_002i64;
+        {
+            let state = get_zip_file_state(&thread)?;
+            let mut entries = state.entry_handles.write();
+            entries.insert(stale_closed_entry, (888_888, 0));
+            entries.insert(stale_oob_entry, (handle, 999));
+        }
+        for stale in [stale_closed_entry, stale_oob_entry] {
+            assert_eq!(
+                get_entry_bytes(
+                    thread.clone(),
+                    Parameters::new(vec![Value::Long(stale), Value::Int(0)]),
+                )
+                .await?,
+                Some(Value::Object(None))
+            );
+            assert!(
+                get_entry_c_size(thread.clone(), Parameters::new(vec![Value::Long(stale)]))
+                    .is_err()
+            );
+            assert!(
+                get_entry_crc(thread.clone(), Parameters::new(vec![Value::Long(stale)])).is_err()
+            );
+            assert!(
+                get_entry_flag(thread.clone(), Parameters::new(vec![Value::Long(stale)])).is_err()
+            );
+            assert!(
+                get_entry_method(thread.clone(), Parameters::new(vec![Value::Long(stale)]))
+                    .is_err()
+            );
+            assert!(
+                get_entry_size(thread.clone(), Parameters::new(vec![Value::Long(stale)])).is_err()
+            );
+            assert!(
+                get_entry_time(thread.clone(), Parameters::new(vec![Value::Long(stale)])).is_err()
+            );
+            assert!(
+                read(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        Value::Long(handle),
+                        Value::Long(stale),
+                        Value::Long(0),
+                        out_arr.clone(),
+                        Value::Int(0),
+                        Value::Int(2),
+                    ]),
+                )
+                .is_err()
+            );
+        }
+
+        // Close handle and check all handle-based methods fail cleanly
+        close(thread.clone(), Parameters::new(vec![Value::Long(handle)]))?;
+        let mut p = Parameters::default();
+        p.push_long(handle);
+        p.push_reference(name_ref);
+        p.push_int(0);
+        assert!(get_entry(thread.clone(), p).is_err());
+        assert!(
+            get_manifest_num(thread.clone(), Parameters::new(vec![Value::Long(handle)])).is_err()
+        );
+        assert!(
+            get_next_entry(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(handle), Value::Int(0)]),
+            )
+            .is_err()
+        );
+        assert!(get_total(thread.clone(), Parameters::new(vec![Value::Long(handle)])).is_err());
+        assert!(
+            starts_with_loc(thread.clone(), Parameters::new(vec![Value::Long(handle)])).is_err()
+        );
+        assert_eq!(
+            get_zip_message(thread, Parameters::new(vec![Value::Long(handle)])).await?,
+            Some(Value::Object(None))
+        );
+        Ok(())
+    }
 }
