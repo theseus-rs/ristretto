@@ -230,4 +230,88 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_erase_and_fill_tile_with_region_iterator() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let region = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYWH(IIII)Lsun/java2d/pipe/Region;",
+                &[1, 1, 2, 2].map(Value::Int),
+            )
+            .await?;
+        let ri = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getIterator()Lsun/java2d/pipe/RegionIterator;",
+                &[region],
+            )
+            .await?;
+
+        let gc = vm.garbage_collector();
+        // 1. Overlapping tile for erase_tile and fill_tile.
+        let alpha = Value::new_object(gc, Reference::from(vec![-1i8; 16]));
+        let band = Value::new_object(gc, Reference::from(vec![0i32, 0, 4, 4]));
+        erase_tile(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                ri.clone(),
+                alpha.clone(),
+                Value::Int(0),
+                Value::Int(4),
+                band.clone(),
+            ]),
+        )?;
+        assert_eq!(*band.as_int_vec_ref()?, vec![1, 1, 3, 3]);
+        assert_eq!(alpha.as_byte_vec_ref()?.first().copied(), Some(0));
+
+        let band2 = Value::new_object(gc, Reference::from(vec![0i32, 0, 4, 4]));
+        fill_tile(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                ri.clone(),
+                alpha.clone(),
+                Value::Int(0),
+                Value::Int(4),
+                band2.clone(),
+            ]),
+        )?;
+        assert_eq!(*band2.as_int_vec_ref()?, vec![1, 1, 3, 3]);
+
+        // 2. Disjoint tile collapses band to empty.
+        let band3 = Value::new_object(gc, Reference::from(vec![10i32, 10, 12, 12]));
+        erase_tile(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                ri.clone(),
+                alpha.clone(),
+                Value::Int(0),
+                Value::Int(4),
+                band3.clone(),
+            ]),
+        )?;
+        assert_eq!(*band3.as_int_vec_ref()?, vec![10, 10, 10, 10]);
+
+        let band4 = Value::new_object(gc, Reference::from(vec![10i32, 10, 12, 12]));
+        fill_tile(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                ri,
+                alpha,
+                Value::Int(0),
+                Value::Int(4),
+                band4.clone(),
+            ]),
+        )?;
+        assert_eq!(*band4.as_int_vec_ref()?, vec![10, 10, 10, 10]);
+        Ok(())
+    }
 }

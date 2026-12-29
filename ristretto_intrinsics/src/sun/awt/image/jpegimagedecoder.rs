@@ -215,4 +215,121 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_read_image_gray_rgb_and_errors() -> Result<()> {
+        use libjpeg_turbo_rs::{Subsampling, compress};
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let gray_jpeg = compress(
+            &[128u8; 8 * 4],
+            8,
+            4,
+            PixelFormat::Grayscale,
+            85,
+            Subsampling::S444,
+        )
+        .expect("gray jpeg");
+        let rgb_jpeg = compress(
+            &[128u8; 8 * 4 * 3],
+            8,
+            4,
+            PixelFormat::Rgb,
+            85,
+            Subsampling::S444,
+        )
+        .expect("rgb jpeg");
+        // Header-valid JPEG truncated before scan completes -> probe succeeds, decode fails
+        let mut truncated_jpeg = gray_jpeg.clone();
+        truncated_jpeg.truncate(gray_jpeg.len() / 2);
+
+        let buf = Value::try_new_object_async(gc, Reference::from(vec![0i8; 256])).await?;
+
+        // Null receiver/stream/buf check (line 31)
+        let bais_empty = thread
+            .object(
+                "java/io/ByteArrayInputStream",
+                "[B",
+                &[Value::try_new_object_async(gc, Reference::from(vec![0i8; 4])).await?],
+            )
+            .await?;
+        assert_eq!(
+            read_image(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), bais_empty, buf.clone()]),
+            )
+            .await?,
+            None
+        );
+
+        // Helper to invoke read_image on a real JPEGImageDecoder
+        let run_case = |bytes: Vec<u8>, with_consumer: bool| {
+            let thread = thread.clone();
+            let buf = buf.clone();
+            async move {
+                let signed: Vec<i8> = bytes.into_iter().map(u8::cast_signed).collect();
+                let data_arr = Value::try_new_object_async(gc, Reference::from(signed)).await?;
+                let src = thread
+                    .object(
+                        "sun/awt/image/ByteArrayImageSource",
+                        "[B",
+                        std::slice::from_ref(&data_arr),
+                    )
+                    .await?;
+                let bais = thread
+                    .object("java/io/ByteArrayInputStream", "[B", &[data_arr])
+                    .await?;
+                let dec = thread
+                    .object(
+                        "sun/awt/image/JPEGImageDecoder",
+                        "Lsun/awt/image/InputStreamImageSource;Ljava/io/InputStream;",
+                        &[src.clone(), bais.clone()],
+                    )
+                    .await?;
+                if with_consumer {
+                    let pixels =
+                        Value::try_new_object_async(gc, Reference::from(vec![0i32; 32])).await?;
+                    let pg = thread
+                        .object(
+                            "java/awt/image/PixelGrabber",
+                            "Ljava/awt/image/ImageProducer;IIII[III",
+                            &[
+                                src.clone(),
+                                Value::Int(0),
+                                Value::Int(0),
+                                Value::Int(8),
+                                Value::Int(4),
+                                pixels,
+                                Value::Int(0),
+                                Value::Int(8),
+                            ],
+                        )
+                        .await?;
+                    let queue = thread
+                        .object(
+                            "sun/awt/image/ImageConsumerQueue",
+                            "Lsun/awt/image/InputStreamImageSource;Ljava/awt/image/ImageConsumer;",
+                            &[src, pg],
+                        )
+                        .await?;
+                    dec.as_object_mut()?.set_value("queue", queue)?;
+                }
+                read_image(thread, Parameters::new(vec![dec, bais, buf])).await
+            }
+        };
+
+        // 1. Corrupt bytes -> probe fails -> calls error() (lines 65-74)
+        let _ = run_case(b"not a jpeg".to_vec(), false).await;
+        // 2. Truncated JPEG -> probe succeeds, decode_to fails -> calls error() (lines 87-96)
+        let _ = run_case(truncated_jpeg, false).await;
+        // 3. Valid grayscale JPEG without consumer -> sendHeaderInfo returns false (line 119)
+        assert_eq!(run_case(gray_jpeg.clone(), false).await?, None);
+        // 4. Valid grayscale JPEG with consumer -> full grayscale pixel loop (lines 80, 124-153)
+        assert_eq!(run_case(gray_jpeg, true).await?, None);
+        // 5. Valid RGB JPEG with consumer -> full RGB pixel loop
+        assert_eq!(run_case(rgb_jpeg, true).await?, None);
+        Ok(())
+    }
 }

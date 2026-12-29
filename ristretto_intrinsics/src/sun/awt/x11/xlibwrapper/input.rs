@@ -1397,3 +1397,184 @@ pub fn xkb_translate_key_code<T: Thread + 'static>(
     write_x11_int(vm.as_ref(), mods_rtrn, 0);
     Ok(Some(Value::from(ks != 0)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sun::awt::display_state::test_support::headful_thread;
+    use ristretto_types::{DisplayBackend, WindowId};
+
+    #[test]
+    fn test_vk_to_x11_keycode_all_mappings() {
+        let mut non_zero = 0;
+        for vk in 0..=0xFF {
+            let kc = vk_to_x11_keycode(vk);
+            if kc != 0 {
+                non_zero += 1;
+            }
+        }
+        assert!(non_zero > 50);
+        assert_eq!(vk_to_x11_keycode(0x1B), 9);
+        assert_eq!(vk_to_x11_keycode(0x41), 38);
+        assert_eq!(vk_to_x11_keycode(0x999), 0);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_xlib_input_events_queue_and_helpers() -> Result<()> {
+        let (vm, thread, backend) = headful_thread().await?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        let ev_ptr = alloc_x11_zeroed(vm.as_ref(), 256);
+        let map_ptr = alloc_x11_zeroed(vm.as_ref(), 64);
+        let win = state
+            .native_handle_for_backend(WindowId(1))
+            .unwrap_or(VIRTUAL_ROOT_WINDOW);
+
+        // write_x11_event with ptr == 0 & unhandled DisplayEvent::Wakeup & FocusChanged(true)
+        write_x11_event(
+            vm.as_ref(),
+            &state,
+            &QueuedX11Event::UnmapNotify { window: win },
+            0,
+        );
+        write_x11_event(
+            vm.as_ref(),
+            &state,
+            &QueuedX11Event::Display(DisplayEvent::Wakeup),
+            ev_ptr,
+        );
+        write_x11_event(
+            vm.as_ref(),
+            &state,
+            &QueuedX11Event::Display(DisplayEvent::WindowFocused {
+                window: WindowId(1),
+                focused: true,
+            }),
+            ev_ptr,
+        );
+
+        // xevents_queued draining backend events
+        backend.push_event(DisplayEvent::WindowFocused {
+            window: WindowId(1),
+            focused: true,
+        });
+        let q = xevents_queued(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Int(0)]),
+        )?
+        .expect("queued")
+        .as_i32()?;
+        assert!(q >= 1);
+
+        // xpeek_event, xmask_event, xwindow_event (with PropertyChangeMask), xnext_event
+        xpeek_event(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(ev_ptr)]),
+        )
+        .await?;
+        backend.push_event(DisplayEvent::WindowFocused {
+            window: WindowId(1),
+            focused: false,
+        });
+        xmask_event(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(-1), Value::Long(ev_ptr)]),
+        )
+        .await?;
+        state.x11_events.write().clear();
+        // PropertyChangeMask (1 << 22) synthesizes PropertyNotify (line 1254)
+        xwindow_event(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(win),
+                Value::Long(1 << 22),
+                Value::Long(ev_ptr),
+            ]),
+        )
+        .await?;
+
+        // xnext_event waking up after waiting on empty queue (lines 998-1009)
+        let state_bg = Arc::clone(&state);
+        let pusher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state_bg.push_x11_event(QueuedX11Event::UnmapNotify { window: win });
+        });
+        xnext_event(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(ev_ptr)]),
+        )
+        .await?;
+        let _ = pusher.await;
+
+        // xnext_secondary_loop_event waking up with event, then exiting on secondary_loop_exit (lines 1024-1038)
+        let state_bg2 = Arc::clone(&state);
+        let pusher2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            state_bg2.push_x11_event(QueuedX11Event::UnmapNotify { window: win });
+        });
+        let got = xnext_secondary_loop_event(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(ev_ptr)]),
+        )
+        .await?;
+        assert_eq!(got, Some(Value::from(true)));
+        let _ = pusher2.await;
+
+        let thread_bg = thread.clone();
+        let exit_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = exit_secondary_loop(thread_bg, Parameters::default());
+        });
+        let exited = xnext_secondary_loop_event(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(ev_ptr)]),
+        )
+        .await?;
+        assert_eq!(exited, Some(Value::from(false)));
+        let _ = exit_task.await;
+
+        // xget_modifier_mapping + xfree_modifiermap, xget_pointer_mapping, xquery_keymap, xselect_input
+        let modmap = xget_modifier_mapping(thread.clone(), Parameters::new(vec![Value::Long(0)]))?
+            .expect("modmap")
+            .as_i64()?;
+        xfree_modifiermap(thread.clone(), Parameters::new(vec![Value::Long(modmap)]))?;
+        assert_eq!(
+            xget_pointer_mapping(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), Value::Long(map_ptr), Value::Int(5)]),
+            )?,
+            Some(Value::Int(5))
+        );
+        xquery_keymap(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(map_ptr)]),
+        )?;
+        xselect_input(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(win), Value::Long(0xFF)]),
+        )?;
+
+        // Headless xquery_pointer covers the else branch (line 1101)
+        let (hvm, hthread) = crate::test::thread().await?;
+        let hp = alloc_x11_zeroed(hvm.as_ref(), 64);
+        xquery_pointer(
+            hthread,
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(VIRTUAL_ROOT_WINDOW),
+                Value::Long(hp),
+                Value::Long(hp + 8),
+                Value::Long(hp + 16),
+                Value::Long(hp + 20),
+                Value::Long(hp + 24),
+                Value::Long(hp + 28),
+                Value::Long(hp + 32),
+            ]),
+        )?;
+        hvm.native_memory().free(hp);
+        vm.native_memory().free(ev_ptr);
+        vm.native_memory().free(map_ptr);
+        Ok(())
+    }
+}

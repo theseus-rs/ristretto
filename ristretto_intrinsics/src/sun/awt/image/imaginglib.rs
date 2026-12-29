@@ -824,4 +824,221 @@ mod tests {
         );
         Ok(())
     }
+
+    async fn make_filled_bi(vm: &Arc<ristretto_vm::VM>, img_type: i32) -> Result<Value> {
+        let bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[5, 5, img_type].map(Value::Int),
+            )
+            .await?;
+        if let Some(desc) = SurfaceDesc::from_buffered_image(&bi)? {
+            desc.with_writer(|w| {
+                for y in 0..5 {
+                    for x in 0..5 {
+                        w.write_argb(x, y, 0xFF_60_80_A0);
+                    }
+                }
+            })?;
+        }
+        Ok(bi)
+    }
+
+    async fn make_lut_table(
+        vm: &Arc<ristretto_vm::VM>,
+        lut_row: &[i8],
+        bands: usize,
+    ) -> Result<Value> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let cls = vm.class("[[B").await?;
+        let mut rows = Vec::with_capacity(bands);
+        for _ in 0..bands {
+            rows.push(Value::new_object(
+                vm.garbage_collector(),
+                Reference::from(lut_row.to_vec()),
+            ));
+        }
+        Ok(
+            Value::try_new_object_async(vm.garbage_collector(), Reference::try_from((cls, rows))?)
+                .await?,
+        )
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_imaging_lib_convolve_lookup_and_transform() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
+
+        // Build 3x3 kernels and 5x5 BufferedImages (IntArgb, ByteBgr, Ushort565).
+        let k_data = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![1.0f32 / 9.0; 9]),
+        );
+        let kernel = vm
+            .object(
+                "java/awt/image/Kernel",
+                "II[F",
+                &[Value::Int(3), Value::Int(3), k_data],
+            )
+            .await?;
+
+        let src_argb = make_filled_bi(&vm, 2).await?;
+        let dst_argb = make_filled_bi(&vm, 2).await?;
+        let src_bgr = make_filled_bi(&vm, 5).await?;
+        let dst_bgr = make_filled_bi(&vm, 5).await?;
+        let src_short = make_filled_bi(&vm, 8).await?;
+        let dst_short = make_filled_bi(&vm, 8).await?;
+
+        // 1. convolveBI (EDGE_ZERO_FILL = 0 and EDGE_NO_OP = 1).
+        for edge in [0, EDGE_NO_OP] {
+            assert_eq!(
+                convolve_bi(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        src_argb.clone(),
+                        dst_argb.clone(),
+                        kernel.clone(),
+                        Value::Int(edge),
+                    ]),
+                )?,
+                Some(Value::Int(1))
+            );
+        }
+
+        // 2. convolveRaster across Byte, Short (packed), and Int (packed) rasters + edge modes.
+        let get_raster = |bi: &Value| {
+            let obj = bi.as_object_ref()?;
+            obj.value("raster")
+        };
+        let r_argb_s = get_raster(&src_argb)?;
+        let r_argb_d = get_raster(&dst_argb)?;
+        let r_bgr_s = get_raster(&src_bgr)?;
+        let r_bgr_d = get_raster(&dst_bgr)?;
+        let r_short_s = get_raster(&src_short)?;
+        let r_short_d = get_raster(&dst_short)?;
+
+        for (rs, rd, edge) in [
+            (&r_bgr_s, &r_bgr_d, 0),
+            (&r_bgr_s, &r_bgr_d, EDGE_NO_OP),
+            (&r_short_s, &r_short_d, EDGE_NO_OP),
+            (&r_argb_s, &r_argb_d, EDGE_NO_OP),
+        ] {
+            assert_eq!(
+                convolve_raster(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        rs.clone(),
+                        rd.clone(),
+                        kernel.clone(),
+                        Value::Int(edge),
+                    ]),
+                )?,
+                Some(Value::Int(1))
+            );
+        }
+        // Mismatched band counts -> 0.
+        assert_eq!(
+            convolve_raster(
+                thread.clone(),
+                Parameters::new(vec![
+                    r_bgr_s.clone(),
+                    r_argb_d.clone(),
+                    kernel,
+                    Value::Int(0),
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+
+        // 3. lookupByteBI (1-band, 3-band, 4-band) and lookupByteRaster (1-band & 3-band + int reject).
+        let lut_row: Vec<i8> = (0..256u32)
+            .map(|i| u8::try_from(255 - i).unwrap_or(0).cast_signed())
+            .collect();
+        for bands in [1usize, 3, 4] {
+            let table = make_lut_table(&vm, &lut_row, bands).await?;
+            assert_eq!(
+                lookup_byte_bi(
+                    thread.clone(),
+                    Parameters::new(vec![src_argb.clone(), dst_argb.clone(), table.clone()]),
+                )?,
+                Some(Value::Int(1))
+            );
+            let expected_raster = i32::from(bands == 1 || bands == 3);
+            assert_eq!(
+                lookup_byte_raster(
+                    thread.clone(),
+                    Parameters::new(vec![r_bgr_s.clone(), r_bgr_d.clone(), table]),
+                )?,
+                Some(Value::Int(expected_raster))
+            );
+        }
+        let table1 = make_lut_table(&vm, &lut_row, 1).await?;
+        assert_eq!(
+            lookup_byte_raster(
+                thread.clone(),
+                Parameters::new(vec![r_argb_s.clone(), r_argb_d.clone(), table1]),
+            )?,
+            Some(Value::Int(0))
+        );
+
+        // 4. transformBI & transformRaster (nearest, bilinear, bicubic, plus singular matrix).
+        let mat_rot = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0.8f64, 0.2, -0.2, 0.8, 0.5, 0.5]),
+        );
+        let mat_singular =
+            Value::new_object(vm.garbage_collector(), Reference::from(vec![0.0f64; 6]));
+        for interp in [1, INTERP_BILINEAR, INTERP_BICUBIC] {
+            assert_eq!(
+                transform_bi(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        src_argb.clone(),
+                        dst_argb.clone(),
+                        mat_rot.clone(),
+                        Value::Int(interp),
+                    ]),
+                )?,
+                Some(Value::Int(1))
+            );
+            assert_eq!(
+                transform_raster(
+                    thread.clone(),
+                    Parameters::new(vec![
+                        r_bgr_s.clone(),
+                        r_bgr_d.clone(),
+                        mat_rot.clone(),
+                        Value::Int(interp),
+                    ]),
+                )?,
+                Some(Value::Int(1))
+            );
+        }
+        assert_eq!(
+            transform_bi(
+                thread.clone(),
+                Parameters::new(vec![
+                    src_argb,
+                    dst_argb,
+                    mat_singular.clone(),
+                    Value::Int(1)
+                ]),
+            )?,
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            transform_raster(
+                thread,
+                Parameters::new(vec![r_bgr_s, r_bgr_d, mat_singular, Value::Int(1)]),
+            )?,
+            Some(Value::Int(0))
+        );
+        Ok(())
+    }
 }

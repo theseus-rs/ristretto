@@ -368,4 +368,306 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_transform_fast_general_and_edge_paths() -> Result<()> {
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+
+        let make_sd = |w: i32, h: i32| {
+            let vm = vm.clone();
+            async move {
+                let bi = vm
+                    .object(
+                        "java/awt/image/BufferedImage",
+                        "III",
+                        &[Value::Int(w), Value::Int(h), Value::Int(2)],
+                    )
+                    .await?;
+                vm.try_invoke(
+                    "sun/awt/image/BufImgSurfaceData",
+                    "createData(Ljava/awt/image/BufferedImage;)Lsun/java2d/SurfaceData;",
+                    &[bi],
+                )
+                .await
+            }
+        };
+
+        let src_sd = make_sd(4, 4).await?;
+        let dst_sd = make_sd(6, 6).await?;
+        let edges = Value::try_new_object_async(gc, Reference::from(vec![-1i32; 20])).await?;
+
+        // 1. Null src with non-null edges -> resets edges[0..2] = 0 (lines 47-53)
+        transform(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                edges.clone(),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(edges.as_int_vec_ref()?.get(..2), Some([0, 0].as_slice()));
+
+        // 2. Invalid SurfaceData objects -> early returns (lines 60, 63)
+        let dummy_obj = thread
+            .object("java/lang/Object", "", &[] as &[Value])
+            .await?;
+        for (s, d) in [
+            (dummy_obj.clone(), dst_sd.clone()),
+            (src_sd.clone(), dummy_obj),
+        ] {
+            transform(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    s,
+                    d,
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(4),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(4),
+                    Value::Object(None),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?;
+        }
+
+        // 3. Empty ClipRegion (line 67)
+        let empty_clip = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYXY(IIII)Lsun/java2d/pipe/Region;",
+                &[Value::Int(5), Value::Int(5), Value::Int(5), Value::Int(5)],
+            )
+            .await?;
+        transform(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                src_sd.clone(),
+                dst_sd.clone(),
+                Value::Object(None),
+                empty_clip,
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+
+        // 4. Out-of-bounds dst rect (dx1=10..dx2=12) with non-null edges (lines 81-87)
+        transform(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                src_sd.clone(),
+                dst_sd.clone(),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Int(10),
+                Value::Int(10),
+                Value::Int(12),
+                Value::Int(12),
+                edges.clone(),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(edges.as_int_vec_ref()?.get(..2), Some([0, 0].as_slice()));
+
+        // 5. Fast 1:1 integer-translation path WITH edges (overlapping -> lines 147-167)
+        let id_tx = thread
+            .object("java/awt/geom/AffineTransform", "", &[] as &[Value])
+            .await?;
+        transform(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                src_sd.clone(),
+                dst_sd.clone(),
+                Value::Object(None),
+                Value::Object(None),
+                id_tx.clone(),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                edges.clone(),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(edges.as_int_vec_ref()?.get(..2), Some([0, 4].as_slice()));
+
+        // 6. Fast 1:1 path with non-overlapping offset AND edges (lines 191-200)
+        transform(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                src_sd.clone(),
+                dst_sd.clone(),
+                Value::Object(None),
+                Value::Object(None),
+                id_tx,
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                edges.clone(),
+                Value::Int(20),
+                Value::Int(20),
+            ]),
+        )?;
+        assert_eq!(edges.as_int_vec_ref()?.get(..2), Some([0, 0].as_slice()));
+
+        // 7. General (scaled/rotated) path WITH edges: both overlapping (lines 257-324)
+        //    and out-of-source (lines 326-331)
+        let scale_tx = vm
+            .try_invoke(
+                "java/awt/geom/AffineTransform",
+                "getScaleInstance(DD)Ljava/awt/geom/AffineTransform;",
+                &[Value::Double(0.5), Value::Double(0.5)],
+            )
+            .await?;
+        transform(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                src_sd.clone(),
+                dst_sd.clone(),
+                Value::Object(None),
+                Value::Object(None),
+                scale_tx.clone(),
+                Value::Int(1), // bilinear
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(6),
+                Value::Int(6),
+                edges.clone(),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        // Also general path with non-empty row_buf flush at row end (with a clip smaller than dst)
+        let clip_rect = vm
+            .try_invoke(
+                "sun/java2d/pipe/Region",
+                "getInstanceXYXY(IIII)Lsun/java2d/pipe/Region;",
+                &[Value::Int(1), Value::Int(1), Value::Int(5), Value::Int(5)],
+            )
+            .await?;
+        transform(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Object(None),
+                src_sd.clone(),
+                dst_sd.clone(),
+                Value::Object(None),
+                clip_rect,
+                scale_tx.clone(),
+                Value::Int(2), // bicubic
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(6),
+                Value::Int(6),
+                Value::Object(None),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        // General path with edges where mapped coords fall completely outside src (lines 326-331)
+        let far_tx = vm
+            .try_invoke(
+                "java/awt/geom/AffineTransform",
+                "getTranslateInstance(DD)Ljava/awt/geom/AffineTransform;",
+                &[Value::Double(50.5), Value::Double(50.5)],
+            )
+            .await?;
+        transform(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                src_sd,
+                dst_sd,
+                Value::Object(None),
+                Value::Object(None),
+                far_tx,
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(4),
+                Value::Int(4),
+                edges.clone(),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+        assert_eq!(edges.as_int_vec_ref()?.get(..2), Some([0, 0].as_slice()));
+        Ok(())
+    }
 }

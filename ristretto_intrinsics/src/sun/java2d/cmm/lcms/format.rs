@@ -417,4 +417,49 @@ mod tests {
             assert_eq!(output, bytes);
         }
     }
+
+    #[test]
+    fn colorspace_matching_and_no_extra_swapfirst_orders() {
+        const CMYK_BASE: u32 = (6 << 16) | (4 << 3) | 1;
+        for (code, sig) in [
+            (0, CS_RGB),
+            (3, CS_GRAY),
+            (4, CS_RGB),
+            (5, CS_CMY),
+            (6, CS_CMYK),
+            (7, CS_YCBCR),
+            (8, CS_YXY),
+            (9, CS_XYZ),
+            (10, CS_LAB),
+            (14, CS_LUV),
+            (15, CS_HLS),
+            (16, CS_HSV),
+            (31, CS_RGB),
+        ] {
+            let fmt = PixelFormat::from_raw((code << 16) | (3 << 3) | 1);
+            assert!(fmt.matches_icc_colorspace(sig));
+        }
+
+        // No-extra swapfirst modes: (false, true) => KCMY, (true, true) => [c0, c3, c2, c1].
+        for flags in [1 << 14, LCMS_DOSWAP_BIT | (1 << 14)] {
+            let fmt = PixelFormat::from_raw(CMYK_BASE | flags);
+            let mut color = [0.0; MAX_CHANNELS];
+            let mut extra = [0.0; 8];
+            let pixel = [10u8, 20, 30, 40];
+            fmt.unpack_pixel(&pixel, 0, 1, &mut color, &mut extra);
+            let mut out = [0u8; 4];
+            fmt.pack_pixel(&color, &extra, 0, &mut out, 0, 1);
+            assert_eq!(out, pixel);
+        }
+
+        // Unsupported sample byte width fallback (e.g. 3 bytes, float 1 byte).
+        for raw in [(3 << 3) | 3, (1 << 22) | (3 << 3) | 1] {
+            let fmt = PixelFormat::from_raw(raw);
+            let mut color = [0.0; MAX_CHANNELS];
+            let mut extra = [0.0; 8];
+            let mut buf = [0u8; 16];
+            fmt.unpack_pixel(&buf, 0, 1, &mut color, &mut extra);
+            fmt.pack_pixel(&color, &extra, 0, &mut buf, 0, 1);
+        }
+    }
 }

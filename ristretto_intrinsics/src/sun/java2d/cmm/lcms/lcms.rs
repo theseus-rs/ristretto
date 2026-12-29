@@ -1098,4 +1098,289 @@ mod tests {
         assert!((xyz_vals.get(2).copied().unwrap_or(0.0) - 0.8249).abs() < 0.01);
         Ok(())
     }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_lcms_error_paths_and_edge_cases() -> Result<()> {
+        let (vm, thread) = crate::test::thread().await?;
+        let gc = vm.garbage_collector();
+        let st = state(thread.as_ref())?;
+
+        // get_profile(0), get_transform(0), remove_transform
+        assert!(st.get_profile(0).is_none());
+        assert!(st.get_transform(0).is_none());
+        let id = st.insert_profile(IccProfile::from_bytes(&minimal_gray_icc()).expect("icc"));
+
+        // create_transform_impl error paths: null ids, empty ids, invalid id, compile error
+        assert!(
+            create_transform_impl(&thread, &Value::Object(None), 0, 0x0009, 0x0009)
+                .await
+                .is_err()
+        );
+        let empty_ids = Value::try_new_object_async(gc, Reference::from(Vec::<i64>::new())).await?;
+        assert!(
+            create_transform_impl(&thread, &empty_ids, 0, 0x0009, 0x0009)
+                .await
+                .is_err()
+        );
+        let bad_ids = Value::try_new_object_async(gc, Reference::from(vec![999_999i64])).await?;
+        assert!(
+            create_transform_impl(&thread, &bad_ids, 0, 0x0009, 0x0009)
+                .await
+                .is_err()
+        );
+        let valid_ids = Value::try_new_object_async(gc, Reference::from(vec![id, id])).await?;
+        // Mismatched channel count (3ch RGB format for gray profile) -> compile error
+        assert!(
+            create_transform_impl(&thread, &valid_ids, 0, (4 << 16) | (3 << 3) | 1, 0x0009)
+                .await
+                .is_err()
+        );
+
+        // create_native_transform_0 with packed int flags (lines 547 & 550)
+        // GRAY | CHANNELS(1) | BYTES(4) -> 4-byte gray int-packed
+        let gray_int_fmt = (3 << 16) | (1 << 3) | 4;
+        let trans_id = create_native_transform_0(
+            thread.clone(),
+            Parameters::new(vec![
+                valid_ids.clone(),
+                Value::Int(0),
+                Value::Int(gray_int_fmt),
+                Value::from(true),
+                Value::Int(gray_int_fmt),
+                Value::from(true),
+                Value::Object(None),
+            ]),
+        )
+        .await?
+        .expect("trans")
+        .as_i64()?;
+        assert!(trans_id > 0);
+
+        // read_array_row & write_array_row error paths: unaligned offsets & unsupported dataType
+        let short_arr = Value::try_new_object_async(gc, Reference::from(vec![0i16; 4])).await?;
+        let int_arr = Value::try_new_object_async(gc, Reference::from(vec![0i32; 4])).await?;
+        let double_arr = Value::try_new_object_async(gc, Reference::from(vec![0.0f64; 4])).await?;
+        let byte_arr = Value::try_new_object_async(gc, Reference::from(vec![0i8; 4])).await?;
+        let mut scratch = vec![0u8; 16];
+        assert!(read_array_row(&short_arr, DT_SHORT, 1, 2, &mut scratch).is_err());
+        assert!(read_array_row(&int_arr, DT_INT, 1, 4, &mut scratch).is_err());
+        assert!(read_array_row(&double_arr, DT_DOUBLE, 1, 8, &mut scratch).is_err());
+        assert!(read_array_row(&byte_arr, 99, 0, 1, &mut scratch).is_err());
+        assert!(write_array_row(&short_arr, DT_SHORT, 1, 2, &scratch).is_err());
+        assert!(write_array_row(&int_arr, DT_INT, 1, 4, &scratch).is_err());
+        assert!(write_array_row(&double_arr, DT_DOUBLE, 1, 8, &scratch).is_err());
+        assert!(write_array_row(&byte_arr, 99, 0, 1, &scratch).is_err());
+
+        // color_convert_impl edge cases: null, negative, invalid trans, 0 width, read/write err, preserve_dst_extra
+        assert!(
+            color_convert_impl(
+                &thread,
+                trans_id,
+                1,
+                1,
+                0,
+                4,
+                0,
+                4,
+                &Value::Object(None),
+                &int_arr,
+                DT_INT,
+                DT_INT
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            color_convert_impl(
+                &thread, trans_id, -1, 1, 0, 4, 0, 4, &int_arr, &int_arr, DT_INT, DT_INT
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            color_convert_impl(
+                &thread, 0, 1, 1, 0, 4, 0, 4, &int_arr, &int_arr, DT_INT, DT_INT
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            color_convert_impl(
+                &thread, trans_id, 0, 1, 0, 4, 0, 4, &int_arr, &int_arr, DT_INT, DT_INT
+            )
+            .await?,
+            None
+        );
+        // Out-of-bounds read error & write error
+        assert!(
+            color_convert_impl(
+                &thread, trans_id, 1, 1, 100, 4, 0, 4, &int_arr, &int_arr, DT_INT, DT_INT
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            color_convert_impl(
+                &thread, trans_id, 1, 1, 0, 4, 100, 4, &int_arr, &int_arr, DT_INT, DT_INT
+            )
+            .await
+            .is_err()
+        );
+
+        // preserve_dst_extra (in has 0 extra, out has 1 extra) -> exercises read_array_row on dst
+        let gray_no_extra = (3 << 16) | (1 << 3) | 1;
+        let gray_with_extra = (3 << 16) | (1 << 7) | (1 << 3) | 1;
+        let extra_trans =
+            create_transform_impl(&thread, &valid_ids, 0, gray_no_extra, gray_with_extra)
+                .await?
+                .expect("extra_trans")
+                .as_i64()?;
+        // dst out-of-bounds hits line 409-413
+        assert!(
+            color_convert_impl(
+                &thread,
+                extra_trans,
+                1,
+                1,
+                0,
+                1,
+                100,
+                2,
+                &byte_arr,
+                &byte_arr,
+                DT_BYTE,
+                DT_BYTE
+            )
+            .await
+            .is_err()
+        );
+
+        // color_convert_0 / color_convert_1 null checks
+        assert!(
+            color_convert_0(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Object(None),
+                    Value::Object(None),
+                    Value::Object(None)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            color_convert_1(
+                thread.clone(),
+                Parameters::new(vec![
+                    Value::Long(trans_id),
+                    Value::Object(None),
+                    Value::Object(None)
+                ]),
+            )
+            .await
+            .is_err()
+        );
+
+        // remove_transform
+        st.remove_transform(trans_id);
+        st.remove_transform(extra_trans);
+        assert!(st.get_transform(trans_id).is_none());
+
+        // Profile native error paths
+        assert!(
+            get_profile_data_native_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(id), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_profile_data_native_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), byte_arr.clone()]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_profile_data_native_0(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(id), byte_arr.clone()]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            get_profile_data_native_1(thread.clone(), Parameters::new(vec![Value::Long(0)]),)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            get_profile_id(thread.clone(), Parameters::new(vec![Value::Object(None)]),).await?,
+            Some(Value::Object(None))
+        );
+        assert!(
+            get_profile_size_native(thread.clone(), Parameters::new(vec![Value::Long(0)]))
+                .await
+                .is_err()
+        );
+        assert!(
+            get_tag_native(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), Value::Int(0)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            load_profile_native(
+                thread.clone(),
+                Parameters::new(vec![Value::Object(None), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_tag_data_native(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(id), Value::Int(0), Value::Object(None)]),
+            )
+            .await
+            .is_err()
+        );
+        let empty_bytes =
+            Value::try_new_object_async(gc, Reference::from(Vec::<i8>::new())).await?;
+        assert!(
+            set_tag_data_native(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(id), Value::Int(0), empty_bytes]),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            set_tag_data_native(
+                thread.clone(),
+                Parameters::new(vec![Value::Long(0), Value::Int(0), byte_arr.clone()]),
+            )
+            .await
+            .is_err()
+        );
+        // Writing invalid header tag (IC_SIG_HEAD with 4 bytes) triggers set_tag Err
+        assert!(
+            set_tag_data_native(
+                thread,
+                Parameters::new(vec![
+                    Value::Long(id),
+                    Value::Int(IC_SIG_HEAD.cast_signed()),
+                    byte_arr,
+                ]),
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
 }

@@ -1398,3 +1398,563 @@ pub fn dev_copy_area_linux_ge_v11<T: Thread + 'static>(
 ) -> Result<Option<Value>> {
     dev_copy_area_impl(&thread, parameters)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sun::awt::display_state::X11GcState;
+    use crate::sun::awt::display_state::test_support::headful_thread;
+    use crate::sun::java2d::software::Java2DState;
+    use ristretto_classloader::Reference;
+    use ristretto_types::VM;
+
+    fn make_int_array<V: VM + ?Sized>(vm: &V, vals: Vec<i32>) -> Value {
+        Value::new_object(vm.garbage_collector(), Reference::from(vals))
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn exercise_renderer_primitives<T: Thread + 'static>(
+        thread: &Arc<T>,
+        p_sd: i64,
+        xgc: i64,
+        xs: &Value,
+        ys: &Value,
+        path: &Value,
+    ) -> Result<()> {
+        let null = Value::Object(None);
+        // Line, rect, fill rect (valid + negative/zero guards).
+        x_draw_line(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(12),
+                Value::Int(8),
+            ]),
+        )?;
+        x_draw_rect(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(2),
+                Value::Int(2),
+                Value::Int(8),
+                Value::Int(6),
+            ]),
+        )?;
+        x_draw_rect(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(-1),
+                Value::Int(5),
+            ]),
+        )?;
+        x_fill_rect(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(3),
+                Value::Int(3),
+                Value::Int(6),
+                Value::Int(5),
+            ]),
+        )?;
+        x_fill_rect(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(5),
+            ]),
+        )?;
+
+        // Round rects (arc <= 1 and arc > 1) and negative guards.
+        for (aw, ah) in [(0, 0), (6, 6)] {
+            x_draw_round_rect(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(14),
+                    Value::Int(14),
+                    Value::Int(aw),
+                    Value::Int(ah),
+                ]),
+            )?;
+            x_fill_round_rect(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(14),
+                    Value::Int(14),
+                    Value::Int(aw),
+                    Value::Int(ah),
+                ]),
+            )?;
+        }
+
+        // Ovals and arcs.
+        x_draw_oval(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(2),
+                Value::Int(2),
+                Value::Int(10),
+                Value::Int(8),
+            ]),
+        )?;
+        x_fill_oval(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(2),
+                Value::Int(2),
+                Value::Int(10),
+                Value::Int(8),
+            ]),
+        )?;
+        x_draw_arc(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(2),
+                Value::Int(2),
+                Value::Int(10),
+                Value::Int(8),
+                Value::Int(0),
+                Value::Int(180),
+            ]),
+        )?;
+        x_fill_arc(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(2),
+                Value::Int(2),
+                Value::Int(10),
+                Value::Int(8),
+                Value::Int(0),
+                Value::Int(180),
+            ]),
+        )?;
+
+        // Draw/fill polygons (open, closed, small/null).
+        for closed in [false, true] {
+            x_draw_poly(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    xs.clone(),
+                    ys.clone(),
+                    Value::Int(3),
+                    Value::from(closed),
+                ]),
+            )?;
+        }
+        x_fill_poly(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(1),
+                Value::Int(1),
+                xs.clone(),
+                ys.clone(),
+                Value::Int(3),
+            ]),
+        )?;
+
+        // Path stroke and fill.
+        for is_fill in [false, true] {
+            x_do_path(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(0),
+                    Value::Int(0),
+                    path.clone(),
+                    Value::from(is_fill),
+                ]),
+            )?;
+        }
+
+        // Fill spans using a real ShapeSpanIterator in Java2DState.
+        let vm = thread.vm()?;
+        let j2d = Java2DState::for_vm(vm.as_ref())?;
+        let iter_id = j2d.next_handle();
+        let mut ssi = crate::sun::java2d::software::rasterizer::ShapeSpanIteratorState::default();
+        ssi.move_to(2.0, 2.0);
+        ssi.line_to(10.0, 2.0);
+        ssi.line_to(10.0, 10.0);
+        ssi.line_to(2.0, 10.0);
+        ssi.close_path();
+        ssi.path_done();
+        j2d.span_iterators.write().insert(iter_id, ssi);
+        x_fill_spans(
+            thread.clone(),
+            Parameters::new(vec![
+                null.clone(),
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                null.clone(),
+                Value::Long(iter_id),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+        )?;
+
+        // devCopyArea.
+        dev_copy_area(
+            thread.clone(),
+            Parameters::new(vec![
+                null,
+                Value::Long(p_sd),
+                Value::Long(xgc),
+                Value::Int(1),
+                Value::Int(1),
+                Value::Int(6),
+                Value::Int(6),
+                Value::Int(4),
+                Value::Int(4),
+            ]),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_x11_renderer_modes_clips_and_v11_wrappers() -> Result<()> {
+        let (vm, thread, _backend) = headful_thread().await?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        let pix = state.create_pixmap(24, 24, 32);
+        let p_sd = state.register_surface_for_drawable(pix);
+        let xgc = state.next_handle();
+        state.gcs.write().insert(
+            xgc,
+            X11GcState {
+                drawable: pix,
+                foreground: 0xFF_AA_BB_CC,
+                background: 0xFF_00_00_00,
+                xor_mode: false,
+                xor_pixel: 0,
+                clip: None,
+            },
+        );
+
+        let xs = make_int_array(vm.as_ref(), vec![2, 14, 8]);
+        let ys = make_int_array(vm.as_ref(), vec![2, 3, 14]);
+        let path = vm.object("java/awt/geom/Path2D$Float", "", &[]).await?;
+        vm.invoke(
+            "java/awt/geom/Path2D$Float",
+            "moveTo(FF)V",
+            &[path.clone(), Value::Float(2.0), Value::Float(2.0)],
+        )
+        .await?;
+        vm.invoke(
+            "java/awt/geom/Path2D$Float",
+            "lineTo(FF)V",
+            &[path.clone(), Value::Float(14.0), Value::Float(2.0)],
+        )
+        .await?;
+        vm.invoke(
+            "java/awt/geom/Path2D$Float",
+            "quadTo(FFFF)V",
+            &[
+                path.clone(),
+                Value::Float(14.0),
+                Value::Float(10.0),
+                Value::Float(8.0),
+                Value::Float(14.0),
+            ],
+        )
+        .await?;
+        vm.invoke(
+            "java/awt/geom/Path2D$Float",
+            "curveTo(FFFFFF)V",
+            &[
+                path.clone(),
+                Value::Float(4.0),
+                Value::Float(14.0),
+                Value::Float(2.0),
+                Value::Float(10.0),
+                Value::Float(2.0),
+                Value::Float(6.0),
+            ],
+        )
+        .await?;
+        vm.invoke(
+            "java/awt/geom/Path2D$Float",
+            "closePath()V",
+            std::slice::from_ref(&path),
+        )
+        .await?;
+
+        // 1. Unclipped normal mode.
+        exercise_renderer_primitives(&thread, p_sd, xgc, &xs, &ys, &path)?;
+
+        // 2. XOR mode + multi-rect shape clip.
+        if let Some(gc) = state.gcs.write().get_mut(&xgc) {
+            gc.xor_mode = true;
+            gc.clip = Some(Arc::new(ClipRegion {
+                lox: 0,
+                loy: 0,
+                hix: 20,
+                hiy: 20,
+                rects: Some(vec![[0, 0, 10, 10], [8, 8, 20, 20]]),
+            }));
+        }
+        exercise_renderer_primitives(&thread, p_sd, xgc, &xs, &ys, &path)?;
+
+        // 3. Rectangular clip (no rects) and empty clip.
+        if let Some(gc) = state.gcs.write().get_mut(&xgc) {
+            gc.xor_mode = false;
+            gc.clip = Some(Arc::new(ClipRegion {
+                lox: 2,
+                loy: 2,
+                hix: 18,
+                hiy: 18,
+                rects: None,
+            }));
+        }
+        exercise_renderer_primitives(&thread, p_sd, xgc, &xs, &ys, &path)?;
+        if let Some(gc) = state.gcs.write().get_mut(&xgc) {
+            gc.clip = Some(Arc::new(ClipRegion::empty()));
+        }
+        exercise_renderer_primitives(&thread, p_sd, xgc, &xs, &ys, &path)?;
+
+        // 4. Exercise Linux >= JAVA_11 wrappers as well.
+        #[cfg(any(target_os = "linux", target_family = "wasm"))]
+        {
+            if let Some(gc) = state.gcs.write().get_mut(&xgc) {
+                gc.clip = None;
+            }
+            let null = Value::Object(None);
+            xdo_path_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(0),
+                    Value::Int(0),
+                    null.clone(),
+                    Value::from(false),
+                ]),
+            )?;
+            xdraw_arc_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(6),
+                    Value::Int(6),
+                    Value::Int(0),
+                    Value::Int(90),
+                ]),
+            )?;
+            xdraw_line_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(5),
+                    Value::Int(5),
+                ]),
+            )?;
+            xdraw_oval_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(6),
+                    Value::Int(6),
+                ]),
+            )?;
+            xdraw_poly_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(0),
+                    Value::Int(0),
+                    xs.clone(),
+                    ys.clone(),
+                    Value::Int(3),
+                    Value::from(true),
+                ]),
+            )?;
+            xdraw_rect_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(5),
+                    Value::Int(5),
+                ]),
+            )?;
+            xdraw_round_rect_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(8),
+                    Value::Int(8),
+                    Value::Int(4),
+                    Value::Int(4),
+                ]),
+            )?;
+            xfill_arc_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(6),
+                    Value::Int(6),
+                    Value::Int(0),
+                    Value::Int(90),
+                ]),
+            )?;
+            xfill_oval_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(6),
+                    Value::Int(6),
+                ]),
+            )?;
+            xfill_poly_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(0),
+                    Value::Int(0),
+                    xs,
+                    ys,
+                    Value::Int(3),
+                ]),
+            )?;
+            xfill_rect_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(4),
+                    Value::Int(4),
+                ]),
+            )?;
+            xfill_round_rect_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(1),
+                    Value::Int(1),
+                    Value::Int(8),
+                    Value::Int(8),
+                    Value::Int(4),
+                    Value::Int(4),
+                ]),
+            )?;
+            xfill_spans_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null.clone(),
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    null.clone(),
+                    Value::Long(0),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?;
+            dev_copy_area_linux_ge_v11(
+                thread.clone(),
+                Parameters::new(vec![
+                    null,
+                    Value::Long(p_sd),
+                    Value::Long(xgc),
+                    Value::Int(0),
+                    Value::Int(0),
+                    Value::Int(4),
+                    Value::Int(4),
+                    Value::Int(2),
+                    Value::Int(2),
+                ]),
+            )?;
+        }
+
+        let (_, _, snap) = state.snapshot_surface(vm.as_ref(), p_sd).expect("snap");
+        assert!(snap.contains(&0xFF_AA_BB_CC));
+        Ok(())
+    }
+}

@@ -92,8 +92,19 @@ mod tests {
     #[tokio::test]
     async fn test_set_current_glyph() -> Result<()> {
         let (_vm, thread) = crate::test::thread().await?;
-        let result = set_current_glyph(thread, Parameters::new(vec![Value::Long(0)]))?;
+        let result = set_current_glyph(thread.clone(), Parameters::new(vec![Value::Long(0)]))?;
         assert_eq!(result, None);
+        assert_eq!(
+            None,
+            init_ops(thread.clone(), Parameters::new(vec![Value::Object(None)]))?
+        );
+        assert_eq!(
+            None,
+            set_current_glyph(
+                thread,
+                Parameters::new(vec![Value::Object(None), Value::Long(0)]),
+            )?
+        );
         Ok(())
     }
 }

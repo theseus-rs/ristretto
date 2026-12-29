@@ -1491,6 +1491,7 @@ fn encode_xsettings_property() -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use portable_atomic::AtomicU64;
     use ristretto_types::{
         ClipboardData, CursorKind, DesktopAction, FileDialogRequest, SelectedFile, WindowState,
     };
@@ -1502,6 +1503,13 @@ pub(crate) mod test_support {
     pub(crate) struct MockHeadfulBackend {
         pub surfaces: RwLock<MockSurfaceMap>,
         pub events: RwLock<VecDeque<DisplayEvent>>,
+        pub next_win_id: AtomicU64,
+        pub pointer: RwLock<(i32, i32)>,
+        pub modifiers: RwLock<Modifiers>,
+        pub clipboard: RwLock<Option<ClipboardData>>,
+        pub capture_pixels: RwLock<Vec<u32>>,
+        pub file_dialog_result: RwLock<Option<Vec<SelectedFile>>>,
+        pub desktop_result: RwLock<bool>,
     }
 
     impl MockHeadfulBackend {
@@ -1512,8 +1520,45 @@ pub(crate) mod test_support {
             Self {
                 surfaces: RwLock::new(map),
                 events: RwLock::new(VecDeque::new()),
+                next_win_id: AtomicU64::new(3),
+                pointer: RwLock::new((0, 0)),
+                modifiers: RwLock::new(Modifiers::empty()),
+                clipboard: RwLock::new(None),
+                capture_pixels: RwLock::new(Vec::new()),
+                file_dialog_result: RwLock::new(None),
+                desktop_result: RwLock::new(false),
             }
         }
+    }
+
+    pub(crate) async fn headful_thread() -> Result<(
+        Arc<ristretto_vm::VM>,
+        Arc<ristretto_vm::Thread>,
+        Arc<MockHeadfulBackend>,
+    )> {
+        let backend = Arc::new(MockHeadfulBackend::new());
+        let cargo_manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let class_path =
+            ristretto_classloader::ClassPath::from(&[cargo_manifest.join("..").join("classes")]);
+        let gc = ristretto_gc::GarbageCollector::with_config(
+            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
+        );
+        let config = ristretto_vm::ConfigurationBuilder::new()
+            .class_path(class_path)
+            .java_version(ristretto_classloader::DEFAULT_JAVA_VERSION)
+            .verify_mode(ristretto_classfile::VerifyMode::None)
+            .garbage_collector(gc)
+            .batch_compilation(false)
+            .display_backend(backend.clone())
+            .build()?;
+        let vm = ristretto_vm::VM::new(config).await?;
+        let thread = VM::thread_handles(vm.as_ref())
+            .get(&1)
+            .await
+            .expect("main thread handle")
+            .thread
+            .clone();
+        Ok((vm, thread, backend))
     }
 
     impl DisplayBackend for MockHeadfulBackend {
@@ -1524,7 +1569,7 @@ pub(crate) mod test_support {
             vec![ScreenInfo::default()]
         }
         fn create_window(&self, config: WindowConfig) -> Result<WindowId> {
-            let id = WindowId(3);
+            let id = WindowId(self.next_win_id.fetch_add(1, Ordering::Relaxed));
             let w = config.width.max(1);
             let h = config.height.max(1);
             self.surfaces
@@ -1641,29 +1686,31 @@ pub(crate) mod test_support {
         }
         fn wakeup(&self) {}
         fn pointer_position(&self) -> (i32, i32) {
-            (0, 0)
+            *self.pointer.read()
         }
         fn modifier_state(&self) -> Modifiers {
-            Modifiers::empty()
+            *self.modifiers.read()
         }
-        fn set_pointer_position(&self, _: i32, _: i32) -> Result<()> {
+        fn set_pointer_position(&self, x: i32, y: i32) -> Result<()> {
+            *self.pointer.write() = (x, y);
             Ok(())
         }
         fn capture_screen(&self, _: Rect) -> Result<Vec<u32>> {
-            Ok(Vec::new())
+            Ok(self.capture_pixels.read().clone())
         }
         fn beep(&self) {}
         fn clipboard_get(&self) -> Option<ClipboardData> {
-            None
+            self.clipboard.read().clone()
         }
-        fn clipboard_set(&self, _: ClipboardData) -> Result<()> {
+        fn clipboard_set(&self, data: ClipboardData) -> Result<()> {
+            *self.clipboard.write() = Some(data);
             Ok(())
         }
         fn show_file_dialog(&self, _: FileDialogRequest) -> Result<Option<Vec<SelectedFile>>> {
-            Ok(None)
+            Ok(self.file_dialog_result.read().clone())
         }
         fn desktop_action(&self, _: DesktopAction) -> Result<bool> {
-            Ok(false)
+            Ok(*self.desktop_result.read())
         }
         fn as_any(&self) -> &dyn Any {
             self
@@ -1673,7 +1720,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::MockHeadfulBackend;
+    use super::test_support::headful_thread;
     use super::*;
 
     #[tokio::test]
@@ -1682,22 +1729,7 @@ mod tests {
         reason = "white-box AwtDisplayState coverage test exercises surfaces, copies, geometry, hit testing, and events"
     )]
     async fn test_display_state_surfaces_copy_geometry_and_hit_testing() -> Result<()> {
-        let backend = Arc::new(MockHeadfulBackend::new());
-        let cargo_manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let class_path =
-            ristretto_classloader::ClassPath::from(&[cargo_manifest.join("..").join("classes")]);
-        let gc = ristretto_gc::GarbageCollector::with_config(
-            ristretto_gc::ConfigurationBuilder::new().threads(1).build(),
-        );
-        let config = ristretto_vm::ConfigurationBuilder::new()
-            .class_path(class_path)
-            .java_version(ristretto_classloader::DEFAULT_JAVA_VERSION)
-            .verify_mode(ristretto_classfile::VerifyMode::None)
-            .garbage_collector(gc)
-            .batch_compilation(false)
-            .display_backend(backend.clone())
-            .build()?;
-        let vm = ristretto_vm::VM::new(config).await?;
+        let (vm, _thread, backend) = headful_thread().await?;
         let state = AwtDisplayState::for_vm(vm.as_ref())?;
         assert!(AwtDisplayState::is_headful(vm.as_ref()));
 
@@ -1851,6 +1883,8 @@ mod tests {
             | Modifiers::BUTTON3;
         assert_ne!(AwtDisplayState::modifiers_to_x11_state(all_mods), 0);
         assert_eq!(AwtDisplayState::button_to_x11(MouseButton::Left), 1);
+        assert_eq!(AwtDisplayState::button_to_x11(MouseButton::Middle), 2);
+        assert_eq!(AwtDisplayState::button_to_x11(MouseButton::Right), 3);
         state.push_x11_event(QueuedX11Event::DestroyNotify { window: child });
         assert!(matches!(
             state.poll_x11_event(vm.as_ref()),
@@ -1863,11 +1897,73 @@ mod tests {
             height: 10,
             scale_factor: 1.0,
         });
-        assert!(matches!(
-            state.poll_x11_event(vm.as_ref()),
-            Some(QueuedX11Event::Display(DisplayEvent::WindowResized { .. }))
-        ));
+        backend.push_event(DisplayEvent::WindowMoved {
+            window: WindowId(1),
+            x: 15,
+            y: 25,
+        });
+        backend.push_event(DisplayEvent::WindowFocused {
+            window: WindowId(1),
+            focused: true,
+        });
+        backend.push_event(DisplayEvent::WindowFocused {
+            window: WindowId(1),
+            focused: false,
+        });
+        backend.push_event(DisplayEvent::MouseMoved {
+            window: WindowId(1),
+            x: 2,
+            y: 3,
+            screen_x: 12,
+            screen_y: 13,
+            modifiers: Modifiers::SHIFT,
+            timestamp_ms: 1,
+        });
+        backend.push_event(DisplayEvent::MousePressed {
+            window: WindowId(1),
+            x: 2,
+            y: 3,
+            screen_x: 14,
+            screen_y: 15,
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers: Modifiers::BUTTON1,
+            timestamp_ms: 2,
+        });
+        backend.push_event(DisplayEvent::MouseReleased {
+            window: WindowId(1),
+            x: 2,
+            y: 3,
+            screen_x: 16,
+            screen_y: 17,
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers: Modifiers::empty(),
+            timestamp_ms: 3,
+        });
+        for _ in 0..7 {
+            assert!(state.poll_x11_event(vm.as_ref()).is_some());
+        }
         assert!(state.poll_x11_event(vm.as_ref()).is_none());
+
+        // Native memory X11 helpers (zero addr + allocated buffer) and mark_drawable_dirty.
+        state.mark_drawable_dirty(vm.as_ref(), win1, Some(Rect::new(0, 0, 4, 4)));
+        state.mark_drawable_dirty(vm.as_ref(), child, None);
+        assert!(x11_long_size(vm.as_ref()) >= 4);
+        write_x11_long(vm.as_ref(), 0, 123);
+        write_x11_int(vm.as_ref(), 0, 123);
+        write_x11_i64(vm.as_ref(), 0, 123);
+        assert_eq!(read_x11_int(vm.as_ref(), 0), 0);
+        assert_eq!(read_x11_long(vm.as_ref(), 0), 0);
+        let mem = alloc_x11_zeroed(vm.as_ref(), 32);
+        assert_ne!(mem, 0);
+        write_x11_int(vm.as_ref(), mem, 42);
+        assert_eq!(read_x11_int(vm.as_ref(), mem), 42);
+        write_x11_long(vm.as_ref(), mem + 8, 0x1234_5678);
+        assert_eq!(read_x11_long(vm.as_ref(), mem + 8), 0x1234_5678);
+        write_x11_i64(vm.as_ref(), mem + 16, 0x0102_0304);
+        assert_eq!(read_x11_long(vm.as_ref(), mem + 16), 0x0102_0304);
+        vm.native_memory().free(mem);
 
         // Exercise remaining MockHeadfulBackend trait methods so test support stays 100% covered.
         let tmp_win = backend.create_window(WindowConfig {

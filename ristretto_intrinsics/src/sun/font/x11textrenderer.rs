@@ -273,6 +273,7 @@ pub fn do_draw_glyph_list_linux_ge_v11<T: Thread + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ristretto_types::VM;
 
     #[tokio::test]
     async fn test_do_draw_glyph_list() -> Result<()> {
@@ -304,6 +305,264 @@ mod tests {
             ]),
         )?;
         assert_eq!(result, None);
+        Ok(())
+    }
+
+    async fn make_glyph_list(
+        vm: &Arc<ristretto_vm::VM>,
+        thread: &Arc<ristretto_vm::Thread>,
+        images: Vec<i64>,
+        positions: Option<Vec<f32>>,
+        lcd_rgb_order: bool,
+    ) -> Result<Value> {
+        use ristretto_classloader::{Object, Reference};
+
+        let gl_cls = thread.class("sun/font/GlyphList").await?;
+        let mut gl = Object::new(gl_cls)?;
+        let len = i32::try_from(images.len())?;
+        let _ = gl.set_value("len", Value::Int(len));
+        let _ = gl.set_value("x", Value::Float(2.0));
+        let _ = gl.set_value("y", Value::Float(2.0));
+        let _ = gl.set_value("usePositions", Value::from(positions.is_some()));
+        let _ = gl.set_value("lcdRGBOrder", Value::from(lcd_rgb_order));
+        let img_val = Value::new_object(vm.garbage_collector(), Reference::from(images));
+        let _ = gl.set_value("images", img_val);
+        if let Some(pos) = positions {
+            let pos_val = Value::new_object(vm.garbage_collector(), Reference::from(pos));
+            let _ = gl.set_value("positions", pos_val);
+        }
+        Ok(Value::from_object(vm.garbage_collector(), gl))
+    }
+
+    async fn make_region(
+        vm: &Arc<ristretto_vm::VM>,
+        thread: &Arc<ristretto_vm::Thread>,
+        bounds: [i32; 4],
+        bands: Option<Vec<i32>>,
+    ) -> Result<Value> {
+        use ristretto_classloader::{Object, Reference};
+
+        let [lox, loy, hix, hiy] = bounds;
+        let reg_cls = thread.class("sun/java2d/pipe/Region").await?;
+        let mut reg = Object::new(reg_cls)?;
+        let _ = reg.set_value("lox", Value::Int(lox));
+        let _ = reg.set_value("loy", Value::Int(loy));
+        let _ = reg.set_value("hix", Value::Int(hix));
+        let _ = reg.set_value("hiy", Value::Int(hiy));
+        if let Some(b) = bands {
+            let b_val = Value::new_object(vm.garbage_collector(), Reference::from(b));
+            let _ = reg.set_value("bands", b_val);
+        }
+        Ok(Value::from_object(vm.garbage_collector(), reg))
+    }
+
+    #[tokio::test]
+    async fn test_do_draw_glyph_list_gray_mono_and_clip_paths() -> Result<()> {
+        use crate::sun::awt::display_state::X11GcState;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        let pixmap = state.create_pixmap(32, 32, 32);
+        let surface = state.register_surface_for_drawable(pixmap);
+        let xgc = 77i64;
+        state.gcs.write().insert(
+            xgc,
+            X11GcState {
+                drawable: pixmap,
+                foreground: 0x00FF_4020,
+                ..X11GcState::default()
+            },
+        );
+
+        let gray_ptr = strikecache::write_glyph_info(
+            vm.as_ref(),
+            4.0,
+            0.0,
+            4,
+            2,
+            4,
+            0.0,
+            0.0,
+            &[0, 128, 255, 64, 255, 0, 192, 32],
+        )?;
+        let mono_ptr = strikecache::write_glyph_info(
+            vm.as_ref(),
+            8.0,
+            0.0,
+            8,
+            2,
+            1,
+            0.0,
+            0.0,
+            &[0b1010_0101, 0b0101_1010],
+        )?;
+        let empty_ptr =
+            strikecache::write_glyph_info(vm.as_ref(), 4.0, 0.0, 0, 0, 0, 0.0, 0.0, &[])?;
+        let oob_ptr =
+            strikecache::write_glyph_info(vm.as_ref(), 4.0, 0.0, 2, 2, 2, 100.0, 100.0, &[255; 4])?;
+
+        let empty_gl = make_glyph_list(&vm, &thread, Vec::new(), None, true).await?;
+        do_draw_glyph_list_impl(
+            &thread,
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(xgc),
+                Value::Object(None),
+                empty_gl,
+            ]),
+        )?;
+        let gl = make_glyph_list(
+            &vm,
+            &thread,
+            vec![0, empty_ptr, gray_ptr, mono_ptr, oob_ptr],
+            None,
+            true,
+        )
+        .await?;
+        do_draw_glyph_list_impl(
+            &thread,
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(xgc),
+                Value::Object(None),
+                gl.clone(),
+            ]),
+        )?;
+
+        let empty_reg = make_region(&vm, &thread, [10, 10, 5, 5], None).await?;
+        do_draw_glyph_list_impl(
+            &thread,
+            Parameters::new(vec![
+                Value::Long(surface),
+                Value::Long(xgc),
+                empty_reg,
+                gl.clone(),
+            ]),
+        )?;
+
+        let band_reg =
+            make_region(&vm, &thread, [0, 0, 32, 32], Some(vec![0, 32, 1, 2, 24])).await?;
+        do_draw_glyph_list_impl(
+            &thread,
+            Parameters::new(vec![Value::Long(surface), Value::Long(xgc), band_reg, gl]),
+        )?;
+
+        for ptr in [gray_ptr, mono_ptr, empty_ptr, oob_ptr] {
+            vm.native_memory().free(ptr);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_do_draw_glyph_list_xor_and_positions() -> Result<()> {
+        use crate::sun::awt::display_state::X11GcState;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        let pixmap = state.create_pixmap(32, 32, 32);
+        let surface = state.register_surface_for_drawable(pixmap);
+        let xgc = 78i64;
+        state.gcs.write().insert(
+            xgc,
+            X11GcState {
+                drawable: pixmap,
+                foreground: 0x00FF_00FF,
+                xor_mode: true,
+                xor_pixel: 0x0011_2233,
+                ..X11GcState::default()
+            },
+        );
+
+        let gray_ptr = strikecache::write_glyph_info(
+            vm.as_ref(),
+            4.0,
+            0.0,
+            4,
+            2,
+            4,
+            0.0,
+            0.0,
+            &[0, 128, 255, 64, 255, 0, 192, 32],
+        )?;
+        let mono_ptr = strikecache::write_glyph_info(
+            vm.as_ref(),
+            8.0,
+            0.0,
+            8,
+            2,
+            1,
+            0.0,
+            0.0,
+            &[0b1010_0101, 0b0101_1010],
+        )?;
+        let pos_gl = make_glyph_list(
+            &vm,
+            &thread,
+            vec![gray_ptr, mono_ptr],
+            Some(vec![1.0, 1.0, 6.0, 1.0]),
+            true,
+        )
+        .await?;
+        do_draw_glyph_list_impl(
+            &thread,
+            Parameters::new(vec![
+                Value::Long(surface),
+                Value::Long(xgc),
+                Value::Object(None),
+                pos_gl,
+            ]),
+        )?;
+        vm.native_memory().free(gray_ptr);
+        vm.native_memory().free(mono_ptr);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_do_draw_glyph_list_lcd_rgb_bgr_and_xor() -> Result<()> {
+        use crate::sun::awt::display_state::X11GcState;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+        let pixmap = state.create_pixmap(24, 24, 32);
+        let surface = state.register_surface_for_drawable(pixmap);
+        let xgc = 88i64;
+        let lcd_ptr = strikecache::write_glyph_info(
+            vm.as_ref(),
+            4.0,
+            0.0,
+            2,
+            2,
+            6,
+            0.0,
+            0.0,
+            &[0, 0, 0, 200, 128, 64, 255, 255, 255, 10, 20, 30],
+        )?;
+
+        for (xor_mode, rgb_order) in [(false, true), (false, false), (true, true)] {
+            state.gcs.write().insert(
+                xgc,
+                X11GcState {
+                    drawable: pixmap,
+                    foreground: 0x0022_88EE,
+                    xor_mode,
+                    xor_pixel: 0x0055_5555,
+                    ..X11GcState::default()
+                },
+            );
+            let gl = make_glyph_list(&vm, &thread, vec![lcd_ptr], Some(vec![2.0, 2.0]), rgb_order)
+                .await?;
+            do_draw_glyph_list_impl(
+                &thread,
+                Parameters::new(vec![
+                    Value::Long(surface),
+                    Value::Long(xgc),
+                    Value::Object(None),
+                    gl,
+                ]),
+            )?;
+        }
+
+        vm.native_memory().free(lcd_ptr);
         Ok(())
     }
 }

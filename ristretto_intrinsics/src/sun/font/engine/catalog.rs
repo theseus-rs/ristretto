@@ -778,4 +778,186 @@ mod tests {
         );
         assert_eq!((aa, rgba), (Some(false), Some(AA_ON)));
     }
+
+    #[test]
+    fn test_scan_and_inspect_font_file_corrupt_and_ttc() {
+        let dir = tempfile::tempdir_in(crate::properties::host_temp_dir()).expect("tempdir");
+        let fonts_dir = dir.path().join("lib").join("fonts");
+        let nested_dir = fonts_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("mkdir");
+
+        // Ignored files: no extension, non-font extension
+        std::fs::write(fonts_dir.join("README"), b"ignore").expect("write");
+        std::fs::write(fonts_dir.join("notes.txt"), b"ignore").expect("write");
+        // Corrupt .ttf files exercising every early-return branch of inspect_font_file
+        std::fs::write(fonts_dir.join("short.ttf"), b"1234").expect("write");
+        std::fs::write(fonts_dir.join("trunc_ttc.ttc"), b"ttcf\0\x01\0\0\0\0\0\x02")
+            .expect("write");
+        let zero_tables: [u8; 12] = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        std::fs::write(fonts_dir.join("zero_tables.ttf"), zero_tables).expect("write");
+        let trunc_recs: [u8; 16] = [0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        std::fs::write(fonts_dir.join("trunc_recs.ttf"), trunc_recs).expect("write");
+
+        // Valid SFNT table header with 1 unknown tag -> picked.is_empty()
+        let mut no_meta = Vec::new();
+        no_meta.extend_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        no_meta.extend_from_slice(b"ZZZZ");
+        no_meta.extend_from_slice(&0u32.to_be_bytes());
+        no_meta.extend_from_slice(&28u32.to_be_bytes());
+        no_meta.extend_from_slice(&4u32.to_be_bytes());
+        no_meta.extend_from_slice(&[0u8; 4]);
+        std::fs::write(fonts_dir.join("no_meta.ttf"), no_meta).expect("write");
+
+        // Valid SFNT table header with zero-length head + truncated name table
+        let mut bad_tables = Vec::new();
+        bad_tables.extend_from_slice(&[0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
+        bad_tables.extend_from_slice(b"head");
+        bad_tables.extend_from_slice(&[0u8; 12]); // length 0 -> skipped
+        bad_tables.extend_from_slice(b"name");
+        bad_tables.extend_from_slice(&0u32.to_be_bytes());
+        bad_tables.extend_from_slice(&100u32.to_be_bytes());
+        bad_tables.extend_from_slice(&20u32.to_be_bytes()); // out of bounds -> read_exact err
+        std::fs::write(fonts_dir.join("bad_tables.ttf"), bad_tables).expect("write");
+
+        // Valid single TTF and valid 1-face TTC wrapping TEST_FONT (shifting table offsets by +16)
+        std::fs::write(nested_dir.join("good.ttf"), TEST_FONT).expect("write");
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc.extend_from_slice(&1u32.to_be_bytes());
+        ttc.extend_from_slice(&16u32.to_be_bytes()); // face 0 offset = 16
+        let mut shifted = TEST_FONT.to_vec();
+        let num_tables = usize::from(u16::from_be_bytes([
+            shifted.get(4).copied().unwrap_or(0),
+            shifted.get(5).copied().unwrap_or(0),
+        ]));
+        for i in 0..num_tables {
+            let off_pos = 12 + i * 16 + 8;
+            if let Some(slot) = shifted.get_mut(off_pos..off_pos + 4)
+                && let Ok(bytes) = <[u8; 4]>::try_from(&*slot)
+            {
+                let old = u32::from_be_bytes(bytes);
+                slot.copy_from_slice(&(old + 16).to_be_bytes());
+            }
+        }
+        ttc.extend_from_slice(&shifted);
+        let ttc_path = fonts_dir.join("collection.ttc");
+        std::fs::write(&ttc_path, &ttc).expect("write");
+
+        assert!(inspect_font_file(Path::new("/nonexistent/font.ttf")).is_empty());
+        let ttc_faces = inspect_font_file(&ttc_path);
+        assert_eq!(1, ttc_faces.len());
+
+        let catalog = OsFontCatalog::scan(Some(dir.path()));
+        assert!(
+            catalog
+                .faces
+                .iter()
+                .any(|f| f.family_name == "RistrettoTestFont")
+        );
+    }
+
+    #[test]
+    fn test_score_named_match_all_tiers() {
+        let make_face = |fam: &str, full: &str, ps: &str, fixed: bool, serif: bool, sans: bool| {
+            DiscoveredFace {
+                path: PathBuf::from("test.ttf"),
+                face_index: 0,
+                family_name: fam.to_string(),
+                style_name: "Regular".to_string(),
+                full_name: full.to_string(),
+                ps_name: ps.to_string(),
+                weight_class: 400,
+                is_bold: false,
+                is_italic: false,
+                is_fixed_pitch: fixed,
+                is_serif: serif,
+                is_sans: sans,
+            }
+        };
+
+        let sans = make_face(
+            "DejaVu Sans",
+            "DejaVu Sans Book",
+            "DejaVuSans",
+            false,
+            false,
+            true,
+        );
+        let mono = make_face(
+            "Courier New",
+            "Courier New",
+            "CourierNew",
+            true,
+            false,
+            false,
+        );
+        let serif = make_face(
+            "Times New Roman",
+            "Times New Roman",
+            "TimesNR",
+            false,
+            true,
+            false,
+        );
+        let hidden = make_face(".SFNS", ".SFNS Regular", ".SFNS", false, false, true);
+
+        // Exact full, normalized full, exact family, normalized family, substring
+        assert!(score_named_match(&sans, "DejaVu Sans Book", false, false) > 1000);
+        assert!(score_named_match(&sans, "DejaVu-Sans_Book", false, false) > 900);
+        assert!(score_named_match(&sans, "DejaVu Sans", false, false) > 750);
+        assert!(score_named_match(&sans, "DejaVu-Sans", false, false) > 700);
+        assert!(score_named_match(&sans, "DejaVu", false, false) > 400);
+
+        // Logical fallbacks: mono, serif, sans + reliable Latin boost
+        assert!(score_named_match(&mono, "Monospaced", false, false) > 250);
+        assert!(score_named_match(&serif, "Serif", false, false) > 250);
+        assert!(score_named_match(&sans, "Dialog", false, false) > 280);
+
+        // Hidden family penalty & style mismatch penalty
+        assert!(score_named_match(&hidden, "Unknown", true, true) < 0);
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn test_fontconfig_hint_alias_and_detect_helpers() {
+        let _ = detect_fontconfig_aa_hint();
+
+        // Hinting XML: conditional <match><test> skipped, unconditional <match> applied, bare <edit>
+        let (mut hinting, mut style) = (None, None);
+        let xml = concat!(
+            "<match><test name='family'><string>Foo</string></test>",
+            "<edit name='hinting'><bool>false</bool></edit></match>",
+            "<match><edit name=\"hinting\"><bool>true</bool></edit>",
+            "<edit name=\"hintstyle\"><const>hintfull</const></edit></match>",
+            "<match unclosed"
+        );
+        parse_fontconfig_hint_xml(xml, &mut hinting, &mut style);
+        assert_eq!(Some(true), hinting);
+        assert_eq!(Some("hintfull".to_string()), style);
+
+        parse_fontconfig_hint_xml(
+            "<edit name='hinting'><bool>false</bool></edit>",
+            &mut hinting,
+            &mut style,
+        );
+        assert_eq!(Some(false), hinting);
+
+        // Alias XML: sans-serif, serif, monospace, unknown, malformed/duplicates
+        let (mut sans, mut serif, mut mono) = (Vec::new(), Vec::new(), Vec::new());
+        let alias_xml = concat!(
+            "<alias><family>sans-serif</family><prefer><family>DejaVu Sans</family><family>DejaVu Sans</family><family></family><family>unclosed</prefer></alias>",
+            "<alias><family>serif</family><prefer><family>DejaVu Serif</family></prefer></alias>",
+            "<alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>",
+            "<alias><family>fantasy</family><prefer><family>Ignored</family></prefer></alias>",
+            "<alias><family>sans</family></alias>",
+            "<alias><family>sans</family><prefer>no close</alias>",
+            "<alias><family>sans</family></prefer><prefer></alias>",
+            "<alias unclosed"
+        );
+        parse_fontconfig_alias_xml(alias_xml, &mut sans, &mut serif, &mut mono);
+        assert_eq!(vec!["DejaVu Sans".to_string()], sans);
+        assert_eq!(vec!["DejaVu Serif".to_string()], serif);
+        assert_eq!(vec!["DejaVu Sans Mono".to_string()], mono);
+    }
 }

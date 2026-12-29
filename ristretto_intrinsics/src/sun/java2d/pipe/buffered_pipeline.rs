@@ -3322,4 +3322,818 @@ mod tests {
         assert_eq!(read_pixmap_pixel(vm.as_ref(), dst, 11, 11), 0xFF_FF_00_00);
         Ok(())
     }
+
+    fn flush_cmd<V: VM + ?Sized>(vm: &V, rq: &Value, cmd: &[u8]) -> Result<()> {
+        let addr = vm
+            .native_memory()
+            .allocate(cmd.len().max(1))
+            .expect("alloc");
+        vm.native_memory().write_bytes(addr, cmd);
+        let limit = i32::try_from(cmd.len()).unwrap_or(0);
+        let res = flush_buffer(vm, rq, addr, limit);
+        vm.native_memory().free(addr);
+        res
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, value: u32) {
+        buf.extend_from_slice(&value.to_ne_bytes());
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn build_paint_and_shape_cmds(
+        dst: i64,
+        tex_src: i64,
+        win_surf: i64,
+        win_handle: i64,
+    ) -> Vec<u8> {
+        let mut cmd = Vec::new();
+        // Set destination, test noops, sync, swap_buffers, scratch, dispose_config, flush_surface.
+        push_i32(&mut cmd, OP_SET_SURFACES);
+        push_i64(&mut cmd, tex_src);
+        push_i64(&mut cmd, win_surf);
+        push_i32(&mut cmd, OP_NOOP);
+        push_i32(&mut cmd, OP_RESTORE_DEVICES);
+        push_i32(&mut cmd, OP_DISABLE_CONVOLVE_OP);
+        push_i32(&mut cmd, OP_DISABLE_RESCALE_OP);
+        push_i32(&mut cmd, OP_DISABLE_LOOKUP_OP);
+        push_i32(&mut cmd, OP_SYNC);
+        push_i32(&mut cmd, OP_FLUSH_SURFACE);
+        push_i64(&mut cmd, win_surf);
+        push_i32(&mut cmd, OP_SWAP_BUFFERS);
+        push_i64(&mut cmd, win_handle);
+        push_i32(&mut cmd, OP_SET_SCRATCH_SURFACE);
+        push_i64(&mut cmd, 0x100);
+        push_i32(&mut cmd, OP_DISPOSE_CONFIG);
+        push_i64(&mut cmd, 0x100);
+
+        // Convolve / Rescale / Lookup ops (byte and short variants).
+        push_i32(&mut cmd, OP_ENABLE_CONVOLVE_OP);
+        push_i64(&mut cmd, tex_src);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        for _ in 0..4 {
+            push_f32(&mut cmd, 0.25);
+        }
+        push_i32(&mut cmd, OP_ENABLE_RESCALE_OP);
+        cmd.extend_from_slice(&[0u8; 44]);
+        push_i32(&mut cmd, OP_ENABLE_LOOKUP_OP);
+        push_i64(&mut cmd, tex_src);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0); // byte data
+        push_i32(&mut cmd, 1);
+        push_i32(&mut cmd, 3);
+        push_i32(&mut cmd, 0);
+        cmd.extend_from_slice(&[1, 2, 3, 0]); // padded to 4
+        push_i32(&mut cmd, OP_ENABLE_LOOKUP_OP);
+        push_i64(&mut cmd, tex_src);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 1); // short data
+        push_i32(&mut cmd, 1);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 0);
+        cmd.extend_from_slice(&[0u8; 4]);
+
+        // Switch to dst pixmap.
+        push_i32(&mut cmd, OP_SET_SURFACES);
+        push_i64(&mut cmd, tex_src);
+        push_i64(&mut cmd, dst);
+
+        // Empty rect clip, empty shape clip, valid shape clip, then reset clip.
+        push_i32(&mut cmd, OP_SET_RECT_CLIP);
+        push_i32(&mut cmd, 5);
+        push_i32(&mut cmd, 5);
+        push_i32(&mut cmd, 5);
+        push_i32(&mut cmd, 5);
+        push_i32(&mut cmd, OP_BEGIN_SHAPE_CLIP);
+        push_i32(&mut cmd, OP_END_SHAPE_CLIP);
+        push_i32(&mut cmd, OP_BEGIN_SHAPE_CLIP);
+        push_i32(&mut cmd, OP_SET_SHAPE_CLIP_SPANS);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 16);
+        push_i32(&mut cmd, 16);
+        push_i32(&mut cmd, 16);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 32);
+        push_i32(&mut cmd, 32);
+        push_i32(&mut cmd, OP_END_SHAPE_CLIP);
+
+        // XOR composite and reset composite.
+        push_i32(&mut cmd, OP_SET_XOR_COMPOSITE);
+        push_i32(&mut cmd, 0x00FF_00FF);
+        push_i32(&mut cmd, OP_SET_COLOR);
+        push_u32(&mut cmd, 0xFF_11_22_33);
+        push_i32(&mut cmd, OP_DRAW_PIXEL);
+        push_i32(&mut cmd, 1);
+        push_i32(&mut cmd, 1);
+        push_i32(&mut cmd, OP_RESET_COMPOSITE);
+        push_i32(&mut cmd, OP_RESET_CLIP);
+
+        // Gradient paint (non-cyclic and cyclic), draw lines (horiz, vert, diag), draw rects (0/1/tall).
+        for cyclic in [0, 1] {
+            push_i32(&mut cmd, OP_SET_GRADIENT_PAINT);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, cyclic);
+            push_f64(&mut cmd, 0.05);
+            push_f64(&mut cmd, 0.02);
+            push_f64(&mut cmd, 0.1);
+            push_u32(&mut cmd, 0xFF_FF_00_00);
+            push_u32(&mut cmd, 0xFF_00_00_FF);
+            push_i32(&mut cmd, OP_FILL_RECT);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 8);
+            push_i32(&mut cmd, 8);
+        }
+
+        // Linear gradient paint with cycle_method 0 (NO_CYCLE), 1 (REFLECT), 2 (REPEAT).
+        for cycle in [0, 1, 2] {
+            push_i32(&mut cmd, OP_SET_LINEAR_GRADIENT_PAINT);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, cycle);
+            push_i32(&mut cmd, 3);
+            push_f32(&mut cmd, 0.1);
+            push_f32(&mut cmd, 0.05);
+            push_f32(&mut cmd, -0.2);
+            push_f32(&mut cmd, 0.0);
+            push_f32(&mut cmd, 0.5);
+            push_f32(&mut cmd, 1.0);
+            push_u32(&mut cmd, 0xFF_FF_00_00);
+            push_u32(&mut cmd, 0xFF_00_FF_00);
+            push_u32(&mut cmd, 0xFF_00_00_FF);
+            push_i32(&mut cmd, OP_FILL_RECT);
+            push_i32(&mut cmd, 8);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 8);
+            push_i32(&mut cmd, 8);
+        }
+
+        // Radial gradient paint (focus_x == 0 and focus_x != 0).
+        for focus_x in [0.0f32, 0.4f32] {
+            push_i32(&mut cmd, OP_SET_RADIAL_GRADIENT_PAINT);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 2);
+            push_i32(&mut cmd, 1);
+            push_f32(&mut cmd, 0.1);
+            push_f32(&mut cmd, 0.0);
+            push_f32(&mut cmd, -1.2);
+            push_f32(&mut cmd, 0.0);
+            push_f32(&mut cmd, 0.1);
+            push_f32(&mut cmd, -1.2);
+            push_f32(&mut cmd, focus_x);
+            push_f32(&mut cmd, 0.0);
+            push_f32(&mut cmd, 1.0);
+            push_u32(&mut cmd, 0xFF_FF_FF_00);
+            push_u32(&mut cmd, 0xFF_00_FF_FF);
+            push_i32(&mut cmd, OP_FILL_RECT);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 8);
+            push_i32(&mut cmd, 12);
+            push_i32(&mut cmd, 12);
+        }
+
+        // Texture paint (filtered & nearest, plus fallback invalid src_ops).
+        for (src_id, filter) in [(tex_src, 0), (tex_src, 1), (0, 0)] {
+            push_i32(&mut cmd, OP_SET_TEXTURE_PAINT);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, filter);
+            push_i64(&mut cmd, src_id);
+            push_f64(&mut cmd, 0.25);
+            push_f64(&mut cmd, 0.0);
+            push_f64(&mut cmd, 0.0);
+            push_f64(&mut cmd, 0.0);
+            push_f64(&mut cmd, 0.25);
+            push_f64(&mut cmd, 0.0);
+            push_i32(&mut cmd, OP_FILL_RECT);
+            push_i32(&mut cmd, 16);
+            push_i32(&mut cmd, 0);
+            push_i32(&mut cmd, 8);
+            push_i32(&mut cmd, 8);
+        }
+
+        // Reset paint, draw line / rect / poly / scanlines / spans / parallelograms.
+        push_i32(&mut cmd, OP_RESET_PAINT);
+        push_i32(&mut cmd, OP_SET_COLOR);
+        push_u32(&mut cmd, 0xFF_12_34_56);
+        for (x1, y1, x2, y2) in [(1, 1, 10, 1), (2, 1, 2, 10), (1, 1, 10, 10)] {
+            push_i32(&mut cmd, OP_DRAW_LINE);
+            push_i32(&mut cmd, x1);
+            push_i32(&mut cmd, y1);
+            push_i32(&mut cmd, x2);
+            push_i32(&mut cmd, y2);
+        }
+        for (x, y, w, h) in [(1, 1, 0, 0), (2, 2, 4, 1), (3, 3, 6, 6)] {
+            push_i32(&mut cmd, OP_DRAW_RECT);
+            push_i32(&mut cmd, x);
+            push_i32(&mut cmd, y);
+            push_i32(&mut cmd, w);
+            push_i32(&mut cmd, h);
+        }
+        for is_closed in [0, 1] {
+            push_i32(&mut cmd, OP_DRAW_POLY);
+            push_i32(&mut cmd, 3);
+            push_i32(&mut cmd, is_closed);
+            push_i32(&mut cmd, 1);
+            push_i32(&mut cmd, 1);
+            for v in [0, 6, 3] {
+                push_i32(&mut cmd, v);
+            }
+            for v in [0, 0, 6] {
+                push_i32(&mut cmd, v);
+            }
+        }
+        push_i32(&mut cmd, OP_DRAW_SCANLINES);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 10);
+        push_i32(&mut cmd, 20);
+        push_i32(&mut cmd, 4);
+        push_i32(&mut cmd, 12);
+        push_i32(&mut cmd, 21);
+
+        push_i32(&mut cmd, OP_FILL_SPANS);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 1);
+        push_i32(&mut cmd, 22);
+        push_i32(&mut cmd, 8);
+        push_i32(&mut cmd, 25);
+        push_i32(&mut cmd, 10);
+        push_i32(&mut cmd, 22);
+        push_i32(&mut cmd, 14);
+        push_i32(&mut cmd, 26);
+
+        // Fill parallelograms: axis-aligned both orientations, tilted, and AA.
+        for (op, x, y, dx1, dy1, dx2, dy2) in [
+            (OP_FILL_PARALLELOGRAM, 1.0f32, 1.0, 5.0, 0.0, 0.0, 5.0),
+            (OP_FILL_PARALLELOGRAM, 1.0, 1.0, 0.0, 5.0, 5.0, 0.0),
+            (OP_FILL_PARALLELOGRAM, 4.0, 4.0, 6.0, 2.0, 1.0, 5.0),
+            (OP_FILL_AAPARALLELOGRAM, 8.0, 8.0, 6.0, 2.0, 1.0, 5.0),
+        ] {
+            push_i32(&mut cmd, op);
+            push_f32(&mut cmd, x);
+            push_f32(&mut cmd, y);
+            push_f32(&mut cmd, dx1);
+            push_f32(&mut cmd, dy1);
+            push_f32(&mut cmd, dx2);
+            push_f32(&mut cmd, dy2);
+        }
+
+        // Draw parallelograms: non-AA & AA, hollow (lw<1) & solid (lw>=1).
+        for (op, lw) in [
+            (OP_DRAW_PARALLELOGRAM, 0.25f32),
+            (OP_DRAW_PARALLELOGRAM, 1.2),
+            (OP_DRAW_AAPARALLELOGRAM, 0.25),
+            (OP_DRAW_AAPARALLELOGRAM, 1.2),
+        ] {
+            push_i32(&mut cmd, op);
+            push_f32(&mut cmd, 12.0);
+            push_f32(&mut cmd, 12.0);
+            push_f32(&mut cmd, 8.0);
+            push_f32(&mut cmd, 1.0);
+            push_f32(&mut cmd, 1.0);
+            push_f32(&mut cmd, 8.0);
+            push_f32(&mut cmd, lw);
+            push_f32(&mut cmd, lw);
+        }
+        cmd
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn build_blit_mask_glyph_cmds(
+        dst: i64,
+        tex_src: i64,
+        sw_p_data: i64,
+        gray_glyph: i64,
+        lcd_glyph: i64,
+        mono_glyph: i64,
+    ) -> Vec<u8> {
+        let mut cmd = Vec::new();
+        push_i32(&mut cmd, OP_SET_SURFACES);
+        push_i64(&mut cmd, tex_src);
+        push_i64(&mut cmd, dst);
+        push_i32(&mut cmd, OP_RESET_CLIP);
+        push_i32(&mut cmd, OP_RESET_COMPOSITE);
+        push_i32(&mut cmd, OP_SET_COLOR);
+        push_u32(&mut cmd, 0xFF_EE_33_11);
+
+        // OP_MASK_FILL with explicit mask and with mask_len = 0 (solid fill).
+        push_i32(&mut cmd, OP_MASK_FILL);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 4);
+        cmd.extend_from_slice(&[255, 128, 64, 0]);
+        push_i32(&mut cmd, OP_MASK_FILL);
+        push_i32(&mut cmd, 4);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0);
+
+        // OP_MASK_BLIT (2x2 premultiplied ARGB tile).
+        push_i32(&mut cmd, OP_MASK_BLIT);
+        push_i32(&mut cmd, 6);
+        push_i32(&mut cmd, 6);
+        push_i32(&mut cmd, 2);
+        push_i32(&mut cmd, 2);
+        for px in [
+            0xFF_11_22_33u32,
+            0x80_40_20_10,
+            0x00_00_00_00,
+            0xFF_AA_BB_CC,
+        ] {
+            push_u32(&mut cmd, px);
+        }
+
+        // OP_BLIT: sw-to-texture, scaled bilinear/bicubic, transformed (valid & singular).
+        let push_blit =
+            |cmd: &mut Vec<u8>, packed: i32, dx2: f64, dy2: f64, p_src: i64, p_dst: i64| {
+                push_i32(cmd, OP_BLIT);
+                push_i32(cmd, packed);
+                push_i32(cmd, 0);
+                push_i32(cmd, 0);
+                push_i32(cmd, 4);
+                push_i32(cmd, 4);
+                push_f64(cmd, 1.0);
+                push_f64(cmd, 1.0);
+                push_f64(cmd, dx2);
+                push_f64(cmd, dy2);
+                push_i64(cmd, p_src);
+                push_i64(cmd, p_dst);
+            };
+        push_blit(&mut cmd, 8, 5.0, 5.0, tex_src, dst); // sw-to-texture
+        push_blit(&mut cmd, 1 | (2 << 8), 9.0, 9.0, tex_src, dst); // scaled bilinear
+        push_blit(&mut cmd, 1 | (3 << 8), 7.0, 7.0, tex_src, dst); // scaled bicubic
+
+        push_i32(&mut cmd, OP_SET_TRANSFORM);
+        for v in [1.5, 0.2, -0.2, 1.5, 4.0, 4.0] {
+            push_f64(&mut cmd, v);
+        }
+        push_blit(&mut cmd, 2 | (2 << 8), 5.0, 5.0, tex_src, dst); // transformed blit
+        push_i32(&mut cmd, OP_SET_TRANSFORM);
+        for v in [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            push_f64(&mut cmd, v);
+        }
+        push_blit(&mut cmd, 2, 5.0, 5.0, tex_src, dst); // singular transform
+        push_i32(&mut cmd, OP_RESET_TRANSFORM);
+
+        // OP_SURFACE_TO_SW_BLIT (pixmap -> BufImgSurfaceData via refSet).
+        push_i32(&mut cmd, OP_SURFACE_TO_SW_BLIT);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 4);
+        push_i32(&mut cmd, 4);
+        push_i32(&mut cmd, 0);
+        push_i64(&mut cmd, dst);
+        push_i64(&mut cmd, sw_p_data);
+
+        // OP_DRAW_GLYPH_LIST: fast opaque gray, LCD RGB + BGR with custom contrast, 1-bit mono,
+        // with positions and with shape clip + translucent alpha composite.
+        push_i32(&mut cmd, OP_DRAW_GLYPH_LIST);
+        push_i32(&mut cmd, 3);
+        push_i32(&mut cmd, 4 | (140 << 8)); // rgb_order, default contrast, advance mode
+        push_f32(&mut cmd, 2.5);
+        push_f32(&mut cmd, 2.5);
+        push_i64(&mut cmd, gray_glyph);
+        push_i64(&mut cmd, lcd_glyph);
+        push_i64(&mut cmd, mono_glyph);
+
+        push_i32(&mut cmd, OP_SET_ALPHA_COMPOSITE);
+        push_i32(&mut cmd, RULE_SRC_OVER);
+        push_f32(&mut cmd, 0.5);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, OP_BEGIN_SHAPE_CLIP);
+        push_i32(&mut cmd, OP_SET_SHAPE_CLIP_SPANS);
+        push_i32(&mut cmd, 1);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 0);
+        push_i32(&mut cmd, 32);
+        push_i32(&mut cmd, 32);
+        push_i32(&mut cmd, OP_END_SHAPE_CLIP);
+        push_i32(&mut cmd, OP_DRAW_GLYPH_LIST);
+        push_i32(&mut cmd, 3);
+        push_i32(&mut cmd, 1 | (180 << 8)); // use_positions, bgr order, custom contrast
+        push_f32(&mut cmd, 1.0);
+        push_f32(&mut cmd, 10.0);
+        push_i64(&mut cmd, gray_glyph);
+        push_i64(&mut cmd, lcd_glyph);
+        push_i64(&mut cmd, mono_glyph);
+        for p in [0.0f32, 0.0, 5.0, 0.0, 10.0, 0.0] {
+            push_f32(&mut cmd, p);
+        }
+
+        // Dispose surface, invalidate context, unknown opcode.
+        push_i32(&mut cmd, OP_DISPOSE_SURFACE);
+        push_i64(&mut cmd, tex_src);
+        push_i32(&mut cmd, OP_INVALIDATE_CONTEXT);
+        push_i32(&mut cmd, 9999);
+        cmd
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_buffered_pipeline_full_opcodes_and_helpers() -> Result<()> {
+        use crate::sun::awt::display_state::test_support::headful_thread;
+        use ristretto_types::WindowId;
+
+        let (vm, _thread, _backend) = headful_thread().await?;
+        let awt = AwtDisplayState::for_vm(vm.as_ref())?;
+        let win_surf = awt.register_surface_for_backend_window(WindowId(1));
+        let win_handle = awt.native_handle_for_backend(WindowId(1)).expect("win1");
+        let null_val = Value::Object(None);
+
+        // Layer helpers, init/backing/validate/clear/texture_id.
+        let cfg = create_config_info(vm.as_ref())?;
+        let layer = create_layer(vm.as_ref())?;
+        set_layer_scale(vm.as_ref(), 0, 2.0);
+        set_layer_scale(vm.as_ref(), layer, 2.0);
+        set_layer_scale(vm.as_ref(), layer, f64::NAN);
+        set_layer_insets(vm.as_ref(), 0, 1, 1);
+        set_layer_insets(vm.as_ref(), layer, 10, 5);
+        set_layer_opaque(vm.as_ref(), 0, false);
+        set_layer_opaque(vm.as_ref(), layer, false);
+        validate_layer(vm.as_ref(), 0, &null_val)?;
+        validate_layer(vm.as_ref(), layer, &null_val)?;
+        blit_layer_texture(vm.as_ref(), 0);
+        blit_layer_texture(vm.as_ref(), layer);
+        assert!(init_flip_backbuffer(cfg));
+        assert!(!init_flip_backbuffer(0));
+        assert_eq!(get_texture_id(vm.as_ref(), 0), 0);
+
+        let dst = init_surface_ops(vm.as_ref(), &null_val, cfg, 0, layer, 0, 0, true)?;
+        assert_ne!(get_texture_id(vm.as_ref(), dst), 0);
+        assert!(!init_surface_backing(
+            vm.as_ref(),
+            &null_val,
+            0,
+            true,
+            16,
+            16
+        )?);
+        assert!(init_surface_backing(
+            vm.as_ref(),
+            &null_val,
+            dst,
+            true,
+            32,
+            32
+        )?);
+        // Drop pixmap and re-init backing to hit missing-pixmap recreation branch.
+        let dst_pid = BufferedPipelineState::for_vm(vm.as_ref())?
+            .surfaces
+            .read()
+            .get(&dst)
+            .and_then(|r| r.pixmap_id);
+        if let Some(pid) = dst_pid {
+            awt.pixmaps.write().remove(&pid);
+        }
+        assert!(init_surface_backing(
+            vm.as_ref(),
+            &null_val,
+            dst,
+            true,
+            32,
+            32
+        )?);
+
+        let tex_src = init_surface_ops(vm.as_ref(), &null_val, cfg, 0, 0, 0, 0, false)?;
+        assert!(init_surface_backing(
+            vm.as_ref(),
+            &null_val,
+            tex_src,
+            false,
+            4,
+            4
+        )?);
+        let tex_pid = BufferedPipelineState::for_vm(vm.as_ref())?
+            .surfaces
+            .read()
+            .get(&tex_src)
+            .and_then(|r| r.pixmap_id);
+        if let Some(pid) = tex_pid
+            && let Some(p) = awt.pixmaps.write().get_mut(&pid)
+        {
+            p.pixels.fill(0xFF_22_88_CC);
+        }
+
+        // Software BufferedImage SurfaceData registered in Java2DState for SURFACE_TO_SW_BLIT.
+        let bi = vm
+            .object(
+                "java/awt/image/BufferedImage",
+                "III",
+                &[4, 4, 2].map(Value::Int),
+            )
+            .await?;
+        let sw_sd = vm
+            .try_invoke(
+                "sun/awt/image/BufImgSurfaceData",
+                "createData(Ljava/awt/image/BufferedImage;)Lsun/java2d/SurfaceData;",
+                &[bi],
+            )
+            .await?;
+        let sw_p_data = sw_sd.as_object_ref()?.value("pData")?.as_i64()?;
+        validate_layer(vm.as_ref(), layer, &sw_sd)?;
+        validate_cgl_window_surface(vm.as_ref(), &null_val, 0, 0, 10, 10, true)?;
+        validate_cgl_window_surface(vm.as_ref(), &sw_sd, 1, 2, 10, 10, true)?;
+        clear_window(vm.as_ref(), &null_val)?;
+        clear_window(vm.as_ref(), &sw_sd)?;
+
+        // Also test collect_ref_set_surfaces with a mock RenderQueue-like HashSet if available,
+        // and early-return flush_buffer paths.
+        flush_buffer(vm.as_ref(), &null_val, 0, 16)?;
+        flush_buffer(vm.as_ref(), &null_val, 1, 0)?;
+
+        // Build and flush paint & shape commands.
+        let cmd1 = build_paint_and_shape_cmds(dst, tex_src, win_surf, win_handle);
+        flush_cmd(vm.as_ref(), &null_val, &cmd1)?;
+
+        // Allocate gray, LCD, and 1-bit monochrome glyphs in StrikeCache.
+        let gray_glyph = strikecache::write_glyph_info(
+            vm.as_ref(),
+            4.0,
+            0.0,
+            2,
+            2,
+            2,
+            0.0,
+            0.0,
+            &[255, 128, 64, 0],
+        )?;
+        let lcd_glyph = strikecache::write_glyph_info(
+            vm.as_ref(),
+            4.0,
+            0.0,
+            2,
+            2,
+            6,
+            0.0,
+            0.0,
+            &[255, 128, 64, 10, 20, 30, 0, 0, 0, 200, 100, 50],
+        )?;
+        let mono_glyph =
+            strikecache::write_glyph_info(vm.as_ref(), 4.0, 0.0, 8, 2, 1, 0.0, 0.0, &[0xAA, 0x55])?;
+
+        // Test direct entry points while dst is active.
+        draw_poly_direct(vm.as_ref(), &[1, 5, 3], &[1, 1, 5], 3, true, 0, 0)?;
+        draw_poly_direct(vm.as_ref(), &[1], &[1], 1, false, 0, 0)?;
+        mask_fill_direct(vm.as_ref(), 1, 1, 2, 2, 0, 2, Some(&[255, 128, 64, 0]))?;
+        mask_fill_direct(vm.as_ref(), 1, 1, 0, 0, 0, 0, None)?;
+        draw_glyph_list_direct(
+            vm.as_ref(),
+            3,
+            false,
+            true,
+            140,
+            2.0,
+            2.0,
+            &[gray_glyph, lcd_glyph, mono_glyph],
+            &[],
+        )?;
+        draw_glyph_list_direct(vm.as_ref(), 0, false, true, 140, 0.0, 0.0, &[], &[])?;
+
+        // Build and flush blit, mask, glyph, dispose, and invalidate commands.
+        let cmd2 =
+            build_blit_mask_glyph_cmds(dst, tex_src, sw_p_data, gray_glyph, lcd_glyph, mono_glyph);
+        flush_cmd(vm.as_ref(), &null_val, &cmd2)?;
+
+        // Edge cases for eval_stops (empty, single stop, u <= first_frac, u > last_frac).
+        assert_eq!(eval_stops(0, 0.5, &[], &[]), 0xFF_00_00_00);
+        assert_eq!(eval_stops(0, 0.5, &[0.0], &[0xFF_11_22_33]), 0xFF_11_22_33);
+        assert_eq!(
+            eval_stops(0, 0.1, &[0.2, 0.8], &[0xFF_AA_00_00, 0xFF_00_00_BB]),
+            0xFF_AA_00_00
+        );
+        assert_eq!(
+            eval_stops(0, 0.95, &[0.2, 0.8], &[0xFF_AA_00_00, 0xFF_00_00_BB]),
+            0xFF_00_00_BB
+        );
+
+        // Verify pixels were actually written to dst.
+        assert_ne!(read_pixmap_pixel(vm.as_ref(), dst, 1, 1), 0);
+
+        // Exercise non-null this_sd in init_surface_ops & init_surface_backing, clear_window,
+        // validate_cgl_window_surface, and collect_ref_set_surfaces with a real HashSet in refSet.
+        let non_null_p = init_surface_ops(vm.as_ref(), &sw_sd, cfg, 0, layer, 0, 0, true)?;
+        assert!(init_surface_backing(
+            vm.as_ref(),
+            &sw_sd,
+            non_null_p,
+            true,
+            8,
+            8
+        )?);
+        validate_cgl_window_surface(vm.as_ref(), &sw_sd, 1, 2, 8, 8, true)?;
+        clear_window(vm.as_ref(), &sw_sd)?;
+
+        // Restore sw_sd pData to sw_p_data and put it in a Java HashSet to test collect_ref_set_surfaces
+        sw_sd
+            .as_object_mut()?
+            .set_value("pData", Value::Long(sw_p_data))?;
+        let rq = vm
+            .object("sun/java2d/pipe/RenderQueue", "", &[] as &[Value])
+            .await
+            .ok();
+        if let Some(rq_val) = rq {
+            let _ = vm
+                .try_invoke(
+                    "sun/java2d/pipe/RenderQueue",
+                    "addReference(Ljava/lang/Object;)V",
+                    &[rq_val.clone(), sw_sd.clone()],
+                )
+                .await;
+            let refs = collect_ref_set_surfaces(&rq_val);
+            assert!(refs.contains_key(&sw_p_data));
+            // Also hit exec_surface_to_sw_blit with a valid dst in ref_map (lines 2019-2043)
+            exec_surface_to_sw_blit(vm.as_ref(), &refs, 0, 0, 0, 0, 4, 4, dst, sw_p_data)?;
+            exec_surface_to_sw_blit(vm.as_ref(), &refs, 0, 0, 100, 100, 4, 4, dst, sw_p_data)?;
+            exec_surface_to_sw_blit(vm.as_ref(), &refs, 0, 0, 0, 0, 0, 4, dst, sw_p_data)?;
+            exec_surface_to_sw_blit(vm.as_ref(), &refs, 0, 0, 0, 0, 4, 4, 0, sw_p_data)?;
+            exec_surface_to_sw_blit(vm.as_ref(), &refs, 0, 0, 0, 0, 4, 4, dst, 0)?;
+        }
+        // Invalid refSet paths on collect_ref_set_surfaces
+        assert!(collect_ref_set_surfaces(&Value::Int(0)).is_empty());
+        let plain_obj = vm.object("java/lang/Object", "", &[] as &[Value]).await?;
+        assert!(collect_ref_set_surfaces(&plain_obj).is_empty());
+
+        // Truncated command buffers for every opcode -> covers all reader.read_* else { break } arms!
+        for op in [
+            OP_SWAP_BUFFERS,
+            OP_SET_SURFACES,
+            OP_SET_SCRATCH_SURFACE,
+            OP_FLUSH_SURFACE,
+            OP_DISPOSE_SURFACE,
+            OP_SET_RECT_CLIP,
+            OP_SET_SHAPE_CLIP_SPANS,
+            OP_SET_ALPHA_COMPOSITE,
+            OP_SET_XOR_COMPOSITE,
+            OP_SET_TRANSFORM,
+            OP_SET_COLOR,
+            OP_SET_GRADIENT_PAINT,
+            OP_SET_LINEAR_GRADIENT_PAINT,
+            OP_SET_RADIAL_GRADIENT_PAINT,
+            OP_SET_TEXTURE_PAINT,
+            OP_ENABLE_CONVOLVE_OP,
+            OP_ENABLE_RESCALE_OP,
+            OP_ENABLE_LOOKUP_OP,
+            OP_DRAW_LINE,
+            OP_DRAW_RECT,
+            OP_DRAW_POLY,
+            OP_DRAW_PIXEL,
+            OP_DRAW_SCANLINES,
+            OP_DRAW_PARALLELOGRAM,
+            OP_FILL_RECT,
+            OP_FILL_SPANS,
+            OP_FILL_PARALLELOGRAM,
+            OP_COPY_AREA,
+            OP_BLIT,
+            OP_MASK_FILL,
+            OP_MASK_BLIT,
+            OP_SURFACE_TO_SW_BLIT,
+            OP_DRAW_GLYPH_LIST,
+        ] {
+            let mut trunc = Vec::new();
+            push_i32(&mut trunc, op);
+            flush_cmd(vm.as_ref(), &null_val, &trunc)?;
+        }
+        // Also partial-list truncations (count=2 with no items)
+        for op in [OP_SET_SHAPE_CLIP_SPANS, OP_DRAW_SCANLINES, OP_FILL_SPANS] {
+            let mut trunc = Vec::new();
+            push_i32(&mut trunc, op);
+            push_i32(&mut trunc, 2);
+            flush_cmd(vm.as_ref(), &null_val, &trunc)?;
+        }
+        // OP_DISPOSE_SURFACE clearing both ctx.dst_ops and ctx.src_ops
+        let mut disp_cmd = Vec::new();
+        push_i32(&mut disp_cmd, OP_SET_SURFACES);
+        push_i64(&mut disp_cmd, non_null_p);
+        push_i64(&mut disp_cmd, non_null_p);
+        push_i32(&mut disp_cmd, OP_DISPOSE_SURFACE);
+        push_i64(&mut disp_cmd, non_null_p);
+        flush_cmd(vm.as_ref(), &null_val, &disp_cmd)?;
+
+        // Edge cases in direct helpers & exec_blit / exec_copy_area when dst_ops == 0 or empty clip
+        draw_poly_direct(vm.as_ref(), &[0, 1], &[0, 1], 2, false, 0, 0)?;
+        mask_fill_direct(vm.as_ref(), 0, 0, 2, 2, 0, 2, None)?;
+        draw_glyph_list_direct(vm.as_ref(), 1, false, true, 140, 0.0, 0.0, &[0], &[])?;
+        let empty_refs = AHashMap::new();
+        let ctx_zero = BufferedContextState::default();
+        exec_copy_area(vm.as_ref(), &ctx_zero, &empty_refs, 0, 0, 0, 0, 0, 0)?;
+        exec_blit(
+            vm.as_ref(),
+            &ctx_zero,
+            &empty_refs,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0,
+            0,
+        )?;
+        exec_blit(
+            vm.as_ref(),
+            &ctx_zero,
+            &empty_refs,
+            0,
+            0,
+            0,
+            4,
+            4,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            dst,
+            dst,
+        )?;
+        exec_blit(
+            vm.as_ref(),
+            &ctx_zero,
+            &empty_refs,
+            1,
+            0,
+            0,
+            4,
+            4,
+            f64::NAN,
+            0.0,
+            1.0,
+            1.0,
+            dst,
+            dst,
+        )?;
+        // PaintSampler radial zero-radius & empty texture edge cases
+        let zero_tex = PaintSampler::Texture {
+            buffer: ArgbBuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            },
+            interp: INTERP_NEAREST,
+            xp0: 1.0,
+            xp1: 0.0,
+            xp3: 0.0,
+            yp0: 0.0,
+            yp1: 1.0,
+            yp3: 0.0,
+        };
+        assert_eq!(zero_tex.sample(0, 0), 0);
+        let rad = PaintSampler::RadialGradient {
+            cycle_method: 0,
+            m00: 1.0,
+            m01: 0.0,
+            m02: -0.5,
+            m10: 0.0,
+            m11: 1.0,
+            m12: -0.5,
+            focus_x: 0.0,
+            fractions: vec![0.0, 1.0],
+            argb_stops: vec![0xFF_00_00_00, 0xFF_FF_FF_FF],
+        };
+        let _ = rad.sample(0, 0);
+        // Empty glyph + invalid ptr + clipped glyph in draw_glyph_list_direct
+        let empty_glyph =
+            strikecache::write_glyph_info(vm.as_ref(), 0.0, 0.0, 0, 0, 0, 0.0, 0.0, &[])?;
+        let mut set_dst = Vec::new();
+        push_i32(&mut set_dst, OP_SET_SURFACES);
+        push_i64(&mut set_dst, dst);
+        push_i64(&mut set_dst, dst);
+        push_i32(&mut set_dst, OP_SET_RECT_CLIP);
+        push_i32(&mut set_dst, 0);
+        push_i32(&mut set_dst, 0);
+        push_i32(&mut set_dst, 4);
+        push_i32(&mut set_dst, 4);
+        push_i32(&mut set_dst, OP_SET_ALPHA_COMPOSITE);
+        push_i32(&mut set_dst, 3);
+        push_f32(&mut set_dst, 0.5);
+        push_i32(&mut set_dst, 0);
+        flush_cmd(vm.as_ref(), &null_val, &set_dst)?;
+        draw_glyph_list_direct(
+            vm.as_ref(),
+            4,
+            true,
+            false,
+            140,
+            0.0,
+            0.0,
+            &[0, empty_glyph, gray_glyph, lcd_glyph],
+            &[0.0, 0.0, 0.0, 0.0, 100.0, 100.0, 1.0, 1.0],
+        )?;
+        Ok(())
+    }
 }

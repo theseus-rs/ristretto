@@ -352,4 +352,69 @@ mod tests {
         assert_eq!(result, None);
         Ok(())
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_midi_in_active_handle_lifecycle() -> Result<()> {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::sync::atomic::AtomicBool;
+
+        let (vm, thread) = crate::test::thread().await?;
+        let audio = vm
+            .resource_manager()
+            .get_or_init(super::super::audio_state::AudioState::new)?;
+        let handle_id = audio.next_midi_in_id();
+        let close_signal = Arc::new(AtomicBool::new(false));
+        let mut queue = VecDeque::new();
+        queue.push_back(vec![0x90, 60, 100]);
+        let messages = Arc::new(Mutex::new(queue));
+        audio.midi_in_handles().write().insert(
+            handle_id,
+            super::super::audio_state::MidiInHandle {
+                messages: Arc::clone(&messages),
+                start_time: std::time::Instant::now(),
+                is_started: false,
+                close_signal: Arc::clone(&close_signal),
+            },
+        );
+
+        n_start(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(handle_id)]),
+        )?;
+        assert!(
+            audio
+                .midi_in_handles()
+                .read()
+                .get(&handle_id)
+                .is_some_and(|h| h.is_started)
+        );
+        let ts = n_get_time_stamp(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(handle_id)]),
+        )?
+        .expect("timestamp")
+        .as_i64()?;
+        assert!(ts >= 0);
+        n_get_messages(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(handle_id)]),
+        )?;
+        assert!(messages.lock().expect("msgs").is_empty());
+        n_stop(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(handle_id)]),
+        )?;
+        assert!(
+            audio
+                .midi_in_handles()
+                .read()
+                .get(&handle_id)
+                .is_some_and(|h| !h.is_started)
+        );
+        n_close(thread, Parameters::new(vec![Value::Long(handle_id)]))?;
+        assert!(close_signal.load(std::sync::atomic::Ordering::Relaxed));
+        Ok(())
+    }
 }

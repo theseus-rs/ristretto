@@ -761,4 +761,42 @@ mod tests {
         assert_eq!(result, Some(Value::Int(FONTCONFIG_VERSION)));
         Ok(())
     }
+
+    #[test]
+    fn test_discover_font_dirs_and_empty_write_paths() {
+        let tmp = tempfile::tempdir_in(crate::properties::host_temp_dir()).expect("tempdir");
+        let fonts_dir = tmp.path().join("lib").join("fonts");
+        let sub = fonts_dir.join("sub");
+        fs::create_dir_all(&sub).expect("mkdir");
+        fs::write(fonts_dir.join("noext"), b"x").expect("write");
+        fs::write(fonts_dir.join("notes.txt"), b"x").expect("write");
+        fs::write(sub.join("a.otf"), b"x").expect("write");
+        fs::write(sub.join("b.ttf"), b"x").expect("write");
+        let dirs = discover_font_dirs(tmp.path());
+        assert!(dirs.contains(&sub));
+    }
+
+    #[tokio::test]
+    async fn test_write_font_config_empty_faces_and_preference_bonus() -> Result<()> {
+        let (vm, thread) = crate::test::java8_thread().await?;
+        let class = thread
+            .class("sun/font/FontConfigManager$FontConfigInfo")
+            .await?;
+        let info = Value::new_object(
+            vm.garbage_collector(),
+            Reference::Object(Object::new(class)?),
+        );
+        write_font_config(
+            thread,
+            Parameters::new(vec![
+                Value::Object(None),
+                info,
+                Value::Object(None),
+                Value::from(false),
+            ]),
+            &[],
+        )
+        .await?;
+        Ok(())
+    }
 }

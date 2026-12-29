@@ -440,4 +440,103 @@ mod tests {
         vm.native_memory().free(ptr);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_glyph_pixel_readers_and_clear_cell_info() -> Result<()> {
+        let (vm, _thread) = crate::test::thread().await?;
+
+        assert!(read_glyph_info(vm.as_ref(), 0).is_none());
+        let empty_ptr = write_glyph_info(vm.as_ref(), 5.0, 0.0, 0, 0, 0, 0.0, 0.0, &[])?;
+        let empty_info = read_glyph_info(vm.as_ref(), empty_ptr).expect("empty info");
+        assert_eq!(0, empty_info.image_ptr);
+        assert!(read_glyph_pixels(vm.as_ref(), &empty_info).is_none());
+        let mut scratch = Vec::new();
+        assert!(!read_glyph_pixels_into(
+            vm.as_ref(),
+            &empty_info,
+            &mut scratch
+        ));
+
+        let pixels = vec![10u8, 20, 30, 40];
+        let ptr = write_glyph_info(vm.as_ref(), 8.0, 0.0, 2, 2, 2, 0.0, -8.0, &pixels)?;
+        let info = read_glyph_info(vm.as_ref(), ptr).expect("info");
+        assert!(read_glyph_pixels_into(vm.as_ref(), &info, &mut scratch));
+        assert_eq!(pixels, scratch);
+
+        let mut bad_info = info;
+        bad_info.image_ptr = 0x7FFF_0000;
+        assert!(!read_glyph_pixels_into(
+            vm.as_ref(),
+            &bad_info,
+            &mut scratch
+        ));
+        assert_eq!(scratch, [] as [u8; 0]);
+
+        clear_glyph_cell_info(vm.as_ref(), 0);
+        clear_glyph_cell_info(vm.as_ref(), ptr);
+        vm.native_memory().free(empty_ptr);
+        vm.native_memory().free(ptr);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_free_memory_pointers_and_null_description() -> Result<()> {
+        use crate::sun::font::engine::{
+            AA_ON, FM_OFF, FontFace, IDENTITY_2X2, ScalerContext, TEST_FONT,
+        };
+
+        let (vm, thread) = crate::test::thread().await?;
+        let engine = FontEngine::for_vm(vm.as_ref())?;
+        let face = Arc::new(FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("face"));
+        let make_ctx = || {
+            Arc::new(ScalerContext {
+                face: Arc::clone(&face),
+                glyph_tx: [12.0, 0.0, 0.0, 12.0],
+                inv_dev_tx: IDENTITY_2X2,
+                aa_hint: AA_ON,
+                fm_hint: FM_OFF,
+                boldness: 1.0,
+                italic: 0.0,
+            })
+        };
+        let ctx1 = engine.insert_context(make_ctx());
+        let ctx2 = engine.insert_context(make_ctx());
+
+        let invisible = invisible_glyph_pointer(vm.as_ref())?;
+        let ptr1 = write_glyph_info(vm.as_ref(), 6.0, 0.0, 1, 1, 1, 0.0, 0.0, &[255])?;
+        let ptr2 = write_glyph_info(vm.as_ref(), 6.0, 0.0, 1, 1, 1, 0.0, 0.0, &[255])?;
+        let long_ptrs = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0i64, invisible, ptr1]),
+        );
+        free_long_memory(
+            thread.clone(),
+            Parameters::new(vec![long_ptrs, Value::Long(ctx1)]),
+        )?;
+        assert!(engine.get_context(ctx1).is_none());
+
+        free_long_pointer(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(invisible)]),
+        )?;
+        free_long_pointer(thread.clone(), Parameters::new(vec![Value::Long(ptr2)]))?;
+
+        let int_ptrs = Value::new_object(
+            vm.garbage_collector(),
+            Reference::from(vec![0i32, 12_345i32]),
+        );
+        free_int_memory(
+            thread.clone(),
+            Parameters::new(vec![int_ptrs, Value::Long(ctx2)]),
+        )?;
+        assert!(engine.get_context(ctx2).is_none());
+        free_int_pointer(thread, Parameters::new(vec![Value::Int(12_345)]))?;
+
+        let (_vm21, thread21) = crate::test::java21_thread().await?;
+        assert_eq!(
+            None,
+            get_glyph_cache_description(thread21, Parameters::new(vec![Value::Object(None)]))?
+        );
+        Ok(())
+    }
 }

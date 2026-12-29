@@ -359,3 +359,103 @@ impl IccProfile {
         ])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_header(class: [u8; 4], cs: [u8; 4], pcs: [u8; 4]) -> [u8; 128] {
+        let mut h = [0u8; 128];
+        h[0..4].copy_from_slice(&132u32.to_be_bytes());
+        h[12..16].copy_from_slice(&class);
+        h[16..20].copy_from_slice(&cs);
+        h[20..24].copy_from_slice(&pcs);
+        h[36..40].copy_from_slice(b"acsp");
+        h
+    }
+
+    #[test]
+    fn icc_profile_validation_channels_and_tag_errors() {
+        // Color space channels including 2CLR..9CLR, ACLR..FCLR, and invalid.
+        assert_eq!(color_space_channels(CS_GRAY), Some(1));
+        assert_eq!(color_space_channels(CS_RGB), Some(3));
+        assert_eq!(color_space_channels(CS_CMYK), Some(4));
+        assert_eq!(color_space_channels(u32::from_be_bytes(*b"5CLR")), Some(5));
+        assert_eq!(color_space_channels(u32::from_be_bytes(*b"CCLR")), Some(12));
+        assert_eq!(color_space_channels(u32::from_be_bytes(*b"ZCLR")), None);
+        assert_eq!(color_space_channels(u32::from_be_bytes(*b"NOPE")), None);
+
+        // Header validation error branches.
+        assert!(IccProfile::from_bytes(&[0u8; 10]).is_err());
+        let mut bad = [0u8; 132];
+        assert!(IccProfile::from_bytes(&bad).is_err()); // bad magic
+        bad[36..40].copy_from_slice(b"acsp");
+        assert!(IccProfile::from_bytes(&bad).is_err()); // bad class
+        bad[12..16].copy_from_slice(b"mntr");
+        assert!(IccProfile::from_bytes(&bad).is_err()); // bad cs
+        bad[16..20].copy_from_slice(b"RGB ");
+        assert!(IccProfile::from_bytes(&bad).is_err()); // bad pcs
+        bad[12..16].copy_from_slice(b"link");
+        assert!(IccProfile::from_bytes(&bad).is_err()); // bad devicelink pcs
+        bad[20..24].copy_from_slice(b"CMYK");
+        bad[0..4].copy_from_slice(&132u32.to_be_bytes());
+        let link_prof = IccProfile::from_bytes(&bad).expect("valid link profile");
+        assert_eq!(link_prof.output_channels(), 4);
+
+        // Tag count overflow & invalid profile size & out-of-range tag bounds.
+        let mut big_count = bad;
+        big_count[128..132].copy_from_slice(&2000u32.to_be_bytes());
+        assert!(IccProfile::from_bytes(&big_count).is_err());
+        let mut bad_size = bad;
+        bad_size[0..4].copy_from_slice(&999u32.to_be_bytes());
+        assert!(IccProfile::from_bytes(&bad_size).is_err());
+
+        // Duplicate tag skipped + invalid tag bounds rejected.
+        let mut dup_prof = [0u8; 180];
+        let hdr = valid_header(*b"mntr", *b"RGB ", *b"XYZ ");
+        dup_prof[0..128].copy_from_slice(&hdr);
+        dup_prof[0..4].copy_from_slice(&180u32.to_be_bytes());
+        dup_prof[128..132].copy_from_slice(&2u32.to_be_bytes());
+        // Tag 0 & 1 both "desc" at offset 156, size 8.
+        for i in 0..2 {
+            let off = 132 + i * 12;
+            dup_prof
+                .get_mut(off..off + 4)
+                .expect("sig")
+                .copy_from_slice(b"desc");
+            dup_prof
+                .get_mut(off + 4..off + 8)
+                .expect("off")
+                .copy_from_slice(&156u32.to_be_bytes());
+            dup_prof
+                .get_mut(off + 8..off + 12)
+                .expect("len")
+                .copy_from_slice(&8u32.to_be_bytes());
+        }
+        let parsed = IccProfile::from_bytes(&dup_prof).expect("dup skipped");
+        assert_eq!(parsed.tags.len(), 1);
+        dup_prof[136..140].copy_from_slice(&10u32.to_be_bytes()); // offset < 132
+        assert!(IccProfile::from_bytes(&dup_prof).is_err());
+
+        // set_tag validation branches (header short, bad intent, valid header, short tag,
+        // truncated XYZ/CURV/PARA/SF32, overwrite existing tag, read_xyz_tag).
+        let mut prof = parsed;
+        assert!(prof.set_tag(IC_SIG_HEAD, vec![0u8; 10]).is_err());
+        let mut bad_intent = hdr;
+        bad_intent[66..68].copy_from_slice(&9u16.to_be_bytes());
+        assert!(prof.set_tag(IC_SIG_HEAD, bad_intent.to_vec()).is_err());
+        assert!(prof.set_tag(IC_SIG_HEAD, hdr.to_vec()).is_ok());
+        assert!(prof.set_tag(TAG_WTPT, vec![0u8; 2]).is_err());
+        assert!(prof.set_tag(TAG_WTPT, b"XYZ \0\0\0\0".to_vec()).is_err());
+        assert!(prof.set_tag(TAG_R_TRC, b"curv\0\0\0\0".to_vec()).is_err());
+        assert!(prof.set_tag(TAG_R_TRC, b"para\0\0\0\0".to_vec()).is_err());
+        assert!(prof.set_tag(TAG_R_TRC, b"sf32\0\0".to_vec()).is_err());
+        assert!(prof.read_xyz_tag(TAG_WTPT).is_none());
+        let mut wtpt = [0u8; 20];
+        wtpt[0..4].copy_from_slice(b"XYZ ");
+        wtpt[8..12].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        assert!(prof.set_tag(TAG_WTPT, wtpt.to_vec()).is_ok());
+        assert!(prof.set_tag(TAG_WTPT, wtpt.to_vec()).is_ok()); // overwrite path
+        assert!(prof.read_xyz_tag(TAG_WTPT).is_some());
+    }
+}

@@ -271,3 +271,44 @@ impl FontEngine {
 
 #[cfg(test)]
 pub(super) const TEST_FONT: &[u8] = include_bytes!("../../../tests/fixtures/RistrettoTestFont.ttf");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_font_engine_debug_surfaces_extra_fonts_and_xlfd() {
+        let engine = FontEngine::default();
+        let dbg_str = format!("{engine:?}");
+        assert!(dbg_str.contains("FontEngine"));
+
+        // Face insert + remove
+        let face = Arc::new(FontFace::from_bytes(Arc::from(TEST_FONT), 0).expect("face"));
+        let face_id = engine.insert_face(face);
+        assert!(engine.get_face(face_id).is_some());
+        engine.remove_face(face_id);
+        assert!(engine.get_face(face_id).is_none());
+
+        // Color surface glyph getters/setters including 0
+        assert_eq!(None, engine.get_color_surface_glyph(0));
+        let surface_id = engine.create_color_surface();
+        engine.set_color_surface_glyph(0, 123);
+        engine.set_color_surface_glyph(surface_id, 456);
+        assert_eq!(Some(456), engine.get_color_surface_glyph(surface_id));
+
+        // Register & unregister extra font file, load_xlfd_font, xlfd_exists
+        let tmp = tempfile::tempdir_in(crate::properties::host_temp_dir()).expect("tempdir");
+        let font_path = tmp.path().join("RistrettoTestFont.ttf");
+        std::fs::write(&font_path, TEST_FONT).expect("write");
+        let discovered = engine.register_extra_font_file(&font_path);
+        assert_eq!(1, discovered.len());
+        assert!(engine.xlfd_exists("-*-RistrettoTestFont-medium-r-normal", None));
+        assert!(engine.xlfd_exists("", None));
+        assert!(
+            engine
+                .load_xlfd_font("-*-RistrettoTestFont-medium-r-normal", None)
+                .is_some()
+        );
+        engine.unregister_extra_font_file(&font_path);
+    }
+}

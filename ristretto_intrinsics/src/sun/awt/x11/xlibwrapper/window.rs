@@ -860,3 +860,190 @@ pub fn xunmap_window<T: Thread + 'static>(
     state.push_x11_event(QueuedX11Event::UnmapNotify { window });
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sun::awt::display_state::test_support::headful_thread;
+    use ristretto_types::VM;
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn test_xlib_window_lifecycle_attributes_and_hierarchy() -> Result<()> {
+        let (vm, thread, _backend) = headful_thread().await?;
+        let state = AwtDisplayState::for_vm(vm.as_ref())?;
+
+        // Allocate XSetWindowAttributes & XWindowChanges scratch buffers
+        let attrs = alloc_x11_zeroed(vm.as_ref(), 128);
+        let changes = alloc_x11_zeroed(vm.as_ref(), 64);
+        let out_ints = alloc_x11_zeroed(vm.as_ref(), 64);
+        let out_longs = alloc_x11_zeroed(vm.as_ref(), 64);
+
+        // Create parent and child windows with event_mask (bit 11 = 1 << 11)
+        write_x11_long(vm.as_ref(), attrs + 88, 0x0FFF);
+        let parent = xcreate_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(VIRTUAL_ROOT_WINDOW),
+                Value::Int(10),
+                Value::Int(20),
+                Value::Int(100),
+                Value::Int(80),
+                Value::Int(0),
+                Value::Int(24),
+                Value::Long(1),
+                Value::Long(0),
+                Value::Long(1 << 11),
+                Value::Long(attrs),
+            ]),
+        )?
+        .expect("parent")
+        .as_i64()?;
+        let child = xcreate_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(parent),
+                Value::Int(5),
+                Value::Int(5),
+                Value::Int(30),
+                Value::Int(20),
+                Value::Int(0),
+                Value::Int(24),
+                Value::Long(1),
+                Value::Long(0),
+                Value::Long(0),
+                Value::Long(0),
+            ]),
+        )?
+        .expect("child")
+        .as_i64()?;
+
+        // XChangeWindowAttributes: background (1<<1), override_redirect (1<<9), event_mask (1<<11)
+        write_x11_long(vm.as_ref(), attrs + 8, 0x11_22_33);
+        write_x11_int(vm.as_ref(), attrs + 72, 1);
+        write_x11_long(vm.as_ref(), attrs + 88, 0xFFFF);
+        xchange_window_attributes(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(parent),
+                Value::Long((1 << 1) | (1 << 9) | (1 << 11)),
+                Value::Long(attrs),
+            ]),
+        )?;
+
+        // XConfigureWindow: ptr == 0, unknown window, and full x/y/w/h resize
+        xconfigure_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(parent),
+                Value::Long(0xF),
+                Value::Long(0),
+            ]),
+        )?;
+        xconfigure_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(999_999),
+                Value::Long(0xF),
+                Value::Long(changes),
+            ]),
+        )?;
+        write_x11_int(vm.as_ref(), changes, 15);
+        write_x11_int(vm.as_ref(), changes + 4, 25);
+        write_x11_int(vm.as_ref(), changes + 8, 120);
+        write_x11_int(vm.as_ref(), changes + 12, 90);
+        xconfigure_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(parent),
+                Value::Long(0xF),
+                Value::Long(changes),
+            ]),
+        )?;
+
+        // XMapRaised / XMapWindow (parent has child -> covers descendants loop!), XIconifyWindow,
+        // XLowerWindow, XMoveResizeWindow, XResizeWindow, XSetWindowBackground, XReparentWindow
+        xmap_raised(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(parent)]),
+        )?;
+        xiconify_window(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(parent), Value::Long(0)]),
+        )?;
+        xlower_window(
+            thread.clone(),
+            Parameters::new(vec![Value::Long(0), Value::Long(parent)]),
+        )?;
+        xmove_resize_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(parent),
+                Value::Int(20),
+                Value::Int(30),
+                Value::Int(140),
+                Value::Int(100),
+            ]),
+        )?;
+        xresize_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(parent),
+                Value::Int(150),
+                Value::Int(110),
+            ]),
+        )?;
+        xset_window_background(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(parent),
+                Value::Long(0x44_55_66),
+            ]),
+        )?;
+        xreparent_window(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(child),
+                Value::Long(parent),
+                Value::Int(2),
+                Value::Int(3),
+            ]),
+        )?;
+        // XGetGeometry for unknown window hits primary_screen fallback (lines 289-290)
+        xget_geometry(
+            thread.clone(),
+            Parameters::new(vec![
+                Value::Long(0),
+                Value::Long(999_999),
+                Value::Long(out_longs),
+                Value::Long(out_ints),
+                Value::Long(out_ints + 4),
+                Value::Long(out_ints + 8),
+                Value::Long(out_ints + 12),
+                Value::Long(out_ints + 16),
+                Value::Long(out_ints + 20),
+            ]),
+        )?;
+        // XDestroyWindow on parent (with backend_window)
+        xdestroy_window(
+            thread,
+            Parameters::new(vec![Value::Long(0), Value::Long(parent)]),
+        )?;
+        assert!(!state.windows.read().contains_key(&parent));
+
+        for p in [attrs, changes, out_ints, out_longs] {
+            vm.native_memory().free(p);
+        }
+        Ok(())
+    }
+}

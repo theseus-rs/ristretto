@@ -35,15 +35,35 @@ mod tests {
 
     #[tokio::test]
     async fn test_draw_poly() -> Result<()> {
-        let (_vm, thread) = crate::test::thread().await?;
+        use ristretto_classloader::Reference;
+        use ristretto_types::VM;
+
+        let (vm, thread) = crate::test::thread().await?;
         assert_eq!(
             draw_poly(
-                thread,
+                thread.clone(),
                 Parameters::new(vec![
                     Value::Object(None),
                     Value::Object(None),
                     Value::Int(0),
                     Value::from(false),
+                    Value::Int(0),
+                    Value::Int(0),
+                ]),
+            )?,
+            None
+        );
+        let xs = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32, 4, 2]));
+        let ys = Value::new_object(vm.garbage_collector(), Reference::from(vec![0i32, 0, 4]));
+        assert_eq!(
+            draw_poly(
+                thread,
+                Parameters::new(vec![
+                    Value::Object(None),
+                    xs,
+                    ys,
+                    Value::Int(3),
+                    Value::from(true),
                     Value::Int(0),
                     Value::Int(0),
                 ]),
