@@ -9,4 +9,5 @@ coverage:
         threshold: 0.05%
     project:
       default:
-        threshold: 0.05%
+        target: 96%
+        threshold: 0%
