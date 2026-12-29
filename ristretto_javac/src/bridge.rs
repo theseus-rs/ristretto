@@ -118,9 +118,71 @@ mod tests {
     fn validate_memory_output_options() {
         let sources = [JavaSource::new("Test", "class Test {}")];
         assert!(validate_memory_arguments(&sources, &[] as &[&str]).is_ok());
+        assert!(matches!(
+            validate_memory_arguments(&[], &[] as &[&str]),
+            Err(Error::InvalidArguments)
+        ));
+        let blank = [JavaSource::new("   ", "class Test {}")];
+        assert!(matches!(
+            validate_memory_arguments(&blank, &[] as &[&str]),
+            Err(Error::InvalidArguments)
+        ));
         for option in ["-d", "-s", "-h", "-Xstdout"] {
             let result = validate_memory_arguments(&sources, &[option]);
             assert!(matches!(result, Err(Error::InvalidArguments)));
         }
+    }
+
+    #[cfg(all(feature = "openjdk", not(target_family = "wasm")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn parse_bridge_result_validates_array_shape_and_status() {
+        use ristretto_classloader::{ObjectArray, Reference};
+        use ristretto_vm::ConfigurationBuilder;
+
+        let config = ConfigurationBuilder::new()
+            .interpreted(true)
+            .build()
+            .expect("config");
+        let vm = VM::new(config).await.expect("vm");
+        let gc = vm.garbage_collector();
+        let array_class = vm.class("[Ljava/lang/Object;").await.expect("Object[]");
+
+        let make_array = |elements: Vec<Value>| {
+            Value::try_new_object(
+                gc,
+                Reference::Array(ObjectArray {
+                    class: array_class.clone(),
+                    elements,
+                }),
+            )
+            .expect("object array")
+        };
+
+        // Empty array -> missing status
+        let empty = make_array(Vec::new());
+        let err = parse_bridge_result(&empty).unwrap_err();
+        assert!(err.to_string().contains("no status"), "{err}");
+
+        // Even-length array -> malformed (status + odd trailing element)
+        let zero = vm
+            .object("java/lang/Integer", "I", &[0i32])
+            .await
+            .expect("0");
+        let name = vm.to_object("Demo").await.expect("string");
+        let even = make_array(vec![zero.clone(), name]);
+        let err = parse_bridge_result(&even).unwrap_err();
+        assert!(err.to_string().contains("malformed output"), "{err}");
+
+        // Status-only success array -> empty CompiledClasses
+        let ok = parse_bridge_result(&make_array(vec![zero])).expect("empty compiled classes");
+        assert_eq!(ok.len(), 0);
+
+        // Non-zero exit code -> CompilationFailed
+        let one = vm
+            .object("java/lang/Integer", "I", &[1i32])
+            .await
+            .expect("1");
+        let err = parse_bridge_result(&make_array(vec![one])).unwrap_err();
+        assert!(matches!(err, Error::CompilationFailed), "{err:?}");
     }
 }

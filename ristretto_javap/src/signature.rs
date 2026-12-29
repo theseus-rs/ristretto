@@ -508,3 +508,37 @@ impl<'a> Parser<'a> {
         Some(args)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn covers_signature_parser_and_args_size_edge_cases() {
+        assert_eq!(compute_args_size("I", false), 1);
+        assert_eq!(compute_args_size("([[I[[Ljava/lang/String;[?)", true), 3);
+        assert_eq!(compute_args_size("([", true), 1);
+
+        assert!(parse_method_signature("()Vextra").is_none());
+        assert!(parse_field_type("II").is_none());
+        assert_eq!(parse_descriptor_type("V"), Some(JavaType::Void));
+        assert!(parse_field_type("L;").is_none());
+
+        assert!(Parser::new("bad").parse_type_parameters().is_none());
+        assert!(parse_class_signature("<T>Ljava/lang/Object;").is_none());
+        assert!(parse_field_type("TT").is_none());
+        assert!(parse_field_type("?").is_none());
+
+        assert!(Parser::new("bad").parse_class_type().is_none());
+        assert!(parse_field_type("Ljava/lang/String").is_none());
+        assert!(Parser::new("bad").parse_type_arguments().is_none());
+
+        let nested =
+            parse_field_type("Ljava/util/Map<Ljava/lang/String;>.Entry<Ljava/lang/Integer;>;")
+                .unwrap();
+        assert_eq!(
+            nested.format(),
+            "java.util.Map<java.lang.String>.Entry<java.lang.Integer>"
+        );
+    }
+}

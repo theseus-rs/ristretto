@@ -908,3 +908,154 @@ async fn jit_multi_thread_volatile_spin_wait_completes_without_deadlock() -> Tes
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn info_flags_and_exit_codes_from_main_and_worker() -> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let ristretto = Path::new(env!("CARGO_BIN_EXE_java"));
+
+    let help = command(ristretto, root, JAVA_25_VERSION)
+        .arg("-h")
+        .output()?;
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+
+    let version = command(ristretto, root, JAVA_25_VERSION)
+        .arg("-version")
+        .output()?;
+    assert!(version.status.success());
+    assert_ne!(String::from_utf8_lossy(&version.stdout).trim(), "");
+
+    fs::write(
+        root.join("ExitApp.java"),
+        r#"public class ExitApp {
+    public static void main(String[] args) {
+        if (args[0].equals("main-exit")) {
+            System.exit(42);
+        } else {
+            Thread t = new Thread(() -> System.exit(43));
+            t.setDaemon(false);
+            t.start();
+        }
+    }
+}
+"#,
+    )?;
+    let compile = Command::new(jdk.join("bin/javac"))
+        .current_dir(root)
+        .arg("ExitApp.java")
+        .output()?;
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let main_exit = command(ristretto, root, JAVA_25_VERSION)
+        .args(["-Xint", "-cp", ".", "ExitApp", "main-exit"])
+        .output()?;
+    assert_eq!(main_exit.status.code(), Some(42));
+
+    let worker_exit = command(ristretto, root, JAVA_25_VERSION)
+        .args(["-Xint", "-cp", ".", "ExitApp", "worker-exit"])
+        .output()?;
+    assert_eq!(worker_exit.status.code(), Some(43));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cds_dump_with_main_and_sigterm_during_main() -> TestResult {
+    let (jdk, _, _) = runtime::version_class_loader(JAVA_25_VERSION).await?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let ristretto = Path::new(env!("CARGO_BIN_EXE_java"));
+
+    fs::write(
+        root.join("CdsAndSignal.java"),
+        r#"public class CdsAndSignal {
+    public static void main(String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("sleep-main")) {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.out.println("MAIN_HOOK_RAN");
+                System.out.flush();
+            }));
+            System.out.println("SLEEPING");
+            System.out.flush();
+            Thread.sleep(60_000);
+        } else {
+            System.out.println("main-cds-ok");
+        }
+    }
+}
+"#,
+    )?;
+    let compile = Command::new(jdk.join("bin/javac"))
+        .current_dir(root)
+        .arg("CdsAndSignal.java")
+        .output()?;
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let archive = root.join("after_main.rcds");
+    let archive_arg = format!("-XX:SharedArchiveFile={}", archive.display());
+    let dump_with_main = command(ristretto, root, JAVA_25_VERSION)
+        .args([
+            "-Xint",
+            "-Xshare:dump",
+            &archive_arg,
+            "-cp",
+            ".",
+            "CdsAndSignal",
+        ])
+        .output()?;
+    assert!(
+        dump_with_main.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump_with_main.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dump_with_main.stdout).trim(),
+        "main-cds-ok"
+    );
+    assert!(archive.is_file());
+
+    #[cfg(unix)]
+    {
+        let mut child = command(ristretto, root, JAVA_25_VERSION)
+            .args(["-Xint", "-cp", ".", "CdsAndSignal", "sleep-main"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let pid = child.id();
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or("child stdout pipe not captured")?;
+        let mut reader = BufReader::new(stdout_pipe);
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line)?;
+        assert_eq!(first_line.trim(), "SLEEPING");
+
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()?;
+        assert!(kill_status.success());
+
+        let mut rest = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 0 {
+            rest.push_str(&line);
+            line.clear();
+        }
+        let status = child.wait()?;
+        assert!(rest.contains("MAIN_HOOK_RAN"), "rest={rest:?}");
+        assert_eq!(status.code(), Some(143));
+    }
+
+    Ok(())
+}

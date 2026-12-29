@@ -791,3 +791,269 @@ async fn verify_jars(jars: &[PathBuf], java_version: Option<&str>) -> bool {
     let _ = signer.shutdown().await;
     ok
 }
+
+#[cfg(test)]
+#[expect(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    #[expect(clippy::unwrap_in_result)]
+    fn options_debug_extract_host_platform_and_manifest() -> Result<()> {
+        let opts = JavaWsLaunchOptions::default();
+        let dbg = format!("{opts:?}");
+        assert!(dbg.contains("JavaWsLaunchOptions"));
+        assert!(dbg.contains("memory_class_path_len"));
+
+        assert_eq!(
+            extract_host("https://example.org:8443/app/test.jnlp").as_deref(),
+            Some("example.org")
+        );
+        assert_eq!(
+            extract_host("http://localhost/demo").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(extract_host("http:///empty"), None);
+        assert_eq!(extract_host("file:///tmp/app.jnlp"), None);
+
+        let (os, arch, locale) = current_platform_triple();
+        assert_ne!(os, "");
+        assert_ne!(arch, "");
+        assert_ne!(locale, "");
+
+        // Headless splash returns None; VirtualDisplayBackend splash creates and paints
+        let desc = JnlpDescriptor::default();
+        assert!(create_splash_window(&desc, &ristretto_types::HeadlessDisplayBackend).is_none());
+        let vdb = ristretto_vm::VirtualDisplayBackend::new(640, 480);
+        let wid = create_splash_window(&desc, &vdb);
+        assert!(wid.is_some());
+        if let Some(w) = wid {
+            let _ = vdb.destroy_window(w);
+        }
+
+        // read_jar_main_class cases
+        #[cfg(target_family = "wasm")]
+        let tmp =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))?;
+        #[cfg(not(target_family = "wasm"))]
+        let tmp = tempfile::tempdir()?;
+        assert_eq!(read_jar_main_class(&tmp.path().join("missing.jar")), None);
+
+        let jar_ok = tmp.path().join("ok.jar");
+        {
+            let f = std::fs::File::create(&jar_ok)?;
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("start ok manifest");
+            zw.write_all(b"Manifest-Version: 1.0\r\nMain-Class: com.example.Main\r\n")?;
+            zw.finish().expect("finish ok.jar");
+        }
+        assert_eq!(
+            read_jar_main_class(&jar_ok).as_deref(),
+            Some("com.example.Main")
+        );
+
+        let jar_blank = tmp.path().join("blank.jar");
+        {
+            let f = std::fs::File::create(&jar_blank)?;
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file(
+                "META-INF/MANIFEST.MF",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("start blank manifest");
+            zw.write_all(b"Manifest-Version: 1.0\r\nMain-Class:   \r\n")?;
+            zw.finish().expect("finish blank.jar");
+        }
+        assert_eq!(read_jar_main_class(&jar_blank), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn collect_resources_recursive_and_component_launch() -> Result<()> {
+        #[cfg(target_family = "wasm")]
+        let tmp =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))?;
+        #[cfg(not(target_family = "wasm"))]
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+
+        // Create local app.jar, ext.jar, native.jar, and ext.jnlp (which references itself to test cycle guard)
+        let app_jar = base.join("app.jar");
+        std::fs::write(
+            &app_jar,
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )?;
+        let ext_jar = base.join("ext.jar");
+        std::fs::write(
+            &ext_jar,
+            b"PK\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )?;
+
+        let native_jar = base.join("native.jar");
+        {
+            let f = std::fs::File::create(&native_jar)?;
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("libfoo.so", zip::write::SimpleFileOptions::default())
+                .expect("start libfoo.so");
+            zw.write_all(b"so")?;
+            zw.finish().expect("finish native.jar");
+        }
+
+        let ext_jnlp = base.join("ext.jnlp");
+        std::fs::write(
+            &ext_jnlp,
+            r#"<jnlp>
+                <resources>
+                    <jar href="ext.jar"/>
+                    <jar href="app.jar"/>
+                    <jar href=""/>
+                    <nativelib href=""/>
+                    <extension href=""/>
+                    <extension href="ext.jnlp"/>
+                    <property name="ext.prop" value="from-ext"/>
+                </resources>
+                <component-desc/>
+            </jnlp>"#,
+        )?;
+
+        let main_jnlp = base.join("main.jnlp");
+        std::fs::write(
+            &main_jnlp,
+            r#"<jnlp>
+                <information><title>Component Host</title></information>
+                <resources>
+                    <jar href="app.jar" main="true" part="core"/>
+                    <jar href="missing.jar"/>
+                    <nativelib href="native.jar"/>
+                    <nativelib href="missing-native.jar"/>
+                    <extension href="ext.jnlp"/>
+                </resources>
+                <component-desc/>
+            </jnlp>"#,
+        )?;
+
+        let (java_home, _, _) = ristretto_classloader::runtime::version_class_loader(
+            ristretto_classloader::JAVA_25_VERSION,
+        )
+        .await?;
+        let opts = JavaWsLaunchOptions {
+            java_version: Some(ristretto_classloader::JAVA_25_VERSION.to_string()),
+            java_home: Some(java_home.clone()),
+            cache_dir: Some(base.join("cache")),
+            display_backend: Some(Arc::new(ristretto_vm::VirtualDisplayBackend::new(400, 300))),
+            codebase_override: Some(format!("file://{}/", base.display())),
+            no_splash: false,
+            trust_all: true,
+            ..JavaWsLaunchOptions::default()
+        };
+        let session = JavaWebStart::launch_file(&main_jnlp, opts).await?;
+        assert!(session.vm().is_none());
+        assert!(matches!(session, JavaWsSession::Component { .. }));
+
+        // Missing file error
+        assert!(matches!(
+            JavaWebStart::launch_file(&base.join("missing.jnlp"), JavaWsLaunchOptions::default())
+                .await,
+            Err(JavaWsError::Io(_))
+        ));
+
+        // Missing main-class in <application-desc/> and JAR manifest
+        let no_main_xml = "<jnlp><application-desc/></jnlp>";
+        let opts2 = JavaWsLaunchOptions {
+            java_version: Some(ristretto_classloader::JAVA_25_VERSION.to_string()),
+            java_home: Some(java_home.clone()),
+            cache_dir: Some(base.join("cache")),
+            no_splash: true,
+            ..JavaWsLaunchOptions::default()
+        };
+        let res = JavaWebStart::launch_xml(no_main_xml, opts2).await;
+        assert!(matches!(res, Err(JavaWsError::InvalidDescriptor(_))));
+
+        // Missing main-class in <installer-desc/> hits Installer branch and returns InvalidDescriptor
+        let no_main_installer = "<jnlp><installer-desc/></jnlp>";
+        let opts_inst = JavaWsLaunchOptions {
+            java_version: Some(ristretto_classloader::JAVA_25_VERSION.to_string()),
+            java_home: Some(java_home.clone()),
+            cache_dir: Some(base.join("cache")),
+            no_splash: true,
+            ..JavaWsLaunchOptions::default()
+        };
+        let inst_res = JavaWebStart::launch_xml(no_main_installer, opts_inst).await;
+        assert!(matches!(inst_res, Err(JavaWsError::InvalidDescriptor(_))));
+
+        // J2EE permissions with corrupt JAR and no trust_prompt -> verify_jars fails -> SecurityDenied
+        let corrupt_jar = base.join("corrupt.jar");
+        std::fs::write(&corrupt_jar, b"not a zip archive")?;
+        let j2ee_xml = r#"<jnlp>
+            <information><title>J2EE</title><vendor>V</vendor></information>
+            <security><j2ee-application-client-permissions/></security>
+            <resources><jar href="corrupt.jar"/></resources>
+            <component-desc/>
+        </jnlp>"#;
+        let opts3 = JavaWsLaunchOptions {
+            java_version: Some(ristretto_classloader::JAVA_25_VERSION.to_string()),
+            java_home: Some(java_home.clone()),
+            cache_dir: Some(base.join("cache")),
+            base_dir: Some(base.to_path_buf()),
+            no_splash: true,
+            ..JavaWsLaunchOptions::default()
+        };
+        let denied = JavaWebStart::launch_xml(j2ee_xml, opts3).await;
+        assert!(matches!(denied, Err(JavaWsError::SecurityDenied(_))));
+
+        // AllPermissions with no JARs + trust_prompt approving -> Component session succeeds.
+        let approved_xml = "<jnlp>
+            <information><title>Approved</title></information>
+            <security><all-permissions/></security>
+            <component-desc/>
+        </jnlp>";
+        let mut opts_ok = JavaWsLaunchOptions {
+            java_version: Some(ristretto_classloader::JAVA_25_VERSION.to_string()),
+            java_home: Some(java_home),
+            cache_dir: Some(base.join("cache")),
+            no_splash: true,
+            trust_prompt: Some(Arc::new(|req| {
+                req.title == "Approved" && !req.jars_verified
+            })),
+            ..JavaWsLaunchOptions::default()
+        };
+        opts_ok
+            .system_properties
+            .insert("jnlp.custom".to_string(), "1".to_string());
+        let approved_session = JavaWebStart::launch_xml(approved_xml, opts_ok).await?;
+        assert!(matches!(approved_session, JavaWsSession::Component { .. }));
+
+        // compile_jnlp_runtime_classes error on nonexistent jdk
+        let bad = compile_jnlp_runtime_classes(&base.join("nonexistent-jdk")).await;
+        assert!(matches!(bad, Err(JavaWsError::Compiler(_))));
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn resolve_java_home_and_verify_jars_helpers() -> Result<()> {
+        let opts = JavaWsLaunchOptions {
+            java_version: Some(ristretto_classloader::JAVA_25_VERSION.to_string()),
+            ..JavaWsLaunchOptions::default()
+        };
+        let home = resolve_java_home(&opts).await?;
+        assert!(home.exists());
+
+        assert!(verify_jars(&[], Some(ristretto_classloader::JAVA_25_VERSION)).await);
+        let tmp = tempfile::tempdir()?;
+        assert!(
+            !verify_jars(
+                &[tmp.path().join("missing.jar")],
+                Some(ristretto_classloader::JAVA_25_VERSION),
+            )
+            .await
+        );
+        Ok(())
+    }
+}

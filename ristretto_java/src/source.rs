@@ -136,4 +136,43 @@ mod tests {
         assert_eq!("app", patch.module);
         assert_eq!(PathBuf::from("patch,files"), patch.path);
     }
+
+    #[test]
+    fn compiler_arguments_forwards_preview_classpath_and_module_sets() {
+        #[cfg(target_family = "wasm")]
+        let dir =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))
+                .expect("tempdir");
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("Preview.java");
+        std::fs::write(&src, "class Preview {}").expect("write");
+
+        let cli = Arguments::try_parse_from([
+            "java",
+            "--classpath",
+            "libs",
+            "--add-modules",
+            "java.sql",
+            "--limit-modules",
+            "java.base",
+            "--enable-preview",
+            src.to_str().expect("utf8"),
+        ])
+        .expect("valid args");
+
+        assert_eq!(file(&cli).as_deref(), src.to_str());
+        assert_eq!(
+            compiler_arguments(&cli),
+            vec![
+                "--class-path",
+                "libs",
+                "--add-modules",
+                "java.sql",
+                "--limit-modules",
+                "java.base",
+                "--enable-preview",
+            ]
+        );
+    }
 }

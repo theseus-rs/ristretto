@@ -785,3 +785,112 @@ fn read_u16_be(data: &[u8], offset: usize) -> Option<u16> {
     let lo = *data.get(offset + 1)?;
     Some(u16::from_be_bytes([hi, lo]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ristretto_classfile::attributes::{Exports, Opens, Provides, Requires};
+
+    #[test]
+    fn covers_attribute_writer_fallbacks_records_modules_and_unknowns() {
+        let mut cp = ConstantPool::default();
+        let comp_name = cp.add_utf8("items").unwrap();
+        let comp_desc = cp.add_utf8("Ljava/util/List;").unwrap();
+        let comp_sig = cp.add_utf8("Ljava/util/List<Ljava/lang/String;>;").unwrap();
+        let bad_desc = cp.add_utf8("???").unwrap();
+        let mod_target_name = cp.add_utf8("ModuleTarget").unwrap();
+        let mod_res_name = cp.add_utf8("ModuleResolution").unwrap();
+        let mod_hashes_name = cp.add_utf8("ModuleHashes").unwrap();
+        let platform = cp.add_utf8("linux-amd64").unwrap();
+
+        let mut out = String::new();
+        let mut writer = IndentWriter::new(&mut out);
+
+        // Code-level attributes are no-ops in write_attribute
+        write_attribute(
+            &mut writer,
+            &cp,
+            &Attribute::Code {
+                name_index: 1,
+                max_stack: 0,
+                max_locals: 0,
+                code: Vec::new(),
+                exception_table: Vec::new(),
+                attributes: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // Exceptions & EnclosingMethod fallbacks on invalid CP indices
+        write_exceptions(&mut writer, &cp, &[99]).unwrap();
+        write_enclosing_method(&mut writer, &cp, 99, 98).unwrap();
+
+        // Record with generic Signature + extra attribute + invalid descriptor fallback
+        write_record_attribute(
+            &mut writer,
+            &cp,
+            &[
+                Record {
+                    name_index: comp_name,
+                    descriptor_index: comp_desc,
+                    attributes: vec![
+                        Attribute::Signature {
+                            name_index: 1,
+                            signature_index: comp_sig,
+                        },
+                        Attribute::Deprecated { name_index: 1 },
+                    ],
+                },
+                Record {
+                    name_index: comp_name,
+                    descriptor_index: bad_desc,
+                    attributes: Vec::new(),
+                },
+            ],
+        )
+        .unwrap();
+
+        // Module attribute with dangling indices + empty flags
+        let module = ModuleAttribute {
+            module_name_index: 99,
+            flags: ModuleAccessFlags::empty(),
+            version_index: 0,
+            requires: vec![Requires {
+                index: 99,
+                flags: RequiresFlags::empty(),
+                version_index: 0,
+            }],
+            exports: vec![Exports {
+                index: 99,
+                flags: ExportsFlags::empty(),
+                to_index: vec![98],
+            }],
+            opens: vec![Opens {
+                index: 99,
+                flags: OpensFlags::empty(),
+                to_index: vec![98],
+            }],
+            uses: vec![99],
+            provides: vec![Provides {
+                index: 99,
+                with_index: vec![98],
+            }],
+        };
+        write_module_attribute(&mut writer, &cp, &module).unwrap();
+        write_module_packages(&mut writer, &cp, &[99]).unwrap();
+        write_module_main_class(&mut writer, &cp, 99).unwrap();
+
+        // Unknown attributes: ModuleTarget (valid + wrong len), ModuleResolution (0 + all flags + wrong len), ModuleHashes (bad len)
+        write_unknown_attribute(&mut writer, &cp, mod_target_name, &platform.to_be_bytes())
+            .unwrap();
+        write_unknown_attribute(&mut writer, &cp, mod_target_name, &[1]).unwrap();
+        write_unknown_attribute(&mut writer, &cp, mod_res_name, &0u16.to_be_bytes()).unwrap();
+        write_unknown_attribute(&mut writer, &cp, mod_res_name, &0x000Fu16.to_be_bytes()).unwrap();
+        write_unknown_attribute(&mut writer, &cp, mod_res_name, &[1]).unwrap();
+        write_unknown_attribute(&mut writer, &cp, mod_hashes_name, &[1]).unwrap();
+
+        assert!(out.contains("java.util.List<java.lang.String> items;"));
+        assert!(out.contains("??? items;"));
+        assert!(out.contains("DO_NOT_RESOLVE_BY_DEFAULT"));
+    }
+}

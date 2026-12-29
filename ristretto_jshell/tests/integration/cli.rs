@@ -99,6 +99,37 @@ fn cli_help_version_and_invalid_flag() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn cli_launcher_error_paths_and_env_vars() -> Result<(), Box<dyn Error>> {
+    // Bare -J fails during split_cli_arguments before booting a VM.
+    let bare_j = Command::new(jshell_bin()).arg("-J").output()?;
+    assert_eq!(Some(1), bare_j.status.code());
+    assert!(
+        String::from_utf8_lossy(&bare_j.stderr).contains("-J requires a runtime flag argument")
+    );
+
+    // JAVA_VERSION + CLASSPATH + malformed -J option exercises env var parsing and apply_vm_options error.
+    let bad_vm_opt = Command::new(jshell_bin())
+        .env("JAVA_VERSION", "25")
+        .env("CLASSPATH", "/tmp/test.jar")
+        .arg("-J-D=bad")
+        .output()?;
+    assert_eq!(Some(1), bad_vm_opt.status.code());
+    assert!(String::from_utf8_lossy(&bad_vm_opt.stderr).contains("invalid system property option"));
+
+    // Invalid RISTRETTO_JDK_HOME fails JShell::new cleanly without network I/O.
+    let missing_jdk = tempfile::tempdir()?;
+    let vm_fail = Command::new(jshell_bin())
+        .env_remove("RISTRETTO_JDK_25_HOME")
+        .env_remove("RISTRETTO_JDKS_DIR")
+        .env("RISTRETTO_JDK_HOME", missing_jdk.path())
+        .arg("--version")
+        .output()?;
+    assert_eq!(Some(1), vm_fail.status.code());
+    assert_ne!(String::from_utf8_lossy(&vm_fail.stderr).trim(), "");
+    Ok(())
+}
+
+#[test]
 fn cli_piped_evaluation_dash_j_startup_and_feedback_modes() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
     let startup = temp.path().join("startup.jsh");

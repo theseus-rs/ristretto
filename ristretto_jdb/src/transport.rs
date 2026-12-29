@@ -875,4 +875,331 @@ mod tests {
         b_w.write_packet(&reply).expect("send reply");
         assert_eq!(a_r.read_packet().expect("recv reply"), reply);
     }
+
+    struct ScriptedReader {
+        steps: Vec<std::io::Result<Vec<u8>>>,
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.steps.is_empty() {
+                return Ok(0);
+            }
+            match self.steps.remove(0) {
+                Ok(bytes) => {
+                    let n = bytes.len().min(buf.len());
+                    if let (Some(dst), Some(src)) = (buf.get_mut(..n), bytes.get(..n)) {
+                        dst.copy_from_slice(src);
+                    }
+                    Ok(n)
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    struct FailingWriter {
+        kind: std::io::ErrorKind,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(self.kind, "boom"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct MockStream {
+        read_data: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl Read for MockStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read_data.read(buf)
+        }
+    }
+
+    impl Write for MockStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_stream_reader_writer_debug_and_errors() {
+        let (mem_a, _mem_b) = InMemoryTransport::pair();
+        assert!(format!("{mem_a:?}").contains("InMemoryTransport"));
+
+        let pkt = Packet::Command(CommandPacket::new(
+            1,
+            CommandSet::VirtualMachine,
+            1,
+            Vec::new(),
+        ));
+        let encoded = pkt.encode().expect("encode");
+
+        // Interrupted then valid header-only packet (declared_len == HEADER_LEN)
+        let mut reader = StreamTransportReader::new(ScriptedReader {
+            steps: vec![
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "retry",
+                )),
+                Ok(encoded),
+            ],
+        });
+        assert!(format!("{reader:?}").contains("StreamTransportReader"));
+        assert_eq!(reader.read_packet().expect("header-only"), pkt);
+
+        // Invalid packet length (< HEADER_LEN)
+        let mut bad_len = [0u8; HEADER_LEN];
+        bad_len[3] = 4;
+        let mut bad_reader = StreamTransportReader::new(Cursor::new(bad_len));
+        assert!(matches!(bad_reader.read_packet(), Err(Error::Protocol(_))));
+
+        // Disconnect errors and generic IO error
+        for kind in [
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let mut r = StreamTransportReader::new(ScriptedReader {
+                steps: vec![Err(std::io::Error::new(kind, "closed"))],
+            });
+            assert!(matches!(r.read_packet(), Err(Error::Disconnected)));
+        }
+        let mut io_r = StreamTransportReader::new(ScriptedReader {
+            steps: vec![Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))],
+        });
+        assert!(matches!(io_r.read_packet(), Err(Error::Io(_))));
+
+        // Writer debug, disconnect, and generic IO errors
+        let mut w_disc = StreamTransportWriter::new(FailingWriter {
+            kind: std::io::ErrorKind::BrokenPipe,
+        });
+        assert!(format!("{w_disc:?}").contains("StreamTransportWriter"));
+        assert!(matches!(
+            w_disc.write_packet(&pkt),
+            Err(Error::Disconnected)
+        ));
+
+        let mut w_io = StreamTransportWriter::new(FailingWriter {
+            kind: std::io::ErrorKind::PermissionDenied,
+        });
+        assert!(matches!(w_io.write_packet(&pkt), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn test_handshakes_and_socket_address_edge_cases() {
+        assert_eq!(
+            parse_socket_address("*:5005", false).expect("attach wildcard"),
+            ("127.0.0.1".to_string(), 5005)
+        );
+        assert!(parse_socket_address("not-a-port", false).is_err());
+
+        // Client handshake EOF and wrong reply
+        let mut short_client = MockStream {
+            read_data: Cursor::new(b"short".to_vec()),
+            written: Vec::new(),
+        };
+        assert!(matches!(
+            client_handshake(&mut short_client),
+            Err(Error::Handshake(_))
+        ));
+
+        let mut wrong_client = MockStream {
+            read_data: Cursor::new(b"WRONG-HANDSHAK".to_vec()),
+            written: Vec::new(),
+        };
+        assert!(matches!(
+            client_handshake(&mut wrong_client),
+            Err(Error::Handshake(_))
+        ));
+
+        // Server handshake EOF and wrong incoming
+        let mut short_server = MockStream {
+            read_data: Cursor::new(b"short".to_vec()),
+            written: Vec::new(),
+        };
+        assert!(matches!(
+            server_handshake(&mut short_server),
+            Err(Error::Handshake(_))
+        ));
+
+        let mut wrong_server = MockStream {
+            read_data: Cursor::new(b"WRONG-HANDSHAK".to_vec()),
+            written: Vec::new(),
+        };
+        assert!(matches!(
+            server_handshake(&mut wrong_server),
+            Err(Error::Handshake(_))
+        ));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_socket_attach_listen_and_resolve_java() {
+        struct VecSink(Sender<Vec<u8>>);
+        impl Write for VecSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.send(buf.to_vec());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert_eq!(
+            resolve_java_binary(Some(Path::new("/custom/java"))),
+            PathBuf::from("/custom/java")
+        );
+        let resolved = resolve_java_binary(None);
+        assert!(!resolved.as_os_str().is_empty());
+
+        // Attach timeout failure against a closed loopback port
+        let ephemeral = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let closed_port = ephemeral.local_addr().expect("addr").port();
+        drop(ephemeral);
+        assert!(
+            SocketTransport::attach_with_timeout(
+                &format!("127.0.0.1:{closed_port}"),
+                Some(Duration::from_millis(200)),
+            )
+            .is_err()
+        );
+
+        // Blocking SocketListener::accept without timeout + SocketTransport::attach
+        let listener = SocketListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local");
+        let peer = thread::spawn(move || -> Result<()> {
+            let mut s = TcpStream::connect(addr)?;
+            server_handshake(&mut s)
+        });
+        let transport = listener.accept().expect("accept");
+        assert!(transport.peer_addr().is_ok());
+        peer.join().expect("join").expect("handshake");
+
+        // SocketTransport::attach against a mock server
+        let srv = TcpListener::bind(("127.0.0.1", 0)).expect("bind srv");
+        let srv_addr = srv.local_addr().expect("srv addr");
+        let srv_thread = thread::spawn(move || -> Result<()> {
+            let (mut s, _) = srv.accept()?;
+            server_handshake(&mut s)
+        });
+        let attached = SocketTransport::attach(&srv_addr.to_string()).expect("attach");
+        assert!(attached.peer_addr().is_ok());
+        srv_thread.join().expect("srv join").expect("srv hs");
+
+        // Pipe drainer handling Interrupted, data to sink, and error termination
+        let (sink_tx, sink_rx) = channel::<Vec<u8>>();
+        let drainer = spawn_pipe_drainer(
+            ScriptedReader {
+                steps: vec![
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "retry",
+                    )),
+                    Ok(b"hello".to_vec()),
+                    Err(std::io::Error::other("stop")),
+                ],
+            },
+            Some(Box::new(VecSink(sink_tx))),
+        );
+        let collected = drainer.join().expect("drainer");
+        assert_eq!(collected, Vec::<u8>::new());
+        assert_eq!(sink_rx.recv().expect("chunk"), b"hello");
+    }
+
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    #[test]
+    fn test_launching_connector_lifecycle_and_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+
+        // 1. Spawn failure (nonexistent binary)
+        let mut bad_cfg = LaunchConfig::new("Main");
+        bad_cfg.java_bin = Some(dir.path().join("no-such-java"));
+        assert!(matches!(
+            LaunchingConnector::launch(&bad_cfg),
+            Err(Error::Io(_))
+        ));
+
+        // 2. Exits immediately with empty stderr
+        let silent_exit = dir.path().join("silent.sh");
+        std::fs::write(&silent_exit, "#!/bin/sh\nexit 1\n").expect("write");
+        std::fs::set_permissions(&silent_exit, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let mut silent_cfg = LaunchConfig::new("Main");
+        silent_cfg.java_bin = Some(silent_exit);
+        silent_cfg.include_virtual_threads = true;
+        silent_cfg.suspend = false;
+        assert!(matches!(
+            LaunchingConnector::launch(&silent_cfg),
+            Err(Error::Handshake(msg)) if msg.contains("exited with status")
+        ));
+
+        // 3. Timeout waiting for connection
+        let hang = dir.path().join("hang.sh");
+        std::fs::write(&hang, "#!/bin/sh\nsleep 5\n").expect("write");
+        std::fs::set_permissions(&hang, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut timeout_cfg = LaunchConfig::new("Main");
+        timeout_cfg.java_bin = Some(hang);
+        timeout_cfg.connect_timeout = Duration::from_millis(60);
+        assert!(matches!(
+            LaunchingConnector::launch(&timeout_cfg),
+            Err(Error::Handshake(msg)) if msg.contains("timed out")
+        ));
+
+        // 4. Connects back with bad handshake
+        let bad_hs = dir.path().join("bad_hs.sh");
+        std::fs::write(
+            &bad_hs,
+            "#!/bin/sh\nPORT=$(printf '%s' \"$1\" | sed 's/.*127\\.0\\.0\\.1:\\([0-9]*\\).*/\\1/')\npython3 -c \"import socket; s=socket.create_connection(('127.0.0.1',$PORT)); s.sendall(b'BAD-HANDSHAKE!'); s.close()\"\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&bad_hs, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut hs_cfg = LaunchConfig::new("Main");
+        hs_cfg.java_bin = Some(bad_hs);
+        hs_cfg.connect_timeout = Duration::from_secs(5);
+        assert!(matches!(
+            LaunchingConnector::launch(&hs_cfg),
+            Err(Error::Handshake(_))
+        ));
+
+        // 5. Connects back with valid handshake -> test id(), kill(), and Drop cleanup
+        let good_hs = dir.path().join("good_hs.sh");
+        std::fs::write(
+            &good_hs,
+            "#!/bin/sh\nPORT=$(printf '%s' \"$1\" | sed 's/.*127\\.0\\.0\\.1:\\([0-9]*\\).*/\\1/')\npython3 -c \"import socket,time; s=socket.create_connection(('127.0.0.1',$PORT)); assert s.recv(14)==b'JDWP-Handshake'; s.sendall(b'JDWP-Handshake'); time.sleep(5)\"\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&good_hs, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut ok_cfg = LaunchConfig::new("");
+        ok_cfg.java_bin = Some(good_hs);
+        ok_cfg.connect_timeout = Duration::from_secs(5);
+        let (_transport, mut proc_handle) =
+            LaunchingConnector::launch_with_io(&ok_cfg, None, None).expect("launch ok");
+        assert!(proc_handle.id() > 0);
+        proc_handle.kill().expect("kill");
+
+        // Drop while running
+        let (_transport2, proc_handle2) =
+            LaunchingConnector::launch(&ok_cfg).expect("launch for drop");
+        drop(proc_handle2);
+    }
 }

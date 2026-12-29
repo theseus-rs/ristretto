@@ -503,7 +503,9 @@ mod tests {
         assert_eq!(parse_byte_size("5M").ok(), Some(5 * 1024 * 1024));
         assert_eq!(parse_byte_size("2GB").ok(), Some(2 * 1024 * 1024 * 1024));
         assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("MB").is_err());
         assert!(parse_byte_size("10XB").is_err());
+        assert!(parse_byte_size("99999999999999999GB").is_err());
     }
 
     #[test]
@@ -515,6 +517,10 @@ mod tests {
         assert_eq!(
             default_scrub_output_path(Path::new("recording.jfr")),
             PathBuf::from("recording-scrubbed.jfr")
+        );
+        assert_eq!(
+            default_scrub_output_path(Path::new("/tmp/recording")),
+            PathBuf::from("/tmp/recording-scrubbed.jfr")
         );
     }
 }

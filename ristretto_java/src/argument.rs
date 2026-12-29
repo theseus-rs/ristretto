@@ -949,8 +949,13 @@ impl Arguments {
 }
 
 /// Prints help for the X options.
-pub fn print_x_help(mut output: impl Write + IsTerminal) -> io::Result<()> {
-    let literal_style = if output.is_terminal() {
+pub fn print_x_help(output: impl Write + IsTerminal) -> io::Result<()> {
+    let is_terminal = output.is_terminal();
+    write_x_help(output, is_terminal)
+}
+
+fn write_x_help(mut output: impl Write, is_terminal: bool) -> io::Result<()> {
+    let literal_style = if is_terminal {
         *STYLES.get_literal()
     } else {
         Style::new()
@@ -1657,5 +1662,135 @@ mod tests {
             assert!(Arguments::try_parse_args(raw).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn preprocess_edge_cases_agents_and_double_dash() -> Result<(), clap::Error> {
+        // Empty arguments vec
+        let empty = Arguments::preprocess_and_split_args(Vec::new())?;
+        assert_eq!(empty.clap_args, Vec::<OsString>::new());
+
+        // Double dash `--` stops option parsing
+        let dd = Arguments::try_parse_args(["java", "--", "Main", "-version"])?;
+        assert_eq!(dd.mainclass.as_deref(), Some("Main"));
+        assert_eq!(dd.parameters, Some(vec!["-version".to_owned()]));
+
+        // `-javaagent` with `=options` and with empty jar path
+        let agent = Arguments::try_parse_args([
+            "java",
+            "-javaagent:agent.jar=key=val",
+            "-javaagent:",
+            "-agentlib:profiler",
+            "Main",
+        ])?;
+        assert_eq!(agent.java_agents.len(), 1);
+        let ja = agent.java_agents.first().expect("java agent");
+        assert_eq!(ja.jar_path(), std::path::Path::new("agent.jar"));
+        assert_eq!(ja.options(), Some("key=val"));
+        assert_eq!(agent.native_agents.len(), 1);
+        assert_eq!(
+            agent.native_agents.first().expect("native agent").options(),
+            None
+        );
+
+        // Invalid `-agentlib:` and `-agentpath:` specs
+        assert!(Arguments::try_parse_args(["java", "-agentlib:", "Main"]).is_err());
+        assert!(Arguments::try_parse_args(["java", "-agentpath:", "Main"]).is_err());
+
+        // Missing value after `-jar` / `-m`
+        assert!(Arguments::try_parse_args(["java", "-jar"]).is_err());
+        assert!(Arguments::try_parse_args(["java", "-m"]).is_err());
+
+        // `-help` normalization and `-cp=` / `-classpath=` / `-class-path=` through clap path
+        let help = Arguments::try_parse_args(["java", "-help"])?;
+        assert!(help.help);
+        let cp_eq =
+            Arguments::try_parse_with_clap(["java", "-cp=a", "Main"].map(OsString::from).to_vec())?;
+        assert_eq!(cp_eq.classpath.as_deref(), Some(OsStr::new("a")));
+        let unknown_eq = Arguments::try_parse_with_clap(
+            ["java", "-ea", "-unknown=1", "Main"]
+                .map(OsString::from)
+                .to_vec(),
+        );
+        assert!(unknown_eq.is_err());
+
+        // Non-UTF-8 option starting with `-`
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = vec![
+                OsString::from("java"),
+                OsString::from_vec(vec![b'-', 0xFF]),
+                OsString::from("Main"),
+            ];
+            assert!(Arguments::try_parse_args(raw).is_err());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn print_x_help_terminal_styling_and_write_errors() {
+        struct FakeWriter {
+            fail_on_write: Option<usize>,
+            writes: usize,
+            buf: Vec<u8>,
+        }
+
+        impl Write for FakeWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let current = self.writes;
+                self.writes += 1;
+                if self.fail_on_write == Some(current) {
+                    return Err(io::Error::other("simulated terminal write error"));
+                }
+                self.buf.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Public print_x_help with a real File (implements Write + IsTerminal)
+        #[cfg(target_family = "wasm")]
+        let dir = tempfile::tempdir_in(env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))
+            .expect("tempdir");
+        #[cfg(not(target_family = "wasm"))]
+        let dir = tempfile::tempdir().expect("tempdir");
+        let help_path = dir.path().join("xhelp.txt");
+        let file = std::fs::File::create(&help_path).expect("create file");
+        print_x_help(file).expect("print_x_help to file");
+        assert!(
+            std::fs::read_to_string(&help_path)
+                .expect("read file")
+                .contains("-Xbatch")
+        );
+
+        // Terminal output uses ANSI styling
+        let mut tty = FakeWriter {
+            fail_on_write: None,
+            writes: 0,
+            buf: Vec::new(),
+        };
+        write_x_help(&mut tty, true).expect("tty x help");
+        let rendered = String::from_utf8(tty.buf).expect("utf8");
+        assert!(rendered.contains("-Xbatch"));
+        assert!(rendered.contains("-Xverify"));
+        let total_writes = tty.writes;
+
+        // Failing at every write call propagates IO error cleanly across every writeln!
+        for fail_idx in 0..total_writes {
+            let mut failing = FakeWriter {
+                fail_on_write: Some(fail_idx),
+                writes: 0,
+                buf: Vec::new(),
+            };
+            assert!(
+                write_x_help(&mut failing, true).is_err(),
+                "expected failure at write {fail_idx}"
+            );
+        }
     }
 }

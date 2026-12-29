@@ -1092,3 +1092,384 @@ fn configure_merges_disjoint_inputs_and_rejects_ambiguous_controls() {
         assert!(!dir.path().join("ambiguous.jfc").exists());
     }
 }
+
+fn build_minimal_cli_chunk(start_nanos: i64) -> Vec<u8> {
+    use ristretto_jfr::leb128::{write_i64, write_sized_record, write_string};
+    use ristretto_jfr::{
+        CHUNK_HEADER_SIZE, ChunkHeader, FEATURE_COMPRESSED_INTEGERS, FEATURE_FINAL_CHUNK,
+        FILE_STATE_COMPLETE, Metadata,
+    };
+
+    let metadata = Metadata::built_in_default();
+    let meta_payload = metadata.to_binary(true);
+    let mut meta_body = Vec::new();
+    write_i64(&mut meta_body, 0, true);
+    write_i64(&mut meta_body, 0, true);
+    write_i64(&mut meta_body, 0, true);
+    write_i64(&mut meta_body, 0, true);
+    meta_body.extend_from_slice(&meta_payload);
+    let mut meta_rec = Vec::new();
+    write_sized_record(&mut meta_rec, &meta_body, true);
+
+    let os_id = metadata
+        .get_by_name("jdk.OSInformation")
+        .map_or(103, |td| td.id);
+    let mut os_body = Vec::new();
+    write_i64(&mut os_body, os_id, true);
+    write_i64(&mut os_body, 1_000, true);
+    write_string(&mut os_body, Some("Linux 6.0"), true);
+    let mut os_rec = Vec::new();
+    write_sized_record(&mut os_rec, &os_body, true);
+
+    let jvm_id = metadata
+        .get_by_name("jdk.JVMInformation")
+        .map_or(102, |td| td.id);
+    let mut jvm_body = Vec::new();
+    write_i64(&mut jvm_body, jvm_id, true);
+    write_i64(&mut jvm_body, 2_000, true);
+    write_string(&mut jvm_body, Some("Ristretto"), true);
+    write_string(&mut jvm_body, Some("25"), true);
+    write_string(&mut jvm_body, Some("-Xmx1g"), true);
+    write_string(&mut jvm_body, Some(""), true);
+    write_string(&mut jvm_body, Some("App"), true);
+    write_i64(&mut jvm_body, 1_700_000_000_000, true);
+    write_i64(&mut jvm_body, 42, true);
+    let mut jvm_rec = Vec::new();
+    write_sized_record(&mut jvm_rec, &jvm_body, true);
+
+    let mut chunk = vec![0u8; CHUNK_HEADER_SIZE];
+    let meta_offset = chunk.len() as u64;
+    chunk.extend_from_slice(&meta_rec);
+    chunk.extend_from_slice(&os_rec);
+    chunk.extend_from_slice(&jvm_rec);
+
+    let header = ChunkHeader {
+        major_version: 2,
+        minor_version: 1,
+        chunk_size: chunk.len() as u64,
+        constant_pool_offset: 0,
+        metadata_offset: meta_offset,
+        start_nanos,
+        duration_nanos: 1_000_000_000,
+        start_ticks: 0,
+        ticks_per_second: 1_000_000_000,
+        file_state: FILE_STATE_COMPLETE,
+        features: FEATURE_COMPRESSED_INTEGERS | FEATURE_FINAL_CHUNK,
+    };
+    if let Some(slot) = chunk.get_mut(..CHUNK_HEADER_SIZE) {
+        slot.copy_from_slice(&header.encode());
+    }
+    chunk
+}
+
+#[test]
+fn test_cli_in_process_recording_commands_and_errors() {
+    let tmp = create_tempdir().expect("tempdir");
+    let c1 = build_minimal_cli_chunk(1_700_000_000_000_000_000);
+    let c2 = build_minimal_cli_chunk(1_700_000_005_000_000_000);
+    let single_path = tmp.path().join("single.jfr");
+    std::fs::write(&single_path, &c1).expect("write single");
+    let single = single_path.to_str().expect("utf8");
+
+    // help: bare `help` and unknown topic
+    let (code, out, err) = run_in_process(&["help"], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("Commands:"));
+    let (code, _, err) = run_in_process(&["help", "no-such-cmd"], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unknown command 'no-such-cmd'"));
+
+    // print: all format flags, --categories, --events, --stack-depth, --unknown, missing file
+    let (code, out, err) = run_in_process(&["print", "--categories", "JVM", single], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("jdk.JVMInformation"));
+    let (code, _, err) = run_in_process(
+        &[
+            "print",
+            "--exact",
+            "--events",
+            "jdk.JVMInformation",
+            "--stack-depth",
+            "2",
+            single,
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    let (code, _, err) = run_in_process(&["print", "--json", single], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    let (code, _, err) = run_in_process(&["print", "--xml", single], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    let (code, _, err) = run_in_process(&["print", "--bogus", single], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unknown option '--bogus'"));
+    let (code, _, err) = run_in_process(&["print", "--json"], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("missing file"));
+
+    // summary & metadata in-process
+    let (code, out, err) = run_in_process(&["summary", single], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("Version: 2.1"));
+    assert!(out.contains("jdk.JVMInformation"));
+
+    let (code, out, err) = run_in_process(&["metadata"], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("class JVMInformation"));
+    let (code, out, err) = run_in_process(&["metadata", "--categories", "OS", single], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("class OSInformation"));
+    let (code, _, err) = run_in_process(&["metadata", "--bogus"], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unknown option '--bogus'"));
+
+    // view in-process (all options + unknown option)
+    let (code, _, err) = run_in_process(
+        &[
+            "view",
+            "--verbose",
+            "--width",
+            "80",
+            "--cell-height",
+            "2",
+            "--truncate",
+            "beginning",
+            "types",
+            single,
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    let (code, _, err) = run_in_process(&["view", "--bogus", "types", single], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unknown option '--bogus'"));
+
+    // assemble: success and error in-process
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    std::fs::write(repo.join("chunk1.jfr"), &c1).expect("chunk1");
+    std::fs::write(repo.join("chunk2.jfr"), &c2).expect("chunk2");
+    let assembled = tmp.path().join("assembled.jfr");
+    let (code, out, err) = run_in_process(
+        &[
+            "assemble",
+            repo.to_str().expect("utf8"),
+            assembled.to_str().expect("utf8"),
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("Assembling files..."));
+    assert!(out.contains("Finished."));
+    let missing_repo = tmp.path().join("missing_repo");
+    let (code, _, err) = run_in_process(
+        &[
+            "assemble",
+            missing_repo.to_str().expect("utf8"),
+            assembled.to_str().expect("utf8"),
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("jfr assemble:"));
+}
+
+#[test]
+fn test_cli_in_process_disassemble_scrub_and_configure() {
+    let tmp = create_tempdir().expect("tempdir");
+    let c1 = build_minimal_cli_chunk(1_700_000_000_000_000_000);
+    let c2 = build_minimal_cli_chunk(1_700_000_005_000_000_000);
+    let single_path = tmp.path().join("single.jfr");
+    let multi_path = tmp.path().join("multi.jfr");
+    std::fs::write(&single_path, &c1).expect("write single");
+    std::fs::write(&multi_path, [c1.as_slice(), c2.as_slice()].concat()).expect("write multi");
+    let single = single_path.to_str().expect("utf8");
+    let multi = multi_path.to_str().expect("utf8");
+
+    // disassemble: --max-chunks, --max-size, --unknown, and error in-process
+    let dis_chunks_dir = tmp.path().join("dis_chunks");
+    let (code, out, err) = run_in_process(
+        &[
+            "disassemble",
+            "--output",
+            dis_chunks_dir.to_str().expect("utf8"),
+            "--max-chunks",
+            "1",
+            multi,
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("File consists of 2 chunks"));
+    assert!(out.contains("Writing "));
+
+    let dis_size_dir = tmp.path().join("dis_size");
+    let (code, out, err) = run_in_process(
+        &[
+            "disassemble",
+            "--output",
+            dis_size_dir.to_str().expect("utf8"),
+            "--max-size",
+            "100",
+            multi,
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("split into 2 files"));
+
+    let (code, _, err) = run_in_process(&["disassemble", "--bogus", multi], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unknown option '--bogus'"));
+    let (code, _, err) = run_in_process(
+        &[
+            "disassemble",
+            "--output",
+            dis_size_dir.to_str().expect("utf8"),
+            "--max-chunks",
+            "5",
+            single,
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("jfr disassemble:"));
+
+    // scrub: all 6 filter flags, explicit output, default output, and unknown option in-process
+    let scrubbed = tmp.path().join("scrubbed.jfr");
+    let (code, out, err) = run_in_process(
+        &[
+            "scrub",
+            "--include-events",
+            "jdk.*",
+            "--exclude-events",
+            "jdk.OSInformation",
+            "--include-categories",
+            "JVM,OS",
+            "--exclude-categories",
+            "Flight Recorder",
+            "--exclude-threads",
+            "ignored",
+            single,
+            scrubbed.to_str().expect("utf8"),
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("Scrubbed recording file written to:"));
+    assert!(out.contains("jdk.OSInformation 1/1"));
+
+    let (code, _, err) = run_in_process(&["scrub", "--include-threads", "worker", single], "");
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(tmp.path().join("single-scrubbed.jfr").exists());
+
+    let (code, _, err) = run_in_process(&["scrub", "--bogus", single], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unknown option '--bogus'"));
+}
+
+#[test]
+fn test_cli_in_process_configure_variants_and_interactive() {
+    let tmp = create_tempdir().expect("tempdir");
+
+    let (code, _, err) = run_in_process(&["configure", "--bogus"], "");
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("unknown option '--bogus'"));
+
+    let cfg_default = tmp.path().join("cfg_default.jfc");
+    let (code, out, err) = run_in_process(
+        &[
+            "configure",
+            "--verbose",
+            "--output",
+            cfg_default.to_str().expect("utf8"),
+            "jdk.ThreadStart#enabled=false",
+            "gc=high",
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("jdk.ThreadStart#enabled = true -> false"));
+    assert!(out.contains("jdk.GCPhaseParallel#enabled = false -> true"));
+
+    let cfg_quiet = tmp.path().join("cfg_quiet.jfc");
+    let (code, _, err) = run_in_process(
+        &[
+            "configure",
+            "--input",
+            "default,none",
+            "--output",
+            cfg_quiet.to_str().expect("utf8"),
+            "jdk.ThreadStart#enabled=false",
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+
+    let cfg_profile = tmp.path().join("cfg_profile.jfc");
+    let (code, _, err) = run_in_process(
+        &[
+            "configure",
+            "--input",
+            "profile",
+            "--output",
+            cfg_profile.to_str().expect("utf8"),
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+
+    let (code, _, err) = run_in_process(
+        &[
+            "configure",
+            "--input",
+            "definitely_missing.jfc",
+            "--output",
+            cfg_profile.to_str().expect("utf8"),
+        ],
+        "",
+    );
+    assert_eq!(code, EXIT_ERROR);
+    assert!(err.contains("could not find input configuration file"));
+
+    let interactive_in = tmp.path().join("interactive_in.jfc");
+    let interactive_out = tmp.path().join("interactive_out.jfc");
+    std::fs::write(
+        &interactive_in,
+        r#"<configuration version="2.0" label="Interactive">
+  <event name="jdk.ThreadSleep">
+    <setting name="enabled" control="capture">false</setting>
+    <setting name="threshold" control="latency">20 ms</setting>
+  </event>
+  <control>
+    <flag name="capture" label="Capture">false</flag>
+    <text name="latency" label="Latency" contentType="timespan">20 ms</text>
+  </control>
+</configuration>"#,
+    )
+    .expect("write interactive jfc");
+    let (code, out, err) = run_in_process(
+        &[
+            "configure",
+            "--interactive",
+            "--input",
+            interactive_in.to_str().expect("utf8"),
+            "--output",
+            interactive_out.to_str().expect("utf8"),
+        ],
+        "true\n5ms\n",
+    );
+    assert_eq!(code, EXIT_SUCCESS, "{err}");
+    assert!(out.contains("Capture (true/false) [false]: "));
+    assert!(out.contains("Latency [20 ms]: "));
+    let updated = ristretto_jfr::Configuration::from_file(&interactive_out).expect("parse updated");
+    let sleep_ev = updated.events.get("jdk.ThreadSleep").expect("ThreadSleep");
+    assert_eq!(
+        sleep_ev.settings.get("enabled").map(|s| s.value.as_str()),
+        Some("true")
+    );
+    assert_eq!(
+        sleep_ev.settings.get("threshold").map(|s| s.value.as_str()),
+        Some("5 ms")
+    );
+}

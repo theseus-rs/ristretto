@@ -174,6 +174,22 @@ impl Debug for Javadoc {
     }
 }
 
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn test_is_java_8_version() {
+        assert!(is_java_8_version("8"));
+        assert!(is_java_8_version("8u402"));
+        assert!(is_java_8_version("1.8.0_402"));
+        assert!(!is_java_8_version("11"));
+        assert!(!is_java_8_version("17.0.21"));
+        assert!(!is_java_8_version("25.0.5"));
+        assert!(!is_java_8_version("invalid"));
+    }
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
@@ -183,10 +199,27 @@ mod tests {
     async fn test_shutdown_releases_vm() -> Result<(), JavadocError> {
         let configuration = ConfigurationBuilder::new().interpreted(true).build()?;
         let javadoc = Javadoc::new(configuration).await?;
+        assert!(format!("{javadoc:?}").contains("Javadoc"));
+        assert_ne!(javadoc.java_version(), "");
         javadoc.generate(&["--version"]).await?;
         let vm = Arc::downgrade(&javadoc.vm);
         javadoc.shutdown().await?;
         assert!(vm.upgrade().is_none(), "javadoc VM survived shutdown");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test asserts Javadoc::default initializes and runs"
+    )]
+    async fn test_default_creates_instance() -> Result<(), JavadocError> {
+        let javadoc = Javadoc::default().await?;
+        assert!(format!("{javadoc:?}").contains("Javadoc"));
+        assert_ne!(javadoc.java_version(), "");
+        assert!(javadoc.java_major_version() >= 8);
+        javadoc.generate(&["--version"]).await?;
+        javadoc.shutdown().await?;
         Ok(())
     }
 }

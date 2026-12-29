@@ -330,3 +330,73 @@ pub(super) fn split_shell_words(input: &str) -> Vec<String> {
     }
     words
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn test_parse_args_all_flags_and_connector_edge_cases() {
+        let o = parse_args(&vec_s(&[
+            "-dbgtrace",
+            "-tclient",
+            "-tserver",
+            "-v",
+            "-verbose",
+            "-verbose:gc",
+            "--java",
+            "/opt/jdk/bin/java",
+            "Main",
+        ]))
+        .expect("flags");
+        assert_eq!(o.dbgtrace, 1);
+        assert_eq!(o.java_bin, Some(PathBuf::from("/opt/jdk/bin/java")));
+        assert_eq!(o.main_class.as_deref(), Some("Main"));
+        assert_eq!(o.main_args, Vec::<String>::new());
+        assert!(o.vm_options.contains(&"-client".to_string()));
+        assert!(o.vm_options.contains(&"-server".to_string()));
+        assert!(o.vm_options.contains(&"-verbose".to_string()));
+        assert!(o.vm_options.contains(&"-verbose:gc".to_string()));
+
+        assert!(parse_args(&vec_s(&["-R"])).is_err());
+        assert!(parse_args(&vec_s(&["-sourcepath"])).is_err());
+        assert!(parse_args(&vec_s(&["-listen"])).is_err());
+        assert!(parse_args(&vec_s(&["-connect"])).is_err());
+        assert!(parse_args(&vec_s(&["-cp"])).is_err());
+
+        assert_eq!(parse_u32_flag("0x10").expect("hex"), 16);
+        assert_eq!(parse_u32_flag("0X1A").expect("HEX"), 26);
+
+        let launch_vmexec = parse_args(&vec_s(&[
+            "-connect",
+            "com.sun.jdi.CommandLineLaunch:vmexec=/custom/java,options=\"-ea,-Xmx32m\",main=,includevirtualthreads=n",
+        ]))
+        .expect("vmexec only");
+        assert_eq!(launch_vmexec.java_bin, Some(PathBuf::from("/custom/java")));
+        assert_eq!(launch_vmexec.vm_options, vec!["-ea,-Xmx32m"]);
+        assert_eq!(launch_vmexec.main_class, None);
+        assert!(!launch_vmexec.track_all_threads);
+
+        let listen_kv = parse_args(&vec_s(&[
+            "-connect",
+            "com.sun.jdi.SocketListen:ignored_no_eq,port=5005",
+        ]))
+        .expect("listen kv");
+        assert_eq!(
+            listen_kv.mode,
+            ConnectMode::Listen {
+                address: "5005".to_string(),
+                timeout_ms: None,
+            }
+        );
+
+        assert_eq!(
+            split_shell_words("a   b  'c d'  \"e f\""),
+            vec!["a", "b", "c d", "e f"]
+        );
+    }
+}

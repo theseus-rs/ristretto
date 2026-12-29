@@ -606,4 +606,194 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn for_class_and_normalized_name() {
+        let small = AppletDescriptor::for_class("pkg/MyApplet.CLASS", 10, 12);
+        assert_eq!(small.width, 64);
+        assert_eq!(small.height, 48);
+        assert_eq!(small.normalized_class_name(), "pkg.MyApplet");
+        assert!(small.raw_tag.contains("pkg/MyApplet.CLASS"));
+
+        let normal = AppletDescriptor::for_class("  PlainApplet  ", 800, 600);
+        assert_eq!(normal.width, 800);
+        assert_eq!(normal.height, 600);
+        assert_eq!(normal.normalized_class_name(), "PlainApplet");
+    }
+
+    #[test]
+    fn parses_applet_edge_cases_and_java_params() {
+        let html = r#"
+            <> <!bad>
+            <applet code="SelfClosing.class" width="100px" height="80px" hspace="5px" vspace="6" alt="alt text" align="left" mayscript / />
+            <applet width="200" height="150"></applet>
+            <applet width="0" height="bad">
+                <!-- comment inside applet -->
+                <>
+                <applet code="Nested.class"></applet>
+                <param name="java_code" value="ParamCode.class" />
+                <param name="java_codebase" value="cb/" />
+                <param name="java_archive" value="a.jar b.jar" />
+                <param name="java_object" value="state.ser" />
+                <param name="empty_val" />
+                <param name="entities" value="&quot;&apos;&#39;&lt;&gt;&amp;" />
+            </applet>
+            <!-- unterminated comment
+        "#;
+        let applets = parse_html(html);
+        assert_eq!(applets.len(), 2);
+        let first = applets.first();
+        assert!(first.is_some());
+        if let Some(a) = first {
+            assert_eq!(a.normalized_class_name(), "SelfClosing");
+            assert_eq!(a.width, 100);
+            assert_eq!(a.height, 80);
+            assert_eq!(a.hspace, 5);
+            assert_eq!(a.vspace, 6);
+            assert_eq!(a.alt.as_deref(), Some("alt text"));
+            assert_eq!(a.align.as_deref(), Some("left"));
+        }
+        let second = applets.get(1);
+        assert!(second.is_some());
+        if let Some(a) = second {
+            assert_eq!(a.normalized_class_name(), "ParamCode");
+            assert_eq!(a.codebase.as_deref(), Some("cb/"));
+            assert_eq!(a.archives, vec!["a.jar", "b.jar"]);
+            assert_eq!(a.serialized_object.as_deref(), Some("state.ser"));
+            assert_eq!(a.width, 400);
+            assert_eq!(a.height, 300);
+            assert_eq!(a.parameters.get("empty_val").map(String::as_str), Some(""));
+            assert_eq!(
+                a.parameters.get("entities").map(String::as_str),
+                Some("\"''<>&")
+            );
+        }
+    }
+
+    #[test]
+    fn parses_object_variants_and_non_java_objects() {
+        let html = r#"
+            <object type="image/svg+xml" data="img.svg"></object>
+            <object classid="java:SelfObj.class" id="obj1" />
+            <object classid="clsid:8AD9C840-044E-11D1-B3E9-00805F499D93" codebase="objcb/">
+                <param name="JAVA_CODE" value="ClsidApplet.class">
+                <param name="java_archive" value="one.jar,two.jar">
+            </object>
+            <object type="application/x-java-bean">
+                <param name="object" value="bean.ser">
+            </object>
+            <object type="application/x-java-applet"></object>
+            <object classid="JAVA:UpperClassId.class" archive="u.jar">
+                <param name="codebase" value="uppercb/">
+            </object>
+            <object>
+                <param name="code" value="ParamOnlyObject.class">
+            </object>
+        "#;
+        let applets = parse_html(html);
+        assert_eq!(applets.len(), 5);
+        assert_eq!(
+            applets.first().map(AppletDescriptor::normalized_class_name),
+            Some("SelfObj".to_string())
+        );
+        assert_eq!(
+            applets.first().and_then(|a| a.name.as_deref()),
+            Some("obj1")
+        );
+        assert_eq!(
+            applets.get(1).map(AppletDescriptor::normalized_class_name),
+            Some("ClsidApplet".to_string())
+        );
+        assert_eq!(
+            applets.get(1).map(|a| a.archives.clone()),
+            Some(vec!["one.jar".to_string(), "two.jar".to_string()])
+        );
+        assert_eq!(
+            applets.get(2).and_then(|a| a.serialized_object.as_deref()),
+            Some("bean.ser")
+        );
+        assert_eq!(
+            applets.get(3).map(AppletDescriptor::normalized_class_name),
+            Some("UpperClassId".to_string())
+        );
+        assert_eq!(
+            applets.get(3).and_then(|a| a.codebase.as_deref()),
+            Some("uppercb/")
+        );
+        assert_eq!(
+            applets.get(4).map(AppletDescriptor::normalized_class_name),
+            Some("ParamOnlyObject".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_embed_variants_and_malformed_tags() {
+        let html = r#"
+            <embed type="application/x-shockwave-flash" src="movie.swf">
+            <embed type="application/x-java-applet">
+            <embed type="application/x-java-bean" java_object="bean.ser" java_codebase="ecb/" java_archive="e.jar" custom="yes">
+            <embed java_code="CodeOnlyEmbed.class" alt="embed-alt">
+            <applet code="Unclosed.class"><!-- unterminated inside applet
+        "#;
+        let applets = parse_html(html);
+        assert_eq!(applets.len(), 3);
+        assert_eq!(
+            applets.first().and_then(|a| a.serialized_object.as_deref()),
+            Some("bean.ser")
+        );
+        assert_eq!(
+            applets.first().and_then(|a| a.codebase.as_deref()),
+            Some("ecb/")
+        );
+        assert_eq!(
+            applets
+                .first()
+                .and_then(|a| a.parameters.get("custom"))
+                .map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            applets.get(1).map(AppletDescriptor::normalized_class_name),
+            Some("CodeOnlyEmbed".to_string())
+        );
+        assert_eq!(
+            applets.get(2).map(AppletDescriptor::normalized_class_name),
+            Some("Unclosed".to_string())
+        );
+
+        // Unclosed applet at EOF without comment and malformed tag EOF cases
+        let eof_applets = parse_html(r#"<applet code="EofApplet.class"><param name="k" value="v""#);
+        assert_eq!(eof_applets.len(), 1);
+        assert!(parse_tag("not_a_tag", 0).is_none());
+        assert!(parse_tag("<applet code=\"unterminated", 0).is_none());
+        assert!(parse_tag("<applet code=foo", 0).is_none());
+    }
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+            tempfile::tempdir_in(base)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn)]
+    fn parses_html_file_from_disk() -> std::io::Result<()> {
+        let tmp = create_tempdir()?;
+        let path = tmp.path().join("demo.html");
+        std::fs::write(&path, r#"<applet code="DiskApplet.class"></applet>"#)?;
+        let applets = parse_html_file(&path)?;
+        assert_eq!(applets.len(), 1);
+        assert_eq!(
+            applets.first().map(AppletDescriptor::normalized_class_name),
+            Some("DiskApplet".to_string())
+        );
+        assert!(parse_html_file(&tmp.path().join("missing.html")).is_err());
+        Ok(())
+    }
 }

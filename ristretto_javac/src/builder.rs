@@ -312,4 +312,20 @@ mod tests {
         let builder = CompilerBuilder::new().configuration(configuration);
         assert!(builder.configuration.is_some());
     }
+
+    #[cfg(all(feature = "openjdk", not(target_family = "wasm")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn builder_builds_with_configuration_override() {
+        let configuration = ConfigurationBuilder::new()
+            .java_version("25")
+            .interpreted(true)
+            .build()
+            .expect("valid configuration");
+        let compiler = CompilerBuilder::new()
+            .configuration(configuration)
+            .build()
+            .await
+            .expect("build compiler with explicit configuration");
+        compiler.shutdown().await.expect("shutdown");
+    }
 }

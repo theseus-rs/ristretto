@@ -1724,4 +1724,239 @@ mod tests {
         compiler.shutdown().await?;
         Ok(())
     }
+
+    #[cfg(feature = "ristretto")]
+    #[test]
+    fn native_invocation_error_mapping_and_sync_env_cp() {
+        use std::io::{Error as IoError, ErrorKind};
+
+        let no_cp = NativeInvocation {
+            warnings: Vec::new(),
+            classpath: None,
+        };
+        assert!(matches!(
+            no_cp.compiler(CompilerOptions::default()),
+            Err(NativeError::InvalidOption(_))
+        ));
+
+        // Positional class name with a service processor on classpath on JDK < 23 triggers JVM fallback
+        let proc_dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(proc_dir.path().join("META-INF/services")).expect("mkdir");
+        std::fs::write(
+            proc_dir
+                .path()
+                .join("META-INF/services/javax.annotation.processing.Processor"),
+            "example.MyProcessor\n",
+        )
+        .expect("write service");
+        let mut opts17 = CompilerOptions {
+            source_version: SourceVersion::Java17,
+            target_version: TargetVersion(SourceVersion::Java17),
+            ..CompilerOptions::default()
+        };
+        assert!(
+            native_options(
+                &mut opts17,
+                &["-cp", proc_dir.path().to_str().expect("utf8"), "pkg.T"],
+                false,
+                None,
+            )
+            .expect("native_options")
+            .is_none()
+        );
+
+        let io_none = NativeError::Io {
+            path: None,
+            source: IoError::other("disk error"),
+        };
+        assert!(matches!(map_native_error(&io_none), Error::SystemError));
+        let io_non_java = NativeError::Io {
+            path: Some(PathBuf::from("file.txt")),
+            source: IoError::new(ErrorKind::NotFound, "missing"),
+        };
+        assert!(matches!(map_native_error(&io_non_java), Error::SystemError));
+
+        let sync_res = try_compile_cli_sync(
+            &["-version"],
+            Some("25"),
+            Some(":."),
+            ErrorFormat::Classic,
+            ColorMode::Never,
+        );
+        assert!(matches!(sync_res, Some(Ok(()))));
+    }
+
+    #[cfg(feature = "ristretto")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_in_memory_warnings_and_redirected_output_errors() {
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let compiler_empty_cp = Compiler::builder()
+            .java_version("25")
+            .add_system_property("env.class.path", "")
+            .stderr(stderr.clone())
+            .build()
+            .await
+            .expect("compiler_empty_cp");
+        compiler_empty_cp
+            .compile(&["-version"])
+            .await
+            .expect("version");
+        compiler_empty_cp.shutdown().await.expect("shutdown");
+
+        let compiler = Compiler::builder()
+            .java_version("25")
+            .add_system_property("env.class.path", ":.")
+            .stderr(stderr.clone())
+            .build()
+            .await
+            .expect("compiler");
+
+        assert!(matches!(
+            compiler
+                .compile_source_with_options("T", "class T {}", &["Extra.java"])
+                .await,
+            Err(Error::InvalidArguments)
+        ));
+        assert!(matches!(
+            compiler
+                .compile_source_with_options("T", "class T {}", &["-d=out"])
+                .await,
+            Err(Error::InvalidArguments)
+        ));
+
+        stderr.lock().await.clear();
+        let classes = compiler
+            .compile_source_with_options("WarnOnly", "class WarnOnly {}", &["--release", "8"])
+            .await
+            .expect("compile with warning");
+        assert!(classes.get("WarnOnly").is_some());
+        assert_ne!(
+            stderr.lock().await.len(),
+            0,
+            "expected warning diagnostics on stderr"
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_str = tmp.path().to_str().expect("utf8");
+        assert!(matches!(
+            compiler.compile(&["-Xstdout", dir_str, "-version"]).await,
+            Err(Error::InvalidArguments)
+        ));
+
+        let ver_log = tmp.path().join("ver.txt");
+        compiler
+            .compile(&["-Xstdout", ver_log.to_str().expect("utf8"), "-version"])
+            .await
+            .expect("redirected version");
+        assert!(
+            std::fs::read_to_string(&ver_log)
+                .expect("read ver")
+                .contains("javac ")
+        );
+
+        let dev_full = Path::new("/dev/full");
+        if dev_full.exists() {
+            assert!(matches!(
+                compiler
+                    .compile(&["-Xstdout", "/dev/full", "-version"])
+                    .await,
+                Err(Error::SystemError)
+            ));
+            let bad_src = tmp.path().join("BadFull.java");
+            std::fs::write(&bad_src, "class BadFull { int x = \"no\"; }\n").expect("write");
+            assert!(matches!(
+                compiler
+                    .compile(&["-Xstdout", "/dev/full", bad_src.to_str().expect("utf8")])
+                    .await,
+                Err(Error::SystemError)
+            ));
+        }
+
+        compiler.shutdown().await.expect("shutdown");
+    }
+
+    #[cfg(all(feature = "ristretto", feature = "openjdk"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn fallback_vm_startup_failure_and_defensive_none_states() {
+        use ristretto_vm::ConfigurationBuilder;
+
+        // 1. VmStartup failure caches error across repeated wait() calls
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_home = tmp.path().join("no_such_jdk");
+        let bad_cfg = ConfigurationBuilder::new()
+            .java_home(missing_home)
+            .build()
+            .expect("bad_cfg");
+        let startup = Arc::new(VmStartup::default());
+        startup.start(bad_cfg);
+        let first_err = startup.wait().await.unwrap_err();
+        let second_err = startup.wait().await.unwrap_err();
+        assert_ne!(first_err.to_string(), "");
+        assert_ne!(second_err.to_string(), "");
+
+        // 2. take_fallback_configuration called twice and start_fallback_vm after consumption,
+        // plus shutdown executed outside a Tokio runtime.
+        let compiler = Compiler::builder()
+            .java_version("25")
+            .build()
+            .await
+            .expect("compiler");
+        let _cfg = compiler
+            .take_fallback_configuration()
+            .expect("first take succeeds");
+        assert!(compiler.take_fallback_configuration().is_err());
+        assert!(compiler.get_or_boot_fallback_vm().await.is_err());
+        // Shut down outside any Tokio runtime (hits `else { stop(); }` and `startup.result = Err`)
+        std::thread::spawn(move || {
+            use std::future::Future;
+            use std::task::{Context, Poll, Waker};
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut fut = std::pin::pin!(compiler.shutdown());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        })
+        .join()
+        .expect("shutdown thread");
+
+        // 3. Defensive None states on OpenJdk (vm: None) and Ristretto (native: None)
+        let stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stdout = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let uninit_jdk = Compiler {
+            backend: CompilerBackend::OpenJdk,
+            error_format: ErrorFormat::Classic,
+            color_mode: ColorMode::Never,
+            env_class_path: None,
+            fallback_configuration: std::sync::Mutex::new(None),
+            stderr_stream: stderr.clone(),
+            stdout_stream: stdout.clone(),
+            vm: None,
+            fallback_vm: FallbackVm::new(),
+            native: None,
+            compile_lock: Mutex::new(()),
+        };
+        assert!(uninit_jdk.compile(&["-version"]).await.is_err());
+        assert!(uninit_jdk.compile_source("T", "class T {}").await.is_err());
+
+        let uninit_native = Compiler {
+            backend: CompilerBackend::Ristretto,
+            error_format: ErrorFormat::Classic,
+            color_mode: ColorMode::Never,
+            env_class_path: None,
+            fallback_configuration: std::sync::Mutex::new(None),
+            stderr_stream: stderr,
+            stdout_stream: stdout,
+            vm: None,
+            fallback_vm: FallbackVm::new(),
+            native: None,
+            compile_lock: Mutex::new(()),
+        };
+        assert!(matches!(
+            uninit_native.compile(&["-version"]).await,
+            Err(Error::SystemError)
+        ));
+        assert!(matches!(
+            uninit_native.compile_source("T", "class T {}").await,
+            Err(Error::SystemError)
+        ));
+    }
 }

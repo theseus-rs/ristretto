@@ -55,6 +55,21 @@ struct ParsedArgs {
     height: u32,
 }
 
+fn split_class_paths(value: &str) -> Vec<PathBuf> {
+    #[cfg(target_family = "wasm")]
+    {
+        value
+            .split(':')
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        std::env::split_paths(value).collect()
+    }
+}
+
 fn parse_cli_args(args: &[String], options: &mut AppletLaunchOptions) -> ParsedArgs {
     let mut parsed = ParsedArgs {
         targets: Vec::new(),
@@ -92,7 +107,7 @@ fn parse_cli_args(args: &[String], options: &mut AppletLaunchOptions) -> ParsedA
             }
             "-cp" | "-classpath" | "--class-path" => {
                 if let Some(cp) = iter.next() {
-                    options.extra_class_path.extend(std::env::split_paths(cp));
+                    options.extra_class_path.extend(split_class_paths(cp));
                 }
             }
             other => {
@@ -115,11 +130,18 @@ fn parse_cli_args(args: &[String], options: &mut AppletLaunchOptions) -> ParsedA
 }
 
 async fn run_cli(display_backend: Option<Arc<dyn DisplayBackend>>) -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    run_cli_with_args(&args, display_backend).await
+}
+
+async fn run_cli_with_args(
+    args: &[String],
+    display_backend: Option<Arc<dyn DisplayBackend>>,
+) -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty()
         || args
             .iter()
@@ -138,7 +160,7 @@ async fn run_cli(display_backend: Option<Arc<dyn DisplayBackend>>) -> Result<()>
         display_backend,
         ..AppletLaunchOptions::default()
     };
-    let parsed = parse_cli_args(&args, &mut options);
+    let parsed = parse_cli_args(args, &mut options);
 
     let viewer = if let Some(cls) = parsed.direct_class {
         let desc = AppletDescriptor::for_class(cls, parsed.width, parsed.height);
@@ -191,4 +213,118 @@ fn print_usage() {
          \x20 -version              Print version and exit\n\
          \x20 -help                 Print this help message"
     );
+}
+
+#[cfg(test)]
+#[expect(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_handles_all_options() {
+        let mut opts = AppletLaunchOptions::default();
+        let args = to_args(&[
+            "-Xtrustall",
+            "--allow-network",
+            "-encoding",
+            "UTF-8",
+            "--java-version",
+            "25",
+            "--class",
+            "DemoApplet",
+            "--width",
+            "800",
+            "--height",
+            "600",
+            "-cp",
+            "/tmp/a",
+            "-J-Dfoo=bar",
+            "-Dbaz=qux",
+            "-J-Xmx128m",
+            "-debug",
+            "page.html",
+        ]);
+        let parsed = parse_cli_args(&args, &mut opts);
+        assert!(opts.no_sandbox);
+        assert!(opts.allow_codebase_network);
+        assert_eq!(opts.java_version.as_deref(), Some("25"));
+        assert_eq!(parsed.direct_class.as_deref(), Some("DemoApplet"));
+        assert_eq!(parsed.width, 800);
+        assert_eq!(parsed.height, 600);
+        assert_eq!(opts.extra_class_path, vec![PathBuf::from("/tmp/a")]);
+        assert_eq!(
+            opts.system_properties.get("foo").map(String::as_str),
+            Some("bar")
+        );
+        assert_eq!(
+            opts.system_properties.get("baz").map(String::as_str),
+            Some("qux")
+        );
+        assert_eq!(parsed.targets, vec!["page.html"]);
+    }
+
+    #[test]
+    fn parse_cli_args_aliases_and_invalid_dimensions() {
+        let mut opts = AppletLaunchOptions::default();
+        let args = to_args(&[
+            "--no-sandbox",
+            "-java-version",
+            "21",
+            "-class",
+            "AltApplet",
+            "--width",
+            "notanumber",
+            "--height",
+            "bad",
+            "-classpath",
+            "/tmp/b",
+            "--class-path",
+            "/tmp/c",
+            "-Dnoequals",
+        ]);
+        let parsed = parse_cli_args(&args, &mut opts);
+        assert!(opts.no_sandbox);
+        assert_eq!(opts.java_version.as_deref(), Some("21"));
+        assert_eq!(parsed.direct_class.as_deref(), Some("AltApplet"));
+        assert_eq!(parsed.width, 640);
+        assert_eq!(parsed.height, 480);
+        assert_eq!(opts.extra_class_path.len(), 2);
+        assert!(opts.system_properties.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_cli_with_args_help_version_no_targets_and_errors() -> Result<()> {
+        run_cli_with_args(&[], None).await?;
+        run_cli_with_args(&to_args(&["-h"]), None).await?;
+        run_cli_with_args(&to_args(&["--help"]), None).await?;
+        run_cli_with_args(&to_args(&["-version"]), None).await?;
+        run_cli_with_args(&to_args(&["--version"]), None).await?;
+        // Flags only (no target, no --class) prints usage and returns Ok
+        run_cli_with_args(&to_args(&["-Xtrustall"]), None).await?;
+
+        // Nonexistent HTML file returns error
+        let err = run_cli_with_args(&to_args(&["/nonexistent/applet.html"]), None).await;
+        assert!(err.is_err());
+
+        // Nonexistent .class path exercises .class branch
+        let err_cls = run_cli_with_args(
+            &to_args(&["--java-version", "25", "/nonexistent/MissingApplet.class"]),
+            None,
+        )
+        .await;
+        assert!(err_cls.is_err());
+
+        // Direct --class with nonexistent class exercises direct_class branch
+        let err_direct = run_cli_with_args(
+            &to_args(&["--java-version", "25", "--class", "NonExistentApplet"]),
+            None,
+        )
+        .await;
+        assert!(err_direct.is_err());
+        Ok(())
+    }
 }

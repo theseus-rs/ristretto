@@ -537,6 +537,10 @@ mod tests {
         assert_eq!(reader.position(), data.len());
         reader.set_position(offset)?;
         assert!(matches!(reader.read_bytes(5), Err(Error::UnexpectedEof(_))));
+        assert!(matches!(
+            reader.read_bytes(usize::MAX),
+            Err(Error::InvalidFormat(_))
+        ));
         assert_eq!(reader.position(), offset);
         assert_eq!(reader.read_bytes(4)?, &[0, 0, 4, 0x56]);
         assert!(BinaryReader::at(&data, data.len()).is_ok());
@@ -580,12 +584,16 @@ mod tests {
                 Err(Error::UnexpectedEof(_))
             ));
         }
+        assert!(matches!(
+            BinaryReader::new(&[99]).read_string(true),
+            Err(Error::InvalidFormat(_))
+        ));
         Ok(())
     }
 
     #[test]
     fn test_sized_record_boundaries() {
-        for len in [0usize, 1, 125, 126, 127, 128, 16_380, 16_384] {
+        for len in [0usize, 1, 125, 126, 127, 128, 16_380, 16_382, 16_384] {
             let body = vec![0x5Au8; len];
             for compressed in [true, false] {
                 let mut buf = Vec::new();

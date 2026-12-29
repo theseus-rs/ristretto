@@ -745,3 +745,76 @@ fn expr_as_dotted_name(expr: &Expr) -> Option<String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IdSizes, InMemoryTransport, JdwpClient};
+
+    #[test]
+    fn test_eval_internal_helpers() {
+        for (tag, expected) in [
+            (Tag::Array, TaggedValue::Array(7)),
+            (Tag::String, TaggedValue::String(7)),
+            (Tag::Thread, TaggedValue::Thread(7)),
+            (Tag::ThreadGroup, TaggedValue::ThreadGroup(7)),
+            (Tag::ClassLoader, TaggedValue::ClassLoader(7)),
+            (Tag::ClassObject, TaggedValue::ClassObject(7)),
+            (Tag::Object, TaggedValue::Object(7)),
+        ] {
+            let actual = tagged_object_to_value(TaggedObjectId { tag, object_id: 7 });
+            assert_eq!(actual, expected);
+        }
+
+        let dotted = Expr::FieldAccess {
+            target: Box::new(Expr::FieldAccess {
+                target: Box::new(Expr::Ident("java".to_string())),
+                name: "lang".to_string(),
+            }),
+            name: "System".to_string(),
+        };
+        assert_eq!(
+            expr_as_dotted_name(&dotted),
+            Some("java.lang.System".to_string())
+        );
+        assert_eq!(expr_as_dotted_name(&Expr::This), None);
+
+        let (transport, _peer) = InMemoryTransport::pair();
+        let client =
+            JdwpClient::from_transport(Box::new(transport), IdSizes::default()).expect("client");
+        let mut session = DebugSession::new(client);
+
+        assert!(
+            session
+                .assign_lvalue(&Expr::This, TaggedValue::Int(1))
+                .is_err()
+        );
+
+        let inst_field = FieldInfo {
+            field_id: 1,
+            name: "x".to_string(),
+            signature: "I".to_string(),
+            generic_signature: String::new(),
+            mod_bits: 0,
+        };
+        assert!(session.read_field_value(None, 10, &inst_field).is_err());
+        assert!(
+            session
+                .write_field_value(None, 10, &inst_field, &TaggedValue::Int(1))
+                .is_err()
+        );
+
+        let bad_sig_field = FieldInfo {
+            field_id: 2,
+            name: "bad".to_string(),
+            signature: "?".to_string(),
+            generic_signature: String::new(),
+            mod_bits: 0,
+        };
+        assert!(
+            session
+                .write_field_value(Some(99), 10, &bad_sig_field, &TaggedValue::Int(1))
+                .is_err()
+        );
+    }
+}

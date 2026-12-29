@@ -887,4 +887,115 @@ mod tests {
         }
         assert!(parse_expr(&long_postfix).is_err());
     }
+
+    #[test]
+    fn test_parse_escapes_chars_and_number_variants() {
+        assert_eq!(
+            parse_expr(r#""\r\t\b\f\\\'\"\0\u0041""#).expect("escapes"),
+            Expr::Literal(Literal::String("\r\t\u{0008}\u{000C}\\'\"\0A".to_string()))
+        );
+        assert_eq!(
+            parse_expr(r"'\n'").expect("escaped char"),
+            Expr::Literal(Literal::Char(u16::from(b'\n')))
+        );
+        assert_eq!(
+            parse_expr("1_000").expect("dec underscore"),
+            Expr::Literal(Literal::Int(1_000))
+        );
+        assert_eq!(
+            parse_expr("3_000_000_000").expect("i64 fallback"),
+            Expr::Literal(Literal::Long(3_000_000_000))
+        );
+        assert_eq!(
+            parse_expr("42L").expect("long suffix"),
+            Expr::Literal(Literal::Long(42))
+        );
+        assert_eq!(
+            parse_expr("1e2").expect("exp without sign"),
+            Expr::Literal(Literal::Double(100.0))
+        );
+        assert_eq!(
+            parse_expr("1.5d").expect("double suffix"),
+            Expr::Literal(Literal::Double(1.5))
+        );
+        assert_eq!(
+            parse_expr("0x1a").expect("hex int"),
+            Expr::Literal(Literal::Int(0x1a))
+        );
+        assert_eq!(
+            parse_expr("0b1010L").expect("bin long"),
+            Expr::Literal(Literal::Long(10))
+        );
+        assert_eq!(
+            parse_expr("+5").expect("unary pos"),
+            Expr::Unary {
+                op: UnaryOp::Pos,
+                expr: Box::new(Expr::Literal(Literal::Int(5))),
+            }
+        );
+        assert_eq!(
+            parse_expr("new java.lang.String(\"ok\")").expect("qualified new"),
+            Expr::New {
+                class_name: "java.lang.String".to_string(),
+                args: vec![Expr::Literal(Literal::String("ok".to_string()))],
+            }
+        );
+        assert_eq!(
+            parse_expr("foo()").expect("zero-arg call"),
+            Expr::Call {
+                target: None,
+                name: "foo".to_string(),
+                args: Vec::new(),
+            }
+        );
+        assert_eq!(parse_expr("this").expect("this"), Expr::This);
+    }
+
+    #[test]
+    fn test_parse_expr_and_assignment_error_cases() {
+        for bad_expr in [
+            "",
+            "   ",
+            "1 2",
+            "@",
+            "\"\\",
+            "\"\\q\"",
+            "\"\\u12\"",
+            "\"\\uZZZZ\"",
+            "\"\\uD800\"",
+            "\"unterminated",
+            "'",
+            "'ab'",
+            "'😀'",
+            "0x",
+            "0b",
+            "0x1_0000_0000",
+            "0x1_0000_0000_0000_0000L",
+            "99999999999999999999999L",
+            "1ef",
+            "1ed",
+            "1e",
+            "999999999999999999999999999999",
+            "a.1",
+            "a[0",
+            "new 123()",
+            "new java.123()",
+            "new Foo",
+            "f(1 2)",
+            "(1 + 2",
+            ")",
+        ] {
+            assert!(
+                parse_expr(bad_expr).is_err(),
+                "expected parse error for {bad_expr:?}"
+            );
+        }
+
+        for bad_assign in ["x 1", "x = 1 2", "1 = 2", ""] {
+            assert!(
+                parse_assignment(bad_assign).is_err(),
+                "expected assignment error for {bad_assign:?}"
+            );
+        }
+    }
 }

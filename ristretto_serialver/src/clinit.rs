@@ -727,3 +727,13 @@ fn eval_invokevirtual(class_file: &ClassFile<'_>, index: u16, stack: &mut Vec<Va
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widen_value_rejects_non_integral_descriptor() {
+        assert_eq!(widen_value_for_descriptor(&Value::Long(42), b"D"), None);
+    }
+}

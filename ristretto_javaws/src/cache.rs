@@ -225,3 +225,205 @@ fn try_local_path(resolved: &str, raw_href: &str, base_dir: Option<&Path>) -> Op
     }
     None
 }
+
+#[cfg(test)]
+#[expect(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn create_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_family = "wasm")]
+        {
+            let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+            tempfile::tempdir_in(base)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
+    #[test]
+    fn default_root_root_clear_and_cache_path() -> Result<()> {
+        let default = JnlpCache::default_root();
+        assert!(!default.as_os_str().is_empty());
+
+        let tmp = create_tempdir()?;
+        let root = tmp.path().join("cache-root");
+        let cache = JnlpCache::new(root.clone(), false, false);
+        assert_eq!(cache.root(), root.as_path());
+
+        // Clearing nonexistent directory is Ok
+        cache.clear()?;
+
+        // Clearing existing directory removes it
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("dummy.bin"), b"abc")?;
+        cache.clear()?;
+        assert!(!root.exists());
+
+        // cache_path_for with and without version, plus query/trailing-slash fallback
+        let p1 = cache.cache_path_for("https://example.org/app/demo.jar", None);
+        let p2 = cache.cache_path_for("https://example.org/app/demo.jar", Some("1.0"));
+        assert_ne!(p1, p2);
+        assert!(p1.to_string_lossy().ends_with("-demo.jar"));
+
+        let p_query = cache.cache_path_for("https://example.org/app/demo.jar?v=1", None);
+        assert!(p_query.to_string_lossy().ends_with("-resource.bin"));
+        let p_slash = cache.cache_path_for("https://example.org/app/", None);
+        assert!(p_slash.to_string_lossy().ends_with("-resource.bin"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_url_variants() {
+        assert_eq!(
+            resolve_url(Some("https://a.org/"), "https://b.org/x.jar"),
+            "https://b.org/x.jar"
+        );
+        assert_eq!(
+            resolve_url(Some("https://a.org/"), "http://b.org/x.jar"),
+            "http://b.org/x.jar"
+        );
+        assert_eq!(
+            resolve_url(Some("https://a.org/"), "file:///tmp/x.jar"),
+            "file:///tmp/x.jar"
+        );
+        assert_eq!(resolve_url(None, "x.jar"), "x.jar");
+        assert_eq!(
+            resolve_url(Some("https://a.org/app/"), "x.jar"),
+            "https://a.org/app/x.jar"
+        );
+        assert_eq!(
+            resolve_url(Some("https://a.org/app"), "x.jar"),
+            "https://a.org/app/x.jar"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_resource_local_cached_and_remote_errors() -> Result<()> {
+        let tmp = create_tempdir()?;
+        let base = tmp.path();
+        let direct_file = base.join("direct.jar");
+        std::fs::write(&direct_file, b"jar")?;
+        let sub_dir = base.join("sub");
+        std::fs::create_dir_all(&sub_dir)?;
+        let sub_file = sub_dir.join("nested.jar");
+        std::fs::write(&sub_file, b"nested")?;
+
+        let cache_root = base.join("cache");
+        let cache = JnlpCache::new(cache_root.clone(), false, false);
+
+        // 1a. file:// URL (both existing and missing)
+        let file_url = format!("file://{}", direct_file.display());
+        let got = cache.resolve_resource(&file_url, None, None, None).await?;
+        assert_eq!(got, direct_file);
+        assert!(
+            cache
+                .resolve_resource("file:///nonexistent/missing.jar", None, None, None)
+                .await
+                .is_err()
+        );
+
+        // 1b. direct absolute path
+        let got = cache
+            .resolve_resource(&direct_file.to_string_lossy(), None, None, None)
+            .await?;
+        assert_eq!(got, direct_file);
+
+        // 1c. base_dir + raw_href
+        let got = cache
+            .resolve_resource("direct.jar", None, Some("https://example.org/"), Some(base))
+            .await?;
+        assert_eq!(got, direct_file);
+
+        // 1d. base_dir + resolved (relative codebase + relative href)
+        let got = cache
+            .resolve_resource("nested.jar", None, Some("sub"), Some(base))
+            .await?;
+        assert_eq!(got, sub_file);
+
+        // 2. Existing cache entry
+        let remote_url = "https://example.org/app/cached.jar";
+        let cached_path = cache.cache_path_for(remote_url, Some("2.0"));
+        std::fs::create_dir_all(&cache_root)?;
+        std::fs::write(&cached_path, b"cached-bytes")?;
+        let got = cache
+            .resolve_resource(
+                "cached.jar",
+                Some("2.0"),
+                Some("https://example.org/app/"),
+                None,
+            )
+            .await?;
+        assert_eq!(got, cached_path);
+
+        // 3a. Remote fetch blocked in offline mode
+        let offline_cache = JnlpCache::new(cache_root.clone(), true, true);
+        let err = offline_cache
+            .resolve_resource("missing.jar", None, Some("https://example.org/"), None)
+            .await;
+        assert!(matches!(err, Err(JavaWsError::RemoteFetchBlocked(_, _))));
+
+        // 3b. Remote fetch blocked when allow_remote_fetch = false
+        let err = cache
+            .resolve_resource("missing.jar", None, Some("http://example.org/"), None)
+            .await;
+        assert!(matches!(err, Err(JavaWsError::RemoteFetchBlocked(_, _))));
+
+        // 3c. Remote fetch with allow_remote_fetch = true (hits download_to_cache)
+        let remote_cache = JnlpCache::new(cache_root, false, true);
+        let err = remote_cache
+            .resolve_resource("missing.jar", None, Some("https://example.invalid/"), None)
+            .await;
+        assert!(err.is_err());
+
+        // 4. Non-HTTP missing local file -> ResourceUnavailable
+        let err = cache
+            .resolve_resource("does-not-exist.jar", None, None, Some(base))
+            .await;
+        assert!(matches!(err, Err(JavaWsError::ResourceUnavailable(_, _))));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(clippy::unwrap_in_result)]
+    fn extract_nativelib_extracts_files_and_skips_meta_inf_and_dirs() -> Result<()> {
+        let tmp = create_tempdir()?;
+        let cache = JnlpCache::new(tmp.path().join("cache"), true, false);
+
+        // Missing jar -> Io error
+        let missing = cache.extract_nativelib(&tmp.path().join("missing.jar"));
+        assert!(matches!(missing, Err(JavaWsError::Io(_))));
+
+        // Non-zip file -> ResourceUnavailable
+        let bad_jar = tmp.path().join("bad.jar");
+        std::fs::write(&bad_jar, b"not a zip")?;
+        let bad = cache.extract_nativelib(&bad_jar);
+        assert!(matches!(bad, Err(JavaWsError::ResourceUnavailable(_, _))));
+
+        // Valid nativelib jar with directory, META-INF, path-traversal entry, and nested native lib
+        let good_jar = tmp.path().join("native.jar");
+        {
+            let f = std::fs::File::create(&good_jar)?;
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.add_directory("lib/", opts).expect("add lib dir");
+            zw.start_file("META-INF/MANIFEST.MF", opts)
+                .expect("start manifest");
+            zw.write_all(b"Manifest-Version: 1.0\r\n")?;
+            zw.start_file("../escape.so", opts).expect("start escape");
+            zw.write_all(b"ignored")?;
+            zw.start_file("lib/libdemo.so", opts)
+                .expect("start libdemo");
+            zw.write_all(b"ELF-stub")?;
+            zw.finish().expect("finish zip");
+        }
+
+        let dir = cache.extract_nativelib(&good_jar)?;
+        assert!(dir.join("lib/libdemo.so").exists());
+        assert!(!dir.join("META-INF/MANIFEST.MF").exists());
+        Ok(())
+    }
+}

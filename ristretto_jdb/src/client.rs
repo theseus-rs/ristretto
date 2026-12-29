@@ -538,4 +538,200 @@ mod tests {
 
         server_thread.join().expect("server thread");
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_client_vm_edge_cases_and_ignored_packets() {
+        let (client_end, server_end) = InMemoryTransport::pair();
+        let (mut srv_r, mut srv_w) = Box::new(server_end).split().expect("split");
+        let sizes = IdSizes::default();
+
+        let server = thread::spawn(move || {
+            srv_w
+                .write_packet(&Packet::Reply(ReplyPacket::ok(9999, Vec::new())))
+                .expect("unmatched reply");
+            srv_w
+                .write_packet(&Packet::Command(CommandPacket::new(
+                    8888,
+                    CommandSet::VirtualMachine,
+                    1,
+                    Vec::new(),
+                )))
+                .expect("non-event cmd");
+
+            for bad_idx in 0..5 {
+                let pkt = srv_r.read_packet().expect("id_sizes req");
+                let mut w = PacketWriter::new(sizes);
+                for j in 0..5 {
+                    w.write_i32(if j == bad_idx { -1 } else { 8 });
+                }
+                srv_w
+                    .write_packet(&Packet::Reply(ReplyPacket::ok(pkt.id(), w.into_bytes())))
+                    .expect("reply bad id_sizes");
+            }
+
+            let pkt = srv_r.read_packet().expect("class_paths req");
+            let mut w = PacketWriter::new(sizes);
+            w.write_string("/app").expect("base");
+            w.write_i32(1);
+            w.write_string("app.jar").expect("cp");
+            w.write_i32(1);
+            w.write_string("boot.jar").expect("boot");
+            srv_w
+                .write_packet(&Packet::Reply(ReplyPacket::ok(pkt.id(), w.into_bytes())))
+                .expect("reply class_paths");
+
+            let pkt = srv_r.read_packet().expect("sde req");
+            let mut w = PacketWriter::new(sizes);
+            w.write_string("SMAP\n").expect("sde");
+            srv_w
+                .write_packet(&Packet::Reply(ReplyPacket::ok(pkt.id(), w.into_bytes())))
+                .expect("reply sde");
+        });
+
+        let client = JdwpClient::from_transport(Box::new(client_end), sizes).expect("client");
+        assert!(format!("{client:?}").contains("JdwpClient"));
+        client.set_dbgtrace(5);
+        assert_eq!(client.dbgtrace(), 5);
+        assert!(
+            client
+                .recv_event_timeout(Duration::from_millis(10))
+                .expect("timeout")
+                .is_none()
+        );
+        for _ in 0..5 {
+            assert!(matches!(client.vm_id_sizes(), Err(Error::Protocol(_))));
+        }
+        let cp = client.vm_class_paths().expect("class_paths");
+        assert_eq!(cp.boot_classpaths, vec!["boot.jar"]);
+        assert_eq!(
+            client.ref_type_source_debug_extension(10).expect("sde"),
+            "SMAP\n"
+        );
+        server.join().expect("server join");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_client_try_recv_and_disconnect_pending() {
+        let (client_end, server_end) = InMemoryTransport::pair();
+        let (mut srv_r, mut srv_w) = Box::new(server_end).split().expect("split");
+        let sizes = IdSizes::default();
+
+        let server = thread::spawn(move || {
+            let mut ew = PacketWriter::new(sizes);
+            ew.write_composite_event(&CompositeEvent {
+                suspend_policy: SuspendPolicy::None,
+                events: vec![Event::VmDeath { request_id: 0 }],
+            })
+            .expect("ev");
+            srv_w
+                .write_packet(&Packet::Command(CommandPacket::new(
+                    7777,
+                    CommandSet::Event,
+                    100,
+                    ew.into_bytes(),
+                )))
+                .expect("send ev");
+            let _pkt = srv_r.read_packet().expect("pending cmd");
+            drop(srv_w);
+            drop(srv_r);
+        });
+
+        let client = JdwpClient::from_transport(Box::new(client_end), sizes).expect("client");
+        let mut got_event = false;
+        for _ in 0..50 {
+            if let Some(ev) = client.try_recv_event().expect("try_recv") {
+                assert_eq!(ev.events.len(), 1);
+                got_event = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got_event, "expected queued VmDeath event");
+
+        assert!(matches!(client.vm_version(), Err(Error::Disconnected)));
+        server.join().expect("server join");
+
+        assert!(client.is_disconnected());
+        assert!(matches!(client.vm_version(), Err(Error::Disconnected)));
+        assert!(matches!(client.recv_event(), Err(Error::Disconnected)));
+        assert!(matches!(
+            client.recv_event_timeout(Duration::from_millis(5)),
+            Err(Error::Disconnected)
+        ));
+        assert!(matches!(client.try_recv_event(), Err(Error::Disconnected)));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_client_writer_failure_and_protocol_fail_pending() {
+        use crate::transport::TransportReader;
+
+        struct MockTransport {
+            reader: Option<Box<dyn TransportReader>>,
+            writer: Option<Box<dyn TransportWriter>>,
+        }
+        impl Transport for MockTransport {
+            fn split(
+                mut self: Box<Self>,
+            ) -> Result<(Box<dyn TransportReader>, Box<dyn TransportWriter>)> {
+                Ok((
+                    self.reader.take().expect("reader"),
+                    self.writer.take().expect("writer"),
+                ))
+            }
+        }
+        struct BlockingErrReader(Receiver<()>);
+        impl TransportReader for BlockingErrReader {
+            fn read_packet(&mut self) -> Result<Packet> {
+                let _ = self.0.recv();
+                Err(Error::Protocol("corrupt frame".to_string()))
+            }
+        }
+        struct SignalWriter(Sender<()>);
+        impl TransportWriter for SignalWriter {
+            fn write_packet(&mut self, _packet: &Packet) -> Result<()> {
+                let _ = self.0.send(());
+                Ok(())
+            }
+        }
+        struct ErrWriter(bool);
+        impl TransportWriter for ErrWriter {
+            fn write_packet(&mut self, _packet: &Packet) -> Result<()> {
+                if self.0 {
+                    Err(Error::Disconnected)
+                } else {
+                    Err(Error::Io(std::io::Error::other("write failed")))
+                }
+            }
+        }
+
+        // Case 1: reader errors with Protocol while a command is pending
+        let (tx, rx) = channel();
+        let t1 = MockTransport {
+            reader: Some(Box::new(BlockingErrReader(rx))),
+            writer: Some(Box::new(SignalWriter(tx))),
+        };
+        let c1 = JdwpClient::from_transport(Box::new(t1), IdSizes::default()).expect("c1");
+        assert!(matches!(c1.vm_version(), Err(Error::Protocol(_))));
+
+        // Case 2: writer errors with Io, then Disconnected
+        let (_tx2, rx2) = channel();
+        let t2 = MockTransport {
+            reader: Some(Box::new(BlockingErrReader(rx2))),
+            writer: Some(Box::new(ErrWriter(false))),
+        };
+        let c2 = JdwpClient::from_transport(Box::new(t2), IdSizes::default()).expect("c2");
+        assert!(matches!(c2.vm_version(), Err(Error::Io(_))));
+
+        let (_tx3, rx3) = channel();
+        let t3 = MockTransport {
+            reader: Some(Box::new(BlockingErrReader(rx3))),
+            writer: Some(Box::new(ErrWriter(true))),
+        };
+        let c3 = JdwpClient::from_transport(Box::new(t3), IdSizes::default()).expect("c3");
+        assert!(matches!(c3.vm_version(), Err(Error::Disconnected)));
+        assert!(c3.is_disconnected());
+    }
 }

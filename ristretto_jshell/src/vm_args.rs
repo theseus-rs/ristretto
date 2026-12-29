@@ -304,15 +304,90 @@ mod tests {
 
     #[test]
     fn apply_vm_options_rejects_malformed_directives() {
-        assert!(apply_vm_options(ConfigurationBuilder::new(), &["-D=bad".to_string()]).is_err());
-        assert!(
-            apply_vm_options(
-                ConfigurationBuilder::new(),
-                &["--add-exports=invalid".to_string()]
-            )
-            .is_err()
-        );
-        assert!(apply_vm_options(ConfigurationBuilder::new(), &["-cp".to_string()]).is_err());
-        assert!(apply_vm_options(ConfigurationBuilder::new(), &["bare".to_string()]).is_err());
+        for invalid in [
+            vec!["-D=bad".to_string()],
+            vec!["--add-exports=invalid".to_string()],
+            vec!["--add-exports=java.base=ALL-UNNAMED".to_string()],
+            vec!["--add-exports=/pkg=ALL-UNNAMED".to_string()],
+            vec!["--add-exports=mod/=ALL-UNNAMED".to_string()],
+            vec!["--add-exports=mod/pkg=".to_string()],
+            vec!["--add-exports=mod/pkg=,,,".to_string()],
+            vec!["--add-opens=invalid".to_string()],
+            vec!["--add-opens=java.base=ALL-UNNAMED".to_string()],
+            vec!["--add-opens=/pkg=ALL-UNNAMED".to_string()],
+            vec!["--add-opens=mod/pkg=,,,".to_string()],
+            vec!["--add-reads=invalid".to_string()],
+            vec!["--add-reads==ALL-UNNAMED".to_string()],
+            vec!["--add-reads=mod=".to_string()],
+            vec!["--add-reads=mod=,,,".to_string()],
+            vec!["-cp".to_string()],
+            vec!["-classpath".to_string()],
+            vec!["--class-path".to_string()],
+            vec!["-p".to_string()],
+            vec!["--module-path".to_string()],
+            vec!["--add-modules".to_string()],
+            vec!["--add-exports".to_string()],
+            vec!["--add-opens".to_string()],
+            vec!["--add-reads".to_string()],
+            vec!["bare".to_string()],
+        ] {
+            let result = apply_vm_options(ConfigurationBuilder::new(), &invalid);
+            assert!(
+                matches!(result, Err(JShellError::InvalidArguments(_))),
+                "expected InvalidArguments for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_vm_options_handles_classpath_and_separate_module_flags() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let class_path_pair = format!("a.jar{sep}b.jar");
+        let module_path_pair = format!("mods1{sep}mods2");
+
+        let options = vec![
+            "-cp".to_string(),
+            class_path_pair.clone(),
+            "-classpath".to_string(),
+            "c.jar".to_string(),
+            "--class-path".to_string(),
+            "d.jar".to_string(),
+            format!("--class-path={class_path_pair}"),
+            "-p".to_string(),
+            module_path_pair,
+            "--module-path".to_string(),
+            "mods3".to_string(),
+            "--module-path=mods4".to_string(),
+            "--add-modules".to_string(),
+            "java.sql,,java.xml".to_string(),
+            "--add-exports".to_string(),
+            "java.base/sun.misc=ALL-UNNAMED,my.mod".to_string(),
+            "--add-opens".to_string(),
+            "java.base/java.lang=ALL-UNNAMED".to_string(),
+            "--add-reads".to_string(),
+            "jdk.jshell=ALL-UNNAMED,my.mod".to_string(),
+        ];
+
+        let config = apply_vm_options(ConfigurationBuilder::new(), &options)
+            .expect("apply options")
+            .build()
+            .expect("build config");
+        assert_eq!(4, config.module_path().len());
+        assert_eq!(2, config.add_modules().len());
+        assert_eq!(2, config.add_exports().len());
+        assert_eq!(1, config.add_opens().len());
+        assert_eq!(2, config.add_reads().len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_preserves_non_utf8_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8 = OsString::from_vec(vec![0x66, 0x80, 0x67]);
+        let split = split_cli_arguments(&[OsString::from("-J-Xint"), non_utf8.clone()])
+            .expect("split args");
+        assert_eq!(vec!["-Xint"], split.vm_options);
+        assert_eq!(vec![non_utf8], split.jshell_arguments);
     }
 }

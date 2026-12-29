@@ -483,4 +483,32 @@ mod tests {
             FeedbackMode::Custom("custom_mode".into()).to_string()
         );
     }
+
+    #[test]
+    fn with_class_path_module_path_execution_and_none_execution() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let options = JShellOptions::new()
+            .add_class_path("old.jar")
+            .with_class_path(["first.jar", "second.jar"])
+            .add_module_path("old_mod")
+            .with_module_path(["mod_a", "mod_b"])
+            .with_execution("direct");
+        let expected_class_path = format!("first.jar{sep}second.jar");
+        let expected_module_path = format!("mod_a{sep}mod_b");
+        assert_eq!(
+            vec![
+                "--execution",
+                "direct",
+                "--class-path",
+                expected_class_path.as_str(),
+                "--module-path",
+                expected_module_path.as_str(),
+            ],
+            options.to_arguments()
+        );
+
+        let mut no_execution = JShellOptions::new();
+        no_execution.execution = None;
+        assert_eq!(Vec::<String>::new(), no_execution.to_arguments());
+    }
 }

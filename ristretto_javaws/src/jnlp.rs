@@ -824,15 +824,9 @@ mod tests {
         assert_eq!(d.security, JnlpSecurity::AllPermissions);
         assert_eq!(d.update.check, "background");
         assert_eq!(d.display_title(), "Ristretto SwingSet");
-        let info = d
-            .information
-            .first()
-            .ok_or_else(|| JavaWsError::InvalidDescriptor("missing information".to_string()))?;
+        let info = d.information.first().expect("information");
         assert!(info.offline_allowed);
-        let icon = info
-            .icons
-            .first()
-            .ok_or_else(|| JavaWsError::InvalidDescriptor("missing icon".to_string()))?;
+        let icon = info.icons.first().expect("icon");
         assert_eq!(icon.kind, "splash");
         assert_eq!(d.resources.len(), 2);
         assert_eq!(d.matching_resources("Linux", "amd64", "en_US").len(), 2);
@@ -864,24 +858,243 @@ mod tests {
 </jnlp>"#;
         let d = parse_jnlp(xml)?;
         assert_eq!(d.security, JnlpSecurity::Sandbox);
-        match d.launch {
-            JnlpLaunchDesc::Applet {
-                main_class,
-                width,
-                height,
-                parameters,
-                ..
-            } => {
-                assert_eq!(main_class, "ClockApplet");
-                assert_eq!((width, height), (320, 240));
-                assert_eq!(parameters.get("tz").map(String::as_str), Some("UTC"));
-            }
-            other => {
-                return Err(JavaWsError::InvalidDescriptor(format!(
-                    "expected Applet launch desc, got {other:?}"
-                )));
-            }
+        assert!(matches!(d.launch, JnlpLaunchDesc::Applet { .. }));
+        if let JnlpLaunchDesc::Applet {
+            main_class,
+            width,
+            height,
+            parameters,
+            ..
+        } = d.launch
+        {
+            assert_eq!(main_class, "ClockApplet");
+            assert_eq!((width, height), (320, 240));
+            assert_eq!(parameters.get("tz").map(String::as_str), Some("UTC"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn platform_filter_and_token_escaping() {
+        let mac_filter = PlatformFilter {
+            os: Some("Mac\\ OS\\ X".to_string()),
+            arch: Some("aarch64 arm64".to_string()),
+            locale: Some("en_US fr".to_string()),
+        };
+        assert!(mac_filter.matches("Mac OS X", "aarch64", "en_US"));
+        assert!(!mac_filter.matches("Linux", "aarch64", "en_US"));
+        assert!(!mac_filter.matches("Mac OS X", "amd64", "en_US"));
+        assert!(!mac_filter.matches("Mac OS X", "aarch64", "de_DE"));
+
+        let blank_filter = PlatformFilter {
+            os: Some("   ".to_string()),
+            arch: None,
+            locale: None,
+        };
+        assert!(blank_filter.matches("Linux", "amd64", "en_US"));
+
+        assert_eq!(
+            split_jnlp_tokens("Mac\\ OS\\ X   Linux  Windows\\"),
+            vec!["Mac OS X", "Linux", "Windows"]
+        );
+        assert_eq!(split_jnlp_tokens("Linux   "), vec!["Linux"]);
+    }
+
+    #[test]
+    fn display_title_and_active_information_fallbacks() {
+        let mut d = JnlpDescriptor::default();
+        assert_eq!(d.active_information("Linux", "amd64", "en_US"), None);
+        assert_eq!(d.display_title(), "Ristretto JNLP Application");
+
+        d.launch = JnlpLaunchDesc::Application {
+            main_class: Some("com.example.App".to_string()),
+            progress_class: None,
+            arguments: Vec::new(),
+        };
+        assert_eq!(d.display_title(), "com.example.App");
+
+        d.launch = JnlpLaunchDesc::Installer {
+            main_class: Some("com.example.Installer".to_string()),
+        };
+        assert_eq!(d.display_title(), "com.example.Installer");
+
+        d.launch = JnlpLaunchDesc::Applet {
+            main_class: "com.example.MyApplet".to_string(),
+            name: "NamedApplet".to_string(),
+            document_base: None,
+            width: 300,
+            height: 200,
+            parameters: IndexMap::new(),
+        };
+        assert_eq!(d.display_title(), "NamedApplet");
+
+        d.launch = JnlpLaunchDesc::Applet {
+            main_class: "com.example.MyApplet".to_string(),
+            name: String::new(),
+            document_base: None,
+            width: 300,
+            height: 200,
+            parameters: IndexMap::new(),
+        };
+        assert_eq!(d.display_title(), "com.example.MyApplet");
+
+        // Fallback to first <information> when none matches filter
+        d.information.push(JnlpInformation {
+            filter: PlatformFilter {
+                os: Some("Solaris".to_string()),
+                ..PlatformFilter::default()
+            },
+            title: Some(String::new()),
+            ..JnlpInformation::default()
+        });
+        assert!(d.active_information("Linux", "amd64", "en_US").is_some());
+        // Empty title falls through to launch desc
+        assert_eq!(d.display_title(), "com.example.MyApplet");
+    }
+
+    #[test]
+    #[expect(clippy::panic_in_result_fn, clippy::too_many_lines)]
+    fn parses_all_jnlp_elements_empty_tags_and_errors() -> Result<()> {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<jnlp>
+  <information/>
+  <information locale="fr">
+    <title/>
+    <vendor/>
+    <description/>
+    <icon href="app.png" depth="32" version="1.0"/>
+    <association mime-type="text/x-foo" extensions="foo">
+      <description>Foo files</description>
+      <icon href="foo.ico"/>
+    </association>
+    <unknown>ignored text</unknown>
+  </information>
+  <security>
+    <j2ee-application-client-permissions/>
+  </security>
+  <resources/>
+  <resources>
+    <j2se href="https://example.org/jre" initial-heap-size="64m" max-heap-size="256m" java-vm-args="-ea"/>
+    <jar href="a.jar" version="1.0" size="1024"/>
+    <nativelib href="n.jar" version="1.0" download="lazy" part="nat" size="2048"/>
+    <extension name="ext1" version="1.0" href="ext1.jnlp">
+      <ext-download ext-part="ep1" download="lazy" part="p1"/>
+      <ext-download ext-part="ep2"/>
+    </extension>
+    <property name="emptyprop"/>
+  </resources>
+  <installer-desc main-class="com.example.Install"/>
+</jnlp>"#;
+        let d = parse_jnlp(xml)?;
+        assert_eq!(d.spec, "1.0+");
+        assert_eq!(d.security, JnlpSecurity::J2eeApplicationClientPermissions);
+        assert_eq!(d.information.len(), 2);
+        let info = d.information.get(1).expect("info[1]");
+        let assoc = info.associations.first().expect("assoc");
+        assert_eq!(assoc.description.as_deref(), Some("Foo files"));
+        assert_eq!(assoc.icon_href.as_deref(), Some("foo.ico"));
+        assert_eq!(info.icons.first().map(|i| i.kind.as_str()), Some("default"));
+
+        let res = d.resources.get(1).expect("res[1]");
+        assert_eq!(res.jvms.first().map(|j| j.version.as_str()), Some("1.8+"));
+        assert_eq!(
+            res.extensions.first().map(|e| e.ext_downloads.len()),
+            Some(2)
+        );
+        assert_eq!(
+            res.properties.get("emptyprop").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            d.launch,
+            JnlpLaunchDesc::Installer {
+                main_class: Some("com.example.Install".to_string()),
+            }
+        );
+
+        // Self-closing application-desc, applet-desc, and component-desc
+        let d_comp = parse_jnlp("<jnlp><component-desc/></jnlp>")?;
+        assert_eq!(d_comp.launch, JnlpLaunchDesc::Component);
+
+        let d_app =
+            parse_jnlp(r#"<jnlp><application-desc main-class="M" progress-class="P"/></jnlp>"#)?;
+        assert_eq!(
+            d_app.launch,
+            JnlpLaunchDesc::Application {
+                main_class: Some("M".to_string()),
+                progress_class: Some("P".to_string()),
+                arguments: Vec::new(),
+            }
+        );
+
+        let d_applet = parse_jnlp(
+            r#"<jnlp><applet-desc main-class="A" name="N" documentbase="https://e.org/"/></jnlp>"#,
+        )?;
+        assert!(matches!(d_applet.launch, JnlpLaunchDesc::Applet { .. }));
+
+        // Error cases: missing <jnlp> root, malformed XML, parse_jnlp_file
+        assert!(matches!(parse_jnlp("<other/>"), Err(JavaWsError::Xml(_))));
+        assert!(matches!(
+            parse_jnlp("<jnlp><unclosed></jnlp>"),
+            Err(JavaWsError::Xml(_))
+        ));
+
+        #[cfg(target_family = "wasm")]
+        let tmp =
+            tempfile::tempdir_in(std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string()))?;
+        #[cfg(not(target_family = "wasm"))]
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("comp.jnlp");
+        std::fs::write(&path, "<jnlp><component-desc/></jnlp>")?;
+        let loaded = parse_jnlp_file(&path)?;
+        assert_eq!(loaded.launch, JnlpLaunchDesc::Component);
+        assert!(matches!(
+            parse_jnlp_file(&tmp.path().join("missing.jnlp")),
+            Err(JavaWsError::Io(_))
+        ));
+
+        // Stray/out-of-context tags exercise false branches of parent-context guards cleanly.
+        let stray = r#"<jnlp>
+          <title>stray title</title>
+          <vendor>stray vendor</vendor>
+          <description>stray desc</description>
+          <argument>stray arg</argument>
+          <homepage href="https://ignored"/>
+          <icon href="ignored.png"/>
+          <offline-allowed/>
+          <shortcut/>
+          <desktop/>
+          <menu submenu="x"/>
+          <association mime-type="x/y"/>
+          <association mime-type="x/z"><description>ignored</description></association>
+          <j2se version="1.8+"/>
+          <jar href="ignored.jar"/>
+          <nativelib href="ignored-nat.jar"/>
+          <extension href="ignored.jnlp"/>
+          <extension href="ignored2.jnlp"><ext-download ext-part="p"/></extension>
+          <ext-download ext-part="orphan"/>
+          <package name="p" part="q"/>
+          <property name="k" value="v"/>
+          <param name="k" value="v"/>
+          <update/>
+          <information><desktop/><menu/></information>
+          <resources><property value="no-name"/></resources>
+          <applet-desc main-class="A" name="N"><param value="no-name"/></applet-desc>
+          <application-desc main-class="M"><argument/></application-desc>
+          <component-desc><argument>not-app</argument></component-desc>
+        </jnlp>"#;
+        let d_stray = parse_jnlp(stray)?;
+        assert_eq!(d_stray.launch, JnlpLaunchDesc::Component);
+
+        // Malformed XML attribute syntax & bad entity reference hit collect_attrs error paths.
+        assert!(matches!(
+            parse_jnlp(r#"<jnlp spec="&unknown_entity;"/>"#),
+            Err(JavaWsError::Xml(_))
+        ));
+        assert!(matches!(
+            parse_jnlp(r#"<jnlp spec="1" spec="2"/>"#),
+            Err(JavaWsError::Xml(_))
+        ));
         Ok(())
     }
 }
